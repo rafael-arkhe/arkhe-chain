@@ -25,9 +25,10 @@ use arkhe_metacognition::{
     CalibrationSnapshotContext, SelfAssessment,
 };
 use arkhe_wormgraph::postgres::{
-    calibration::{CalibrationPairRow, CalibrationSnapshotRow},
+    calibration::{CalibrationPairRow, CalibrationSnapshotRow, SequencedCalibrationPair},
     PgWormGraph,
 };
+use async_trait::async_trait;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -36,9 +37,15 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex as StdMutex},
+};
+use tokio::sync::Mutex as AsyncMutex;
 
 pub const DEFAULT_MINIMUM_SAMPLES: u32 = 20;
+pub const DEFAULT_CACHE_MAX_COHORTS: usize = 256;
+pub const DEFAULT_CACHE_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
 const PAYLOAD_DOMAIN: &[u8] = b"AKG:METACOG:PAYLOAD:v1\0";
 const COHORT_DOMAIN: &[u8] = b"AKG:CALIBRATION:COHORT:v1\0";
@@ -177,13 +184,371 @@ pub struct ProjectionAssessment {
     pub sample_count: Option<u32>,
 }
 
+/// Tenant-scoped key for cached cohort projection state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CohortCacheKey {
+    pub tenant_id: String,
+    pub cohort_digest: Digest32,
+}
+
+/// Configuration for the bounded in-memory per-cohort projection LRU cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalibrationCacheConfig {
+    /// Maximum number of `(tenant_id, cohort_digest)` entries retained in memory.
+    pub max_cohorts: usize,
+    /// Approximate memory cap in bytes across all cached cohorts.
+    pub max_memory_bytes: usize,
+}
+
+impl Default for CalibrationCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_cohorts: DEFAULT_CACHE_MAX_COHORTS,
+            max_memory_bytes: DEFAULT_CACHE_MAX_MEMORY_BYTES,
+        }
+    }
+}
+
+/// Observable cache and database-read counters for `CalibrationProjectionService`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CalibrationCacheStats {
+    pub cached_cohorts: usize,
+    pub approx_memory_bytes: usize,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub full_loads: u64,
+    pub delta_loads: u64,
+    pub full_rows_read: u64,
+    pub delta_rows_read: u64,
+    pub evictions: u64,
+}
+
+#[derive(Debug, Default)]
+struct CachedCohortState {
+    hydrated: bool,
+    last_sequence: u64,
+    samples: Vec<ResolvedPrediction>,
+    envelopes: Vec<EvidenceEnvelope>,
+    seen_predictions: HashSet<Digest32>,
+    approx_bytes: usize,
+}
+
+impl CachedCohortState {
+    fn replace_from_full(&mut self, rows: Vec<SequencedCalibrationPair>) {
+        self.samples.clear();
+        self.envelopes.clear();
+        self.seen_predictions.clear();
+        self.last_sequence = 0;
+        self.approx_bytes = 0;
+        self.samples.reserve(rows.len());
+        self.envelopes.reserve(rows.len() * 2);
+        self.seen_predictions.reserve(rows.len());
+        self.merge_delta(rows);
+        self.hydrated = true;
+    }
+
+    fn merge_delta(&mut self, rows: Vec<SequencedCalibrationPair>) -> usize {
+        let mut appended = 0usize;
+        for row in rows {
+            if row.pair_sequence > self.last_sequence {
+                self.last_sequence = row.pair_sequence;
+            }
+            if !self.seen_predictions.insert(row.pair.prediction_ref) {
+                continue;
+            }
+            self.approx_bytes = self.approx_bytes.saturating_add(estimate_pair_bytes(
+                &row.prediction_envelope,
+                &row.outcome_envelope,
+            ));
+            self.samples.push(ResolvedPrediction {
+                prediction_ref: row.pair.prediction_ref,
+                outcome_ref: row.pair.outcome_ref,
+                predicted_bps: row.pair.predicted_bps,
+                observed: row.pair.observed,
+                predicted_at: row.pair.predicted_at,
+                resolved_at: row.pair.resolved_at,
+            });
+            self.envelopes.push(row.prediction_envelope);
+            self.envelopes.push(row.outcome_envelope);
+            appended += 1;
+        }
+        appended
+    }
+}
+
+fn estimate_envelope_bytes(env: &EvidenceEnvelope) -> usize {
+    std::mem::size_of::<EvidenceEnvelope>()
+        + env.kind.capacity()
+        + env.causal_parents.capacity() * std::mem::size_of::<Digest32>()
+}
+
+fn estimate_pair_bytes(pred_env: &EvidenceEnvelope, out_env: &EvidenceEnvelope) -> usize {
+    std::mem::size_of::<ResolvedPrediction>()
+        + std::mem::size_of::<Digest32>()
+        + estimate_envelope_bytes(pred_env)
+        + estimate_envelope_bytes(out_env)
+}
+
+struct CacheSlot {
+    entry: Arc<AsyncMutex<CachedCohortState>>,
+    last_access: u64,
+    approx_bytes: usize,
+}
+
+#[derive(Default)]
+struct LruCacheInner {
+    clock: u64,
+    entries: HashMap<CohortCacheKey, CacheSlot>,
+    total_bytes: usize,
+    cache_hits: u64,
+    cache_misses: u64,
+    full_loads: u64,
+    delta_loads: u64,
+    full_rows_read: u64,
+    delta_rows_read: u64,
+    evictions: u64,
+}
+
+impl LruCacheInner {
+    fn evict_lru_except(&mut self, protect: &CohortCacheKey, max_cohorts: usize, max_bytes: usize) {
+        while self.entries.len() > max_cohorts || self.total_bytes > max_bytes {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != protect)
+                .min_by_key(|(_, slot)| slot.last_access)
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                self.evictions += 1;
+            }
+        }
+    }
+}
+
+/// Bounded, tenant-keyed in-memory LRU cache of validated cohort pairs and envelopes.
+pub struct CohortProjectionCache {
+    config: CalibrationCacheConfig,
+    inner: StdMutex<LruCacheInner>,
+}
+
+impl CohortProjectionCache {
+    pub fn new(config: CalibrationCacheConfig) -> Result<Self, CalibrationError> {
+        if config.max_cohorts == 0 || config.max_memory_bytes == 0 {
+            return Err(CalibrationError::InvalidInput(
+                "calibration cache max_cohorts and max_memory_bytes must be greater than zero"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            config,
+            inner: StdMutex::new(LruCacheInner::default()),
+        })
+    }
+
+    pub fn config(&self) -> CalibrationCacheConfig {
+        self.config
+    }
+
+    pub fn stats(&self) -> CalibrationCacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        CalibrationCacheStats {
+            cached_cohorts: guard.entries.len(),
+            approx_memory_bytes: guard.total_bytes,
+            cache_hits: guard.cache_hits,
+            cache_misses: guard.cache_misses,
+            full_loads: guard.full_loads,
+            delta_loads: guard.delta_loads,
+            full_rows_read: guard.full_rows_read,
+            delta_rows_read: guard.delta_rows_read,
+            evictions: guard.evictions,
+        }
+    }
+
+    fn get_or_insert(&self, key: &CohortCacheKey) -> Arc<AsyncMutex<CachedCohortState>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clock = guard.clock.wrapping_add(1);
+        let now = guard.clock;
+        if let Some(slot) = guard.entries.get_mut(key) {
+            slot.last_access = now;
+            return Arc::clone(&slot.entry);
+        }
+        let entry = Arc::new(AsyncMutex::new(CachedCohortState::default()));
+        guard.entries.insert(
+            key.clone(),
+            CacheSlot {
+                entry: Arc::clone(&entry),
+                last_access: now,
+                approx_bytes: 0,
+            },
+        );
+        guard.evict_lru_except(key, self.config.max_cohorts, self.config.max_memory_bytes);
+        entry
+    }
+
+    fn record_full_load(&self, rows_read: usize) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.cache_misses += 1;
+        guard.full_loads += 1;
+        guard.full_rows_read += rows_read as u64;
+    }
+
+    fn record_delta_load(&self, rows_read: usize) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.cache_hits += 1;
+        guard.delta_loads += 1;
+        guard.delta_rows_read += rows_read as u64;
+    }
+
+    fn record_fallback_full_load(&self, rows_read: usize) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.full_loads += 1;
+        guard.full_rows_read += rows_read as u64;
+    }
+
+    fn update_entry_bytes(
+        &self,
+        key: &CohortCacheKey,
+        entry: &Arc<AsyncMutex<CachedCohortState>>,
+        new_bytes: usize,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clock = guard.clock.wrapping_add(1);
+        let now = guard.clock;
+        if let Some(slot) = guard.entries.get_mut(key) {
+            if !Arc::ptr_eq(&slot.entry, entry) {
+                return;
+            }
+            let old_bytes = slot.approx_bytes;
+            slot.approx_bytes = new_bytes;
+            slot.last_access = now;
+            guard.total_bytes = guard
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            guard.evict_lru_except(key, self.config.max_cohorts, self.config.max_memory_bytes);
+            if guard.total_bytes > self.config.max_memory_bytes {
+                if let Some(removed) = guard.entries.remove(key) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
+                    guard.evictions += 1;
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+trait CalibrationProjectionStore: Send + Sync {
+    fn tenant(&self) -> &str;
+
+    async fn load_calibration_pairs_full(
+        &self,
+        cohort: Digest32,
+    ) -> Result<Vec<SequencedCalibrationPair>, String>;
+
+    async fn load_calibration_pairs_since(
+        &self,
+        cohort: Digest32,
+        after_sequence: u64,
+    ) -> Result<Vec<SequencedCalibrationPair>, String>;
+
+    async fn commit_calibration_snapshot(
+        &self,
+        report_digest: Digest32,
+        report_bytes: &[u8],
+        report_envelope: &EvidenceEnvelope,
+        worker_record: &WorkerExecutionRecord,
+        snapshot: &CalibrationSnapshotRow,
+    ) -> Result<CalibrationSnapshotRow, String>;
+}
+
+#[async_trait]
+impl CalibrationProjectionStore for PgWormGraph {
+    fn tenant(&self) -> &str {
+        PgWormGraph::tenant(self)
+    }
+
+    async fn load_calibration_pairs_full(
+        &self,
+        cohort: Digest32,
+    ) -> Result<Vec<SequencedCalibrationPair>, String> {
+        self.load_calibration_pairs_with_sequence(cohort).await
+    }
+
+    async fn load_calibration_pairs_since(
+        &self,
+        cohort: Digest32,
+        after_sequence: u64,
+    ) -> Result<Vec<SequencedCalibrationPair>, String> {
+        PgWormGraph::load_calibration_pairs_since(self, cohort, after_sequence).await
+    }
+
+    async fn commit_calibration_snapshot(
+        &self,
+        report_digest: Digest32,
+        report_bytes: &[u8],
+        report_envelope: &EvidenceEnvelope,
+        worker_record: &WorkerExecutionRecord,
+        snapshot: &CalibrationSnapshotRow,
+    ) -> Result<CalibrationSnapshotRow, String> {
+        PgWormGraph::commit_calibration_snapshot(
+            self,
+            report_digest,
+            report_bytes,
+            report_envelope,
+            worker_record,
+            snapshot,
+        )
+        .await
+    }
+}
+
 pub struct CalibrationProjectionService {
     store: Arc<PgWormGraph>,
     minimum_samples: u32,
+    cache: Arc<CohortProjectionCache>,
 }
 
 impl CalibrationProjectionService {
     pub fn new(store: Arc<PgWormGraph>, minimum_samples: u32) -> Result<Self, CalibrationError> {
+        Self::with_cache_config(store, minimum_samples, CalibrationCacheConfig::default())
+    }
+
+    pub fn with_cache_config(
+        store: Arc<PgWormGraph>,
+        minimum_samples: u32,
+        cache_config: CalibrationCacheConfig,
+    ) -> Result<Self, CalibrationError> {
+        let cache = Arc::new(CohortProjectionCache::new(cache_config)?);
+        Self::with_shared_cache(store, minimum_samples, cache)
+    }
+
+    pub fn with_shared_cache(
+        store: Arc<PgWormGraph>,
+        minimum_samples: u32,
+        cache: Arc<CohortProjectionCache>,
+    ) -> Result<Self, CalibrationError> {
         if minimum_samples == 0
             || minimum_samples as usize > arkhe_metacognition::self_model::MAX_RESOLUTIONS
         {
@@ -194,6 +559,7 @@ impl CalibrationProjectionService {
         Ok(Self {
             store,
             minimum_samples,
+            cache,
         })
     }
 
@@ -203,6 +569,14 @@ impl CalibrationProjectionService {
 
     pub fn minimum_samples(&self) -> u32 {
         self.minimum_samples
+    }
+
+    pub fn cache(&self) -> &Arc<CohortProjectionCache> {
+        &self.cache
+    }
+
+    pub fn cache_stats(&self) -> CalibrationCacheStats {
+        self.cache.stats()
     }
 
     /// Validate a prediction via `HostAdmission::admit` and persist it idempotently.
@@ -416,7 +790,9 @@ impl CalibrationProjectionService {
             .await
             .map_err(map_storage_err)?;
 
-        let snapshot = self.reconcile_cohort(cohort_digest).await?;
+        let snapshot = self
+            .reconcile_cohort_for_prediction(cohort_digest, Some(prediction_ref))
+            .await?;
         Ok(PairReceipt {
             cohort_digest,
             prediction_ref,
@@ -569,7 +945,9 @@ impl CalibrationProjectionService {
             .await
             .map_err(map_storage_err)?;
 
-        let snapshot = self.reconcile_cohort(cohort_digest).await?;
+        let snapshot = self
+            .reconcile_cohort_for_prediction(cohort_digest, Some(prediction_ref))
+            .await?;
         Ok(PairReceipt {
             cohort_digest,
             prediction_ref,
@@ -579,91 +957,29 @@ impl CalibrationProjectionService {
     }
 
     /// Reconcile/rebuild the canonical `CalibrationReport` snapshot for a cohort
-    /// from its persisted append-only `calibration_pairs` and `wormgraph_records`.
+    /// from its persisted append-only `calibration_pairs` and `wormgraph_records`,
+    /// using the per-cohort in-memory LRU cache and delta sequence reads when warm.
     pub async fn reconcile_cohort(
         &self,
         cohort_digest: Digest32,
     ) -> Result<MaterializedSnapshot, CalibrationError> {
-        let rows = self
-            .store
-            .load_calibration_pairs(cohort_digest)
+        self.reconcile_cohort_for_prediction(cohort_digest, None)
             .await
-            .map_err(CalibrationError::Storage)?;
+    }
 
-        let mut samples = Vec::with_capacity(rows.len());
-        let mut envelopes = Vec::with_capacity(rows.len() * 2);
-        for (pair, pred_env, out_env) in rows {
-            samples.push(ResolvedPrediction {
-                prediction_ref: pair.prediction_ref,
-                outcome_ref: pair.outcome_ref,
-                predicted_bps: pair.predicted_bps,
-                observed: pair.observed,
-                predicted_at: pair.predicted_at,
-                resolved_at: pair.resolved_at,
-            });
-            envelopes.push(pred_env);
-            envelopes.push(out_env);
-        }
-
-        let reader = SnapshotReader::from_snapshot(envelopes)
-            .map_err(|e| CalibrationError::Storage(format!("snapshot build failed: {e}")))?;
-        let (report, worker_record) =
-            calibrate_history(cohort_digest, self.minimum_samples, &samples, &reader)
-                .map_err(|e| CalibrationError::InvalidInput(e.into()))?;
-
-        let report_digest = report.object_digest();
-        let report_bytes =
-            serde_json::to_vec(&report).map_err(|e| CalibrationError::Storage(e.to_string()))?;
-        let report_envelope = EvidenceEnvelope {
-            record_hash: report_digest,
-            kind: CALIBRATION_REPORT_KIND.into(),
-            subject: cohort_digest,
-            payload_digest: report_digest,
-            policy_digest: None,
-            causal_parents: vec![worker_record.digest()],
-        };
-
-        let status_str = match report.status() {
-            HistoryStatus::InsufficientHistory => "InsufficientHistory",
-            HistoryStatus::DescriptiveMetricsAvailable => "DescriptiveMetricsAvailable",
-        };
-        let row = CalibrationSnapshotRow {
+    async fn reconcile_cohort_for_prediction(
+        &self,
+        cohort_digest: Digest32,
+        expected_prediction_ref: Option<Digest32>,
+    ) -> Result<MaterializedSnapshot, CalibrationError> {
+        reconcile_cohort_with_store(
+            self.store.as_ref(),
+            &self.cache,
+            self.minimum_samples,
             cohort_digest,
-            snapshot_sequence: 0,
-            report_digest,
-            history_digest: report.history_digest(),
-            worker_record_hash: worker_record.digest(),
-            sample_count: report.count(),
-            minimum_samples: report.minimum_samples(),
-            status: status_str.into(),
-        };
-        let committed = self
-            .store
-            .commit_calibration_snapshot(
-                report_digest,
-                &report_bytes,
-                &report_envelope,
-                &worker_record,
-                &row,
-            )
-            .await
-            .map_err(map_storage_err)?;
-
-        Ok(MaterializedSnapshot {
-            summary: SnapshotSummary {
-                cohort_digest: committed.cohort_digest,
-                snapshot_sequence: committed.snapshot_sequence,
-                report_digest: committed.report_digest,
-                history_digest: committed.history_digest,
-                worker_record_hash: committed.worker_record_hash,
-                sample_count: committed.sample_count,
-                minimum_samples: committed.minimum_samples,
-                status: report.status(),
-            },
-            report,
-            report_envelope,
-            worker_record,
-        })
+            expected_prediction_ref,
+        )
+        .await
     }
 
     /// Constant-time O(1) lookup of the latest materialized snapshot for a cohort.
@@ -757,6 +1073,111 @@ impl CalibrationProjectionService {
             sample_count,
         })
     }
+}
+
+async fn reconcile_cohort_with_store<S: CalibrationProjectionStore + ?Sized>(
+    store: &S,
+    cache: &CohortProjectionCache,
+    minimum_samples: u32,
+    cohort_digest: Digest32,
+    expected_prediction_ref: Option<Digest32>,
+) -> Result<MaterializedSnapshot, CalibrationError> {
+    let key = CohortCacheKey {
+        tenant_id: store.tenant().to_owned(),
+        cohort_digest,
+    };
+    let entry_arc = cache.get_or_insert(&key);
+    let mut state = entry_arc.lock().await;
+
+    if !state.hydrated {
+        let rows = store
+            .load_calibration_pairs_full(cohort_digest)
+            .await
+            .map_err(CalibrationError::Storage)?;
+        cache.record_full_load(rows.len());
+        state.replace_from_full(rows);
+    } else {
+        let delta = store
+            .load_calibration_pairs_since(cohort_digest, state.last_sequence)
+            .await
+            .map_err(CalibrationError::Storage)?;
+        cache.record_delta_load(delta.len());
+        state.merge_delta(delta);
+
+        if let Some(expected_pred) = expected_prediction_ref {
+            if !state.seen_predictions.contains(&expected_pred) {
+                let rows = store
+                    .load_calibration_pairs_full(cohort_digest)
+                    .await
+                    .map_err(CalibrationError::Storage)?;
+                cache.record_fallback_full_load(rows.len());
+                state.replace_from_full(rows);
+            }
+        }
+    }
+
+    let reader = SnapshotReader::from_snapshot(state.envelopes.clone())
+        .map_err(|e| CalibrationError::Storage(format!("snapshot build failed: {e}")))?;
+    let (report, worker_record) =
+        calibrate_history(cohort_digest, minimum_samples, &state.samples, &reader)
+            .map_err(|e| CalibrationError::InvalidInput(e.into()))?;
+
+    let report_digest = report.object_digest();
+    let report_bytes =
+        serde_json::to_vec(&report).map_err(|e| CalibrationError::Storage(e.to_string()))?;
+    let report_envelope = EvidenceEnvelope {
+        record_hash: report_digest,
+        kind: CALIBRATION_REPORT_KIND.into(),
+        subject: cohort_digest,
+        payload_digest: report_digest,
+        policy_digest: None,
+        causal_parents: vec![worker_record.digest()],
+    };
+
+    let status_str = match report.status() {
+        HistoryStatus::InsufficientHistory => "InsufficientHistory",
+        HistoryStatus::DescriptiveMetricsAvailable => "DescriptiveMetricsAvailable",
+    };
+    let row = CalibrationSnapshotRow {
+        cohort_digest,
+        snapshot_sequence: 0,
+        report_digest,
+        history_digest: report.history_digest(),
+        worker_record_hash: worker_record.digest(),
+        sample_count: report.count(),
+        minimum_samples: report.minimum_samples(),
+        status: status_str.into(),
+    };
+    let committed = store
+        .commit_calibration_snapshot(
+            report_digest,
+            &report_bytes,
+            &report_envelope,
+            &worker_record,
+            &row,
+        )
+        .await
+        .map_err(map_storage_err)?;
+
+    let approx_bytes = state.approx_bytes;
+    drop(state);
+    cache.update_entry_bytes(&key, &entry_arc, approx_bytes);
+
+    Ok(MaterializedSnapshot {
+        summary: SnapshotSummary {
+            cohort_digest: committed.cohort_digest,
+            snapshot_sequence: committed.snapshot_sequence,
+            report_digest: committed.report_digest,
+            history_digest: committed.history_digest,
+            worker_record_hash: committed.worker_record_hash,
+            sample_count: committed.sample_count,
+            minimum_samples: committed.minimum_samples,
+            status: report.status(),
+        },
+        report,
+        report_envelope,
+        worker_record,
+    })
 }
 
 fn validate_source(source: &str) -> Result<(), CalibrationError> {
@@ -1025,4 +1446,379 @@ pub fn router(endpoint: Arc<CalibrationEndpoint>) -> Router {
         post(assess_handler),
     )
     .with_state(endpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct SpyCalibrationStore {
+        tenant_id: String,
+        rows: StdMutex<HashMap<Digest32, Vec<SequencedCalibrationPair>>>,
+        next_seq: AtomicU64,
+        next_snapshot_seq: AtomicU64,
+        full_load_calls: AtomicU64,
+        delta_load_calls: AtomicU64,
+        last_delta_cursor: AtomicU64,
+        last_delta_rows: AtomicU64,
+    }
+
+    impl SpyCalibrationStore {
+        fn new(tenant_id: &str) -> Self {
+            Self {
+                tenant_id: tenant_id.into(),
+                rows: StdMutex::new(HashMap::new()),
+                next_seq: AtomicU64::new(1),
+                next_snapshot_seq: AtomicU64::new(1),
+                full_load_calls: AtomicU64::new(0),
+                delta_load_calls: AtomicU64::new(0),
+                last_delta_cursor: AtomicU64::new(0),
+                last_delta_rows: AtomicU64::new(0),
+            }
+        }
+
+        fn insert_pair_with_seq(
+            &self,
+            cohort_digest: Digest32,
+            request_key: &str,
+            predicted_bps: u16,
+            observed: bool,
+            predicted_at: i64,
+            resolved_at: i64,
+            pair_sequence: u64,
+        ) -> Digest32 {
+            let pred_payload_digest =
+                prediction_payload_digest(cohort_digest, predicted_bps, predicted_at).unwrap();
+            let pred_record_bytes = encode_value(&json!({
+                "kind": PREDICTION_KIND,
+                "cohort": cohort_digest,
+                "request_key": request_key,
+                "payload_digest": pred_payload_digest,
+                "policy_digest": Option::<Digest32>::None,
+            }));
+            let prediction_ref = Digest32::blake3(RECORD_DOMAIN, &pred_record_bytes);
+            let prediction_envelope = EvidenceEnvelope {
+                record_hash: prediction_ref,
+                kind: PREDICTION_KIND.into(),
+                subject: cohort_digest,
+                payload_digest: pred_payload_digest,
+                policy_digest: None,
+                causal_parents: vec![],
+            };
+
+            let out_payload_digest =
+                outcome_payload_digest(prediction_ref, observed, resolved_at).unwrap();
+            let out_record_bytes = encode_value(&json!({
+                "kind": OUTCOME_KIND,
+                "prediction_ref": prediction_ref,
+                "payload_digest": out_payload_digest,
+                "policy_digest": Option::<Digest32>::None,
+            }));
+            let outcome_ref = Digest32::blake3(RECORD_DOMAIN, &out_record_bytes);
+            let outcome_envelope = EvidenceEnvelope {
+                record_hash: outcome_ref,
+                kind: OUTCOME_KIND.into(),
+                subject: prediction_ref,
+                payload_digest: out_payload_digest,
+                policy_digest: None,
+                causal_parents: vec![prediction_ref],
+            };
+
+            let pair = CalibrationPairRow {
+                cohort_digest,
+                prediction_ref,
+                outcome_ref,
+                predicted_bps,
+                observed,
+                predicted_at,
+                resolved_at,
+                policy_digest: None,
+                source: "native".into(),
+            };
+
+            let mut guard = self.rows.lock().unwrap();
+            let list = guard.entry(cohort_digest).or_default();
+            if !list.iter().any(|p| p.pair.prediction_ref == prediction_ref) {
+                list.push(SequencedCalibrationPair {
+                    pair_sequence,
+                    pair,
+                    prediction_envelope,
+                    outcome_envelope,
+                });
+                list.sort_by_key(|p| p.pair_sequence);
+            }
+            prediction_ref
+        }
+
+        fn push_pair(
+            &self,
+            cohort_digest: Digest32,
+            request_key: &str,
+            predicted_bps: u16,
+            observed: bool,
+            predicted_at: i64,
+            resolved_at: i64,
+        ) -> Digest32 {
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+            self.insert_pair_with_seq(
+                cohort_digest,
+                request_key,
+                predicted_bps,
+                observed,
+                predicted_at,
+                resolved_at,
+                seq,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl CalibrationProjectionStore for SpyCalibrationStore {
+        fn tenant(&self) -> &str {
+            &self.tenant_id
+        }
+
+        async fn load_calibration_pairs_full(
+            &self,
+            cohort: Digest32,
+        ) -> Result<Vec<SequencedCalibrationPair>, String> {
+            self.full_load_calls.fetch_add(1, Ordering::SeqCst);
+            let guard = self.rows.lock().unwrap();
+            Ok(guard.get(&cohort).cloned().unwrap_or_default())
+        }
+
+        async fn load_calibration_pairs_since(
+            &self,
+            cohort: Digest32,
+            after_sequence: u64,
+        ) -> Result<Vec<SequencedCalibrationPair>, String> {
+            self.delta_load_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_delta_cursor
+                .store(after_sequence, Ordering::SeqCst);
+            let guard = self.rows.lock().unwrap();
+            let delta: Vec<_> = guard
+                .get(&cohort)
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|r| r.pair_sequence > after_sequence)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.last_delta_rows
+                .store(delta.len() as u64, Ordering::SeqCst);
+            Ok(delta)
+        }
+
+        async fn commit_calibration_snapshot(
+            &self,
+            _report_digest: Digest32,
+            _report_bytes: &[u8],
+            _report_envelope: &EvidenceEnvelope,
+            _worker_record: &WorkerExecutionRecord,
+            snapshot: &CalibrationSnapshotRow,
+        ) -> Result<CalibrationSnapshotRow, String> {
+            let mut committed = snapshot.clone();
+            committed.snapshot_sequence = self.next_snapshot_seq.fetch_add(1, Ordering::SeqCst);
+            Ok(committed)
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_reconcile_calls_delta_load_instead_of_full_load() {
+        let store = SpyCalibrationStore::new("tenant-a");
+        let cache = CohortProjectionCache::new(CalibrationCacheConfig::default()).unwrap();
+        let cohort = cohort_digest_for_id("cohort-warm-delta").unwrap();
+
+        let p1 = store.push_pair(cohort, "k1", 7000, true, 10, 20);
+        let snap1 = reconcile_cohort_with_store(&store, &cache, 2, cohort, Some(p1))
+            .await
+            .unwrap();
+        assert_eq!(snap1.summary.sample_count, 1);
+        assert_eq!(store.full_load_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.delta_load_calls.load(Ordering::SeqCst), 0);
+
+        let p2 = store.push_pair(cohort, "k2", 7500, false, 30, 40);
+        let snap2 = reconcile_cohort_with_store(&store, &cache, 2, cohort, Some(p2))
+            .await
+            .unwrap();
+        assert_eq!(snap2.summary.sample_count, 2);
+        assert_eq!(
+            snap2.summary.status,
+            HistoryStatus::DescriptiveMetricsAvailable
+        );
+        assert_eq!(store.full_load_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.delta_load_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.last_delta_cursor.load(Ordering::SeqCst), 1);
+        assert_eq!(store.last_delta_rows.load(Ordering::SeqCst), 1);
+
+        // Cold rebuild must yield the exact same report_digest and history_digest.
+        let cold_cache = CohortProjectionCache::new(CalibrationCacheConfig::default()).unwrap();
+        let cold_snap = reconcile_cohort_with_store(&store, &cold_cache, 2, cohort, None)
+            .await
+            .unwrap();
+        assert_eq!(snap2.summary.report_digest, cold_snap.summary.report_digest);
+        assert_eq!(
+            snap2.summary.history_digest,
+            cold_snap.summary.history_digest
+        );
+    }
+
+    #[tokio::test]
+    async fn lru_eviction_by_cohort_cap_and_memory_cap() {
+        let store = SpyCalibrationStore::new("tenant-lru");
+        let cache = CohortProjectionCache::new(CalibrationCacheConfig {
+            max_cohorts: 2,
+            max_memory_bytes: DEFAULT_CACHE_MAX_MEMORY_BYTES,
+        })
+        .unwrap();
+        let c1 = cohort_digest_for_id("cohort-1").unwrap();
+        let c2 = cohort_digest_for_id("cohort-2").unwrap();
+        let c3 = cohort_digest_for_id("cohort-3").unwrap();
+
+        store.push_pair(c1, "k1", 7000, true, 10, 20);
+        store.push_pair(c2, "k2", 7100, true, 10, 20);
+        store.push_pair(c3, "k3", 7200, true, 10, 20);
+
+        reconcile_cohort_with_store(&store, &cache, 2, c1, None)
+            .await
+            .unwrap();
+        reconcile_cohort_with_store(&store, &cache, 2, c2, None)
+            .await
+            .unwrap();
+        // Touch c1 so c2 becomes least recently used.
+        reconcile_cohort_with_store(&store, &cache, 2, c1, None)
+            .await
+            .unwrap();
+        assert_eq!(store.full_load_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.delta_load_calls.load(Ordering::SeqCst), 1);
+
+        // Inserting c3 evicts c2.
+        reconcile_cohort_with_store(&store, &cache, 2, c3, None)
+            .await
+            .unwrap();
+        assert_eq!(cache.stats().cached_cohorts, 2);
+        assert_eq!(cache.stats().evictions, 1);
+
+        // c1 is still warm (delta load), while c2 was evicted (full load).
+        let full_before_c1 = store.full_load_calls.load(Ordering::SeqCst);
+        reconcile_cohort_with_store(&store, &cache, 2, c1, None)
+            .await
+            .unwrap();
+        assert_eq!(store.full_load_calls.load(Ordering::SeqCst), full_before_c1);
+
+        reconcile_cohort_with_store(&store, &cache, 2, c2, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.full_load_calls.load(Ordering::SeqCst),
+            full_before_c1 + 1
+        );
+
+        // Memory-cap eviction: allow only ~1 pair in memory so a second cohort evicts the first.
+        let tiny_cache = CohortProjectionCache::new(CalibrationCacheConfig {
+            max_cohorts: 16,
+            max_memory_bytes: 900,
+        })
+        .unwrap();
+        reconcile_cohort_with_store(&store, &tiny_cache, 2, c1, None)
+            .await
+            .unwrap();
+        assert_eq!(tiny_cache.stats().cached_cohorts, 1);
+        reconcile_cohort_with_store(&store, &tiny_cache, 2, c2, None)
+            .await
+            .unwrap();
+        assert!(tiny_cache.stats().evictions >= 1);
+        assert!(tiny_cache.stats().approx_memory_bytes <= 900);
+    }
+
+    #[tokio::test]
+    async fn tenant_isolation_keys_cache_by_tenant_and_cohort() {
+        let shared_cache = CohortProjectionCache::new(CalibrationCacheConfig::default()).unwrap();
+        let store_a = SpyCalibrationStore::new("tenant-alpha");
+        let store_b = SpyCalibrationStore::new("tenant-beta");
+        let shared_cohort = cohort_digest_for_id("shared-cohort-id").unwrap();
+
+        store_a.push_pair(shared_cohort, "a1", 9000, true, 10, 20);
+        store_a.push_pair(shared_cohort, "a2", 9100, true, 30, 40);
+        store_b.push_pair(shared_cohort, "b1", 1000, false, 10, 20);
+
+        let snap_a = reconcile_cohort_with_store(&store_a, &shared_cache, 2, shared_cohort, None)
+            .await
+            .unwrap();
+        let snap_b = reconcile_cohort_with_store(&store_b, &shared_cache, 2, shared_cohort, None)
+            .await
+            .unwrap();
+
+        assert_eq!(snap_a.summary.sample_count, 2);
+        assert_eq!(snap_b.summary.sample_count, 1);
+        assert_ne!(snap_a.summary.history_digest, snap_b.summary.history_digest);
+        assert_eq!(shared_cache.stats().cached_cohorts, 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_writes_and_out_of_order_sequence_preserve_consistency() {
+        let store = Arc::new(SpyCalibrationStore::new("tenant-concurrent"));
+        let cache =
+            Arc::new(CohortProjectionCache::new(CalibrationCacheConfig::default()).unwrap());
+        let cohort = cohort_digest_for_id("cohort-concurrent").unwrap();
+
+        // Hydrate with pair at sequence 5.
+        let p5 = store.insert_pair_with_seq(cohort, "k5", 7000, true, 10, 20, 5);
+        let snap = reconcile_cohort_with_store(store.as_ref(), &cache, 2, cohort, Some(p5))
+            .await
+            .unwrap();
+        assert_eq!(snap.summary.sample_count, 1);
+
+        // Simulate an earlier-allocated sequence (seq 4) committing after seq 5 was cached.
+        let p4 = store.insert_pair_with_seq(cohort, "k4", 7200, false, 15, 25, 4);
+        let snap_after_gap =
+            reconcile_cohort_with_store(store.as_ref(), &cache, 2, cohort, Some(p4))
+                .await
+                .unwrap();
+        assert_eq!(snap_after_gap.summary.sample_count, 2);
+        assert_eq!(store.full_load_calls.load(Ordering::SeqCst), 2);
+
+        // Concurrent warm writes on the same cohort must deduplicate cleanly.
+        let mut handles = Vec::new();
+        for i in 0..8u64 {
+            let s = Arc::clone(&store);
+            let c = Arc::clone(&cache);
+            handles.push(tokio::spawn(async move {
+                let pred = s.insert_pair_with_seq(
+                    cohort,
+                    &format!("conc-{i}"),
+                    7500,
+                    i % 2 == 0,
+                    100 + i as i64,
+                    200 + i as i64,
+                    10 + i,
+                );
+                reconcile_cohort_with_store(s.as_ref(), &c, 2, cohort, Some(pred))
+                    .await
+                    .unwrap()
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let final_warm = reconcile_cohort_with_store(store.as_ref(), &cache, 2, cohort, None)
+            .await
+            .unwrap();
+        assert_eq!(final_warm.summary.sample_count, 10);
+
+        let fresh_cache = CohortProjectionCache::new(CalibrationCacheConfig::default()).unwrap();
+        let final_cold = reconcile_cohort_with_store(store.as_ref(), &fresh_cache, 2, cohort, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            final_warm.summary.report_digest,
+            final_cold.summary.report_digest
+        );
+        assert_eq!(
+            final_warm.summary.history_digest,
+            final_cold.summary.history_digest
+        );
+    }
 }
