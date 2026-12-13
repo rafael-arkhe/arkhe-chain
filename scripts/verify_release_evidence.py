@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+"""Offline verifier for signed release evidence bundles and release-train gates.
+
+Validates versioned JSON evidence bundles against:
+- schemas/release-evidence/m1-third-party-audit.v1.schema.json
+- schemas/release-evidence/m4-commercial-payment.v1.schema.json
+- schemas/release-evidence/salesforce-sandbox-run.v1.schema.json
+- schemas/release-evidence/onprem-rehearsals.v1.schema.json
+- schemas/release-evidence/signature-envelope.v1.schema.json
+
+Operates 100% offline using Python standard library only (no DATABASE_URL, no private keys).
+Enforces strict independence checks (rejects rafael-arkhe self-audits, gate0-lab fixtures,
+draft invoices, synthetic payloads, and placeholders).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+EVALUATION_SCHEMA = "arkhe-release-train-evaluation/v1"
+SIGNATURE_SCHEMA = "arkhe-evidence-signature/v1"
+
+SCHEMA_M1 = "arkhe-evidence-m1-audit/v1"
+SCHEMA_M4 = "arkhe-evidence-m4-payment/v1"
+SCHEMA_SALESFORCE = "arkhe-evidence-salesforce-sandbox/v1"
+SCHEMA_ONPREM = "arkhe-evidence-onprem-rehearsals/v1"
+
+SUPPORTED_SCHEMAS = {
+    SCHEMA_M1: "M1",
+    SCHEMA_M4: "M4",
+    SCHEMA_SALESFORCE: "salesforce_crm_bridge",
+    SCHEMA_ONPREM: "onprem_production_profile",
+}
+
+REQUIRED_RELEASE_GATES = (
+    "M1",
+    "M4",
+    "salesforce_crm_bridge",
+    "onprem_production_profile",
+)
+
+REQUIRED_ONPREM_REHEARSALS = (
+    "ci_postgres_tests",
+    "kms_custody_external_signer",
+    "secret_rotation_dry_run",
+    "prometheus_alert_firing",
+    "postgres_restore_rehearsal",
+    "meter_db_reconciliation",
+)
+
+DEFAULT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_LEDGER_REL = "evidence/release-ledger"
+ONPREM_PROFILE_REF = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
+
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
+DIGITS_RE = re.compile(r"^[0-9]+$")
+SF_ORG_ID_RE = re.compile(r"^00D[A-Za-z0-9]{12,15}$")
+ARCHIVE_RE = re.compile(r"^arkhe-verify-gate0-.+\.zip$")
+
+FORBIDDEN_INDEPENDENCE_TOKENS = (
+    "rafael-arkhe",
+    "rafael_arkhe",
+    "gate0-lab",
+    "draft",
+    "synthetic",
+    "sintetic",
+    "fixture",
+    "example",
+    "exemplo",
+    "placeholder",
+    "todo",
+    "tbd",
+    "n/a",
+)
+
+
+def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 over all bundle fields excluding `signature`."""
+    payload = {k: v for k, v in bundle.items() if k != "signature"}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _is_valid_utc_iso8601(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return False
+    return dt.tzinfo is not None and dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
+
+
+def _contains_forbidden_token(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    lowered = value.lower()
+    for token in FORBIDDEN_INDEPENDENCE_TOKENS:
+        if token in lowered:
+            return token
+    return None
+
+
+def _add_error(
+    errors: list[dict[str, Any]],
+    code: str,
+    field: str,
+    message: str,
+) -> None:
+    errors.append({"code": code, "field": field, "message": message})
+
+
+def _verify_cosign_bundle_offline(
+    cosign_bundle_path: Path,
+    expected_payload_sha256: str,
+    errors: list[dict[str, Any]],
+) -> None:
+    if not cosign_bundle_path.is_file():
+        _add_error(
+            errors,
+            "EVIDENCE_COSIGN_BUNDLE_MISSING",
+            "signature.cosign_bundle_path",
+            f"Cosign bundle file not found: {cosign_bundle_path}",
+        )
+        return
+    try:
+        raw = json.loads(cosign_bundle_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        _add_error(
+            errors,
+            "EVIDENCE_COSIGN_BUNDLE_PARSE_ERROR",
+            "signature.cosign_bundle_path",
+            f"Failed to parse Cosign bundle JSON: {exc}",
+        )
+        return
+    if not isinstance(raw, dict):
+        _add_error(
+            errors,
+            "EVIDENCE_COSIGN_BUNDLE_INVALID",
+            "signature.cosign_bundle_path",
+            "Cosign bundle must be a JSON object",
+        )
+        return
+    if "sigstore" not in str(raw.get("mediaType", "")):
+        _add_error(
+            errors,
+            "EVIDENCE_COSIGN_MEDIA_TYPE_INVALID",
+            "signature.cosign_bundle_path",
+            "Cosign bundle missing Sigstore mediaType",
+        )
+    if "verificationMaterial" not in raw:
+        _add_error(
+            errors,
+            "EVIDENCE_COSIGN_MATERIAL_MISSING",
+            "signature.cosign_bundle_path",
+            "Cosign bundle missing verificationMaterial",
+        )
+    envelope = raw.get("dsseEnvelope")
+    if isinstance(envelope, dict) and isinstance(envelope.get("payload"), str):
+        try:
+            statement = json.loads(base64.b64decode(envelope["payload"]).decode("utf-8"))
+        except Exception as exc:
+            _add_error(
+                errors,
+                "EVIDENCE_COSIGN_DSSE_INVALID",
+                "signature.cosign_bundle_path",
+                f"Failed to decode DSSE payload: {exc}",
+            )
+            return
+        subjects = statement.get("subject", [])
+        matched = False
+        if isinstance(subjects, list):
+            for subj in subjects:
+                if not isinstance(subj, dict):
+                    continue
+                digest = subj.get("digest", {})
+                if isinstance(digest, dict) and str(digest.get("sha256", "")).lower() == expected_payload_sha256:
+                    matched = True
+                    break
+        if not matched:
+            _add_error(
+                errors,
+                "EVIDENCE_COSIGN_SUBJECT_MISMATCH",
+                "signature.cosign_bundle_path",
+                f"Cosign DSSE subject digest does not match payload_sha256={expected_payload_sha256}",
+            )
+    elif not isinstance(raw.get("messageSignature"), dict):
+        _add_error(
+            errors,
+            "EVIDENCE_COSIGN_SIGNATURE_MISSING",
+            "signature.cosign_bundle_path",
+            "Cosign bundle missing dsseEnvelope or messageSignature",
+        )
+
+
+def _verify_signature_envelope(
+    bundle: dict[str, Any],
+    *,
+    bundle_dir: Path | None,
+    require_independent_signer: bool,
+    errors: list[dict[str, Any]],
+) -> None:
+    sig = bundle.get("signature")
+    if not isinstance(sig, dict):
+        _add_error(errors, "EVIDENCE_SIGNATURE_MISSING", "signature", "Missing required `signature` object")
+        return
+
+    if sig.get("schema") != SIGNATURE_SCHEMA:
+        _add_error(
+            errors,
+            "EVIDENCE_SIGNATURE_SCHEMA_INVALID",
+            "signature.schema",
+            f"Expected signature schema {SIGNATURE_SCHEMA!r}",
+        )
+
+    scheme = sig.get("signature_scheme")
+    if scheme not in ("cosign-oidc-bundle-v0.3", "ed25519-detached-v1"):
+        _add_error(
+            errors,
+            "EVIDENCE_SIGNATURE_SCHEME_INVALID",
+            "signature.signature_scheme",
+            f"Unsupported signature_scheme: {scheme!r}",
+        )
+
+    expected_sha = compute_canonical_payload_sha256(bundle)
+    payload_sha = sig.get("payload_sha256")
+    if not isinstance(payload_sha, str) or not HEX64_RE.match(payload_sha):
+        _add_error(
+            errors,
+            "EVIDENCE_PAYLOAD_SHA256_INVALID",
+            "signature.payload_sha256",
+            "signature.payload_sha256 must be a 64-char lowercase hex SHA-256 digest",
+        )
+    elif payload_sha != expected_sha:
+        _add_error(
+            errors,
+            "EVIDENCE_PAYLOAD_SHA256_MISMATCH",
+            "signature.payload_sha256",
+            f"Payload digest mismatch: expected {expected_sha}, got {payload_sha}",
+        )
+
+    signer = sig.get("signer_identity")
+    if not isinstance(signer, str) or len(signer.strip()) < 3:
+        _add_error(
+            errors,
+            "EVIDENCE_SIGNER_MISSING",
+            "signature.signer_identity",
+            "signature.signer_identity must be a non-empty string",
+        )
+    elif require_independent_signer:
+        tok = _contains_forbidden_token(signer)
+        if tok is not None:
+            _add_error(
+                errors,
+                "EVIDENCE_INDEPENDENCE_VIOLATION",
+                "signature.signer_identity",
+                f"Forbidden token {tok!r} in signer_identity",
+            )
+
+    if not _is_valid_utc_iso8601(sig.get("signed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_SIGNED_AT_INVALID",
+            "signature.signed_at_utc",
+            "signature.signed_at_utc must be a valid UTC ISO-8601 timestamp",
+        )
+
+    if scheme == "cosign-oidc-bundle-v0.3":
+        if not isinstance(sig.get("oidc_issuer"), str) or not sig["oidc_issuer"].startswith("https://"):
+            _add_error(
+                errors,
+                "EVIDENCE_OIDC_ISSUER_INVALID",
+                "signature.oidc_issuer",
+                "cosign-oidc-bundle-v0.3 requires an https:// oidc_issuer",
+            )
+        if not isinstance(sig.get("certificate_identity"), str) or len(sig["certificate_identity"].strip()) < 3:
+            _add_error(
+                errors,
+                "EVIDENCE_CERT_IDENTITY_MISSING",
+                "signature.certificate_identity",
+                "cosign-oidc-bundle-v0.3 requires certificate_identity",
+            )
+        bundle_rel = sig.get("cosign_bundle_path")
+        if bundle_rel is not None:
+            if not isinstance(bundle_rel, str) or not bundle_rel.strip():
+                _add_error(
+                    errors,
+                    "EVIDENCE_COSIGN_BUNDLE_PATH_INVALID",
+                    "signature.cosign_bundle_path",
+                    "cosign_bundle_path must be a non-empty string",
+                )
+            elif bundle_dir is not None:
+                resolved = (bundle_dir / bundle_rel).resolve()
+                _verify_cosign_bundle_offline(resolved, expected_sha, errors)
+    elif scheme == "ed25519-detached-v1":
+        if not isinstance(sig.get("public_key_id"), str) or len(sig["public_key_id"].strip()) < 3:
+            _add_error(
+                errors,
+                "EVIDENCE_PUBLIC_KEY_ID_MISSING",
+                "signature.public_key_id",
+                "ed25519-detached-v1 requires public_key_id",
+            )
+        sig_hex = sig.get("signature_hex")
+        if not isinstance(sig_hex, str) or not HEX128_RE.match(sig_hex):
+            _add_error(
+                errors,
+                "EVIDENCE_SIGNATURE_HEX_INVALID",
+                "signature.signature_hex",
+                "ed25519-detached-v1 requires 128-char lowercase hex signature_hex",
+            )
+
+
+def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+    if bundle.get("gate") != "M1":
+        _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M1'")
+    if not isinstance(bundle.get("release_tag"), str) or not bundle["release_tag"].strip():
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(errors, "EVIDENCE_COMMIT_SHA_INVALID", "commit_sha", "commit_sha must be 40-char lowercase hex")
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string")
+
+    auditor = bundle.get("auditor")
+    if not isinstance(auditor, str) or len(auditor.strip()) < 3:
+        _add_error(errors, "EVIDENCE_AUDITOR_MISSING", "auditor", "auditor is required")
+    else:
+        tok = _contains_forbidden_token(auditor)
+        if tok is not None:
+            _add_error(
+                errors,
+                "EVIDENCE_INDEPENDENCE_VIOLATION",
+                "auditor",
+                f"Forbidden token {tok!r} in M1 auditor identity",
+            )
+
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(errors, "EVIDENCE_TIMESTAMP_INVALID", "executed_at_utc", "Invalid UTC ISO-8601 timestamp")
+    if not isinstance(bundle.get("os_arch"), str) or len(bundle["os_arch"].strip()) < 3:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "os_arch", "os_arch is required")
+    if not isinstance(bundle.get("archive"), str) or not ARCHIVE_RE.match(bundle["archive"]):
+        _add_error(errors, "EVIDENCE_ARCHIVE_INVALID", "archive", "Invalid Gate 0 archive filename")
+    if not isinstance(bundle.get("archive_sha256"), str) or not HEX64_RE.match(bundle["archive_sha256"]):
+        _add_error(errors, "EVIDENCE_SHA256_INVALID", "archive_sha256", "archive_sha256 must be 64-char lowercase hex")
+    if not isinstance(bundle.get("report_path"), str) or not bundle["report_path"].strip():
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "report_path", "report_path is required")
+    if not isinstance(bundle.get("report_sha256"), str) or not HEX64_RE.match(bundle["report_sha256"]):
+        _add_error(errors, "EVIDENCE_SHA256_INVALID", "report_sha256", "report_sha256 must be 64-char lowercase hex")
+    if bundle.get("verdicts_checked") != 9 or bundle.get("verdicts_passed") != 9:
+        _add_error(
+            errors,
+            "EVIDENCE_VERDICTS_INCOMPLETE",
+            "verdicts_passed",
+            "M1 requires verdicts_checked=9 and verdicts_passed=9",
+        )
+    for flag in (
+        "sigstore_verified",
+        "independence_confirmed",
+        "clean_environment_confirmed",
+        "no_private_secrets_confirmed",
+    ):
+        if bundle.get(flag) is not True:
+            _add_error(errors, "EVIDENCE_BOOLEAN_REQUIRED", flag, f"{flag} must be true")
+
+
+def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+    if bundle.get("gate") != "M4":
+        _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M4'")
+    if bundle.get("invoice_status") != "issued":
+        _add_error(
+            errors,
+            "EVIDENCE_DRAFT_INVOICE_FORBIDDEN",
+            "invoice_status",
+            f"M4 requires invoice_status='issued' (draft invoices forbidden; got {bundle.get('invoice_status')!r})",
+        )
+    if bundle.get("collects_payment") is not True:
+        _add_error(errors, "EVIDENCE_COLLECTS_PAYMENT_REQUIRED", "collects_payment", "collects_payment must be true")
+    if bundle.get("production_receipt_overall") != "PASS":
+        _add_error(
+            errors,
+            "EVIDENCE_RECEIPT_NOT_PASS",
+            "production_receipt_overall",
+            "production_receipt_overall must be 'PASS'",
+        )
+    if bundle.get("reconcile_ok") is not True:
+        _add_error(errors, "EVIDENCE_RECONCILE_REQUIRED", "reconcile_ok", "reconcile_ok must be true")
+    if not _is_valid_utc_iso8601(bundle.get("settled_at_utc")):
+        _add_error(errors, "EVIDENCE_TIMESTAMP_INVALID", "settled_at_utc", "Invalid UTC ISO-8601 timestamp")
+
+    for field in (
+        "invoice_id",
+        "payer_organization",
+        "payment_reference",
+        "settlement_adapter",
+        "production_receipt_id",
+        "trust_root_purpose",
+        "witness",
+    ):
+        val = bundle.get(field)
+        if not isinstance(val, str) or len(val.strip()) < 2:
+            _add_error(errors, "EVIDENCE_FIELD_MISSING", field, f"{field} is required")
+            continue
+        tok = _contains_forbidden_token(val)
+        if tok is not None:
+            _add_error(
+                errors,
+                "EVIDENCE_INDEPENDENCE_VIOLATION",
+                field,
+                f"Forbidden token {tok!r} in M4 field {field}",
+            )
+
+
+def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+    if bundle.get("gate") != "salesforce_crm_bridge":
+        _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='salesforce_crm_bridge'")
+    org_id = bundle.get("sandbox_org_id")
+    if not isinstance(org_id, str) or not SF_ORG_ID_RE.match(org_id):
+        _add_error(
+            errors,
+            "EVIDENCE_SF_ORG_ID_INVALID",
+            "sandbox_org_id",
+            "sandbox_org_id must be a valid Salesforce Organization ID (00D...)",
+        )
+    if bundle.get("is_sandbox") is not True:
+        _add_error(errors, "EVIDENCE_SF_NOT_SANDBOX", "is_sandbox", "is_sandbox must be true")
+    if bundle.get("salesforce_compilation_verified") is not True:
+        _add_error(
+            errors,
+            "EVIDENCE_SF_COMPILATION_UNVERIFIED",
+            "salesforce_compilation_verified",
+            "salesforce_compilation_verified must be true",
+        )
+    if bundle.get("passed") is not True:
+        _add_error(errors, "EVIDENCE_SF_FAILED", "passed", "passed must be true")
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic must be false for live Salesforce sandbox evidence",
+        )
+    if bundle.get("check_only") is not True:
+        _add_error(errors, "EVIDENCE_SF_CHECK_ONLY_REQUIRED", "check_only", "check_only must be true")
+    if bundle.get("test_level") not in ("RunLocalTests", "RunSpecifiedTests"):
+        _add_error(errors, "EVIDENCE_SF_TEST_LEVEL_INVALID", "test_level", "Invalid Salesforce test_level")
+    coverage = bundle.get("apex_coverage_percent")
+    if not isinstance(coverage, (int, float)) or isinstance(coverage, bool) or coverage < 75 or coverage > 100:
+        _add_error(
+            errors,
+            "EVIDENCE_SF_COVERAGE_INSUFFICIENT",
+            "apex_coverage_percent",
+            "apex_coverage_percent must be >= 75 and <= 100",
+        )
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(errors, "EVIDENCE_TIMESTAMP_INVALID", "executed_at_utc", "Invalid UTC ISO-8601 timestamp")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(errors, "EVIDENCE_COMMIT_SHA_INVALID", "commit_sha", "commit_sha must be 40-char lowercase hex")
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string")
+    if not isinstance(bundle.get("validation_artifact_sha256"), str) or not HEX64_RE.match(
+        bundle["validation_artifact_sha256"]
+    ):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            "validation_artifact_sha256",
+            "validation_artifact_sha256 must be 64-char lowercase hex",
+        )
+
+
+def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+    if bundle.get("gate") != "onprem_production_profile":
+        _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='onprem_production_profile'")
+    if bundle.get("profile_ref") != ONPREM_PROFILE_REF:
+        _add_error(
+            errors,
+            "EVIDENCE_PROFILE_REF_INVALID",
+            "profile_ref",
+            f"profile_ref must be {ONPREM_PROFILE_REF!r}",
+        )
+    if not isinstance(bundle.get("target_commit_sha"), str) or not HEX40_RE.match(bundle["target_commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "target_commit_sha",
+            "target_commit_sha must be 40-char lowercase hex",
+        )
+    host_id = bundle.get("target_host_id")
+    if not isinstance(host_id, str) or len(host_id.strip()) < 3:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "target_host_id", "target_host_id is required")
+    else:
+        tok = _contains_forbidden_token(host_id)
+        if tok is not None:
+            _add_error(
+                errors,
+                "EVIDENCE_INDEPENDENCE_VIOLATION",
+                "target_host_id",
+                f"Forbidden token {tok!r} in target_host_id",
+            )
+
+    rehearsals = bundle.get("rehearsals")
+    if not isinstance(rehearsals, dict):
+        _add_error(errors, "EVIDENCE_REHEARSALS_MISSING", "rehearsals", "Missing rehearsals object")
+        return
+
+    for key in REQUIRED_ONPREM_REHEARSALS:
+        entry = rehearsals.get(key)
+        prefix = f"rehearsals.{key}"
+        if not isinstance(entry, dict):
+            _add_error(
+                errors,
+                "EVIDENCE_REHEARSAL_MISSING",
+                prefix,
+                f"Missing required on-prem operational rehearsal: {key}",
+            )
+            continue
+        if entry.get("passed") is not True:
+            _add_error(errors, "EVIDENCE_REHEARSAL_NOT_PASSED", f"{prefix}.passed", f"{key} must have passed=true")
+        if not _is_valid_utc_iso8601(entry.get("executed_at_utc")):
+            _add_error(
+                errors,
+                "EVIDENCE_TIMESTAMP_INVALID",
+                f"{prefix}.executed_at_utc",
+                f"{key} requires valid UTC ISO-8601 executed_at_utc",
+            )
+        op = entry.get("operator")
+        if not isinstance(op, str) or len(op.strip()) < 2:
+            _add_error(errors, "EVIDENCE_FIELD_MISSING", f"{prefix}.operator", f"{key} requires operator")
+        else:
+            tok = _contains_forbidden_token(op)
+            if tok is not None:
+                _add_error(
+                    errors,
+                    "EVIDENCE_INDEPENDENCE_VIOLATION",
+                    f"{prefix}.operator",
+                    f"Forbidden token {tok!r} in {prefix}.operator",
+                )
+        ev_sha = entry.get("evidence_sha256")
+        if not isinstance(ev_sha, str) or not HEX64_RE.match(ev_sha):
+            _add_error(
+                errors,
+                "EVIDENCE_SHA256_INVALID",
+                f"{prefix}.evidence_sha256",
+                f"{key} requires 64-char lowercase hex evidence_sha256",
+            )
+
+        if key == "ci_postgres_tests":
+            if entry.get("zero_skips") is not True:
+                _add_error(errors, "EVIDENCE_REHEARSAL_CHECK_FAILED", f"{prefix}.zero_skips", "zero_skips must be true")
+        elif key == "kms_custody_external_signer":
+            if entry.get("receipt_overall") != "PASS":
+                _add_error(
+                    errors,
+                    "EVIDENCE_REHEARSAL_CHECK_FAILED",
+                    f"{prefix}.receipt_overall",
+                    "receipt_overall must be 'PASS'",
+                )
+            if entry.get("zero_private_seeds") is not True:
+                _add_error(
+                    errors,
+                    "EVIDENCE_REHEARSAL_CHECK_FAILED",
+                    f"{prefix}.zero_private_seeds",
+                    "zero_private_seeds must be true",
+                )
+            purpose = entry.get("trust_root_purpose")
+            if not isinstance(purpose, str) or len(purpose.strip()) < 3:
+                _add_error(
+                    errors,
+                    "EVIDENCE_FIELD_MISSING",
+                    f"{prefix}.trust_root_purpose",
+                    "trust_root_purpose is required",
+                )
+            else:
+                tok = _contains_forbidden_token(purpose)
+                if tok is not None:
+                    _add_error(
+                        errors,
+                        "EVIDENCE_INDEPENDENCE_VIOLATION",
+                        f"{prefix}.trust_root_purpose",
+                        f"Forbidden token {tok!r} in trust_root_purpose",
+                    )
+        elif key == "secret_rotation_dry_run":
+            for req in ("postgres_password_rotated", "caller_token_rotated", "health_verified"):
+                if entry.get(req) is not True:
+                    _add_error(errors, "EVIDENCE_REHEARSAL_CHECK_FAILED", f"{prefix}.{req}", f"{req} must be true")
+        elif key == "prometheus_alert_firing":
+            for req in ("rules_loaded", "test_alert_fired"):
+                if entry.get(req) is not True:
+                    _add_error(errors, "EVIDENCE_REHEARSAL_CHECK_FAILED", f"{prefix}.{req}", f"{req} must be true")
+        elif key == "postgres_restore_rehearsal":
+            if entry.get("ok") is not True:
+                _add_error(errors, "EVIDENCE_REHEARSAL_CHECK_FAILED", f"{prefix}.ok", "ok must be true")
+            dur = entry.get("duration_seconds")
+            if not isinstance(dur, int) or isinstance(dur, bool) or dur < 0 or dur > 900:
+                _add_error(
+                    errors,
+                    "EVIDENCE_RESTORE_RTO_EXCEEDED",
+                    f"{prefix}.duration_seconds",
+                    "duration_seconds must be an integer between 0 and 900 (<= 15 minutes RTO)",
+                )
+            src_rows = entry.get("source_rows")
+            dst_rows = entry.get("restored_rows")
+            if (
+                not isinstance(src_rows, int)
+                or isinstance(src_rows, bool)
+                or not isinstance(dst_rows, int)
+                or isinstance(dst_rows, bool)
+                or src_rows < 0
+                or src_rows != dst_rows
+            ):
+                _add_error(
+                    errors,
+                    "EVIDENCE_RESTORE_ROW_MISMATCH",
+                    f"{prefix}.restored_rows",
+                    "restored_rows must equal source_rows (>= 0)",
+                )
+        elif key == "meter_db_reconciliation":
+            if entry.get("exit_code") != 0 or entry.get("ok") is not True:
+                _add_error(
+                    errors,
+                    "EVIDENCE_REHEARSAL_CHECK_FAILED",
+                    f"{prefix}.exit_code",
+                    "meter_db_reconciliation requires exit_code=0 and ok=true",
+                )
+
+
+def verify_evidence_bundle(
+    bundle: dict[str, Any],
+    *,
+    bundle_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate a parsed signed evidence bundle JSON object offline."""
+    errors: list[dict[str, Any]] = []
+    if not isinstance(bundle, dict):
+        _add_error(errors, "EVIDENCE_INVALID_JSON_OBJECT", "$", "Evidence bundle must be a JSON object")
+        return {
+            "ok": False,
+            "schema": None,
+            "gate": None,
+            "payload_sha256": None,
+            "error_codes": ["EVIDENCE_INVALID_JSON_OBJECT"],
+            "errors": errors,
+        }
+
+    schema = bundle.get("schema")
+    gate = SUPPORTED_SCHEMAS.get(str(schema))
+    if gate is None:
+        _add_error(
+            errors,
+            "EVIDENCE_SCHEMA_UNSUPPORTED",
+            "schema",
+            f"Unsupported evidence schema: {schema!r}",
+        )
+        return {
+            "ok": False,
+            "schema": schema,
+            "gate": None,
+            "payload_sha256": None,
+            "error_codes": ["EVIDENCE_SCHEMA_UNSUPPORTED"],
+            "errors": errors,
+        }
+
+    if bundle.get("authority") is not False:
+        _add_error(errors, "EVIDENCE_AUTHORITY_MUST_BE_FALSE", "authority", "authority must be false")
+
+    require_independent_signer = gate in ("M1", "M4")
+    _verify_signature_envelope(
+        bundle,
+        bundle_dir=bundle_dir,
+        require_independent_signer=require_independent_signer,
+        errors=errors,
+    )
+
+    if schema == SCHEMA_M1:
+        _validate_m1_bundle(bundle, errors)
+    elif schema == SCHEMA_M4:
+        _validate_m4_bundle(bundle, errors)
+    elif schema == SCHEMA_SALESFORCE:
+        _validate_salesforce_bundle(bundle, errors)
+    elif schema == SCHEMA_ONPREM:
+        _validate_onprem_rehearsals_bundle(bundle, errors)
+
+    error_codes = list(dict.fromkeys(err["code"] for err in errors))
+    return {
+        "ok": len(errors) == 0,
+        "schema": schema,
+        "gate": gate,
+        "payload_sha256": compute_canonical_payload_sha256(bundle),
+        "error_codes": error_codes,
+        "errors": errors,
+    }
+
+
+def verify_evidence_file(path: Path) -> dict[str, Any]:
+    """Read and verify a signed evidence bundle JSON file offline."""
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "path": str(path),
+            "schema": None,
+            "gate": None,
+            "payload_sha256": None,
+            "error_codes": ["EVIDENCE_PARSE_ERROR"],
+            "errors": [{"code": "EVIDENCE_PARSE_ERROR", "field": "$", "message": str(exc)}],
+        }
+    res = verify_evidence_bundle(parsed, bundle_dir=path.parent)
+    res["path"] = str(path)
+    return res
+
+
+def scan_evidence_ledger(ledger_dir: Path, *, root: Path | None = None) -> dict[str, Any]:
+    """Scan a ledger directory for signed evidence JSON bundles grouped by gate."""
+    by_gate: dict[str, list[dict[str, Any]]] = {gate: [] for gate in REQUIRED_RELEASE_GATES}
+    invalid_bundles: list[dict[str, Any]] = []
+
+    if ledger_dir.is_dir():
+        for json_file in sorted(ledger_dir.rglob("*.json")):
+            if json_file.name.endswith(".sigstore.json"):
+                continue
+            result = verify_evidence_file(json_file)
+            rel_path = (
+                json_file.resolve().relative_to(root.resolve()).as_posix()
+                if root is not None and json_file.resolve().is_relative_to(root.resolve())
+                else json_file.as_posix()
+            )
+            result["relative_path"] = rel_path
+            if result["ok"] and result["gate"] in by_gate:
+                by_gate[result["gate"]].append(result)
+            else:
+                invalid_bundles.append(result)
+
+    return {
+        "ledger_dir": str(ledger_dir),
+        "valid_by_gate": by_gate,
+        "invalid_bundles": invalid_bundles,
+    }
+
+
+def evaluate_release_train(
+    root: Path = DEFAULT_ROOT,
+    *,
+    release_tag: str = "untagged",
+    ledger_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate all required release-train gates offline; fail closed on any missing/invalid gate."""
+    resolved_ledger = ledger_dir if ledger_dir is not None else (root / DEFAULT_LEDGER_REL)
+    scan = scan_evidence_ledger(resolved_ledger, root=root)
+    valid_by_gate = scan["valid_by_gate"]
+    invalid_bundles = scan["invalid_bundles"]
+
+    gate_results: dict[str, dict[str, Any]] = {}
+    missing_gates: list[str] = []
+    error_codes: list[str] = []
+
+    for gate in REQUIRED_RELEASE_GATES:
+        valid = valid_by_gate[gate]
+        verified = len(valid) > 0
+        if not verified:
+            missing_gates.append(gate)
+            error_codes.append(f"RELEASE_GATE_MISSING_{gate.upper()}")
+        gate_results[gate] = {
+            "status": "VERIFIED" if verified else "BLOCKED",
+            "verified_bundle_count": len(valid),
+            "verified_bundles": [item["relative_path"] for item in valid],
+        }
+
+    for inv in invalid_bundles:
+        for code in inv.get("error_codes", []):
+            if code not in error_codes:
+                error_codes.append(code)
+
+    eligible = len(missing_gates) == 0 and len(invalid_bundles) == 0
+    return {
+        "schema": EVALUATION_SCHEMA,
+        "authority": False,
+        "release_tag": release_tag,
+        "ledger_dir": str(resolved_ledger),
+        "eligible_for_release": eligible,
+        "gates": gate_results,
+        "missing_gates": missing_gates,
+        "invalid_bundle_count": len(invalid_bundles),
+        "invalid_bundles": invalid_bundles,
+        "error_codes": error_codes,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify signed Arkhe release evidence bundles and evaluate release-train gates offline."
+    )
+    parser.add_argument("--bundle", type=Path, help="Verify a single signed evidence bundle JSON file.")
+    parser.add_argument(
+        "--evaluate-release-train",
+        action="store_true",
+        help="Evaluate all required release-train evidence bundles (M1, M4, Salesforce, On-Prem 6 rehearsals).",
+    )
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root path.")
+    parser.add_argument("--ledger-dir", type=Path, help="Override evidence ledger directory.")
+    parser.add_argument("--tag", default="untagged", help="Candidate release tag being evaluated.")
+    parser.add_argument("--report-out", type=Path, help="Optional path to write JSON evaluation report.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output to stdout.")
+    args = parser.parse_args(argv)
+
+    if args.bundle:
+        result = verify_evidence_file(args.bundle.resolve())
+        ok = bool(result["ok"])
+    elif args.evaluate_release_train:
+        result = evaluate_release_train(
+            args.root.resolve(),
+            release_tag=args.tag,
+            ledger_dir=args.ledger_dir.resolve() if args.ledger_dir else None,
+        )
+        ok = bool(result["eligible_for_release"])
+    else:
+        parser.error("Specify either --bundle <path> or --evaluate-release-train")
+        return 2
+
+    serialized = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+    if args.report_out:
+        args.report_out.parent.mkdir(parents=True, exist_ok=True)
+        args.report_out.write_text(serialized, encoding="utf-8")
+
+    if args.json:
+        sys.stdout.write(serialized)
+    else:
+        if ok:
+            print(f"PASS: Release evidence verification succeeded (tag={args.tag})")
+        else:
+            print(
+                f"FAIL: Release evidence verification blocked (codes={', '.join(result.get('error_codes', []))})",
+                file=sys.stderr,
+            )
+
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

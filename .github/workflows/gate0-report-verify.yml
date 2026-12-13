@@ -7,16 +7,23 @@ on:
       - "docs/RELEASE-GATE-CLOSEOUT.md"
       - "docs/mercado/design-partners.md"
       - "config/release-gates.json"
+      - "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
       - "packaging/core/scripts/verify_gate0_report.py"
+      - "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
       - "packaging/core/crates/arkhe-platform/src/lib.rs"
       - "packaging/core/crates/arkhe-platform/src/billing.rs"
+      - "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
       - "scripts/check_gate0_report.py"
       - "scripts/check_release_gates.py"
+      - "scripts/verify_release_evidence.py"
       - "scripts/tests/test_gate0_report_verify.py"
       - "scripts/tests/test_check_gate0_report.py"
       - "scripts/tests/test_release_gates.py"
+      - ".github/workflows/arkhe-verify-release.yml"
       - ".github/workflows/gate0-report-verify.yml"
       - ".github/workflows/salesforce-crm-bridge.yml"
+      - ".github/workflows/windows-msi.yml"
+      - ".github/workflows/windows-release.yml"
   push:
     branches:
       - "main"
@@ -26,17 +33,30 @@ on:
       - "docs/RELEASE-GATE-CLOSEOUT.md"
       - "docs/mercado/design-partners.md"
       - "config/release-gates.json"
+      - "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
       - "packaging/core/scripts/verify_gate0_report.py"
+      - "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
       - "packaging/core/crates/arkhe-platform/src/lib.rs"
       - "packaging/core/crates/arkhe-platform/src/billing.rs"
+      - "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
       - "scripts/check_gate0_report.py"
       - "scripts/check_release_gates.py"
+      - "scripts/verify_release_evidence.py"
       - "scripts/tests/test_gate0_report_verify.py"
       - "scripts/tests/test_check_gate0_report.py"
       - "scripts/tests/test_release_gates.py"
+      - ".github/workflows/arkhe-verify-release.yml"
       - ".github/workflows/gate0-report-verify.yml"
       - ".github/workflows/salesforce-crm-bridge.yml"
+      - ".github/workflows/windows-msi.yml"
+      - ".github/workflows/windows-release.yml"
   workflow_dispatch:
+    inputs:
+      report_path:
+        description: "Path to a submitted third-party GATE0-REPORT-*.md file"
+        required: false
+        type: string
+  workflow_call:
     inputs:
       report_path:
         description: "Path to a submitted third-party GATE0-REPORT-*.md file"
@@ -55,16 +75,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Run consolidated Gate 0 and release gate governance unit tests
         run: |
           python -m unittest discover -s scripts/tests -p "test_*gate0*.py" -v
           python -m unittest discover -s scripts/tests -p "test_release_gates.py" -v
+          python -m unittest discover -s scripts/tests -p "test_verify_release_evidence.py" -v
       - name: Verify release gate manifest and docs/STATUS.md drift
         run: python scripts/check_release_gates.py --check
       - name: Validate submitted third-party Gate 0 reports

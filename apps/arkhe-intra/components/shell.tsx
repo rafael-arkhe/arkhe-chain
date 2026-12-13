@@ -18,6 +18,7 @@ import {
   X,
   KeyRound,
   PanelsTopLeft,
+  ReceiptText,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls } from '@arkhe/design-system';
 import { api } from '@/lib/client';
@@ -29,21 +30,22 @@ const sections = [
   {
     label: 'Trabalho',
     links: [
-      ['/', 'Governança', LayoutDashboard],
-      ['/juridico', 'Jurídico & Compliance', Scale],
-      ['/documentos', 'Documentos', FileText],
-      ['/verificar', 'Verificação offline', ScanLine],
-      ['/auditoria', 'Trilha de auditoria', Fingerprint],
-      ['/assistente', 'Inteligência local', Sparkles],
-      ['/credenciais', 'Identidade & credenciais', KeyRound],
+      ['/', 'Governança', LayoutDashboard, false],
+      ['/juridico', 'Jurídico & Compliance', Scale, false],
+      ['/documentos', 'Documentos', FileText, false],
+      ['/verificar', 'Verificação offline', ScanLine, false],
+      ['/faturamento', 'Faturamento', ReceiptText, true],
+      ['/auditoria', 'Trilha de auditoria', Fingerprint, false],
+      ['/assistente', 'Inteligência local', Sparkles, false],
+      ['/credenciais', 'Identidade & credenciais', KeyRound, false],
     ],
   },
   {
     label: 'Evolução',
     links: [
-      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft],
-      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
+      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles, false],
+      ['/bancada', 'Bancada Arkhe', PanelsTopLeft, false],
+      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint, false],
     ],
   },
 ] as const;
@@ -239,22 +241,24 @@ export function Shell({ children }: { children: React.ReactNode }) {
               <div className="nav-group" key={section.label}>
                 <p className="nav-section">{section.label}</p>
                 <div className="nav-links">
-                  {section.links.map(([href, label, Icon]) => {
-                    const active = href === '/' ? pathname === '/' : pathname.startsWith(href);
-                    return (
-                      <Link
-                        key={href}
-                        href={href}
-                        onClick={() => setMenuOpen(false)}
-                        aria-current={active ? 'page' : undefined}
-                        className={active ? 'active' : ''}
-                      >
-                        <Icon size={19} />
-                        <span>{label}</span>
-                        <ChevronRight size={13} className="nav-chevron" />
-                      </Link>
-                    );
-                  })}
+                  {section.links
+                    .filter(([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner')
+                    .map(([href, label, Icon]) => {
+                      const active = href === '/' ? pathname === '/' : pathname.startsWith(href);
+                      return (
+                        <Link
+                          key={href}
+                          href={href}
+                          onClick={() => setMenuOpen(false)}
+                          aria-current={active ? 'page' : undefined}
+                          className={active ? 'active' : ''}
+                        >
+                          <Icon size={19} />
+                          <span>{label}</span>
+                          <ChevronRight size={13} className="nav-chevron" />
+                        </Link>
+                      );
+                    })}
                 </div>
               </div>
             ))}

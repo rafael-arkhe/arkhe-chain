@@ -1,4 +1,4 @@
-use arkhe_agent::license_pco;
+use arkhe_verify_core::license_pco;
 #[path = "support/agi_test_gate.rs"]
 mod agi_test_gate;
 

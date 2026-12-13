@@ -34,20 +34,22 @@ jobs:
       ARKHE_BROWSER_NODE_MODULES: ${{ github.workspace }}/ops/local/e02-browser-tools/node_modules
       ARKHE_E02_EVIDENCE_DIR: ${{ github.workspace }}/docs/evidence/ci-e02
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
+          toolchain: "1.96.0"
           targets: wasm32-unknown-unknown
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: pnpm
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+          cache: ''
       - name: Install locked test tools and application dependencies
         run: |
           pnpm install --frozen-lockfile
@@ -62,7 +64,7 @@ jobs:
         run: python scripts/verify_e02_delivery.py
       - name: Upload logs, verdicts and screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e02-m3-m20-${{ github.run_id }}
           path: docs/evidence/ci-e02/

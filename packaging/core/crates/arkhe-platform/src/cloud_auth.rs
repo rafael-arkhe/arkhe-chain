@@ -91,6 +91,21 @@ impl KmsKeyRing {
         Ok(())
     }
 
+    /// Return the single active key version used to sign new tokens.
+    pub fn active_key(&self) -> anyhow::Result<&KmsKeyVersion> {
+        let mut active = self
+            .keys
+            .iter()
+            .filter(|k| k.status == KmsKeyStatus::Active);
+        let key = active
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("kms keyring has no active key version"))?;
+        if active.next().is_some() {
+            anyhow::bail!("kms keyring has multiple active key versions");
+        }
+        Ok(key)
+    }
+
     /// Return all key versions currently valid for verification at `now_unix`.
     pub fn verification_keys(&self, now_unix: i64) -> Vec<&KmsKeyVersion> {
         self.keys
@@ -113,7 +128,11 @@ impl KmsKeyRing {
 
     /// Verify an operator-signed [`CallerToken`] against any non-retired,
     /// non-expired key version in the ring.
-    pub fn verify_caller_token(&self, token: &CallerToken, now_unix: i64) -> anyhow::Result<String> {
+    pub fn verify_caller_token(
+        &self,
+        token: &CallerToken,
+        now_unix: i64,
+    ) -> anyhow::Result<String> {
         for key in self.verification_keys(now_unix) {
             let auth_key = CallerAuthKey {
                 schema: crate::CALLER_AUTH_KEY_SCHEMA.to_string(),
@@ -211,7 +230,11 @@ pub struct OidcClaims {
 
 /// Sign an EdDSA (Ed25519) OIDC JWT for testing or operator issuance.
 pub fn sign_oidc_jwt(kid: &str, claims: &OidcClaims, seed: [u8; 32]) -> anyhow::Result<String> {
-    if !valid_key(kid) || !valid_id(&claims.tenant) || !valid_id(&claims.seat) || !valid_key(&claims.jti) {
+    if !valid_key(kid)
+        || !valid_id(&claims.tenant)
+        || !valid_id(&claims.seat)
+        || !valid_key(&claims.jti)
+    {
         anyhow::bail!("oidc jwt fields out of range");
     }
     let header = JwtHeader {
@@ -262,7 +285,11 @@ pub fn verify_oidc_jwt(
     if claims.iss != config.issuer || claims.aud != config.audience {
         anyhow::bail!("jwt issuer or audience mismatch");
     }
-    if !valid_id(&claims.tenant) || !valid_id(&claims.seat) || !valid_key(&claims.jti) || claims.sub.is_empty() {
+    if !valid_id(&claims.tenant)
+        || !valid_id(&claims.seat)
+        || !valid_key(&claims.jti)
+        || claims.sub.is_empty()
+    {
         anyhow::bail!("jwt claims out of range");
     }
     let skew = config.clock_skew_seconds;
@@ -362,7 +389,8 @@ impl TenantRateLimiter {
         });
         if now_ms > bucket.last_refill_ms {
             let elapsed_secs = (now_ms - bucket.last_refill_ms) as f64 / 1000.0;
-            bucket.tokens = (bucket.tokens + elapsed_secs * self.refill_per_second).min(self.capacity);
+            bucket.tokens =
+                (bucket.tokens + elapsed_secs * self.refill_per_second).min(self.capacity);
             bucket.last_refill_ms = now_ms;
         }
         if bucket.tokens >= 1.0 {
@@ -500,7 +528,8 @@ mod tests {
         let seed_v1 = [0x11u8; 32];
         let seed_v2 = [0x22u8; 32];
         let seed_v0 = [0x01u8; 32];
-        let pub_hex = |s: [u8; 32]| hex::encode(SigningKey::from_bytes(&s).verifying_key().to_bytes());
+        let pub_hex =
+            |s: [u8; 32]| hex::encode(SigningKey::from_bytes(&s).verifying_key().to_bytes());
         let ring = KmsKeyRing {
             schema: KMS_KEYRING_SCHEMA.into(),
             custody_scope: "operator-auth-only".into(),
@@ -538,13 +567,25 @@ mod tests {
         assert!(!ring.needs_rotation(1_700_000_100));
         assert!(ring.needs_rotation(1_720_000_000));
 
-        let t0 = crate::sign_caller_token("lab", "svc", 1_700_000_000, 1_700_003_600, "n0", seed_v0).unwrap();
-        let t1 = crate::sign_caller_token("lab", "svc", 1_700_000_000, 1_700_003_600, "n1", seed_v1).unwrap();
-        let t2 = crate::sign_caller_token("lab", "svc", 1_700_000_000, 1_700_003_600, "n2", seed_v2).unwrap();
+        let t0 =
+            crate::sign_caller_token("lab", "svc", 1_700_000_000, 1_700_003_600, "n0", seed_v0)
+                .unwrap();
+        let t1 =
+            crate::sign_caller_token("lab", "svc", 1_700_000_000, 1_700_003_600, "n1", seed_v1)
+                .unwrap();
+        let t2 =
+            crate::sign_caller_token("lab", "svc", 1_700_000_000, 1_700_003_600, "n2", seed_v2)
+                .unwrap();
 
         assert!(ring.verify_caller_token(&t0, 1_700_000_100).is_err());
-        assert_eq!(ring.verify_caller_token(&t1, 1_700_000_100).unwrap(), "k-v1");
-        assert_eq!(ring.verify_caller_token(&t2, 1_700_000_100).unwrap(), "k-v2");
+        assert_eq!(
+            ring.verify_caller_token(&t1, 1_700_000_100).unwrap(),
+            "k-v1"
+        );
+        assert_eq!(
+            ring.verify_caller_token(&t2, 1_700_000_100).unwrap(),
+            "k-v2"
+        );
     }
 
     #[test]

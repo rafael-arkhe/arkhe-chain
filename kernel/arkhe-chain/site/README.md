@@ -45,4 +45,4 @@ Workflow: [`.github/workflows/pages.yml`](../.github/workflows/pages.yml).
 
 ## Copy and claims
 
-Site copy is en-US and matches the crate README / gate record. It does **not** claim homologation; A3/A4 remain PENDING.
+Site copy is pt-BR (via `@arkhe/i18n-pt-br`) and matches the crate README / gate record. It does **not** claim homologation; A3/A4 remain PENDING.

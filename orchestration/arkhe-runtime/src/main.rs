@@ -1,25 +1,29 @@
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
-use arkhe_kernel::ContainmentGate;
+use arkhe_kernel::{
+    AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker, kill_switch_model::EStopState,
+};
 use arkhe_runtime::{
-    ap2_role_connector::build_ap2_role_router_from_env,
+    Runtime,
+    ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
     control_plane::{
-        self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
-        PgBrokerDispatchEnqueue,
+        self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
+        load_trust_store_from_json,
     },
-    exec_dispatch::ExecAdapterCapabilityExecutor,
+    exec_dispatch::{
+        ExecAdapterCapabilityExecutor, FencedBrokerDispatchExecutor, RoutedCapabilityExecutor,
+    },
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
-    policy::load_runtime_policy_from_env,
-    server::{build_router, LiveDispatchPipeline, LiveState},
+    policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
+    server::{LiveDispatchPipeline, LiveState, build_router},
     telemetry::init_json_logging,
-    Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
 use arkhe_wormgraph::{
     absence::audit_and_record, postgres::PgWormGraph, retention::RetentionPolicy,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{env, sync::Arc};
 
 /// `audit-expectation <spec.json> [from_window]`: one audit pass. Prints the
@@ -58,6 +62,18 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
         })
     );
     Ok(())
+}
+
+fn env_flag_true(name: &str) -> bool {
+    env::var(name)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 #[tokio::main]
@@ -104,6 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (policy_resolver, policy) =
         load_runtime_policy_from_env().map_err(std::io::Error::other)?;
+    let capability_gate = load_capability_gate_from_env().map_err(std::io::Error::other)?;
     let tenant_id = env::var("ARKHE_TENANT_ID")?;
     let db_url = env::var("DATABASE_URL")?;
     let store = Arc::new(
@@ -135,7 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             trust_store,
             min_policy_version,
             evidence: store.clone(),
-            queue: dispatch_queue,
+            queue: dispatch_queue.clone(),
         },
         token: token.clone(),
         actor: actor.clone(),
@@ -154,22 +171,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(std::io::Error::other)?,
     );
-    let dispatch_executor = Arc::new(ExecAdapterCapabilityExecutor::default_with_store(
-        store.clone(),
-    ));
+    let dispatch_executor = Arc::new(
+        ExecAdapterCapabilityExecutor::from_env_with_store(store.clone())
+            .map_err(std::io::Error::other)?,
+    );
     let dispatch_pipeline = Arc::new(LiveDispatchPipeline {
         journal: dispatch_journal,
         executor: dispatch_executor,
     });
     let cognition_bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let formal_verifier = ConstitutionalLeanVerifier::from_env();
+    let telemetry_verifying_key = match env::var("ARKHE_TELEMETRY_VERIFYING_KEY_HEX") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let bytes = hex::decode(raw.trim()).map_err(std::io::Error::other)?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "ARKHE_TELEMETRY_VERIFYING_KEY_HEX must be 32 bytes")?;
+            Some(
+                ed25519_dalek::VerifyingKey::from_bytes(&arr)
+                    .map_err(|e| format!("invalid ARKHE_TELEMETRY_VERIFYING_KEY_HEX: {e}"))?,
+            )
+        }
+        _ => None,
+    };
 
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
+    let capability_checker = Arc::new(UnixSocketCapabilityChecker::from_env());
     let state = Arc::new(LiveState {
         runtime: Runtime {
-            gate: ContainmentGate::new(policy_resolver),
+            gate: ContainmentGate::with_capability_gate(
+                policy_resolver,
+                capability_gate,
+                EStopState::Nominal,
+            )
+            .with_agi_gate_binding(AgiGateBinding::from_env_strict())
+            .with_capability_checker(capability_checker),
         },
         store,
         policy,
@@ -179,18 +217,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
+        telemetry_verifying_key,
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
     });
     let app = build_router(state).merge(control_plane_routes);
 
-    let app = match build_ap2_role_router_from_env(&api_token_for_mount)
+    let ap2_required = is_ap2_required_from_env();
+    let app = match build_required_ap2_role_router_from_env(&api_token_for_mount, ap2_required)
         .map_err(std::io::Error::other)?
     {
         Some((role_url, ap2_router)) => {
             tracing::info!(upstream = %role_url, "Mounted /v1/ap2/* role connector proxy");
             app.merge(ap2_router)
         }
-        None => app,
+        None => {
+            tracing::warn!(
+                "ARKHE_AP2_POLICY=disabled: /v1/ap2/* routes explicitly disabled by operator"
+            );
+            app
+        }
     };
 
     #[cfg(feature = "sqlite-activation")]

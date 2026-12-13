@@ -55,6 +55,7 @@
     "integration/arkhe-federation-proto",
     "integrations/arkhe-python-runtime/bridge",
     "apps/arkhe-ask",
+    "apps/arkhe-custody",
     "formal/arkhe-tla-trace",
     "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
     "p2p/services/hyperspace-node"
@@ -355,13 +356,6 @@
       "id": "p2p",
       "path": "p2p",
       "layer": "p2p",
-      "status": "active",
-      "authority": false
-    },
-    {
-      "id": "os",
-      "path": "os",
-      "layer": "os",
       "status": "active",
       "authority": false
     }

@@ -1,0 +1,109 @@
+name: release-train-gate
+
+# Central fail-closed release-gate aggregator.
+# Blocks release publication whenever any technical, signing, Salesforce sandbox,
+# M1 third-party audit, M4 commercial payment, or 6 on-prem operational rehearsal
+# evidence bundle is missing or fails cryptographic/schema verification.
+on:
+  push:
+    tags:
+      - "v*"
+      - "arkhe-verify-v*"
+      - "intra-v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Candidate release tag to evaluate (e.g. v0.2.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+      signing_provider:
+        description: "Hardware-backed Windows signing provider"
+        type: choice
+        options: [azure-trusted-signing, digicert-keylocker]
+        default: azure-trusted-signing
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-train-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate0-report-verify:
+    name: gate0-and-manifest-governance
+    uses: ./.github/workflows/gate0-report-verify.yml
+
+  salesforce-crm-bridge:
+    name: salesforce-live-sandbox-gate
+    uses: ./.github/workflows/salesforce-crm-bridge.yml
+    with:
+      release_train: true
+    secrets: inherit
+
+  windows-release:
+    name: windows-signed-release-and-cosign
+    uses: ./.github/workflows/windows-release.yml
+    with:
+      version: ${{ inputs.release_tag || github.ref_name }}
+      signing_provider: ${{ inputs.signing_provider || 'azure-trusted-signing' }}
+      publish_release: false
+    secrets: inherit
+
+  evidence-ledger-gate:
+    name: cryptographic-evidence-ledger-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify zero drift on config/release-gates.json and docs/STATUS.md
+        run: python scripts/check_release_gates.py --check
+      - name: Evaluate signed release evidence ledger (M1, M4, Salesforce, 6 On-Prem rehearsals)
+        env:
+          CANDIDATE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          python scripts/verify_release_evidence.py \
+            --evaluate-release-train \
+            --tag "$CANDIDATE_TAG" \
+            --json \
+            --report-out release-train-gate-report.json
+      - name: Upload machine-readable release-train gate report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-train-gate-report-${{ github.run_attempt }}
+          path: release-train-gate-report.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  release-train-verdict:
+    name: release-train-promotion-verdict
+    needs:
+      - gate0-report-verify
+      - salesforce-crm-bridge
+      - windows-release
+      - evidence-ledger-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Emit verified release-train promotion summary
+        env:
+          CANDIDATE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          echo "PASS: All release-train technical, signing, Salesforce sandbox, and external evidence gates verified for ${CANDIDATE_TAG}."
+          {
+            echo "### Release Train Gate Verdict: PASS"
+            echo ""
+            echo "- Candidate tag: \`${CANDIDATE_TAG}\`"
+            echo "- Gate 0 & manifest governance: **PASS**"
+            echo "- Salesforce live sandbox & Cosign attestation: **PASS**"
+            echo "- Windows Authenticode & Cosign OIDC release: **PASS**"
+            echo "- Cryptographic evidence ledger (M1, M4, Salesforce, 6 On-Prem rehearsals): **PASS**"
+          } >> "$GITHUB_STEP_SUMMARY"

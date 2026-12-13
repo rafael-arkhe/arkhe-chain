@@ -314,7 +314,7 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
             }
         } else {
             sqlx::query(
-                "INSERT INTO broker_dispatches(tenant_id, requested_by, operation_id)
+                "INSERT INTO broker_daemon_dispatches(tenant_id, requested_by, operation_id)
                  VALUES ($1, $2, $3)
                  ON CONFLICT DO NOTHING",
             )
@@ -323,11 +323,11 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
             .bind(job.operation_id.0.as_slice())
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("broker_dispatches insert failed: {e}"))?;
+            .map_err(|e| format!("broker_daemon_dispatches insert failed: {e}"))?;
         }
 
         let row = sqlx::query(
-            "SELECT state, fence FROM broker_dispatches
+            "SELECT state, fence FROM broker_daemon_dispatches
              WHERE requested_by = $1 AND operation_id = $2",
         )
         .bind(&job.requested_by)
@@ -368,7 +368,7 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
             .await
             .map_err(|e| e.to_string())?;
         let row = sqlx::query(
-            "SELECT state, attempts, fence, result FROM broker_dispatches
+            "SELECT state, attempts, fence, result FROM broker_daemon_dispatches
              WHERE requested_by = $1 AND operation_id = $2",
         )
         .bind(requested_by)
@@ -524,7 +524,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
                 "missing host-signed telemetry attestation for Lean 4 formal gate".into(),
             )
         })?;
-        let agi_metrics = attestation.payload.to_authorization_metrics();
+        let _agi_metrics = attestation.payload.to_authorization_metrics();
         let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
         let gate = ContainmentGate::with_capability_gate(
             resolver,
@@ -537,8 +537,6 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         );
-        let agi_metrics =
-            arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&req.worker_record);
         let authorization_ref = match gate
             .authorize_routed_admitted(
                 &req.intent,

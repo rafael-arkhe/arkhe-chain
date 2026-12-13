@@ -44,6 +44,22 @@ pub(crate) fn verify_witness_log_signatures(
     witness: &RekorInclusionWitness,
 ) -> Result<(), ChainError> {
     let root = pinned_trusted_root()?;
+    verify_witness_log_signatures_with_trusted_root(witness, root)
+}
+
+pub(crate) fn verify_witness_log_signatures_with_root(
+    witness: &RekorInclusionWitness,
+    trusted_root_json: &str,
+) -> Result<(), ChainError> {
+    let root = TrustedRoot::from_json(trusted_root_json)
+        .map_err(|_| ChainError::ExternalAnchorRekor("trust-root"))?;
+    verify_witness_log_signatures_with_trusted_root(witness, &root)
+}
+
+fn verify_witness_log_signatures_with_trusted_root(
+    witness: &RekorInclusionWitness,
+    root: &TrustedRoot,
+) -> Result<(), ChainError> {
     if checkpoint_envelope_has_signature(&witness.checkpoint_envelope) {
         let inclusion_proof = inclusion_proof_for_witness(witness)?;
         verify_checkpoint_signature(&witness.checkpoint_envelope, &inclusion_proof, root)?;
@@ -52,6 +68,19 @@ pub(crate) fn verify_witness_log_signatures(
         verify_set_signature(witness, set_b64, root)?;
     }
     Ok(())
+}
+
+/// Strictly verifies live Rekor log signatures against the pinned Sigstore trusted root.
+/// Unlike [`verify_witness_log_signatures`], synthetic unsigned witnesses are rejected.
+pub(crate) fn verify_live_witness_log_signatures(
+    witness: &RekorInclusionWitness,
+) -> Result<(), ChainError> {
+    let has_checkpoint_sig = checkpoint_envelope_has_signature(&witness.checkpoint_envelope);
+    let has_set_sig = witness.signed_entry_timestamp.is_some();
+    if !has_checkpoint_sig && !has_set_sig {
+        return Err(ChainError::ExternalAnchorRekor("missing-log-signature"));
+    }
+    verify_witness_log_signatures(witness)
 }
 
 fn rekor_set_canonical_bytes(

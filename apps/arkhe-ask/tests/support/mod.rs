@@ -1,7 +1,8 @@
 use arkhe_ask::events::PgProofJournal;
 pub async fn fixture() -> (PgProofJournal, sqlx::PgPool, String) {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let admin_url = std::env::var("ARKHE_ASK_ADMIN_DATABASE_URL").unwrap_or_else(|_| url.clone());
+    let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
     sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
         .execute(&admin)
         .await
@@ -16,6 +17,32 @@ pub async fn fixture() -> (PgProofJournal, sqlx::PgPool, String) {
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {schema}._sqlx_migrations(version BIGINT PRIMARY KEY,description TEXT NOT NULL,installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),success BOOLEAN NOT NULL,checksum BYTEA NOT NULL,execution_time BIGINT NOT NULL)")))
         .execute(&admin).await.unwrap();
     let path = format!("SET search_path TO {schema}, public");
+    let admin_path = path.clone();
+    let admin_scoped = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let admin_path = admin_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(admin_path))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&admin_url)
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations")
+        .run(&admin_scoped)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay"
+    )))
+    .execute(&admin_scoped)
+    .await
+    .unwrap();
+    admin_scoped.close().await;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(4)
         .after_connect(move |conn, _| {

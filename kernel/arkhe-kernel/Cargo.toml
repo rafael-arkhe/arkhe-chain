@@ -29,13 +29,13 @@ std = []
 baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite", "dep:ed25519-dalek", "dep:hex"]
+test-unbound-agi = []
 
 [dev-dependencies]
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"
 ed25519-dalek.workspace = true
-arkhe-agent = { path = "../../cognition/arkhe-agent" }
 async-trait.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
