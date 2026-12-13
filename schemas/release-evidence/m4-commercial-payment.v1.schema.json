@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/m4-commercial-payment.v1.schema.json",
+  "title": "Arkhe M4 / Gate 1 Commercial Payment Evidence Bundle (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "gate",
+    "invoice_id",
+    "invoice_status",
+    "collects_payment",
+    "payer_organization",
+    "payment_reference",
+    "settlement_adapter",
+    "settled_at_utc",
+    "production_receipt_id",
+    "production_receipt_overall",
+    "trust_root_purpose",
+    "reconcile_ok",
+    "witness",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-m4-payment/v1"
+    },
+    "authority": {
+      "const": false
+    },
+    "gate": {
+      "const": "M4"
+    },
+    "invoice_id": {
+      "type": "string",
+      "minLength": 3
+    },
+    "invoice_status": {
+      "const": "issued"
+    },
+    "collects_payment": {
+      "const": true
+    },
+    "payer_organization": {
+      "type": "string",
+      "minLength": 2
+    },
+    "payment_reference": {
+      "type": "string",
+      "minLength": 4
+    },
+    "settlement_adapter": {
+      "type": "string",
+      "minLength": 2
+    },
+    "settled_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "production_receipt_id": {
+      "type": "string",
+      "minLength": 4
+    },
+    "production_receipt_overall": {
+      "const": "PASS"
+    },
+    "trust_root_purpose": {
+      "type": "string",
+      "minLength": 3
+    },
+    "reconcile_ok": {
+      "const": true
+    },
+    "witness": {
+      "type": "string",
+      "minLength": 2
+    },
+    "signature": {
+      "$ref": "./signature-envelope.v1.schema.json"
+    }
+  }
+}

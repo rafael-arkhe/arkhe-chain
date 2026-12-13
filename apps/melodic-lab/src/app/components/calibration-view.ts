@@ -13,7 +13,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <mat-icon class="text-purple-400 text-lg">science</mat-icon>
+            <mat-icon class="text-purple-400 text-lg" svgIcon="science"></mat-icon>
             Bancada de Calibração Conformal (<code class="text-purple-300 font-mono text-sm">calibrate_threshold</code>)
           </h2>
           <p class="text-xs text-slate-400">
@@ -31,7 +31,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <!-- Conformal Prediction Theory Explanation -->
       <div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 text-xs text-slate-300 space-y-2">
         <div class="flex items-center space-x-2 font-bold text-white">
-          <mat-icon class="text-purple-400 text-base">balance</mat-icon>
+          <mat-icon class="text-purple-400 text-base" svgIcon="balance"></mat-icon>
           <span>Método Conformal de Negativos e Distribuição Nula Empírica</span>
         </div>
         <p class="leading-relaxed text-slate-400">
@@ -80,7 +80,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
             (click)="shuffleSeed()"
             class="w-full py-1.5 rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono flex items-center justify-center gap-1.5 transition"
           >
-            <mat-icon class="text-sm text-sky-400">shuffle</mat-icon>
+            <mat-icon class="text-sm text-sky-400" svgIcon="shuffle"></mat-icon>
             <span>Reembaralhar Negativos</span>
           </button>
         </div>
@@ -150,7 +150,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
             [style.left.%]="pipeline.similarityResult().normalizedScore * 100"
           >
             <span class="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 font-mono text-[10px] font-extrabold shadow-lg shadow-emerald-500/50 flex items-center gap-1">
-              <mat-icon class="text-xs">flag</mat-icon> Caso Ativo: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
+              <mat-icon class="text-xs" svgIcon="flag"></mat-icon> Caso Ativo: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
             </span>
             <div class="w-1 h-12 bg-emerald-400"></div>
           </div>

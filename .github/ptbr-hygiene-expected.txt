@@ -22,7 +22,6 @@ doc-lang:docs/evidence/2026-10-19T040502Z-runtime-first-trial/REPORT.md
 doc-lang:docs/evidence/2026-10-22-preview1536-preseal-final/REPORT.md
 doc-lang:docs/evidence/2026-10-22-preview1536-preseal/REPORT.md
 doc-lang:docs/evidence/2026-10-24-gravit-review/BENCHMARK.md
-html-lang:kernel/arkhe-chain/site/index.html
 html-lang:packaging/skills/claims-ledger-workspace/review-iteration-1.html
 html-lang:packaging/skills/claims-ledger-workspace/review-iteration-2.html
 html-lang:verification/interop/gravit-2026-10-26/upstream/hosted-docs.html

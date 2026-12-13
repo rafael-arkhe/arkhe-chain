@@ -13,7 +13,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <mat-icon class="text-amber-400 text-lg">audiotrack</mat-icon>
+            <mat-icon class="text-amber-400 text-lg" svgIcon="audiotrack"></mat-icon>
             Sintetizador Forense de Áudio e Comparação Auditiva
           </h2>
           <p class="text-xs text-slate-400">
@@ -31,9 +31,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
             class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 font-semibold transition disabled:opacity-50"
             [title]="'Reproduzir melodia do Alvo A (' + targetA().title + ' - ' + targetA().artist + ' · ' + targetA().bpm + ' BPM)'"
           >
-            <mat-icon class="text-base">
-              {{ audio.isPlaying() && audio.playingSide() === 'A' ? 'volume_up' : 'play_arrow' }}
-            </mat-icon>
+            <mat-icon class="text-base" [svgIcon]="audio.isPlaying() && audio.playingSide() === 'A' ? 'volume_up' : 'play_arrow'"></mat-icon>
             <span>Tocar A ({{ targetA().title }})</span>
           </button>
 
@@ -45,9 +43,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
             class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 font-semibold transition disabled:opacity-50"
             [title]="'Reproduzir melodia do Alvo B (' + targetB().title + ' - ' + targetB().artist + ' · ' + targetB().bpm + ' BPM)'"
           >
-            <mat-icon class="text-base">
-              {{ audio.isPlaying() && audio.playingSide() === 'B' ? 'volume_up' : 'play_arrow' }}
-            </mat-icon>
+            <mat-icon class="text-base" [svgIcon]="audio.isPlaying() && audio.playingSide() === 'B' ? 'volume_up' : 'play_arrow'"></mat-icon>
             <span>Tocar B ({{ targetB().title }})</span>
           </button>
 
@@ -59,9 +55,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
             class="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl border border-purple-500/40 bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 font-bold transition shadow-lg shadow-purple-500/10 disabled:opacity-50"
             [title]="'Reproduzir ambos em estéreo simultâneo (Esquerda: ' + targetA().artist + ', Direita: ' + targetB().artist + ')'"
           >
-            <mat-icon class="text-base">
-              {{ audio.isPlaying() && audio.playingSide() === 'both' ? 'graphic_eq' : 'compare_arrows' }}
-            </mat-icon>
+            <mat-icon class="text-base" [svgIcon]="audio.isPlaying() && audio.playingSide() === 'both' ? 'graphic_eq' : 'compare_arrows'"></mat-icon>
             <span>Tocar em Estéreo Duplo (E &times; D)</span>
           </button>
 
@@ -73,7 +67,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
             class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 font-semibold transition disabled:opacity-50"
             [title]="'Transpõe o Alvo A para a tonalidade do Alvo B para alinhamento auditivo direto sem deslocamento de escala'"
           >
-            <mat-icon class="text-base">tune</mat-icon>
+            <mat-icon class="text-base" svgIcon="tune"></mat-icon>
             <span>Ouvir na Mesma Tonalidade</span>
           </button>
 
@@ -84,7 +78,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               (click)="stop()"
               class="flex items-center space-x-1 px-3 py-2 rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition"
             >
-              <mat-icon class="text-base text-rose-400">stop</mat-icon>
+              <mat-icon class="text-base text-rose-400" svgIcon="stop"></mat-icon>
               <span>Parar</span>
             </button>
           }
@@ -162,11 +156,11 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <!-- Musical analysis tip -->
       <div class="flex flex-wrap items-center justify-between text-[11px] text-slate-400 bg-slate-950/50 p-2.5 rounded-xl border border-slate-800/60 font-mono gap-2">
         <span class="text-amber-300 flex items-center gap-1">
-          <mat-icon class="text-xs">info</mat-icon>
+          <mat-icon class="text-xs" svgIcon="info"></mat-icon>
           <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong> {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notas
         </span>
         <span class="text-rose-300 flex items-center gap-1">
-          <mat-icon class="text-xs">graphic_eq</mat-icon>
+          <mat-icon class="text-xs" svgIcon="graphic_eq"></mat-icon>
           <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong> {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notas
         </span>
         <span class="text-emerald-300">

@@ -8,30 +8,44 @@ use crate::certificates::{
     RevocationCheckInput, RevocationChecker, RevocationDecision,
 };
 use const_oid::db::rfc5280::{
-    ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
-    ID_KP_CLIENT_AUTH, ID_KP_OCSP_SIGNING,
+    ID_AD_OCSP, ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_CRL_DISTRIBUTION_POINTS,
+    ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE, ID_KP_CLIENT_AUTH, ID_KP_OCSP_SIGNING,
+    ID_PE_AUTHORITY_INFO_ACCESS,
 };
 use const_oid::db::rfc5912::{
     ECDSA_WITH_SHA_256, ECDSA_WITH_SHA_384, SHA_256_WITH_RSA_ENCRYPTION,
     SHA_384_WITH_RSA_ENCRYPTION, SHA_512_WITH_RSA_ENCRYPTION,
 };
 use const_oid::ObjectIdentifier;
+use der::asn1::OctetString;
 use der::{Decode, DecodePem, Encode};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use signature::Verifier;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use x509_cert::crl::CertificateList;
+use x509_cert::ext::pkix::name::{DistributionPointName, GeneralName};
 use x509_cert::ext::pkix::{
-    BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, KeyUsages,
+    AuthorityInfoAccessSyntax, BasicConstraints, CertificatePolicies, CrlDistributionPoints,
+    ExtendedKeyUsage, KeyUsage, KeyUsages,
 };
+use x509_cert::spki::AlgorithmIdentifierOwned;
 use x509_cert::time::Time;
 use x509_cert::Certificate;
-use x509_ocsp::{BasicOcspResponse, CertStatus, OcspResponse, OcspResponseStatus};
+use x509_ocsp::{
+    BasicOcspResponse, CertId, CertStatus, OcspRequest, OcspResponse, OcspResponseStatus,
+    Request as OcspSingleRequest, TbsRequest as OcspTbsRequest, Version as OcspVersion,
+};
 
 /// Default ICP-Brasil certificate policy OID prefix (`2.16.76.1.`, ITI/ICP-Brasil arc).
 pub const ICP_BRASIL_POLICY_OID_PREFIX: &str = "2.16.76.1.";
+
+/// Bundled ITI ICP-Brasil AC-Raiz root CA PEM bundle.
+pub const BUNDLED_ICP_BRASIL_ROOTS_PEM: &str = include_str!("../certs/icp-brasil-ac-raiz.pem");
+
+const MAX_PEM_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 
 /// `id-pkix-ocsp-basic` OID (`1.3.6.1.5.5.7.48.1.1`).
 const ID_PKIX_OCSP_BASIC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.1");
@@ -118,6 +132,48 @@ pub fn extract_validity_timestamps(cert: &Certificate) -> Result<(u64, u64), Cer
     Ok((valid_from, valid_until))
 }
 
+/// Parses one or more X.509 certificates from a PEM bundle (ignoring `#` comments
+/// and blank lines between PEM blocks). Fails closed on malformed blocks or empty bundles.
+pub fn parse_pem_certificates(input: &[u8]) -> Result<Vec<ParsedCertificate>, CertificateError> {
+    let text = std::str::from_utf8(input)
+        .map_err(|err| CertificateError::ParseError(format!("invalid PEM bundle UTF-8: {err}")))?;
+    let mut certs = Vec::new();
+    let mut current: Option<String> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            if current.is_some() {
+                return Err(CertificateError::ParseError(
+                    "nested BEGIN CERTIFICATE in PEM bundle".into(),
+                ));
+            }
+            let mut block = String::from(trimmed);
+            block.push('\n');
+            current = Some(block);
+        } else if trimmed == "-----END CERTIFICATE-----" {
+            let mut block = current.take().ok_or_else(|| {
+                CertificateError::ParseError(
+                    "unexpected END CERTIFICATE without BEGIN CERTIFICATE".into(),
+                )
+            })?;
+            block.push_str(trimmed);
+            block.push('\n');
+            certs.push(parse_certificate(block.as_bytes())?);
+        } else if let Some(block) = current.as_mut() {
+            block.push_str(trimmed);
+            block.push('\n');
+        }
+    }
+
+    if current.is_some() {
+        return Err(CertificateError::ParseError(
+            "unterminated CERTIFICATE block in PEM bundle".into(),
+        ));
+    }
+    Ok(certs)
+}
+
 /// Operator-pinned ICP-Brasil root and intermediate CA certificates.
 #[derive(Debug, Default, Clone)]
 pub struct TrustAnchorStore {
@@ -126,8 +182,83 @@ pub struct TrustAnchorStore {
 }
 
 impl TrustAnchorStore {
+    /// Creates an empty trust anchor store (intended for explicit programmatic pinning
+    /// and deterministic tests). For production ICP-Brasil validation, prefer
+    /// [`TrustAnchorStore::icp_brasil_default`] or
+    /// [`TrustAnchorStore::load_icp_brasil_or_override`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty trust anchor store.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Loads one or more self-signed root CA certificates from a PEM bundle.
+    /// Fails closed if the bundle contains zero valid root certificates.
+    pub fn from_pem_bundle(pem_bytes: &[u8]) -> Result<Self, CertificateError> {
+        let parsed = parse_pem_certificates(pem_bytes)?;
+        if parsed.is_empty() {
+            return Err(CertificateError::UntrustedChain(
+                "root CA PEM bundle contains no certificates".into(),
+            ));
+        }
+        let mut store = Self::empty();
+        for cert in parsed {
+            store.add_root_ca(&cert.der)?;
+        }
+        Ok(store)
+    }
+
+    /// Loads one or more self-signed root CA certificates from a PEM file on disk.
+    pub fn from_pem_file(path: &Path) -> Result<Self, CertificateError> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .map_err(|err| {
+                CertificateError::UntrustedChain(format!(
+                    "failed to open root CA bundle {}: {err}",
+                    path.display()
+                ))
+            })?
+            .take((MAX_PEM_BUNDLE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|err| {
+                CertificateError::UntrustedChain(format!(
+                    "failed to read root CA bundle {}: {err}",
+                    path.display()
+                ))
+            })?;
+        if bytes.len() > MAX_PEM_BUNDLE_BYTES {
+            return Err(CertificateError::UntrustedChain(format!(
+                "root CA bundle {} exceeds {} byte limit",
+                path.display(),
+                MAX_PEM_BUNDLE_BYTES
+            )));
+        }
+        Self::from_pem_bundle(&bytes)
+    }
+
+    /// Loads the bundled ITI ICP-Brasil AC-Raiz root CA certificates.
+    /// Fails closed if the bundled PEM file has not been populated.
+    pub fn icp_brasil_default() -> Result<Self, CertificateError> {
+        Self::from_pem_bundle(BUNDLED_ICP_BRASIL_ROOTS_PEM.as_bytes()).map_err(|err| {
+            CertificateError::UntrustedChain(format!(
+                "bundled ITI ICP-Brasil AC-Raiz roots unavailable ({err}); populate certs/icp-brasil-ac-raiz.pem via scripts/fetch-icp-brasil-roots.sh or pass an operator override path"
+            ))
+        })
+    }
+
+    /// Loads root CA trust anchors from an operator-supplied override PEM file if provided,
+    /// otherwise loads the bundled ITI ICP-Brasil AC-Raiz root CA certificates.
+    pub fn load_icp_brasil_or_override(
+        override_path: Option<&Path>,
+    ) -> Result<Self, CertificateError> {
+        match override_path {
+            Some(path) => Self::from_pem_file(path),
+            None => Self::icp_brasil_default(),
+        }
     }
 
     pub fn add_root_ca(&mut self, bytes: &[u8]) -> Result<&mut Self, CertificateError> {
@@ -152,6 +283,14 @@ impl TrustAnchorStore {
 
     pub fn is_empty(&self) -> bool {
         self.roots.is_empty()
+    }
+
+    pub fn root_count(&self) -> usize {
+        self.roots.len()
+    }
+
+    pub fn intermediate_count(&self) -> usize {
+        self.intermediates.len()
     }
 }
 
@@ -210,8 +349,9 @@ pub fn verify_certificate_for_registration(
         candidate_intermediates.push(parsed);
     }
 
-    // Verify full chain up to a pinned root CA and capture the immediate issuer DER for revocation.
-    let issuer = verify_chain_to_root(
+    // Verify full chain up to a pinned root CA and capture every (subject, issuer) link
+    // so revocation is checked for the leaf and every intermediate CA in the chain.
+    let chain_links = verify_chain_to_root(
         &leaf,
         &candidate_intermediates,
         &anchors.roots,
@@ -219,19 +359,25 @@ pub fn verify_certificate_for_registration(
         policy.max_chain_depth,
     )?;
 
-    // Verify revocation status via CRL or OCSP (fails closed).
-    let revocation_input = RevocationCheckInput {
-        certificate_sha256: cert_fp,
-        certificate_der: &leaf.der,
-        issuer_der: &issuer.der,
-        now,
-    };
-    let decision = revocation.check_revocation(&revocation_input)?;
-    if decision.revoked {
-        return Err(CertificateError::InactiveCertificate);
-    }
-    if decision.good_until <= now {
-        return Err(CertificateError::TrustNotChecked);
+    // Verify revocation status for leaf and every intermediate CA (fails closed)
+    // and compute the minimum `good_until` across the entire chain.
+    let mut min_good_until = u64::MAX;
+    for (subject, issuer) in chain_links {
+        let subject_fp = certificate_sha256(&subject.der);
+        let revocation_input = RevocationCheckInput {
+            certificate_sha256: subject_fp,
+            certificate_der: &subject.der,
+            issuer_der: &issuer.der,
+            now,
+        };
+        let decision = revocation.check_revocation(&revocation_input)?;
+        if decision.revoked {
+            return Err(CertificateError::InactiveCertificate);
+        }
+        if decision.good_until <= now {
+            return Err(CertificateError::TrustNotChecked);
+        }
+        min_good_until = min_good_until.min(decision.good_until);
     }
 
     Ok(Registration {
@@ -242,20 +388,21 @@ pub fn verify_certificate_for_registration(
         valid_from,
         valid_until,
         chain_checked: true,
-        revocation_good_until: Some(decision.good_until),
+        revocation_good_until: Some(min_good_until),
         revoked: false,
     })
 }
 
 fn verify_chain_to_root<'a>(
-    leaf: &ParsedCertificate,
+    leaf: &'a ParsedCertificate,
     intermediates: &'a [ParsedCertificate],
     roots: &'a [ParsedCertificate],
     now: u64,
     max_depth: usize,
-) -> Result<&'a ParsedCertificate, CertificateError> {
-    let mut current: &ParsedCertificate = leaf;
-    let mut immediate_issuer: Option<&'a ParsedCertificate> = None;
+) -> Result<Vec<(&'a ParsedCertificate, &'a ParsedCertificate)>, CertificateError> {
+    let mut current: &'a ParsedCertificate = leaf;
+    let mut links: Vec<(&'a ParsedCertificate, &'a ParsedCertificate)> = Vec::new();
+    let mut visited_ders: Vec<&'a [u8]> = vec![leaf.der.as_slice()];
     let mut intermediates_traversed: usize = 0;
 
     for depth in 0..=max_depth {
@@ -266,7 +413,8 @@ fn verify_chain_to_root<'a>(
             {
                 check_validity_at(&root.cert, now)?;
                 check_path_len(&root.cert, intermediates_traversed)?;
-                return Ok(immediate_issuer.unwrap_or(root));
+                links.push((current, root));
+                return Ok(links);
             }
         }
 
@@ -277,7 +425,7 @@ fn verify_chain_to_root<'a>(
         // Otherwise search intermediates for a valid issuer.
         let mut next_issuer: Option<&'a ParsedCertificate> = None;
         for inter in intermediates {
-            if inter.der == current.der {
+            if visited_ders.contains(&inter.der.as_slice()) {
                 continue;
             }
             if current.cert.tbs_certificate.issuer == inter.cert.tbs_certificate.subject
@@ -295,9 +443,8 @@ fn verify_chain_to_root<'a>(
                 "certificate does not chain to any pinned ICP-Brasil trust anchor".into(),
             ));
         };
-        if immediate_issuer.is_none() {
-            immediate_issuer = Some(issuer);
-        }
+        links.push((current, issuer));
+        visited_ders.push(issuer.der.as_slice());
         intermediates_traversed += 1;
         current = issuer;
     }
@@ -903,11 +1050,183 @@ fn cert_id_hashes_match(
     }
 }
 
-/// Live HTTP CRL fetcher (`x509` + `psp-http` features) with strict timeouts and
-/// fail-closed error handling.
+/// Extracts HTTP(S) CRL Distribution Point URLs from a certificate's
+/// `CRLDistributionPoints` (`2.5.29.31`) extension.
+pub fn extract_crl_distribution_points(
+    cert: &Certificate,
+) -> Result<Vec<String>, CertificateError> {
+    let Some(ext) = find_extension(cert, ID_CE_CRL_DISTRIBUTION_POINTS) else {
+        return Ok(Vec::new());
+    };
+    let cdp = CrlDistributionPoints::from_der(ext.extn_value.as_bytes()).map_err(|err| {
+        CertificateError::ParseError(format!("invalid CRLDistributionPoints extension: {err}"))
+    })?;
+    let mut urls = Vec::new();
+    for dp in &cdp.0 {
+        if let Some(DistributionPointName::FullName(names)) = &dp.distribution_point {
+            for name in names {
+                if let GeneralName::UniformResourceIdentifier(uri) = name {
+                    let s = uri.as_str().trim();
+                    if s.starts_with("http://") || s.starts_with("https://") {
+                        urls.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(urls)
+}
+
+/// Extracts HTTP(S) OCSP responder URLs from a certificate's
+/// `AuthorityInfoAccess` (`1.3.6.1.5.5.7.1.1`) extension (`id-ad-ocsp`).
+pub fn extract_ocsp_urls(cert: &Certificate) -> Result<Vec<String>, CertificateError> {
+    let Some(ext) = find_extension(cert, ID_PE_AUTHORITY_INFO_ACCESS) else {
+        return Ok(Vec::new());
+    };
+    let aia = AuthorityInfoAccessSyntax::from_der(ext.extn_value.as_bytes()).map_err(|err| {
+        CertificateError::ParseError(format!("invalid AuthorityInfoAccess extension: {err}"))
+    })?;
+    let mut urls = Vec::new();
+    for desc in &aia.0 {
+        if desc.access_method == ID_AD_OCSP {
+            if let GeneralName::UniformResourceIdentifier(uri) = &desc.access_location {
+                let s = uri.as_str().trim();
+                if s.starts_with("http://") || s.starts_with("https://") {
+                    urls.push(s.to_string());
+                }
+            }
+        }
+    }
+    Ok(urls)
+}
+
+/// Constructs a DER-encoded RFC 6960 `OCSPRequest` for `(leaf, issuer)` using SHA-256 `CertID`.
+pub fn build_ocsp_request_der(
+    leaf: &Certificate,
+    issuer: &Certificate,
+) -> Result<Vec<u8>, CertificateError> {
+    let issuer_name_der =
+        issuer.tbs_certificate.subject.to_der().map_err(|err| {
+            CertificateError::ParseError(format!("encode issuer subject DER: {err}"))
+        })?;
+    let issuer_key_bytes = issuer
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .raw_bytes();
+    let name_hash: [u8; 32] = Sha256::digest(&issuer_name_der).into();
+    let key_hash: [u8; 32] = Sha256::digest(issuer_key_bytes).into();
+
+    let cert_id = CertId {
+        hash_algorithm: AlgorithmIdentifierOwned {
+            oid: ID_SHA256,
+            parameters: None,
+        },
+        issuer_name_hash: OctetString::new(name_hash).map_err(|err| {
+            CertificateError::ParseError(format!("encode OCSP issuerNameHash: {err}"))
+        })?,
+        issuer_key_hash: OctetString::new(key_hash).map_err(|err| {
+            CertificateError::ParseError(format!("encode OCSP issuerKeyHash: {err}"))
+        })?,
+        serial_number: leaf.tbs_certificate.serial_number.clone(),
+    };
+
+    let req = OcspRequest {
+        tbs_request: OcspTbsRequest {
+            version: OcspVersion::V1,
+            requestor_name: None,
+            request_list: vec![OcspSingleRequest {
+                req_cert: cert_id,
+                single_request_extensions: None,
+            }],
+            request_extensions: None,
+        },
+        optional_signature: None,
+    };
+
+    req.to_der()
+        .map_err(|err| CertificateError::ParseError(format!("encode OCSPRequest DER: {err}")))
+}
+
+#[cfg(feature = "psp-http")]
+const MAX_CRL_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(feature = "psp-http")]
+const MAX_OCSP_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+#[cfg(feature = "psp-http")]
+fn build_revocation_http_agent(
+    timeout: std::time::Duration,
+) -> Result<ureq::Agent, CertificateError> {
+    if timeout.is_zero() {
+        return Err(CertificateError::RevocationCheckFailed(
+            "revocation HTTP timeout must be non-zero".into(),
+        ));
+    }
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build();
+    Ok(ureq::Agent::new_with_config(config))
+}
+
+#[cfg(feature = "psp-http")]
+fn fetch_crl_from_url(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, CertificateError> {
+    let mut response = agent.get(url).call().map_err(|err| {
+        CertificateError::RevocationCheckFailed(format!("CRL HTTP fetch from {url} failed: {err}"))
+    })?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(CertificateError::RevocationCheckFailed(format!(
+            "CRL HTTP endpoint {url} returned status {status}"
+        )));
+    }
+    response
+        .body_mut()
+        .with_config()
+        .limit(MAX_CRL_RESPONSE_BYTES)
+        .read_to_vec()
+        .map_err(|err| {
+            CertificateError::RevocationCheckFailed(format!("CRL HTTP read failed: {err}"))
+        })
+}
+
+#[cfg(feature = "psp-http")]
+fn fetch_ocsp_from_url(
+    agent: &ureq::Agent,
+    url: &str,
+    ocsp_req_der: &[u8],
+) -> Result<Vec<u8>, CertificateError> {
+    let mut response = agent
+        .post(url)
+        .header("Content-Type", "application/ocsp-request")
+        .header("Accept", "application/ocsp-response")
+        .send(ocsp_req_der)
+        .map_err(|err| {
+            CertificateError::RevocationCheckFailed(format!(
+                "OCSP HTTP request to {url} failed: {err}"
+            ))
+        })?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(CertificateError::RevocationCheckFailed(format!(
+            "OCSP HTTP endpoint {url} returned status {status}"
+        )));
+    }
+    response
+        .body_mut()
+        .with_config()
+        .limit(MAX_OCSP_RESPONSE_BYTES)
+        .read_to_vec()
+        .map_err(|err| {
+            CertificateError::RevocationCheckFailed(format!("OCSP HTTP read failed: {err}"))
+        })
+}
+
+/// Live HTTP CRL fetcher (`x509` + `psp-http` features) supporting either a pinned
+/// CRL URL or dynamic extraction from the certificate's `CRLDistributionPoints` extension.
 #[cfg(feature = "psp-http")]
 pub struct HttpCrlRevocationSource {
-    crl_url: String,
+    crl_url: Option<String>,
     agent: ureq::Agent,
 }
 
@@ -918,22 +1237,25 @@ impl HttpCrlRevocationSource {
         timeout: std::time::Duration,
     ) -> Result<Self, CertificateError> {
         let crl_url = crl_url.into();
-        if timeout.is_zero() {
-            return Err(CertificateError::RevocationCheckFailed(
-                "CRL HTTP timeout must be non-zero".into(),
-            ));
-        }
         if !crl_url.starts_with("http://") && !crl_url.starts_with("https://") {
             return Err(CertificateError::RevocationCheckFailed(
                 "CRL URL must use http:// or https://".into(),
             ));
         }
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .build();
+        let agent = build_revocation_http_agent(timeout)?;
         Ok(Self {
-            crl_url,
-            agent: ureq::Agent::new_with_config(config),
+            crl_url: Some(crl_url),
+            agent,
+        })
+    }
+
+    /// Creates an HTTP CRL source that resolves URLs dynamically from each certificate's
+    /// `CRLDistributionPoints` extension.
+    pub fn from_certificate_cdp(timeout: std::time::Duration) -> Result<Self, CertificateError> {
+        let agent = build_revocation_http_agent(timeout)?;
+        Ok(Self {
+            crl_url: None,
+            agent,
         })
     }
 }
@@ -942,14 +1264,194 @@ impl HttpCrlRevocationSource {
 impl RevocationSource for HttpCrlRevocationSource {
     fn fetch_evidence(
         &self,
-        _input: &RevocationCheckInput<'_>,
+        input: &RevocationCheckInput<'_>,
     ) -> Result<RevocationEvidence, CertificateError> {
-        let mut response = self.agent.get(&self.crl_url).call().map_err(|err| {
-            CertificateError::RevocationCheckFailed(format!("CRL HTTP fetch failed: {err}"))
-        })?;
-        let der = response.body_mut().read_to_vec().map_err(|err| {
-            CertificateError::RevocationCheckFailed(format!("CRL HTTP read failed: {err}"))
-        })?;
-        Ok(RevocationEvidence::CrlDer(der))
+        if let Some(url) = &self.crl_url {
+            let der = fetch_crl_from_url(&self.agent, url)?;
+            return Ok(RevocationEvidence::CrlDer(der));
+        }
+
+        let cert = Certificate::from_der(input.certificate_der)
+            .map_err(|err| CertificateError::ParseError(format!("leaf DER: {err}")))?;
+        let urls = extract_crl_distribution_points(&cert)?;
+        if urls.is_empty() {
+            return Err(CertificateError::RevocationCheckFailed(
+                "certificate contains no HTTP(S) CRLDistributionPoints URLs".into(),
+            ));
+        }
+
+        let mut last_err = None;
+        for url in &urls {
+            match fetch_crl_from_url(&self.agent, url) {
+                Ok(der) => return Ok(RevocationEvidence::CrlDer(der)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            CertificateError::RevocationCheckFailed("all CRL distribution points failed".into())
+        }))
+    }
+}
+
+/// Live HTTP OCSP client (`x509` + `psp-http` features) supporting either a pinned
+/// OCSP responder URL or dynamic extraction from the certificate's `AuthorityInfoAccess` extension.
+#[cfg(feature = "psp-http")]
+pub struct HttpOcspRevocationSource {
+    ocsp_url: Option<String>,
+    agent: ureq::Agent,
+}
+
+#[cfg(feature = "psp-http")]
+impl HttpOcspRevocationSource {
+    pub fn new(
+        ocsp_url: impl Into<String>,
+        timeout: std::time::Duration,
+    ) -> Result<Self, CertificateError> {
+        let ocsp_url = ocsp_url.into();
+        if !ocsp_url.starts_with("http://") && !ocsp_url.starts_with("https://") {
+            return Err(CertificateError::RevocationCheckFailed(
+                "OCSP URL must use http:// or https://".into(),
+            ));
+        }
+        let agent = build_revocation_http_agent(timeout)?;
+        Ok(Self {
+            ocsp_url: Some(ocsp_url),
+            agent,
+        })
+    }
+
+    /// Creates an HTTP OCSP client that resolves responder URLs dynamically from each
+    /// certificate's `AuthorityInfoAccess` (`id-ad-ocsp`) extension.
+    pub fn from_certificate_aia(timeout: std::time::Duration) -> Result<Self, CertificateError> {
+        let agent = build_revocation_http_agent(timeout)?;
+        Ok(Self {
+            ocsp_url: None,
+            agent,
+        })
+    }
+}
+
+#[cfg(feature = "psp-http")]
+impl RevocationSource for HttpOcspRevocationSource {
+    fn fetch_evidence(
+        &self,
+        input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationEvidence, CertificateError> {
+        let cert = Certificate::from_der(input.certificate_der)
+            .map_err(|err| CertificateError::ParseError(format!("leaf DER: {err}")))?;
+        let issuer = Certificate::from_der(input.issuer_der)
+            .map_err(|err| CertificateError::ParseError(format!("issuer DER: {err}")))?;
+        let ocsp_req_der = build_ocsp_request_der(&cert, &issuer)?;
+
+        if let Some(url) = &self.ocsp_url {
+            let der = fetch_ocsp_from_url(&self.agent, url, &ocsp_req_der)?;
+            return Ok(RevocationEvidence::OcspDer(der));
+        }
+
+        let urls = extract_ocsp_urls(&cert)?;
+        if urls.is_empty() {
+            return Err(CertificateError::RevocationCheckFailed(
+                "certificate contains no HTTP(S) AuthorityInfoAccess OCSP URLs".into(),
+            ));
+        }
+
+        let mut last_err = None;
+        for url in &urls {
+            match fetch_ocsp_from_url(&self.agent, url, &ocsp_req_der) {
+                Ok(der) => return Ok(RevocationEvidence::OcspDer(der)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            CertificateError::RevocationCheckFailed("all OCSP responder URLs failed".into())
+        }))
+    }
+}
+
+/// Fail-closed live revocation checker (`x509` + `psp-http` features) that queries
+/// OCSP responder URLs from `AuthorityInfoAccess` first (verified with [`verify_ocsp`])
+/// and falls back to CRL Distribution Points (`CRLDistributionPoints`, verified with
+/// [`verify_crl`]) when no OCSP URL is present or the OCSP responder is unreachable.
+///
+/// Cryptographically verified OCSP `Revoked`, `Unknown`, or expired `nextUpdate`
+/// responses fail closed immediately without falling back to a potentially stale CRL.
+#[cfg(feature = "psp-http")]
+pub struct OcspWithCrlFallbackChecker {
+    agent: ureq::Agent,
+}
+
+#[cfg(feature = "psp-http")]
+impl OcspWithCrlFallbackChecker {
+    pub fn new(timeout: std::time::Duration) -> Result<Self, CertificateError> {
+        let agent = build_revocation_http_agent(timeout)?;
+        Ok(Self { agent })
+    }
+}
+
+#[cfg(feature = "psp-http")]
+impl RevocationChecker for OcspWithCrlFallbackChecker {
+    fn check_revocation(
+        &self,
+        input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationDecision, CertificateError> {
+        let cert = Certificate::from_der(input.certificate_der)
+            .map_err(|err| CertificateError::ParseError(format!("leaf DER: {err}")))?;
+        let issuer = Certificate::from_der(input.issuer_der)
+            .map_err(|err| CertificateError::ParseError(format!("issuer DER: {err}")))?;
+
+        let ocsp_urls = extract_ocsp_urls(&cert)?;
+        let mut last_ocsp_err: Option<CertificateError> = None;
+
+        if !ocsp_urls.is_empty() {
+            let ocsp_req_der = build_ocsp_request_der(&cert, &issuer)?;
+            for url in &ocsp_urls {
+                match fetch_ocsp_from_url(&self.agent, url, &ocsp_req_der) {
+                    Ok(ocsp_der) => match verify_ocsp(&ocsp_der, &cert, &issuer, input.now) {
+                        Ok(decision) => return Ok(decision),
+                        // Expired nextUpdate or CertStatus::Unknown must fail closed immediately.
+                        Err(CertificateError::TrustNotChecked) => {
+                            return Err(CertificateError::TrustNotChecked);
+                        }
+                        Err(err) => {
+                            last_ocsp_err = Some(err);
+                        }
+                    },
+                    Err(err) => {
+                        last_ocsp_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        let crl_urls = extract_crl_distribution_points(&cert)?;
+        if crl_urls.is_empty() {
+            return Err(last_ocsp_err.unwrap_or_else(|| {
+                CertificateError::RevocationCheckFailed(
+                    "certificate has neither AIA OCSP nor CDP CRL URLs".into(),
+                )
+            }));
+        }
+
+        let mut last_crl_err: Option<CertificateError> = None;
+        for url in &crl_urls {
+            match fetch_crl_from_url(&self.agent, url) {
+                Ok(crl_der) => match verify_crl(&crl_der, &cert, &issuer, input.now) {
+                    Ok(decision) => return Ok(decision),
+                    Err(CertificateError::TrustNotChecked) => {
+                        return Err(CertificateError::TrustNotChecked);
+                    }
+                    Err(err) => {
+                        last_crl_err = Some(err);
+                    }
+                },
+                Err(err) => {
+                    last_crl_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_crl_err.or(last_ocsp_err).unwrap_or_else(|| {
+            CertificateError::RevocationCheckFailed("all OCSP and CRL checks failed".into())
+        }))
     }
 }
