@@ -392,6 +392,8 @@ impl BftVote {
 
     /// Verifies domain binding, validator membership, and strict Ed25519 signature.
     pub fn verify(&self, validator_set: &ValidatorSet) -> Result<(), BftError> {
+        validator_set.validate()?;
+
         if self.chain_id != validator_set.chain_id() {
             return Err(BftError::ChainIdMismatch {
                 expected: validator_set.chain_id().to_string(),
@@ -1025,7 +1027,9 @@ impl BftConsensusSimulator {
         let voter_id = proof.voter_id.clone();
         if self.jailed_validators.insert(voter_id.clone()) {
             self.votes.retain(|(_, _, vid), _| vid != &voter_id);
-            self.reputation.get_or_register(&voter_id).record_dispute();
+            self.reputation
+                .get_or_register(&voter_id)
+                .slash_equivocation();
             self.equivocation_proofs.insert(voter_id, proof);
         }
     }
