@@ -9,8 +9,8 @@ use arkhe_pix_bcb_native::certificates::{
 use arkhe_pix_bcb_native::x509::HttpOcspCrlRevocationChecker;
 use arkhe_pix_bcb_native::x509::{
     certificate_sha256, extract_crl_distribution_points, extract_ocsp_urls, public_key_sha256,
-    CrlOcspRevocationChecker, IcpBrasilPolicy, InMemoryRevocationSource,
-    OcspWithCrlFallbackChecker, RevocationEvidence, TrustAnchorStore,
+    CrlOcspRevocationChecker, IcpBrasilPolicy, InMemoryRevocationSource, RevocationEvidence,
+    TrustAnchorStore,
 };
 use const_oid::db::rfc5280::{
     ID_AD_OCSP, ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_CRL_DISTRIBUTION_POINTS,

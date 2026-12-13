@@ -373,3 +373,169 @@ fn assess_with_calibration_reports_empirical_metrics_and_insufficient_history() 
         .uncertainty
         .contains("3 of 10 resolved cohort samples"));
 }
+
+#[test]
+fn incremental_accumulator_matches_calibrate_history_across_empty_insufficient_and_calibrated() {
+    use arkhe_metacognition::self_model::{
+        advance_calibration_accumulator, CohortAccumulator, CALIBRATION_REPORT_KIND,
+    };
+
+    // 1. Empty cohort: incremental matches calibrate_history metrics and uses v2 domain separation.
+    let empty_reader = EvidenceReader::from_snapshot(vec![]).unwrap();
+    let (batch_empty, _) = calibrate_history(cohort(), 4, &[], &empty_reader).unwrap();
+    let (acc_empty, inc_empty, rec_empty) =
+        advance_calibration_accumulator(None, None, cohort(), 4, &[], &empty_reader).unwrap();
+    assert_eq!(inc_empty.status(), batch_empty.status());
+    assert_eq!(inc_empty.count(), batch_empty.count());
+    assert_eq!(inc_empty.brier_score_ppm(), batch_empty.brier_score_ppm());
+    assert_eq!(
+        inc_empty.expected_calibration_error_bps(),
+        batch_empty.expected_calibration_error_bps()
+    );
+    assert_eq!(
+        inc_empty.mean_prediction_bps(),
+        batch_empty.mean_prediction_bps()
+    );
+    assert_eq!(
+        inc_empty.observed_success_bps(),
+        batch_empty.observed_success_bps()
+    );
+    assert_eq!(inc_empty.bins(), batch_empty.bins());
+    assert_ne!(inc_empty.history_digest(), batch_empty.history_digest());
+    assert_eq!(acc_empty.count, 0);
+    assert!(rec_empty.evidence_refs.is_empty());
+
+    // 2. Step-by-step incremental ingestion across insufficient -> calibrated cohorts.
+    let probabilities = [
+        (0, false),
+        (1250, true),
+        (5000, false),
+        (7200, true),
+        (7600, false),
+        (8750, true),
+        (10_000, true),
+    ];
+    let (samples, records) = fixture(&probabilities);
+    let minimum_samples = 4;
+
+    let mut acc: Option<CohortAccumulator> = None;
+    let mut prev_report_env: Option<EvidenceEnvelope> = None;
+
+    for (idx, sample) in samples.iter().enumerate() {
+        // Provide ONLY the previous snapshot envelope + the 2 new pair envelopes (O(1)).
+        let mut step_envelopes = vec![records[idx * 2].clone(), records[idx * 2 + 1].clone()];
+        let prev_digest = prev_report_env.as_ref().map(|env| env.record_hash);
+        if let Some(env) = prev_report_env.clone() {
+            step_envelopes.push(env);
+        }
+        let step_reader = EvidenceReader::from_snapshot(step_envelopes).unwrap();
+        let (next_acc, inc_report, inc_record) = advance_calibration_accumulator(
+            acc.as_ref(),
+            prev_digest,
+            cohort(),
+            minimum_samples,
+            std::slice::from_ref(sample),
+            &step_reader,
+        )
+        .unwrap();
+
+        // Compare against full-history calibrate_history on prefix 0..=idx.
+        let full_reader =
+            EvidenceReader::from_snapshot(records[..=(idx * 2 + 1)].to_vec()).unwrap();
+        let (full_report, _) =
+            calibrate_history(cohort(), minimum_samples, &samples[..=idx], &full_reader).unwrap();
+
+        assert_eq!(inc_report.status(), full_report.status());
+        assert_eq!(inc_report.count(), full_report.count());
+        assert_eq!(inc_report.brier_score_ppm(), full_report.brier_score_ppm());
+        assert_eq!(
+            inc_report.expected_calibration_error_bps(),
+            full_report.expected_calibration_error_bps()
+        );
+        assert_eq!(
+            inc_report.mean_prediction_bps(),
+            full_report.mean_prediction_bps()
+        );
+        assert_eq!(
+            inc_report.observed_success_bps(),
+            full_report.observed_success_bps()
+        );
+        assert_eq!(inc_report.bins(), full_report.bins());
+        // Domain separation: v2 chained history_digest never collides with legacy v1 digest.
+        assert_ne!(inc_report.history_digest(), full_report.history_digest());
+
+        // WorkerExecutionRecord binds previous snapshot digest + only the 2 new pair refs.
+        let expected_refs: Vec<Digest32> = prev_digest
+            .into_iter()
+            .chain([sample.prediction_ref, sample.outcome_ref])
+            .collect();
+        assert_eq!(inc_record.evidence_refs, expected_refs);
+        assert_eq!(inc_record.input_digest, inc_report.history_digest());
+        assert_eq!(inc_record.output_digest, inc_report.object_digest());
+
+        let report_digest = inc_report.object_digest();
+        prev_report_env = Some(EvidenceEnvelope {
+            record_hash: report_digest,
+            kind: CALIBRATION_REPORT_KIND.into(),
+            subject: cohort(),
+            payload_digest: report_digest,
+            policy_digest: None,
+            causal_parents: vec![inc_record.digest()],
+        });
+        acc = Some(next_acc);
+    }
+
+    // 3. Full replay from sequence 1 (no checkpoint) matches step-by-step chained digest exactly.
+    let all_reader = EvidenceReader::from_snapshot(records).unwrap();
+    let (rebuilt_acc, rebuilt_report, _) = advance_calibration_accumulator(
+        None,
+        None,
+        cohort(),
+        minimum_samples,
+        &samples,
+        &all_reader,
+    )
+    .unwrap();
+    let final_acc = acc.unwrap();
+    assert_eq!(rebuilt_acc, final_acc);
+    assert_eq!(
+        rebuilt_report.object_digest(),
+        prev_report_env.unwrap().record_hash
+    );
+}
+
+#[test]
+fn incremental_accumulator_rejects_corrupt_state_and_missing_previous_snapshot() {
+    use arkhe_metacognition::self_model::{advance_calibration_accumulator, CohortAccumulator};
+
+    let (samples, records) = fixture(&[(6000, true)]);
+    let reader = EvidenceReader::from_snapshot(records).unwrap();
+
+    // Missing previous snapshot envelope in EvidenceReader fails closed.
+    let acc = CohortAccumulator::new(cohort()).unwrap();
+    let missing_snap = Digest32::blake3(b"test:missing-snap", b"1");
+    assert!(advance_calibration_accumulator(
+        Some(&acc),
+        Some(missing_snap),
+        cohort(),
+        2,
+        &samples,
+        &reader,
+    )
+    .is_err());
+
+    // Corrupt accumulator count mismatch fails closed.
+    let mut corrupt = acc.clone();
+    corrupt.count = 5;
+    assert!(
+        advance_calibration_accumulator(Some(&corrupt), None, cohort(), 2, &samples, &reader)
+            .is_err()
+    );
+
+    // Wrong cohort fails closed.
+    let other_cohort = Digest32::blake3(b"test:cohort", b"other");
+    assert!(
+        advance_calibration_accumulator(Some(&acc), None, other_cohort, 2, &samples, &reader)
+            .is_err()
+    );
+}

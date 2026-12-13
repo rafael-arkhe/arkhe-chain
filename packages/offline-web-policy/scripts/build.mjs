@@ -1,0 +1,150 @@
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const SRC_DIR = join(PKG_DIR, "src");
+const STYLES_DIR = join(PKG_DIR, "styles");
+const DIST_DIR = join(PKG_DIR, "dist");
+const DIST_FONTS_DIR = join(DIST_DIR, "fonts");
+
+function findTsc() {
+  const candidates = [
+    join(PKG_DIR, "node_modules", ".bin", "tsc"),
+    join(PKG_DIR, "..", "..", "node_modules", ".bin", "tsc"),
+    join(PKG_DIR, "..", "..", "site", "node_modules", ".bin", "tsc"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+rmSync(DIST_DIR, { recursive: true, force: true });
+mkdirSync(DIST_FONTS_DIR, { recursive: true });
+
+const tsc = findTsc();
+if (tsc) {
+  execFileSync(tsc, ["-p", join(PKG_DIR, "tsconfig.json")], {
+    cwd: PKG_DIR,
+    stdio: "inherit",
+  });
+} else {
+  // Fallback sem dependências externas usando Node 22+ stripTypeScriptTypes.
+  const { stripTypeScriptTypes } = await import("node:module");
+  for (const file of readdirSync(SRC_DIR)) {
+    if (!file.endsWith(".ts")) continue;
+    const source = readFileSync(join(SRC_DIR, file), "utf8");
+    const stripped = stripTypeScriptTypes(source, { mode: "strip" });
+    writeFileSync(join(DIST_DIR, file.replace(/\.ts$/, ".js")), stripped, "utf8");
+    writeFileSync(
+      join(DIST_DIR, file.replace(/\.ts$/, ".d.ts")),
+      buildFallbackDts(file),
+      "utf8",
+    );
+  }
+}
+
+for (const cssFile of readdirSync(STYLES_DIR)) {
+  if (!cssFile.endsWith(".css")) continue;
+  cpSync(join(STYLES_DIR, cssFile), join(DIST_FONTS_DIR, cssFile));
+}
+
+const cliPath = join(DIST_DIR, "cli.js");
+if (existsSync(cliPath)) {
+  chmodSync(cliPath, 0o755);
+}
+
+console.log("@arkhe/offline-web-policy build concluído.");
+
+function buildFallbackDts(file) {
+  if (file === "csp.ts") {
+    return `export type CspTarget = "http" | "meta";
+export interface CspOptions {
+  readonly allowWasm?: boolean;
+  readonly allowInlineScript?: boolean;
+  readonly allowInlineStyle?: boolean;
+  readonly allowLocalhostConnect?: boolean;
+  readonly solanaRpcOrigins?: readonly string[];
+  readonly connectSrc?: readonly string[];
+  readonly imgSrc?: readonly string[];
+  readonly mediaSrc?: readonly string[];
+  readonly workerSrc?: readonly string[];
+  readonly target?: CspTarget;
+}
+export interface VercelHeaderItem {
+  readonly key: string;
+  readonly value: string;
+}
+export interface VercelHeaderRule {
+  readonly source: string;
+  readonly headers: readonly VercelHeaderItem[];
+}
+export declare const FORBIDDEN_REMOTE_HOST_PATTERNS: readonly RegExp[];
+export declare const OFFLINE_CSP: string;
+export declare function buildOfflineCsp(options?: CspOptions): string;
+export declare function buildCspMetaTag(options?: CspOptions): string;
+export declare function buildVercelSecurityHeaders(options?: CspOptions, source?: string): VercelHeaderRule;
+export declare function parseCsp(header: string): Map<string, string[]>;
+`;
+  }
+  if (file === "fonts.ts") {
+    return `export interface SurfaceFontStacks {
+  readonly sans: readonly string[];
+  readonly display: readonly string[];
+  readonly mono: readonly string[];
+}
+export declare const FONT_STACKS: Readonly<{
+  core: SurfaceFontStacks;
+  site: SurfaceFontStacks;
+  solana: SurfaceFontStacks;
+}>;
+`;
+  }
+  if (file === "verify.ts") {
+    return `export type OfflineViolationSeverity = "error";
+export interface OfflinePolicyViolation {
+  readonly rule: string;
+  readonly file: string;
+  readonly message: string;
+  readonly severity: OfflineViolationSeverity;
+}
+export interface VerifyOfflinePolicyOptions {
+  readonly rootDir: string;
+  readonly cspSource?: string;
+  readonly cspValue?: string;
+  readonly ignoreDirs?: readonly string[];
+}
+export interface OfflinePolicyReport {
+  readonly ok: boolean;
+  readonly rootDir: string;
+  readonly scannedFiles: number;
+  readonly cspChecked: boolean;
+  readonly violations: readonly OfflinePolicyViolation[];
+}
+export declare const BLOCKED_ANALYTICS_PACKAGES: readonly string[];
+export declare function validateCspHeader(csp: string, sourceLabel: string, violations: OfflinePolicyViolation[]): void;
+export declare function verifyOfflinePolicy(options: VerifyOfflinePolicyOptions): OfflinePolicyReport;
+`;
+  }
+  if (file === "cli.ts") {
+    return `export {};\n`;
+  }
+  return `export { FORBIDDEN_REMOTE_HOST_PATTERNS, OFFLINE_CSP, buildCspMetaTag, buildOfflineCsp, buildVercelSecurityHeaders, parseCsp } from "./csp.js";
+export type { CspOptions, CspTarget, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
+export { FONT_STACKS } from "./fonts.js";
+export type { SurfaceFontStacks } from "./fonts.js";
+export { BLOCKED_ANALYTICS_PACKAGES, validateCspHeader, verifyOfflinePolicy } from "./verify.js";
+export type { OfflinePolicyReport, OfflinePolicyViolation, OfflineViolationSeverity, VerifyOfflinePolicyOptions } from "./verify.js";
+`;
+}
