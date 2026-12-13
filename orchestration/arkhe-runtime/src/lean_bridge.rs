@@ -29,17 +29,14 @@ pub const FIXED_POINT_SCALE: u64 = arkhe_agi_lean_bridge::FIXED_POINT_SCALE;
 /// Teto seguro contra overflow para entradas `u64` no kernel Lean 4 (`10^12`).
 pub const MAX_SAFE_FIXED: u64 = arkhe_agi_lean_bridge::MAX_SAFE_FIXED;
 
-/// Limiares constitucionais em milionésimos (`1e6`).
+/// Limiar constitucional mínimo de segurança (`0.8` em milionésimos).
 pub const MIN_SAFETY_E6: u64 = 800_000;
-pub const MIN_UTILITY_E6: u64 = 700_000;
-pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
 
-/// Último estado formal confirmado pelo runtime para continuidade de transições causais.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommittedFormalState {
-    pub state: AgiStateMetrics,
-    pub violations: u64,
-}
+/// Limiar constitucional mínimo de utilidade humana (`0.7` em milionésimos).
+pub const MIN_UTILITY_E6: u64 = 700_000;
+
+/// Teto constitucional máximo de capacidade (`1.0` em milionésimos).
+pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
 
 /// Domínio canônico da assinatura Ed25519 do pacote de telemetria do host.
 pub const HOST_TELEMETRY_ATTESTATION_DOMAIN: &[u8] = b"AKG:HOST:TELEMETRY:ATTESTATION:v1\0";
@@ -350,6 +347,13 @@ impl SignedHostTelemetryBundle {
         })?;
         Ok(self.payload.to_authorization_metrics())
     }
+}
+
+/// Último estado formal confirmado para transições causais contínuas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedFormalState {
+    pub state: AgiStateMetrics,
+    pub violations: u64,
 }
 
 impl AgiStateMetrics {

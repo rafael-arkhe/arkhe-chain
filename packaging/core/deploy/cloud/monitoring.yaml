@@ -28,20 +28,6 @@ spec:
       interval: 15s
 ---
 apiVersion: monitoring.coreos.com/v1
-kind: ServiceMonitor
-metadata:
-  name: arkhe-billing-api
-  namespace: arkhe-verify-cloud
-spec:
-  selector:
-    matchLabels:
-      app: arkhe-billing-api
-  endpoints:
-    - port: http
-      path: /metrics
-      interval: 15s
----
-apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: arkhe-verify-slo-alerts
@@ -188,15 +174,15 @@ spec:
         - alert: ArkheCloudAvailabilityFastBurn
           expr: |
             (
-              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api",status=~"5.."}[5m]))
+              sum by (job) (rate(http_requests_total{job="arkhe-verify-api",status=~"5.."}[5m]))
               /
-              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api"}[5m]))
+              sum by (job) (rate(http_requests_total{job="arkhe-verify-api"}[5m]))
             ) > (14.4 * 0.001)
             and
             (
-              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api",status=~"5.."}[1h]))
+              sum by (job) (rate(http_requests_total{job="arkhe-verify-api",status=~"5.."}[1h]))
               /
-              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api"}[1h]))
+              sum by (job) (rate(http_requests_total{job="arkhe-verify-api"}[1h]))
             ) > (14.4 * 0.001)
           for: 2m
           labels:
@@ -208,15 +194,15 @@ spec:
         - alert: ArkheCloudAvailabilitySlowBurn
           expr: |
             (
-              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api",status=~"5.."}[30m]))
+              sum by (job) (rate(http_requests_total{job="arkhe-verify-api",status=~"5.."}[30m]))
               /
-              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api"}[30m]))
+              sum by (job) (rate(http_requests_total{job="arkhe-verify-api"}[30m]))
             ) > (6 * 0.001)
             and
             (
-              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api",status=~"5.."}[6h]))
+              sum by (job) (rate(http_requests_total{job="arkhe-verify-api",status=~"5.."}[6h]))
               /
-              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api"}[6h]))
+              sum by (job) (rate(http_requests_total{job="arkhe-verify-api"}[6h]))
             ) > (6 * 0.001)
           for: 15m
           labels:
@@ -229,17 +215,17 @@ spec:
           expr: |
             (
               1 - (
-                sum by (job) (rate(http_request_duration_seconds_bucket{job=~"arkhe-verify-api|arkhe-billing-api",le="0.25"}[5m]))
+                sum by (job) (rate(http_request_duration_seconds_bucket{job="arkhe-verify-api",le="0.25"}[5m]))
                 /
-                sum by (job) (rate(http_request_duration_seconds_bucket{job=~"arkhe-verify-api|arkhe-billing-api",le="+Inf"}[5m]))
+                sum by (job) (rate(http_request_duration_seconds_bucket{job="arkhe-verify-api",le="+Inf"}[5m]))
               )
             ) > (14.4 * 0.01)
             and
             (
               1 - (
-                sum by (job) (rate(http_request_duration_seconds_bucket{job=~"arkhe-verify-api|arkhe-billing-api",le="0.25"}[1h]))
+                sum by (job) (rate(http_request_duration_seconds_bucket{job="arkhe-verify-api",le="0.25"}[1h]))
                 /
-                sum by (job) (rate(http_request_duration_seconds_bucket{job=~"arkhe-verify-api|arkhe-billing-api",le="+Inf"}[1h]))
+                sum by (job) (rate(http_request_duration_seconds_bucket{job="arkhe-verify-api",le="+Inf"}[1h]))
               )
             ) > (14.4 * 0.01)
           for: 2m
@@ -253,7 +239,7 @@ spec:
           expr: |
             histogram_quantile(
               0.99,
-              sum by (job, le) (rate(http_request_duration_seconds_bucket{job=~"arkhe-verify-api|arkhe-billing-api"}[5m]))
+              sum by (job, le) (rate(http_request_duration_seconds_bucket{job="arkhe-verify-api"}[5m]))
             ) > 0.25
           for: 5m
           labels:

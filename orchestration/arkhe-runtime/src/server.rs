@@ -3,7 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    federation::{FederationCoordinator, FederationError},
+    federation::FederationCoordinator,
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
