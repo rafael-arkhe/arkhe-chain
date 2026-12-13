@@ -1,10 +1,12 @@
 """Verify content/transparency first, then atomically fence and promote in PG."""
+
 import argparse
 import json
-from pathlib import Path
+import re
 import subprocess
 import tempfile
-import re
+from pathlib import Path
+
 from replicate import MAX_MANIFEST, MAX_OBJECT, sha, unique_object
 from verify import verify
 
@@ -30,9 +32,17 @@ def freeze(source, destination):
     (destination / "manifest.json").write_bytes(raw)
     return manifest
 
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("native-binary", "checkpoint-trust", "cosign", "signer-key", "trusted-root", "promotion-binary"):
+    for name in (
+        "native-binary",
+        "checkpoint-trust",
+        "cosign",
+        "signer-key",
+        "trusted-root",
+        "promotion-binary",
+    ):
         p.add_argument("--" + name, required=True, type=Path)
     p.add_argument("--new-login", required=True)
     p.add_argument("directory", type=Path)
@@ -42,5 +52,9 @@ if __name__ == "__main__":
         m = freeze(a.directory, root)
         verify(root, a.native_binary, a.checkpoint_trust, a.cosign, a.signer_key, a.trusted_root)
         snapshot = root / m["objects"][0]["key"]
-        subprocess.run([str(a.promotion_binary), str(a.checkpoint_trust), str(snapshot), a.new_login],
-                       check=True, timeout=120, stdin=subprocess.DEVNULL)
+        subprocess.run(
+            [str(a.promotion_binary), str(a.checkpoint_trust), str(snapshot), a.new_login],
+            check=True,
+            timeout=120,
+            stdin=subprocess.DEVNULL,
+        )

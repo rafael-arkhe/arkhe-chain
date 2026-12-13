@@ -118,7 +118,9 @@ sys.exit(99)
 class EvidenceHarnessesTests(unittest.TestCase):
     def test_verify_release_exports_gate0_report_passing_canonical_verifier_9_of_9(self) -> None:
         vr = _load_module("_test_verify_release", ROOT / "packaging/core/scripts/verify_release.py")
-        vg0 = _load_module("_test_verify_gate0", ROOT / "packaging/core/scripts/verify_gate0_report.py")
+        vg0 = _load_module(
+            "_test_verify_gate0", ROOT / "packaging/core/scripts/verify_gate0_report.py"
+        )
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -130,13 +132,19 @@ class EvidenceHarnessesTests(unittest.TestCase):
             try:
                 rc = vr.main(
                     [
-                        "--kit", str(kit),
+                        "--kit",
+                        str(kit),
                         "--run-gate0",
-                        "--export-report-dir", str(out_dir),
-                        "--auditor", "Acme Security Labs (@ext-auditor)",
-                        "--archive-name", LINUX_ARCHIVE,
-                        "--archive-sha256", LINUX_SHA256,
-                        "--os-arch", "Ubuntu 24.04 x86_64",
+                        "--export-report-dir",
+                        str(out_dir),
+                        "--auditor",
+                        "Acme Security Labs (@ext-auditor)",
+                        "--archive-name",
+                        LINUX_ARCHIVE,
+                        "--archive-sha256",
+                        LINUX_SHA256,
+                        "--os-arch",
+                        "Ubuntu 24.04 x86_64",
                         "--sigstore-verified",
                     ]
                 )
@@ -177,7 +185,9 @@ class EvidenceHarnessesTests(unittest.TestCase):
             self.assertTrue(ev_res["ok"], msg=ev_res["errors"])
 
     def test_verify_release_rejects_author_self_audit_and_database_url(self) -> None:
-        vr = _load_module("_test_verify_release_neg", ROOT / "packaging/core/scripts/verify_release.py")
+        vr = _load_module(
+            "_test_verify_release_neg", ROOT / "packaging/core/scripts/verify_release.py"
+        )
         with tempfile.TemporaryDirectory() as td:
             kit = Path(td) / "kit"
             out_dir = Path(td) / "out"
@@ -186,63 +196,85 @@ class EvidenceHarnessesTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 vr.main(
                     [
-                        "--kit", str(kit),
+                        "--kit",
+                        str(kit),
                         "--run-gate0",
-                        "--export-report-dir", str(out_dir),
-                        "--auditor", "rafael-arkhe",
-                        "--archive-name", LINUX_ARCHIVE,
-                        "--archive-sha256", LINUX_SHA256,
+                        "--export-report-dir",
+                        str(out_dir),
+                        "--auditor",
+                        "rafael-arkhe",
+                        "--archive-name",
+                        LINUX_ARCHIVE,
+                        "--archive-sha256",
+                        LINUX_SHA256,
                     ]
                 )
 
     def test_onprem_rehearsal_harness_emits_verified_bundle(self) -> None:
-        harness = _load_module("_test_onprem_harness", ROOT / "packaging/core/deploy/run_onprem_rehearsals.py")
+        harness = _load_module(
+            "_test_onprem_harness", ROOT / "packaging/core/deploy/run_onprem_rehearsals.py"
+        )
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "ci_pg.json").write_text(
-                json.dumps({"passed": True, "zero_skips": True, "ci_run_id": "12345678", "executed_at_utc": "2026-12-13T08:00:00Z"}),
+                json.dumps(
+                    {
+                        "passed": True,
+                        "zero_skips": True,
+                        "ci_run_id": "12345678",
+                        "executed_at_utc": "2026-12-13T08:00:00Z",
+                    }
+                ),
                 encoding="utf-8",
             )
             (root / "kms.json").write_text(
-                json.dumps({
-                    "passed": True,
-                    "receipt_overall": "PASS",
-                    "zero_private_seeds": True,
-                    "trust_root_purpose": "acme-prod-kms-v1",
-                    "executed_at_utc": "2026-12-13T08:15:00Z",
-                }),
+                json.dumps(
+                    {
+                        "passed": True,
+                        "receipt_overall": "PASS",
+                        "zero_private_seeds": True,
+                        "trust_root_purpose": "acme-prod-kms-v1",
+                        "executed_at_utc": "2026-12-13T08:15:00Z",
+                    }
+                ),
                 encoding="utf-8",
             )
             (root / "rot.json").write_text(
-                json.dumps({
-                    "passed": True,
-                    "postgres_password_rotated": True,
-                    "caller_token_rotated": True,
-                    "health_verified": True,
-                    "executed_at_utc": "2026-12-13T08:30:00Z",
-                }),
+                json.dumps(
+                    {
+                        "passed": True,
+                        "postgres_password_rotated": True,
+                        "caller_token_rotated": True,
+                        "health_verified": True,
+                        "executed_at_utc": "2026-12-13T08:30:00Z",
+                    }
+                ),
                 encoding="utf-8",
             )
             (root / "prom.json").write_text(
-                json.dumps({
-                    "passed": True,
-                    "rules_loaded": True,
-                    "test_alert_fired": True,
-                    "executed_at_utc": "2026-12-13T08:45:00Z",
-                }),
+                json.dumps(
+                    {
+                        "passed": True,
+                        "rules_loaded": True,
+                        "test_alert_fired": True,
+                        "executed_at_utc": "2026-12-13T08:45:00Z",
+                    }
+                ),
                 encoding="utf-8",
             )
             (root / "pg_restore.json").write_text(
-                json.dumps({
-                    "schema": "arkhe-pg-restore-rehearsal/v1",
-                    "executed_at_utc": "20261213T090000Z",
-                    "project": "acme-prod",
-                    "dump_bytes": 4096,
-                    "source_rows": 512,
-                    "restored_rows": 512,
-                    "duration_seconds": 85,
-                    "ok": True,
-                }),
+                json.dumps(
+                    {
+                        "schema": "arkhe-pg-restore-rehearsal/v1",
+                        "executed_at_utc": "20261213T090000Z",
+                        "project": "acme-prod",
+                        "dump_bytes": 4096,
+                        "source_rows": 512,
+                        "restored_rows": 512,
+                        "duration_seconds": 85,
+                        "ok": True,
+                    }
+                ),
                 encoding="utf-8",
             )
             (root / "reconcile.json").write_text(
@@ -250,31 +282,44 @@ class EvidenceHarnessesTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "sig.json").write_text(
-                json.dumps({
-                    "schema": ev.SIGNATURE_SCHEMA,
-                    "signature_scheme": "ed25519-detached-v1",
-                    "signer_identity": "ops-lead@acme.org",
-                    "signed_at_utc": "2026-12-13T09:20:00Z",
-                    "public_key_id": "acme-ops-kms-01",
-                    "signature_hex": "cd" * 64,
-                }),
+                json.dumps(
+                    {
+                        "schema": ev.SIGNATURE_SCHEMA,
+                        "signature_scheme": "ed25519-detached-v1",
+                        "signer_identity": "ops-lead@acme.org",
+                        "signed_at_utc": "2026-12-13T09:20:00Z",
+                        "public_key_id": "acme-ops-kms-01",
+                        "signature_hex": "cd" * 64,
+                    }
+                ),
                 encoding="utf-8",
             )
             out_bundle = root / "onprem-rehearsals.json"
 
             rc = harness.main(
                 [
-                    "--commit-sha", COMMIT_SHA,
-                    "--host-id", "acme-prod-host-01",
-                    "--operator", "ops-lead@acme.org",
-                    "--ci-postgres-json", str(root / "ci_pg.json"),
-                    "--kms-custody-json", str(root / "kms.json"),
-                    "--secret-rotation-json", str(root / "rot.json"),
-                    "--prometheus-alert-json", str(root / "prom.json"),
-                    "--pg-restore-json", str(root / "pg_restore.json"),
-                    "--reconcile-json", str(root / "reconcile.json"),
-                    "--signature-json", str(root / "sig.json"),
-                    "--out", str(out_bundle),
+                    "--commit-sha",
+                    COMMIT_SHA,
+                    "--host-id",
+                    "acme-prod-host-01",
+                    "--operator",
+                    "ops-lead@acme.org",
+                    "--ci-postgres-json",
+                    str(root / "ci_pg.json"),
+                    "--kms-custody-json",
+                    str(root / "kms.json"),
+                    "--secret-rotation-json",
+                    str(root / "rot.json"),
+                    "--prometheus-alert-json",
+                    str(root / "prom.json"),
+                    "--pg-restore-json",
+                    str(root / "pg_restore.json"),
+                    "--reconcile-json",
+                    str(root / "reconcile.json"),
+                    "--signature-json",
+                    str(root / "sig.json"),
+                    "--out",
+                    str(out_bundle),
                 ]
             )
             self.assertEqual(rc, 0)
@@ -288,30 +333,38 @@ class EvidenceHarnessesTests(unittest.TestCase):
             # 1. Salesforce
             sf_val = root / "validation.json"
             sf_val.write_text(
-                json.dumps({
-                    "sandbox_org_id": "00D000000000062EAA",
-                    "check_only": True,
-                    "assessment": {
-                        "is_sandbox": True,
-                        "salesforce_compilation_verified": True,
-                        "passed": True,
-                        "synthetic": False,
-                        "test_level": "RunLocalTests",
-                        "apex_coverage_percent": 88.2,
-                    },
-                }),
+                json.dumps(
+                    {
+                        "sandbox_org_id": "00D000000000062EAA",
+                        "check_only": True,
+                        "assessment": {
+                            "is_sandbox": True,
+                            "salesforce_compilation_verified": True,
+                            "passed": True,
+                            "synthetic": False,
+                            "test_level": "RunLocalTests",
+                            "apex_coverage_percent": 88.2,
+                        },
+                    }
+                ),
                 encoding="utf-8",
             )
             sf_out = root / "ledger-sf.json"
             rc_sf = exporter.main(
                 [
                     "salesforce",
-                    "--validation-json", str(sf_val),
-                    "--commit-sha", COMMIT_SHA,
-                    "--ci-run-id", "99887766",
-                    "--signer-identity", "github-actions@arkhe-chain",
-                    "--certificate-identity", "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
-                    "--out", str(sf_out),
+                    "--validation-json",
+                    str(sf_val),
+                    "--commit-sha",
+                    COMMIT_SHA,
+                    "--ci-run-id",
+                    "99887766",
+                    "--signer-identity",
+                    "github-actions@arkhe-chain",
+                    "--certificate-identity",
+                    "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                    "--out",
+                    str(sf_out),
                 ]
             )
             self.assertEqual(rc_sf, 0)
@@ -324,16 +377,26 @@ class EvidenceHarnessesTests(unittest.TestCase):
             rc_win = exporter.main(
                 [
                     "windows",
-                    "--sha256sums", str(sums),
-                    "--release-tag", "intra-v0.2.0",
-                    "--version", "0.2.0",
-                    "--channel", "stable",
-                    "--signing-provider", "azure-trusted-signing",
-                    "--commit-sha", COMMIT_SHA,
-                    "--ci-run-id", "99887767",
-                    "--signer-identity", "github-actions@arkhe-chain",
-                    "--certificate-identity", "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/windows-release.yml@refs/tags/intra-v0.2.0",
-                    "--out", str(win_out),
+                    "--sha256sums",
+                    str(sums),
+                    "--release-tag",
+                    "intra-v0.2.0",
+                    "--version",
+                    "0.2.0",
+                    "--channel",
+                    "stable",
+                    "--signing-provider",
+                    "azure-trusted-signing",
+                    "--commit-sha",
+                    COMMIT_SHA,
+                    "--ci-run-id",
+                    "99887767",
+                    "--signer-identity",
+                    "github-actions@arkhe-chain",
+                    "--certificate-identity",
+                    "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/windows-release.yml@refs/tags/intra-v0.2.0",
+                    "--out",
+                    str(win_out),
                 ]
             )
             self.assertEqual(rc_win, 0)
@@ -342,27 +405,35 @@ class EvidenceHarnessesTests(unittest.TestCase):
             # 3. Podman 22-vector
             pod_rep = root / "podman-report.json"
             pod_rep.write_text(
-                json.dumps({
-                    "engine": "podman",
-                    "rootless": True,
-                    "runtime_verified": True,
-                    "synthetic": False,
-                    "vectors": [{"id": f"v-{i}", "status": "PASS"} for i in range(22)],
-                    "seccomp": {"actual_sha256": ev.PODMAN_PINNED_SECCOMP_SHA256},
-                    "teardown": {"clean": True},
-                }),
+                json.dumps(
+                    {
+                        "engine": "podman",
+                        "rootless": True,
+                        "runtime_verified": True,
+                        "synthetic": False,
+                        "vectors": [{"id": f"v-{i}", "status": "PASS"} for i in range(22)],
+                        "seccomp": {"actual_sha256": ev.PODMAN_PINNED_SECCOMP_SHA256},
+                        "teardown": {"clean": True},
+                    }
+                ),
                 encoding="utf-8",
             )
             pod_out = root / "ledger-podman.json"
             rc_pod = exporter.main(
                 [
                     "podman",
-                    "--report-json", str(pod_rep),
-                    "--host-os-arch", "Ubuntu 24.04 x86_64",
-                    "--commit-sha", COMMIT_SHA,
-                    "--signer-identity", "ops@acme.org",
-                    "--certificate-identity", "https://github.com/acme/qual/.github/workflows/podman.yml@refs/heads/main",
-                    "--out", str(pod_out),
+                    "--report-json",
+                    str(pod_rep),
+                    "--host-os-arch",
+                    "Ubuntu 24.04 x86_64",
+                    "--commit-sha",
+                    COMMIT_SHA,
+                    "--signer-identity",
+                    "ops@acme.org",
+                    "--certificate-identity",
+                    "https://github.com/acme/qual/.github/workflows/podman.yml@refs/heads/main",
+                    "--out",
+                    str(pod_out),
                 ]
             )
             self.assertEqual(rc_pod, 0)
@@ -371,25 +442,33 @@ class EvidenceHarnessesTests(unittest.TestCase):
             # Synthetic Salesforce must fail closed
             sf_syn = root / "validation-syn.json"
             sf_syn.write_text(
-                json.dumps({
-                    "sandbox_org_id": "00D000000000062EAA",
-                    "is_sandbox": True,
-                    "salesforce_compilation_verified": True,
-                    "passed": True,
-                    "synthetic": True,
-                    "apex_coverage_percent": 90.0,
-                }),
+                json.dumps(
+                    {
+                        "sandbox_org_id": "00D000000000062EAA",
+                        "is_sandbox": True,
+                        "salesforce_compilation_verified": True,
+                        "passed": True,
+                        "synthetic": True,
+                        "apex_coverage_percent": 90.0,
+                    }
+                ),
                 encoding="utf-8",
             )
             rc_syn = exporter.main(
                 [
                     "salesforce",
-                    "--validation-json", str(sf_syn),
-                    "--commit-sha", COMMIT_SHA,
-                    "--ci-run-id", "99887766",
-                    "--signer-identity", "github-actions@arkhe-chain",
-                    "--certificate-identity", "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
-                    "--out", str(root / "ledger-sf-syn.json"),
+                    "--validation-json",
+                    str(sf_syn),
+                    "--commit-sha",
+                    COMMIT_SHA,
+                    "--ci-run-id",
+                    "99887766",
+                    "--signer-identity",
+                    "github-actions@arkhe-chain",
+                    "--certificate-identity",
+                    "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                    "--out",
+                    str(root / "ledger-sf-syn.json"),
                 ]
             )
             self.assertEqual(rc_syn, 1)

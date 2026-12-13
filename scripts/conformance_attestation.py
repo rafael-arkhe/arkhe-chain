@@ -13,13 +13,13 @@ devem ser fornecidas exclusivamente por segredos isolados de CI (OIDC/KMS/Secret
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -62,8 +62,7 @@ def resolve_git_head_sha(repo_root: Path) -> str:
         ["git", "rev-parse", "HEAD"],
         cwd=repo_root,
         check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
     )
     sha = proc.stdout.strip().lower()
@@ -323,9 +322,7 @@ def verify_conformance_envelope(
 
     allowed_repos = key_entry.get("repositories")
     if isinstance(allowed_repos, list) and repo not in allowed_repos:
-        errors.append(
-            f"Chave '{key_id}' não autorizada para o repositório '{repo}'"
-        )
+        errors.append(f"Chave '{key_id}' não autorizada para o repositório '{repo}'")
 
     allowed_components = key_entry.get("components")
     if (
@@ -333,9 +330,7 @@ def verify_conformance_envelope(
         and isinstance(allowed_components, list)
         and expected_component not in allowed_components
     ):
-        errors.append(
-            f"Chave '{key_id}' não autorizada para o componente '{expected_component}'"
-        )
+        errors.append(f"Chave '{key_id}' não autorizada para o componente '{expected_component}'")
 
     sig_b64 = envelope.get("signature")
     if not isinstance(sig_b64, str) or not sig_b64.strip():

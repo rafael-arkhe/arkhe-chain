@@ -11,10 +11,9 @@ import json
 import logging
 import os
 import time
-import urllib.request
 import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import Optional, Union
 
 try:
     import requests
@@ -45,7 +44,9 @@ class ACRCloudRecognizer:
         self.timeout = config.get("timeout", 15)
         self.recognize_type = config.get("recognize_type", ACRCloudRecognizeType.ACR_OPT_REC_AUDIO)
 
-    def _generate_hmac_signature(self, http_method: str, http_uri: str, data_type: str, timestamp: str) -> str:
+    def _generate_hmac_signature(
+        self, http_method: str, http_uri: str, data_type: str, timestamp: str
+    ) -> str:
         signature_version = "1"
         string_to_sign = (
             f"{http_method}\n"
@@ -66,7 +67,7 @@ class ACRCloudRecognizer:
 
     def recognize_by_file(
         self,
-        file_path: Union[str, Path],
+        file_path: str | Path,
         start_seconds: int = 0,
         rec_length: int = 15,
     ) -> str:
@@ -76,16 +77,24 @@ class ACRCloudRecognizer:
         """
         path = Path(file_path)
         if not path.exists():
-            return json.dumps({
-                "status": {"code": 2005, "msg": f"File does not exist: {file_path}", "version": "1.0"},
-            })
+            return json.dumps(
+                {
+                    "status": {
+                        "code": 2005,
+                        "msg": f"File does not exist: {file_path}",
+                        "version": "1.0",
+                    },
+                }
+            )
 
         file_size = os.path.getsize(path)
         with open(path, "rb") as f:
             sample_bytes = min(1_000_000, file_size)
             sample = f.read(sample_bytes)
 
-        return self.recognize_by_filebuffer(sample, start_seconds=start_seconds, rec_length=rec_length)
+        return self.recognize_by_filebuffer(
+            sample, start_seconds=start_seconds, rec_length=rec_length
+        )
 
     def recognize_by_filebuffer(
         self,
@@ -98,16 +107,24 @@ class ACRCloudRecognizer:
         """
         http_method = "POST"
         http_uri = "/v1/identify"
-        req_url = f"https://{self.host}{http_uri}" if not self.host.startswith("http") else f"{self.host}{http_uri}"
+        req_url = (
+            f"https://{self.host}{http_uri}"
+            if not self.host.startswith("http")
+            else f"{self.host}{http_uri}"
+        )
 
         # 1. OpenAPI JWT Bearer token authentication
         if self.token and not self.access_key:
             boundary = f"----ACRCloudBoundary{int(time.time())}"
             body = (
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="sample"; filename="sample.wav"\r\n'
-                f"Content-Type: audio/wav\r\n\r\n"
-            ).encode("utf-8") + file_buffer + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="sample"; filename="sample.wav"\r\n'
+                    f"Content-Type: audio/wav\r\n\r\n"
+                ).encode()
+                + file_buffer
+                + f"\r\n--{boundary}--\r\n".encode()
+            )
 
             req = urllib.request.Request(
                 req_url,
@@ -123,15 +140,25 @@ class ACRCloudRecognizer:
                     return resp.read().decode("utf-8")
             except urllib.error.HTTPError as e:
                 err_body = e.read().decode("utf-8", errors="replace")
-                return err_body or json.dumps({"status": {"code": e.code, "msg": str(e), "version": "1.0"}})
+                return err_body or json.dumps(
+                    {"status": {"code": e.code, "msg": str(e), "version": "1.0"}}
+                )
             except Exception as e:
-                return json.dumps({"status": {"code": 3000, "msg": f"Http Error: {e}", "version": "1.0"}})
+                return json.dumps(
+                    {"status": {"code": 3000, "msg": f"Http Error: {e}", "version": "1.0"}}
+                )
 
         # 2. Classic HMAC-SHA1 identification
         if not self.access_key or not self.access_secret:
-            return json.dumps({
-                "status": {"code": 2004, "msg": "Missing access_key or access_secret or token", "version": "1.0"},
-            })
+            return json.dumps(
+                {
+                    "status": {
+                        "code": 2004,
+                        "msg": "Missing access_key or access_secret or token",
+                        "version": "1.0",
+                    },
+                }
+            )
 
         timestamp = str(int(time.time()))
         sign = self._generate_hmac_signature(http_method, http_uri, "audio", timestamp)
@@ -149,12 +176,12 @@ class ACRCloudRecognizer:
         body_parts = []
         for k, v in fields.items():
             body_parts.append(
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
             )
         body_parts.append(
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"sample\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\n".encode("utf-8")
+            f'--{boundary}\r\nContent-Disposition: form-data; name="sample"; filename="sample.wav"\r\nContent-Type: audio/wav\r\n\r\n'.encode()
             + file_buffer
-            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            + f"\r\n--{boundary}--\r\n".encode()
         )
         full_body = b"".join(body_parts)
 
@@ -169,6 +196,10 @@ class ACRCloudRecognizer:
                 return resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
-            return err_body or json.dumps({"status": {"code": e.code, "msg": str(e), "version": "1.0"}})
+            return err_body or json.dumps(
+                {"status": {"code": e.code, "msg": str(e), "version": "1.0"}}
+            )
         except Exception as e:
-            return json.dumps({"status": {"code": 3000, "msg": f"Http Error: {e}", "version": "1.0"}})
+            return json.dumps(
+                {"status": {"code": 3000, "msg": f"Http Error: {e}", "version": "1.0"}}
+            )

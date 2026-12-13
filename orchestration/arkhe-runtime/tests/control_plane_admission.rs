@@ -11,6 +11,9 @@ use arkhe_core::{
 use arkhe_governance::policy_bundle::{
     sign_policy_bundle, PolicyPayload, SignedPolicyBundle, TrustStore,
 };
+use arkhe_kernel::host_telemetry::{
+    HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle,
+};
 use arkhe_runtime::control_plane::{
     router, ControlPlaneAdmission, ControlPlaneEndpoint, EnqueuedDispatch,
     InMemoryBrokerDispatchEnqueue, PolicyStatements, ProtectedAdmissionRequest,
@@ -169,6 +172,32 @@ fn build_fixture(
         context,
         ..base_intent
     };
+    let telemetry_attestation = SignedHostTelemetryBundle::sign(
+        HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: 950_000,
+            prev_utility_e6: 900_000,
+            prev_capability_e6: 750_000,
+            prev_violations: 0,
+            next_safety_e6: 960_000,
+            next_utility_e6: 910_000,
+            next_capability_e6: 800_000,
+            next_violations: 0,
+            perturbation_radius_e6: Some(1_000),
+            rsi_step_delta: Some(HostRsiStepDeltaPayload {
+                weight_norm_e6: 1_000_000,
+                loss_before_e6: 200_000,
+                loss_after_e6: 180_000,
+                entropy_e6: 500_000,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 50_000,
+            }),
+            issued_at: now - 5,
+        },
+        signer,
+    )
+    .expect("sign host telemetry");
 
     let mut records = HashMap::new();
     records.insert(
@@ -203,11 +232,13 @@ fn build_fixture(
             review: review_record,
             attestation: human_attestation,
         }),
-        telemetry_attestation: None,
+        telemetry_attestation: Some(telemetry_attestation),
         action: "publish".into(),
         scope: "prod-api".into(),
         required_channels: vec!["Network".into()],
         payload: json!({"target": "prod-api", "artifact": "release-1"}),
+        closed_mandate: None,
+        authenticated_nonce: None,
     };
     (req, Arc::new(MemoryEvidence { records }))
 }
@@ -227,6 +258,7 @@ async fn control_plane_admits_signed_policy_and_enqueues_fenced_job() {
             min_policy_version: 2,
             evidence,
             queue: queue.clone(),
+            telemetry_verifying_key: Some(signer.verifying_key()),
         },
         token: "0123456789abcdef0123456789abcdef".into(),
         actor: "agent-prod".into(),
@@ -282,6 +314,7 @@ async fn control_plane_rejects_unsigned_rolled_back_or_unreviewed_requests() {
         min_policy_version: 2,
         evidence,
         queue: queue.clone(),
+        telemetry_verifying_key: Some(signer.verifying_key()),
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -301,6 +334,7 @@ async fn control_plane_rejects_unsigned_rolled_back_or_unreviewed_requests() {
         min_policy_version: 2,
         evidence: evidence2,
         queue: queue.clone(),
+        telemetry_verifying_key: Some(signer.verifying_key()),
     };
     assert!(admission2
         .admit_protected_work(&rollback_req, now)
@@ -316,6 +350,7 @@ async fn control_plane_rejects_unsigned_rolled_back_or_unreviewed_requests() {
         min_policy_version: 2,
         evidence: evidence3,
         queue: queue.clone(),
+        telemetry_verifying_key: Some(signer.verifying_key()),
     };
     assert!(admission3
         .admit_protected_work(&unreviewed_req, now)

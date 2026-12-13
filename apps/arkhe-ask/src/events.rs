@@ -720,6 +720,16 @@ pub trait ProofJournal: Send + Sync {
         self.record(proof).await?;
         Ok(None)
     }
+
+    /// Durable persistence returning both the deterministic receipt ID and optional
+    /// synchronous custody proof in a single operation.
+    async fn record_with_receipt_and_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<(String, Option<AskAnchorCustodyProof>), String> {
+        let receipt_id = self.record(proof).await?;
+        Ok((receipt_id, None))
+    }
 }
 
 /// In-memory synchronous custody journal backed by [`AskCustodyConfig`] and an optional
@@ -782,6 +792,15 @@ impl ProofJournal for InMemoryCustodyJournal {
         proof: &CitationProof,
     ) -> Result<Option<AskAnchorCustodyProof>, String> {
         self.seal_and_append(proof).await.map(|(_, p)| Some(p))
+    }
+
+    async fn record_with_receipt_and_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<(String, Option<AskAnchorCustodyProof>), String> {
+        self.seal_and_append(proof)
+            .await
+            .map(|(id, p)| (id, Some(p)))
     }
 }
 

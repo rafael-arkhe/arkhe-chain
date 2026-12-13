@@ -20,11 +20,13 @@ use arkhe_kernel::{
     safety_client::SignedSafetyReceipt,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -421,12 +423,13 @@ impl SafetyPlaneEngine {
         }
 
         let eval = inner.watchdog.evaluate(now_ns);
-        let prev_stage = inner.watchdog_stage;
+        let _prev_stage = inner.watchdog_stage;
         let next_stage = if eval.level == WatchdogLevel::ClockFault {
             WatchdogStage::ActiveStop
         } else {
             WatchdogStage::from_elapsed_ms(eval.elapsed_ns / 1_000_000)
         };
+        inner.watchdog_stage = next_stage;
 
         inner.watchdog_level = eval.level;
         if let Some(event) = eval.recommended_event {
@@ -438,23 +441,28 @@ impl SafetyPlaneEngine {
         }
         let state_label = match inner.safety_state {
             EStopState::Nominal => "nominal",
-            EStopState::Degraded => "degraded",
-            EStopState::SafeStop => "safe_stop",
-            EStopState::Halted => "halted",
+            EStopState::ActiveStop => "active_stop",
+            EStopState::StablePosture => "stable_posture",
+            EStopState::DeEnergized => "de_energized",
         };
         let level_label = match inner.watchdog_level {
             WatchdogLevel::Healthy => "healthy",
-            WatchdogLevel::Warn => "warn",
-            WatchdogLevel::Critical => "critical",
+            WatchdogLevel::TickWarning => "tick_warning",
+            WatchdogLevel::ActiveStopEscalated => "active_stop_escalated",
+            WatchdogLevel::CertifiedDeEnergized => "certified_de_energized",
             WatchdogLevel::ClockFault => "clock_fault",
         };
-        metrics::counter!(
-            "arkhe_safety_watchdog_ticks_total",
-            "service" => "arkhe-safety-daemon",
-            "state" => state_label,
-            "level" => level_label,
-        )
-        .increment(1);
+        arkhe_telemetry::meter("arkhe-safety-daemon")
+            .u64_counter("safety.watchdog.ticks")
+            .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("state", state_label),
+                    KeyValue::new("level", level_label),
+                ],
+            );
         (inner.safety_state, inner.watchdog_level)
     }
 
@@ -494,32 +502,32 @@ impl SafetyPlaneEngine {
         peer_pid: Option<i32>,
         command: SafetyIpcCommand,
     ) -> SafetyIpcResponse {
-        let start = std::time::Instant::now();
-        let cmd_label = match &command {
+        let start = Instant::now();
+        let rpc_method = match &command {
             SafetyIpcCommand::Heartbeat { .. } => "heartbeat",
             SafetyIpcCommand::ActuatorCommand { .. } => "actuator_command",
-            SafetyIpcCommand::TriggerActiveStop { .. } => "trigger_active_stop",
+            SafetyIpcCommand::TriggerEStop { .. } => "trigger_estop",
             SafetyIpcCommand::DisableSafety { .. } => "disable_safety",
+            SafetyIpcCommand::ModifyLimits { .. } => "modify_limits",
             SafetyIpcCommand::OperatorReset { .. } => "operator_reset",
-            SafetyIpcCommand::QueryCapability { .. } => "query_capability",
+            SafetyIpcCommand::CheckCapability { .. } => "check_capability",
+            SafetyIpcCommand::Status => "status",
             SafetyIpcCommand::Health => "health",
         };
         let response = self.handle_command_inner(peer_uid, peer_pid, command);
-        let status = if response.ok { "ok" } else { "error" };
-        let _ = arkhe_observability::prometheus_handle();
-        metrics::counter!(
-            "arkhe_safety_ipc_requests_total",
-            "service" => "arkhe-safety-daemon",
-            "command" => cmd_label,
-            "status" => status,
-        )
-        .increment(1);
-        arkhe_observability::record_rpc_request(
-            "arkhe-safety-daemon",
-            cmd_label,
-            status,
-            start.elapsed(),
-        );
+        let status = arkhe_telemetry::rpc_status(response.ok);
+        arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+        arkhe_telemetry::meter("arkhe-safety-daemon")
+            .u64_counter("safety.commands")
+            .with_description("Total safety-plane IPC commands evaluated")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("rpc.method", rpc_method),
+                    KeyValue::new("rpc.status", status),
+                ],
+            );
         response
     }
 
@@ -1048,42 +1056,48 @@ impl SafetyPlaneEngine {
                     }
                 }
             }
-            SafetyIpcCommand::Status => SafetyIpcResponse {
-                ok: inner.watchdog_level == WatchdogLevel::Healthy
-                    && inner.safety_state == EStopState::Nominal,
-                code: "OK".into(),
-                safety_state: inner.safety_state,
-                watchdog_level: inner.watchdog_level,
-                clamps_active: true,
-                pinned_cpu: self.pinned_cpu,
-                peer_uid: Some(peer_uid),
-                audit_events: inner.audit_log.len(),
-                command_evaluation: None,
-                active_stop_telemetry: inner.last_active_stop.clone(),
-                capability_decision: None,
-                error: None,
-            },
-            SafetyIpcCommand::Health => {
-                let healthy = inner.safety_state == EStopState::Nominal
-                    && inner.watchdog_level == WatchdogLevel::Healthy;
-                SafetyIpcResponse {
-                    ok: healthy,
-                    code: if healthy {
-                        "OK".into()
-                    } else {
-                        "DEGRADED".into()
-                    },
+            SafetyIpcCommand::Status => {
+                let telemetry = inner.last_active_stop.clone();
+                self.build_response(
+                    &inner,
+                    inner.watchdog_level == WatchdogLevel::Healthy
+                        && inner.safety_state == EStopState::Nominal,
+                    "OK".into(),
                     Some(peer_uid),
                     None,
                     telemetry,
                     None,
                     None,
+                    None,
+                )
+            }
+            SafetyIpcCommand::Health => {
+                let healthy = inner.safety_state == EStopState::Nominal
+                    && inner.watchdog_level == WatchdogLevel::Healthy;
+                let telemetry = inner.last_active_stop.clone();
+                self.build_response(
+                    &inner,
+                    healthy,
                     if healthy {
+                        "OK".into()
+                    } else {
+                        "DEGRADED".into()
+                    },
+                    safety_state: inner.safety_state,
+                    watchdog_level: inner.watchdog_level,
+                    clamps_active: true,
+                    pinned_cpu: self.pinned_cpu,
+                    peer_uid: Some(peer_uid),
+                    audit_events: inner.audit_log.len(),
+                    command_evaluation: None,
+                    active_stop_telemetry: inner.last_active_stop.clone(),
+                    capability_decision: None,
+                    error: if healthy {
                         None
                     } else {
                         Some("safety_plane_degraded".into())
                     },
-                )
+                }
             }
         }
     }

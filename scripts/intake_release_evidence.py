@@ -289,15 +289,15 @@ def build_podman_bundle_from_report(
     vectors = raw.get("vectors", [])
     if isinstance(vectors, list) and vectors:
         vectors_total = len(vectors)
-        vectors_passed = sum(1 for v in vectors if isinstance(v, dict) and v.get("status") == "PASS")
+        vectors_passed = sum(
+            1 for v in vectors if isinstance(v, dict) and v.get("status") == "PASS"
+        )
     else:
         vectors_total = int(raw.get("vectors_total", 0))
         vectors_passed = int(raw.get("vectors_passed", 0))
 
     seccomp_sha = str(
-        raw.get("seccomp_profile_sha256")
-        or (raw.get("seccomp") or {}).get("actual_sha256")
-        or ""
+        raw.get("seccomp_profile_sha256") or (raw.get("seccomp") or {}).get("actual_sha256") or ""
     ).lower()
     cleanup_ok = bool(
         raw.get("cleanup_confirmed")
@@ -322,7 +322,9 @@ def build_podman_bundle_from_report(
         "runtime_verified": bool(raw.get("runtime_verified", False)),
         "synthetic": bool(raw.get("synthetic", False)),
         "verification_report_sha256": _sha256_file(report_json),
-        "executed_at_utc": str(raw.get("executed_at_utc") or raw.get("verified_at_utc") or _utc_now_iso()),
+        "executed_at_utc": str(
+            raw.get("executed_at_utc") or raw.get("verified_at_utc") or _utc_now_iso()
+        ),
     }
     return attach_signature_metadata(
         payload,
@@ -454,7 +456,11 @@ def ingest_verified_bundle(
     sig = raw.get("signature", {})
     copied_sigstore: str | None = None
     src_sigstore = sigstore_bundle_path
-    if src_sigstore is None and isinstance(sig, dict) and isinstance(sig.get("cosign_bundle_path"), str):
+    if (
+        src_sigstore is None
+        and isinstance(sig, dict)
+        and isinstance(sig.get("cosign_bundle_path"), str)
+    ):
         candidate = (bundle_path.parent / sig["cosign_bundle_path"]).resolve()
         if candidate.is_file():
             src_sigstore = candidate
@@ -528,7 +534,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_ingest = sub.add_parser("ingest-bundle", help="Verify and ingest a signed evidence bundle into evidence/release-ledger/.")
+    p_ingest = sub.add_parser(
+        "ingest-bundle",
+        help="Verify and ingest a signed evidence bundle into evidence/release-ledger/.",
+    )
     p_ingest.add_argument("--bundle", type=Path, required=True)
     p_ingest.add_argument("--sigstore-bundle", type=Path, default=None)
     p_ingest.add_argument("--target-filename", default=None)
@@ -537,33 +546,45 @@ def main(argv: list[str] | None = None) -> int:
     p_ingest.add_argument("--no-sync-manifest", action="store_true")
     p_ingest.add_argument("--json", action="store_true")
 
-    p_m1 = sub.add_parser("build-m1", help="Validate a Gate 0 report and emit an arkhe-evidence-m1-audit/v1 bundle.")
+    p_m1 = sub.add_parser(
+        "build-m1", help="Validate a Gate 0 report and emit an arkhe-evidence-m1-audit/v1 bundle."
+    )
     p_m1.add_argument("--report", type=Path, required=True)
     p_m1.add_argument("--results-md", type=Path, default=None)
     p_m1.add_argument("--root", type=Path, default=ROOT)
     p_m1.add_argument("--out", type=Path, required=True)
     _add_signature_args(p_m1)
 
-    p_sf = sub.add_parser("build-salesforce", help="Emit an arkhe-evidence-salesforce-sandbox/v1 bundle from validation.json.")
+    p_sf = sub.add_parser(
+        "build-salesforce",
+        help="Emit an arkhe-evidence-salesforce-sandbox/v1 bundle from validation.json.",
+    )
     p_sf.add_argument("--validation-json", type=Path, required=True)
     p_sf.add_argument("--commit-sha", required=True)
     p_sf.add_argument("--ci-run-id", required=True)
     p_sf.add_argument("--out", type=Path, required=True)
     _add_signature_args(p_sf)
 
-    p_win = sub.add_parser("build-windows", help="Emit an arkhe-evidence-windows-release/v1 bundle.")
+    p_win = sub.add_parser(
+        "build-windows", help="Emit an arkhe-evidence-windows-release/v1 bundle."
+    )
     p_win.add_argument("--release-tag", required=True)
     p_win.add_argument("--version", required=True)
     p_win.add_argument("--commit-sha", required=True)
     p_win.add_argument("--ci-run-id", required=True)
-    p_win.add_argument("--signing-provider", choices=("azure-trusted-signing", "digicert-keylocker"), required=True)
+    p_win.add_argument(
+        "--signing-provider", choices=("azure-trusted-signing", "digicert-keylocker"), required=True
+    )
     p_win.add_argument("--sha256sums", type=Path, required=True)
     p_win.add_argument("--authenticode-verified", action="store_true")
     p_win.add_argument("--cosign-attestation-verified", action="store_true")
     p_win.add_argument("--out", type=Path, required=True)
     _add_signature_args(p_win)
 
-    p_pod = sub.add_parser("build-podman", help="Emit an arkhe-evidence-podman-containment/v1 bundle from 22-vector report.")
+    p_pod = sub.add_parser(
+        "build-podman",
+        help="Emit an arkhe-evidence-podman-containment/v1 bundle from 22-vector report.",
+    )
     p_pod.add_argument("--report-json", type=Path, required=True)
     p_pod.add_argument("--release-tag", required=True)
     p_pod.add_argument("--commit-sha", required=True)
@@ -574,7 +595,9 @@ def main(argv: list[str] | None = None) -> int:
     p_pod.add_argument("--out", type=Path, required=True)
     _add_signature_args(p_pod)
 
-    p_onprem = sub.add_parser("build-onprem-staging", help="Emit an ephemeral_staging on-prem rehearsal bundle.")
+    p_onprem = sub.add_parser(
+        "build-onprem-staging", help="Emit an ephemeral_staging on-prem rehearsal bundle."
+    )
     p_onprem.add_argument("--rehearsals-json", type=Path, required=True)
     p_onprem.add_argument("--target-commit-sha", required=True)
     p_onprem.add_argument("--target-host-id", required=True)

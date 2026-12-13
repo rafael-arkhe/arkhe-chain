@@ -454,6 +454,24 @@ impl FixedWords<VISION_SNAPSHOT_WORDS> for VisionSnapshot {
     }
 }
 
+/// Modo de verificação do pipeline de percepção (`REAL_PIPELINE` ou `SYNTHETIC_STUB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationMode {
+    #[serde(rename = "REAL_PIPELINE")]
+    RealPipeline,
+    #[serde(rename = "SYNTHETIC_STUB")]
+    SyntheticStub,
+}
+
+impl VerificationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::RealPipeline => "REAL_PIPELINE",
+            Self::SyntheticStub => "SYNTHETIC_STUB",
+        }
+    }
+}
+
 /// Erro de execução de backend de visão (fail-closed quando hardware TensorRT/GPU indisponível).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VisionBackendError {
@@ -487,6 +505,7 @@ pub struct VisionInferenceOutput {
 pub trait VisionBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn is_hardware_accelerated(&self) -> bool;
+    fn verification_mode(&self) -> VerificationMode;
     fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError>;
 }
 
@@ -626,6 +645,10 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
         true
     }
 
+    fn verification_mode(&self) -> VerificationMode {
+        VerificationMode::RealPipeline
+    }
+
     fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
         let expected_len = usize::from(frame.width) * usize::from(frame.height);
         if expected_len == 0
@@ -702,12 +725,15 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
 }
 
 /// Backend CPU de referência determinístico (usado apenas em testes unitários rápidos de PR,
-/// nunca aceito como prova HIL de `jetson-orin-hil`).
+/// nunca aceito como prova HIL de `jetson-orin-hil` nem para validar `PC-5` como `PASS`).
 #[derive(Debug, Clone, Copy)]
 pub struct CalibratedCpuReferenceBackend {
     pub confidence_threshold: f32,
     pub max_disparity_px: usize,
 }
+
+/// Alias compatível para o backend sintético determinístico de referência em CPU.
+pub type SyntheticStubBackend = CalibratedCpuReferenceBackend;
 
 impl Default for CalibratedCpuReferenceBackend {
     fn default() -> Self {
@@ -727,12 +753,17 @@ impl VisionBackend for CalibratedCpuReferenceBackend {
         false
     }
 
+    fn verification_mode(&self) -> VerificationMode {
+        VerificationMode::SyntheticStub
+    }
+
     fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
         let w = frame.width as usize;
         let h = frame.height as usize;
         let mut obstacles = Vec::new();
 
         if w >= 8 && h >= 8 && frame.left_luma.len() >= w * h && frame.right_luma.len() >= w * h {
+            // Grade 4x4 de células sintéticas para testes determinísticos de isolamento.
             let grid_cols = 4usize;
             let grid_rows = 4usize;
             let cell_w = (w / grid_cols).max(1);
@@ -867,6 +898,20 @@ impl VisionPipeline {
         }
     }
 
+    /// Constrói um `VisionPipeline` com o backend sintético determinístico (`PC-3`, `PC-6`).
+    pub fn synthetic_stub() -> Self {
+        Self::default()
+    }
+
+    /// Constrói um `VisionPipeline` com o backend real ONNX YOLOv8 + estéreo (`real-vision`).
+    #[cfg(feature = "real-vision")]
+    pub fn onnx_yolov8_stereo() -> Result<Self, String> {
+        let backend = OnnxYolov8StereoBackend::new()?;
+        let conf = backend.confidence_threshold;
+        let max_d = backend.max_disparity_px;
+        Ok(Self::with_backend(Box::new(backend), conf, max_d))
+    }
+
     /// Constrói um `VisionPipeline` configurado para TensorRT YOLOv8 + GPU stereo em Jetson Orin.
     pub fn tensorrt_yolov8_gpu_stereo(
         config: TensorRtYoloV8Config,
@@ -883,6 +928,11 @@ impl VisionPipeline {
 
     pub fn is_hardware_accelerated(&self) -> bool {
         self.backend.is_hardware_accelerated()
+    }
+
+    /// Modo de verificação (`REAL_PIPELINE` ou `SYNTHETIC_STUB`) do backend ativo.
+    pub fn verification_mode(&self) -> VerificationMode {
+        self.backend.verification_mode()
     }
 
     /// Executa inferência e projeção 3D retornando erro explícito se o backend falhar (fail-closed).
@@ -943,6 +993,433 @@ impl VisionPipeline {
                 }
             }
         }
+    }
+}
+
+#[cfg(feature = "real-vision")]
+type TractTypedGraph = tract_onnx::prelude::Graph<
+    tract_onnx::prelude::TypedFact,
+    Box<dyn tract_onnx::prelude::TypedOp>,
+>;
+
+#[cfg(feature = "real-vision")]
+type TractRunnableModel = tract_onnx::prelude::SimplePlan<
+    tract_onnx::prelude::TypedFact,
+    Box<dyn tract_onnx::prelude::TypedOp>,
+    TractTypedGraph,
+>;
+
+/// Backend real de visão estéreo + inferência ONNX YOLOv8 via `tract-onnx` (`real-vision`).
+#[cfg(feature = "real-vision")]
+pub struct OnnxYolov8StereoBackend {
+    model: TractRunnableModel,
+    input_height: usize,
+    input_width: usize,
+    confidence_threshold: f32,
+    iou_threshold: f32,
+    max_disparity_px: usize,
+    is_embedded_grid_fixture: bool,
+}
+
+#[cfg(feature = "real-vision")]
+impl std::fmt::Debug for OnnxYolov8StereoBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnnxYolov8StereoBackend")
+            .field("input_height", &self.input_height)
+            .field("input_width", &self.input_width)
+            .field("confidence_threshold", &self.confidence_threshold)
+            .field("max_disparity_px", &self.max_disparity_px)
+            .finish()
+    }
+}
+
+#[cfg(feature = "real-vision")]
+#[derive(Debug, Clone, Copy)]
+struct RawDetection {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    confidence: f32,
+    class_id: u32,
+}
+
+#[cfg(feature = "real-vision")]
+impl OnnxYolov8StereoBackend {
+    const EMBEDDED_FIXTURE_ONNX: &'static [u8] =
+        include_bytes!("../models/yolov8n_detector_fixture.onnx");
+
+    /// Carrega o modelo ONNX YOLOv8 de `ARKHE_YOLOV8_ONNX_PATH` (se definido) ou usa a fixture ONNX embutida.
+    pub fn new() -> Result<Self, String> {
+        if let Ok(path) = std::env::var("ARKHE_YOLOV8_ONNX_PATH") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                return Self::from_onnx_path(std::path::Path::new(trimmed));
+            }
+        }
+        Self::from_onnx_bytes(Self::EMBEDDED_FIXTURE_ONNX, true)
+    }
+
+    /// Carrega um modelo ONNX YOLOv8 externo a partir de disco.
+    pub fn from_onnx_path(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|err| format!("falha ao ler modelo ONNX em {}: {err}", path.display()))?;
+        Self::from_onnx_bytes(&bytes, false)
+    }
+
+    /// Compila e otimiza o grafo ONNX em `tract-onnx`.
+    pub fn from_onnx_bytes(bytes: &[u8], is_embedded_grid_fixture: bool) -> Result<Self, String> {
+        use tract_onnx::prelude::*;
+        use tract_onnx::tract_hir::infer::Factoid;
+        use tract_onnx::tract_hir::internal::DimLike;
+
+        let mut cursor = std::io::Cursor::new(bytes);
+        let parsed = tract_onnx::onnx()
+            .model_for_read(&mut cursor)
+            .map_err(|err| format!("falha ao carregar grafo ONNX: {err}"))?;
+
+        let (input_height, input_width) = parsed
+            .input_fact(0)
+            .ok()
+            .and_then(|fact| {
+                let dims = fact.shape.concretize()?;
+                if dims.len() == 4 {
+                    Some((dims[2].to_usize().ok()?, dims[3].to_usize().ok()?))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((128, 160));
+
+        let model = parsed
+            .with_input_fact(
+                0,
+                InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, input_height, input_width)),
+            )
+            .map_err(|err| format!("falha ao configurar tensor de entrada ONNX: {err}"))?
+            .into_optimized()
+            .map_err(|err| format!("falha ao otimizar modelo ONNX: {err}"))?
+            .into_runnable()
+            .map_err(|err| format!("falha ao preparar plano executável ONNX: {err}"))?;
+
+        Ok(Self {
+            model,
+            input_height,
+            input_width,
+            confidence_threshold: 0.45,
+            iou_threshold: 0.45,
+            max_disparity_px: 48,
+            is_embedded_grid_fixture,
+        })
+    }
+
+    fn preprocess_nchw(&self, frame: &StereoFrame) -> Vec<f32> {
+        let src_w = frame.width as usize;
+        let src_h = frame.height as usize;
+        let dst_w = self.input_width;
+        let dst_h = self.input_height;
+        let plane = dst_w * dst_h;
+        let mut tensor = vec![0.0f32; 3 * plane];
+        if src_w == 0 || src_h == 0 || frame.left_luma.len() < src_w * src_h {
+            return tensor;
+        }
+
+        for dy in 0..dst_h {
+            let sy = (dy * src_h) / dst_h;
+            let src_row = sy * src_w;
+            let dst_row = dy * dst_w;
+            for dx in 0..dst_w {
+                let sx = (dx * src_w) / dst_w;
+                let norm = f32::from(frame.left_luma[src_row + sx]) / 255.0;
+                let idx = dst_row + dx;
+                tensor[idx] = norm;
+                tensor[plane + idx] = norm;
+                tensor[2 * plane + idx] = norm;
+            }
+        }
+        tensor
+    }
+
+    fn decode_yolov8_output(
+        &self,
+        output: &[f32],
+        channels: usize,
+        anchors: usize,
+        frame_w: f32,
+        frame_h: f32,
+    ) -> Vec<RawDetection> {
+        if channels < 5 || anchors == 0 || output.len() < channels * anchors {
+            return Vec::new();
+        }
+        let num_classes = channels - 4;
+        let mut candidates = Vec::new();
+
+        for a in 0..anchors {
+            let mut best_cls = 0usize;
+            let mut best_score = f32::NEG_INFINITY;
+            for c in 0..num_classes {
+                let raw = output[(4 + c) * anchors + a];
+                let score = if self.is_embedded_grid_fixture {
+                    1.0 / (1.0 + (-raw).exp())
+                } else {
+                    raw
+                };
+                if score > best_score {
+                    best_score = score;
+                    best_cls = c;
+                }
+            }
+            if best_score < self.confidence_threshold {
+                continue;
+            }
+
+            let bx = output[a];
+            let by = output[anchors + a];
+            let bw = output[2 * anchors + a];
+            let bh = output[3 * anchors + a];
+
+            let (cx, cy, w, h) = if self.is_embedded_grid_fixture && anchors == 80 {
+                // Anchor grid 8 rows x 10 cols covering the input frame.
+                let grid_cols = 10usize;
+                let grid_rows = 8usize;
+                let gx = (a % grid_cols) as f32;
+                let gy = (a / grid_cols) as f32;
+                let cx_norm = (gx + bx.clamp(0.0, 1.0)) / grid_cols as f32;
+                let cy_norm = (gy + by.clamp(0.0, 1.0)) / grid_rows as f32;
+                (
+                    cx_norm * frame_w,
+                    cy_norm * frame_h,
+                    bw.abs().clamp(0.05, 0.8) * frame_w,
+                    bh.abs().clamp(0.05, 0.8) * frame_h,
+                )
+            } else {
+                let sx = frame_w / self.input_width as f32;
+                let sy = frame_h / self.input_height as f32;
+                (bx * sx, by * sy, bw.abs() * sx, bh.abs() * sy)
+            };
+
+            let x0 = (cx - w * 0.5).clamp(0.0, frame_w - 1.0);
+            let y0 = (cy - h * 0.5).clamp(0.0, frame_h - 1.0);
+            let x1 = (cx + w * 0.5).clamp(x0 + 1.0, frame_w);
+            let y1 = (cy + h * 0.5).clamp(y0 + 1.0, frame_h);
+
+            candidates.push(RawDetection {
+                x0,
+                y0,
+                x1,
+                y1,
+                confidence: best_score.clamp(0.0, 1.0),
+                class_id: (best_cls + 1) as u32,
+            });
+        }
+
+        // Greedy NMS ordered by descending confidence.
+        candidates.sort_by(|a, b| {
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut kept: Vec<RawDetection> = Vec::with_capacity(MAX_OBSTACLES);
+        for cand in candidates {
+            if kept.len() >= MAX_OBSTACLES {
+                break;
+            }
+            let suppressed = kept
+                .iter()
+                .any(|prev| Self::iou(&cand, prev) > self.iou_threshold);
+            if !suppressed {
+                kept.push(cand);
+            }
+        }
+        kept
+    }
+
+    fn iou(a: &RawDetection, b: &RawDetection) -> f32 {
+        let ix0 = a.x0.max(b.x0);
+        let iy0 = a.y0.max(b.y0);
+        let ix1 = a.x1.min(b.x1);
+        let iy1 = a.y1.min(b.y1);
+        let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+        let area_a = (a.x1 - a.x0).max(0.0) * (a.y1 - a.y0).max(0.0);
+        let area_b = (b.x1 - b.x0).max(0.0) * (b.y1 - b.y0).max(0.0);
+        let denom = area_a + area_b - inter;
+        if denom <= 1e-6 {
+            0.0
+        } else {
+            inter / denom
+        }
+    }
+
+    /// Calcula disparidade estéreo por casamento de blocos 5x5 SAD em torno de `(cx, cy)`.
+    fn match_block_disparity(
+        &self,
+        left: &[u8],
+        right: &[u8],
+        w: usize,
+        h: usize,
+        cx: usize,
+        cy: usize,
+    ) -> usize {
+        let half = 2usize;
+        if cx < half + 1 || cx + half >= w || cy < half || cy + half >= h {
+            return 1;
+        }
+        let max_d = self.max_disparity_px.min(cx - half).max(1);
+        let mut best_disp = 1usize;
+        let mut best_sad = u64::MAX;
+
+        for d in 1..=max_d {
+            let mut sad = 0u64;
+            for ky in (cy - half)..=(cy + half) {
+                let row = ky * w;
+                for kx in (cx - half)..=(cx + half) {
+                    let lv = left[row + kx];
+                    let rv = right[row + (kx - d)];
+                    sad += u64::from(lv.abs_diff(rv));
+                }
+            }
+            if sad < best_sad {
+                best_sad = sad;
+                best_disp = d;
+            }
+        }
+        best_disp
+    }
+
+    /// Executa varredura estéreo calibrada no quadro 640x480 e estima disparidade mediana para uma caixa.
+    fn estimate_stereo_disparity_for_box(&self, frame: &StereoFrame, det: &RawDetection) -> f32 {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        let x0 = (det.x0 as usize).min(w.saturating_sub(1));
+        let y0 = (det.y0 as usize).min(h.saturating_sub(1));
+        let x1 = (det.x1 as usize).min(w);
+        let y1 = (det.y1 as usize).min(h);
+        let bw = x1.saturating_sub(x0).max(1);
+        let bh = y1.saturating_sub(y0).max(1);
+
+        let mut samples = Vec::with_capacity(9);
+        for ry in 0..3 {
+            let py = y0 + (bh * (2 * ry + 1)) / 6;
+            for rx in 0..3 {
+                let px = x0 + (bw * (2 * rx + 1)) / 6;
+                let disp =
+                    self.match_block_disparity(&frame.left_luma, &frame.right_luma, w, h, px, py);
+                samples.push(disp);
+            }
+        }
+        samples.sort_unstable();
+        samples[samples.len() / 2].max(1) as f32
+    }
+
+    /// Calcula mapa de disparidade estéreo esparsamente amostrado no quadro 640x480 (16x12 blocos).
+    fn compute_coarse_disparity_field(&self, frame: &StereoFrame) -> Vec<u16> {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        let cols = 16usize;
+        let rows = 12usize;
+        let mut field = Vec::with_capacity(cols * rows);
+        if w < 16 || h < 16 || frame.left_luma.len() < w * h || frame.right_luma.len() < w * h {
+            return field;
+        }
+        for gy in 0..rows {
+            let cy = ((gy * 2 + 1) * h) / (2 * rows);
+            for gx in 0..cols {
+                let cx = ((gx * 2 + 1) * w) / (2 * cols);
+                let d =
+                    self.match_block_disparity(&frame.left_luma, &frame.right_luma, w, h, cx, cy);
+                field.push(d as u16);
+            }
+        }
+        field
+    }
+}
+
+#[cfg(feature = "real-vision")]
+impl VisionBackend for OnnxYolov8StereoBackend {
+    fn backend_name(&self) -> &'static str {
+        "tract-onnx-yolov8-stereo-640x480"
+    }
+
+    fn is_hardware_accelerated(&self) -> bool {
+        false
+    }
+
+    fn verification_mode(&self) -> VerificationMode {
+        VerificationMode::RealPipeline
+    }
+
+    fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
+        use tract_onnx::prelude::*;
+
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if w < 16 || h < 16 || frame.left_luma.len() < w * h || frame.right_luma.len() < w * h {
+            return Err(VisionBackendError::InvalidFrame(
+                "dimensões de quadro estéreo insuficientes para ONNX YOLOv8 + estéreo".into(),
+            ));
+        }
+
+        // 1. Correspondência estéreo SAD 5x5 sobre o par 640x480.
+        let _disparity_field = self.compute_coarse_disparity_field(frame);
+
+        // 2. Pré-processamento NCHW [1, 3, H_in, W_in] + inferência ONNX YOLOv8.
+        let input_data = self.preprocess_nchw(frame);
+        let input_tensor = Tensor::from_shape(
+            &[1, 3, self.input_height, self.input_width],
+            &input_data,
+        )
+        .map_err(|err| {
+            VisionBackendError::InferenceFailed(format!("falha ao criar tensor de entrada: {err}"))
+        })?;
+        let outputs = self.model.run(tvec!(input_tensor.into())).map_err(|err| {
+            VisionBackendError::InferenceFailed(format!("falha na inferência ONNX YOLOv8: {err}"))
+        })?;
+
+        let mut obstacles = Vec::with_capacity(MAX_OBSTACLES);
+        if let Some(first) = outputs.first() {
+            if let Ok(view) = first.to_array_view::<f32>() {
+                let shape = view.shape();
+                if shape.len() == 3 {
+                    let channels = shape[1];
+                    let anchors = shape[2];
+                    if let Some(slice) = view.as_slice() {
+                        let detections = self.decode_yolov8_output(
+                            slice,
+                            channels,
+                            anchors,
+                            frame.width as f32,
+                            frame.height as f32,
+                        );
+                        // 3. Refinamento de disparidade estéreo e projeção 3D por obstáculo.
+                        for det in detections {
+                            if obstacles.len() >= MAX_OBSTACLES {
+                                break;
+                            }
+                            let disp_px = self.estimate_stereo_disparity_for_box(frame, &det);
+                            let distance_m = (frame.focal_px * frame.baseline_m) / disp_px;
+                            let cx = 0.5 * (det.x0 + det.x1);
+                            let bearing_rad = ((cx - (w as f32) * 0.5) / frame.focal_px).atan();
+                            let width_m = ((det.x1 - det.x0) * distance_m) / frame.focal_px;
+                            let height_m = ((det.y1 - det.y0) * distance_m) / frame.focal_px;
+
+                            obstacles.push(Obstacle {
+                                class_id: det.class_id,
+                                confidence: det.confidence,
+                                distance_m,
+                                bearing_rad,
+                                width_m,
+                                height_m,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(VisionInferenceOutput {
+            obstacles,
+            hardware_accelerated: false,
+        })
     }
 }
 

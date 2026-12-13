@@ -483,10 +483,11 @@ async fn main() -> anyhow::Result<()> {
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
-            let summary_cache =
-                std::sync::Arc::new(arkhe_provenance_mcp::StripeSummaryCache::default());
+            let summary_cache = std::sync::Arc::new(
+                arkhe_provenance_mcp::billing_api::StripeSummaryCache::default(),
+            );
             let quota_alerts =
-                std::sync::Arc::new(arkhe_provenance_mcp::QuotaAlertStore::new());
+                std::sync::Arc::new(arkhe_provenance_mcp::meter_worker::QuotaAlertStore::new());
             let metrics = std::sync::Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
             let meter_worker = match (&stripe_billing, &stripe_client, &billing_ledger) {
                 (Some(cfg), Some(client), Some(ledger)) => {
@@ -575,7 +576,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             if let (Some(broker_arc), Some(ledger)) = (&broker, &billing_ledger) {
-                let consumer = arkhe_provenance_mcp::MeterEventConsumer::new(
+                let consumer = arkhe_provenance_mcp::consumer::MeterEventConsumer::new(
                     std::sync::Arc::clone(broker_arc),
                     pool.clone(),
                     std::sync::Arc::clone(ledger),

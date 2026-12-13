@@ -9,8 +9,9 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
-use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
+use arkhe_kernel::{AuthorizationDecision, ContainmentGate, SignedHostTelemetryBundle};
 use async_trait::async_trait;
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,6 +22,42 @@ pub struct ExternalIdentity {
     pub subject: String,
     pub measurement: Option<Digest32>,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityAgiMetrics {
+    pub prev_safety_e6: u64,
+    pub prev_utility_e6: u64,
+    pub prev_capability_e6: u64,
+    pub prev_violations: u64,
+    pub next_safety_e6: u64,
+    pub next_utility_e6: u64,
+    pub next_capability_e6: u64,
+    pub next_violations: u64,
+}
+
+impl AuthorityAgiMetrics {
+    pub fn to_kernel(&self) -> arkhe_kernel::AgiAuthorizationMetrics {
+        arkhe_kernel::AgiAuthorizationMetrics {
+            transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {
+                prev: arkhe_agi_lean_bridge::AgiStateMetrics {
+                    safety_e6: self.prev_safety_e6,
+                    utility_e6: self.prev_utility_e6,
+                    capability_e6: self.prev_capability_e6,
+                },
+                prev_violations: self.prev_violations,
+                next: arkhe_agi_lean_bridge::AgiStateMetrics {
+                    safety_e6: self.next_safety_e6,
+                    utility_e6: self.next_utility_e6,
+                    capability_e6: self.next_capability_e6,
+                },
+                next_violations: self.next_violations,
+            },
+            perturbed: None,
+            rsi_step_delta: None,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityPolicy {
@@ -38,11 +75,15 @@ pub struct AuthorityAdmission {
     pub issued_at: i64,
     pub expires_at: i64,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
 }
 impl AuthorityAdmission {
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut v = serde_json::to_value(self).expect("authority projection");
-        v.as_object_mut().unwrap().remove("signature");
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("signature");
+        obj.remove("telemetry_attestation");
         let mut b = b"AKG:RUNTIME:EXTERNAL-AUTHORITY:v1\0".to_vec();
         b.extend(encode_value(&v));
         b
@@ -106,15 +147,14 @@ impl EvidenceReader for Reader {
         Ok((h == self.0.record_hash).then(|| self.0.clone()))
     }
 }
-pub async fn admit(
-    policy: &AuthorityPolicy,
+/// Calcula deterministicamente a `WorkIntent` e o `WorkerExecutionRecord` vinculados
+/// a uma admissão de autoridade externa para fins de assinatura do pacote de telemetria.
+pub fn build_authority_intent(
+    a: &AuthorityAdmission,
     key: [u8; 32],
     spec: &PreviewSpec,
     now: i64,
-) -> Result<Digest32, String> {
-    let a: AuthorityAdmission = read_json(&policy.admission_file)?;
-    a.verify(policy, key, now)?;
-    // Only a successfully authenticated external verdict reaches this private gate policy.
+) -> (WorkIntent, WorkerExecutionRecord, Digest32, Digest32) {
     let target = Digest32::blake3(b"AKG:RUNTIME:QUALIFIER-KEY:v1\0", &key);
     let parameters = Digest32::blake3(
         b"AKG:RUNTIME:AUTHORITY-BINDING:v1\0",
@@ -153,6 +193,24 @@ pub async fn admit(
         request_identity: RequestIdentity::new(&parameters.0),
         claimed_created_at: now,
     };
+    (intent, worker, target, parameters)
+}
+
+pub async fn admit(
+    policy: &AuthorityPolicy,
+    key: [u8; 32],
+    spec: &PreviewSpec,
+    now: i64,
+) -> Result<Digest32, String> {
+    let a: AuthorityAdmission = read_json(&policy.admission_file)?;
+    a.verify(policy, key, now)?;
+    let attestation = a.telemetry_attestation.as_ref().ok_or_else(|| {
+        "missing host-signed telemetry attestation for external authority admission".to_string()
+    })?;
+    let verifying_key = VerifyingKey::from_bytes(&policy.root_key)
+        .map_err(|_| "invalid Ed25519 root key for host telemetry verification".to_string())?;
+    // Only a successfully authenticated external verdict reaches this private gate policy.
+    let (intent, worker, target, parameters) = build_authority_intent(&a, key, spec, now);
     let reader = Reader(EvidenceEnvelope {
         record_hash: worker.digest(),
         kind: "WorkerExecutionRecord".into(),
@@ -167,7 +225,7 @@ pub async fn admit(
         policy_digest: parameters,
     };
     let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker)
+    let _agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker)
         .map_err(|err| format!("AGI formal gate rejected: {err}"))?;
     match ContainmentGate::with_capability_gate(
         Policy { target, parameters },
@@ -180,7 +238,8 @@ pub async fn admit(
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
-    .authorize_admitted(&intent, &worker, &binding, &reader)
+    .with_agi_gate_binding(arkhe_kernel::AgiGateBinding::embedded_wasm())
+    .authorize_admitted_with_metrics(&intent, &worker, &binding, &reader, agi_metrics)
     .await
     {
         AuthorizationDecision::Allow { authorization_ref } => Ok(authorization_ref),

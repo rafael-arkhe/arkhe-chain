@@ -89,13 +89,13 @@ impl<Cmd: Send + 'static> SqliteWriterActor<Cmd> {
     #[cfg(feature = "sqlite-dispatch")]
     pub(crate) fn call_blocking<T, E, F>(&self, make_cmd: F) -> Result<T, WriterActorError<E>>
     where
-        F: FnOnce(oneshot::Sender<Result<T, E>>) -> Cmd,
+        F: FnOnce(std::sync::mpsc::SyncSender<Result<T, E>>) -> Cmd,
     {
         let sender = {
             let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
             guard.clone().ok_or(WriterActorError::Closed)?
         };
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         match sender.try_send(make_cmd(reply_tx)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -105,7 +105,7 @@ impl<Cmd: Send + 'static> SqliteWriterActor<Cmd> {
                 return Err(WriterActorError::Closed);
             }
         }
-        match reply_rx.blocking_recv() {
+        match reply_rx.recv() {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(err)) => Err(WriterActorError::Inner(err)),
             Err(_) => Err(WriterActorError::Closed),

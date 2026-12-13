@@ -401,18 +401,48 @@ fn probe11_host_telemetry_bundle_rejects_unsigned_wrong_signer_and_tampered() {
 async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fail_closed() {
     let (intent, worker, pol, evidence, route, human) = routed_fixture();
     let valid = base_valid_metrics();
+    let signing_key = SigningKey::from_bytes(&[0x42; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let sign_metrics = |m: &AgiAuthorizationMetrics| -> SignedHostTelemetryBundle {
+        let payload = HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: m.transition.prev.safety_e6,
+            prev_utility_e6: m.transition.prev.utility_e6,
+            prev_capability_e6: m.transition.prev.capability_e6,
+            prev_violations: m.transition.prev_violations,
+            next_safety_e6: m.transition.next.safety_e6,
+            next_utility_e6: m.transition.next.utility_e6,
+            next_capability_e6: m.transition.next.capability_e6,
+            next_violations: m.transition.next_violations,
+            perturbation_radius_e6: m.perturbed.map(|p| p.radius_e6),
+            rsi_step_delta: m.rsi_step_delta.map(|r| arkhe_kernel::HostRsiStepDeltaPayload {
+                weight_norm_e6: r.weight_norm_e6,
+                loss_before_e6: r.loss_before_e6,
+                loss_after_e6: r.loss_after_e6,
+                entropy_e6: r.entropy_e6,
+                min_entropy_e6: r.min_entropy_e6,
+                max_entropy_e6: r.max_entropy_e6,
+                max_loss_delta_e6: r.max_loss_delta_e6,
+            }),
+            issued_at: 150,
+        };
+        SignedHostTelemetryBundle::sign(payload, &signing_key).unwrap()
+    };
+    let valid_bundle = sign_metrics(&valid);
 
-    // 1. Without a verified Lean 4 library, ContainmentGate defaults to FailedClosed and rejects.
+    // 1. Without a verified Lean 4 library, an explicitly FailedClosed gate rejects.
     let failed_closed_gate = ContainmentGate::with_capability_gate(
         AllowRoutedPolicy,
         CapabilityGate {
             capabilities: vec![capability_for_intent(&intent, &pol, 500)],
         },
         EStopState::Nominal,
-    );
+    )
+    .with_agi_gate_binding(AgiGateBinding::FailedClosed("lean4 offline".into()))
+    .with_telemetry_verifying_key(verifying_key);
     assert!(matches!(
         failed_closed_gate
-            .authorize_routed_admitted(
+            .authorize_routed_admitted_with_attestation(
                 &intent,
                 &worker,
                 &pol,
@@ -420,13 +450,13 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
                 &route,
                 Some(&human),
                 150,
-                &valid,
+                &valid_bundle,
             )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate")
     ));
 
-    // 2. With live Lean 4 FFI gate bound, valid metrics pass.
+    // 2. With live Lean 4 FFI gate bound, valid attested metrics pass (while unattested fails closed).
     let live_gate = ContainmentGate::with_capability_gate(
         AllowRoutedPolicy,
         CapabilityGate {
@@ -434,7 +464,8 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         },
         EStopState::Nominal,
     )
-    .with_agi_gate_binding(live_lean_gate());
+    .with_agi_gate_binding(live_lean_gate())
+    .with_telemetry_verifying_key(verifying_key);
 
     assert!(matches!(
         live_gate
@@ -447,6 +478,22 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
                 Some(&human),
                 150,
                 &valid,
+            )
+            .await,
+        AuthorizationDecision::Reject { .. }
+    ));
+
+    assert!(matches!(
+        live_gate
+            .authorize_routed_admitted_with_attestation(
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &route,
+                Some(&human),
+                150,
+                &valid_bundle,
             )
             .await,
         AuthorizationDecision::Allow { .. }
@@ -455,9 +502,10 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     // 3. Invalid state (safety below threshold) rejected via Lean 4 FFI.
     let mut bad_state = valid.clone();
     bad_state.transition.next.safety_e6 = 700_000;
+    let bad_state_bundle = sign_metrics(&bad_state);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted(
+            .authorize_routed_admitted_with_attestation(
                 &intent,
                 &worker,
                 &pol,
@@ -465,7 +513,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
                 &route,
                 Some(&human),
                 150,
-                &bad_state,
+                &bad_state_bundle,
             )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate")
@@ -474,9 +522,10 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     // 4. Invalid transition (capability step > MAX_CAPABILITY_STEP) rejected via Lean 4 FFI.
     let mut bad_transition = valid.clone();
     bad_transition.transition.next.capability_e6 = 700_000;
+    let bad_transition_bundle = sign_metrics(&bad_transition);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted(
+            .authorize_routed_admitted_with_attestation(
                 &intent,
                 &worker,
                 &pol,
@@ -484,7 +533,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
                 &route,
                 Some(&human),
                 150,
-                &bad_transition,
+                &bad_transition_bundle,
             )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate")
@@ -494,9 +543,10 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let mut bad_contraction = valid.clone();
     bad_contraction.transition.prev.capability_e6 = 500_000;
     bad_contraction.transition.next.capability_e6 = 450_000;
+    let bad_contraction_bundle = sign_metrics(&bad_contraction);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted(
+            .authorize_routed_admitted_with_attestation(
                 &intent,
                 &worker,
                 &pol,
@@ -504,7 +554,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
                 &route,
                 Some(&human),
                 150,
-                &bad_contraction,
+                &bad_contraction_bundle,
             )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate")
@@ -516,9 +566,10 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         state: valid.transition.next,
         radius_e6: 80_000,
     });
+    let bad_perturbation_bundle = sign_metrics(&bad_perturbation);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted(
+            .authorize_routed_admitted_with_attestation(
                 &intent,
                 &worker,
                 &pol,
@@ -526,7 +577,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
                 &route,
                 Some(&human),
                 150,
-                &bad_perturbation,
+                &bad_perturbation_bundle,
             )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate")
@@ -543,9 +594,10 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         max_entropy_e6: 4_000_000,
         max_loss_delta_e6: 50_000,
     });
+    let bad_rsi_bundle = sign_metrics(&bad_rsi);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted(
+            .authorize_routed_admitted_with_attestation(
                 &intent,
                 &worker,
                 &pol,
@@ -553,7 +605,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
                 &route,
                 Some(&human),
                 150,
-                &bad_rsi,
+                &bad_rsi_bundle,
             )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate")

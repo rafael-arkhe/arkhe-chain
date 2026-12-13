@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
-
 from arkhe_runtime.lifelong import measure_trunk_transfer
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
-
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -26,7 +24,9 @@ def _show(title: str, report: dict) -> None:
     print(f"-> {title}")
     print(f"   ancora: {report['cognitive_anchor']}")
     print(f"   meta:   {report['goal']['goal']} ({report['goal']['source']})")
-    print(f"   acao:   {report['plan']['selected_action']}  valor={report['plan']['selected_value']:.2f}")
+    print(
+        f"   acao:   {report['plan']['selected_action']}  valor={report['plan']['selected_value']:.2f}"
+    )
     print(f"   subobjetivos: {report['plan']['subgoals']}")
     print(f"   etica:  {report['ethics']['verdict']} {report['ethics']['reasons']}")
     print(
@@ -66,7 +66,9 @@ def main() -> None:
     print(f"   R2 linear do codigo para CPU:        {transfer['code_r2_cpu']:.4f}")
     print(f"   R2 kernel do codigo para CPU:        {transfer['code_r2_cpu_nonlinear']:.4f}")
     print(f"   R2 linear do codigo para conexoes:   {transfer['code_r2_connections']:.4f}")
-    print(f"   R2 kernel do codigo para conexoes:   {transfer['code_r2_connections_nonlinear']:.4f}")
+    print(
+        f"   R2 kernel do codigo para conexoes:   {transfer['code_r2_connections_nonlinear']:.4f}"
+    )
     print(f"   canal preservado, tronco congelado: {transfer['kept_channel_preserved']:.4f}")
     print(f"   canal preservado, encoder novo:     {transfer['kept_channel_scratch']:.4f}")
     print(f"   canal ortogonal, tronco congelado:  {transfer['orthogonal_preserved']:.4f}")

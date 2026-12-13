@@ -36,6 +36,8 @@
         "broker_daemon_dispatches",
         "broker_execution_events",
         "broker_reconciliation_escalations",
+        "broker_daemon_closed_mandates",
+        "broker_daemon_authenticated_nonces",
         "broker_dispatch",
         "broker_closed_consumption",
         "broker_authenticated_consumption",
@@ -80,7 +82,8 @@
         "20261213000027_wormgraph_tenant_sequence_idx.sql": "036d29dbdc360d2db202d79f1ccb8d16e07b1a41c8a5fdf2fed8bf61cb88eeb1",
         "20261213000028_broker_dispatches_arkhe_broker_grants.sql": "395a8cce8080cbf55f419a2bb53a9ebab2ce3495350af7dee805783180c3bc1e",
         "20261213000029_calibration_pairs_sequence.sql": "99f709363f773f92a7b54f8722f2090b63efc593193bccfd05ae9120a6d3a90d",
-        "20261213000030_incremental_calibration_accumulator.sql": "3baea3f464308aec9dc26734550ffc74d23cd5fc2036a36ef825b07db5c45ed7"
+        "20261213000030_incremental_calibration_accumulator.sql": "3baea3f464308aec9dc26734550ffc74d23cd5fc2036a36ef825b07db5c45ed7",
+        "20261213000031_broker_daemon_consumption.sql": "8ad36ec2648e51d3c8250955fa9df11f32a83ca330e1523fbced71141dbe6dbf"
       }
     },
     "arkhe-ask": {
