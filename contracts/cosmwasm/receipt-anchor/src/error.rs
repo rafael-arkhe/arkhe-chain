@@ -15,12 +15,28 @@ pub enum ContractError {
     #[error("REJECTED_UNKNOWN_EMITTER: emissor '{emitter_address}' não está autorizado em emitter_addresses")]
     UnknownEmitter { emitter_address: String },
 
-    /// Rejeita recibos cuja assinatura secp256k1 seja inválida, malformada ou high-s (fail-closed).
+    /// Rejeita assinaturas secp256k1 maleáveis com componente `s` alto (`s > n / 2`).
+    #[error("REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do emissor '{emitter_address}' possui componente s fora do intervalo low-s canônico")]
+    HighSSignature { emitter_address: String },
+
+    /// Rejeita recibos cuja assinatura secp256k1 seja inválida ou malformada (fail-closed).
     #[error("REJECTED_INVALID_SIGNATURE: assinatura secp256k1 do emissor '{emitter_address}' é inválida ({reason})")]
     InvalidSignature {
         emitter_address: String,
         reason: String,
     },
+
+    /// Rejeita ancoragem quando o emissor atinge o limite configurado por bloco ou por dia UTC.
+    #[error("REJECTED_RATE_LIMIT_EXCEEDED: emissor '{emitter_address}' atingiu o limite de {limit} ancoragens por {window}")]
+    RateLimitExceeded {
+        emitter_address: String,
+        window: String,
+        limit: u64,
+    },
+
+    /// Rejeita ações administrativas executadas por remetente diferente de `config.admin`.
+    #[error("REJECTED_UNAUTHORIZED_ADMIN: remetente '{sender}' não é o administrador do contrato")]
+    UnauthorizedAdmin { sender: String },
 
     /// Rejeita instanciação sem ao menos um relayer autorizado (fail-closed).
     #[error(

@@ -157,7 +157,7 @@ pub fn prove_spdx_zk(
     })
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "zk-prover", target_arch = "wasm32"))]
 pub fn prove_spdx_zk(
     _witness: &SpdxZkGuestWitness,
     _policy: &LicensePolicy,

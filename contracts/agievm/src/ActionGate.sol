@@ -648,6 +648,9 @@ contract ActionGate {
                         : registryReason
                 );
             }
+            if (skillHash == bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+            }
             return (true, ReasonCodes.APPROVED);
         } catch {
             return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);

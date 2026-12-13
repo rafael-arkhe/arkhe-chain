@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-tee = { workspace = true }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["kernel-verifier", "tee-tdx"] }
 ed25519-dalek.workspace = true
 hex.workspace = true
 serde.workspace = true
