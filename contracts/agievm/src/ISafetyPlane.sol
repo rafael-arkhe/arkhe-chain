@@ -15,19 +15,13 @@ interface ISafetyPlane {
         view
         returns (bool allowed, bytes32 reasonCode);
 
-    /// @notice Avaliação transacional única (M1) que valida política Aegis, pausa, allowlist e teto de taxa.
+    /// @notice Avaliação transacional única (M1) que valida política Aegis, pausa, vetos, allowlist e teto de taxa.
     /// @dev Deve ser chamada pelo ActionGate antes de qualquer verificador de assinatura ou IChatModel.chat().
     /// @param proposalHash Hash canônico da proposta de ação.
     /// @param modelId Identificador imutável do modelo no ModelRegistry.
     /// @param signerKey Chave derivada do esquema e chave pública do signatário.
     /// @return allowed Verdadeiro se a ação estiver autorizada pelo plano de segurança.
-    /// @return reasonCode Código canônico APPROVED ou REJECTED_*.
-    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey)
-        external
-        returns (bool allowed, bytes32 reasonCode);
-
-    /// @notice Avaliação transacional única (M1) que valida política Aegis, pausa, vetos, allowlist e teto de taxa.
-    /// @dev Chamada pelo ActionGate antes de qualquer verificador de assinatura ou IChatModel.chat().
+    /// @return reasonCode Código canônico APPROVED, SAFETY_VETO ou REJECTED_*.
     function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey)
         external
         returns (bool allowed, bytes32 reasonCode);
