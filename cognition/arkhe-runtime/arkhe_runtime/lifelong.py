@@ -37,6 +37,12 @@ from arkhe_runtime.attestation_bridge import (
 )
 from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compute_weights_hash
 from arkhe_runtime.perception import l2_normalize
+from arkhe_runtime.stylus_gate import (
+    StylusGateClient,
+    StylusSubmissionResult,
+    StylusTransitionPayload,
+    build_signed_stylus_transition,
+)
 
 _ENCODER = ("W1", "b1", "W2", "b2")
 FIXED_POINT_SCALE = 1_000_000
@@ -607,6 +613,74 @@ class LifelongProjector:
         }
         return grads, fwd, float(0.5 * reward_error**2), float(np.mean(next_error**2))
 
+    def build_stylus_transition(
+        self,
+        *,
+        proposal_id: str,
+        weights_before: dict[str, np.ndarray],
+        weights_after: dict[str, np.ndarray],
+        budget_ratio: float,
+        forgetting_estimate: float,
+        model_id_after: str | None = None,
+        target_model_address: str | None = None,
+        target_scope: str = "lifelong_projector.encoder",
+        nonce: int | None = None,
+    ) -> StylusTransitionPayload:
+        """Constrói e assina via Ed25519 uma transição em ponto fixo para `StylusMetacognitiveGate`."""
+        if self.stylus_signing_key is None:
+            raise ValueError(
+                "`stylus_signing_key` precisa estar configurada para assinar transições Stylus"
+            )
+        effective_nonce = self._stylus_nonce + 1 if nonce is None else int(nonce)
+        self._stylus_nonce = effective_nonce
+        payload = build_signed_stylus_transition(
+            proposal_id=proposal_id,
+            model_id_after=model_id_after or f"lifelong-model-{proposal_id}-{effective_nonce}",
+            target_model_address=target_model_address or self.target_model_address,
+            target_scope=target_scope,
+            weights_before=weights_before,
+            weights_after=weights_after,
+            budget_ratio=budget_ratio,
+            forgetting_estimate=forgetting_estimate,
+            nonce=effective_nonce,
+            signing_key=self.stylus_signing_key,
+        )
+        self.last_stylus_payload = payload
+        return payload
+
+    def submit_to_stylus_gate(
+        self,
+        *,
+        proposal_id: str,
+        weights_before: dict[str, np.ndarray],
+        weights_after: dict[str, np.ndarray],
+        budget_ratio: float,
+        forgetting_estimate: float,
+        model_id_after: str | None = None,
+        target_model_address: str | None = None,
+        target_scope: str = "lifelong_projector.encoder",
+        nonce: int | None = None,
+    ) -> tuple[StylusTransitionPayload, StylusSubmissionResult]:
+        """Assina e submete a transição em ponto fixo diretamente à ABI do contrato Stylus."""
+        if self.stylus_client is None:
+            raise ValueError(
+                "`stylus_client` precisa estar configurado para submeter transições Stylus"
+            )
+        payload = self.build_stylus_transition(
+            proposal_id=proposal_id,
+            weights_before=weights_before,
+            weights_after=weights_after,
+            budget_ratio=budget_ratio,
+            forgetting_estimate=forgetting_estimate,
+            model_id_after=model_id_after,
+            target_model_address=target_model_address,
+            target_scope=target_scope,
+            nonce=nonce,
+        )
+        result = self.stylus_client.submit_transition(payload)
+        self.last_stylus_result = result
+        return payload, result
+
     def propose_and_apply(
         self,
         raw: np.ndarray,
@@ -614,6 +688,8 @@ class LifelongProjector:
         reward: float = 0.0,
         next_raw: np.ndarray | None = None,
         update_encoder: bool = True,
+        model_id_after: str | None = None,
+        target_model_address: str | None = None,
     ) -> dict:
         raw = np.asarray(raw, dtype=float)
         if next_raw is None:
@@ -656,6 +732,20 @@ class LifelongProjector:
         decision_approved = False
         if not update_encoder:
             allowed, status = False, "HEAD_ONLY"
+        elif self.stylus_client is not None and self.stylus_signing_key is not None:
+            _payload, stylus_result = self.submit_to_stylus_gate(
+                proposal_id=proposal_id,
+                weights_before=weights_before,
+                weights_after=proposed,
+                budget_ratio=budget_ratio,
+                forgetting_estimate=forgetting,
+                model_id_after=model_id_after,
+                target_model_address=target_model_address,
+            )
+            allowed = stylus_result.approved
+            status = stylus_result.status
+            proof_hash = stylus_result.proof_hash_hex
+            model_hash_after = stylus_result.model_hash_after_hex
         elif self.enforce_gate:
             decision = self.gate.evaluate_proposal(proposal)
             decision_approved = bool(decision.approved)
@@ -690,7 +780,7 @@ class LifelongProjector:
             self.lr = max(1e-4, self.lr * 0.5)
         self.replay.append(raw.copy())
         self.last_status = status
-        return {
+        result = {
             "applied": allowed,
             "status": status,
             "delta_norm": delta_norm,
@@ -705,6 +795,11 @@ class LifelongProjector:
             "attestation": attestation,
             "onchain_submission": onchain_submission,
         }
+        if stylus_result is not None:
+            result["stylus_status_code"] = stylus_result.status_code
+            result["stylus_calldata"] = stylus_result.calldata_hex
+            result["stylus_tx_hash"] = stylus_result.tx_hash
+        return result
 
     def propose_apply_and_submit(
         self,

@@ -1,45 +1,45 @@
 # arkhe-auth-md
 
-Local implementation candidate, not a deployed OAuth server or a claim of full
-auth.md interoperability. The protocol's structured discovery remains authoritative.
+Candidato local de implementação, não um servidor OAuth implantado nem reivindicação de
+interoperabilidade completa com `auth.md`. A descoberta estruturada do protocolo permanece autoritativa.
 
-`token` implements a pinned Ed25519 JWT profile: issuer/key/audience/client checks,
-verified email, fresh authentication, bounded lifetime, exact scopes, provider
-registration replay detection, token revocation and registration revocation.
-Provider JWTs can omit the Arkhe service-local `scope` and `registration_id` fields.
-Only the email identity path is supported; phone-only providers require an adapter.
-Unknown JWT payload claims are permitted; algorithm/type/key headers are strict.
+`token` implementa um perfil JWT Ed25519 fixado: verificações de emissor/chave/audiência/cliente,
+e-mail verificado, autenticação recente, tempo de vida limitado, escopos exatos, detecção de
+replay de registro de provedor, revogação de token e revogação de registro.
+JWTs de provedor podem omitir os campos locais do serviço Arkhe `scope` e `registration_id`.
+Apenas o caminho de identidade por e-mail é suportado; provedores somente por telefone exigem um adaptador.
+Reivindicações desconhecidas no payload JWT são permitidas; cabeçalhos de algoritmo/tipo/chave são estritos.
 
-`service::Service` implements provider registration → service-signed identity
-assertion → scoped access token. Service assertions can be re-exchanged until expiry.
-Bearer revocation leaves the assertion valid; provider-subject revocation kills
-all derived assertions and tokens. Provider principals use issuer + subject, never
-silent email linking. Host-approved scopes cannot be supplied by agent input.
+`service::Service` implementa registro de provedor → asserção de identidade assinada pelo
+serviço → token de acesso com escopo. Asserções do serviço podem ser retrocedidas/trocadas novamente até expirarem.
+Revogação de bearer mantém a asserção válida; revogação de sujeito do provedor invalida
+todas as asserções e tokens derivados. Principais de provedor usam emissor + sujeito, nunca
+vinculação silenciosa de e-mail. Escopos aprovados pelo host não podem ser fornecidos por entrada do agente.
 
-`claims::PendingClaim` implements authenticated confirmation, a random six-digit
-code, ten-minute expiry, five-attempt lockout and single consumption. The host must
-bind it to an unguessable claim token and a real authenticated session. Never use
-an agent-supplied subject or email as authenticated session data.
+`claims::PendingClaim` implementa confirmação autenticada, um código aleatório de seis dígitos,
+expiração de dez minutos, bloqueio após cinco tentativas e consumo único. O host deve
+vinculá-la a um token de reivindicação imprevisível e a uma sessão autenticada real. Nunca use
+um sujeito ou e-mail fornecido por agente como dado de sessão autenticada.
 
-`registration_record` produces an unsigned WER candidate from a verified access
-token. Its digest binds the bearer without storing the bearer. Only a separately
-trusted signer and kernel admission may turn that candidate into admitted evidence.
+`registration_record` produz um candidato WER não assinado a partir de um token de acesso
+verificado. Seu digest vincula o bearer sem armazenar o bearer. Apenas um assinante confiável
+separadamente e admissão pelo kernel podem transformar esse candidato em evidência admitida.
 
-The `host` feature enables OS-random claim/service support. Disable default features
-for offline WebAssembly verification. `verify_auth_assertion` in arkhe-verify-wasm
-checks signatures/claims only; it cannot establish live revocation or replay state.
+A feature `host` habilita suporte de reivindicação/serviço com aleatoriedade do SO. Desabilite features padrão
+para verificação offline em WebAssembly. `verify_auth_assertion` em `arkhe-verify-wasm`
+verifica apenas assinaturas/reivindicações; não consegue estabelecer revogação ao vivo nem estado de replay.
 
 ```powershell
 cargo test -p arkhe-auth-md --locked
 cargo check -p arkhe-verify-wasm --target wasm32-unknown-unknown --locked
 ```
 
-Before exposing a service, provide durable atomic replay/claim/revocation storage,
-HTTP OAuth endpoints and error envelopes, session authentication, CSRF protection,
-rate limits, key custody/rotation and authenticated SET delivery. Current state is
-process-local and must not be used across restarts or replicas as a production
-authorization authority. No provider JWKS is fetched and no DID grants implicit trust.
+Antes de expor um serviço, forneça armazenamento atômico durável de replay/reivindicação/revogação,
+endpoints OAuth HTTP e envelopes de erro, autenticação de sessão, proteção CSRF,
+limites de taxa, custódia/rotação de chaves e entrega autenticada de SET. O estado atual é
+local ao processo e não deve ser usado entre reinícios ou réplicas como autoridade de
+autorização em produção. Nenhum JWKS de provedor é buscado e nenhum DID concede confiança implícita.
 
-Sources checked 2026-10-17: [overview](https://workos.com/auth-md/docs),
-[app contract](https://workos.com/auth-md/docs/apps),
-[discovery](https://workos.com/auth-md/docs/auth-md).
+Fontes consultadas em 2026-10-17: [visão geral](https://workos.com/auth-md/docs),
+[contrato de aplicativo](https://workos.com/auth-md/docs/apps),
+[descoberta](https://workos.com/auth-md/docs/auth-md).

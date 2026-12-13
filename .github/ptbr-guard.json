@@ -14,9 +14,22 @@
   ],
   "docsLanguageIgnoreGlobs": [
     "docs/en/**",
-    "docs/evidence/**",
-    "docs/audits/**/bundle/report.md",
     "docs/ebook/**/*.en.md",
-    "os/docs/en/**"
+    "docs/audits/delegated-52d508d/*/bundle/report.md",
+    "docs/audits/recovery-ebbecaa/*/task/bundle/report.md",
+    "docs/evidence/2026-10-24-gravit-review/BENCHMARK.md",
+    "cognition/arkhe-main/DeepInfer-main/**",
+    "examples/sde-publication/golden-set/models/**",
+    "integration/arkhe-ollama/README.md",
+    "os/docs/en/**",
+    "packaging/skills/claims-ledger-workspace/**",
+    "specs/akg/README.md",
+    "specs/mmr/README.md",
+    "tests/evaluation/external-review/expanded-24/README.md",
+    "tests/evaluation/external-review/smartbugs-curated/**",
+    "verification/interop/gravit-2026-10-26/README.md",
+    "verification/interop/gravit-2026-10-26/round2/README.md",
+    "verification/interop/gravit-2026-10-26/upstream/**",
+    "verification/interop/gravit-golden-v1/README.md"
   ]
 }

@@ -1,45 +1,45 @@
 # arkhe-depin
 
-DePIN receipt normalization and offline inclusion verification:
-`ReceiptAdapter` implementations (`Gensyn`, `Filecoin`, `Helium`, `Vangrid`),
-`CompositeProof`, and an offline `NrasAttestationPort` fixture verifier.
+Normalização de recibos DePIN e verificação offline de inclusão:
+implementações de `ReceiptAdapter` (`Gensyn`, `Filecoin`, `Helium`, `Vangrid`),
+`CompositeProof` e um verificador offline de fixture `NrasAttestationPort`.
 
-Run `cargo test -p arkhe-depin` from the workspace root.
+Execute `cargo test -p arkhe-depin` a partir da raiz do workspace.
 
-Provider DTOs are proposed integration schemas, **not** authenticated upstream
-wire formats. Fixtures are synthetic; signatures are deliberately fake where
-present. Normalization validates structure and produces deterministic typed JSON
-bytes; it does not verify provider signatures or arbitration results. Alternate
-JSON representations must first be decoded into the DTO and normalized.
+Os DTOs de provedor são esquemas propostos de integração, **não** formatos wire upstream
+autenticados. As fixtures são sintéticas; assinaturas são deliberadamente falsas quando
+presentes. A normalização valida a estrutura e produz bytes JSON tipados determinísticos;
+ela não verifica assinaturas de provedores nem resultados de arbitragem. Representações
+JSON alternativas devem primeiro ser decodificadas no DTO e normalizadas.
 
-`CompositeProof::anchor` commits all normalized receipt fields and optional
-opaque hardware evidence after dispatching validation by `DePINProvider`.
-`verify` recomputes that commitment and checks inclusion offline against a
-separately trusted `Checkpoint`. A checkpoint carried inside an untrusted proof
-is insufficient to establish authenticity. Proofs refer to the snapshot at
-creation; later appends do not refresh old proofs. The in-memory builder retains
-all leaves and is intended for integration tests and small batches, not
-persistent production storage.
+`CompositeProof::anchor` compromete todos os campos normalizados do recibo e evidência
+opaca opcional de hardware após despachar a validação por `DePINProvider`.
+`verify` recalcula esse compromisso e verifica a inclusão offline contra um
+`Checkpoint` confiável separadamente. Um checkpoint carregado dentro de uma prova não confiável
+é insuficiente para estabelecer autenticidade. Provas referem-se ao snapshot na
+criação; appends posteriores não atualizam provas antigas. O construtor em memória retém
+todas as folhas e destina-se a testes de integração e pequenos lotes, não a
+armazenamento persistente de produção.
 
-Inclusion proves committed bytes, not physical hardware, a real scene, correct
-computation, or authenticated provider claims. Hardware evidence is committed
-but not validated by `CompositeProof` itself.
+Inclusão prova bytes comprometidos, não hardware físico, cena real, computação
+correta ou alegações autenticadas de provedor. Evidência de hardware é comprometida,
+mas não validada pelo próprio `CompositeProof`.
 
-## NRAS fixture port
+## Porta de fixture NRAS
 
-`NrasAttestationPort` verifies HS256 JWTs against a pinned JWKS fixture profile
-(`arkhe-nras-fixture-v1`) with nonce and freshness binding. Verdicts are
-`Verified`, `Denied`, or `Unsupported`. A decoded JWT alone is never success.
-Live NVIDIA NRAS (`nras.attestation.nvidia.com`) is **not** implemented in this
-slice; no permissive verification stubs are supplied. PPCIE universal
-verification is not adopted.
+`NrasAttestationPort` verifica JWTs HS256 contra um perfil de fixture JWKS fixado
+(`arkhe-nras-fixture-v1`) com vínculo de nonce e atualidade. Os vereditos são
+`Verified`, `Denied` ou `Unsupported`. Um JWT decodificado por si só nunca representa sucesso.
+NVIDIA NRAS ao vivo (`nras.attestation.nvidia.com`) **não** está implementado nesta
+fatia; nenhum stub permissivo de verificação é fornecido. Verificação universal PPCIE
+não é adotada.
 
-## Composition
+## Composição
 
-Cross-layer composition with P2P distribution observations lives in
-`arkhe-network`. Slashing and kernel admission policy remain out of scope.
+A composição entre camadas com observações de distribuição P2P vive em
+`arkhe-network`. Slashing e política de admissão no kernel permanecem fora de escopo.
 
-Real Verde / Filecoin / Helium / Vangrid interoperability remains pending:
-obtain provenance-backed receipts, confirm upstream schemas and signed
-transcripts, configure trust roots, and add signature verification before
-claiming production integration.
+Interoperabilidade real com Verde / Filecoin / Helium / Vangrid permanece pendente:
+obtenha recibos respaldados por proveniência, confirme esquemas upstream e transcrições
+assinadas, configure raízes de confiança e adicione verificação de assinatura antes de
+reivindicar integração de produção.

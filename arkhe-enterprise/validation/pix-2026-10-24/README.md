@@ -5,7 +5,7 @@
 - Browser em 127.0.0.1:3014/verificar/pix, build de produção, WASM servido pelo próprio Intra: fixture válida -> signature_valid_synthetic; editar entrada remove resultado anterior; amount_cents=1 -> signature_invalid.
 - Capturas intra-positive.png e intra-tampered.png. Inspeção visual realizada. Smoke pontual, sem alegar suíte browser automatizada ou auditoria.
 - Binários web/Node do Pix copiados pelo sync com comparação de SHA-256; manifest sem assinatura.
-- Freeze E02: 101 ficheiros continuam conformes com o manifest local.
+- Freeze E02: 101 arquivos continuam conformes com o manifest local.
 
 O primeiro lançamento de servidor com contas e pin de teste foi bloqueado por revisão automática, sem motivo detalhado fornecido. A validação browser foi concluída por modo mais restrito: diretório de dados separado sem contas configuradas e sem pin de operador, somente verificador local público. A avaliação Enterprise autenticada foi executada em testes isolados de API, não nesse servidor browser. O processo de preview é local; não configura nem habilita o módulo em implantação existente.
 

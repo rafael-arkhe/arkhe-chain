@@ -1,13 +1,12 @@
-# Cognition CI evidence
+# Evidência de CI da camada de cognição
 
-Result: PASS
+Resultado: PASS
 
-Interface, dependency and architecture checks only; no runtime sandbox certification
+Verificações apenas de interface, dependências e arquitetura; sem certificação de sandbox em tempo de execução.
 
-Hashes detect tampering; they are not signatures.
-OIDC attestation, when eligible, is produced separately by GitHub Actions.
+Hashes detectam adulteração; não são assinaturas.
+Atestação OIDC, quando elegível, é produzida separadamente pelo GitHub Actions.
 
 - conformance: PASS
 - dependencies: PASS
 - architecture: PASS
-
