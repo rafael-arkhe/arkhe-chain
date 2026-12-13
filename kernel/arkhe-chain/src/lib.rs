@@ -73,9 +73,9 @@ pub use consensus::{
 pub use contingency::{hold_for_absent_verifier, SettlementContingency};
 pub use error::ChainError;
 pub use ethereum::{
-    build_single_leaf_mpt_proof, encode_rlp_bytes, encode_rlp_list, ethereum_link,
-    ethereum_link_commitment, ethereum_link_preimage, ethereum_link_with_proof, keccak256,
-    verify_mpt_proof, AbsentExecutionRpc, EthStorageProof, EthereumExecutionId, EthereumLink,
+    encode_rlp_bytes, encode_rlp_list, ethereum_link, ethereum_link_commitment,
+    ethereum_link_preimage, ethereum_link_with_proof, keccak256, verify_mpt_proof,
+    AbsentExecutionRpc, EthStorageProof, EthereumExecutionId, EthereumLink,
     EthereumSettlementProof, ExecutionRpc, FinalizedExecutionHeader, HttpExecutionRpc, RpcAuth,
     ETH_LINK_DOMAIN, MAX_FINALITY_BRANCH_DEPTH, MAX_MPT_DEPTH, MAX_MPT_NODE_BYTES,
 };
@@ -1152,27 +1152,6 @@ impl ArkheNode {
         height: u64,
         execution: EthereumExecutionId,
     ) -> Result<EthereumLink, ChainError> {
-        self.cite_ethereum_execution_inner(height, execution, None)
-    }
-
-    /// Cite an Ethereum execution block together with a finalized light-client header and
-    /// `eth_getProof` Merkle-Patricia storage proof of the sealed block's `state_root`.
-    /// Sets `settled: true` and persists the proof digest only when verification succeeds.
-    pub fn cite_ethereum_execution_with_proof(
-        &self,
-        height: u64,
-        execution: EthereumExecutionId,
-        proof: &EthereumSettlementProof,
-    ) -> Result<EthereumLink, ChainError> {
-        self.cite_ethereum_execution_inner(height, execution, Some(proof))
-    }
-
-    fn cite_ethereum_execution_inner(
-        &self,
-        height: u64,
-        execution: EthereumExecutionId,
-        proof: Option<&EthereumSettlementProof>,
-    ) -> Result<EthereumLink, ChainError> {
         if execution.number == 0 || execution.hash == [0u8; 32] {
             return Err(ChainError::EthereumHeader);
         }
@@ -1191,48 +1170,22 @@ impl ArkheNode {
         if header.block_number != height {
             return Err(ChainError::StateMismatch);
         }
-        let verified_digest = match proof {
-            Some(p) => Some(p.verify(execution, &header.state_root)?),
-            None => None,
-        };
         if let Some(stored) = inner.ethereum_links.get(&height).copied() {
             if stored.execution != execution {
                 return Err(ChainError::EthereumConflict);
             }
-            if let Some(digest) = verified_digest {
-                if stored
-                    .proof_digest
-                    .is_some_and(|existing| existing != digest)
-                {
-                    return Err(ChainError::EthereumConflict);
-                }
-                if stored.proof_digest.is_none() {
-                    let prev = stored;
-                    if let Some(entry) = inner.ethereum_links.get_mut(&height) {
-                        entry.proof_digest = Some(digest);
-                    }
-                    if let Some(path) = path.as_deref() {
-                        let written = encode_from(&inner.state, &inner, &inner.mempool)
-                            .and_then(|encoded| persist::write_atomic(path, &encoded));
-                        if let Err(error) = written {
-                            inner.ethereum_links.insert(height, prev);
-                            return Err(error);
-                        }
-                    }
-                }
-                return Ok(ethereum_link_with_proof(
-                    &header,
-                    arkhe_block_hash,
-                    execution,
-                    Some(digest),
-                ));
-            }
-            return Ok(ethereum_link_with_proof(
+            let mut link = ethereum_link_with_proof(
                 &header,
                 arkhe_block_hash,
                 execution,
                 stored.proof_digest,
-            ));
+            );
+            if let Some(digest) = inner.ethereum_attestations.get(&height).copied() {
+                link.settled = true;
+                link.confirmed = true;
+                link.attestation_digest = Some(digest);
+            }
+            return Ok(link);
         }
         if inner.ethereum_links.values().any(|stored| {
             stored.execution.number == execution.number || stored.execution.hash == execution.hash
@@ -1244,7 +1197,7 @@ impl ArkheNode {
         }
         let stored_entry = persist::StoredEthereumLink {
             execution,
-            proof_digest: verified_digest,
+            proof_digest: None,
         };
         inner.ethereum_links.insert(height, stored_entry);
         if let Some(path) = path.as_deref() {
@@ -1255,17 +1208,25 @@ impl ArkheNode {
                 return Err(error);
             }
         }
-        Ok(ethereum_link_with_proof(
-            &header,
-            arkhe_block_hash,
-            execution,
-            verified_digest,
-        ))
+        Ok(ethereum_link(&header, arkhe_block_hash, execution))
     }
 
-    /// Ask an execution client whether the stored citation names that block, and when a
-    /// finalized light-client header + `eth_getProof` storage proof is available, verify it
-    /// against the sealed block's `state_root` and persist the proof digest (`settled: true`).
+    /// Aposentado: provas de light client Ethereum sem verificação BLS12-381 e checkpoint
+    /// fixado não são aceitas em produção. Falha fechada com [`ChainError::VerifierAbsent`];
+    /// utilize [`ArkheNode::cite_ethereum_execution`] seguido de
+    /// [`ArkheNode::settle_ethereum_execution`] com uma `AnchorAttestation` verificada.
+    pub fn cite_ethereum_execution_with_proof(
+        &self,
+        _height: u64,
+        _execution: EthereumExecutionId,
+        _proof: &EthereumSettlementProof,
+    ) -> Result<EthereumLink, ChainError> {
+        Err(ChainError::VerifierAbsent)
+    }
+
+    /// Consulta um cliente de execução para confirmar o hash do bloco citado em `height`.
+    /// Define `confirmed: true`, mas mantém `settled` verdadeiro somente quando já existe
+    /// uma `AnchorAttestation` verificada e persistida via [`ArkheNode::settle_ethereum_execution`].
     pub fn confirm_ethereum_execution<R: ExecutionRpc>(
         &self,
         height: u64,
@@ -1280,37 +1241,6 @@ impl ArkheNode {
         }
         if reported != link.execution_hash {
             return Err(ChainError::EthereumConflict);
-        }
-        if let Some(proof) = rpc.settlement_proof(&link)? {
-            let execution = EthereumExecutionId {
-                number: link.execution_number,
-                hash: link.execution_hash,
-            };
-            let digest = proof.verify(execution, &link.state_root)?;
-            let path = self.store_path()?;
-            let mut inner = self.lock()?;
-            let prev = *inner
-                .ethereum_links
-                .get(&height)
-                .ok_or(ChainError::UnknownBlock)?;
-            if prev.proof_digest.is_some_and(|existing| existing != digest) {
-                return Err(ChainError::EthereumConflict);
-            }
-            if let Some(entry) = inner.ethereum_links.get_mut(&height) {
-                entry.proof_digest = Some(digest);
-            }
-            if let Some(path) = path.as_deref() {
-                let written = encode_from(&inner.state, &inner, &inner.mempool)
-                    .and_then(|encoded| persist::write_atomic(path, &encoded));
-                if let Err(error) = written {
-                    inner.ethereum_links.insert(height, prev);
-                    return Err(error);
-                }
-            }
-            link.proof_digest = Some(digest);
-            link.settled = true;
-            link.confirmed = true;
-            return Ok(link);
         }
         link.confirmed = true;
         link.settled = link.attestation_digest.is_some();

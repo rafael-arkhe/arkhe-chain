@@ -110,6 +110,7 @@ pub fn build_btc_merkle_branch(
 }
 
 /// Decode Bitcoin compact PoW target (`nBits`) into a 32-byte big-endian target.
+#[cfg(test)]
 fn compact_bits_to_target_be(bits: u32) -> Result<[u8; 32], ChainError> {
     let exponent = (bits >> 24) as usize;
     let mantissa = bits & 0x007f_ffff;
@@ -135,6 +136,7 @@ fn compact_bits_to_target_be(bits: u32) -> Result<[u8; 32], ChainError> {
     Ok(target)
 }
 
+#[cfg(test)]
 fn verify_header_pow(header: &[u8; 80]) -> Result<[u8; 32], ChainError> {
     let bits = u32::from_le_bytes(
         header[72..76]
@@ -335,64 +337,15 @@ impl AnchorProof {
         display.reverse();
         hex::encode(display)
     }
-    /// Verify the `OP_RETURN` payload, transaction ID, Merkle inclusion branch, header chain
-    /// continuity, proof-of-work targets, and minimum confirmation depth offline.
-    pub fn verify(&self, state_root: &[u8; 32], min_confirmations: u32) -> Result<(), ChainError> {
-        if min_confirmations == 0 {
-            return Err(ChainError::BitcoinProof("min_confirmations_zero"));
-        }
-        if self.raw_tx.is_empty() || self.raw_tx.len() > MAX_BITCOIN_TX_BYTES {
-            return Err(ChainError::BitcoinProof("tx_size_out_of_bounds"));
-        }
-        if self.merkle_branch.len() > MAX_MERKLE_BRANCH_DEPTH {
-            return Err(ChainError::BitcoinProof("merkle_branch_too_deep"));
-        }
-        if self.headers.is_empty() || self.headers.len() > MAX_HEADER_CHAIN_DEPTH {
-            return Err(ChainError::BitcoinProof("header_chain_out_of_bounds"));
-        }
-        if self.confirmations < min_confirmations
-            || self.headers.len() < min_confirmations as usize
-            || self.headers.len() as u32 != self.confirmations
-        {
-            return Err(ChainError::BitcoinProof("insufficient_confirmations"));
-        }
-
-        // Verify the exact OP_RETURN script (`OP_RETURN` 0x6a + `OP_PUSHBYTES_37` 0x25 + 37-byte payload).
-        let payload = btc_op_return(state_root);
-        let mut expected_script = [0u8; 2 + BTC_OP_RETURN_LEN];
-        expected_script[0] = 0x6a;
-        expected_script[1] = BTC_OP_RETURN_LEN as u8;
-        expected_script[2..].copy_from_slice(&payload);
-        if !self
-            .raw_tx
-            .windows(expected_script.len())
-            .any(|w| w == expected_script)
-        {
-            return Err(ChainError::InvalidAnchorPrefix);
-        }
-
-        // Verify transaction ID matches raw transaction bytes.
-        let computed_txid = double_sha256(&self.raw_tx);
-        if computed_txid != self.txid {
-            return Err(ChainError::BitcoinProof("txid_mismatch"));
-        }
-
-        // Verify Merkle inclusion against the first header's merkle_root (bytes 36..68).
-        let merkle_root = compute_btc_merkle_root(self.txid, &self.merkle_branch, self.tx_index)?;
-        if self.headers[0][36..68] != merkle_root {
-            return Err(ChainError::BitcoinProof("merkle_root_mismatch"));
-        }
-
-        // Verify PoW target and prev_block_hash continuity across the entire header chain.
-        let mut prev_hash = verify_header_pow(&self.headers[0])?;
-        for header in &self.headers[1..] {
-            if header[4..36] != prev_hash {
-                return Err(ChainError::BitcoinProof("header_chain_broken"));
-            }
-            prev_hash = verify_header_pow(header)?;
-        }
-
-        Ok(())
+    /// Aposentado em produção: verificação SPV sem checkpoint fixado nem piso de
+    /// dificuldade Bitcoin falha fechada com [`ChainError::VerifierAbsent`].
+    /// Utilize [`AnchorPublisher::publish`] com `AnchorTrustPolicy` e `AnchorAttestation`.
+    pub fn verify(
+        &self,
+        _state_root: &[u8; 32],
+        _min_confirmations: u32,
+    ) -> Result<(), ChainError> {
+        Err(ChainError::VerifierAbsent)
     }
 }
 
@@ -937,20 +890,16 @@ impl AnchorPublisher {
         })
     }
 
-    /// Submete o `OP_RETURN` via `BitcoinAnchorTransport` e verifica offline a prova SPV
-    /// (PoW + ramo de Merkle + confirmações mínimas) antes de marcar `broadcast: true`.
+    /// Aposentado em produção: a ancoragem Bitcoin direta com prova SPV não fixada
+    /// falha fechada com [`ChainError::VerifierAbsent`]. Utilize [`AnchorPublisher::publish`]
+    /// com [`HttpAnchorGatewayClient`] e [`AnchorTrustPolicy`].
     pub fn publish_bitcoin<T: BitcoinAnchorTransport>(
         &self,
-        state_root: &[u8; 32],
-        min_confirmations: u32,
-        transport: &T,
+        _state_root: &[u8; 32],
+        _min_confirmations: u32,
+        _transport: &T,
     ) -> Result<AnchorPlan, ChainError> {
-        let mut plan = self.plan(state_root)?;
-        let proof = transport.broadcast_op_return(&plan.op_return, min_confirmations)?;
-        proof.verify(state_root, min_confirmations)?;
-        plan.broadcast = true;
-        plan.proof = Some(proof);
-        Ok(plan)
+        Err(ChainError::VerifierAbsent)
     }
 
     /// Submete o `AnchorPlan` ao gateway de ancoragem e marca `broadcast: true`
@@ -1071,85 +1020,36 @@ mod tests {
     }
 
     #[test]
-    fn publish_broadcasts_and_verifies_spv_proof_offline() {
+    fn publish_bitcoin_and_unpinned_anchor_proof_fail_closed() {
         let state_root = [0x42; 32];
         let publisher = AnchorPublisher {
             evm_contract_address: "0x1111111111111111111111111111111111111111".into(),
         };
 
-        // AbsentBitcoinTransport fails closed.
         assert_eq!(
             publisher
                 .publish_bitcoin(&state_root, 3, &AbsentBitcoinTransport)
                 .unwrap_err(),
-            ChainError::RpcAbsent
+            ChainError::VerifierAbsent
         );
 
         let proof = build_valid_proof(&state_root, 3);
-        let plan = publisher
-            .publish_bitcoin(
-                &state_root,
-                3,
-                &MockTransport {
-                    proof: proof.clone(),
-                },
-            )
-            .unwrap();
-        assert!(plan.broadcast);
-        assert_eq!(plan.proof, Some(proof));
-    }
-
-    #[test]
-    fn spv_proof_rejects_unconfirmed_malformed_or_tampered_inputs() {
-        let state_root = [0x55; 32];
-        let publisher = AnchorPublisher {
-            evm_contract_address: "0x1111111111111111111111111111111111111111".into(),
-        };
-
-        // Insufficient confirmations.
-        let short_proof = build_valid_proof(&state_root, 1);
+        assert_eq!(
+            proof.verify(&state_root, 3).unwrap_err(),
+            ChainError::VerifierAbsent
+        );
         assert_eq!(
             publisher
-                .publish_bitcoin(&state_root, 2, &MockTransport { proof: short_proof })
+                .publish_bitcoin(&state_root, 3, &MockTransport { proof })
                 .unwrap_err(),
-            ChainError::BitcoinProof("insufficient_confirmations")
-        );
-
-        // Wrong state root payload.
-        let wrong_root_proof = build_valid_proof(&[0x99; 32], 2);
-        assert_eq!(
-            publisher
-                .publish_bitcoin(
-                    &state_root,
-                    2,
-                    &MockTransport {
-                        proof: wrong_root_proof
-                    }
-                )
-                .unwrap_err(),
-            ChainError::InvalidAnchorPrefix
-        );
-
-        // Tampered Merkle branch.
-        let mut bad_merkle = build_valid_proof(&state_root, 2);
-        bad_merkle.merkle_branch[0][0] ^= 0xff;
-        assert_eq!(
-            bad_merkle.verify(&state_root, 2).unwrap_err(),
-            ChainError::BitcoinProof("merkle_root_mismatch")
-        );
-
-        // Broken header chain.
-        let mut broken_chain = build_valid_proof(&state_root, 2);
-        broken_chain.headers[1][4] ^= 0x01;
-        assert_eq!(
-            broken_chain.verify(&state_root, 2).unwrap_err(),
-            ChainError::BitcoinProof("header_chain_broken")
+            ChainError::VerifierAbsent
         );
     }
 
     #[test]
-    fn http_bitcoin_rpc_broadcasts_with_auth_and_builds_verified_spv_proof() {
+    fn http_bitcoin_rpc_broadcast_op_return_enforces_auth() {
         let state_root = [0x77; 32];
+        let op_return = btc_op_return(&state_root);
         let proof = build_valid_proof(&state_root, 2);
         let raw_tx_hex = hex::encode(&proof.raw_tx);
         let mut txid_display = proof.txid;
@@ -1218,24 +1118,21 @@ mod tests {
             }
         });
 
-        let publisher = AnchorPublisher {
-            evm_contract_address: "0x2222222222222222222222222222222222222222".into(),
-        };
-        // Unauthenticated client rejected with GatewayAuth.
         let unauth = HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}"));
         assert_eq!(
-            publisher
-                .publish_bitcoin(&state_root, 2, &unauth)
-                .unwrap_err(),
+            unauth.broadcast_op_return(&op_return, 2).unwrap_err(),
             ChainError::RpcAuth
         );
 
-        // Authenticated client succeeds and validates SPV proof.
         let authed =
             HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}")).with_bearer_token("btc-secret");
-        let plan = publisher.publish_bitcoin(&state_root, 2, &authed).unwrap();
-        assert!(plan.broadcast);
-        assert_eq!(plan.proof.as_ref().unwrap().confirmations, 2);
+        let observed = authed.broadcast_op_return(&op_return, 2).unwrap();
+        assert_eq!(observed.confirmations, 2);
+        // Unpinned AnchorProof::verify fails closed; production settlement requires AnchorAttestation.
+        assert_eq!(
+            observed.verify(&state_root, 2).unwrap_err(),
+            ChainError::VerifierAbsent
+        );
     }
 
     #[test]
@@ -1367,13 +1264,16 @@ mod tests {
             ChainError::BitcoinProof("fee_rate_cap_exceeded")
         );
 
-        // 2. Within policy fee cap: PSBT funded (with lockUnspents+replaceable), signed by HSM, broadcast, SPV verified.
+        // 2. Within policy fee cap: PSBT funded (with lockUnspents+replaceable), signed by HSM, broadcast.
         high_fee.store(false, std::sync::atomic::Ordering::SeqCst);
-        let verified = rpc
+        let observed = rpc
             .broadcast_op_return_with_policy(&op_return, &policy, &signer)
             .unwrap();
-        verified.verify(&state_root, 2).unwrap();
-        assert_eq!(verified.txid_display_hex(), txid_hex);
+        assert_eq!(observed.txid_display_hex(), txid_hex);
+        assert_eq!(
+            observed.verify(&state_root, 2).unwrap_err(),
+            ChainError::VerifierAbsent
+        );
 
         // 3. RBF fee bump enforces cap and succeeds within cap.
         assert_eq!(

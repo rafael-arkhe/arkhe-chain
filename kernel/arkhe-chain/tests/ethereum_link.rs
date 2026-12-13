@@ -438,12 +438,8 @@ fn an_http_execution_client_reads_only_a_block_hash() {
 }
 
 #[test]
-fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
-    use arkhe_chain::{
-        build_single_leaf_mpt_proof, encode_rlp_bytes, encode_rlp_list, keccak256,
-        FinalizedExecutionHeader,
-    };
-    use sha2::{Digest, Sha256};
+fn authenticated_rpc_confirms_without_settling_and_unpinned_proof_fails_closed() {
+    use arkhe_chain::{EthStorageProof, EthereumSettlementProof, FinalizedExecutionHeader};
 
     let path = std::env::temp_dir().join(format!(
         "arkhe-chain-ethsettle-{}-{}",
@@ -465,46 +461,17 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
         .unwrap();
     node.propose_and_seal_block(TS).unwrap();
     let header = node.header_at(1).unwrap();
-    let arkhe_root = header.state_root;
     let exec_number = 21_000_000u64;
     let exec_hash = [0xab; 32];
     let contract = [0x44; 20];
     let storage_key = [0x55; 32];
 
-    // Build real Ethereum MPT storage and account proofs for arkhe_root.
-    let first_non_zero = arkhe_root.iter().position(|&b| b != 0).unwrap_or(32);
-    let slot_rlp = encode_rlp_bytes(&arkhe_root[first_non_zero..]);
-    let (storage_hash, storage_proof) =
-        build_single_leaf_mpt_proof(&keccak256(&storage_key), &slot_rlp);
-    let account_rlp = encode_rlp_list(&[
-        encode_rlp_bytes(&[]),
-        encode_rlp_bytes(&[]),
-        encode_rlp_bytes(&storage_hash),
-        encode_rlp_bytes(&keccak256(&[])),
-    ]);
-    let (state_root, account_proof) =
-        build_single_leaf_mpt_proof(&keccak256(&contract), &account_rlp);
-
-    let exec_leaf = FinalizedExecutionHeader::execution_leaf(exec_number, &exec_hash, &state_root);
-    let sibling = [0x77; 32];
-    let mut hasher = Sha256::new();
-    hasher.update(exec_leaf);
-    hasher.update(sibling);
-    let beacon_root: [u8; 32] = hasher.finalize().into();
-
     let exec_hash_hex = hex::encode(exec_hash);
-    let state_root_hex = hex::encode(state_root);
-    let storage_hash_hex = hex::encode(storage_hash);
-    let arkhe_root_hex = hex::encode(arkhe_root);
-    let beacon_root_hex = hex::encode(beacon_root);
-    let sibling_hex = hex::encode(sibling);
-    let acct_node_hex = hex::encode(&account_proof[0]);
-    let stor_node_hex = hex::encode(&storage_proof[0]);
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        for _ in 0..16 {
+        for _ in 0..8 {
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
             };
@@ -518,20 +485,8 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
                 let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
                 continue;
             }
-            let body = if req.contains("eth_getBlockByNumber") && req.contains("finalized") {
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x{exec_number:x}","hash":"0x{exec_hash_hex}","stateRoot":"0x{state_root_hex}"}}}}"#
-                )
-            } else if req.contains("eth_getBlockByNumber") {
+            let body = if req.contains("eth_getBlockByNumber") {
                 format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"hash":"0x{exec_hash_hex}"}}}}"#)
-            } else if req.contains("arkhe_getFinalizedHeader") {
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"slot":9000001,"beaconBlockRoot":"0x{beacon_root_hex}","executionNumber":{exec_number},"executionHash":"0x{exec_hash_hex}","stateRoot":"0x{state_root_hex}","attestedParticipants":450,"committeeSize":512,"finalityLeafIndex":0,"finalityBranch":["0x{sibling_hex}"]}}}}"#
-                )
-            } else if req.contains("eth_getProof") {
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"storageHash":"0x{storage_hash_hex}","accountProof":["0x{acct_node_hex}"],"storageProof":[{{"value":"0x{arkhe_root_hex}","proof":["0x{stor_node_hex}"]}}]}}}}"#
-                )
             } else {
                 r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method"}}"#.to_string()
             };
@@ -542,6 +497,41 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
             let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
         }
     });
+
+    // Legacy unpinned proof API fails closed with VerifierAbsent.
+    let dummy_proof = EthereumSettlementProof {
+        finalized_header: FinalizedExecutionHeader {
+            slot: 9_000_001,
+            beacon_block_root: [0x77; 32],
+            execution_number: exec_number,
+            execution_hash: exec_hash,
+            state_root: header.state_root,
+            attested_participants: 450,
+            committee_size: 512,
+            finality_branch: vec![],
+            finality_leaf_index: 0,
+        },
+        storage_proof: EthStorageProof {
+            address: contract,
+            storage_key,
+            storage_value: header.state_root,
+            account_proof: vec![],
+            storage_hash: [0x66; 32],
+            storage_proof: vec![],
+        },
+    };
+    assert_eq!(
+        node.cite_ethereum_execution_with_proof(
+            1,
+            EthereumExecutionId {
+                number: exec_number,
+                hash: exec_hash,
+            },
+            &dummy_proof,
+        )
+        .unwrap_err(),
+        ChainError::VerifierAbsent
+    );
 
     let cited = node
         .cite_ethereum_execution(
@@ -563,20 +553,36 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
         ChainError::GatewayAuth
     );
 
-    // Authenticated RPC verifies finalized header + MPT proof and persists settled: true.
-    let authed_rpc =
-        HttpExecutionRpc::with_bearer_token(format!("http://127.0.0.1:{port}"), "eth-secret-token")
-            .with_anchor_storage(contract, storage_key);
-    let settled = node.confirm_ethereum_execution(1, &authed_rpc).unwrap();
-    assert!(settled.confirmed);
-    assert!(settled.settled);
-    assert!(settled.proof_digest.is_some());
-    assert!(std::fs::read(&path).unwrap().starts_with(b"AKGCHN12"));
+    // Authenticated RPC confirms execution hash without granting settled: true.
+    let authed_rpc = HttpExecutionRpc::new(format!("http://127.0.0.1:{port}"))
+        .with_bearer_token("eth-secret-token")
+        .with_anchor_storage(contract, storage_key);
+    let confirmed = node.confirm_ethereum_execution(1, &authed_rpc).unwrap();
+    assert!(confirmed.confirmed);
+    assert!(!confirmed.settled);
+    assert!(confirmed.proof_digest.is_none());
+    assert!(confirmed.attestation_digest.is_none());
+    assert!(std::fs::read(&path).unwrap().starts_with(b"AKGCHNS7"));
     drop(node);
 
-    // Reload from disk and verify settled: true and proof_digest persist.
+    // Verify read compatibility for legacy MAGIC_V12 snapshots: legacy proof_digest
+    // loads cleanly without marking the citation as settled: true.
+    let v7_bytes = std::fs::read(&path).unwrap();
+    let genesis_tail = &v7_bytes[v7_bytes.len() - 32..];
+    let body_without_magic_and_genesis = &v7_bytes[8..v7_bytes.len() - 32];
+    let legacy_proof_digest = [0x99u8; 32];
+    let mut v12_bytes = Vec::new();
+    v12_bytes.extend_from_slice(b"AKGCHN12");
+    v12_bytes.push(0x00); // flags: no sync, no committed, no attestations
+    v12_bytes.extend_from_slice(body_without_magic_and_genesis);
+    v12_bytes.push(1); // proof_digest present for the 1 stored ethereum_link
+    v12_bytes.extend_from_slice(&legacy_proof_digest);
+    v12_bytes.extend_from_slice(genesis_tail);
+    let v12_path = path.with_extension("v12");
+    std::fs::write(&v12_path, &v12_bytes).unwrap();
+
     let reopened = ArkheNode::open(
-        &path,
+        &v12_path,
         "validator-a",
         &common::SECRET_A,
         common::validators(),
@@ -584,11 +590,13 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
     )
     .unwrap();
     let loaded = reopened.ethereum_citation(1).unwrap().unwrap();
-    assert!(loaded.settled);
-    assert!(loaded.confirmed);
-    assert_eq!(loaded.proof_digest, settled.proof_digest);
+    assert_eq!(loaded.proof_digest, Some(legacy_proof_digest));
+    assert!(!loaded.settled);
+    assert!(!loaded.confirmed);
+    assert!(loaded.attestation_digest.is_none());
     drop(reopened);
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&v12_path);
 }
 
 fn serve_raw(response: String) -> String {

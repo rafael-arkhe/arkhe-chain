@@ -116,7 +116,6 @@ pub fn ethereum_link_with_proof(
     proof_digest: Option<[u8; 32]>,
 ) -> EthereumLink {
     let preimage = ethereum_link_preimage(header, &arkhe_block_hash, execution);
-    let settled = proof_digest.is_some();
     EthereumLink {
         arkhe_height: header.block_number,
         arkhe_block_hash,
@@ -124,8 +123,8 @@ pub fn ethereum_link_with_proof(
         execution_number: execution.number,
         execution_hash: execution.hash,
         commitment: ethereum_link_commitment(&preimage),
-        settled,
-        confirmed: settled,
+        settled: false,
+        confirmed: false,
         proof_digest,
         attestation_digest: None,
     }
@@ -163,48 +162,11 @@ impl FinalizedExecutionHeader {
         hasher.finalize().into()
     }
 
-    pub fn verify(&self, execution: EthereumExecutionId) -> Result<(), ChainError> {
-        if self.slot == 0
-            || self.beacon_block_root == [0u8; 32]
-            || self.execution_hash == [0u8; 32]
-            || self.state_root == [0u8; 32]
-        {
-            return Err(ChainError::EthereumProof("zero_finalized_header_field"));
-        }
-        if self.execution_number != execution.number || self.execution_hash != execution.hash {
-            return Err(ChainError::EthereumConflict);
-        }
-        if self.committee_size == 0
-            || self.attested_participants > self.committee_size
-            || (self.attested_participants as u64) * 3 < (self.committee_size as u64) * 2
-        {
-            return Err(ChainError::EthereumProof("sync_committee_quorum_absent"));
-        }
-        if self.finality_branch.len() > MAX_FINALITY_BRANCH_DEPTH {
-            return Err(ChainError::EthereumProof("finality_branch_too_deep"));
-        }
-        let mut current = Self::execution_leaf(
-            self.execution_number,
-            &self.execution_hash,
-            &self.state_root,
-        );
-        let mut idx = self.finality_leaf_index;
-        for sibling in &self.finality_branch {
-            let mut hasher = Sha256::new();
-            if idx & 1 == 0 {
-                hasher.update(current);
-                hasher.update(sibling);
-            } else {
-                hasher.update(sibling);
-                hasher.update(current);
-            }
-            current = hasher.finalize().into();
-            idx >>= 1;
-        }
-        if idx != 0 || current != self.beacon_block_root {
-            return Err(ChainError::EthereumProof("finality_branch_mismatch"));
-        }
-        Ok(())
+    /// Aposentado em produção: sem verificação de assinatura BLS12-381 do comitê de
+    /// sincronização nem checkpoint fixado, falha fechada com [`ChainError::VerifierAbsent`].
+    /// Utilize `ArkheNode::settle_ethereum_execution` com uma `AnchorAttestation` verificada.
+    pub fn verify(&self, _execution: EthereumExecutionId) -> Result<(), ChainError> {
+        Err(ChainError::VerifierAbsent)
     }
 }
 
@@ -277,15 +239,14 @@ impl EthereumSettlementProof {
         *hasher.finalize().as_bytes()
     }
 
+    /// Aposentado em produção: falha fechada com [`ChainError::VerifierAbsent`].
+    /// Utilize `ArkheNode::settle_ethereum_execution` com `AnchorAttestation` e `AnchorTrustPolicy`.
     pub fn verify(
         &self,
-        execution: EthereumExecutionId,
-        expected_arkhe_root: &[u8; 32],
+        _execution: EthereumExecutionId,
+        _expected_arkhe_root: &[u8; 32],
     ) -> Result<[u8; 32], ChainError> {
-        self.finalized_header.verify(execution)?;
-        self.storage_proof
-            .verify(&self.finalized_header.state_root, expected_arkhe_root)?;
-        Ok(self.digest())
+        Err(ChainError::VerifierAbsent)
     }
 }
 
@@ -453,14 +414,19 @@ impl HttpExecutionRpc {
     fn rpc(&self, method: &str, params: &str) -> Result<serde_json::Value, ChainError> {
         let body =
             format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":{params}}}");
-        let raw = post_json_authenticated(&self.endpoint, &body, self.bearer_token.as_deref())
-            .map_err(|err| {
-                if err == ChainError::RpcAuth && self.anchor_contract.is_none() {
-                    ChainError::GatewayAuth
-                } else {
-                    err
-                }
-            })?;
+        let raw = post_json_with_config(
+            &self.endpoint,
+            &body,
+            self.auth.as_ref(),
+            self.custom_root_ca_pem.as_deref(),
+        )
+        .map_err(|err| {
+            if err == ChainError::RpcAuth {
+                ChainError::GatewayAuth
+            } else {
+                err
+            }
+        })?;
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| ChainError::RpcUnavailable)?;
         if value.get("error").is_some_and(|e| !e.is_null()) {
@@ -477,92 +443,6 @@ impl ExecutionRpc for HttpExecutionRpc {
             return Err(ChainError::RpcUnavailable);
         };
         parse_hex_bytes32(text)
-    }
-
-    fn settlement_proof(
-        &self,
-        link: &EthereumLink,
-    ) -> Result<Option<EthereumSettlementProof>, ChainError> {
-        let (Some(contract), Some(storage_key)) = (self.anchor_contract, self.storage_key) else {
-            return Ok(None);
-        };
-        let (fin_number, fin_hash, fin_state_root) = self.finalized_block()?;
-        if fin_number < link.execution_number {
-            return Err(ChainError::EthereumProof("execution_not_finalized"));
-        }
-        let header_resp = self.rpc(
-            "arkhe_getFinalizedHeader",
-            &format!("[\"0x{:x}\"]", link.execution_number),
-        )?;
-        let Some(h) = header_resp.get("result").filter(|v| v.is_object()) else {
-            return Err(ChainError::EthereumProof("missing_finalized_header"));
-        };
-        let slot = h
-            .get("slot")
-            .and_then(|v| v.as_u64())
-            .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?;
-        let beacon_block_root = parse_hex_bytes32(
-            h.get("beaconBlockRoot")
-                .and_then(|v| v.as_str())
-                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?,
-        )?;
-        let execution_number = if let Some(n) = h.get("executionNumber").and_then(|v| v.as_u64()) {
-            n
-        } else {
-            fin_number
-        };
-        let execution_hash = if let Some(s) = h.get("executionHash").and_then(|v| v.as_str()) {
-            parse_hex_bytes32(s)?
-        } else {
-            fin_hash
-        };
-        let state_root = if let Some(s) = h.get("stateRoot").and_then(|v| v.as_str()) {
-            parse_hex_bytes32(s)?
-        } else {
-            fin_state_root
-        };
-        let attested_participants =
-            h.get("attestedParticipants")
-                .and_then(|v| v.as_u64())
-                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))? as u32;
-        let committee_size =
-            h.get("committeeSize")
-                .and_then(|v| v.as_u64())
-                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))? as u32;
-        let finality_leaf_index = h
-            .get("finalityLeafIndex")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let branch_arr = h
-            .get("finalityBranch")
-            .and_then(|v| v.as_array())
-            .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?;
-        if branch_arr.len() > MAX_FINALITY_BRANCH_DEPTH {
-            return Err(ChainError::EthereumProof("finality_branch_too_deep"));
-        }
-        let mut finality_branch = Vec::with_capacity(branch_arr.len());
-        for item in branch_arr {
-            let s = item
-                .as_str()
-                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?;
-            finality_branch.push(parse_hex_bytes32(s)?);
-        }
-
-        let storage_proof = self.get_proof(contract, storage_key, link.execution_number)?;
-        Ok(Some(EthereumSettlementProof {
-            finalized_header: FinalizedExecutionHeader {
-                slot,
-                beacon_block_root,
-                execution_number,
-                execution_hash,
-                state_root,
-                attested_participants,
-                committee_size,
-                finality_branch,
-                finality_leaf_index,
-            },
-            storage_proof,
-        }))
     }
 }
 
@@ -1158,6 +1038,7 @@ fn encode_usize_be(len: usize) -> Vec<u8> {
 }
 
 /// Construct a valid single-leaf MPT root and proof for `key_hash -> value`.
+#[cfg(test)]
 pub fn build_single_leaf_mpt_proof(key_hash: &[u8; 32], value: &[u8]) -> ([u8; 32], Vec<Vec<u8>>) {
     // Even-length 64-nibble leaf path: HP prefix 0x20 followed by 32 raw key_hash bytes.
     let mut hp = Vec::with_capacity(33);
@@ -1240,20 +1121,26 @@ mod tests {
             },
         };
 
-        let digest = proof.verify(execution, &arkhe_root).unwrap();
-        assert_eq!(digest, proof.digest());
-
-        // Reject insufficient sync committee quorum.
-        let mut low_quorum = proof.clone();
-        low_quorum.finalized_header.attested_participants = 300;
+        // Unpinned light-client settlement proofs fail closed in production.
         assert_eq!(
-            low_quorum.verify(execution, &arkhe_root).unwrap_err(),
-            ChainError::EthereumProof("sync_committee_quorum_absent")
+            proof.finalized_header.verify(execution).unwrap_err(),
+            ChainError::VerifierAbsent
+        );
+        assert_eq!(
+            proof.verify(execution, &arkhe_root).unwrap_err(),
+            ChainError::VerifierAbsent
         );
 
-        // Reject mismatched Arkhe state root.
+        // Pure MPT storage proof verification against a given state root still works.
+        proof
+            .storage_proof
+            .verify(&state_root, &arkhe_root)
+            .unwrap();
         assert_eq!(
-            proof.verify(execution, &[0x99; 32]).unwrap_err(),
+            proof
+                .storage_proof
+                .verify(&state_root, &[0x99; 32])
+                .unwrap_err(),
             ChainError::EthereumProof("storage_value_mismatch")
         );
     }
