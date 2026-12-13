@@ -8,7 +8,9 @@ use crate::actuators::{
 };
 use crate::barrier::{BarrierError, BarrierSupervisor, ReconciliationRecord, SafeStopMode};
 use crate::cia402::{control_bits, Cia402State, RxPdo, TxPdo};
-use crate::ring::{RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth};
+use crate::ring::{
+    RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth, TransportMode,
+};
 use crate::sdo::{SdoChannel, SdoError, SdoRequest, SdoResponse};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, MediatedGrant};
@@ -42,6 +44,7 @@ pub enum MasterError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BusTelemetrySnapshot {
     pub cycle_seq: u64,
+    pub transport_mode: TransportMode,
     pub upper_dof_count: usize,
     pub lower_dof_count: usize,
     pub energized: bool,
@@ -300,6 +303,11 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.barrier.reconciliation_log()
     }
 
+    /// Conclui a reconciliação explícita de operador após inspeção dos 33 drives.
+    pub fn acknowledge_reconciliation(&mut self) {
+        self.barrier.acknowledge_reconciliation();
+    }
+
     /// Solicita concessão mediada da `arkhe-barrier` para autorizar a energização dos drives.
     #[allow(clippy::too_many_arguments)]
     pub fn authorize_with_barrier(
@@ -538,10 +546,16 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.sdo_channel.try_pop_response()
     }
 
+    /// Retorna se o mestre está atualmente autorizado e com energização solicitada.
+    pub fn is_energized(&self) -> bool {
+        self.energized
+    }
+
     /// Produz um snapshot serializável da telemetria de 33 DOF para o runtime cognitivo.
     pub fn telemetry_snapshot(&self) -> BusTelemetrySnapshot {
         BusTelemetrySnapshot {
             cycle_seq: self.cycle_seq,
+            transport_mode: self.transport.transport_mode(),
             upper_dof_count: UPPER_DOF_COUNT,
             lower_dof_count: LOWER_DOF_COUNT,
             energized: self.energized,
@@ -560,6 +574,13 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
                 .filter(|r| r.requires_reconciliation)
                 .count(),
         }
+    }
+
+    /// Envia imediatamente um quadro de parada segura (Quick Stop ou STO) nos 33 drives.
+    pub fn send_safe_stop_frame(&mut self, mode: SafeStopMode) {
+        self.energized = false;
+        self.safe_stop_mode = mode;
+        self.apply_safe_stop_frame(mode);
     }
 
     fn apply_safe_stop_frame(&mut self, mode: SafeStopMode) {
