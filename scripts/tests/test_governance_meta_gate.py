@@ -32,7 +32,9 @@ def _load_verify_gate0() -> object:
 
 
 class ReleaseGovernanceContractTests(unittest.TestCase):
-    def test_verify_gate0_emits_valid_v2_schema_on_template_and_rejects_omitted_error_details(self) -> None:
+    def test_verify_gate0_emits_valid_v2_schema_on_template_and_rejects_omitted_error_details(
+        self,
+    ) -> None:
         mod = _load_verify_gate0()
         template = ROOT / rgc.GATE0_TEMPLATE_REL
         payload = mod.validate_gate0_report(template)
@@ -166,7 +168,9 @@ class ReleasePolicyGeneratorTests(unittest.TestCase):
             # Introduce drift in policy.yaml
             policy_path = tmp_root / grp.POLICY_YAML_REL
             policy_path.write_text(
-                policy_path.read_text(encoding="utf-8").replace("arkhe-verify-v0.1.0-alpha.1", "refs/heads/main"),
+                policy_path.read_text(encoding="utf-8").replace(
+                    "arkhe-verify-v0.1.0-alpha.1", "refs/heads/main"
+                ),
                 encoding="utf-8",
             )
             drifted = grp.check_drift(tmp_root)

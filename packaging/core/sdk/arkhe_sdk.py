@@ -13,8 +13,7 @@ from pathlib import Path
 _SDK_DIR = str(Path(__file__).resolve().parent)
 if _SDK_DIR not in sys.path:
     sys.path.insert(0, _SDK_DIR)
-from arkhe_l10n import resolve_locale, t
-
+from arkhe_l10n import resolve_locale, t  # noqa: E402
 
 _OPTIONAL_BINDING_KEYS = (
     "subject_sha256",

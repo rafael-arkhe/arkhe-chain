@@ -3,13 +3,15 @@
 Does not sign the checkpoint, contact Rekor or read a live database. Export a
 transactionally consistent prefix using the application, then run this packager.
 """
+
 import argparse
 import base64
 import json
 from pathlib import Path
+
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from replicate import DOMAIN, FileStore, canonical, sha, MAX_OBJECT
+from replicate import DOMAIN, MAX_OBJECT, FileStore, canonical, sha
 
 
 def export(store, checkpoint, bundle, blocks, key, tenant, stream, sequence, previous):
@@ -28,10 +30,18 @@ def export(store, checkpoint, bundle, blocks, key, tenant, stream, sequence, pre
         obj = {"key": "objects/" + sha(data), "sha256": sha(data), "size": len(data)}
         store.put_once(obj["key"], data)
         objects.append(obj)
-    m = {"schema": "arkhe-replica-v2", "tenant": tenant, "stream": stream,
-         "writer_epoch": snapshot["writer_epoch"],
-         "sequence": sequence, "previous": previous, "objects": objects}
-    raw = canonical({"manifest": m, "signature": base64.b64encode(key.sign(DOMAIN + canonical(m))).decode()})
+    m = {
+        "schema": "arkhe-replica-v2",
+        "tenant": tenant,
+        "stream": stream,
+        "writer_epoch": snapshot["writer_epoch"],
+        "sequence": sequence,
+        "previous": previous,
+        "objects": objects,
+    }
+    raw = canonical(
+        {"manifest": m, "signature": base64.b64encode(key.sign(DOMAIN + canonical(m))).decode()}
+    )
     manifest_key = "manifests/" + sha(raw) + ".json"
     store.put_once(manifest_key, raw)
     return manifest_key
@@ -39,9 +49,19 @@ def export(store, checkpoint, bundle, blocks, key, tenant, stream, sequence, pre
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--checkpoint", required=True, type=Path, help="Signed recoverable ReplicaBundle JSON, not a bare checkpoint")
+    p.add_argument(
+        "--checkpoint",
+        required=True,
+        type=Path,
+        help="Signed recoverable ReplicaBundle JSON, not a bare checkpoint",
+    )
     p.add_argument("--bundle", required=True, type=Path)
-    p.add_argument("--blocks", nargs="+", type=Path, help="Optional pre-split hashes; default is one immutable hash block per journal record")
+    p.add_argument(
+        "--blocks",
+        nargs="+",
+        type=Path,
+        help="Optional pre-split hashes; default is one immutable hash block per journal record",
+    )
     p.add_argument("--signing-key", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--tenant", required=True)
@@ -53,7 +73,21 @@ if __name__ == "__main__":
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError("manifest signing key must be Ed25519")
     snapshot = a.checkpoint.read_bytes()
-    blocks = ([b.read_bytes() for b in a.blocks] if a.blocks else
-              [bytes(r["envelope"]["record_hash"]) for r in json.loads(snapshot)["records"]])
-    print(export(FileStore(a.output), snapshot, a.bundle.read_bytes(), blocks,
-                 key, a.tenant, a.stream, a.sequence, a.previous))
+    blocks = (
+        [b.read_bytes() for b in a.blocks]
+        if a.blocks
+        else [bytes(r["envelope"]["record_hash"]) for r in json.loads(snapshot)["records"]]
+    )
+    print(
+        export(
+            FileStore(a.output),
+            snapshot,
+            a.bundle.read_bytes(),
+            blocks,
+            key,
+            a.tenant,
+            a.stream,
+            a.sequence,
+            a.previous,
+        )
+    )

@@ -58,7 +58,9 @@ def validate_lockfile(lockfile_path: Path) -> list[str]:
         pkg_spec = tokens[0]
         match = PINNED_PKG_RE.match(pkg_spec)
         if not match:
-            errors.append(f"{lockfile_path}: entry #{idx} is not strictly version-pinned (`pkg==ver`): {pkg_spec!r}")
+            errors.append(
+                f"{lockfile_path}: entry #{idx} is not strictly version-pinned (`pkg==ver`): {pkg_spec!r}"
+            )
             continue
         pkg_name = match.group(1).lower()
         seen_packages.add(pkg_name)
@@ -68,11 +70,15 @@ def validate_lockfile(lockfile_path: Path) -> list[str]:
             continue
         for tok in hash_tokens:
             if not SHA256_HASH_RE.match(tok):
-                errors.append(f"{lockfile_path}: package {pkg_spec!r} has invalid hash token {tok!r}")
+                errors.append(
+                    f"{lockfile_path}: package {pkg_spec!r} has invalid hash token {tok!r}"
+                )
 
     missing = sorted(REQUIRED_PACKAGES - seen_packages)
     if missing:
-        errors.append(f"{lockfile_path}: missing required formal proof package(s): {', '.join(missing)}")
+        errors.append(
+            f"{lockfile_path}: missing required formal proof package(s): {', '.join(missing)}"
+        )
 
     return errors
 
@@ -95,8 +101,12 @@ def validate_formal_workflow(workflow_path: Path) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify hash-pinned formal proof Python lockfile and formal.yml.")
-    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root directory.")
+    parser = argparse.ArgumentParser(
+        description="Verify hash-pinned formal proof Python lockfile and formal.yml."
+    )
+    parser.add_argument(
+        "--root", type=Path, default=DEFAULT_ROOT, help="Repository root directory."
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
 
@@ -105,12 +115,16 @@ def main(argv: list[str] | None = None) -> int:
     errors.extend(validate_formal_workflow(root / FORMAL_WORKFLOW_REL))
 
     if errors:
-        print(f"FAIL: Formal lockfile verification failed ({len(errors)} error(s)):", file=sys.stderr)
+        print(
+            f"FAIL: Formal lockfile verification failed ({len(errors)} error(s)):", file=sys.stderr
+        )
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print(f"PASS: Formal proof lockfile ({LOCKFILE_REL}) and {FORMAL_WORKFLOW_REL} are strictly hash-pinned.")
+    print(
+        f"PASS: Formal proof lockfile ({LOCKFILE_REL}) and {FORMAL_WORKFLOW_REL} are strictly hash-pinned."
+    )
     return 0
 
 

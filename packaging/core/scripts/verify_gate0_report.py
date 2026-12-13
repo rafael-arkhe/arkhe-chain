@@ -36,7 +36,9 @@ def _load_governance_contract() -> Any | None:
     contract_path = repo_root / "scripts" / "release_governance_contract.py"
     if not contract_path.is_file():
         return None
-    spec = importlib.util.spec_from_file_location("_arkhe_release_governance_contract", contract_path)
+    spec = importlib.util.spec_from_file_location(
+        "_arkhe_release_governance_contract", contract_path
+    )
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
@@ -45,7 +47,9 @@ def _load_governance_contract() -> Any | None:
 
 
 _CONTRACT = _load_governance_contract()
-SCHEMA = _CONTRACT.GATE0_REPORT_SCHEMA_V2 if _CONTRACT is not None else "arkhe-gate0-report-check/v2"
+SCHEMA = (
+    _CONTRACT.GATE0_REPORT_SCHEMA_V2 if _CONTRACT is not None else "arkhe-gate0-report-check/v2"
+)
 DEFAULT_EXPECTED_TAG = "arkhe-verify-v0.1.0-alpha.1"
 DEFAULT_EXPECTED_COMMIT = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
 DEFAULT_EXPECTED_RUN_ID = "45625806852"
@@ -185,7 +189,9 @@ def _validate_utc_timestamp(ts: str) -> bool:
         dt = datetime.fromisoformat(normalized)
     except ValueError:
         return False
-    return dt.tzinfo is not None and dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
+    return (
+        dt.tzinfo is not None and dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
+    )
 
 
 def _checkbox_checked(text: str, line_pattern: str) -> bool:
@@ -196,7 +202,9 @@ def _checkbox_checked(text: str, line_pattern: str) -> bool:
     return bool(pattern.search(text))
 
 
-def _inline_option_checked(text: str, line_prefix: str, yes_pattern: str, no_pattern: str) -> tuple[bool, bool]:
+def _inline_option_checked(
+    text: str, line_prefix: str, yes_pattern: str, no_pattern: str
+) -> tuple[bool, bool]:
     line_re = re.compile(rf"^\s*-\s*\*\*.*{line_prefix}.*$", re.IGNORECASE | re.MULTILINE)
     match = line_re.search(text)
     if not match:
@@ -268,7 +276,9 @@ def _record_error(
     error_details.append(detail)
 
 
-def verify_attestation_bundle(attestation_path: Path, archive_name: str, expected_sha256: str) -> list[str]:
+def verify_attestation_bundle(
+    attestation_path: Path, archive_name: str, expected_sha256: str
+) -> list[str]:
     errors, _ = verify_attestation_bundle_detailed(attestation_path, archive_name, expected_sha256)
     return errors
 
@@ -576,7 +586,9 @@ def validate_gate0_report(
                 actual=normalized_sha,
             )
 
-    sha_yes, sha_no = _inline_option_checked(text, r"Bate com `RELEASE-SHA256SUMS`\?", r"Sim", r"N[ãa]o")
+    sha_yes, sha_no = _inline_option_checked(
+        text, r"Bate com `RELEASE-SHA256SUMS`\?", r"Sim", r"N[ãa]o"
+    )
     if not sha_yes or sha_no:
         _record_error(
             errors,
@@ -614,7 +626,9 @@ def validate_gate0_report(
             actual=False,
         )
     else:
-        warnings.append("Seção 2: Atestação Sigstore (`gh attestation verify`) não foi marcada como PASS")
+        warnings.append(
+            "Seção 2: Atestação Sigstore (`gh attestation verify`) não foi marcada como PASS"
+        )
 
     vr_yes, vr_no = _inline_option_checked(
         text, r"verify_release\.py --kit \. --run-gate0", r"PASS\s*\(exit 0", r"FAIL"
@@ -630,7 +644,9 @@ def validate_gate0_report(
         )
 
     if attestation_path is not None and archive_name and HEX64_RE.match(normalized_sha):
-        att_errors, att_details = verify_attestation_bundle_detailed(attestation_path, archive_name, normalized_sha)
+        att_errors, att_details = verify_attestation_bundle_detailed(
+            attestation_path, archive_name, normalized_sha
+        )
         errors.extend(att_errors)
         error_details.extend(att_details)
 
@@ -718,7 +734,9 @@ def validate_gate0_report(
             section=4,
             field="boundary_pass",
         )
-    if not _checkbox_checked(text, r"Confirmado que `fixtures/` usa chaves públicas de laboratório"):
+    if not _checkbox_checked(
+        text, r"Confirmado que `fixtures/` usa chaves públicas de laboratório"
+    ):
         _record_error(
             errors,
             error_details,
@@ -758,17 +776,36 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Valida um relatório de auditoria Gate 0 (M1) de terceiros contra RELEASE-SHA256SUMS, metadados Sigstore e os 9 vereditos obrigatórios."
     )
-    parser.add_argument("--report", type=Path, required=True, help="Caminho para o arquivo Markdown GATE0-REPORT preenchido.")
-    parser.add_argument("--checksums", type=Path, help="Caminho opcional para o arquivo RELEASE-SHA256SUMS.")
+    parser.add_argument(
+        "--report",
+        type=Path,
+        required=True,
+        help="Caminho para o arquivo Markdown GATE0-REPORT preenchido.",
+    )
+    parser.add_argument(
+        "--checksums", type=Path, help="Caminho opcional para o arquivo RELEASE-SHA256SUMS."
+    )
     parser.add_argument(
         "--results-md",
         type=Path,
         help="Caminho opcional para o RESULTS.md da Fase B contendo entradas de RELEASE-SHA256SUMS.",
     )
-    parser.add_argument("--attestation", type=Path, help="Caminho opcional para o pacote attestation.json do Sigstore.")
-    parser.add_argument("--expected-tag", default=DEFAULT_EXPECTED_TAG, help="Tag de release esperada.")
-    parser.add_argument("--expected-commit", default=DEFAULT_EXPECTED_COMMIT, help="SHA de commit de release esperado.")
-    parser.add_argument("--expected-run-id", default=DEFAULT_EXPECTED_RUN_ID, help="ID do run de CI esperado.")
+    parser.add_argument(
+        "--attestation",
+        type=Path,
+        help="Caminho opcional para o pacote attestation.json do Sigstore.",
+    )
+    parser.add_argument(
+        "--expected-tag", default=DEFAULT_EXPECTED_TAG, help="Tag de release esperada."
+    )
+    parser.add_argument(
+        "--expected-commit",
+        default=DEFAULT_EXPECTED_COMMIT,
+        help="SHA de commit de release esperado.",
+    )
+    parser.add_argument(
+        "--expected-run-id", default=DEFAULT_EXPECTED_RUN_ID, help="ID do run de CI esperado."
+    )
     parser.add_argument("--json", action="store_true", help="Emite saída JSON legível por máquina.")
     args = parser.parse_args(argv)
 
@@ -793,7 +830,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"eligible_to_close_m1=true)"
             )
         else:
-            print(f"FAIL: relatório Gate 0 rejeitado ({len(result['errors'])} erro(s)):", file=sys.stderr)
+            print(
+                f"FAIL: relatório Gate 0 rejeitado ({len(result['errors'])} erro(s)):",
+                file=sys.stderr,
+            )
             for err in result["errors"]:
                 print(f"  - {err}", file=sys.stderr)
 

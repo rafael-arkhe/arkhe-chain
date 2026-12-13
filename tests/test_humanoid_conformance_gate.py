@@ -16,10 +16,8 @@ Cobre:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -27,6 +25,8 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -37,13 +37,13 @@ sys.path.insert(0, str(REPO_ROOT / "cognition" / "arkhe-runtime"))
 import conformance_attestation as att  # noqa: E402
 import consolidate_humanoid_conformance as consolidator  # noqa: E402
 from arkhe_runtime.gate import (  # noqa: E402
-    MetacognitiveGate,
     REJECTED_AUTHORITY_VIOLATION,
+    MetacognitiveGate,
     SelfImprovementProposal,
 )
 from arkhe_runtime.perception import (  # noqa: E402
-    AsyncVisionTier,
     CONTROL_LOOP_BUDGET_US,
+    AsyncVisionTier,
     DecoupledPerceptionPipeline,
     ProprioceptiveEkfLoop,
     ProprioceptiveSample,
@@ -66,6 +66,7 @@ def _build_signed_ledger_fixture(
     quadratic_sha: str = "3" * 40,
     generated_at_utc: str = "2026-12-13T16:00:00Z",
     hil_orin: bool = True,
+    verification_mode: str = "REAL_PIPELINE",
 ) -> dict[str, Ed25519PrivateKey]:
     repo_shas = {
         "rafael-arkhe/arkhe": arkhe_sha,
@@ -143,6 +144,7 @@ def _build_signed_ledger_fixture(
                     "title": f"Invariante {inv_id}",
                     "requirement": f"Requisito formal de {inv_id}",
                     "status": "PASS",
+                    "verification_mode": verification_mode,
                 }
                 for inv_id in inv_ids
             ],
@@ -196,6 +198,7 @@ def _build_signed_ledger_fixture(
                     "title": f"Invariante secundária {inv_id}",
                     "requirement": f"Requisito secundário de {inv_id}",
                     "status": "PASS",
+                    "verification_mode": verification_mode,
                 }
                 for inv_id in inv_ids
             ],
@@ -283,6 +286,37 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
                 1,
             )
 
+    def test_pc5_pass_with_synthetic_stub_forces_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            keys = _build_signed_ledger_fixture(tmp_dir)
+            perc_path = tmp_dir / "perception_conformance_report.attestation.json"
+            perc_env = json.loads(perc_path.read_text(encoding="utf-8"))
+            perc_payload = perc_env["payload"]
+            for inv in perc_payload["invariants"]:
+                if inv["id"] == "PC-5":
+                    inv["status"] = "PASS"
+                    inv["verification_mode"] = "SYNTHETIC_STUB"
+            resigned = att.sign_conformance_report(
+                perc_payload,
+                repository="rafael-arkhe/arkhe-chain",
+                commit_sha=perc_env["commit_sha"],
+                key_id="ci-arkhe-chain-ed25519-v1",
+                private_key=keys["ci-arkhe-chain-ed25519-v1"],
+                generated_at_utc=perc_env["generated_at_utc"],
+                runner_environment=perc_env["runner_environment"],
+            )
+            _write_json(perc_path, resigned)
+
+            result = consolidator.consolidate_reports(
+                tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
+            )
+            self.assertEqual(result["verdict"], "BLOCKED")
+            self.assertTrue(
+                any("PC-5" in err and "SYNTHETIC_STUB" in err for err in result["validation_errors"]),
+                result["validation_errors"],
+            )
+
     def test_replaying_attestation_from_older_commit_fails_head_verification_with_exit_1(
         self,
     ) -> None:
@@ -312,7 +346,10 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
-                any("diverge do HEAD do manifesto de release" in err for err in result["validation_errors"]),
+                any(
+                    "diverge do HEAD do manifesto de release" in err
+                    for err in result["validation_errors"]
+                ),
                 result["validation_errors"],
             )
             self.assertEqual(
@@ -372,7 +409,10 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
-                any("quadratic-agi" in err or "containment_secondary" in err for err in result["validation_errors"]),
+                any(
+                    "quadratic-agi" in err or "containment_secondary" in err
+                    for err in result["validation_errors"]
+                ),
                 result["validation_errors"],
             )
 
@@ -402,6 +442,7 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             self.assertEqual(ready["validation_errors"], [])
             self.assertEqual(ready["verdict"], "READY_FOR_HARDWARE")
             self.assertEqual(ready["summary"]["passed_invariants"], 26)
+            self.assertEqual(ready["summary"]["real_pipeline_invariants"], 26)
             self.assertEqual(ready["summary"]["release_blockers_passed"], 5)
             self.assertEqual(
                 consolidator.main(
@@ -546,6 +587,7 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             for inv in perc_payload["invariants"]:
                 if inv["id"] == "PC-5":
                     inv["status"] = "NOT_VERIFIED"
+                    inv["verification_mode"] = "SYNTHETIC_STUB"
             resigned = att.sign_conformance_report(
                 perc_payload,
                 repository="rafael-arkhe/arkhe-chain",
@@ -677,8 +719,7 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
             proc_build = subprocess.run(
                 [cargo, "build", "-p", "arkhe-gate", "--bin", "safety_plane_daemon"],
                 cwd=REPO_ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
             )
             if proc_build.returncode != 0:

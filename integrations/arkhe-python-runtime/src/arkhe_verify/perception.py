@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -31,7 +31,7 @@ class FusedPerceptionSnapshot:
     obstacles: tuple[ObstacleDetection, ...] = field(default_factory=tuple)
 
     @classmethod
-    def from_bridge_json(cls, raw_json: str | bytes) -> "FusedPerceptionSnapshot":
+    def from_bridge_json(cls, raw_json: str | bytes) -> FusedPerceptionSnapshot:
         payload: dict[str, Any] = json.loads(raw_json)
         prop = payload["proprioceptive"]
         vision = payload.get("vision") or {}

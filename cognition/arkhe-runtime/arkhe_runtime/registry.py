@@ -2,7 +2,7 @@ import copy
 import importlib.metadata
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
-from typing import Any, Dict, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -36,8 +36,9 @@ class Registry:
     Registry for dynamic plugin discovery via entry_points.
     This allows decoupling the orchestrator from specific layer implementations.
     """
+
     def __init__(self):
-        self._plugins: Dict[str, Any] = {}
+        self._plugins: dict[str, Any] = {}
 
     def discover_plugins(self, group_name: str) -> None:
         """
@@ -83,31 +84,20 @@ class Registry:
         """Returns sorted names of all registered plugins."""
         return tuple(sorted(self._plugins.keys()))
 
-    def capture_layers(
-        self, layer_names: Iterable[str] | None = None
-    ) -> Dict[str, Any]:
+    def capture_layers(self, layer_names: Iterable[str] | None = None) -> dict[str, Any]:
         """
         Validates all target plugins implement RestorableLayer and returns a
         deep-copied snapshot of their current live states. Defaults to all
         registered plugins when layer_names is None.
         """
-        names = (
-            list(layer_names)
-            if layer_names is not None
-            else list(self.layer_names())
-        )
+        names = list(layer_names) if layer_names is not None else list(self.layer_names())
         targets: list[tuple[str, RestorableLayer]] = []
         for layer_name in names:
             plugin = self.resolve(layer_name)
             if not isinstance(plugin, RestorableLayer):
-                raise TypeError(
-                    f"Plugin '{layer_name}' does not implement RestorableLayer."
-                )
+                raise TypeError(f"Plugin '{layer_name}' does not implement RestorableLayer.")
             targets.append((layer_name, plugin))
-        return {
-            layer_name: _clone_state(plugin.capture_state())
-            for layer_name, plugin in targets
-        }
+        return {layer_name: _clone_state(plugin.capture_state()) for layer_name, plugin in targets}
 
     def restore_layers(self, layer_states: Mapping[str, Any]) -> None:
         """
@@ -120,14 +110,11 @@ class Registry:
         for layer_name, state in layer_states.items():
             plugin = self.resolve(layer_name)
             if not isinstance(plugin, RestorableLayer):
-                raise TypeError(
-                    f"Plugin '{layer_name}' does not implement RestorableLayer."
-                )
+                raise TypeError(f"Plugin '{layer_name}' does not implement RestorableLayer.")
             targets.append((layer_name, plugin, _clone_state(state)))
 
-        pre_states: Dict[str, Any] = {
-            layer_name: _clone_state(plugin.capture_state())
-            for layer_name, plugin, _ in targets
+        pre_states: dict[str, Any] = {
+            layer_name: _clone_state(plugin.capture_state()) for layer_name, plugin, _ in targets
         }
 
         applied: list[tuple[str, RestorableLayer]] = []

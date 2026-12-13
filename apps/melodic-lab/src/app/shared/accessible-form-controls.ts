@@ -36,7 +36,7 @@ export interface AccessibleSelectOption {
         />
         @if (leadingIcon(); as iconName) {
           <mat-icon
-            class="text-slate-400 absolute left-2.5 top-2.5 text-base pointer-events-none"
+            class="text-[color:var(--arkhe-dark-text-muted)] absolute left-2.5 top-2.5 text-base pointer-events-none"
             aria-hidden="true"
             [svgIcon]="iconName"
           ></mat-icon>
@@ -57,7 +57,7 @@ export class AccessibleTextInput {
   readonly value = input<string>('');
   readonly placeholder = input<string>('');
   readonly inputClass = input<string>(
-    'w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-amber-500 outline-none',
+    'w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)] focus-visible:ring-2 focus-visible:ring-cyan-400',
   );
   readonly leadingIcon = input<MelodicLabIconName | ''>('');
 
@@ -117,7 +117,7 @@ export class AccessibleSelect {
   readonly value = input<string>('');
   readonly options = input.required<AccessibleSelectOption[]>();
   readonly selectClass = input<string>(
-    'bg-slate-900 border border-slate-700/80 hover:border-slate-600 text-slate-200 text-xs rounded-lg px-3 py-2 pr-8 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 cursor-pointer font-medium appearance-none transition',
+    'bg-slate-900 border border-slate-700/80 hover:border-slate-600 text-slate-200 text-xs rounded-lg px-3 py-2 pr-8 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)] focus-visible:ring-2 focus-visible:ring-cyan-400 cursor-pointer font-medium appearance-none transition',
   );
   readonly showDropdownIcon = input<boolean>(true);
 

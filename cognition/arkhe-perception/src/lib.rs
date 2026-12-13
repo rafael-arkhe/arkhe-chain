@@ -38,13 +38,15 @@ pub use proprioceptive::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "real-vision")]
+pub use vision::OnnxYolov8StereoBackend;
 pub use vision::{
     camera_fault_worker_record, CalibratedCpuReferenceBackend, CalibratedStereoDatasetReader,
     CameraCaptureError, CameraFaultMode, Obstacle, StereoCalibration, StereoCameraCaptureAdapter,
     StereoDatasetFrameEntry, StereoDatasetManifest, StereoFrame, StereoFrameSource,
-    TensorRtYoloV8Config, TensorRtYoloV8GpuStereoBackend, VisionBackend, VisionBackendError,
-    VisionInferenceOutput, VisionPipeline, VisionSnapshot, DEFAULT_VISION_STALE_THRESHOLD_NS,
-    MAX_OBSTACLES, VISION_SNAPSHOT_WORDS,
+    SyntheticStubBackend, TensorRtYoloV8Config, TensorRtYoloV8GpuStereoBackend, VerificationMode,
+    VisionBackend, VisionBackendError, VisionInferenceOutput, VisionPipeline, VisionSnapshot,
+    DEFAULT_VISION_STALE_THRESHOLD_NS, MAX_OBSTACLES, VISION_SNAPSHOT_WORDS,
 };
 
 pub const MAX_OBSERVATION_BYTES: usize = 65_536;
