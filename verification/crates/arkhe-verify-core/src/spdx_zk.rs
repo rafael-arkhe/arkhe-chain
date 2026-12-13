@@ -24,7 +24,7 @@ pub use arkhe_spdx_eval::{
     sign_policy_registry, sign_sbom_digest, verify_policy_registry, verify_sbom_issuer_signature,
     CHECKER_ZK,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
 use arkhe_spdx_eval::{SpdxZkGuestInput, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
 use subtle::ConstantTimeEq;
 
@@ -34,11 +34,11 @@ pub const MAX_SEAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_JOURNAL_BYTES: usize = 16 * 1024;
 
 /// Reproducibly-compiled RISC Zero guest ELF binary for `arkhe/spdx23-obligations/v2-zk`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
 pub const SPDX_ZK_GUEST_ELF: &[u8] = include_bytes!("../../../spdx-zk-guest/elf/spdx-zk-guest.elf");
 
 /// Combined RISC Zero v2/v3 `ProgramBinary` (user ELF + `V1COMPAT_ELF` kernel).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
 fn guest_program_binary() -> &'static [u8] {
     static PROGRAM_BINARY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     PROGRAM_BINARY.get_or_init(|| {
@@ -50,7 +50,7 @@ fn guest_program_binary() -> &'static [u8] {
 /// Deterministic guest image ID derived from the compiled RISC Zero guest ELF
 /// and pinned by operators in `ZkLicenseConfig`.
 pub fn guest_image_id() -> [u8; 32] {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
     {
         static IMAGE_ID: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
         *IMAGE_ID.get_or_init(|| {
@@ -61,7 +61,7 @@ pub fn guest_image_id() -> [u8; 32] {
             bytes
         })
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(not(feature = "zk-prover"), target_arch = "wasm32"))]
     {
         arkhe_core::formal_proof::PINNED_SPDX_ZK_IMAGE_ID
     }
@@ -84,7 +84,7 @@ pub struct SpdxZkGuestWitness {
 /// NOTE: Proving runs the RISC Zero STARK prover over the compiled RISC-V ELF
 /// and should be invoked asynchronously off the synchronous `arkhe-kernel`
 /// admission path.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
 pub fn prove_spdx_zk(
     witness: &SpdxZkGuestWitness,
     policy: &LicensePolicy,
@@ -262,16 +262,88 @@ pub fn verify_spdx_zk_receipt(
     Ok(())
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_core::formal_proof::LicenseInput;
     use ed25519_dalek::SigningKey;
-    use risc0_zkvm::{Executor, ExecutorEnv, LocalProver};
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
+    fn guest_image_id_matches_pinned_constant() {
+        assert_eq!(
+            guest_image_id(),
+            arkhe_core::formal_proof::PINNED_SPDX_ZK_IMAGE_ID
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn verify_spdx_zk_receipt_rejects_fake_receipt() {
+        let gov_key = SigningKey::from_bytes(&[41u8; 32]);
+        let issuer_key = SigningKey::from_bytes(&[42u8; 32]);
+        let registry = sign_policy_registry(
+            SignedLicensePolicyRegistry {
+                version: 1,
+                registry_id: "fake-check".into(),
+                obligations: BTreeMap::from([("MIT".into(), BTreeSet::from(["attr".into()]))]),
+                permitted_obligations: BTreeSet::from(["attr".into()]),
+                governance_public_key: [0u8; 32],
+                signature_hex: String::new(),
+            },
+            &gov_key,
+        );
+        let policy = LicensePolicy {
+            version: 1,
+            obligations: registry.obligations.clone(),
+            permitted_obligations: registry.permitted_obligations.clone(),
+            require_zk: true,
+            zk_config: Some(ZkLicenseConfig::with_pinned_guest(
+                issuer_key.verifying_key().to_bytes(),
+                gov_key.verifying_key().to_bytes(),
+                registry.digest(),
+            )),
+            require_tee: false,
+            tee_config: None,
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
+        };
+        let img = guest_image_id();
+        let public_inputs = ZkSpdxPublicInputs {
+            checker: CHECKER_ZK.into(),
+            guest_image_id: img,
+            policy_digest: policy.digest(),
+            policy_registry_digest: registry.digest(),
+            governance_public_key: gov_key.verifying_key().to_bytes(),
+            sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
+            sbom_digest: arkhe_core::Digest32([1u8; 32]),
+            artifact_digest: arkhe_core::Digest32([2u8; 32]),
+            compatible: true,
+        };
+        let journal_bytes = postcard::to_allocvec(&public_inputs).unwrap();
+        let fake_inner = risc0_zkvm::InnerReceipt::Fake(risc0_zkvm::FakeReceipt::new(
+            risc0_zkvm::MaybePruned::Pruned(risc0_zkvm::Digest::ZERO),
+        ));
+        let seal_bytes = postcard::to_allocvec(&fake_inner).unwrap();
+        let receipt = ZkSpdxReceipt {
+            guest_image_id: img,
+            journal_digest: public_inputs.digest(),
+            public_inputs,
+            journal_bytes,
+            seal_bytes,
+        };
+        assert_eq!(
+            verify_spdx_zk_receipt(&receipt, &policy).unwrap_err(),
+            "fake zkVM receipts are unconditionally rejected"
+        );
+    }
+
+    #[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
+    #[test]
     fn guest_image_id_matches_pinned_and_executes_deterministically() {
+        use arkhe_core::formal_proof::LicenseInput;
+        use risc0_zkvm::{Executor, ExecutorEnv, LocalProver};
+
         let img = guest_image_id();
         assert_eq!(
             img,
