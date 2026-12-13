@@ -1,16 +1,16 @@
-# `ReceiptAnchor` — CosmWasm na Juno com `x/feepay` e Ponte Axelar GMP
+# `ReceiptAnchor` — CosmWasm na Juno com `x/feepay` e Ponte Axelar GMP (v1.5)
 
 Contrato CosmWasm responsável por ancorar recibos imutáveis de proveniência/execução gerados pelo `ActionGate` na rede **Juno** (`uni-7` em testnet e `juno-1` em mainnet), combinando:
 
 - Patrocínio de taxas via módulo nativo `x/feepay` com `wallet_limit = 100` (aplicado via `junod tx feepay update-wallet-limit`).
 - Verificação explícita `is_low_s` (`s <= SECP256K1_HALF_N`) estritamente antes de `deps.api.secp256k1_verify`, rejeitando assinaturas maleáveis com `REJECTED_HIGH_S_SIGNATURE`.
 - Allowlist de relayers gerenciada por governança (`allowed_relayers`), rejeitando remetentes não listados com `REJECTED_UNAUTHORIZED_RELAYER`.
-- Limite de taxa por emissor em janelas de época fixas, rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED`.
+- Limites de taxa por emissor em janelas de época fixas (`rate_limit`), por bloco (`max_anchors_per_block`) e por dia UTC (`max_anchors_per_day`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED`.
 - Sequência monotônica, encadeamento por `parent_hash`, imutabilidade WORM contra duplicatas e raiz MMR determinística (`keccak256`) compatível com `contracts/agievm/src/WormGraphReceiptAnchor.sol`.
-- Handler Axelar GMP (`ExecuteMsg::ExecuteAxelarGmp`) com allowlist de cadeia/endereço de origem e declaração explícita de confiança (`trust-declaration.json`) especificando **50 validadores Axelar**, **votação quadrática (`quadratic_voting`)** e **quórum de 2/3**.
+- Handler Axelar GMP (`ExecuteMsg::ExecuteAxelarGmp`) com allowlist de cadeia/endereço de origem e declaração explícita de confiança (`trust-declaration.json`) especificando **50 validadores Axelar** (**48 ativos**), **votação quadrática (`quadratic_voting`)** e **quórum de 2/3**.
 - Exclusão explícita de `cw-hooks` (`cw_hooks_enabled = false`), pois a Proposta 380 da Juno neutralizou seus parâmetros.
 
-## Interface do Contrato
+## Arquitetura e Interface do Contrato
 
 ### `InstantiateMsg`
 
@@ -25,6 +25,8 @@ Contrato CosmWasm responsável por ancorar recibos imutáveis de proveniência/e
     "max_receipts_per_epoch": 100,
     "epoch_duration_secs": 3600
   },
+  "max_anchors_per_block": 10,
+  "max_anchors_per_day": 1000,
   "axelar_gmp": {
     "ibc_receiver": "juno1axelaribc...",
     "allowed_source_chains": ["arbitrum"],
@@ -41,6 +43,14 @@ Contrato CosmWasm responsável por ancorar recibos imutáveis de proveniência/e
 }
 ```
 
+- `admin`: endereço administrativo do contrato, validado via `deps.api.addr_validate`.
+- `allowed_relayers`: allowlist de endereços de relayers autorizados via `x/feepay` e receptor Axelar GMP (validados e deduplicados; falha fechado com `REJECTED_EMPTY_ALLOWLIST` se vazia).
+- `emitter_addresses`: allowlist de emissores `ActionGate` autorizados (chave pública secp256k1 comprimida de 33 bytes ou não comprimida de 65 bytes em hex, prefixo `0x` opcional).
+- `rate_limit` (opcional, padrão `100` recibos por época de `3600s`): cota por emissor em janelas de época fixas.
+- `max_anchors_per_block` (opcional, padrão `10`): limite máximo de ancoragens por emissor em um mesmo bloco.
+- `max_anchors_per_day` (opcional, padrão `1000`): limite máximo de ancoragens por emissor em um mesmo dia UTC (`env.block.time.seconds() / 86_400`).
+- `axelar_gmp` (opcional): configuração do receptor IBC Axelar GMP, allowlists de cadeia/contrato de origem e declaração de confiança.
+
 ### `ExecuteMsg`
 
 - `AnchorReceipt { source_chain, receipt_hash, timestamp, emitter_address, signature, model_id?, chat_seed? }`
@@ -49,7 +59,17 @@ Contrato CosmWasm responsável por ancorar recibos imutáveis de proveniência/e
   - `UpdateAllowedRelayers { allowed_relayers }`
   - `UpdateEmitterAddresses { emitter_addresses }`
   - `UpdateRateLimit { rate_limit }`
+  - `UpdateRateLimits { max_anchors_per_block, max_anchors_per_day }`
   - `UpdateAxelarConfig { axelar_gmp }`
+
+#### Ordem Exata de Verificação em `execute_anchor` (Fail-Closed)
+1. **Allowlist de relayers (`allowed_relayers`)**: rejeita remetentes não listados com `REJECTED_UNAUTHORIZED_RELAYER`.
+2. **Allowlist de emissores (`emitter_addresses`)**: rejeita emissores desconhecidos com `REJECTED_UNKNOWN_EMITTER`.
+3. **Verificação explícita low-`s` (`is_low_s`) estritamente antes de `secp256k1_verify`**: exige assinatura compacta de 64 bytes (`REJECTED_INVALID_SIGNATURE`) e rejeita `s > SECP256K1_HALF_N` com `REJECTED_HIGH_S_SIGNATURE`.
+4. **Validação de fundos e campos obrigatórios**: rejeita fundos anexados (`REJECTED_UNEXPECTED_FUNDS`) ou campos vazios (`REJECTED_INVALID_INPUT`).
+5. **Verificação criptográfica `ECDSA_SECP256K1` (`secp256k1_verify`)**: valida `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")` contra a chave pública do emissor (`REJECTED_INVALID_SIGNATURE`).
+6. **Limites de taxa por emissor**: verifica cota por época (`ISSUER_EPOCH_COUNTS`), por bloco (`EMITTER_BLOCK_COUNTS`) e por dia UTC (`EMITTER_DAY_COUNTS`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED`.
+7. **Imutabilidade WORM, sequência monotônica e MMR**: rejeita duplicatas (`REJECTED_DUPLICATE_RECEIPT`), atualiza `sequence`, `parent_hash` e `mmr_root`, persiste o recibo e incrementa os contadores.
 
 ### `QueryMsg`
 
@@ -96,4 +116,32 @@ AXELAR_SOURCE_ADDRESSES_JSON='["0x1234567890abcdef1234567890abcdef12345678"]' \
 
 ## Declaração de Confiança Axelar GMP
 
-Consulte `trust-declaration.json` e o esquema `trust-declaration.schema.json`, que formalizam o conjunto de 50 validadores Axelar sob votação quadrática com limiar de quórum 2/3 e `cw_hooks_enabled = false`.
+Consulte `trust-declaration.json` e o esquema `trust-declaration.schema.json`, que formalizam o conjunto de **50 validadores Axelar** (**48 ativos**) sob **votação quadrática** (`quadratic_voting`, peso igual à raiz quadrada do *stake*), com limiar de quórum **2/3** e `cw_hooks_enabled = false`.
+
+---
+
+## Mitigações de Segurança
+
+### 1. Allowlist Estrita de Relayers (`allowed_relayers`) — Defesa Primária
+- O ante-handler do `x/feepay` patrocina taxas para chamadas direcionadas ao contrato registrado; sem restrição de remetente dentro do contrato, qualquer conta externa poderia submeter transações inválidas ou spam para drenar o saldo patrocinador.
+- `ReceiptAnchor` valida `info.sender` contra `allowed_relayers` como primeira verificação de `execute_anchor`, rejeitando remetentes não autorizados com `REJECTED_UNAUTHORIZED_RELAYER` antes de qualquer outra etapa ou escrita em estado.
+- O próprio `admin` não recebe privilégio implícito de ancoragem a menos que seja explicitamente incluído em `allowed_relayers`.
+
+### 2. Allowlist de Emissores (`emitter_addresses`), Proteção Explícita Low-`s` e `secp256k1_verify` (Fail-Closed)
+- O relayer atua exclusivamente como transportador patrocinado e **não** é confiável como notário de hashes.
+- Após aprovar o relayer, `execute_anchor` exige que `emitter_address` pertença à allowlist `emitter_addresses` (`REJECTED_UNKNOWN_EMITTER`), aplica explicitamente `is_low_s` antes de `secp256k1_verify` para bloquear assinaturas maleáveis `(r, N - s)` com `REJECTED_HIGH_S_SIGNATURE`, e verifica a assinatura compacta de 64 bytes sobre `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")` via `deps.api.secp256k1_verify` (`REJECTED_INVALID_SIGNATURE`).
+
+### 3. Limites de Taxa por Emissor (Configuráveis pelo `admin`) e `wallet_limit` no `x/feepay`
+- **Rate limit on-chain por emissor**: `ReceiptAnchor` limita ancoragens por emissor por época (`rate_limit`, padrão `100` por `3600s`), por bloco (`max_anchors_per_block`, padrão `10`) e por dia UTC (`max_anchors_per_day`, padrão `1000`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED` e permitindo ajuste exclusivo pelo `admin` via `ExecuteMsg::UpdateRateLimit` e `ExecuteMsg::UpdateRateLimits`.
+- **Comando e semântica de `wallet_limit` no `x/feepay`**: utilize `junod tx feepay update-wallet-limit [contract_address] [wallet_limit]` (ou o valor inicial no `junod tx feepay register`) com o valor operacional recomendado **`wallet_limit = 100`**.
+- **`0` desabilita o `fee-pay` para o contrato**: configurar `wallet_limit = 0` desabilita explicitamente o patrocínio de taxas (`fee-pay`) para o contrato no módulo `x/feepay`, interrompendo o fluxo gasless.
+- **Sem limite superior rígido de `1.000.000` no módulo**: não existe limite superior rígido de `1.000.000` (`1,000,000`) imposto pelo próprio módulo `x/feepay`. Escolher um valor finito baixo como **`100`** é uma **escolha operacional de defesa em profundidade** ao lado da allowlist de relayers (`allowed_relayers`, defesa primária) e do rate limit por emissor.
+- **Imutabilidade WORM e financiamento fatiado**: `REJECTED_DUPLICATE_RECEIPT` impede reancoragens repetidas do mesmo `receipt_hash`, `REJECTED_UNEXPECTED_FUNDS` evita retenção acidental de tokens no contrato, e o saldo em `x/feepay fund` deve ser abastecido em parcelas operacionais monitoradas.
+
+### 4. Tratamento Fail-Closed (`REJECTED_SPONSOR_EXHAUSTED`)
+- Quando o saldo patrocinador do contrato em `x/feepay` é insuficiente para cobrir o gás da transação (ou quando o `wallet_limit` do relayer é atingido), o ante-handler da Juno recusa a transação com `--fees 0ujuno`.
+- O serviço relayer/gateway da Arkhe deve tratar essa condição em modo **fail-closed**, retornando/registrando explicitamente o código **`REJECTED_SPONSOR_EXHAUSTED`** sem fallback silencioso, preservando o recibo na fila de ancoragem para reprocessamento determinístico após reposição via `junod tx feepay fund` ou ajuste via `junod tx feepay update-wallet-limit`.
+
+### 5. Premissa de Confiança da Ponte Cross-Chain Axelar
+- Para fluxos *cross-chain* que utilizam a ponte **Axelar**, a segurança do transporte entre cadeias depende explicitamente do conjunto de validadores da rede Axelar: até **50 validadores** (**48 ativos**), operando sob **votação quadrática** (*quadratic voting*, na qual o peso de voto de cada validador é igual à **raiz quadrada do *stake***) com limiar de consenso de **2/3** (*2/3 threshold*).
+- O **valor em risco no piloto é limitado em conformidade** com essa premissa de confiança (*value at risk* mantido estritamente acotado ao perfil de segurança desse conjunto de validadores e aos tetos operacionais do piloto).

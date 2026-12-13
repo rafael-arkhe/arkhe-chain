@@ -91,6 +91,9 @@ contract MetacognitiveGateTest {
     bytes32 private constant MODEL_V2_ID = keccak256("chatevm-stage2-v2");
     bytes32 private constant MODEL_V3_ID = keccak256("chatevm-stage2-v3");
 
+    address private constant DAODAO_ADDR = address(0xDA01);
+    address private constant AGENTS_DAO_ADDR = address(0xDA02);
+
     MockStylusEd25519Verifier private ed25519Verifier;
     ModelRegistry private registry;
     MetacognitiveGate private gate;
@@ -125,7 +128,20 @@ contract MetacognitiveGateTest {
         gate = new MetacognitiveGate(
             ed25519Verifier, registry, policy, scopes, signers, INITIAL_MODEL_HASH
         );
+        gate.setDaoAuthorities(DAODAO_ADDR, AGENTS_DAO_ADDR);
         registry.setGateAdapter(address(gate));
+    }
+
+    function _issueDualDaoMandate(MetacognitiveGate.Proposal memory proposal) internal {
+        uint64 expiresAt = uint64(block.timestamp + 1 days);
+        vm.prank(DAODAO_ADDR);
+        gate.approveMandateByDaoDao(
+            proposal.proposalId, proposal.newModelId, proposal.modelHashAfter, expiresAt
+        );
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.approveMandateByAgentsDao(
+            proposal.proposalId, proposal.newModelId, proposal.modelHashAfter, expiresAt
+        );
     }
 
     function _signProposal(MetacognitiveGate.Proposal memory proposal, bytes memory pubkey)
@@ -167,13 +183,15 @@ contract MetacognitiveGateTest {
             keccak256("prop-v1"), MODEL_V1_ID, address(modelV1), INITIAL_MODEL_HASH, HASH_V1, 2_000_000, 300_000, 50_000
         );
         bytes memory sig1 = _signProposal(p1, TRAINER_PUBKEY);
+        _issueDualDaoMandate(p1);
 
         MetacognitiveGate.GateDecision memory d1 = gate.evaluateAndRegister(p1, sig1, TRAINER_PUBKEY);
         assert(d1.approved);
         assert(d1.status == ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
         assert(registry.activeModelId() == MODEL_V1_ID);
         assert(registry.resolve(MODEL_V1_ID) == address(modelV1));
-        assert(registry.resolveActive() == address(modelV1));
+        (, address activeV1) = registry.resolveActive();
+        assert(activeV1 == address(modelV1));
         assert(registry.modelCount() == 1);
 
         // Captura recibo histórico da versão 1 antes do upgrade para versão 2.
@@ -187,12 +205,14 @@ contract MetacognitiveGateTest {
             keccak256("prop-v2"), MODEL_V2_ID, address(modelV2), HASH_V1, HASH_V2, 3_000_000, 400_000, 80_000
         );
         bytes memory sig2 = _signProposal(p2, TRAINER_PUBKEY);
+        _issueDualDaoMandate(p2);
 
         MetacognitiveGate.GateDecision memory d2 = gate.evaluateAndRegister(p2, sig2, TRAINER_PUBKEY);
         assert(d2.approved);
         assert(d2.status == ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
         assert(registry.activeModelId() == MODEL_V2_ID);
-        assert(registry.resolveActive() == address(modelV2));
+        (, address activeV2) = registry.resolveActive();
+        assert(activeV2 == address(modelV2));
         assert(registry.modelCount() == 2);
 
         // Versão 1 ainda resolve ao endereço imutável original e replay() retorna exatamente o mesmo resultado.
@@ -282,11 +302,13 @@ contract MetacognitiveGateTest {
         MetacognitiveGate.Proposal memory pOk1 = _validProposal(
             keccak256("prop-cum-1"), MODEL_V1_ID, address(modelV1), INITIAL_MODEL_HASH, HASH_V1, 4_500_000, 200_000, 10_000
         );
+        _issueDualDaoMandate(pOk1);
         assert(gate.evaluateAndRegister(pOk1, _signProposal(pOk1, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
 
         MetacognitiveGate.Proposal memory pOk2 = _validProposal(
             keccak256("prop-cum-2"), MODEL_V2_ID, address(modelV2), HASH_V1, HASH_V2, 4_500_000, 200_000, 10_000
         );
+        _issueDualDaoMandate(pOk2);
         assert(gate.evaluateAndRegister(pOk2, _signProposal(pOk2, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
 
         MetacognitiveGate.Proposal memory pCumExceed = _validProposal(
@@ -350,6 +372,7 @@ contract MetacognitiveGateTest {
         MetacognitiveGate.Proposal memory p1 = _validProposal(
             dupId, MODEL_V1_ID, address(modelV1), INITIAL_MODEL_HASH, HASH_V1, 1_000_000, 100_000, 10_000
         );
+        _issueDualDaoMandate(p1);
         assert(gate.evaluateAndRegister(p1, _signProposal(p1, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
 
         // Mesmo proposalId com novo modelo deve rejeitar por replay (MG-5).
@@ -403,6 +426,7 @@ contract MetacognitiveGateTest {
         MetacognitiveGate.Proposal memory p1 = _validProposal(
             keccak256("prop-immut-1"), MODEL_V1_ID, address(modelV1), INITIAL_MODEL_HASH, HASH_V1, 1_000_000, 100_000, 10_000
         );
+        _issueDualDaoMandate(p1);
         assert(gate.evaluateAndRegister(p1, _signProposal(p1, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
 
         MetacognitiveGate.Proposal memory pOverwrite = _validProposal(

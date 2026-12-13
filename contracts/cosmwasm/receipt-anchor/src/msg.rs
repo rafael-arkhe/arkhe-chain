@@ -41,9 +41,15 @@ pub struct InstantiateMsg {
     /// Allowlist de emissores `ActionGate` autorizados (chave pública secp256k1 comprimida de
     /// 33 bytes ou não comprimida de 65 bytes em hex, com prefixo `0x` opcional).
     pub emitter_addresses: Vec<String>,
-    /// Configuração opcional de limite de taxa por emissor (padrão: 100 recibos por época de 3600s).
+    /// Configuração opcional de limite de taxa por emissor em janelas de época (padrão: 100 recibos por época de 3600s).
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,
+    /// Limite máximo de ancoragens por emissor em um mesmo bloco (padrão: `10`).
+    #[serde(default)]
+    pub max_anchors_per_block: Option<u64>,
+    /// Limite máximo de ancoragens por emissor em um mesmo dia UTC (padrão: `1000`).
+    #[serde(default)]
+    pub max_anchors_per_day: Option<u64>,
     /// Configuração opcional da ponte Axelar GMP com declaração de confiança.
     #[serde(default)]
     pub axelar_gmp: Option<AxelarGmpConfigMsg>,
@@ -53,8 +59,8 @@ pub struct InstantiateMsg {
 #[cw_serde]
 pub enum ExecuteMsg {
     /// Ancora um novo recibo imutável indexado por `receipt_hash`, exigindo relayer autorizado,
-    /// emissor conhecido, cota disponível e assinatura secp256k1 low-`s` válida sobre
-    /// `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")`.
+    /// emissor conhecido, assinatura secp256k1 low-`s` válida sobre
+    /// `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")` e conformidade com os limites de taxa.
     AnchorReceipt {
         source_chain: String,
         receipt_hash: String,
@@ -84,8 +90,14 @@ pub enum ExecuteMsg {
     /// Atualiza a allowlist de emissores `ActionGate` autorizados (restrito ao `admin`).
     UpdateEmitterAddresses { emitter_addresses: Vec<String> },
 
-    /// Atualiza a configuração de limite de taxa por emissor (restrito ao `admin`).
+    /// Atualiza a configuração de limite de taxa por emissor em janelas de época (restrito ao `admin`).
     UpdateRateLimit { rate_limit: RateLimitConfig },
+
+    /// Atualiza os limites de taxa por emissor por bloco e por dia UTC (restrito a `config.admin`).
+    UpdateRateLimits {
+        max_anchors_per_block: u64,
+        max_anchors_per_day: u64,
+    },
 
     /// Atualiza a configuração da ponte Axelar GMP e sua declaração de confiança (restrito ao `admin`).
     UpdateAxelarConfig { axelar_gmp: AxelarGmpConfigMsg },
@@ -107,7 +119,7 @@ pub enum QueryMsg {
     #[returns(AnchorStateResponse)]
     GetAnchorState {},
 
-    /// Retorna a configuração atual de governança, allowlists, rate limit e Axelar GMP.
+    /// Retorna a configuração atual de governança, allowlists, limites de taxa e Axelar GMP.
     #[returns(ConfigResponse)]
     GetConfig {},
 
@@ -146,6 +158,8 @@ pub struct ConfigResponse {
     pub allowed_relayers: Vec<Addr>,
     pub emitter_addresses: Vec<String>,
     pub rate_limit: RateLimitConfig,
+    pub max_anchors_per_block: u64,
+    pub max_anchors_per_day: u64,
     pub axelar_gmp: Option<AxelarGmpConfig>,
 }
 

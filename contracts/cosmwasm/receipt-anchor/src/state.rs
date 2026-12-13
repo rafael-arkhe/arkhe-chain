@@ -61,7 +61,7 @@ pub struct AxelarGmpConfig {
     pub trust_declaration: AxelarTrustDeclaration,
 }
 
-/// Configuração de governança, allowlists, rate limit e Axelar GMP do contrato.
+/// Configuração de governança, allowlists, limites de taxa e Axelar GMP do contrato.
 #[cw_serde]
 pub struct Config {
     /// Endereço administrativo do contrato (governança).
@@ -71,8 +71,12 @@ pub struct Config {
     /// Allowlist de emissores `ActionGate` autorizados, normalizados como chave pública
     /// secp256k1 em hex minúsculo sem prefixo `0x` (33 bytes comprimida ou 65 bytes não comprimida).
     pub emitter_addresses: Vec<String>,
-    /// Configuração de limite de taxa por emissor.
+    /// Configuração de limite de taxa por emissor em janelas de época.
     pub rate_limit: RateLimitConfig,
+    /// Limite máximo de ancoragens por emissor em um mesmo bloco.
+    pub max_anchors_per_block: u64,
+    /// Limite máximo de ancoragens por emissor em um mesmo dia UTC.
+    pub max_anchors_per_day: u64,
     /// Configuração opcional da ponte Axelar GMP.
     pub axelar_gmp: Option<AxelarGmpConfig>,
 }
@@ -136,3 +140,9 @@ pub const RECEIPTS_BY_SEQUENCE: Map<u64, AnchoredReceipt> = Map::new("receipts_b
 
 /// Contagem de recibos ancorados por `(emitter_address_normalizado, epoch_id)`.
 pub const ISSUER_EPOCH_COUNTS: Map<(&str, u64), u64> = Map::new("issuer_epoch_counts");
+
+/// Contagem de ancoragens por emissor e altura de bloco: `(emitter_address, block_height) -> count`.
+pub const EMITTER_BLOCK_COUNTS: Map<(&str, u64), u64> = Map::new("emitter_block_counts");
+
+/// Contagem de ancoragens por emissor e dia UTC (`block_time / 86_400`): `(emitter_address, utc_day) -> count`.
+pub const EMITTER_DAY_COUNTS: Map<(&str, u64), u64> = Map::new("emitter_day_counts");

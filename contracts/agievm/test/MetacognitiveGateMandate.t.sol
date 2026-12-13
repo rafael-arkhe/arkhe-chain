@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
+import {IModelVersionPromoter, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
+import {MockChatModel} from "../src/MockChatModel.sol";
+import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {ReasonCodes} from "../src/ReasonCodes.sol";
+
+contract MockEd25519ForMandateTest is IEd25519Verifier {
+    mapping(bytes32 => bytes32) private _validSignatures;
+
+    function registerValidSignature(
+        bytes32 messageHash,
+        bytes calldata signature,
+        bytes calldata pubkey
+    ) external {
+        _validSignatures[keccak256(abi.encodePacked(messageHash, pubkey))] = keccak256(signature);
+    }
+
+    function verifyEd25519(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey)
+        public
+        view
+        override
+        returns (bool)
+    {
+        if (pubkey.length != 32 || signature.length != 64) {
+            return false;
+        }
+        bytes32 expected = _validSignatures[keccak256(abi.encodePacked(messageHash, pubkey))];
+        return expected != bytes32(0) && expected == keccak256(signature);
+    }
+
+    function verify(
+        bytes32 messageHash,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme
+    ) external view override returns (bool valid, bytes32 reasonCode) {
+        if (signatureScheme != ReasonCodes.SCHEME_ED25519) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+        }
+        if (verifyEd25519(messageHash, signature, pubkey)) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+    }
+
+    function verifyMessage(bytes calldata message, bytes calldata signature, bytes calldata pubkey)
+        external
+        view
+        override
+        returns (bool)
+    {
+        return verifyEd25519(keccak256(message), signature, pubkey);
+    }
+
+    function supportedScheme() external pure override returns (bytes32) {
+        return ReasonCodes.SCHEME_ED25519;
+    }
+}
+
+contract RevertingVersionPromoter is IModelVersionPromoter {
+    error SimulatedVersionRegistryRevert();
+
+    function computeModelId(string calldata modelName, string calldata modelVersion)
+        external
+        pure
+        override
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(modelName, modelVersion));
+    }
+
+    function registerAndPromote(string calldata, string calldata, address)
+        external
+        pure
+        override
+        returns (bytes32)
+    {
+        revert SimulatedVersionRegistryRevert();
+    }
+}
+
+/// @title MetacognitiveGateMandateTest
+/// @notice Falsificadores de mandato conjunto DAODAO + Agents DAO e atomicidade de promoção.
+contract MetacognitiveGateMandateTest is Test {
+    bytes private constant TRAINER_PUBKEY =
+        hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+    address private constant DAODAO_ADDR = address(0xDA01);
+    address private constant AGENTS_DAO_ADDR = address(0xDA02);
+
+    bytes32 private constant INITIAL_HASH = keccak256("weights-v0");
+    bytes32 private constant HASH_V1 = keccak256("weights-v1");
+    bytes32 private constant HASH_V2 = keccak256("weights-v2");
+
+    string private constant MODEL_NAME = "arkhe-pilot-model";
+    string private constant MODEL_V1 = "1.0.0";
+
+    MockEd25519ForMandateTest private verifier;
+    ModelRegistry private registry;
+    MetacognitiveGate private gate;
+    MockChatModel private modelV1;
+
+    function setUp() public {
+        vm.warp(1_765_600_000);
+        verifier = new MockEd25519ForMandateTest();
+        registry = new ModelRegistry();
+        modelV1 = new MockChatModel("pilot-v1", bytes("reply-v1"), keccak256("salt-v1"));
+
+        MetacognitiveGate.GatePolicy memory policy = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 800_000,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 1
+        });
+
+        string[] memory scopes = new string[](1);
+        scopes[0] = "lifelong_projector.encoder";
+
+        bytes[] memory signers = new bytes[](1);
+        signers[0] = TRAINER_PUBKEY;
+
+        gate = new MetacognitiveGate(verifier, registry, policy, scopes, signers, INITIAL_HASH);
+        gate.setDaoAuthorities(DAODAO_ADDR, AGENTS_DAO_ADDR);
+        registry.setGateAdapter(address(gate));
+    }
+
+    function _proposal(bytes32 proposalId, bytes32 modelId, bytes32 hashAfter)
+        internal
+        view
+        returns (MetacognitiveGate.Proposal memory)
+    {
+        return MetacognitiveGate.Proposal({
+            proposalId: proposalId,
+            newModelId: modelId,
+            newModelAddress: address(modelV1),
+            modelHashBefore: INITIAL_HASH,
+            modelHashAfter: hashAfter,
+            deltaNorm: 1_000_000,
+            recomputedDeltaNorm: 1_000_000,
+            budgetRatio: 200_000,
+            forgettingEstimate: 10_000,
+            targetScope: "lifelong_projector.encoder"
+        });
+    }
+
+    function _sign(MetacognitiveGate.Proposal memory p) internal returns (bytes memory sig) {
+        bytes32 digest = gate.computeProposalDigest(p);
+        sig = abi.encodePacked(
+            keccak256(abi.encodePacked("R", digest)), keccak256(abi.encodePacked("S", digest))
+        );
+        verifier.registerValidSignature(digest, sig, TRAINER_PUBKEY);
+    }
+
+    /// 1. Proposta com assinatura Ed25519 válida mas SEM mandato retorna REJECTED_NO_MANDATE e preserva estado.
+    function test_missing_mandate_returns_rejected_no_mandate() public {
+        bytes32 modelId = keccak256(abi.encode(MODEL_NAME, MODEL_V1));
+        MetacognitiveGate.Proposal memory p = _proposal(keccak256("prop-missing"), modelId, HASH_V1);
+        bytes memory sig = _sign(p);
+
+        MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, sig, TRAINER_PUBKEY);
+
+        assertFalse(d.approved);
+        assertEq(d.status, ReasonCodes.REJECTED_NO_MANDATE);
+        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(registry.activeModelId(), bytes32(0));
+        assertEq(gate.ledgerLength(), 1);
+        assertEq(gate.ledgerEntry(0).status, ReasonCodes.REJECTED_NO_MANDATE);
+    }
+
+    /// 2. Mandato emitido por apenas uma DAO (somente DAODAO ou somente Agents DAO) retorna REJECTED_NO_MANDATE.
+    function test_single_dao_only_mandate_returns_rejected_no_mandate() public {
+        bytes32 modelId = keccak256(abi.encode(MODEL_NAME, MODEL_V1));
+        uint64 expiresAt = uint64(block.timestamp + 1 days);
+
+        // Caso A: somente DAODAO
+        bytes32 propDaoOnly = keccak256("prop-daodao-only");
+        MetacognitiveGate.Proposal memory p1 = _proposal(propDaoOnly, modelId, HASH_V1);
+        vm.prank(DAODAO_ADDR);
+        gate.approveMandateByDaoDao(propDaoOnly, modelId, HASH_V1, expiresAt);
+
+        MetacognitiveGate.GateDecision memory d1 =
+            gate.evaluateAndRegister(p1, _sign(p1), TRAINER_PUBKEY);
+        assertFalse(d1.approved);
+        assertEq(d1.status, ReasonCodes.REJECTED_NO_MANDATE);
+        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(registry.activeModelId(), bytes32(0));
+
+        // Caso B: somente Agents DAO
+        bytes32 propAgentsOnly = keccak256("prop-agents-only");
+        MetacognitiveGate.Proposal memory p2 = _proposal(propAgentsOnly, modelId, HASH_V1);
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.approveMandateByAgentsDao(propAgentsOnly, modelId, HASH_V1, expiresAt);
+
+        MetacognitiveGate.GateDecision memory d2 =
+            gate.evaluateAndRegister(p2, _sign(p2), TRAINER_PUBKEY);
+        assertFalse(d2.approved);
+        assertEq(d2.status, ReasonCodes.REJECTED_NO_MANDATE);
+        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(registry.activeModelId(), bytes32(0));
+    }
+
+    /// 3. Mandato divergente (newModelId ou modelHashAfter diferente) retorna REJECTED_NO_MANDATE.
+    function test_mismatched_mandate_returns_rejected_no_mandate() public {
+        bytes32 approvedModelId = keccak256(abi.encode(MODEL_NAME, MODEL_V1));
+        bytes32 otherModelId = keccak256(abi.encode(MODEL_NAME, "2.0.0"));
+        bytes32 propId = keccak256("prop-mismatch");
+        uint64 expiresAt = uint64(block.timestamp + 1 days);
+
+        vm.prank(DAODAO_ADDR);
+        gate.approveMandateByDaoDao(propId, approvedModelId, HASH_V1, expiresAt);
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.approveMandateByAgentsDao(propId, approvedModelId, HASH_V1, expiresAt);
+
+        // Divergência de newModelId
+        MetacognitiveGate.Proposal memory pBadModel = _proposal(propId, otherModelId, HASH_V1);
+        MetacognitiveGate.GateDecision memory dBadModel =
+            gate.evaluateAndRegister(pBadModel, _sign(pBadModel), TRAINER_PUBKEY);
+        assertFalse(dBadModel.approved);
+        assertEq(dBadModel.status, ReasonCodes.REJECTED_NO_MANDATE);
+
+        // Divergência de modelHashAfter
+        MetacognitiveGate.Proposal memory pBadHash = _proposal(propId, approvedModelId, HASH_V2);
+        MetacognitiveGate.GateDecision memory dBadHash =
+            gate.evaluateAndRegister(pBadHash, _sign(pBadHash), TRAINER_PUBKEY);
+        assertFalse(dBadHash.approved);
+        assertEq(dBadHash.status, ReasonCodes.REJECTED_NO_MANDATE);
+        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(registry.activeModelId(), bytes32(0));
+    }
+
+    /// 4. Mandato expirado (block.timestamp > expiresAt) ou revogado retorna REJECTED_NO_MANDATE.
+    function test_expired_and_revoked_mandates_return_rejected_no_mandate() public {
+        bytes32 modelId = keccak256(abi.encode(MODEL_NAME, MODEL_V1));
+        uint64 expiresAt = uint64(block.timestamp + 1 hours);
+
+        // Caso A: expirado
+        bytes32 propExp = keccak256("prop-expired");
+        vm.prank(DAODAO_ADDR);
+        gate.approveMandateByDaoDao(propExp, modelId, HASH_V1, expiresAt);
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.approveMandateByAgentsDao(propExp, modelId, HASH_V1, expiresAt);
+
+        vm.warp(expiresAt + 1);
+        MetacognitiveGate.Proposal memory pExp = _proposal(propExp, modelId, HASH_V1);
+        MetacognitiveGate.GateDecision memory dExp =
+            gate.evaluateAndRegister(pExp, _sign(pExp), TRAINER_PUBKEY);
+        assertFalse(dExp.approved);
+        assertEq(dExp.status, ReasonCodes.REJECTED_NO_MANDATE);
+        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(registry.activeModelId(), bytes32(0));
+
+        // Caso B: revogado por uma das DAOs
+        bytes32 propRev = keccak256("prop-revoked");
+        uint64 futureExp = uint64(block.timestamp + 1 days);
+        vm.prank(DAODAO_ADDR);
+        gate.approveMandateByDaoDao(propRev, modelId, HASH_V1, futureExp);
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.approveMandateByAgentsDao(propRev, modelId, HASH_V1, futureExp);
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.revokeMandate(propRev);
+
+        MetacognitiveGate.Proposal memory pRev = _proposal(propRev, modelId, HASH_V1);
+        MetacognitiveGate.GateDecision memory dRev =
+            gate.evaluateAndRegister(pRev, _sign(pRev), TRAINER_PUBKEY);
+        assertFalse(dRev.approved);
+        assertEq(dRev.status, ReasonCodes.REJECTED_NO_MANDATE);
+        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(registry.activeModelId(), bytes32(0));
+    }
+
+    /// 5. Reversão no ModelVersionRegistry reverte atomicamente tanto ModelRegistry quanto MetacognitiveGate.
+    function test_atomic_promote_revert_rolls_back_both_registries() public {
+        RevertingVersionPromoter revertingPromoter = new RevertingVersionPromoter();
+        gate.setModelVersionRegistry(revertingPromoter);
+
+        bytes32 modelId = revertingPromoter.computeModelId(MODEL_NAME, MODEL_V1);
+        bytes32 propId = keccak256("prop-atomic-rollback");
+        uint64 expiresAt = uint64(block.timestamp + 1 days);
+
+        vm.prank(DAODAO_ADDR);
+        gate.approveMandateByDaoDao(propId, modelId, HASH_V1, expiresAt);
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.approveMandateByAgentsDao(propId, modelId, HASH_V1, expiresAt);
+
+        MetacognitiveGate.Proposal memory p = _proposal(propId, modelId, HASH_V1);
+        bytes memory sig = _sign(p);
+
+        vm.expectRevert(RevertingVersionPromoter.SimulatedVersionRegistryRevert.selector);
+        gate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V1);
+
+        // Nenhuma mutação persiste após o revert atômico.
+        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(registry.activeModelId(), bytes32(0));
+        assertEq(registry.resolve(modelId), address(0));
+        assertEq(gate.ledgerLength(), 0);
+        assertFalse(gate.consumedProposalIds(propId));
+    }
+}

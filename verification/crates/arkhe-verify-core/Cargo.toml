@@ -21,7 +21,7 @@ num-bigint = { version = "0.4.8", default-features = false, optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "sha256"], optional = true }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "sha384"], optional = true }
 postcard = { workspace = true, optional = true }
-risc0-binfmt = { version = "3.0.6", default-features = false, optional = true }
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
 rsa = { version = "0.9.8", default-features = false, features = ["sha2"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -65,11 +65,31 @@ c2pa-standard = [
     "dep:spki",
     "dep:x509-cert",
 ]
+kernel-verifier = [
+    "dep:arkhe-core",
+    "dep:arkhe-mmr",
+    "dep:arkhe-spdx-eval",
+    "dep:blake3",
+    "dep:ed25519-dalek",
+    "dep:hex",
+    "dep:postcard",
+    "dep:risc0-zkvm",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:thiserror",
+]
+zk-prover = [
+    "kernel-verifier",
+    "risc0-zkvm/prove",
+    "dep:risc0-binfmt",
+    "dep:risc0-zkos-v1compat",
+]
 full = [
     "wasm-verifier",
+    "kernel-verifier",
     "c2pa-standard",
-    "dep:arkhe-core",
-    "dep:arkhe-spdx-eval",
     "dep:arkhe-verify-primitives",
     "dep:fips204",
     "dep:getrandom",
@@ -78,7 +98,6 @@ full = [
     "dep:risc0-zkvm",
     "dep:rsa",
     "dep:sha3",
-    "dep:subtle",
     "dep:spdx",
 ]
 zk-prover = ["full", "risc0-zkvm/prove", "dep:risc0-binfmt", "dep:risc0-zkos-v1compat"]

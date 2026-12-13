@@ -213,4 +213,155 @@ contract AegisPolicyRegistryTest {
         vm.expectRevert(AegisPolicyRegistry.ClaimNotFound.selector);
         registry.registerEdge(claimA, keccak256("missing"), AegisPolicyRegistry.EdgeKind.EVIDENCE);
     }
+
+    function test_skill_pinning_role_separation_blocks_admin_and_authorized_issuer() public {
+        address governance = address(0x607E);
+        address relayer = address(0xAE1A);
+        address issuer = address(0xCAFE);
+        bytes32 skillId = keccak256("juno-1:5145:skill.swap.v1");
+        bytes32 skillHash = sha256("skill-manifest-v1");
+        bytes32 reasonHash = keccak256("compromised-dependency");
+
+        registry.setAuthorizedIssuer(issuer, true);
+
+        // Antes da inicialização de governance/relayer, admin e authorizedIssuer falham com Unauthorized.
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.pinSkill(skillId, skillHash);
+
+        vm.prank(issuer);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.pinSkill(skillId, skillHash);
+
+        // Conflito de papéis: admin e authorizedIssuer não podem assumir governance nem relayer.
+        vm.expectRevert(AegisPolicyRegistry.RoleConflict.selector);
+        registry.setGovernance(address(this));
+
+        vm.expectRevert(AegisPolicyRegistry.RoleConflict.selector);
+        registry.setGovernance(issuer);
+
+        registry.setGovernance(governance);
+
+        vm.prank(governance);
+        vm.expectRevert(AegisPolicyRegistry.RoleConflict.selector);
+        registry.setRelayer(address(this));
+
+        vm.prank(governance);
+        vm.expectRevert(AegisPolicyRegistry.RoleConflict.selector);
+        registry.setRelayer(issuer);
+
+        vm.prank(governance);
+        registry.setRelayer(relayer);
+
+        // Admin e authorizedIssuer não podem chamar pinSkill, revokeSkill nem emergencyRevokeSkill.
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.pinSkill(skillId, skillHash);
+
+        vm.prank(issuer);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.pinSkill(skillId, skillHash);
+
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.revokeSkill(skillId);
+
+        vm.prank(issuer);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.revokeSkill(skillId);
+
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.emergencyRevokeSkill(skillId, reasonHash);
+
+        vm.prank(issuer);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.emergencyRevokeSkill(skillId, reasonHash);
+
+        // Relayer não pode chamar pinSkill nem revokeSkill; governance não pode chamar emergencyRevokeSkill.
+        vm.prank(relayer);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.pinSkill(skillId, skillHash);
+
+        vm.prank(governance);
+        registry.pinSkill(skillId, skillHash);
+
+        vm.prank(relayer);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.revokeSkill(skillId);
+
+        vm.prank(governance);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.emergencyRevokeSkill(skillId, reasonHash);
+
+        // Governance e relayer têm êxito em suas respectivas funções.
+        (bool allowed, bytes32 reason) = registry.verifySkill(skillId, skillHash);
+        assert(allowed && reason == ReasonCodes.APPROVED);
+
+        vm.prank(relayer);
+        registry.emergencyRevokeSkill(skillId, reasonHash);
+
+        vm.prank(governance);
+        registry.revokeSkill(skillId);
+
+        (bool allowedAfterRevoke, bytes32 reasonAfterRevoke) =
+            registry.verifySkill(skillId, skillHash);
+        assert(!allowedAfterRevoke && reasonAfterRevoke == ReasonCodes.REJECTED_REVOKED_SKILL);
+    }
+
+    function test_emergency_revoke_timelock_48h_and_governance_cancel() public {
+        address governance = address(0x607E);
+        address relayer = address(0xAE1A);
+        bytes32 skillId = keccak256("juno-1:5145:skill.oracle.v1");
+        bytes32 skillHash = sha256("oracle-skill-v1");
+        bytes32 wrongHash = sha256("oracle-skill-tampered");
+        bytes32 reasonHash = keccak256("incident-2026-001");
+
+        registry.setGovernance(governance);
+        vm.prank(governance);
+        registry.setRelayer(relayer);
+
+        // Skill não pinado retorna REJECTED_UNPINNED_SKILL.
+        (bool unpinnedOk, bytes32 unpinnedReason) = registry.verifySkill(skillId, skillHash);
+        assert(!unpinnedOk && unpinnedReason == ReasonCodes.REJECTED_UNPINNED_SKILL);
+
+        vm.prank(governance);
+        registry.pinSkill(skillId, skillHash);
+
+        // Hash divergente retorna REJECTED_SKILL_HASH_MISMATCH.
+        (bool mismatchOk, bytes32 mismatchReason) = registry.verifySkill(skillId, wrongHash);
+        assert(!mismatchOk && mismatchReason == ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+
+        // Relayer agenda revogação emergencial com timelock de 48h (172800s).
+        uint256 scheduledAt = block.timestamp;
+        vm.prank(relayer);
+        registry.emergencyRevokeSkill(skillId, reasonHash);
+        assert(registry.EMERGENCY_REVOKE_TIMELOCK() == 172_800);
+
+        // Em block.timestamp + 48 hours - 1 o skill permanece ativo.
+        vm.warp(scheduledAt + 48 hours - 1);
+        (bool activeBeforeCutoff, bytes32 reasonBeforeCutoff) =
+            registry.verifySkill(skillId, skillHash);
+        assert(activeBeforeCutoff && reasonBeforeCutoff == ReasonCodes.APPROVED);
+
+        // Em block.timestamp + 48 hours retorna REJECTED_REVOKED_SKILL.
+        vm.warp(scheduledAt + 48 hours);
+        (bool activeAtCutoff, bytes32 reasonAtCutoff) = registry.verifySkill(skillId, skillHash);
+        assert(!activeAtCutoff && reasonAtCutoff == ReasonCodes.REJECTED_REVOKED_SKILL);
+
+        // Caminho de cancelamento por governance antes da expiração das 48h.
+        bytes32 skillId2 = keccak256("juno-1:5145:skill.cancel.v1");
+        bytes32 skillHash2 = sha256("cancel-skill-v1");
+        vm.prank(governance);
+        registry.pinSkill(skillId2, skillHash2);
+
+        uint256 scheduledAt2 = block.timestamp;
+        vm.prank(relayer);
+        registry.emergencyRevokeSkill(skillId2, reasonHash);
+
+        vm.warp(scheduledAt2 + 24 hours);
+        vm.prank(governance);
+        registry.cancelEmergencyRevokeSkill(skillId2);
+
+        // Mesmo após 48h do agendamento original, o skill cancelado permanece ativo.
+        vm.warp(scheduledAt2 + 48 hours + 1);
+        (bool stillActive, bytes32 stillReason) = registry.verifySkill(skillId2, skillHash2);
+        assert(stillActive && stillReason == ReasonCodes.APPROVED);
+    }
 }
