@@ -1,49 +1,74 @@
 //! Binário de auditoria determinística de conformidade da camada de percepção (`PC-1`..`PC-6`).
 
 use arkhe_perception::audit::{
-    run_conformance_audit_with_metadata, write_audit_artifacts, AuditMetadata,
+    run_conformance_audit_with_options, write_audit_artifacts, AuditOptions,
 };
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out_dir = PathBuf::from("audits/humanoid");
-    let mut metadata = AuditMetadata::from_env_or_git();
+    let mut options = AuditOptions::from_env();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--output-dir" => {
+                let val = args.next().ok_or("argumento ausente após --output-dir")?;
+                out_dir = PathBuf::from(val);
+            }
             "--commit-sha" => {
                 let sha = args
                     .next()
                     .ok_or("argumento ausente após --commit-sha")?
                     .trim()
                     .to_ascii_lowercase();
-                metadata.commit_sha = sha;
+                options.commit_sha = Some(sha);
             }
             "--timestamp" => {
-                metadata.generated_at_utc = args
+                let ts = args
                     .next()
                     .ok_or("argumento ausente após --timestamp")?
                     .trim()
                     .to_string();
+                options.generated_at_utc = Some(ts);
             }
             "--branch" => {
-                metadata.branch = args
+                let branch = args
                     .next()
                     .ok_or("argumento ausente após --branch")?
                     .trim()
                     .to_string();
+                options.branch = Some(branch);
+            }
+            "--hil-orin" => {
+                options.hil_orin = true;
+            }
+            "--trt-engine" => {
+                options.trt_engine_path = Some(PathBuf::from(
+                    args.next().ok_or("argumento ausente após --trt-engine")?,
+                ));
+            }
+            "--stereo-dataset" => {
+                options.stereo_dataset_dir = Some(PathBuf::from(
+                    args.next()
+                        .ok_or("argumento ausente após --stereo-dataset")?,
+                ));
+            }
+            "--worker-cmd" => {
+                options.worker_command = Some(PathBuf::from(
+                    args.next().ok_or("argumento ausente após --worker-cmd")?,
+                ));
             }
             other if !other.starts_with("--") => {
                 out_dir = PathBuf::from(other);
             }
-            other => {
-                return Err(format!("opção desconhecida: {other}").into());
+            unknown => {
+                return Err(format!("opção desconhecida: {unknown}").into());
             }
         }
     }
 
-    let report = run_conformance_audit_with_metadata(metadata);
+    let report = run_conformance_audit_with_options(&options);
     write_audit_artifacts(&report, &out_dir)?;
     let not_verified_count = report
         .invariants
@@ -58,11 +83,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     println!(
-        "Auditoria de percepção concluída: {} ({}/{} PASS, {} NOT_VERIFIED, commit={}) em {}",
+        "Auditoria de percepção concluída: {} ({}/{} PASS, {} NOT_VERIFIED, backend={}, hw_accel={}, commit={}) em {}",
         report.overall_status,
         report.passed_invariants,
         report.total_invariants,
         not_verified_count,
+        report.vision_backend,
+        report.hardware_accelerated,
         report.target.commit_sha,
         out_dir.display()
     );

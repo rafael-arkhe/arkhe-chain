@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readdirSync, readFileSync, statSync} from 'node:fs';
 import {join, resolve} from 'node:path';
+import {OFFLINE_CSP} from '../src/security-headers.ts';
 
 const appRoot = resolve(import.meta.dirname, '..');
 const srcRoot = join(appRoot, 'src');
@@ -40,9 +41,9 @@ test('index.html blocks external Google Fonts and Material Icons CDN links', () 
   assert.doesNotMatch(indexHtml, /Material\+Icons/i);
 });
 
-test('styles.css imports @arkhe/ui-tokens and maps offline typography variables', () => {
+test('styles.css imports @arkhe/design-system and maps offline typography variables', () => {
   const stylesCss = readFileSync(join(srcRoot, 'styles.css'), 'utf-8');
-  assert.match(stylesCss, /@import\s+["']@arkhe\/ui-tokens\/tokens\.css["'];/);
+  assert.match(stylesCss, /@import\s+["']@arkhe\/design-system\/tokens\.css["'];/);
   assert.match(stylesCss, /--font-sans:\s*var\(--arkhe-font-sans\)/);
   assert.match(stylesCss, /--font-mono:\s*var\(--arkhe-font-mono\)/);
 });
@@ -52,7 +53,7 @@ test('server.ts enforces Content-Security-Policy with font-src self', () => {
   const securityHeadersTs = readFileSync(join(srcRoot, 'security-headers.ts'), 'utf-8');
   assert.match(serverTs, /securityHeadersMiddleware/);
   assert.match(securityHeadersTs, /Content-Security-Policy/);
-  assert.match(securityHeadersTs, /font-src\s+'self'/);
+  assert.match(OFFLINE_CSP, /font-src\s+'self'/);
 });
 
 test('all <mat-icon> usages in Preflight use registered svgIcon names with zero ligatures', () => {
