@@ -35,6 +35,8 @@ pub mod hash;
 #[cfg(feature = "full")]
 pub mod license;
 #[cfg(feature = "full")]
+pub mod license_pco;
+#[cfg(feature = "full")]
 pub mod memo_reconciliation;
 #[cfg(feature = "full")]
 pub mod mmr;
