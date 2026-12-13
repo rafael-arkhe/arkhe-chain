@@ -86,6 +86,7 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         expect_invariant_version: None,
         anchor_checkpoint: None,
         anchor_inclusion: None,
+        pqc_envelope: None,
     });
     assert_eq!(res_ok.components["llm_output"], "PASS", "{:?}", res_ok.notes);
     assert_eq!(res_ok.components["output"], "PASS");
@@ -129,6 +130,7 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         expect_invariant_version: None,
         anchor_checkpoint: None,
         anchor_inclusion: None,
+        pqc_envelope: None,
     });
     assert_eq!(verdict_alone.components["signature"], "PASS");
     assert_eq!(verdict_alone.components["signer"], "PASS");
@@ -157,6 +159,7 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         expect_invariant_version: None,
         anchor_checkpoint: None,
         anchor_inclusion: None,
+        pqc_envelope: None,
     });
     assert_eq!(res_fail.components["llm_output"], "FAIL");
     assert_eq!(res_fail.overall, "FAIL");
@@ -188,6 +191,7 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         expect_invariant_version: Some("9.9.9".into()),
         anchor_checkpoint: None,
         anchor_inclusion: None,
+        pqc_envelope: None,
     });
     assert_eq!(wrong_ver.components["llm_output"], "FAIL");
     assert_eq!(wrong_ver.overall, "FAIL");

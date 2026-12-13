@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import re
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -40,6 +39,7 @@ EXPECTED_RUN_ID = _CANONICAL.DEFAULT_EXPECTED_RUN_ID
 
 @dataclass
 class CheckResult:
+    schema: str
     ok: bool
     report: str
     results_md: str
@@ -50,6 +50,8 @@ class CheckResult:
     zip_sha256: str | None
     sigstore_verified: bool
     commands_verified: int
+    error_codes: list[str]
+    error_details: list[dict[str, Any]]
     errors: list[str]
     warnings: list[str]
 
@@ -60,6 +62,26 @@ def parse_release_checksums(results_md: Path) -> dict[str, str]:
 
 
 def _format_legacy_error(err: str) -> str:
+    err = re.sub(
+        r"^Seção 1: Autoexecução pelo autor \((.+)\) é proibida; o Gate 0 exige um terceiro independente$",
+        r"Section 1: Author self-execution (\1) is forbidden; Gate 0 requires an independent third party",
+        err,
+    )
+    err = re.sub(
+        r"^Seção 2: Divergência de SHA-256 para ([^:]+): esperado ([0-9a-fA-F]+), obtido ([0-9a-fA-F]+)$",
+        r"Section 2: SHA-256 mismatch for \1: expected \2, got \3",
+        err,
+    )
+    err = re.sub(
+        r"^Seção 3: Linha #(\d+) esperava overall=([^,]+), obtido (.+)$",
+        r"Section 3 row #\1: expected overall=\2, got \3",
+        err,
+    )
+    err = re.sub(
+        r"^Seção 3: Linha #(\d+) esperava exit_code=([^,]+), obtido (.+)$",
+        r"Section 3 row #\1: expected exit=\2, got \3",
+        err,
+    )
     err = re.sub(r"Section 3: Row #(\d+) expected overall=", r"Section 3 row #\1: expected overall=", err)
     err = re.sub(r"Section 3: Row #(\d+) expected exit_code=", r"Section 3 row #\1: expected exit=", err)
     return err
@@ -78,6 +100,7 @@ def check_gate0_report(
         require_sigstore=require_sigstore,
     )
     return CheckResult(
+        schema=str(payload["schema"]),
         ok=bool(payload["eligible_to_close_m1"]),
         report=str(payload["report_path"]),
         results_md=str(results_md),
@@ -88,7 +111,9 @@ def check_gate0_report(
         zip_sha256=payload["sha256"],
         sigstore_verified=bool(payload["sigstore_verified"]),
         commands_verified=int(payload["verdicts_passed"]),
-        errors=[_format_legacy_error(e) for e in payload["errors"]],
+        error_codes=list(payload["error_codes"]),
+        error_details=list(payload["error_details"]),
+        errors=list(payload["errors"]),
         warnings=list(payload["warnings"]),
     )
 

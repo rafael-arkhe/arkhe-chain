@@ -142,11 +142,6 @@ async fn main() {
         .await
         .expect("telemetry initialization");
     let listen = std::env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".into());
-    let drain_timeout_secs = std::env::var("ARKHE_SHUTDOWN_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(15);
-    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(drain_timeout_secs));
 
     let (llm, embedder) = select_llm();
     let store = select_store(embedder);
@@ -175,73 +170,95 @@ async fn main() {
         }
         mode => panic!("unknown ARKHE_AUTH_MODE: {mode}"),
     };
+    let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
     let mut outbox_worker: Option<tokio::task::JoinHandle<()>> = None;
-    let app = if !brokers.trim().is_empty() {
+    let custody = arkhe_ask::events::AskCustodyConfig::from_env()
+        .unwrap_or_else(|e| panic!("arkhe-ask custody configuration: {e}"))
+        .map(Arc::new);
+    let app = if !database_url.trim().is_empty() {
         use arkhe_ask::events::{
-            spawn_outbox_worker, AskCustodyConfig, PgKafkaOutboxBackend, PgProofJournal,
+            spawn_outbox_worker, PgKafkaOutboxBackend, PgProofJournal,
         };
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(5)
-            .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required by outbox"))
+            .connect(&database_url)
             .await
-            .expect("outbox database connection");
-        let custody = AskCustodyConfig::from_env()
-            .unwrap_or_else(|e| panic!("arkhe-ask custody configuration: {e}"))
-            .map(Arc::new);
-        let journal = Arc::new(
-            PgProofJournal::connect_with_custody(pool, custody)
-                .await
-                .expect("outbox migrations and anchor replay verification"),
-        );
-        let topic = std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
-        let heartbeat_file = std::env::var("ARKHE_HEARTBEAT_FILE")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        tokio::spawn(async move {
-            loop {
-                match KafkaBus::connect(
-                    brokers.split(',').map(str::to_string).collect(),
-                    topic.clone(),
+            .expect("proof journal database connection");
+        let mut journal = PgProofJournal::connect_with_custody(pool, custody)
+            .await
+            .expect("outbox migrations and anchor replay verification");
+        if let Ok(rekor_url) = std::env::var("ARKHE_ASK_REKOR_URL") {
+            if !rekor_url.trim().is_empty() {
+                let key_hex = std::env::var("ARKHE_ASK_REKOR_SIGNING_KEY_HEX")
+                    .expect("ARKHE_ASK_REKOR_SIGNING_KEY_HEX is required when ARKHE_ASK_REKOR_URL is set");
+                let key_bytes: [u8; 32] = hex::decode(key_hex.trim())
+                    .expect("valid hex for ARKHE_ASK_REKOR_SIGNING_KEY_HEX")
+                    .try_into()
+                    .expect("ARKHE_ASK_REKOR_SIGNING_KEY_HEX must be 32 bytes");
+                let origin = std::env::var("ARKHE_ASK_REKOR_ORIGIN")
+                    .unwrap_or_else(|_| arkhe_chain::DEFAULT_REKOR_ORIGIN.into());
+                let mut submitter = arkhe_chain::HttpRekorSubmitter::from_secret_bytes(
+                    rekor_url,
+                    origin,
+                    &key_bytes,
                 )
-                .await
-                {
-                    Ok(bus) => loop {
-                        let result = async {
-                            worker.relay_once(&bus).await?;
-                            worker.consume_once(&bus).await?;
-                            Ok::<_, String>(())
-                        }
-                        .await;
-                        if let Err(err) = result {
-                            tracing::warn!(service = "arkhe-ask", error = %err, "proof worker retry");
-                            break;
-                        }
-                        touch_heartbeat(heartbeat_file.as_deref());
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    },
-                    Err(err) => {
-                        tracing::warn!(service = "arkhe-ask", error = %err, "Kafka connect retry")
+                .expect("valid Rekor HTTP submitter configuration");
+                if let Ok(store_dir) = std::env::var("ARKHE_ASK_REKOR_WITNESS_DIR") {
+                    if !store_dir.trim().is_empty() {
+                        submitter = submitter.with_file_store(store_dir);
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                journal = journal.with_rekor_submitter(Arc::new(submitter));
             }
-        });
-        tracing::info!(
-            service = "arkhe-ask",
-            proof_journal = "postgres-outbox-kafka",
-            "proof journal enabled"
-        );
+        }
+        let journal = Arc::new(journal);
+        if !brokers.trim().is_empty() {
+            let topic =
+                std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
+            let broker_list: Vec<String> = brokers
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let backend = Arc::new(PgKafkaOutboxBackend::new(
+                journal.clone(),
+                broker_list,
+                topic,
+            ));
+            outbox_worker = Some(spawn_outbox_worker(backend, worker_config, shutdown_rx));
+            let heartbeat_file = std::env::var("ARKHE_HEARTBEAT_FILE")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            touch_heartbeat(heartbeat_file.as_deref());
+            tracing::info!(
+                service = "arkhe-ask",
+                proof_journal = "postgres-outbox-kafka",
+                "proof journal enabled with optional Kafka relay"
+            );
+        } else {
+            tracing::info!(
+                service = "arkhe-ask",
+                proof_journal = "postgres-direct",
+                "durable PostgreSQL proof journal enabled (KAFKA_BROKERS absent; Kafka relay disabled)"
+            );
+        }
         arkhe_ask::router_with_journal(store, llm, auth, journal)
     } else {
+        if custody.is_some() {
+            panic!("production custody requires DATABASE_URL for durable PostgreSQL journaling");
+        }
+        if !brokers.trim().is_empty() {
+            panic!("KAFKA_BROKERS requires DATABASE_URL for outbox journaling");
+        }
         tracing::info!(
             service = "arkhe-ask",
             proof_journal = "disabled",
-            "proof journal disabled (KAFKA_BROKERS absent)"
+            "proof journal disabled (DATABASE_URL absent in dev mode)"
         );
         match auth {
             Some(auth) => arkhe_ask::router_with_auth(store, llm, auth),

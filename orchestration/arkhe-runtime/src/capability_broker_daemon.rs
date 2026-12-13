@@ -11,8 +11,11 @@
 //!   `PaymentExecution` fields (`network`, `payee`, `currency`, `amount_minor`,
 //!   `instrument_digest`, `checkout_sha256`).
 
-use crate::pg_broker::{
-    PgDispatchJournal, PgGlobalKillSwitchState, PgInitialKillSwitchMode, PgKillSwitchAuditEntry,
+use crate::{
+    pg_broker::{
+        PgDispatchJournal, PgGlobalKillSwitchState, PgInitialKillSwitchMode, PgKillSwitchAuditEntry,
+    },
+    portable_wer::{InMemoryEd25519Signer, WerSigner},
 };
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
@@ -33,10 +36,11 @@ use arkhe_kernel::{
     ContainmentGate,
 };
 use async_trait::async_trait;
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default sandboxed agent UID from `apps/arkhe-intra/lib/sandbox-policy.mjs`.
@@ -143,30 +147,31 @@ pub struct HostPaymentReceipt {
 /// fake receipt fallback exists.
 pub struct HostPaymentExecutor {
     config: HostPaymentChannelConfig,
-    receipt_signer: SigningKey,
+    receipt_signer: Arc<dyn WerSigner>,
     client: reqwest::Client,
 }
 
 impl HostPaymentExecutor {
-    /// Production constructor: enforces `https://` on every settlement rail and
-    /// fails closed if any rail URL or host credential is missing/too short.
-    pub fn new(
+    /// Production constructor backed by a KMS/HSM [`WerSigner`] handle.
+    /// Enforces `https://` on every settlement rail and fails closed if any
+    /// rail URL or host credential is missing/too short.
+    pub fn new_with_signer(
         config: HostPaymentChannelConfig,
-        receipt_signer: SigningKey,
+        receipt_signer: Arc<dyn WerSigner>,
     ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| format!("failed to build settlement rail HTTP client: {e}"))?;
-        Self::new_with_client(config, receipt_signer, client, false)
+        Self::new_with_client_and_signer(config, receipt_signer, client, false)
     }
 
-    /// Constructor accepting a pre-configured `reqwest::Client` (for example,
-    /// pinned to a custom root CA in integration tests) and an explicit
-    /// `allow_loopback_http` flag for local loopback test rails.
-    pub fn new_with_client(
+    /// Constructor accepting a pre-configured `reqwest::Client`, a KMS/HSM
+    /// [`WerSigner`] handle, and an explicit `allow_loopback_http` flag for
+    /// local loopback test rails.
+    pub fn new_with_client_and_signer(
         config: HostPaymentChannelConfig,
-        receipt_signer: SigningKey,
+        receipt_signer: Arc<dyn WerSigner>,
         client: reqwest::Client,
         allow_loopback_http: bool,
     ) -> Result<Self, String> {
@@ -198,8 +203,32 @@ impl HostPaymentExecutor {
         })
     }
 
+    /// Compatibility constructor for local/test fixtures using an in-memory Ed25519 key.
+    pub fn new(
+        config: HostPaymentChannelConfig,
+        receipt_signer: SigningKey,
+    ) -> Result<Self, String> {
+        Self::new_with_signer(config, Arc::new(InMemoryEd25519Signer::new(receipt_signer)))
+    }
+
+    /// Compatibility constructor accepting a pre-configured `reqwest::Client`
+    /// and an explicit `allow_loopback_http` flag for local loopback test rails.
+    pub fn new_with_client(
+        config: HostPaymentChannelConfig,
+        receipt_signer: SigningKey,
+        client: reqwest::Client,
+        allow_loopback_http: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_client_and_signer(
+            config,
+            Arc::new(InMemoryEd25519Signer::new(receipt_signer)),
+            client,
+            allow_loopback_http,
+        )
+    }
+
     pub fn receipt_verifying_key_bytes(&self) -> [u8; 32] {
-        self.receipt_signer.verifying_key().to_bytes()
+        self.receipt_signer.public_key()
     }
 
     async fn dispatch_to_rail_async(
@@ -302,7 +331,10 @@ impl HostPaymentExecutor {
         commit_bytes.extend_from_slice(&execution_digest.0);
         commit_bytes.extend_from_slice(&executed_at_ns.to_be_bytes());
         let commit_digest = Digest32::blake3(b"AKG:BROKER:PAYMENT-RECEIPT:v1\0", &commit_bytes);
-        let signature = self.receipt_signer.sign(&commit_digest.0);
+        let signature = self
+            .receipt_signer
+            .sign(&commit_digest.0)
+            .map_err(|e| format!("FAIL_CLOSED: assinatura de recibo via KMS falhou: {e}"))?;
 
         let receipt = HostPaymentReceipt {
             schema: 1,
@@ -317,7 +349,7 @@ impl HostPaymentExecutor {
             checkout_sha256: execution.checkout_sha256,
             execution_digest,
             executed_at_ns,
-            broker_signature_hex: hex::encode(signature.to_bytes()),
+            broker_signature_hex: hex::encode(signature),
         };
         serde_json::to_vec(&receipt).map_err(|e| format!("failed to serialize receipt: {e}"))
     }
@@ -1212,22 +1244,24 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
                     },
                 }
             }
-            BrokerAdminRequest::Audit => match self.broker.journal().kill_switch_audit_log().await {
-                Ok(audit) => BrokerAdminResponse {
-                    ok: true,
-                    error: None,
-                    state: None,
-                    audit: Some(audit),
-                    operator: Some(operator.as_str().to_owned()),
-                },
-                Err(e) => BrokerAdminResponse {
-                    ok: false,
-                    error: Some(e),
-                    state: None,
-                    audit: None,
-                    operator: Some(operator.as_str().to_owned()),
-                },
-            },
+            BrokerAdminRequest::Audit => {
+                match self.broker.journal().kill_switch_audit_log().await {
+                    Ok(audit) => BrokerAdminResponse {
+                        ok: true,
+                        error: None,
+                        state: None,
+                        audit: Some(audit),
+                        operator: Some(operator.as_str().to_owned()),
+                    },
+                    Err(e) => BrokerAdminResponse {
+                        ok: false,
+                        error: Some(e),
+                        state: None,
+                        audit: None,
+                        operator: Some(operator.as_str().to_owned()),
+                    },
+                }
+            }
         }
     }
 
