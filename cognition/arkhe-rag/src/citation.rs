@@ -24,8 +24,19 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, PartialEq)]
 pub enum CitationError {
     UnknownEvidence(String),
-    EntityNotInEvidence { entity: String, chunk: String },
-    InsufficientSupport { claim: String, score: f64 },
+    EntityNotInEvidence {
+        entity: String,
+        chunk: String,
+    },
+    PolarityMismatch {
+        claim: String,
+        claim_negations: usize,
+        evidence_negations: usize,
+    },
+    InsufficientSupport {
+        claim: String,
+        score: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,8 +173,6 @@ const CAPITALIZED_STOPWORDS: &[&str] = &[
     "To",
     "With",
     "From",
-    "Not",
-    "No",
     "Yes",
 ];
 
@@ -205,10 +214,42 @@ pub fn extract_entities(claim_text: &str) -> Vec<Entity> {
 
 const STOPWORDS_LOWER: &[&str] = &[
     "the", "a", "an", "is", "are", "was", "were", "be", "been", "being", "of", "to", "in", "on",
-    "at", "for", "with", "by", "from", "as", "and", "or", "but", "not", "no", "if", "then", "than",
-    "that", "this", "it", "its", "we", "they", "he", "she", "i", "you", "his", "her", "their",
-    "our", "your", "my", "me", "us", "them", "him",
+    "at", "for", "with", "by", "from", "as", "and", "or", "but", "if", "then", "than", "that",
+    "this", "it", "its", "we", "they", "he", "she", "i", "you", "his", "her", "their", "our",
+    "your", "my", "me", "us", "them", "him",
 ];
+
+const NEGATION_TOKENS: &[&str] = &[
+    "not", "no", "never", "neither", "nor", "none", "nothing", "nowhere", "without", "cannot",
+];
+
+const CONTRACTION_NEGATION_STEMS: &[&str] = &[
+    "isn", "aren", "wasn", "weren", "don", "doesn", "didn", "hasn", "haven", "hadn", "won",
+    "wouldn", "couldn", "shouldn", "mustn", "can",
+];
+
+pub fn count_negations(text: &str) -> usize {
+    let tokens = tokenize(text);
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let Token::Word(w) = &tokens[i] {
+            let lower = w.to_lowercase();
+            if NEGATION_TOKENS.contains(&lower.as_str()) {
+                count += 1;
+            } else if i + 2 < tokens.len()
+                && CONTRACTION_NEGATION_STEMS.contains(&lower.as_str())
+                && matches!(tokens[i + 1], Token::Punct('\''))
+                && matches!(&tokens[i + 2], Token::Word(t) if t.eq_ignore_ascii_case("t"))
+            {
+                count += 1;
+                i += 2;
+            }
+        }
+        i += 1;
+    }
+    count
+}
 
 fn keyword_set(text: &str) -> HashSet<String> {
     tokenize(text)
@@ -253,7 +294,18 @@ impl CitationVerifier for OverlapVerifier {
                 }
             }
 
-            // 3. Keyword overlap for generic claims.
+            // 3. Deterministic polarity check — negation counts must agree.
+            let claim_negations = count_negations(claim.text);
+            let evidence_negations = count_negations(chunk.text);
+            if claim_negations != evidence_negations {
+                return Err(CitationError::PolarityMismatch {
+                    claim: claim.text.to_string(),
+                    claim_negations,
+                    evidence_negations,
+                });
+            }
+
+            // 4. Keyword overlap for generic claims.
             let score = keyword_overlap(claim.text, chunk.text);
             if score < self.min_keyword_overlap {
                 return Err(CitationError::InsufficientSupport {
