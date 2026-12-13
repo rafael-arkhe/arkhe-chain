@@ -41,7 +41,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
-  "orchestration/arkhe-telemetry",
+  "orchestration/arkhe-health",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
@@ -76,6 +76,7 @@ members = [
   "formal/arkhe-tla-trace",
   # P2P Crates (Common, L1-L4)
   "p2p/crates/common/arkhe-p2p-core",
+  "p2p/crates/common/arkhe-p2p-health",
   "p2p/crates/common/arkhe-crypto",
   "p2p/crates/common/arkhe-tee",
   "p2p/crates/common/arkhe-test-utils",
@@ -113,12 +114,15 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
+arkhe-p2p-health = { path = "p2p/crates/common/arkhe-p2p-health" }
 arkhe-crypto = { path = "p2p/crates/common/arkhe-crypto" }
 arkhe-test-utils = { path = "p2p/crates/common/arkhe-test-utils" }
 arkhe-omninode-client = { path = "p2p/crates/l1-distribution/arkhe-omninode-client" }

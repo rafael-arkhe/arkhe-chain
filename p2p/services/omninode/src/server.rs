@@ -3,6 +3,10 @@ use std::sync::Arc;
 
 use arkhe_core::Digest32;
 use arkhe_inference_router::{AttestationProof, RoutedInferenceEnvelope, SemanticInferenceRouter};
+use arkhe_p2p_health::{
+    recommended_heartbeat_interval, AsyncHealthCheck, ComponentStatus, HeartbeatLease,
+    P2pHealthBootstrap, SyncHealthCheck,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -81,6 +85,28 @@ impl OmniNodeServer {
     pub async fn router_snapshot(&self) -> (Digest32, usize) {
         let router = self.router.lock().await;
         (router.current_inference_root(), router.chain_len())
+    }
+
+    /// Registra as sondas de prontidão específicas do `omninode` (`ChunkStorage` e
+    /// `SemanticInferenceRouter`) no bootstrap compartilhado `arkhe-p2p-health`.
+    pub fn register_health_checks(&self, bootstrap: P2pHealthBootstrap) -> P2pHealthBootstrap {
+        let storage = self.storage.clone();
+        let router = Arc::clone(&self.router);
+        bootstrap
+            .with_check(SyncHealthCheck::new("chunk_storage", move || {
+                storage.is_healthy()
+            }))
+            .with_check(AsyncHealthCheck::new(
+                "semantic_inference_router",
+                move || {
+                    let router = Arc::clone(&router);
+                    async move {
+                        let guard = router.lock().await;
+                        let _ = (guard.current_inference_root(), guard.chain_len());
+                        ComponentStatus::Ready
+                    }
+                },
+            ))
     }
 
     pub async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
@@ -177,36 +203,77 @@ impl OmniNodeServer {
     pub async fn serve_until(
         &self,
         listener: TcpListener,
-        mut shutdown: oneshot::Receiver<()>,
+        shutdown: oneshot::Receiver<()>,
     ) -> std::io::Result<()> {
-        loop {
+        self.serve_until_with_heartbeat(listener, shutdown, None)
+            .await
+    }
+
+    /// Aceita conexões até receber `shutdown`, atualizando periodicamente o `HeartbeatLease`.
+    pub async fn serve_until_with_heartbeat(
+        &self,
+        listener: TcpListener,
+        mut shutdown: oneshot::Receiver<()>,
+        heartbeat: Option<Arc<HeartbeatLease>>,
+    ) -> std::io::Result<()> {
+        if let Some(ref lease) = heartbeat {
+            lease.beat();
+        }
+        let mut ticker = heartbeat
+            .as_ref()
+            .map(|lease| tokio::time::interval(recommended_heartbeat_interval(lease)));
+
+        let result = loop {
             tokio::select! {
                 _ = &mut shutdown => {
-                    break;
+                    break Ok(());
+                }
+                _ = async {
+                    if let Some(ref mut interval) = ticker {
+                        interval.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(ref lease) = heartbeat {
+                        lease.beat();
+                    }
                 }
                 accepted = listener.accept() => {
-                    let (stream, _addr) = accepted?;
+                    let (stream, _addr) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => break Err(err),
+                    };
                     let server = self.clone();
                     tokio::spawn(async move {
                         Self::handle_connection(server, stream).await;
                     });
                 }
             }
+        };
+
+        if let Some(ref lease) = heartbeat {
+            lease.mark_unhealthy();
         }
-        Ok(())
+        result
+    }
+
+    /// Serve conexões indefinidamente em um `TcpListener` já vinculado, mantendo o heartbeat ativo.
+    pub async fn serve_with_heartbeat(
+        &self,
+        listener: TcpListener,
+        heartbeat: Option<Arc<HeartbeatLease>>,
+    ) -> std::io::Result<()> {
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        self.serve_until_with_heartbeat(listener, shutdown_rx, heartbeat)
+            .await
     }
 
     pub async fn run(&self) -> std::io::Result<()> {
         let listener = self.bind().await?;
         let local_addr = listener.local_addr()?;
         tracing::info!(service = "omninode", listen = %local_addr, "Servidor OmniNode escutando");
-        loop {
-            let (stream, _addr) = listener.accept().await?;
-            let server = self.clone();
-            tokio::spawn(async move {
-                Self::handle_connection(server, stream).await;
-            });
-        }
+        self.serve_with_heartbeat(listener, None).await
     }
 }
 

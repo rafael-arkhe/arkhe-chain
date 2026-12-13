@@ -1,6 +1,6 @@
 use crate::p2p::{
-    read_frame, sign_frame, write_frame, AfirReplaySnapshot, HyperspaceMessage, HyperspaceResponse,
-    P2pError, SignedP2pFrame,
+    read_frame_opt, sign_frame, write_frame, AfirReplaySnapshot, HyperspaceMessage,
+    HyperspaceResponse, P2pError, SignedP2pFrame,
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{
@@ -10,6 +10,9 @@ use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
 use arkhe_p2p_guard::{
     AfirReplayGuard, AfirReplayPolicy, BoundedWorkerPool, P2pGuardPolicy, ReplayError,
     SubmitterAcl, TokenBucketRateLimiter,
+};
+use arkhe_p2p_health::{
+    recommended_heartbeat_interval, HeartbeatLease, P2pHealthBootstrap, SyncHealthCheck,
 };
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
@@ -235,6 +238,34 @@ impl MysticetiConsensusEngine {
         }
     }
 
+    /// Retorna o número atual de permissões livres no `BoundedWorkerPool`.
+    pub fn worker_pool_available_permits(&self) -> usize {
+        self.worker_pool.available_permits()
+    }
+
+    /// Retorna a concorrência máxima configurada do `BoundedWorkerPool`.
+    pub fn worker_pool_max_concurrency(&self) -> usize {
+        self.worker_pool.max_concurrency()
+    }
+
+    /// Registra as sondas de prontidão específicas do `hyperspace-node`
+    /// (`MysticetiDagState`, `AfirReplayGuard` e estado de peers) no bootstrap `arkhe-p2p-health`.
+    pub fn register_health_checks(&self, bootstrap: P2pHealthBootstrap) -> P2pHealthBootstrap {
+        let dag = Arc::clone(&self.dag);
+        let replay_guard = Arc::clone(&self.replay_guard);
+        let peers = Arc::clone(&self.peers);
+        bootstrap
+            .with_check(SyncHealthCheck::new("mysticeti_dag", move || {
+                dag.lock().is_ok()
+            }))
+            .with_check(SyncHealthCheck::new("afir_replay_guard", move || {
+                replay_guard.lock().is_ok()
+            }))
+            .with_check(SyncHealthCheck::new("peer_state", move || {
+                peers.lock().is_ok()
+            }))
+    }
+
     fn now_unix_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -277,7 +308,11 @@ impl MysticetiConsensusEngine {
     }
 
     async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), P2pError> {
-        let frame = read_frame(&mut stream).await?;
+        let Some(frame) = read_frame_opt(&mut stream).await? else {
+            // Conexão TCP vazia encerrada de forma limpa (ex.: sonda ativa de prontidão);
+            // encerra sem poluir logs de erro nem acionar ACL/rate limiter.
+            return Ok(());
+        };
         let now = Self::now_unix_secs();
         let response = self.process_authenticated_frame(&frame, now);
         let payload = serde_json::to_vec(&response)?;
@@ -378,16 +413,56 @@ impl MysticetiConsensusEngine {
         &self,
         bind_addr: SocketAddr,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
+        self.bind_and_serve_with_heartbeat(bind_addr, None).await
+    }
+
+    /// Vincula o listener TCP real e inicia o loop de aceite autenticado, atualizando
+    /// periodicamente o `HeartbeatLease` enquanto o loop permanecer ativo.
+    pub async fn bind_and_serve_with_heartbeat(
+        &self,
+        bind_addr: SocketAddr,
+        heartbeat: Option<Arc<HeartbeatLease>>,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let engine = self.clone();
 
+        if let Some(ref lease) = heartbeat {
+            lease.beat();
+        }
+
         let handle = tokio::spawn(async move {
-            while let Ok((stream, _remote)) = listener.accept().await {
-                let conn_engine = engine.clone();
-                let _ = engine.worker_pool.try_spawn(async move {
-                    let _ = conn_engine.handle_connection(stream).await;
-                });
+            let mut ticker = heartbeat
+                .as_ref()
+                .map(|lease| tokio::time::interval(recommended_heartbeat_interval(lease)));
+
+            loop {
+                tokio::select! {
+                    _ = async {
+                        if let Some(ref mut interval) = ticker {
+                            interval.tick().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        if let Some(ref lease) = heartbeat {
+                            lease.beat();
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _remote)) = accepted else {
+                            break;
+                        };
+                        let conn_engine = engine.clone();
+                        let _ = engine.worker_pool.try_spawn(async move {
+                            let _ = conn_engine.handle_connection(stream).await;
+                        });
+                    }
+                }
+            }
+
+            if let Some(ref lease) = heartbeat {
+                lease.mark_unhealthy();
             }
         });
 

@@ -112,8 +112,28 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 
 /// Reads and verifies a length-prefixed signed frame from an async stream.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SignedP2pFrame, P2pError> {
+    match read_frame_opt(reader).await? {
+        Some(frame) => Ok(frame),
+        None => Err(P2pError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "conexão encerrada antes do cabeçalho do frame P2P",
+        ))),
+    }
+}
+
+/// Lê e verifica um frame assinado com prefixo de tamanho, retornando `Ok(None)` quando
+/// a conexão encerra de forma limpa sem enviar nenhum byte (ex.: sonda TCP ativa).
+pub async fn read_frame_opt<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<SignedP2pFrame>, P2pError> {
     let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf).await?;
+    let first_read = reader.read(&mut len_buf).await?;
+    if first_read == 0 {
+        return Ok(None);
+    }
+    if first_read < len_buf.len() {
+        reader.read_exact(&mut len_buf[first_read..]).await?;
+    }
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_P2P_FRAME_BYTES {
         return Err(P2pError::FrameTooLarge {
@@ -125,7 +145,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SignedP2
     reader.read_exact(&mut buf).await?;
     let frame: SignedP2pFrame = serde_json::from_slice(&buf)?;
     verify_frame(&frame)?;
-    Ok(frame)
+    Ok(Some(frame))
 }
 
 /// Sends an authenticated request over TCP and verifies the authenticated response.
