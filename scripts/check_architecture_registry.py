@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections import defaultdict
@@ -25,9 +26,28 @@ from pathlib import Path
 
 import tomllib
 
-IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv"}
+IGNORED_DIRS = {
+    ".git",
+    ".architecture-registry-guard",
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+}
+SOL_IGNORED_DIRS = IGNORED_DIRS | {"lib", "out", "cache", "broadcast"}
+SOL_SKIP_PATH_PREFIXES: dict[str, tuple[str, ...]] = {
+    "rafael-arkhe/arkhe-chain": (
+        "tests/evaluation/external-review/",
+        "docs/evidence/",
+    ),
+}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
+SOL_PRAGMA_RE = re.compile(r"^\s*pragma\s+solidity\s+[^;]+;", re.MULTILINE)
+SOL_FALLBACK_CONTRACT_RE = re.compile(
+    r"^\s*(?:abstract\s+)?(contract|interface|library)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+SOL_FALLBACK_STRUCT_RE = re.compile(r"^\s*struct\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 ARCH_SECTION_START = "1. **INV-ARKHE-01 a INV-ARKHE-06 (TCB & Epistemic Boundaries)**:"
 ARCH_SECTION_END_MARKER = "\n---\n\n## 5."
 EXPECTED_INVARIANT_IDS = [f"INV-ARKHE-{idx:02d}" for idx in range(1, 19)]
@@ -112,6 +132,64 @@ def load_registry(registry_path: Path) -> dict:
                         f"Entrada [deprecated_duplicates.{crate_name}].legacy_paths[{idx}] "
                         f"sem campo obrigatório {lfield!r}"
                     )
+
+    solidity_tc = data.get("toolchain", {}).get("solidity")
+    if solidity_tc is not None:
+        if not isinstance(solidity_tc, dict):
+            raise ValueError("Seção [toolchain.solidity] inválida em architecture-registry.toml")
+        for field in (
+            "solc_version",
+            "solc_linux_amd64_artifact",
+            "solc_linux_amd64_sha256",
+            "evm_version",
+            "foundry_version",
+            "foundry_linux_amd64_sha256",
+        ):
+            val = solidity_tc.get(field)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"Campo obrigatório [toolchain.solidity].{field} ausente ou vazio")
+        for sha_field in ("solc_linux_amd64_sha256", "foundry_linux_amd64_sha256"):
+            if not SHA256_RE.match(solidity_tc[sha_field]):
+                raise ValueError(
+                    f"[toolchain.solidity].{sha_field} inválido (esperado 64 hex minúsculos): "
+                    f"{solidity_tc[sha_field]!r}"
+                )
+
+    sol_subtrees = data.get("reserved_solidity_subtrees", {})
+    if not isinstance(sol_subtrees, dict):
+        raise ValueError("Seção [reserved_solidity_subtrees] inválida em architecture-registry.toml")
+    for sub_id, entry in sol_subtrees.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entrada inválida em [reserved_solidity_subtrees.{sub_id}]")
+        for field in ("owner_repo", "canonical_path"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise ValueError(
+                    f"Subárvore Solidity {sub_id!r} sem campo obrigatório {field!r}"
+                )
+
+    sol_contracts = data.get("reserved_solidity_contracts", {})
+    if not isinstance(sol_contracts, dict):
+        raise ValueError("Seção [reserved_solidity_contracts] inválida em architecture-registry.toml")
+    for sym_name, entry in sol_contracts.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entrada inválida em [reserved_solidity_contracts.{sym_name}]")
+        for field in ("kind", "owner_repo", "canonical_subtree", "canonical_file"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise ValueError(
+                    f"Contrato Solidity reservado {sym_name!r} sem campo obrigatório {field!r}"
+                )
+
+    dep_sol = data.get("deprecated_solidity_subtrees", {})
+    if not isinstance(dep_sol, dict):
+        raise ValueError("Seção [deprecated_solidity_subtrees] inválida em architecture-registry.toml")
+    for dep_id, entry in dep_sol.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entrada inválida em [deprecated_solidity_subtrees.{dep_id}]")
+        for field in ("repo", "path", "target_removal_version"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise ValueError(
+                    f"Subárvore Solidity depreciada {dep_id!r} sem campo obrigatório {field!r}"
+                )
 
     return data
 
@@ -509,11 +587,494 @@ def validate_constitutional_manifest(
     return errors
 
 
+def _path_matches_entry(rel_path: str, entry_path: str) -> bool:
+    """Retorna True se `rel_path` for igual a `entry_path` ou estiver contido sob `entry_path/`."""
+    norm_rel = rel_path.strip("/")
+    norm_entry = entry_path.strip("/")
+    return norm_rel == norm_entry or norm_rel.startswith(f"{norm_entry}/")
+
+
+def scan_foundry_configs(
+    repo_root: Path,
+    skip_top_dirs: set[str] | None = None,
+) -> tuple[list[tuple[str, dict]], list[str]]:
+    """Varre todos os arquivos `foundry.toml` em modo fail-closed."""
+    found: list[tuple[str, dict]] = []
+    parse_errors: list[str] = []
+    skip_top = skip_top_dirs or set()
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        is_root = Path(dirpath) == repo_root
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in SOL_IGNORED_DIRS and not (is_root and d in skip_top)
+        )
+        if "foundry.toml" not in filenames:
+            continue
+        cfg_path = Path(dirpath) / "foundry.toml"
+        rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
+        rel_file = f"{rel_dir}/foundry.toml" if rel_dir != "." else "foundry.toml"
+        try:
+            raw_text = cfg_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            parse_errors.append(
+                f"Configuração foundry.toml com codificação UTF-8 inválida em {rel_file}: {exc}"
+            )
+            continue
+        try:
+            parsed = tomllib.loads(raw_text)
+        except tomllib.TOMLDecodeError as exc:
+            parse_errors.append(
+                f"Configuração foundry.toml inválida em {rel_file}: erro de parsing TOML ({exc})"
+            )
+            continue
+        found.append((rel_dir, parsed))
+    return found, parse_errors
+
+
+def validate_foundry_configs(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+    target_subtree: str | None = None,
+) -> list[str]:
+    """Valida propriedade de subárvores Foundry e pinos `solc`/`evm_version` em `foundry.toml`."""
+    errors: list[str] = []
+    solidity_tc = registry.get("toolchain", {}).get("solidity", {})
+    default_solc = solidity_tc.get("solc_version", "")
+    default_evm = solidity_tc.get("evm_version", "")
+
+    reserved_subtrees: dict[str, dict] = registry.get("reserved_solidity_subtrees", {})
+    deprecated_subtrees: dict[str, dict] = registry.get("deprecated_solidity_subtrees", {})
+
+    canonical_by_path: dict[str, tuple[str, dict]] = {}
+    for sub_id, spec in reserved_subtrees.items():
+        if spec.get("owner_repo") == repo_name:
+            canonical_by_path[spec["canonical_path"].strip("/")] = (sub_id, spec)
+
+    deprecated_by_path: dict[str, tuple[str, dict]] = {}
+    for dep_id, spec in deprecated_subtrees.items():
+        if spec.get("repo") == repo_name and spec.get("has_foundry_toml", False):
+            deprecated_by_path[spec["path"].strip("/")] = (dep_id, spec)
+
+    norm_target = target_subtree.strip("/") if target_subtree else None
+    if norm_target is not None:
+        if norm_target not in canonical_by_path:
+            return [
+                f"Subárvore Foundry {norm_target!r} não registrada em [reserved_solidity_subtrees] "
+                f"para {repo_name}"
+            ]
+        cfg_file = repo_root / norm_target / "foundry.toml"
+        if not cfg_file.is_file():
+            return [f"foundry.toml ausente na subárvore registrada {repo_name}:{norm_target}"]
+        try:
+            parsed = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return [f"Configuração foundry.toml inválida em {norm_target}/foundry.toml: {exc}"]
+        discovered = [(norm_target, parsed)]
+    else:
+        discovered, parse_errors = scan_foundry_configs(repo_root, skip_top_dirs=skip_top_dirs)
+        errors.extend(parse_errors)
+
+    discovered_map = {rel_dir: parsed for rel_dir, parsed in discovered}
+
+    # Em fixtures sintéticos mínimos (sem .git, sem .github e sem foundry.toml), não exigir subárvores completas.
+    is_minimal_fixture = (
+        norm_target is None
+        and not discovered
+        and not (repo_root / ".git").exists()
+        and not (repo_root / ".github").is_dir()
+    )
+
+    for rel_dir, parsed in sorted(discovered):
+        rel_file = f"{rel_dir}/foundry.toml" if rel_dir != "." else "foundry.toml"
+        profile = parsed.get("profile", {}).get("default", {})
+        if not isinstance(profile, dict):
+            errors.append(f"{rel_file}: tabela [profile.default] ausente ou inválida")
+            continue
+        actual_solc = profile.get("solc") or profile.get("solc_version")
+        actual_evm = profile.get("evm_version")
+
+        if rel_dir in canonical_by_path:
+            sub_id, spec = canonical_by_path[rel_dir]
+            expected_solc = spec.get("solc_version") or default_solc
+            expected_evm = spec.get("evm_version") or default_evm
+            if expected_solc and actual_solc != expected_solc:
+                errors.append(
+                    f"{rel_file} ([reserved_solidity_subtrees.{sub_id}]): "
+                    f"pino solc/solc_version divergente (esperado {expected_solc!r}, obtido {actual_solc!r})"
+                )
+            if expected_evm and actual_evm != expected_evm:
+                errors.append(
+                    f"{rel_file} ([reserved_solidity_subtrees.{sub_id}]): "
+                    f"pino evm_version divergente (esperado {expected_evm!r}, obtido {actual_evm!r})"
+                )
+        elif rel_dir in deprecated_by_path:
+            dep_id, spec = deprecated_by_path[rel_dir]
+            expected_solc = spec.get("expected_solc_version")
+            if expected_solc and actual_solc != expected_solc:
+                errors.append(
+                    f"{rel_file} ([deprecated_solidity_subtrees.{dep_id}]): "
+                    f"pino solc/solc_version legado divergente (esperado {expected_solc!r}, obtido {actual_solc!r})"
+                )
+        else:
+            errors.append(
+                f"Subárvore Foundry não registrada encontrada em {repo_name}:{rel_file}; "
+                f"mova para rafael-arkhe/arkhe-chain ou registre explicitamente em architecture-registry.toml"
+            )
+
+    if not is_minimal_fixture and norm_target is None:
+        for rel_dir, (sub_id, spec) in sorted(canonical_by_path.items()):
+            if rel_dir not in discovered_map:
+                errors.append(
+                    f"Subárvore Foundry canônica [reserved_solidity_subtrees.{sub_id}] ausente em "
+                    f"{repo_name}:{rel_dir}/foundry.toml"
+                )
+            ci_wf = spec.get("ci_workflow")
+            if isinstance(ci_wf, str) and ci_wf.strip():
+                wf_path = repo_root / ci_wf
+                if not wf_path.is_file():
+                    errors.append(
+                        f"Workflow de CI ausente para subárvore Foundry {rel_dir}: {ci_wf}"
+                    )
+
+    return errors
+
+
+def _parse_solc_compact_json_output(stdout: str) -> list[dict]:
+    """Extrai objetos JSON AST da saída de `solc --ast-compact-json`."""
+    asts: list[dict] = []
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(stdout)
+    while idx < length:
+        brace = stdout.find("{", idx)
+        if brace == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(stdout, brace)
+            if isinstance(obj, dict) and obj.get("nodeType") == "SourceUnit":
+                asts.append(obj)
+            idx = end
+        except json.JSONDecodeError:
+            idx = brace + 1
+    return asts
+
+
+def _walk_solidity_ast(
+    node: object,
+    contracts: list[tuple[str, str]],
+    structs: list[tuple[str | None, str]],
+    enclosing_contract: str | None = None,
+) -> None:
+    """Percorre recursivamente o AST do `solc` coletando ContractDefinition e StructDefinition."""
+    if isinstance(node, list):
+        for item in node:
+            _walk_solidity_ast(item, contracts, structs, enclosing_contract=enclosing_contract)
+        return
+    if not isinstance(node, dict):
+        return
+
+    node_type = node.get("nodeType")
+    next_enclosing = enclosing_contract
+    if node_type == "ContractDefinition":
+        kind = str(node.get("contractKind") or "contract")
+        name = node.get("name")
+        if isinstance(name, str) and name:
+            contracts.append((kind, name))
+            next_enclosing = name
+    elif node_type == "StructDefinition":
+        name = node.get("name")
+        if isinstance(name, str) and name:
+            structs.append((enclosing_contract, name))
+
+    for child_key in ("nodes", "body", "statements"):
+        if child_key in node:
+            _walk_solidity_ast(node[child_key], contracts, structs, enclosing_contract=next_enclosing)
+
+
+def extract_solidity_ast_symbols(
+    file_path: Path,
+    repo_root: Path,
+    solc_bin: str | None = None,
+    require_solc: bool = False,
+) -> tuple[list[tuple[str, str]], list[tuple[str | None, str]], list[str]]:
+    """Extrai declarações de contrato/interface/library/struct via `solc --ast-compact-json`."""
+    resolved_solc = solc_bin or shutil.which("solc")
+    rel_file = file_path.relative_to(repo_root).as_posix()
+
+    if resolved_solc:
+        cmd = [
+            resolved_solc,
+            "--ast-compact-json",
+            "--stop-after",
+            "parsing",
+            "--allow-paths",
+            str(repo_root),
+            str(file_path),
+        ]
+        try:
+            proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        except OSError as exc:
+            return [], [], [f"Falha ao executar solc ({resolved_solc}) em {rel_file}: {exc}"]
+
+        asts: list[dict] = []
+        if proc.returncode == 0:
+            asts = _parse_solc_compact_json_output(proc.stdout)
+        elif "Source file requires different compiler version" in proc.stderr:
+            try:
+                raw_src = file_path.read_text(encoding="utf-8")
+            except Exception as exc:
+                return [], [], [f"Falha ao ler arquivo Solidity {rel_file}: {exc}"]
+            normalized_src = SOL_PRAGMA_RE.sub("// pragma normalized for AST parsing", raw_src)
+            payload = {
+                "language": "Solidity",
+                "sources": {rel_file: {"content": normalized_src}},
+                "settings": {
+                    "stopAfter": "parsing",
+                    "outputSelection": {"*": {"": ["ast"]}},
+                },
+            }
+            std_proc = subprocess.run(
+                [resolved_solc, "--standard-json"],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if std_proc.returncode == 0:
+                try:
+                    std_out = json.loads(std_proc.stdout)
+                except json.JSONDecodeError as exc:
+                    return [], [], [f"Saída --standard-json inválida do solc em {rel_file}: {exc}"]
+                ast_obj = std_out.get("sources", {}).get(rel_file, {}).get("ast")
+                if isinstance(ast_obj, dict):
+                    asts = [ast_obj]
+                else:
+                    errs = [
+                        e.get("formattedMessage", e.get("message", str(e)))
+                        for e in std_out.get("errors", [])
+                        if e.get("severity") == "error"
+                    ]
+                    return [], [], [
+                        f"Falha de parsing AST do solc em {rel_file}: {'; '.join(errs) or 'AST ausente'}"
+                    ]
+            else:
+                return [], [], [
+                    f"Falha de parsing AST do solc (--standard-json) em {rel_file}: "
+                    f"{std_proc.stderr.strip() or std_proc.stdout.strip()}"
+                ]
+        else:
+            detail = (proc.stderr or proc.stdout).strip().splitlines()[:3]
+            return [], [], [
+                f"Falha de parsing AST do solc em {rel_file}: {' | '.join(detail)}"
+            ]
+
+        contracts: list[tuple[str, str]] = []
+        structs: list[tuple[str | None, str]] = []
+        for ast in asts:
+            _walk_solidity_ast(ast, contracts, structs)
+        return contracts, structs, []
+
+    if require_solc:
+        return [], [], [
+            f"Compilador solc obrigatório não encontrado para inspecionar AST de {rel_file}"
+        ]
+
+    # Fallback somente quando --require-solc não foi solicitado e solc não está instalado localmente.
+    try:
+        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception as exc:
+        return [], [], [f"Falha ao ler arquivo Solidity {rel_file}: {exc}"]
+    contracts = []
+    structs = []
+    current_contract: str | None = None
+    for line in lines:
+        c_match = SOL_FALLBACK_CONTRACT_RE.match(line)
+        if c_match:
+            contracts.append((c_match.group(1), c_match.group(2)))
+            current_contract = c_match.group(2)
+            continue
+        s_match = SOL_FALLBACK_STRUCT_RE.match(line)
+        if s_match:
+            structs.append((current_contract, s_match.group(1)))
+    return contracts, structs, []
+
+
+def scan_solidity_files(
+    repo_root: Path,
+    repo_name: str,
+    skip_top_dirs: set[str] | None = None,
+) -> list[Path]:
+    """Retorna todos os arquivos `.sol` governados do repositório."""
+    sol_files: list[Path] = []
+    skip_top = skip_top_dirs or set()
+    skip_prefixes = SOL_SKIP_PATH_PREFIXES.get(repo_name, ())
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        is_root = Path(dirpath) == repo_root
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in SOL_IGNORED_DIRS and not (is_root and d in skip_top)
+        )
+        for filename in sorted(filenames):
+            if not filename.endswith(".sol"):
+                continue
+            file_path = Path(dirpath) / filename
+            rel_file = file_path.relative_to(repo_root).as_posix()
+            if any(rel_file.startswith(prefix) for prefix in skip_prefixes):
+                continue
+            sol_files.append(file_path)
+    return sol_files
+
+
+def validate_solidity_boundaries(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+    solc_bin: str | None = None,
+    require_solc: bool = False,
+) -> list[str]:
+    """Valida fronteiras de arquivos `.sol` e declarações AST contra `[reserved_solidity_contracts]`."""
+    errors: list[str] = []
+    canonical_source = registry.get("registry", {}).get("canonical_source", CANONICAL_REGISTRY_REPO)
+    reserved_subtrees: dict[str, dict] = registry.get("reserved_solidity_subtrees", {})
+    reserved_contracts: dict[str, dict] = registry.get("reserved_solidity_contracts", {})
+    deprecated_subtrees: dict[str, dict] = registry.get("deprecated_solidity_subtrees", {})
+
+    if not reserved_subtrees and not reserved_contracts and not deprecated_subtrees:
+        return errors
+
+    sol_files = scan_solidity_files(repo_root, repo_name, skip_top_dirs=skip_top_dirs)
+
+    repo_reserved_paths = [
+        spec["canonical_path"].strip("/")
+        for spec in reserved_subtrees.values()
+        if spec.get("owner_repo") == repo_name
+    ]
+    repo_deprecated_entries = [
+        (dep_id, spec)
+        for dep_id, spec in deprecated_subtrees.items()
+        if spec.get("repo") == repo_name
+    ]
+
+    # Map reserved structs -> owning reserved contract entry
+    reserved_struct_owners: dict[str, tuple[str, dict]] = {}
+    for sym_name, spec in reserved_contracts.items():
+        for struct_name in spec.get("structs", []):
+            reserved_struct_owners[struct_name] = (sym_name, spec)
+
+    seen_canonical_contracts: dict[str, tuple[set[tuple[str, str]], set[str]]] = {}
+
+    for file_path in sol_files:
+        rel_file = file_path.relative_to(repo_root).as_posix()
+        contracts, structs, parse_errs = extract_solidity_ast_symbols(
+            file_path,
+            repo_root,
+            solc_bin=solc_bin,
+            require_solc=require_solc,
+        )
+        errors.extend(parse_errs)
+
+        in_reserved_subtree = any(_path_matches_entry(rel_file, p) for p in repo_reserved_paths)
+        matching_deprecated = [
+            (dep_id, spec)
+            for dep_id, spec in repo_deprecated_entries
+            if _path_matches_entry(rel_file, spec["path"])
+        ]
+        allowed_legacy_contracts: set[str] = set()
+        for _dep_id, dep_spec in matching_deprecated:
+            allowed_legacy_contracts.update(dep_spec.get("allowed_legacy_contracts", []))
+
+        # 1. Bloquear qualquer arquivo .sol não registrado em repositórios irmãos.
+        if repo_name != canonical_source and not in_reserved_subtree and not matching_deprecated:
+            declared_desc = ", ".join(f"{k} {n}" for k, n in contracts) or "sem declarações de contrato"
+            errors.append(
+                f"Arquivo Solidity não registrado proibido em {repo_name}:{rel_file} "
+                f"({declared_desc}); proprietário canônico de contratos Solidity: {canonical_source}"
+            )
+
+        # 2. Validar declarações AST de contratos/interfaces reservados.
+        for kind, name in contracts:
+            if name not in reserved_contracts:
+                continue
+            spec = reserved_contracts[name]
+            owner_repo = spec["owner_repo"]
+            canonical_file = spec["canonical_file"].strip("/")
+            expected_kind = spec["kind"]
+            if repo_name == owner_repo and rel_file == canonical_file:
+                entry = seen_canonical_contracts.setdefault(name, (set(), set()))
+                entry[0].add((kind, name))
+                if kind != expected_kind:
+                    errors.append(
+                        f"Símbolo Solidity reservado {name!r} em {repo_name}:{rel_file} "
+                        f"declarado como {kind!r}, esperado {expected_kind!r}"
+                    )
+            elif name in allowed_legacy_contracts:
+                continue
+            else:
+                errors.append(
+                    f"Declaração Solidity reservada proibida `{kind} {name}` em {repo_name}:{rel_file}; "
+                    f"fonte canônica única: {owner_repo}:{canonical_file}"
+                )
+
+        # 3. Validar structs reservados declarados em arquivos canônicos ou duplicados fora da fonte canônica.
+        for enclosing_contract, struct_name in structs:
+            if enclosing_contract in reserved_contracts:
+                spec = reserved_contracts[enclosing_contract]
+                if repo_name == spec["owner_repo"] and rel_file == spec["canonical_file"].strip("/"):
+                    entry = seen_canonical_contracts.setdefault(enclosing_contract, (set(), set()))
+                    entry[1].add(struct_name)
+                    continue
+            if struct_name not in reserved_struct_owners:
+                continue
+            owner_sym, spec = reserved_struct_owners[struct_name]
+            owner_repo = spec["owner_repo"]
+            canonical_file = spec["canonical_file"].strip("/")
+            if repo_name == owner_repo and rel_file == canonical_file:
+                entry = seen_canonical_contracts.setdefault(owner_sym, (set(), set()))
+                entry[1].add(struct_name)
+            elif owner_sym in allowed_legacy_contracts:
+                continue
+            elif enclosing_contract == owner_sym or enclosing_contract is None or not matching_deprecated:
+                errors.append(
+                    f"Struct Solidity reservado proibido `struct {struct_name}` "
+                    f"(pertencente a {owner_sym!r}) em {repo_name}:{rel_file}; "
+                    f"fonte canônica única: {owner_repo}:{canonical_file}"
+                )
+
+    # 4. No repositório proprietário (fora de fixtures sintéticos mínimos), exigir que todos os contratos reservados existam.
+    is_minimal_fixture = (
+        not sol_files and not (repo_root / ".git").exists() and not (repo_root / ".github").is_dir()
+    )
+    if not is_minimal_fixture:
+        for sym_name, spec in sorted(reserved_contracts.items()):
+            if spec["owner_repo"] != repo_name:
+                continue
+            canonical_file = spec["canonical_file"].strip("/")
+            seen = seen_canonical_contracts.get(sym_name)
+            if seen is None:
+                errors.append(
+                    f"Símbolo Solidity reservado {spec['kind']} {sym_name!r} ausente em "
+                    f"{repo_name}:{canonical_file}"
+                )
+                continue
+            _found_kinds, found_structs = seen
+            for req_struct in spec.get("structs", []):
+                if req_struct not in found_structs:
+                    errors.append(
+                        f"Struct Solidity reservado {req_struct!r} ausente em "
+                        f"{repo_name}:{canonical_file} ({sym_name})"
+                    )
+
+    return errors
+
+
 def validate_repository(
     repo_root: Path,
     repo_name: str,
     registry_path: Path,
     manifest_override: Path | None = None,
+    solc_bin: str | None = None,
+    require_solc: bool = False,
 ) -> list[str]:
     """Executa a validação fail-closed do registro arquitetural para um repositório."""
     errors: list[str] = []
@@ -680,6 +1241,23 @@ def validate_repository(
         validate_canonical_invariant_enums(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
     )
 
+    # 9. Validar propriedade e pinos de subárvores Foundry (`foundry.toml`).
+    errors.extend(
+        validate_foundry_configs(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
+    )
+
+    # 10. Validar fronteiras de arquivos `.sol` e declarações AST via `solc --ast-compact-json`.
+    errors.extend(
+        validate_solidity_boundaries(
+            repo_root,
+            repo_name,
+            registry,
+            skip_top_dirs=skip_top_dirs,
+            solc_bin=solc_bin,
+            require_solc=require_solc,
+        )
+    )
+
     return errors
 
 
@@ -745,6 +1323,8 @@ def validate_ecosystem(
     repo_roots: dict[str, Path],
     registry_path: Path,
     manifest_override: Path | None = None,
+    solc_bin: str | None = None,
+    require_solc: bool = False,
 ) -> list[str]:
     """Valida todos os repositórios do ecossistema em conjunto, incluindo unicidade global de nomes."""
     errors: list[str] = []
@@ -761,6 +1341,8 @@ def validate_ecosystem(
                 repo_name,
                 registry_path,
                 manifest_override=manifest_override,
+                solc_bin=solc_bin,
+                require_solc=require_solc,
             )
         )
         os_is_submodule = bool(
@@ -834,6 +1416,26 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Diretório pai contendo os clones dos cinco repositórios Arkhe para validação global.",
     )
+    parser.add_argument(
+        "--solc-bin",
+        default=None,
+        help="Caminho opcional para o binário solc fixado usado na inspeção AST (--ast-compact-json).",
+    )
+    parser.add_argument(
+        "--require-solc",
+        action="store_true",
+        help="Falha fechado se houver arquivos .sol e o binário solc não estiver disponível.",
+    )
+    parser.add_argument(
+        "--foundry-only",
+        action="store_true",
+        help="Valida apenas a configuração foundry.toml (desacoplado de Cargo/Rust).",
+    )
+    parser.add_argument(
+        "--foundry-subtree",
+        default=None,
+        help="Subárvore Foundry específica a validar em conjunto com --foundry-only.",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(args.repo_root).resolve()
@@ -842,7 +1444,18 @@ def main(argv: list[str] | None = None) -> int:
     manifest_override = Path(args.constitutional_manifest).resolve() if args.constitutional_manifest else None
 
     try:
-        if args.ecosystem_dir:
+        if args.foundry_only:
+            registry = load_registry(registry_path)
+            errors = validate_foundry_configs(
+                repo_root,
+                repo_name,
+                registry,
+                target_subtree=args.foundry_subtree,
+            )
+            target_label = (
+                f"{repo_name}:{args.foundry_subtree}" if args.foundry_subtree else f"{repo_name} (foundry)"
+            )
+        elif args.ecosystem_dir:
             eco_dir = Path(args.ecosystem_dir).resolve()
             registry = load_registry(registry_path)
             repo_roots: dict[str, Path] = {}
@@ -854,7 +1467,13 @@ def main(argv: list[str] | None = None) -> int:
                         f"Repositório do ecossistema ausente em {candidate} ({full_repo})"
                     )
                 repo_roots[full_repo] = candidate
-            errors = validate_ecosystem(repo_roots, registry_path, manifest_override=manifest_override)
+            errors = validate_ecosystem(
+                repo_roots,
+                registry_path,
+                manifest_override=manifest_override,
+                solc_bin=args.solc_bin,
+                require_solc=args.require_solc,
+            )
             target_label = f"ecossistema Arkhe ({len(repo_roots)} repositórios)"
         else:
             errors = validate_repository(
@@ -862,6 +1481,8 @@ def main(argv: list[str] | None = None) -> int:
                 repo_name,
                 registry_path,
                 manifest_override=manifest_override,
+                solc_bin=args.solc_bin,
+                require_solc=args.require_solc,
             )
             target_label = repo_name
     except Exception as exc:

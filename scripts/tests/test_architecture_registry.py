@@ -312,6 +312,166 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 guard.is_canonical_git_submodule(root, "os", "rafael-arkhe/other-repo")
             )
 
+    def test_foundry_only_cli_validates_all_canonical_subtrees(self) -> None:
+        for subtree in (
+            "contracts/agievm",
+            "p2p/contracts",
+            "integrations/afir-anchor-evm",
+            "integrations/quasar-anchor",
+            "integration/arkhe-rbb/contracts",
+        ):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = guard.main(
+                    [
+                        "--repo-root",
+                        str(ROOT),
+                        "--repo",
+                        "rafael-arkhe/arkhe-chain",
+                        "--registry",
+                        str(self.registry_path),
+                        "--foundry-only",
+                        "--foundry-subtree",
+                        subtree,
+                    ]
+                )
+            self.assertEqual(rc, 0, msg=f"{subtree}: {stdout.getvalue()}{stderr.getvalue()}")
+
+    def test_foundry_validation_rejects_drifted_solc_and_evm_version(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agievm = root / "contracts/agievm"
+            agievm.mkdir(parents=True)
+            (agievm / "foundry.toml").write_text(
+                '[profile.default]\nsolc = "0.8.24"\nevm_version = "paris"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_foundry_configs(
+                root,
+                "rafael-arkhe/arkhe-chain",
+                registry,
+                target_subtree="contracts/agievm",
+            )
+            self.assertTrue(any("pino solc/solc_version divergente" in e for e in errors), errors)
+            self.assertTrue(any("pino evm_version divergente" in e for e in errors), errors)
+
+    def test_foundry_validation_rejects_unregistered_foundry_toml(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rogue = root / "experimental/contracts"
+            rogue.mkdir(parents=True)
+            (rogue / "foundry.toml").write_text(
+                '[profile.default]\nsolc = "0.8.28"\nevm_version = "cancun"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_foundry_configs(root, "rafael-arkhe/arkhe", registry)
+            self.assertTrue(
+                any("Subárvore Foundry não registrada" in e for e in errors),
+                errors,
+            )
+
+    def test_solidity_ast_blocks_reserved_contracts_in_sibling_repos(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        solc_bin = "/tmp/solc-0.8.28" if Path("/tmp/solc-0.8.28").is_file() else None
+        for repo_name, rel_path, source, expected_symbol in (
+            (
+                "rafael-arkhe/quadratic-agi",
+                "contracts/IChatModel.sol",
+                "pragma solidity 0.8.28;\ninterface IChatModel { struct Answer { bytes32 id; } }\n",
+                "IChatModel",
+            ),
+            (
+                "rafael-arkhe/arkhe-os",
+                "contracts/ActionGate.sol",
+                "pragma solidity 0.8.28;\ncontract ActionGate { struct GateResult { bool ok; } }\n",
+                "ActionGate",
+            ),
+            (
+                "rafael-arkhe/arkhe-solana",
+                "evm/ActionGate.sol",
+                "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
+                "ActionGate",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "unregistered/IChatModel.sol",
+                "pragma solidity 0.8.28;\ninterface IChatModel {}\n",
+                "IChatModel",
+            ),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                target = root / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(source, encoding="utf-8")
+                errors = guard.validate_solidity_boundaries(
+                    root,
+                    repo_name,
+                    registry,
+                    solc_bin=solc_bin,
+                    require_solc=solc_bin is not None,
+                )
+                self.assertTrue(
+                    any(expected_symbol in e and "Declaração Solidity reservada proibida" in e for e in errors),
+                    f"{repo_name}: {errors}",
+                )
+                self.assertTrue(
+                    any("Arquivo Solidity não registrado proibido" in e for e in errors),
+                    f"{repo_name}: {errors}",
+                )
+
+    def test_solidity_ast_allows_sunset_legacy_governance_but_blocks_agievm_in_archive(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        solc_bin = "/tmp/solc-0.8.28" if Path("/tmp/solc-0.8.28").is_file() else None
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive_dir = root / "archive/arkhe-agi-p2p/contracts"
+            archive_dir.mkdir(parents=True)
+            (archive_dir / "Governance.sol").write_text(
+                "pragma solidity ^0.8.20;\ncontract Governance { struct Proposal { uint256 id; } }\n",
+                encoding="utf-8",
+            )
+            ok_errors = guard.validate_solidity_boundaries(
+                root,
+                "rafael-arkhe/quadratic-agi",
+                registry,
+                solc_bin=solc_bin,
+                require_solc=solc_bin is not None,
+            )
+            self.assertEqual(ok_errors, [])
+
+            # Even inside the legacy archive, declaring AGIEVM ActionGate must fail closed.
+            (archive_dir / "ActionGate.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
+                encoding="utf-8",
+            )
+            bad_errors = guard.validate_solidity_boundaries(
+                root,
+                "rafael-arkhe/quadratic-agi",
+                registry,
+                solc_bin=solc_bin,
+                require_solc=solc_bin is not None,
+            )
+            self.assertTrue(
+                any("ActionGate" in e and "Declaração Solidity reservada proibida" in e for e in bad_errors),
+                bad_errors,
+            )
+
+    def test_arkhe_chain_real_solidity_boundaries_pass(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        solc_bin = "/tmp/solc-0.8.28" if Path("/tmp/solc-0.8.28").is_file() else None
+        errors = guard.validate_solidity_boundaries(
+            ROOT,
+            "rafael-arkhe/arkhe-chain",
+            registry,
+            solc_bin=solc_bin,
+            require_solc=solc_bin is not None,
+        )
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
