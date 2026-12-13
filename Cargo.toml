@@ -58,6 +58,7 @@ members = [
   "storage/sql/crates/arkhe-sql-migrate",
   # Verification
   "verification/crates/arkhe-spdx-eval",
+  "verification/crates/arkhe-spdx-prover",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
