@@ -190,7 +190,6 @@ pub struct CalibrationContext<'a> {
     pub evidence: &'a EvidenceReader,
 }
 
-
 /// Evaluates an execution against an optional resolved cohort history.
 ///
 /// - When `calibration` is `None`, returns uncalibrated `None` confidence and
@@ -301,7 +300,6 @@ pub fn assess(
         .expect("uncalibrated assessment is infallible")
 }
 
-
 /// Cohort-backed metacognition assessment hydrated from a host-authenticated
 /// immutable `EvidenceReader` snapshot for a specific candidate `predicted_bps`.
 ///
@@ -404,7 +402,6 @@ pub fn assess_cohort_with_calibration(
     };
     Ok((assessment, report, record))
 }
-
 
 pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
 
