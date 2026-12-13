@@ -63,6 +63,21 @@ def check_migrations_lock(root, migration_dirs=MIGRATION_DIRS, lockfile_rel='con
                 errors.append(f'migration checksum drift: {key}')
     return errors, len(expected)
 
+def discover_migration_dirs(root, excluded=None):
+    """Discover every SQL migrations directory in the repository, skipping build/vendor trees."""
+    excluded=set(excluded or ())
+    found=[]
+    for directory,dirs,files in os.walk(root):
+        dirs[:]=[
+            d for d in sorted(dirs)
+            if d not in ['target','node_modules','__pycache__','.git','pkg','dist','.angular']
+            and (Path(directory)/d).resolve() not in excluded
+        ]
+        current=Path(directory)
+        if current.name=='migrations' and any(name.endswith('.sql') for name in files):
+            found.append(current)
+    return sorted(found)
+
 def check_preflight_verifier(root):
     """Fail closed on duplicate versioned preflight scripts under apps/ or version drift."""
     errors=[]
@@ -441,6 +456,13 @@ def main():
         check(not (ROOT/path).exists(),'obsolete active lockfile '+path)
     migration_errors, locked_migrations=check_migrations_lock(ROOT)
     errors.extend(migration_errors)
+    registered_migration_dirs={(ROOT/d).resolve() for d in MIGRATION_DIRS}
+    for migrations_dir in discover_migration_dirs(ROOT, vendors):
+        if migrations_dir.resolve() not in registered_migration_dirs:
+            rel_dir=migrations_dir.relative_to(ROOT).as_posix()
+            errors.append(f'unregistered migration directory: {rel_dir}')
+            for err in check_migration_prefixes(migrations_dir):
+                errors.append(f'{rel_dir}: {err}')
     # Packaged plugin remains an isolated frozen artifact, not a root workspace dependency.
     for path in ['plugins/paybox/pnpm-lock.yaml','plugins/paybox/pnpm-workspace.yaml','plugins/paybox/starter-manifest.json']:
         check((ROOT/path).is_file(),'missing packaged plugin contract '+path)

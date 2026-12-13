@@ -525,6 +525,9 @@ impl PgProofJournal {
     ) -> Result<Option<AskAnchorCustodyProof>, String> {
         let event = VerifiedEvent::new(proof.clone());
         event.envelope()?;
+        if event.proof.tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let payload = serde_json::to_value(&event).map_err(|e| e.to_string())?;
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
@@ -638,6 +641,9 @@ impl PgProofJournal {
     pub async fn enqueue_with_receipt(&self, event: &VerifiedEvent) -> Result<(), String> {
         let policy_digest = self.custody.as_ref().map(|c| c.policy_digest);
         let envelope = event.envelope_with_policy(policy_digest)?;
+        if event.proof.tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
         let envelope_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
         let trace_ctx =

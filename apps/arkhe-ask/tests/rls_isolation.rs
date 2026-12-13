@@ -152,6 +152,24 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
     journal.enqueue_with_receipt(&ev_a).await.unwrap();
     journal.enqueue_with_receipt(&ev_b).await.unwrap();
 
+    // Exercise empty tenant_id rejection under arkhe_ask_app.
+    let empty_proof = CitationProof {
+        tenant_id: "   ".into(),
+        evidence_ids: vec!["doc-1".into()],
+        record_digest: Digest32::blake3(b"rls-test", b"empty"),
+    };
+    assert!(
+        journal.record_and_seal(&empty_proof).await.is_err(),
+        "record_and_seal must reject empty tenant_id"
+    );
+    assert!(
+        journal
+            .enqueue_with_receipt(&VerifiedEvent::new(empty_proof))
+            .await
+            .is_err(),
+        "enqueue_with_receipt must reject empty tenant_id"
+    );
+
     // 4. Unscoped queries without app.tenant_id must fail closed under ask_assert_tenant().
     let unscoped_chunks: Result<Vec<(String,)>, _> = sqlx::query_as("SELECT id FROM chunks")
         .fetch_all(pool)

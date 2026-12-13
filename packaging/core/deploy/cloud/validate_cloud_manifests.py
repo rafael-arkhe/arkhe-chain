@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Validate managed cloud Kubernetes manifests and PostgreSQL RLS/append-only migration."""
 
-from pathlib import Path
 import hashlib
 import json
 import sys
+from pathlib import Path
 
 CLOUD_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CLOUD_DIR.parents[3]
@@ -28,6 +28,26 @@ RETIRED_MANIFESTS = [
     "billing-hpa-pdb.yaml",
     "billing-networkpolicy.yaml",
 ]
+
+
+def check_migration_prefixes(migrations_dir: Path) -> list[str]:
+    """Fail closed if any SQL migration lacks a numeric prefix before '_' or shares a version."""
+    errors: list[str] = []
+    seen: dict[int, str] = {}
+    for path in sorted(migrations_dir.glob("*.sql")):
+        name = path.name
+        prefix, sep, _ = name.partition("_")
+        if not sep or not prefix or not (prefix.isascii() and prefix.isdigit()):
+            errors.append(f'migration missing numeric prefix before "_": {name}')
+            continue
+        version = int(prefix)
+        if version in seen:
+            errors.append(
+                f"duplicate migration numeric prefix {version}: {seen[version]} and {name}"
+            )
+        else:
+            seen[version] = name
+    return errors
 
 
 def parse_ingress_routes(ingress_text: str) -> dict[str, tuple[str, str]]:
@@ -208,21 +228,9 @@ def main() -> int:
                 )
 
     migrations_dir = CLOUD_DIR / "migrations"
-    seen_prefixes: dict[int, str] = {}
+    errors.extend(check_migration_prefixes(migrations_dir))
     actual_checksums: dict[str, str] = {}
     for mig in sorted(migrations_dir.glob("*.sql")):
-        prefix, sep, _ = mig.name.partition("_")
-        if not sep or not prefix or not (prefix.isascii() and prefix.isdigit()):
-            errors.append(f'migration missing numeric prefix before "_": {mig.name}')
-        else:
-            version = int(prefix)
-            if version in seen_prefixes:
-                errors.append(
-                    f"duplicate migration numeric prefix {version}: "
-                    f"{seen_prefixes[version]} and {mig.name}"
-                )
-            else:
-                seen_prefixes[version] = mig.name
         rel_key = f"{CLOUD_MIGRATIONS_REL}/{mig.name}"
         actual_checksums[rel_key] = hashlib.sha256(mig.read_bytes()).hexdigest()
 

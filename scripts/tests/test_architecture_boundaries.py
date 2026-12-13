@@ -12,6 +12,7 @@ from check_architecture import (  # noqa: E402
     check_migration_prefixes,
     check_migrations_lock,
     check_preflight_verifier,
+    discover_migration_dirs,
     function_body,
 )
 from check_architecture_registry import validate_repository  # noqa: E402
@@ -119,8 +120,11 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             self.assertTrue(any("apps/preflight/metadata.json" in err for err in errors), errors)
 
     def test_migration_prefix_uniqueness_passes_on_repository(self):
-        for rel_dir in MIGRATION_DIRS:
-            self.assertEqual(check_migration_prefixes(ROOT / rel_dir), [], rel_dir)
+        migration_dirs = discover_migration_dirs(ROOT)
+        rel_dirs = [d.relative_to(ROOT).as_posix() for d in migration_dirs]
+        self.assertEqual(rel_dirs, list(MIGRATION_DIRS))
+        for d in migration_dirs:
+            self.assertEqual(check_migration_prefixes(d), [], f"prefix errors in {d}")
 
     def test_migrations_lock_passes_across_all_five_directories(self):
         self.assertEqual(len(MIGRATION_DIRS), 5)
@@ -157,6 +161,30 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             errors, _ = check_migrations_lock(root, migration_dirs=("apps/demo/migrations",))
             self.assertTrue(any("duplicate migration numeric prefix 1" in err for err in errors), errors)
             self.assertTrue(any("unlocked migration file" in err for err in errors), errors)
+
+    def test_cloud_manifest_validator_checks_migration_prefixes(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests",
+            ROOT / "packaging/core/deploy/cloud/validate_cloud_manifests.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(
+            mod.check_migration_prefixes(ROOT / "packaging/core/deploy/cloud/migrations"),
+            [],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            migrations_dir = Path(tmp)
+            (migrations_dir / "001_first.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            (migrations_dir / "001_dup.sql").write_text("SELECT 2;\n", encoding="utf-8")
+            errors = mod.check_migration_prefixes(migrations_dir)
+            self.assertTrue(
+                any("001_first.sql" in e and "001_dup.sql" in e for e in errors),
+                errors,
+            )
 
     def test_migration_prefix_uniqueness_rejects_duplicates_and_missing_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
