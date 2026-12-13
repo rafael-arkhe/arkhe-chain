@@ -5,6 +5,7 @@ use crate::quorum::{
     GovernanceEngine, ProposalEvaluationResult, WeightGateEvaluationResult,
     WeightGateStateSnapshot, DEFAULT_WEIGHT_GATE_ID,
 };
+use crate::receipt::EvaluationReceipt;
 use arkhe_ann_spec::RsiEvidenceBundle;
 use arkhe_crypto::RsiAdmissionCertificate;
 use arkhe_metacognition::{
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
@@ -49,6 +51,8 @@ pub enum IpcRequest {
         constraint_outcomes: BTreeMap<String, VerificationOutcome>,
         #[serde(default)]
         evidence_bundle: Option<RsiEvidenceBundle>,
+        #[serde(default)]
+        evaluation_receipt: Option<Box<EvaluationReceipt>>,
     },
     RecordRollback {
         runtime_id: String,
@@ -150,6 +154,40 @@ pub async fn dispatch_request(
     engine: &Arc<Mutex<GovernanceEngine>>,
     request: IpcRequest,
 ) -> IpcResponse {
+    let start = Instant::now();
+    let op = match &request {
+        IpcRequest::Health => "health",
+        IpcRequest::EvaluateGate { .. } => "evaluate_gate",
+        IpcRequest::RecordRollback { .. } => "record_rollback",
+        IpcRequest::SubmitProposal { .. } => "submit_proposal",
+        IpcRequest::SubmitHumanQuorumSignatures { .. } => "submit_human_quorum_signatures",
+        IpcRequest::InitWeightGate { .. } => "init_weight_gate",
+        IpcRequest::EvaluateWeightProposal { .. } => "evaluate_weight_proposal",
+        IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
+        IpcRequest::GetAuditLedger => "get_audit_ledger",
+    };
+    let response = dispatch_request_inner(engine, request).await;
+    let status = if matches!(response, IpcResponse::Error { .. }) {
+        "error"
+    } else {
+        "ok"
+    };
+    let _ = arkhe_observability::prometheus_handle();
+    metrics::counter!(
+        "arkhe_governance_sidecar_requests_total",
+        "service" => "governance-sidecar",
+        "op" => op,
+        "status" => status,
+    )
+    .increment(1);
+    arkhe_observability::record_rpc_request("governance-sidecar", op, status, start.elapsed());
+    response
+}
+
+async fn dispatch_request_inner(
+    engine: &Arc<Mutex<GovernanceEngine>>,
+    request: IpcRequest,
+) -> IpcResponse {
     let mut guard = engine.lock().await;
     match request {
         IpcRequest::Health => {
@@ -184,18 +222,31 @@ pub async fn dispatch_request(
             profile,
             constraint_outcomes,
             evidence_bundle,
-        } => match guard.evaluate_gate(
-            &runtime_id,
-            &checkpoint_digest,
-            &profile,
-            &constraint_outcomes,
-            evidence_bundle.as_ref(),
-        ) {
-            Ok(lease) => IpcResponse::GateLease { lease },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
+            evaluation_receipt,
+        } => {
+            let result = if let Some(receipt) = evaluation_receipt.as_deref() {
+                guard.evaluate_gate_attested(
+                    &runtime_id,
+                    &checkpoint_digest,
+                    receipt,
+                    evidence_bundle.as_ref(),
+                )
+            } else {
+                guard.evaluate_gate(
+                    &runtime_id,
+                    &checkpoint_digest,
+                    &profile,
+                    &constraint_outcomes,
+                    evidence_bundle.as_ref(),
+                )
+            };
+            match result {
+                Ok(lease) => IpcResponse::GateLease { lease },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
         IpcRequest::RecordRollback {
             runtime_id,
             checkpoint_id,
@@ -439,5 +490,59 @@ impl SidecarIpcClient {
 
         serde_json::from_str(response_line.trim())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quorum::GovernanceConfig;
+    use ed25519_dalek::SigningKey;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn test_governance_sidecar_records_canonical_prometheus_metrics() {
+        let sidecar_key = SigningKey::from_bytes(&[7u8; 32]);
+        let human_key = SigningKey::from_bytes(&[9u8; 32]);
+        let mut validators = HashMap::new();
+        validators.insert("val-1".to_string(), sidecar_key.verifying_key());
+        let mut human_operators = HashMap::new();
+        human_operators.insert("op-1".to_string(), human_key.verifying_key());
+
+        let engine = Arc::new(Mutex::new(
+            GovernanceEngine::new(GovernanceConfig {
+                sidecar_signing_key: sidecar_key,
+                validators,
+                byzantine_nodes: 0,
+                human_operators,
+                human_quorum_threshold: 1,
+                lease_ttl_secs: 60,
+                ledger_path: None,
+                replay_journal_path: None,
+                trusted_telemetry_pubkeys: vec![[0xAAu8; 32]],
+                gateway_policy: arkhe_crypto::GatewayTrustPolicy::default(),
+            })
+            .expect("governance engine"),
+        ));
+
+        let resp = dispatch_request(&engine, IpcRequest::Health).await;
+        assert!(matches!(resp, IpcResponse::Health { ready: true, .. }));
+
+        let rendered = arkhe_observability::prometheus_handle().render();
+        assert!(
+            rendered.contains("arkhe_governance_sidecar_requests_total")
+                && rendered.contains("op=\"health\""),
+            "deve expor arkhe_governance_sidecar_requests_total:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("rpc_server_duration_seconds_bucket")
+                && rendered.contains("le=\"0.25\""),
+            "deve expor rpc_server_duration_seconds com bucket 0.25s:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("rpc_requests_total")
+                && rendered.contains("service=\"governance-sidecar\""),
+            "deve expor rpc_requests_total com label service=\"governance-sidecar\":\n{rendered}"
+        );
     }
 }

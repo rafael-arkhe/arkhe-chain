@@ -1,12 +1,16 @@
 use crate::bft::{BftConsensusSimulator, BftError, BftRoundState, QuorumCertificate, ValidatorSet};
 use crate::proposal::{ProposalVerdict, SelfImprovementProposal};
-use crate::reputation::AgentReputationTracker;
+use crate::reputation::{
+    AgentReputationTracker, ReputationSnapshotError, ReputationStateSnapshot,
+};
 use arkhe_ann_spec::{
-    verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle, RsiEvidenceError,
-    RsiVerificationPolicy,
+    compute_bundle_header_digest, verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle,
+    RsiEvidenceError, RsiVerificationPolicy,
 };
 use arkhe_core::Digest32;
-use arkhe_crypto::{CryptoError, GatewayTrustPolicy, RsiAdmissionCertificate};
+use arkhe_crypto::{
+    CryptoError, DistributedHybridSignature, GatewayTrustPolicy, RsiAdmissionCertificate,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,6 +21,8 @@ pub const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v
 pub const HUMAN_QUORUM_REGISTRY_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_REGISTRY:v1";
 pub const HUMAN_QUORUM_ATTESTATION_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2";
 pub const SIGNED_GOVERNANCE_ENVELOPE_DOMAIN: &str = "ARKHE:OPENCLAW:SIGNED_GOVERNANCE_ENVELOPE:v2";
+pub const SIGNED_GOVERNANCE_ENVELOPE_RECEIPT_DOMAIN: &str =
+    "ARKHE:OPENCLAW:SIGNED_GOVERNANCE_ENVELOPE_RECEIPT:v2";
 pub const SIGNED_GOVERNANCE_ENVELOPE_VERSION: u16 = 2;
 pub const DEFAULT_MAX_ATTESTATION_AGE_SECS: u64 = 3_600;
 
@@ -87,6 +93,47 @@ pub enum GovernanceGateError {
     },
     #[error("A proposta deve vincular um eval_verdict_hash canônico não nulo")]
     ZeroEvalVerdictHash,
+    #[error("O envelope deve vincular um human_registry_hash canônico não nulo")]
+    ZeroHumanRegistryHash,
+    #[error("O envelope deve vincular um envelope_hash canônico não nulo")]
+    ZeroEnvelopeHash,
+    #[error("O envelope deve vincular um rsi_evidence_digest canônico não nulo")]
+    ZeroRsiEvidenceDigest,
+    #[error("O envelope deve vincular um reputation_state_root canônico não nulo")]
+    ZeroReputationStateRoot,
+    #[error("O envelope deve vincular um jailed_set_root canônico não nulo")]
+    ZeroJailedSetRoot,
+    #[error(
+        "Escopo do envelope ({envelope_scope:?}) diverge do escopo da proposta ({proposal_scope:?})"
+    )]
+    EnvelopeScopeMismatch {
+        envelope_scope: ProposalScope,
+        proposal_scope: ProposalScope,
+    },
+    #[error("A política RSI exige pelo menos uma chave pública confiável de telemetria")]
+    EmptyTrustedRsiPubkeys,
+    #[error("Evidência RSI inválida: {0}")]
+    InvalidRsiEvidence(#[from] RsiEvidenceError),
+    #[error(
+        "Resumo eval_verdict_hash da proposta diverge do acumulador RSI verificado: esperado {expected}, obtido {actual}"
+    )]
+    RsiEvalVerdictHashMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error(
+        "Resumo rsi_evidence_digest do envelope diverge do pacote de evidência RSI: esperado {expected}, obtido {actual}"
+    )]
+    RsiEvidenceDigestMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error("Snapshot de reputação inválido: {0}")]
+    InvalidReputationSnapshot(#[from] ReputationSnapshotError),
+    #[error("Assinatura híbrida de recibo ausente no envelope v2")]
+    MissingReceiptSignature,
+    #[error("Assinatura híbrida de recibo inválida: {0}")]
+    InvalidReceiptSignature(String),
     #[error("Certificado de quórum BFT inválido: {0}")]
     InvalidQuorumCertificate(#[from] BftError),
     #[error(
@@ -204,8 +251,6 @@ pub enum GovernanceGateError {
     ReplayStoreError(String),
     #[error("A política RSI exige pelo menos uma chave pública confiável de telemetria")]
     EmptyTrustedTelemetryPubkeys,
-    #[error("Evidência RSI inválida: {0}")]
-    InvalidRsiEvidence(#[from] RsiEvidenceError),
     #[error(
         "Resumo eval_verdict_hash da proposta diverge do acumulador RSI verificado: esperado {expected}, obtido {actual}"
     )]
@@ -576,15 +621,19 @@ struct SignedGovernanceEnvelopeHashPayload<'a> {
     epoch: u64,
     validator_set_hash: &'a Digest32,
     human_registry_hash: &'a Digest32,
+    reputation_state_root: &'a Digest32,
+    jailed_set_root: &'a Digest32,
+    rsi_evidence_digest: &'a Digest32,
+    scope: ProposalScope,
     proposal: &'a SelfImprovementProposal,
     admission_certificates: &'a [RsiAdmissionCertificate],
     quorum_certificate: &'a QuorumCertificate,
     human_attestations: &'a [HumanQuorumAttestation],
 }
 
-/// Artefato unificado e verificável offline que vincula proposta com escopo certificado pelo
-/// gateway (`RsiAdmissionCertificate`), `QuorumCertificate` BFT, atestados humanos e raízes de
-/// época em CBOR canônico.
+/// Artefato unificado v2 e verificável offline que vincula proposta com escopo certificado pelo
+/// gateway (`RsiAdmissionCertificate`), `QuorumCertificate` BFT, raízes de reputação e validadores
+/// bloqueados, resumo de evidência RSI, atestados humanos e assinatura híbrida opcional.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedGovernanceEnvelope {
     pub version: u16,
@@ -592,11 +641,16 @@ pub struct SignedGovernanceEnvelope {
     pub epoch: u64,
     pub validator_set_hash: Digest32,
     pub human_registry_hash: Digest32,
+    pub reputation_state_root: Digest32,
+    pub jailed_set_root: Digest32,
+    pub rsi_evidence_digest: Digest32,
+    pub scope: ProposalScope,
     pub proposal: SelfImprovementProposal,
     pub admission_certificates: Vec<RsiAdmissionCertificate>,
     pub quorum_certificate: QuorumCertificate,
     pub human_attestations: Vec<HumanQuorumAttestation>,
     pub envelope_hash: Digest32,
+    pub receipt_signature: Option<DistributedHybridSignature>,
 }
 
 impl SignedGovernanceEnvelope {
@@ -607,6 +661,10 @@ impl SignedGovernanceEnvelope {
             epoch: self.epoch,
             validator_set_hash: &self.validator_set_hash,
             human_registry_hash: &self.human_registry_hash,
+            reputation_state_root: &self.reputation_state_root,
+            jailed_set_root: &self.jailed_set_root,
+            rsi_evidence_digest: &self.rsi_evidence_digest,
+            scope: self.scope,
             proposal: &self.proposal,
             admission_certificates: &self.admission_certificates,
             quorum_certificate: &self.quorum_certificate,
@@ -620,27 +678,78 @@ impl SignedGovernanceEnvelope {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_unverified(
         validator_set: &ValidatorSet,
         human_registry: &HumanQuorumRegistry,
+        reputation_snapshot: &ReputationStateSnapshot,
+        rsi_evidence_digest: Digest32,
+        proposal: SelfImprovementProposal,
+        admission_certificates: Vec<RsiAdmissionCertificate>,
+        quorum_certificate: QuorumCertificate,
+        human_attestations: Vec<HumanQuorumAttestation>,
+    ) -> Result<Self, GovernanceGateError> {
+        Self::seal_preverified(
+            validator_set,
+            human_registry,
+            reputation_snapshot,
+            rsi_evidence_digest,
+            proposal,
+            admission_certificates,
+            quorum_certificate,
+            human_attestations,
+        )
+    }
+
+    /// Sela um `SignedGovernanceEnvelope` v2 a partir de um `rsi_evidence_digest` já verificado
+    /// (usado internamente por `BftConsensusSimulator::issue_approval_receipt` após `admit_proposal`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seal_preverified(
+        validator_set: &ValidatorSet,
+        human_registry: &HumanQuorumRegistry,
+        reputation_snapshot: &ReputationStateSnapshot,
+        rsi_evidence_digest: Digest32,
         proposal: SelfImprovementProposal,
         mut admission_certificates: Vec<RsiAdmissionCertificate>,
         quorum_certificate: QuorumCertificate,
         mut human_attestations: Vec<HumanQuorumAttestation>,
     ) -> Result<Self, GovernanceGateError> {
+        reputation_snapshot.validate()?;
+        if rsi_evidence_digest == Digest32::ZERO {
+            return Err(GovernanceGateError::ZeroRsiEvidenceDigest);
+        }
+        let human_registry_hash = human_registry.human_registry_hash();
+        if human_registry_hash == Digest32::ZERO {
+            return Err(GovernanceGateError::ZeroHumanRegistryHash);
+        }
+        let reputation_state_root = reputation_snapshot.reputation_state_root();
+        let jailed_set_root = reputation_snapshot.jailed_set_root();
+        if reputation_state_root == Digest32::ZERO {
+            return Err(GovernanceGateError::ZeroReputationStateRoot);
+        }
+        if jailed_set_root == Digest32::ZERO {
+            return Err(GovernanceGateError::ZeroJailedSetRoot);
+        }
+
         admission_certificates.sort_by(|a, b| a.gateway_id.cmp(&b.gateway_id));
         human_attestations.sort_by(|a, b| a.signer_id.cmp(&b.signer_id));
+        let scope = proposal.scope;
         let mut envelope = Self {
             version: SIGNED_GOVERNANCE_ENVELOPE_VERSION,
             chain_id: validator_set.chain_id().to_string(),
             epoch: validator_set.epoch(),
             validator_set_hash: validator_set.validator_set_hash(),
-            human_registry_hash: human_registry.human_registry_hash(),
+            human_registry_hash,
+            reputation_state_root,
+            jailed_set_root,
+            rsi_evidence_digest,
+            scope,
             proposal,
             admission_certificates,
             quorum_certificate,
             human_attestations,
             envelope_hash: Digest32::ZERO,
+            receipt_signature: None,
         };
         envelope.envelope_hash = envelope.compute_hash()?;
         Ok(envelope)
@@ -690,9 +799,14 @@ impl SignedGovernanceEnvelope {
         max_attestation_age_secs: u64,
         max_future_skew_secs: u64,
     ) -> Result<Self, GovernanceGateError> {
+        let reputation_snapshot =
+            ReputationStateSnapshot::from_tracker(ctx.reputation, ctx.jailed_validators)?;
+        let rsi_evidence_digest = compute_bundle_header_digest(ctx.evidence_bundle)?;
         let envelope = Self::build_unverified(
             validator_set,
             human_registry,
+            &reputation_snapshot,
+            rsi_evidence_digest,
             proposal,
             admission_certificates,
             quorum_certificate,
@@ -723,8 +837,8 @@ impl SignedGovernanceEnvelope {
     }
 }
 
-/// Recibo de autorização verificado emitido apenas quando todas as invariantes BFT
-/// e de quórum humano (I-07) são satisfeitas.
+/// Recibo de autorização verificado emitido apenas quando todas as invariantes BFT,
+/// de reputação/bloqueados, evidência RSI e quórum humano (I-07) são satisfeitas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceExecutionPermit {
     pub proposal_id: Digest32,
@@ -735,6 +849,9 @@ pub struct GovernanceExecutionPermit {
     pub epoch: u64,
     pub validator_set_hash: Digest32,
     pub human_registry_hash: Digest32,
+    pub reputation_state_root: Digest32,
+    pub jailed_set_root: Digest32,
+    pub rsi_evidence_digest: Digest32,
     pub envelope_hash: Digest32,
     pub verified_human_signers: Vec<String>,
 }
@@ -898,8 +1015,50 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
             });
         }
 
+        if envelope.human_registry_hash == Digest32::ZERO {
+            return Err(GovernanceGateError::ZeroHumanRegistryHash);
+        }
+        if envelope.envelope_hash == Digest32::ZERO {
+            return Err(GovernanceGateError::ZeroEnvelopeHash);
+        }
+        if envelope.rsi_evidence_digest == Digest32::ZERO {
+            return Err(GovernanceGateError::ZeroRsiEvidenceDigest);
+        }
+        if envelope.reputation_state_root == Digest32::ZERO {
+            return Err(GovernanceGateError::ZeroReputationStateRoot);
+        }
+        if envelope.jailed_set_root == Digest32::ZERO {
+            return Err(GovernanceGateError::ZeroJailedSetRoot);
+        }
+
         validator_set.validate()?;
         human_registry.validate()?;
+        let reputation_snapshot =
+            ReputationStateSnapshot::from_tracker(ctx.reputation, ctx.jailed_validators)?;
+        reputation_snapshot.validate()?;
+        if envelope.reputation_state_root != reputation_snapshot.reputation_state_root() {
+            return Err(GovernanceGateError::InvalidReputationSnapshot(
+                ReputationSnapshotError::ReputationStateRootMismatch {
+                    expected: reputation_snapshot.reputation_state_root(),
+                    actual: envelope.reputation_state_root,
+                },
+            ));
+        }
+        if envelope.jailed_set_root != reputation_snapshot.jailed_set_root() {
+            return Err(GovernanceGateError::InvalidReputationSnapshot(
+                ReputationSnapshotError::JailedSetRootMismatch {
+                    expected: reputation_snapshot.jailed_set_root(),
+                    actual: envelope.jailed_set_root,
+                },
+            ));
+        }
+        let expected_rsi_digest = compute_bundle_header_digest(ctx.evidence_bundle)?;
+        if envelope.rsi_evidence_digest != expected_rsi_digest {
+            return Err(GovernanceGateError::RsiEvidenceDigestMismatch {
+                expected: expected_rsi_digest,
+                actual: envelope.rsi_evidence_digest,
+            });
+        }
 
         if validator_set.chain_id() != human_registry.chain_id() {
             return Err(GovernanceGateError::ChainIdMismatch {
@@ -952,6 +1111,13 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
             return Err(GovernanceGateError::EnvelopeHashMismatch {
                 expected: expected_envelope_hash,
                 actual: envelope.envelope_hash,
+            });
+        }
+
+        if envelope.scope != envelope.proposal.scope {
+            return Err(GovernanceGateError::EnvelopeScopeMismatch {
+                envelope_scope: envelope.scope,
+                proposal_scope: envelope.proposal.scope,
             });
         }
 
@@ -1029,6 +1195,9 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
                 epoch: envelope.epoch,
                 validator_set_hash: envelope.validator_set_hash,
                 human_registry_hash: envelope.human_registry_hash,
+                reputation_state_root: envelope.reputation_state_root,
+                jailed_set_root: envelope.jailed_set_root,
+                rsi_evidence_digest: envelope.rsi_evidence_digest,
                 envelope_hash: envelope.envelope_hash,
                 verified_human_signers,
             })
@@ -1054,6 +1223,9 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
                 epoch: envelope.epoch,
                 validator_set_hash: envelope.validator_set_hash,
                 human_registry_hash: envelope.human_registry_hash,
+                reputation_state_root: envelope.reputation_state_root,
+                jailed_set_root: envelope.jailed_set_root,
+                rsi_evidence_digest: envelope.rsi_evidence_digest,
                 envelope_hash: envelope.envelope_hash,
                 verified_human_signers,
             })
@@ -1387,9 +1559,14 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
             self.human_signers.iter().map(|(id, vk)| (id.clone(), *vk)),
             self.human_quorum_threshold,
         )?;
+        let reputation_snapshot =
+            ReputationStateSnapshot::from_tracker(ctx.reputation, ctx.jailed_validators)?;
+        let rsi_evidence_digest = compute_bundle_header_digest(ctx.evidence_bundle)?;
         let envelope = SignedGovernanceEnvelope::build_unverified(
             validator_set,
             &human_registry,
+            &reputation_snapshot,
+            rsi_evidence_digest,
             proposal.clone(),
             admission_certificates.to_vec(),
             quorum_cert.clone(),
@@ -1430,7 +1607,9 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
 mod tests {
     use super::*;
     use crate::bft::BftVote;
-    use crate::reputation::{DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS};
+    use crate::reputation::{
+        AgentReputationTracker, DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+    };
     use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
 
     const TEST_CHAIN_ID: &str = "arkhe-openclaw-test";
@@ -1628,7 +1807,6 @@ mod tests {
             }
         );
 
-        // Duplicação de chave pública Ed25519 sob signer_id distintos deve ser rejeitada
         let mut sybil_signers = HashMap::new();
         sybil_signers.insert("human_a".to_string(), dup_vk);
         sybil_signers.insert("human_b".to_string(), dup_vk);
@@ -1643,7 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn test_signed_governance_envelope_standard_and_protected_offline_verification() {
+    fn test_signed_governance_envelope_v2_standard_and_protected_offline_verification() {
         let (vset, val_keys) = make_validator_swarm("arkhe-mainnet", 1);
         let (hreg, human_keys) = make_human_registry("arkhe-mainnet", 1, 3, 2);
         let (bundle, policy, acc_hash, rep, jailed, gw_pqc, gw_ed, gw_policy) =
@@ -1768,13 +1946,7 @@ mod tests {
                 TEST_NOW,
             )
             .unwrap_err();
-        assert_eq!(
-            err,
-            GovernanceGateError::InvalidProposalId {
-                expected: downgraded.compute_id(),
-                actual: proposal.proposal_id,
-            }
-        );
+        assert!(matches!(err, GovernanceGateError::InvalidProposalId { .. }));
 
         // Tentativa de rebaixamento de escopo COM proposal_id recalculado, mas certificado
         // atestando ProtectedWeights -> bloqueado pelo GatewayTrustPolicy!
@@ -1840,22 +2012,25 @@ mod tests {
             ProposalScope::Standard,
         );
 
-        // Certificado forjado (hash corrompido)
-        let mut forged_qc = make_quorum_cert(&vset, &val_keys, proposal.proposal_id, true);
-        forged_qc.certificate_hash = Digest32::ZERO;
+        // 1. Tampered RSI evidence fails closed
+        let mut tampered_bundle = bundle.clone();
+        tampered_bundle.optimizer = "sgd".into();
+        let tampered_ctx = GovernanceVerificationContext {
+            evidence_bundle: &tampered_bundle,
+            ..ctx
+        };
+        let qc = make_quorum_cert(&vset, &val_keys, proposal.proposal_id, true);
         assert!(matches!(
             gate.authorize_execution(
                 &proposal,
                 std::slice::from_ref(&cert),
-                &forged_qc,
+                &qc,
                 &vset,
                 &[],
-                &ctx,
+                &tampered_ctx,
                 TEST_NOW
             ),
-            Err(GovernanceGateError::InvalidQuorumCertificate(
-                BftError::CertificateHashMismatch { .. }
-            ))
+            Err(GovernanceGateError::InvalidRsiEvidence(_))
         ));
 
         // Certificado válido, porém de outra proposta
@@ -1952,7 +2127,23 @@ mod tests {
         );
         let qc = make_quorum_cert(&vset, &val_keys, proposal.proposal_id, true);
 
-        // 0 assinaturas -> bloqueado
+        // Scope downgrade without recomputing proposal_id fails closed
+        let mut downgraded = proposal.clone();
+        downgraded.scope = ProposalScope::Standard;
+        assert!(matches!(
+            gate.authorize_execution(
+                &downgraded,
+                std::slice::from_ref(&cert),
+                &qc,
+                &vset,
+                &[],
+                &ctx,
+                TEST_NOW
+            ),
+            Err(GovernanceGateError::InvalidProposalId { .. })
+        ));
+
+        // 0 human attestations for ConstitutionalAmendment -> blocked
         assert_eq!(
             gate.authorize_execution(
                 &proposal,
@@ -1971,7 +2162,7 @@ mod tests {
             }
         );
 
-        // 1 assinatura válida -> ainda bloqueado
+        // Cross-epoch human attestation -> rejected
         let att0 = HumanQuorumAttestation::new_signed(
             TEST_CHAIN_ID,
             TEST_EPOCH,

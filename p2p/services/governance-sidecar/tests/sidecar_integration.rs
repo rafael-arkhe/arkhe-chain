@@ -13,6 +13,7 @@ use governance_sidecar::{
     WeightPayload, MAX_WEIGHT_PAYLOAD_BYTES,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 const REAL_RSI_FIXTURE: &str =
     include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
@@ -64,7 +65,9 @@ fn issue_test_cert(
     .expect("valid gateway admission certificate")
 }
 
-fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList, MlDsa65KeyPair, SigningKey) {
+fn build_test_engine_with_journal(
+    replay_journal_path: Option<PathBuf>,
+) -> (GovernanceEngine, KeyList, KeyList, MlDsa65KeyPair, SigningKey) {
     let sidecar_key = deterministic_key(1000);
     let mut validators = HashMap::new();
     let mut val_keys = Vec::new();
@@ -94,12 +97,17 @@ fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList, MlDsa65KeyPair, S
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: None,
+        replay_journal_path,
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
         gateway_policy,
     })
     .unwrap();
 
     (engine, val_keys, op_keys, gw_pqc, gw_ed)
+}
+
+fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList, MlDsa65KeyPair, SigningKey) {
+    build_test_engine_with_journal(None)
 }
 
 #[test]
@@ -126,6 +134,7 @@ fn test_governance_engine_rejects_duplicate_human_verifying_key() {
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: None,
+        replay_journal_path: None,
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
         gateway_policy,
     }) {
@@ -137,6 +146,65 @@ fn test_governance_engine_rejects_duplicate_human_verifying_key() {
         err,
         GovernanceError::Gate(GovernanceGateError::DuplicateVerifyingKey { .. })
     ));
+}
+
+#[test]
+fn test_governance_engine_rejects_empty_trusted_telemetry_pubkeys() {
+    let sidecar_key = deterministic_key(1002);
+    let mut validators = HashMap::new();
+    for i in 0..4u64 {
+        let sk = deterministic_key(40 + i);
+        validators.insert(format!("val_{i}"), sk.verifying_key());
+    }
+    let mut human_ops = HashMap::new();
+    for i in 0..3u64 {
+        let sk = deterministic_key(400 + i);
+        human_ops.insert(format!("op_{i}"), sk.verifying_key());
+    }
+
+    let err = match GovernanceEngine::new(GovernanceConfig {
+        sidecar_signing_key: sidecar_key,
+        validators,
+        byzantine_nodes: 1,
+        human_operators: human_ops,
+        human_quorum_threshold: 2,
+        lease_ttl_secs: 120,
+        ledger_path: None,
+        replay_journal_path: None,
+        trusted_telemetry_pubkeys: Vec::new(),
+        gateway_policy: GatewayTrustPolicy::default(),
+    }) {
+        Ok(_) => panic!("Lista trusted_telemetry_pubkeys vazia deve ser rejeitada"),
+        Err(err) => err,
+    };
+
+    assert!(matches!(err, GovernanceError::InvalidEvidence(_)));
+}
+
+#[test]
+fn test_evaluate_gate_rejects_missing_evidence_bundle() {
+    let (mut engine, _, _, _, _) = build_test_engine();
+    let mut constraints = BTreeMap::new();
+    constraints.insert("non_harm".to_string(), VerificationOutcome::Pass);
+    let lease = engine
+        .evaluate_gate(
+            "quadratic-agi",
+            "cp-missing-bundle",
+            &MetacognitiveProfile {
+                metacognitive_accuracy: VerificationOutcome::Pass,
+                error_recovery: VerificationOutcome::Pass,
+            },
+            &constraints,
+            None,
+        )
+        .unwrap();
+
+    assert!(!lease.decision.allowed);
+    assert_eq!(lease.decision.action, GateAction::Rollback);
+    assert_eq!(
+        lease.decision.error.as_deref(),
+        Some("missing_evidence_bundle")
+    );
 }
 
 #[tokio::test]
@@ -188,6 +256,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
             },
             constraint_outcomes: constraints.clone(),
             evidence_bundle: Some(valid_bundle.clone()),
+            evaluation_receipt: None,
         })
         .await
         .unwrap();
@@ -217,6 +286,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
             },
             constraint_outcomes: constraints.clone(),
             evidence_bundle: Some(tampered_bundle),
+            evaluation_receipt: None,
         })
         .await
         .unwrap();
@@ -637,6 +707,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
             },
             constraint_outcomes: constraints,
             evidence_bundle: None,
+            evaluation_receipt: None,
         })
         .await
         .unwrap();
@@ -715,6 +786,7 @@ fn build_persistent_test_engine(
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: Some(ledger_path),
+        replay_journal_path: None,
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
         gateway_policy,
     })

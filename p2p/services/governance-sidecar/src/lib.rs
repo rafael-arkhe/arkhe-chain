@@ -2,7 +2,9 @@ pub mod gate;
 pub mod ipc;
 pub mod lease;
 pub mod ledger;
+pub mod prover;
 pub mod quorum;
+pub mod receipt;
 
 pub use arkhe_metacognition::{
     compute_weights_hash, GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal,
@@ -25,8 +27,13 @@ pub use lease::{
     HUMAN_QUORUM_SIG_DOMAIN,
 };
 pub use ledger::{AuditEventType, AuditLedger, AuditLedgerEntry, LedgerError};
+pub use prover::BftQuorumProofDispatcher;
 pub use quorum::{
     current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
     ProposalEvaluationResult, ProposalRecord, WeightGateEvaluationResult, WeightGateStateSnapshot,
     DEFAULT_WEIGHT_GATE_ID,
+};
+pub use receipt::{
+    ConstitutionalEnvelopeSummary, EvaluationReceipt, EvaluatorKeyRegistry,
+    GuardrailPolicyDeltaSummary, ReceiptError, StepMetricsSummary, RECEIPT_SCHEMA_VERSION,
 };

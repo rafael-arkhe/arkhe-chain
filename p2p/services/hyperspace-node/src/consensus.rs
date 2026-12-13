@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -321,92 +321,121 @@ impl MysticetiConsensusEngine {
         write_frame(&mut stream, &resp_frame).await
     }
 
+    fn record_hyperspace_metrics(message_type: &'static str, ok: bool, elapsed: Duration) {
+        let status = if ok { "ok" } else { "error" };
+        let _ = arkhe_observability::prometheus_handle();
+        metrics::histogram!(
+            "hyperspace_message_duration_seconds",
+            "service" => "hyperspace-node",
+            "message_type" => message_type,
+            "status" => status,
+        )
+        .record(elapsed.as_secs_f64());
+        arkhe_observability::record_rpc_request("hyperspace-node", message_type, status, elapsed);
+    }
+
     pub fn process_authenticated_frame(
         &self,
         frame: &SignedP2pFrame,
         now_secs: u64,
     ) -> HyperspaceResponse {
+        let start = Instant::now();
         let msg: HyperspaceMessage = match serde_json::from_slice(&frame.payload) {
             Ok(m) => m,
             Err(err) => {
+                Self::record_hyperspace_metrics("invalid_payload", false, start.elapsed());
                 return HyperspaceResponse::Rejected {
                     reason: format!("payload inválido: {err}"),
                 };
             }
         };
 
-        match msg {
+        let message_type = match &msg {
+            HyperspaceMessage::QueryStatus => "query_status",
+            HyperspaceMessage::SubmitAfirAnchor { .. } => "submit_afir_anchor",
+            HyperspaceMessage::SubmitMmrAnchor { .. } => "submit_mmr_anchor",
+            HyperspaceMessage::DagBlockBroadcast { .. } => "dag_block_broadcast",
+        };
+
+        let response = match msg {
             HyperspaceMessage::QueryStatus => {
                 if !self.is_authorized_submitter(&frame.sender_pubkey) {
-                    return HyperspaceResponse::Rejected {
+                    HyperspaceResponse::Rejected {
                         reason: "unauthorized submitter".into(),
-                    };
-                }
-                HyperspaceResponse::Status {
-                    node_id: self.node_id.clone(),
-                    current_round: self.current_round(),
-                    finalized_blocks: self.dag.lock().unwrap().blocks.len(),
-                    anchored_afir_roots: self.anchored_afir_roots.lock().unwrap().len(),
-                    anchored_mmr_roots: self.anchored_mmr_roots.lock().unwrap().len(),
+                    }
+                } else {
+                    HyperspaceResponse::Status {
+                        node_id: self.node_id.clone(),
+                        current_round: self.current_round(),
+                        finalized_blocks: self.dag.lock().unwrap().blocks.len(),
+                        anchored_afir_roots: self.anchored_afir_roots.lock().unwrap().len(),
+                        anchored_mmr_roots: self.anchored_mmr_roots.lock().unwrap().len(),
+                    }
                 }
             }
             HyperspaceMessage::SubmitAfirAnchor { receipt } => {
                 if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
-                    return HyperspaceResponse::Rejected {
+                    HyperspaceResponse::Rejected {
                         reason: err.to_string(),
-                    };
-                }
-                let root = receipt.inference_root;
-                let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                self.anchored_afir_roots
-                    .lock()
-                    .unwrap()
-                    .insert(root, block_hash);
-                HyperspaceResponse::Anchored {
-                    block_hash,
-                    round: self.current_round(),
-                    peer_acks: 0,
+                    }
+                } else {
+                    let root = receipt.inference_root;
+                    let block_hash = arkhe_core::hash_blake3(root.as_bytes());
+                    self.anchored_afir_roots
+                        .lock()
+                        .unwrap()
+                        .insert(root, block_hash);
+                    HyperspaceResponse::Anchored {
+                        block_hash,
+                        round: self.current_round(),
+                        peer_acks: 0,
+                    }
                 }
             }
             HyperspaceMessage::SubmitMmrAnchor { commitment } => {
                 if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
-                    return HyperspaceResponse::Rejected {
+                    HyperspaceResponse::Rejected {
                         reason: err.to_string(),
-                    };
-                }
-                let root = commitment.bagged_peak_hash;
-                let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                self.anchored_mmr_roots
-                    .lock()
-                    .unwrap()
-                    .insert(root, block_hash);
-                HyperspaceResponse::Anchored {
-                    block_hash,
-                    round: self.current_round(),
-                    peer_acks: 0,
+                    }
+                } else {
+                    let root = commitment.bagged_peak_hash;
+                    let block_hash = arkhe_core::hash_blake3(root.as_bytes());
+                    self.anchored_mmr_roots
+                        .lock()
+                        .unwrap()
+                        .insert(root, block_hash);
+                    HyperspaceResponse::Anchored {
+                        block_hash,
+                        round: self.current_round(),
+                        peer_acks: 0,
+                    }
                 }
             }
             HyperspaceMessage::DagBlockBroadcast { block, .. } => {
                 if !self.is_authorized_peer(&frame.sender_pubkey) {
-                    return HyperspaceResponse::Rejected {
+                    HyperspaceResponse::Rejected {
                         reason: "unauthorized peer".into(),
-                    };
-                }
-                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
-                    return HyperspaceResponse::Rejected {
+                    }
+                } else if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
+                    HyperspaceResponse::Rejected {
                         reason: err.to_string(),
-                    };
-                }
-                let block_hash = block.block_hash;
-                let round = block.round;
-                match self.dag.lock().unwrap().insert_block(block) {
-                    Ok(()) => HyperspaceResponse::Ack { block_hash, round },
-                    Err(err) => HyperspaceResponse::Rejected {
-                        reason: err.to_string(),
-                    },
+                    }
+                } else {
+                    let block_hash = block.block_hash;
+                    let round = block.round;
+                    match self.dag.lock().unwrap().insert_block(block) {
+                        Ok(()) => HyperspaceResponse::Ack { block_hash, round },
+                        Err(err) => HyperspaceResponse::Rejected {
+                            reason: err.to_string(),
+                        },
+                    }
                 }
             }
-        }
+        };
+
+        let ok = !matches!(response, HyperspaceResponse::Rejected { .. });
+        Self::record_hyperspace_metrics(message_type, ok, start.elapsed());
+        response
     }
 
     /// Binds a real TCP listener and spawns the authenticated P2P accept loop using the bounded worker pool.
@@ -519,6 +548,18 @@ impl MysticetiConsensusEngine {
         Ok(proposal_id)
     }
 
+    /// Starts the authenticated TCP listener for the Hyperspace node at `bind_addr`.
+    pub async fn start(&self, bind_addr: SocketAddr) -> Result<(), P2pError> {
+        let (local_addr, handle) = self.bind_and_serve(bind_addr).await?;
+        tracing::info!(
+            service = "hyperspace-node",
+            node_id = %self.node_id,
+            local_addr = %local_addr,
+            "Advancing DAG consensus rounds"
+        );
+        let _ = handle.await;
+        Ok(())
+    }
     /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
     pub async fn start_with_health(
         &self,
@@ -725,5 +766,33 @@ mod tests {
         }
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_hyperspace_records_canonical_prometheus_metrics() {
+        let engine = MysticetiConsensusEngine::new("node-metrics".into());
+        let client_key = SigningKey::generate(&mut OsRng);
+        engine.allow_client(client_key.verifying_key().to_bytes());
+        let payload = serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap();
+        let frame = sign_frame("client-metrics", &client_key, payload);
+        let resp =
+            engine.process_authenticated_frame(&frame, MysticetiConsensusEngine::now_unix_secs());
+        assert!(matches!(resp, HyperspaceResponse::Status { .. }));
+
+        let rendered = arkhe_observability::prometheus_handle().render();
+        assert!(
+            rendered.contains("hyperspace_message_duration_seconds_bucket"),
+            "deve expor histograma hyperspace_message_duration_seconds:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("rpc_server_duration_seconds_bucket")
+                && rendered.contains("le=\"0.25\""),
+            "deve expor histograma rpc_server_duration_seconds com bucket 0.25s:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("rpc_requests_total")
+                && rendered.contains("service=\"hyperspace-node\""),
+            "deve expor rpc_requests_total com label service=\"hyperspace-node\":\n{rendered}"
+        );
     }
 }

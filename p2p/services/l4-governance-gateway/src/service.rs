@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+pub const GATEWAY_CHAIN_ID: &str = "l4-governance-gateway";
+
 #[derive(Error, Debug)]
 pub enum GatewayError {
     #[error("falha na verificação da evidência RSI: {0}")]
@@ -196,11 +198,15 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             .unwrap_or(0)
     }
 
-    /// Verifica a aquisição de lock do `PersistentReplayStore` e o estado do keystore.
+    /// Verifica a aquisição de lock e a integridade SQLite WAL do `PersistentReplayStore`
+    /// e o estado do keystore.
     pub fn check_readiness(&self) -> Result<(), &'static str> {
-        let _store = self
+        let store = self
             .replay_store
             .lock()
+            .map_err(|_| "replay_store_unavailable")?;
+        store
+            .health_check()
             .map_err(|_| "replay_store_unavailable")?;
         if !self.keystore.is_ready() {
             return Err("keystore_unavailable");
@@ -262,18 +268,7 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         let publisher_pubkey = req.bundle.nostr_event.pubkey.clone();
         let created_at = req.bundle.nostr_event.created_at;
 
-        // 2. Persistent replay protection (event_id, final_accumulator_hash, monotonic created_at)
-        let event_id_hex = nostr_event_id.to_hex();
-        let final_acc_hex = final_accumulator_hash.to_hex();
-        {
-            let mut store = self
-                .replay_store
-                .lock()
-                .map_err(|_| GatewayError::LockPoisoned)?;
-            store.check_and_record(&event_id_hex, &final_acc_hex, &publisher_pubkey, created_at)?;
-        }
-
-        // 3. Inspect weight artifact manifest and deterministically derive ProposalScope.
+        // 2. Inspect weight artifact manifest and deterministically derive ProposalScope.
         //    Caller-supplied `req.scope` is strictly ignored; absent manifests fail closed
         //    to `ProposalScope::ProtectedWeights`.
         let (derived_scope, manifest_digest) = if let Some(manifest) = &req.artifact_manifest {
@@ -295,7 +290,7 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             (ProposalScope::ProtectedWeights, synthetic.canonical_digest()?)
         };
 
-        // 4. Construct canonical scope-bound SelfImprovementProposal bound to final_accumulator_hash
+        // 3. Construct canonical scope-bound SelfImprovementProposal bound to final_accumulator_hash
         let proposal = SelfImprovementProposal::new_with_scope(
             req.proposer_id,
             req.description,
@@ -304,13 +299,34 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             created_at,
             derived_scope,
         );
-
-        // 5. Issue domain-separated DistributedHybridSignature admission certificate binding
-        //    derived_scope and manifest_digest
         let issued_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(created_at);
+
+        // 3. Transactional SQLite WAL replay protection (event_id, final_accumulator_hash,
+        //    UNIQUE(chain_id, proposal_id), monotonic created_at)
+        let event_id_hex = nostr_event_id.to_hex();
+        let final_acc_hex = final_accumulator_hash.to_hex();
+        let proposal_id_hex = proposal.proposal_id.to_hex();
+        {
+            let mut store = self
+                .replay_store
+                .lock()
+                .map_err(|_| GatewayError::LockPoisoned)?;
+            store.check_and_record_gateway_event(
+                &event_id_hex,
+                &final_acc_hex,
+                &publisher_pubkey,
+                created_at,
+                GATEWAY_CHAIN_ID,
+                &proposal_id_hex,
+                None,
+                issued_at,
+            )?;
+        }
+
+        // 4. Issue domain-separated DistributedHybridSignature admission certificate
         let certificate = self.keystore.issue_certificate(
             proposal.proposal_id,
             final_accumulator_hash,

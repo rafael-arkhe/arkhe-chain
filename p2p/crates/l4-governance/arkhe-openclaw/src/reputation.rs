@@ -1,7 +1,7 @@
 use arkhe_core::Digest32;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use thiserror::Error;
 
 pub const MAX_REPUTATION_BPS: u32 = 10_000;
@@ -18,6 +18,9 @@ const DISPUTE_WEIGHT: u128 = 5;
 
 /// Identificador criptográfico canônico de um validador (chave pública Ed25519 de 32 bytes).
 pub type ValidatorPubkey = [u8; 32];
+
+pub const REPUTATION_STATE_ROOT_DOMAIN: &str = "ARKHE:OPENCLAW:REPUTATION_STATE_ROOT:v1";
+pub const JAILED_SET_ROOT_DOMAIN: &str = "ARKHE:OPENCLAW:JAILED_SET_ROOT:v1";
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum ReputationError {
@@ -43,6 +46,35 @@ pub enum ReputationError {
     )]
     SnapshotKeyMismatch,
     #[error("Erro de serialização CBOR canônica do snapshot de reputação: {0}")]
+    SerializationError(String),
+}
+
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum ReputationSnapshotError {
+    #[error("chave pública de validador divergente no snapshot de reputação: chave '{key}', registro '{validator_pubkey}'")]
+    ValidatorPubkeyKeyMismatch {
+        key: String,
+        validator_pubkey: String,
+    },
+    #[error(
+        "reputation_bps inconsistente para '{validator_pubkey}': esperado {expected}, obtido {actual}"
+    )]
+    InconsistentReputationBps {
+        validator_pubkey: String,
+        expected: u32,
+        actual: u32,
+    },
+    #[error("reputation_state_root divergente: esperado {expected}, obtido {actual}")]
+    ReputationStateRootMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error("jailed_set_root divergente: esperado {expected}, obtido {actual}")]
+    JailedSetRootMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error("erro de serialização CBOR canônica do snapshot de reputação: {0}")]
     SerializationError(String),
 }
 
@@ -374,6 +406,10 @@ impl AgentReputationTracker {
         self.probation_epochs
     }
 
+    pub fn reputations(&self) -> &BTreeMap<ValidatorPubkey, AgentReputation> {
+        &self.reputations
+    }
+
     /// Inscreve explicitamente um validador caucionado para uma época específica.
     ///
     /// Rejeita chaves Ed25519 inválidas, garantias abaixo de `min_bond` e duplicatas.
@@ -467,6 +503,210 @@ impl AgentReputationTracker {
 impl Default for AgentReputationTracker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn default_min_validator_bond() -> u64 {
+    DEFAULT_MIN_VALIDATOR_BOND
+}
+
+fn pubkey_hex(pk: &ValidatorPubkey) -> String {
+    let mut out = String::with_capacity(64);
+    for b in pk {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Instantâneo canônico e determinístico do estado de reputação e validadores bloqueados,
+/// comprometido por raízes BLAKE3 separadas por domínio sobre CBOR canônico.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReputationStateSnapshot {
+    reputations: BTreeMap<ValidatorPubkey, AgentReputation>,
+    #[serde(default = "default_min_validator_bond")]
+    min_bond: u64,
+    jailed_validators: BTreeSet<String>,
+    reputation_state_root: Digest32,
+    jailed_set_root: Digest32,
+}
+
+impl ReputationStateSnapshot {
+    /// Constrói um `ReputationStateSnapshot` canônico a partir de um `AgentReputationTracker`
+    /// e do conjunto de validadores bloqueados (`jailed_validators`).
+    pub fn from_tracker(
+        tracker: &AgentReputationTracker,
+        jailed_validators: &HashSet<String>,
+    ) -> Result<Self, ReputationSnapshotError> {
+        let reputations: BTreeMap<ValidatorPubkey, AgentReputation> = tracker.reputations().clone();
+        let jailed: BTreeSet<String> = jailed_validators.iter().cloned().collect();
+        Self::from_parts_with_min_bond(reputations, tracker.min_bond(), jailed)
+    }
+
+    /// Constrói um `ReputationStateSnapshot` canônico a partir de mapas/conjuntos ordenados.
+    pub fn from_parts(
+        reputations: BTreeMap<ValidatorPubkey, AgentReputation>,
+        jailed_validators: BTreeSet<String>,
+    ) -> Result<Self, ReputationSnapshotError> {
+        Self::from_parts_with_min_bond(reputations, DEFAULT_MIN_VALIDATOR_BOND, jailed_validators)
+    }
+
+    /// Constrói um `ReputationStateSnapshot` canônico com `min_bond` explícito.
+    pub fn from_parts_with_min_bond(
+        reputations: BTreeMap<ValidatorPubkey, AgentReputation>,
+        min_bond: u64,
+        jailed_validators: BTreeSet<String>,
+    ) -> Result<Self, ReputationSnapshotError> {
+        for (key, rep) in &reputations {
+            if key != rep.validator_pubkey() {
+                return Err(ReputationSnapshotError::ValidatorPubkeyKeyMismatch {
+                    key: pubkey_hex(key),
+                    validator_pubkey: pubkey_hex(rep.validator_pubkey()),
+                });
+            }
+            let expected_bps = AgentReputation::compute_reputation_bps(
+                rep.successful_inferences(),
+                rep.disputed_inferences(),
+                rep.equivocation_slashes(),
+            );
+            if rep.reputation_bps() != expected_bps {
+                return Err(ReputationSnapshotError::InconsistentReputationBps {
+                    validator_pubkey: pubkey_hex(rep.validator_pubkey()),
+                    expected: expected_bps,
+                    actual: rep.reputation_bps(),
+                });
+            }
+        }
+        let reputation_state_root = Self::compute_reputation_root(&reputations)?;
+        let jailed_set_root = Self::compute_jailed_root(&jailed_validators)?;
+        Ok(Self {
+            reputations,
+            min_bond,
+            jailed_validators,
+            reputation_state_root,
+            jailed_set_root,
+        })
+    }
+
+    /// Retorna um snapshot vazio canônico (nenhum validador inscrito nem bloqueado).
+    pub fn empty() -> Result<Self, ReputationSnapshotError> {
+        Self::from_parts(BTreeMap::new(), BTreeSet::new())
+    }
+
+    fn compute_reputation_root(
+        reputations: &BTreeMap<ValidatorPubkey, AgentReputation>,
+    ) -> Result<Digest32, ReputationSnapshotError> {
+        let encoded = arkhe_core::to_canonical_cbor(reputations)
+            .map_err(|e| ReputationSnapshotError::SerializationError(e.to_string()))?;
+        Ok(arkhe_core::hash_domain(
+            REPUTATION_STATE_ROOT_DOMAIN,
+            &encoded,
+        ))
+    }
+
+    fn compute_jailed_root(
+        jailed_validators: &BTreeSet<String>,
+    ) -> Result<Digest32, ReputationSnapshotError> {
+        let encoded = arkhe_core::to_canonical_cbor(jailed_validators)
+            .map_err(|e| ReputationSnapshotError::SerializationError(e.to_string()))?;
+        Ok(arkhe_core::hash_domain(JAILED_SET_ROOT_DOMAIN, &encoded))
+    }
+
+    /// Revalida todas as entradas de reputação e ambas as raízes criptográficas do snapshot.
+    pub fn validate(&self) -> Result<(), ReputationSnapshotError> {
+        for (key, rep) in &self.reputations {
+            if key != rep.validator_pubkey() {
+                return Err(ReputationSnapshotError::ValidatorPubkeyKeyMismatch {
+                    key: pubkey_hex(key),
+                    validator_pubkey: pubkey_hex(rep.validator_pubkey()),
+                });
+            }
+            let expected_bps = AgentReputation::compute_reputation_bps(
+                rep.successful_inferences(),
+                rep.disputed_inferences(),
+                rep.equivocation_slashes(),
+            );
+            if rep.reputation_bps() != expected_bps {
+                return Err(ReputationSnapshotError::InconsistentReputationBps {
+                    validator_pubkey: pubkey_hex(rep.validator_pubkey()),
+                    expected: expected_bps,
+                    actual: rep.reputation_bps(),
+                });
+            }
+        }
+        let expected_rep_root = Self::compute_reputation_root(&self.reputations)?;
+        if self.reputation_state_root != expected_rep_root {
+            return Err(ReputationSnapshotError::ReputationStateRootMismatch {
+                expected: expected_rep_root,
+                actual: self.reputation_state_root,
+            });
+        }
+        let expected_jailed_root = Self::compute_jailed_root(&self.jailed_validators)?;
+        if self.jailed_set_root != expected_jailed_root {
+            return Err(ReputationSnapshotError::JailedSetRootMismatch {
+                expected: expected_jailed_root,
+                actual: self.jailed_set_root,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn min_bond(&self) -> u64 {
+        self.min_bond
+    }
+
+    pub fn reputation_state_root(&self) -> Digest32 {
+        self.reputation_state_root
+    }
+
+    pub fn jailed_set_root(&self) -> Digest32 {
+        self.jailed_set_root
+    }
+
+    pub fn reputations(&self) -> &BTreeMap<ValidatorPubkey, AgentReputation> {
+        &self.reputations
+    }
+
+    pub fn jailed_validators(&self) -> &BTreeSet<String> {
+        &self.jailed_validators
+    }
+
+    pub fn get(&self, validator_pubkey: &ValidatorPubkey) -> Option<&AgentReputation> {
+        self.reputations.get(validator_pubkey)
+    }
+
+    pub fn reputation_bps_or_default(&self, validator_pubkey: &ValidatorPubkey) -> u32 {
+        self.reputations
+            .get(validator_pubkey)
+            .map_or(0, AgentReputation::reputation_bps)
+    }
+
+    pub fn is_eligible_at_epoch(
+        &self,
+        validator_pubkey: &ValidatorPubkey,
+        current_epoch: u64,
+        min_reputation_bps: u32,
+    ) -> bool {
+        let Some(record) = self.reputations.get(validator_pubkey) else {
+            return false;
+        };
+        record.bonded_stake() >= self.min_bond
+            && record.is_past_probation(current_epoch)
+            && record.reputation_bps() >= min_reputation_bps
+    }
+
+    pub fn is_jailed(&self, agent_id: &str) -> bool {
+        self.jailed_validators.contains(agent_id)
+    }
+
+    pub fn equivocation_slashes(&self, validator_pubkey: &ValidatorPubkey) -> u64 {
+        self.reputations
+            .get(validator_pubkey)
+            .map_or(0, AgentReputation::equivocation_slashes)
+    }
+
+    pub fn is_slashed(&self, validator_pubkey: &ValidatorPubkey) -> bool {
+        self.equivocation_slashes(validator_pubkey) > 0
     }
 }
 

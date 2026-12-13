@@ -1,6 +1,9 @@
 use crate::gate::GovernanceExecutionPermit;
 use crate::proposal::{ProposalScope, ProposalVerdict, SelfImprovementProposal};
-use crate::reputation::{AgentReputationTracker, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS};
+use crate::reputation::{
+    AgentReputationTracker, ReputationSnapshotError, ReputationStateSnapshot,
+    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+};
 use arkhe_ann_spec::{
     compute_bundle_header_digest, verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle,
     RsiEvidenceError, RsiVerificationPolicy, WindingAccumulatorState,
@@ -55,6 +58,27 @@ pub enum BftError {
     UnregisteredVoter(String),
     #[error("Validador bloqueado por equivocação na época atual: {voter_id}")]
     ValidatorJailed { voter_id: String },
+    #[error("Validador penalizado por equivocação (equivocation_slashes={equivocation_slashes} > 0): {voter_id}")]
+    ValidatorSlashed {
+        voter_id: String,
+        equivocation_slashes: u64,
+    },
+    #[error("Snapshot de reputação inválido: {0}")]
+    InvalidReputationSnapshot(#[from] ReputationSnapshotError),
+    #[error("reputation_state_root do snapshot diverge do comprometido: esperado {expected}, obtido {actual}")]
+    ReputationStateRootMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error(
+        "jailed_set_root do snapshot diverge do comprometido: esperado {expected}, obtido {actual}"
+    )]
+    JailedSetRootMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error("Falha do portão de governança ao emitir envelope assinado v2: {0}")]
+    GovernanceGate(String),
     #[error(
         "Reputação insuficiente para o validador '{voter_id}': {reputation_bps} bps < mínimo exigido {min_required_bps} bps"
     )]
@@ -386,6 +410,22 @@ impl ValidatorSet {
                         .get(pubkey)
                         .is_some_and(|rep| rep.equivocation_slashes() == 0)
                     && reputation.is_eligible_at_epoch(pubkey, self.epoch, min_reputation_bps)
+            })
+            .count()
+    }
+
+    /// Conta quantos validadores deste conjunto são elegíveis segundo um `ReputationStateSnapshot` canônico.
+    pub fn eligible_validator_count_from_snapshot(
+        &self,
+        snapshot: &ReputationStateSnapshot,
+        min_reputation_bps: u32,
+    ) -> usize {
+        self.validators
+            .iter()
+            .filter(|(voter_id, pubkey)| {
+                !snapshot.is_jailed(voter_id)
+                    && !snapshot.is_slashed(pubkey)
+                    && snapshot.is_eligible_at_epoch(pubkey, self.epoch, min_reputation_bps)
             })
             .count()
     }
@@ -1046,9 +1086,10 @@ type RoundKey = (Digest32, u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AdmittedProposalRecord {
-    envelope_digest: Digest32,
-    final_accumulator_hash: Digest32,
+    proposal: SelfImprovementProposal,
     scope: ProposalScope,
+    rsi_evidence_digest: Digest32,
+    final_accumulator_hash: Digest32,
 }
 
 pub struct BftConsensusSimulator {
@@ -1157,13 +1198,14 @@ impl BftConsensusSimulator {
             });
         }
 
-        let envelope_digest = compute_bundle_header_digest(evidence_bundle)?;
+        let rsi_evidence_digest = compute_bundle_header_digest(evidence_bundle)?;
         self.admitted_proposals.insert(
             proposal.proposal_id,
             AdmittedProposalRecord {
-                envelope_digest,
-                final_accumulator_hash,
+                proposal: proposal.clone(),
                 scope: proposal.scope,
+                rsi_evidence_digest,
+                final_accumulator_hash,
             },
         );
         Ok(acc)
@@ -1222,7 +1264,7 @@ impl BftConsensusSimulator {
             proposal_id,
             round,
             admitted.scope,
-            &admitted.envelope_digest,
+            &admitted.rsi_evidence_digest,
             &admitted.final_accumulator_hash,
             envelope_hash.as_ref(),
             human_registry_hash.as_ref(),
@@ -1235,7 +1277,7 @@ impl BftConsensusSimulator {
             proposal_id: *proposal_id,
             round,
             scope: admitted.scope,
-            envelope_digest: admitted.envelope_digest,
+            envelope_digest: admitted.rsi_evidence_digest,
             final_accumulator_hash: admitted.final_accumulator_hash,
             envelope_hash,
             human_registry_hash,
@@ -2364,7 +2406,6 @@ pub(crate) mod tests {
 
         let pqc_key = MlDsa65KeyPair::generate();
         let ed_key = SigningKey::from_bytes(&[0x77u8; 32]);
-
         // Receipt issuance must fail closed before quorum commit.
         assert_eq!(
             sim.issue_approval_receipt(&valid_prop.proposal_id, 1, None, &pqc_key, &ed_key),
@@ -2410,6 +2451,9 @@ pub(crate) mod tests {
             epoch: vset.epoch(),
             validator_set_hash: vset.validator_set_hash(),
             human_registry_hash: arkhe_core::hash_blake3(b"human-registry"),
+            reputation_state_root: arkhe_core::hash_blake3(b"rep-root"),
+            jailed_set_root: arkhe_core::hash_blake3(b"jailed-root"),
+            rsi_evidence_digest: arkhe_core::hash_blake3(b"rsi-digest"),
             envelope_hash: Digest32::ZERO,
             verified_human_signers: vec!["human_0".into(), "human_1".into()],
         };
@@ -2434,6 +2478,9 @@ pub(crate) mod tests {
             epoch: vset.epoch(),
             validator_set_hash: vset.validator_set_hash(),
             human_registry_hash: arkhe_core::hash_blake3(b"human-registry"),
+            reputation_state_root: arkhe_core::hash_blake3(b"rep-root"),
+            jailed_set_root: arkhe_core::hash_blake3(b"jailed-root"),
+            rsi_evidence_digest: arkhe_core::hash_blake3(b"rsi-digest"),
             envelope_hash: arkhe_core::hash_blake3(b"test-governance-envelope"),
             verified_human_signers: vec!["human_0".into(), "human_1".into()],
         };

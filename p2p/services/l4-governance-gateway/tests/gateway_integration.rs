@@ -362,3 +362,60 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
     let _ = std::fs::remove_file(&store_path);
     let _ = std::fs::remove_file(&strict_store);
 }
+
+#[test]
+fn test_gateway_sqlite_wal_blocks_concurrent_multi_worker_replay() {
+    let store_path = temp_store_path("concurrent_wal").with_extension("sqlite");
+    let _ = std::fs::remove_file(&store_path);
+    let bundle = load_fixture();
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+
+    let workers = 8usize;
+    let barrier = Arc::new(std::sync::Barrier::new(workers));
+    let mut handles = Vec::with_capacity(workers);
+
+    for worker_idx in 0..workers {
+        let path = store_path.clone();
+        let bundle = bundle.clone();
+        let policy = policy.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let gw = L4GatewayService::new(
+                IsolatedGatewayKeystore::generate(format!("gw-wal-{worker_idx}")),
+                policy,
+                &path,
+            )
+            .expect("abrir gateway SQLite WAL");
+            barrier.wait();
+            gw.ingest_and_certify(IngestRsiRequest {
+                bundle,
+                proposer_id: "trainer-concurrent".into(),
+                description: "concurrent replay race".into(),
+                new_weights_cid: "bafk2-blake3-concurrent".into(),
+                scope: ProposalScope::ProtectedWeights,
+                artifact_manifest: None,
+            })
+        }));
+    }
+
+    let mut successes = 0usize;
+    let mut replay_rejections = 0usize;
+    for handle in handles {
+        match handle.join().expect("worker não deve entrar em pânico") {
+            Ok(_) => successes += 1,
+            Err(GatewayError::Replay(_)) => replay_rejections += 1,
+            Err(other) => panic!("erro inesperado na corrida concorrente SQLite WAL: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        successes, 1,
+        "exatamente um worker deve vencer a corrida de ingestão no diário SQLite WAL"
+    );
+    assert_eq!(replay_rejections, workers - 1);
+
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
+}
