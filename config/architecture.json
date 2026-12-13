@@ -40,6 +40,7 @@
     "cognition/arkhe-learning",
     "cognition/arkhe-agent",
     "orchestration/arkhe-runtime",
+    "orchestration/arkhe-supervisor",
     "orchestration/arkhe-broker-daemon",
     "orchestration/arkhe-safety-daemon",
     "storage/sql/crates/arkhe-sql",
