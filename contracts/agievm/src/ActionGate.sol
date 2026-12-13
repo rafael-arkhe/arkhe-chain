@@ -14,6 +14,8 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///      -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
 contract ActionGate {
     error ZeroAddress();
+    error Unauthorized();
+    error ReceiptAnchorAlreadySet();
 
     struct GateResult {
         bool approved;
@@ -23,6 +25,8 @@ contract ActionGate {
         bytes32 replyHash;
         bytes reply;
     }
+
+    event ReceiptAnchorBound(address indexed receiptAnchor);
 
     event ReceiptAnchored(
         bytes32 indexed receiptHash,
@@ -40,6 +44,7 @@ contract ActionGate {
     ModelRegistry public immutable modelRegistry;
     bytes32 public immutable gateVersion;
     bytes32 public immutable policyId;
+    WormGraphReceiptAnchor public receiptAnchor;
 
     mapping(bytes32 => uint256) public lastNonce;
 
@@ -56,11 +61,22 @@ contract ActionGate {
         ) {
             revert ZeroAddress();
         }
+        deployer = msg.sender;
         safetyPlane = safetyPlane_;
         signatureVerifier = signatureVerifier_;
         modelRegistry = modelRegistry_;
         gateVersion = gateVersion_;
         policyId = policyId_;
+    }
+
+    /// @notice Vincula o contrato `WormGraphReceiptAnchor` uma única vez; restrito ao deployer.
+    function setReceiptAnchor(WormGraphReceiptAnchor receiptAnchor_) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (address(receiptAnchor_) == address(0)) revert ZeroAddress();
+        if (address(receiptAnchor) != address(0)) revert ReceiptAnchorAlreadySet();
+
+        receiptAnchor = receiptAnchor_;
+        emit ReceiptAnchorBound(address(receiptAnchor_));
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura da ação.
@@ -154,6 +170,12 @@ contract ActionGate {
             policyId,
             signatureScheme
         );
+
+        if (address(receiptAnchor) != address(0)) {
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, modelId, answer.seed);
+            assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
+        }
 
         return GateResult({
             approved: true,
