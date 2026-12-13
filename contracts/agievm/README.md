@@ -18,6 +18,12 @@ Subárvore Foundry isolada do **Stage 0** do `AGIEVM` em `rafael-arkhe/arkhe-cha
   - `src/ModelRegistry.sol`: registro imutável (sem proxy) com `resolve(bytes32)` e `setModel(bytes32,address)` restrito ao `deployer`.
   - `src/ActionGate.sol`: impõe a ordem estrita `SafetyPlaneStub.isActionAllowed` → `ISignatureVerifier.verify` → verificação monotônica de nonce → `ModelRegistry.resolve(modelId)` → `IChatModel.chat(bytes)`, garantindo que nenhuma rejeição (`REJECTED_*`) invoque `IChatModel.chat()`, e emite `ReceiptAnchored` (S3) com `chatSeed` e `modelId`.
   - `test/ActionGate.t.sol`: suíte `forge-std` (`Test`, `vm.sign`, `expectEmit`, `expectCall`) com os 8 testes unitários obrigatórios e 5 testes fuzz cobrindo maleabilidade high-s (`REJECTED_INVALID_SIGNATURE`), `v` inválido, precedência de veto M1 (`safety plane -> gate -> execution`), resolução imutável no `ModelRegistry` e ancoragem de recibos.
+- **Integração Arkhe–Juno 9 (`PinnedSkillRegistry` + `ActionGate._verifySkillPin`):**
+  - `src/PinnedSkillRegistry.sol`: registro on-chain fail-closed de hashes SHA-256 de skills pinados e revogados para ações `ActionType.TOOL_CALL`, operado exclusivamente pelo `relayer` autorizado (`pinSkill`, `unpinSkill`, `revokeSkill`, `isPinned`, `isRevoked`, `getRevocation`).
+  - O `skill-registry` do Juno é **permissionless** (sem permissão) e segue o modelo **primeiro publicador detém o nome** (*first-publisher owns the name*). Por essa razão de segurança, o `PinnedSkillRegistry` **não consulta o `skill-registry` do Juno em tempo de execução** — ele armazena exclusivamente pins e revogações aprovados por governança (DAO/política) e sincronizados pelo `relayer`.
+  - Em `ActionGate._verifySkillPin`, para toda ação `ActionType.TOOL_CALL`:
+    1. Se `skillHash != bytes32(0)` e `pinnedSkillRegistry.isRevoked(dappName, skillHash)` retornar `true`, a ação é rejeitada em modo fail-closed com **`REJECTED_REVOKED_SKILL`** (verificado *antes* de `REJECTED_UNPINNED_SKILL`).
+    2. Caso contrário, se `skillHash == bytes32(0)` ou `!pinnedSkillRegistry.isPinned(dappName, skillHash)`, a ação é rejeitada em modo fail-closed com **`REJECTED_UNPINNED_SKILL`**.
 - **Exportação determinística de ABIs para `quadratic-agi`:**
   - `scripts/export_abis.py`: gera arquivos JSON versionados em `contracts/agievm/abi/` (`IChatModel.json`, `ActionGate.json` e `manifest.json`) a partir de `forge inspect`, evitando duplicação de código Solidity em `quadratic-agi` (`test_gate_path.py` e `verify_receipt.py`).
 - **M4 (Harness fork em Arbitrum Sepolia):**

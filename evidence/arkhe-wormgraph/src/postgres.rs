@@ -954,7 +954,7 @@ impl PgWormGraph {
     }
 
     /// Insere o envelope no PostgreSQL, gera o novo `MmrSnapshot` e submete sua raiz
-    /// para `WormGraphReceiptAnchor.sol`, persistindo o hash da transação EVM.
+    /// para `WormGraphCheckpointAnchor.sol`, persistindo o hash da transação EVM.
     #[cfg(feature = "evm-anchor")]
     pub async fn insert_envelope_and_anchor(
         &self,
@@ -999,7 +999,7 @@ impl PgWormGraph {
     }
 
     /// Drena checkpoints pendentes no PostgreSQL e ancora cada raiz monotônica
-    /// em `WormGraphReceiptAnchor.sol`, persistindo os hashes de transação EVM.
+    /// em `WormGraphCheckpointAnchor.sol`, persistindo os hashes de transação EVM.
     #[cfg(feature = "evm-anchor")]
     pub async fn flush_pending_evm_anchors(
         &self,
@@ -1046,7 +1046,7 @@ pub struct EvmAnchorFlushResult {
 }
 
 /// Worker assíncrono dedicado a drenar checkpoints `AKG-MMR-v2` do PostgreSQL
-/// para `WormGraphReceiptAnchor.sol` em lotes monotônicos.
+/// para `WormGraphCheckpointAnchor.sol` em lotes monotônicos.
 #[cfg(feature = "evm-anchor")]
 pub struct PgEvmAnchorFlusher {
     graph: PgWormGraph,

@@ -148,7 +148,10 @@ jobs:
           maturin build --release --manifest-path cognition/arkhe-metacognition-py/Cargo.toml --out /tmp/arkhe-wheels
           python3 -m pip install /tmp/arkhe-wheels/arkhe_metacognition_py-*.whl -e cognition/arkhe-runtime
 
-      - name: Test keyless OIDC Sigstore consolidator, policy checks, HEAD freshness, and Wave 1 blockers
+      - name: Compile-check arkhe_runtime Python modules
+        run: python3 -m compileall -q cognition/arkhe-runtime/arkhe_runtime
+
+      - name: Test signed Ed25519 consolidator, HEAD freshness, tamper/replay/TTL checks, and Wave 1 blockers
         run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
 
   sign-arkhe-chain-attestations:

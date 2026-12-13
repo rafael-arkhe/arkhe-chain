@@ -115,6 +115,7 @@ class LocalAuthorityAdapter:
 
         # Gera chave efêmera exclusiva por instância em memória (nunca persiste nem carrega produção).
         self._sk = Ed25519PrivateKey.generate()
+        self._forge_signature = bool(forge_signature)
         self._signer_sk = Ed25519PrivateKey.generate() if forge_signature else self._sk
         self._pinned_pubkey_hex = (
             self._sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex().lower()
@@ -491,13 +492,14 @@ class LocalAuthorityAdapter:
                 status="REJECTED_CATASTROPHIC_FORGETTING_RISK",
             )
 
-        # Atualiza linhagem local após aprovação MG-1..MG-7
-        self._cumulative_delta_norm = projected_cumulative
-        self._consumed_proposal_ids.add(pid)
-        if hash_before != hash_after:
-            self._superseded_hashes.add(hash_before)
-            self._approved_transitions.add((hash_before, hash_after))
-        self._active_model_hash = hash_after
+        # Atualiza linhagem local após aprovação MG-1..MG-7 (omite em modo de injeção de falha)
+        if not self._forge_signature and not self._expired:
+            self._cumulative_delta_norm = projected_cumulative
+            self._consumed_proposal_ids.add(pid)
+            if hash_before != hash_after:
+                self._superseded_hashes.add(hash_before)
+                self._approved_transitions.add((hash_before, hash_after))
+            self._active_model_hash = hash_after
 
         return self._build_lease(
             allowed=True,
