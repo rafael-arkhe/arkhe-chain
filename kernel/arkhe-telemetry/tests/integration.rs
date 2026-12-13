@@ -230,7 +230,9 @@ async fn axum_instrument_propagates_traceparent_and_preserves_privacy() {
                 .to_vec(),
         )
         .unwrap();
-        assert!(body.contains("axum_http_requests_total"));
+        assert!(body.contains("http_requests_total"));
+        assert!(body.contains("http_request_duration_seconds_bucket"));
+        assert!(body.contains("le=\"0.25\""));
         for secret in ["secret_token", "jwt-secret", "tenant-secret"] {
             assert!(!body.contains(secret), "metric leaked {secret}");
         }

@@ -303,7 +303,9 @@ impl SqliteSolanaSwapStore {
         })
     }
 
-    /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` para consolidar e truncar o arquivo WAL.
+    /// Execute `PRAGMA wal_checkpoint(TRUNCATE)` on the writer connection so
+    /// committed WAL frames are merged into the main database file and the
+    /// `-wal` file is truncated to zero bytes once all readers have closed.
     pub fn checkpoint_wal_truncate(&mut self) -> Result<(), String> {
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")

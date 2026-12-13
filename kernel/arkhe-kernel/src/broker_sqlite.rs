@@ -175,13 +175,6 @@ pub enum TransactionalResult {
 }
 
 impl SqliteDispatchJournal {
-    /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` para consolidar e truncar o arquivo WAL.
-    pub fn checkpoint_wal_truncate(&mut self) -> Result<(), String> {
-        self.connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(|e| format!("sqlite wal_checkpoint(TRUNCATE) failed: {e}"))
-    }
-
     /// Atomic only for effects written through this same SQLite transaction.
     /// The trusted callback MUST NOT perform network/filesystem/provider effects.
     /// On callback error/panic the local effect, nonce and reservation roll back.
@@ -244,6 +237,15 @@ impl SqliteDispatchJournal {
     /// refuses all dispatches until an operator explicitly disengages it.
     pub fn open_halted(path: &Path) -> Result<Self, String> {
         Self::open_with_kill_switch_mode(path, InitialKillSwitchMode::Halted)
+    }
+
+    /// Execute `PRAGMA wal_checkpoint(TRUNCATE)` on the writer connection so
+    /// committed WAL frames are merged into the main database file and the
+    /// `-wal` file is truncated to zero bytes once all readers have closed.
+    pub fn checkpoint_wal_truncate(&mut self) -> Result<(), String> {
+        self.connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format!("sqlite wal_checkpoint(TRUNCATE) failed: {e}"))
     }
 
     pub fn open_with_kill_switch_mode(

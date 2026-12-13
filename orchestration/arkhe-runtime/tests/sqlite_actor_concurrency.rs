@@ -753,44 +753,74 @@ async fn test_governed_gateway_concurrent_checkpoints_wal_readers_and_graceful_s
     server.abort();
 }
 
-fn assert_wal_truncated(db_path: &std::path::Path) {
-    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-    if wal_path.exists() {
-        let len = std::fs::metadata(&wal_path).expect("stat -wal file").len();
+fn wal_path_for(db_path: &std::path::Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn assert_wal_truncated(db_path: &std::path::Path, label: &str) {
+    let wal = wal_path_for(db_path);
+    if wal.exists() {
+        let len = std::fs::metadata(&wal)
+            .unwrap_or_else(|e| panic!("stat {label} wal {}: {e}", wal.display()))
+            .len();
         assert_eq!(
             len,
             0,
-            "expected WAL file {} to be truncated to 0 bytes, found {len} bytes",
-            wal_path.display()
+            "{label} WAL file {} should be truncated to 0 bytes after shutdown/drop, got {len}",
+            wal.display()
         );
     }
 }
 
-fn build_test_governed_state_and_activate_req(
+async fn spawn_router(
+    app: axum::Router,
+) -> (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    (format!("http://{addr}"), tx, server)
+}
+
+fn make_governed_state_and_bundle(
     db_path: &std::path::Path,
+    policy_id: &str,
 ) -> (Arc<GovernedGatewayState>, ActivatePolicyRequest) {
-    let store = SqliteActivationStore::open(db_path, 5_000).expect("open activation store");
-    let policy_signer = SigningKey::from_bytes(&[51; 32]);
+    let store = SqliteActivationStore::open(db_path, 5_000).expect("open governed sqlite");
+    let policy_signer = SigningKey::from_bytes(&[71; 32]);
     let mut policy_trust = TrustStore::new();
     policy_trust
-        .insert_signing("policy-wal-k1", &policy_signer)
+        .insert("policy-k1", policy_signer.verifying_key().to_bytes())
         .unwrap();
     let reviewer_trust = TrustStore::new();
-    let clock: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(|| 1_795_270_000);
+    let receipt_signer = SigningKey::from_bytes(&[72; 32]);
+    let checkpoint_signer = SigningKey::from_bytes(&[73; 32]);
+    let clock: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(|| 1_796_000_000i64);
     let effect: Arc<
         dyn Fn(&arkhe_core::work::WorkIntent, &[u8]) -> Result<Vec<u8>, String> + Send + Sync,
-    > = Arc::new(|_, input| Ok(input.to_vec()));
-
+    > = Arc::new(|_intent, _input| Ok(b"ok".to_vec()));
     let state = Arc::new(GovernedGatewayState::new(
         store,
         GOV_TOKEN,
-        "wal-actor",
+        "shutdown-actor",
         policy_trust,
         reviewer_trust,
-        "rcpt-wal-k1",
-        SigningKey::from_bytes(&[52; 32]),
-        "ckpt-wal-k1",
-        SigningKey::from_bytes(&[53; 32]),
+        "rcpt-k1",
+        receipt_signer,
+        "ckpt-k1",
+        checkpoint_signer,
         clock,
         effect,
     ));
@@ -813,13 +843,13 @@ fn build_test_governed_state_and_activate_req(
     };
     let bundle = sign_policy_bundle(
         PolicyPayload {
-            policy_id: "wal-policy".into(),
+            policy_id: policy_id.into(),
             statements: serde_json::to_value(&proposal).unwrap(),
         },
         1,
         1,
         "arkhe-founder",
-        "policy-wal-k1",
+        "policy-k1",
         1_795_132_800,
         1_797_724_800,
         &policy_signer,
@@ -832,213 +862,202 @@ fn build_test_governed_state_and_activate_req(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_solana_swap_shutdown_closes_readers_and_truncates_wal() {
-    let dir = TestTempDir::new("wal-trunc-swap");
-    let db_path = dir.file("swap-wal.sqlite");
-    let scenario = SwapScenario::new();
-    let state = scenario.make_state(&db_path, 64);
-    let app = swap_router(Arc::clone(&state));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+async fn graceful_shutdown_drains_writes_closes_readers_and_truncates_wal_for_both_gateways() {
+    let dir = TestTempDir::new("shutdown-wal-truncate");
 
-    let client = reqwest::Client::new();
-    let eval_resp = client
-        .post(format!("{base_url}/v1/solana/swap/evaluate"))
-        .header("authorization", format!("Bearer {SWAP_TOKEN}"))
-        .json(&scenario.build_request(10))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(eval_resp.status().as_u16(), 200);
-    let eval_body: Value = eval_resp.json().await.unwrap();
-    let receipt_id = eval_body["receiptId"]
-        .as_str()
-        .expect("receiptId")
-        .to_string();
-
-    // Populate the WAL reader pool with a cached read-only connection before shutdown.
-    let read_resp = client
-        .get(format!(
-            "{base_url}/v1/solana/swap/receipts/{receipt_id}/bundle"
-        ))
-        .header("authorization", format!("Bearer {SWAP_TOKEN}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(read_resp.status().as_u16(), 200);
-
-    // Shutdown must close reader pool connections BEFORE executing PRAGMA wal_checkpoint(TRUNCATE).
-    state.shutdown().await;
-    server.abort();
-    let _ = server.await;
-
-    assert_wal_truncated(&db_path);
-
-    // Reopen store and verify committed receipt survived WAL checkpointing.
-    let reopened = SqliteSolanaSwapStore::open(&db_path).expect("reopen swap store");
-    assert!(
-        reopened
-            .get_receipt_row(&receipt_id)
-            .expect("read receipt")
-            .is_some(),
-        "persisted swap receipt must be readable after WAL truncation"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_governed_gateway_shutdown_closes_readers_and_truncates_wal() {
-    let dir = TestTempDir::new("wal-trunc-gov");
-    let db_path = dir.file("gov-wal.sqlite");
-    let (state, activate_req) = build_test_governed_state_and_activate_req(&db_path);
-    let app = governed_router(Arc::clone(&state));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    // --- 1. GovernedGatewayState ---
+    let gov_db = dir.file("governed-shutdown.sqlite");
+    let (gov_state, activate_req) = make_governed_state_and_bundle(&gov_db, "shutdown-policy");
+    let (gov_url, gov_stop, gov_server) =
+        spawn_router(governed_router(Arc::clone(&gov_state))).await;
 
     let client = reqwest::Client::new();
     let act_resp = client
-        .post(format!("{base_url}/v1/policies/activate"))
+        .post(format!("{gov_url}/v1/policies/activate"))
         .header("authorization", format!("Bearer {GOV_TOKEN}"))
         .json(&activate_req)
         .send()
         .await
-        .unwrap();
+        .expect("activate policy");
     assert_eq!(act_resp.status().as_u16(), 200);
 
-    // Populate the ActivationReaderPool with a cached read-only connection before shutdown.
-    assert_eq!(state.pending_mirror_count().unwrap(), 0);
+    // Open pooled read-only SQLite connections before shutdown.
+    assert_eq!(gov_state.pending_mirror_count().unwrap(), 0);
+    assert!(!gov_state.is_review_approval_consumed("missing-id").unwrap());
 
-    // Shutdown must close reader pool connections BEFORE executing PRAGMA wal_checkpoint(TRUNCATE).
-    state.shutdown().await;
-    server.abort();
-    let _ = server.await;
+    let _ = gov_stop.send(());
+    let _ = gov_server.await;
 
-    assert_wal_truncated(&db_path);
+    // Graceful shutdown must close readers before checkpointing & truncating WAL,
+    // and must be idempotent when called more than once.
+    gov_state.shutdown().await;
+    gov_state.shutdown().await;
 
-    // Reopen store and verify active policy persisted cleanly.
-    let reopened = SqliteActivationStore::open(&db_path, 5_000).expect("reopen activation store");
+    // Reader pool must reject further queries after shutdown.
     assert!(
-        reopened
-            .load_active_bundle("wal-policy")
-            .expect("load active policy")
+        gov_state.pending_mirror_count().is_err(),
+        "governed reader pool must be closed after shutdown"
+    );
+    assert_wal_truncated(&gov_db, "governed");
+
+    // Reopen and verify all writes were durably persisted.
+    let reopened_gov = SqliteActivationStore::open(&gov_db, 5_000).expect("reopen governed db");
+    assert!(
+        reopened_gov
+            .load_active_bundle("shutdown-policy")
+            .expect("load active bundle")
             .is_some(),
-        "persisted policy must be readable after WAL truncation"
+        "activated policy must persist after governed shutdown"
+    );
+    drop(reopened_gov);
+
+    // --- 2. SolanaSwapGatewayState ---
+    let swap_db = dir.file("swap-shutdown.sqlite");
+    let scenario = SwapScenario::new();
+    let swap_state = scenario.make_state(&swap_db, 32);
+    let (swap_url, swap_stop, swap_server) =
+        spawn_router(swap_router(Arc::clone(&swap_state))).await;
+
+    // Enqueue 4 swap writes concurrently.
+    let mut write_tasks = Vec::new();
+    for seq in 1..=4u64 {
+        let c = client.clone();
+        let u = format!("{swap_url}/v1/solana/swap/evaluate");
+        let body = scenario.build_request(seq);
+        write_tasks.push(tokio::spawn(async move {
+            let r = c
+                .post(&u)
+                .header("authorization", format!("Bearer {SWAP_TOKEN}"))
+                .json(&body)
+                .send()
+                .await
+                .expect("swap evaluate");
+            assert_eq!(r.status().as_u16(), 200);
+        }));
+    }
+    for t in write_tasks {
+        t.await.unwrap();
+    }
+
+    // Open pooled read-only SQLite connections via read endpoint before shutdown.
+    let list_resp = client
+        .get(format!("{swap_url}/v1/solana/swap/receipts?limit=10"))
+        .header("authorization", format!("Bearer {SWAP_TOKEN}"))
+        .send()
+        .await
+        .expect("list receipts");
+    assert_eq!(list_resp.status().as_u16(), 200);
+
+    let _ = swap_stop.send(());
+    let _ = swap_server.await;
+
+    // Graceful shutdown must drain writes, close readers, truncate WAL, and be idempotent.
+    swap_state.shutdown().await;
+    swap_state.shutdown().await;
+
+    assert_wal_truncated(&swap_db, "solana-swap");
+
+    let reopened_swap = SqliteSolanaSwapStore::open(&swap_db).expect("reopen swap db");
+    let receipts = reopened_swap.list_receipts(20, 0).expect("list receipts");
+    assert_eq!(
+        receipts.len(),
+        4,
+        "all 4 swap receipts must persist after shutdown"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_gateway_states_drop_drains_and_truncates_wal_without_explicit_shutdown() {
-    let dir = TestTempDir::new("wal-drop");
-    let swap_db = dir.file("swap-drop.sqlite");
-    let gov_db = dir.file("gov-drop.sqlite");
+async fn drop_without_shutdown_flushes_writes_and_truncates_wal_for_both_gateways() {
+    let dir = TestTempDir::new("drop-safety");
 
-    // 1. SolanaSwapGatewayState dropped without calling shutdown().await
-    let receipt_id = {
-        let scenario = SwapScenario::new();
-        let state = scenario.make_state(&swap_db, 64);
-        let app = swap_router(Arc::clone(&state));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = format!("http://{addr}");
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = stop_rx.await;
-                })
-                .await;
-        });
-
-        let client = reqwest::Client::new();
-        let eval_resp = client
-            .post(format!("{base_url}/v1/solana/swap/evaluate"))
-            .header("authorization", format!("Bearer {SWAP_TOKEN}"))
-            .json(&scenario.build_request(20))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(eval_resp.status().as_u16(), 200);
-        let eval_body: Value = eval_resp.json().await.unwrap();
-        let id = eval_body["receiptId"]
-            .as_str()
-            .expect("receiptId")
-            .to_string();
-
-        // Touch reader pool so a read connection is cached.
-        let read_resp = client
-            .get(format!("{base_url}/v1/solana/swap/receipts/{id}/bundle"))
-            .header("authorization", format!("Bearer {SWAP_TOKEN}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(read_resp.status().as_u16(), 200);
-
-        drop(client);
-        let _ = stop_tx.send(());
-        let _ = server.await;
-        assert_eq!(
-            Arc::strong_count(&state),
-            1,
-            "state must be uniquely owned before Drop check"
-        );
-        drop(state);
-        id
-    };
-    assert_wal_truncated(&swap_db);
-    let reopened_swap = SqliteSolanaSwapStore::open(&swap_db).expect("reopen swap store");
-    assert!(reopened_swap
-        .get_receipt_row(&receipt_id)
-        .unwrap()
-        .is_some());
-
-    // 2. GovernedGatewayState dropped without calling shutdown().await
+    // --- 1. GovernedGatewayState dropped without calling shutdown().await ---
+    let gov_db = dir.file("governed-drop.sqlite");
     {
-        let (state, activate_req) = build_test_governed_state_and_activate_req(&gov_db);
-        let app = governed_router(Arc::clone(&state));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = format!("http://{addr}");
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = stop_rx.await;
-                })
-                .await;
-        });
-
         let client = reqwest::Client::new();
+        let (gov_state, activate_req) = make_governed_state_and_bundle(&gov_db, "drop-policy");
+        let (gov_url, gov_stop, gov_server) =
+            spawn_router(governed_router(Arc::clone(&gov_state))).await;
+
         let act_resp = client
-            .post(format!("{base_url}/v1/policies/activate"))
+            .post(format!("{gov_url}/v1/policies/activate"))
             .header("authorization", format!("Bearer {GOV_TOKEN}"))
             .json(&activate_req)
             .send()
             .await
-            .unwrap();
+            .expect("activate policy");
         assert_eq!(act_resp.status().as_u16(), 200);
-        assert_eq!(state.pending_mirror_count().unwrap(), 0);
+
+        // Open pooled readers so Drop must close readers before writer truncates WAL.
+        assert_eq!(gov_state.pending_mirror_count().unwrap(), 0);
 
         drop(client);
-        let _ = stop_tx.send(());
-        let _ = server.await;
-        assert_eq!(
-            Arc::strong_count(&state),
-            1,
-            "state must be uniquely owned before Drop check"
-        );
-        drop(state);
+        let _ = gov_stop.send(());
+        let _ = gov_server.await;
+        // Prove this is the sole remaining Arc and drop GovernedGatewayState directly
+        // without calling shutdown().await.
+        let owned = Arc::try_unwrap(gov_state)
+            .ok()
+            .expect("no lingering Arc refs to GovernedGatewayState");
+        drop(owned);
     }
-    assert_wal_truncated(&gov_db);
-    let reopened_gov = SqliteActivationStore::open(&gov_db, 5_000).expect("reopen gov store");
-    assert!(reopened_gov
-        .load_active_bundle("wal-policy")
-        .unwrap()
-        .is_some());
+
+    assert_wal_truncated(&gov_db, "governed-drop");
+    let reopened_gov = SqliteActivationStore::open(&gov_db, 5_000).expect("reopen governed db");
+    assert!(
+        reopened_gov
+            .load_active_bundle("drop-policy")
+            .expect("load active bundle")
+            .is_some(),
+        "activated policy must persist when GovernedGatewayState is dropped without shutdown().await"
+    );
+    drop(reopened_gov);
+
+    // --- 2. SolanaSwapGatewayState dropped without calling shutdown().await ---
+    let swap_db = dir.file("swap-drop.sqlite");
+    {
+        let client = reqwest::Client::new();
+        let scenario = SwapScenario::new();
+        let swap_state = scenario.make_state(&swap_db, 32);
+        let (swap_url, swap_stop, swap_server) =
+            spawn_router(swap_router(Arc::clone(&swap_state))).await;
+
+        for seq in 1..=3u64 {
+            let r = client
+                .post(format!("{swap_url}/v1/solana/swap/evaluate"))
+                .header("authorization", format!("Bearer {SWAP_TOKEN}"))
+                .json(&scenario.build_request(seq))
+                .send()
+                .await
+                .expect("swap evaluate");
+            assert_eq!(r.status().as_u16(), 200);
+        }
+
+        // Open pooled readers before Drop.
+        let list_resp = client
+            .get(format!("{swap_url}/v1/solana/swap/receipts?limit=10"))
+            .header("authorization", format!("Bearer {SWAP_TOKEN}"))
+            .send()
+            .await
+            .expect("list receipts");
+        assert_eq!(list_resp.status().as_u16(), 200);
+
+        drop(client);
+        let _ = swap_stop.send(());
+        let _ = swap_server.await;
+        // Prove this is the sole remaining Arc and drop SolanaSwapGatewayState directly
+        // without calling shutdown().await.
+        let owned = Arc::try_unwrap(swap_state)
+            .ok()
+            .expect("no lingering Arc refs to SolanaSwapGatewayState");
+        drop(owned);
+    }
+
+    assert_wal_truncated(&swap_db, "solana-swap-drop");
+    let reopened_swap = SqliteSolanaSwapStore::open(&swap_db).expect("reopen swap db");
+    let receipts = reopened_swap.list_receipts(20, 0).expect("list receipts");
+    assert_eq!(
+        receipts.len(),
+        3,
+        "all 3 swap receipts must persist when SolanaSwapGatewayState is dropped without shutdown().await"
+    );
 }

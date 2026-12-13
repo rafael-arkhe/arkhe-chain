@@ -11,7 +11,7 @@ use arkhe_ask::{
     events::AskCustodyConfig,
     pipeline::{AskResponse, StoredChunk},
     providers::EchoProvider,
-    router_with_custody,
+    router_with_async_custody,
 };
 use arkhe_core::Digest32;
 use arkhe_runtime::portable_wer::{TimestampProvider, WerSigner};
@@ -367,7 +367,7 @@ async fn end_to_end_batched_custody_receipts_ots_upgrade_and_offline_verificatio
     let now_secs = current_unix_secs();
     let (custody_cfg, tsa) = build_custody_config(now_secs);
     let store = Arc::new(InMemoryCustodyStore::new(Some(custody_cfg.policy_digest)));
-    let app = router_with_custody(
+    let app = router_with_async_custody(
         corpus(),
         Box::new(EchoProvider),
         None,
@@ -529,7 +529,7 @@ async fn supervised_batch_sealer_worker_seals_upgrades_and_drains_cleanly() {
     let now_secs = current_unix_secs();
     let (custody_cfg, tsa) = build_custody_config(now_secs);
     let store = Arc::new(InMemoryCustodyStore::new(Some(custody_cfg.policy_digest)));
-    let app = router_with_custody(
+    let app = router_with_async_custody(
         corpus(),
         Box::new(EchoProvider),
         None,

@@ -120,7 +120,7 @@ impl AllowlistedCapabilityExecutor {
             .map_err(|e| format!("failed to build webhook http client: {e}"))?;
         Ok(Self {
             config,
-            agi_gate: AgiGateBinding::from_env_strict(),
+            agi_gate: AgiGateBinding::embedded_wasm(),
             http_client,
         })
     }
@@ -136,29 +136,33 @@ impl AllowlistedCapabilityExecutor {
     }
 
     /// Rejects fail-closed when called without verified Lean 4 `AgiAuthorizationMetrics`.
-    /// Callers must pass verified metrics via `execute_with_agi_metrics`.
+    /// Callers must pass verified metrics via `execute_with_agi_metrics` or
+    /// `execute_with_agi_metrics_async`.
     pub fn execute_with_input(
         &self,
         _intent: &WorkIntent,
         _action_input: &[u8],
     ) -> Result<Vec<u8>, String> {
         Err(
-            "AGI formal gate blocked capability execution: missing verified AgiAuthorizationMetrics (use execute_with_agi_metrics)"
+            "FAIL_CLOSED: AGI formal gate blocked capability execution: missing verified AgiAuthorizationMetrics (use execute_with_agi_metrics)"
                 .into(),
         )
     }
 
-    /// Execute an allowlisted capability asynchronously using native `reqwest::Client`
-    /// without blocking any SQLite writer actor or spawning an isolated OS thread.
+    /// Execute an allowlisted capability asynchronously after the bound embedded WASM
+    /// `AGIKernel` gate approves the supplied metrics.
+    ///
+    /// Reuses the shared `reqwest::Client` connection pool and awaits outbound HTTP webhook
+    /// I/O directly on the Tokio runtime without spawning OS threads or blocking worker threads.
     pub async fn execute_with_agi_metrics_async(
         &self,
         intent: &WorkIntent,
         action_input: &[u8],
         metrics: &AgiAuthorizationMetrics,
     ) -> Result<Vec<u8>, String> {
-        self.agi_gate.check(metrics).map_err(|err| {
-            format!("FAIL_CLOSED: AGI formal gate blocked capability execution: {err}")
-        })?;
+        self.agi_gate
+            .check(metrics)
+            .map_err(|err| format!("FAIL_CLOSED: AGI formal gate blocked capability execution: {err}"))?;
         let target = self
             .config
             .target_for(&intent.intent_type)
@@ -189,9 +193,9 @@ impl AllowlistedCapabilityExecutor {
         }
     }
 
-    /// Execute an allowlisted capability only after the bound embedded WASM `AGIKernel` gate
-    /// approves the supplied fixed-point state, causal transition, contracting RSI step,
-    /// and any optional perturbation / RSI step-delta metrics.
+    /// Execute an allowlisted capability synchronously after the bound embedded WASM
+    /// `AGIKernel` gate approves the supplied fixed-point state, causal transition,
+    /// contracting RSI step, and any optional perturbation / RSI step-delta metrics.
     pub fn execute_with_agi_metrics(
         &self,
         intent: &WorkIntent,

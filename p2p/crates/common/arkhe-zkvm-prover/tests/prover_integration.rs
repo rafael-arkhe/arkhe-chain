@@ -1,0 +1,358 @@
+use arkhe_crypto::MlDsa65KeyPair;
+use arkhe_hyperspace_sdk::payment::{PaymentChannel, SETTLEMENT_DOMAIN as SDK_SETTLEMENT_DOMAIN};
+#[cfg(any(feature = "local-prover", feature = "bonsai"))]
+use arkhe_zkvm_prover::RISC0_GROTH16_SELECTOR;
+#[cfg(feature = "local-prover")]
+use arkhe_zkvm_prover::{
+    afir_claim_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
+    compute_vote_signing_digest, BftQuorumInput, GuestBftVote, GuestProvenanceRoute,
+    GuestQuorumCertificate, GuestValidatorSet, InferenceClaimInput,
+};
+use arkhe_zkvm_prover::{
+    guest_image_id, hash_blake3, EmbeddedZkvmProver, GuestRequest, ProverConfig, ProverError,
+    SettlementBatchInput, SettlementVoucher, DEFAULT_MAX_CONCURRENT_PROOFS, PINNED_GUEST_IMAGE_ID,
+    SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN,
+};
+#[cfg(feature = "local-prover")]
+use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
+#[cfg(feature = "local-prover")]
+use fips204::ml_dsa_65;
+#[cfg(feature = "local-prover")]
+use fips204::traits::{KeyGen, SerDes, Signer as MlDsaSigner};
+#[cfg(feature = "local-prover")]
+use std::collections::BTreeMap;
+
+fn build_sdk_settlement_batch() -> SettlementBatchInput {
+    let sender_kp = MlDsa65KeyPair::generate();
+    let chain_id = 31337u64;
+    let verifying_contract = [0x42u8; 20];
+
+    let mut channel = PaymentChannel::new_with_domain(
+        "agent_alice".into(),
+        sender_kp.public.clone(),
+        "worker_bob".into(),
+        1_000,
+        chain_id,
+        verifying_contract,
+    );
+
+    let s1 = channel.stream_payment(250, &sender_kp).unwrap();
+    let s2 = channel.stream_payment(350, &sender_kp).unwrap();
+
+    let to_voucher = |s: arkhe_hyperspace_sdk::payment::StreamingSettlement| SettlementVoucher {
+        chain_id: s.chain_id,
+        verifying_contract: s.verifying_contract,
+        channel_id: *s.channel_id.as_bytes(),
+        cumulative_amount: s.cumulative_amount,
+        nonce: s.nonce,
+        settlement_digest: *s.settlement_digest.as_bytes(),
+        signature: s.signature.sig_bytes,
+    };
+
+    let sender_pubkey = sender_kp.public.key_bytes.clone();
+    let expected_sender_pubkey_hash = hash_blake3(&sender_pubkey);
+
+    SettlementBatchInput {
+        chain_id,
+        verifying_contract,
+        channel_id: *channel.channel_id.as_bytes(),
+        sender_pubkey,
+        expected_sender_pubkey_hash,
+        max_deposit: channel.total_deposit,
+        vouchers: vec![to_voucher(s1), to_voucher(s2)],
+    }
+}
+
+#[cfg(feature = "local-prover")]
+fn build_bft_quorum_input() -> BftQuorumInput {
+    let chain_id = "arkhe-testnet-1".to_string();
+    let epoch = 1u64;
+    let byzantine_nodes = 1usize;
+
+    let mut signing_keys = BTreeMap::new();
+    let mut validators = BTreeMap::new();
+    for i in 1..=4u8 {
+        let voter_id = format!("validator-{i}");
+        let sk = SigningKey::from_bytes(&[i * 19; 32]);
+        validators.insert(voter_id.clone(), sk.verifying_key().to_bytes());
+        signing_keys.insert(voter_id, sk);
+    }
+
+    let validator_set_hash =
+        compute_validator_set_hash(&chain_id, epoch, byzantine_nodes, &validators).unwrap();
+    let validator_set = GuestValidatorSet {
+        chain_id: chain_id.clone(),
+        epoch,
+        byzantine_nodes,
+        validators,
+        validator_set_hash,
+    };
+
+    let proposal_id = hash_blake3(b"governance-proposal-zk-prover");
+    let round = 1u64;
+    let approve = true;
+
+    let mut votes = Vec::new();
+    for voter_id in ["validator-1", "validator-2", "validator-3"] {
+        let mut vote = GuestBftVote {
+            chain_id: chain_id.clone(),
+            epoch,
+            validator_set_hash,
+            voter_id: voter_id.to_string(),
+            proposal_id,
+            approve,
+            round,
+            signature: Vec::new(),
+        };
+        let digest = compute_vote_signing_digest(&vote).unwrap();
+        let sig = signing_keys[voter_id].sign(&digest);
+        vote.signature = sig.to_bytes().to_vec();
+        votes.push(vote);
+    }
+
+    let mut cert = GuestQuorumCertificate {
+        chain_id: chain_id.clone(),
+        epoch,
+        validator_set_hash,
+        proposal_id,
+        round,
+        approve,
+        votes,
+        certificate_hash: [0u8; 32],
+    };
+    cert.certificate_hash = compute_quorum_certificate_hash(&cert).unwrap();
+
+    BftQuorumInput {
+        evm_chain_id: 31337,
+        governance_contract: [0x11u8; 20],
+        expected_validator_set_hash: validator_set_hash,
+        expected_epoch: epoch,
+        validator_set,
+        certificate: cert,
+    }
+}
+
+#[cfg(feature = "local-prover")]
+fn build_inference_claim_input() -> InferenceClaimInput {
+    let (pk, sk) = ml_dsa_65::KG::try_keygen().expect("ML-DSA-65 keygen must succeed");
+    let chain_id = 31337u64;
+    let contract = [0x77u8; 20];
+    let root = hash_blake3(b"spice-inference-root-prover-test");
+    let cid_hash = hash_blake3(b"bafk2-llama3-weights");
+    let proof_digest = hash_blake3(b"afir-receipt-body");
+
+    let payload = afir_claim_payload(chain_id, &contract, &root, &cid_hash, &proof_digest);
+    let sig = sk.try_sign(&payload, &[]).unwrap().to_vec();
+
+    InferenceClaimInput {
+        chain_id,
+        verifying_contract: contract,
+        inference_root: root,
+        model_weights_cid_hash: cid_hash,
+        provenance_route: GuestProvenanceRoute::AfirDefault,
+        proof_digest,
+        measurement_digest: [0u8; 32],
+        prover_pubkey: pk.into_bytes().to_vec(),
+        signature_or_evidence: sig,
+    }
+}
+
+#[test]
+fn settlement_domain_matches_between_sdk_and_zkvm_guest() {
+    assert_eq!(
+        SDK_SETTLEMENT_DOMAIN, GUEST_SETTLEMENT_DOMAIN,
+        "SETTLEMENT_DOMAIN diverged between arkhe-hyperspace-sdk and arkhe-zkvm-guest"
+    );
+
+    let batch = build_sdk_settlement_batch();
+    let prover = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+    let abi = prover
+        .preflight(&GuestRequest::SettlementBatch(batch))
+        .expect("SDK-signed ML-DSA-65 vouchers must pass guest pre-flight verification");
+    assert_eq!(abi.len(), 192);
+}
+
+#[test]
+fn default_concurrency_semaphore_caps_at_one() {
+    let prover = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+    assert_eq!(
+        prover.config().max_concurrent_proofs,
+        DEFAULT_MAX_CONCURRENT_PROOFS
+    );
+    assert_eq!(prover.available_permits(), 1);
+    assert_eq!(guest_image_id(), PINNED_GUEST_IMAGE_ID);
+}
+
+#[tokio::test]
+async fn preflight_rejects_forged_voucher_before_proving() {
+    let mut batch = build_sdk_settlement_batch();
+    batch.vouchers[0].signature[0] ^= 0xff;
+    let prover = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+    let err = prover
+        .prove_settlement_batch(batch)
+        .await
+        .expect_err("forged voucher must fail pre-flight before invoking prover");
+    assert!(matches!(err, ProverError::PreflightFailed(_)));
+}
+
+#[cfg(feature = "local-prover")]
+#[tokio::test]
+async fn pinned_image_id_matches_and_zkvm_executes_all_three_request_variants() {
+    let computed = guest_image_id();
+    assert_eq!(
+        computed,
+        PINNED_GUEST_IMAGE_ID,
+        "compiled P2P zkVM guest ELF image_id {} diverged from PINNED_GUEST_IMAGE_ID",
+        hex::encode(computed)
+    );
+
+    let prover = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+
+    // 1. SettlementBatch (signed via arkhe-hyperspace-sdk)
+    let settlement_abi = prover
+        .execute_in_zkvm(GuestRequest::SettlementBatch(build_sdk_settlement_batch()))
+        .await
+        .expect("SettlementBatch guest execution in RISC Zero zkVM must succeed");
+    assert_eq!(settlement_abi.len(), 192);
+
+    // 2. BftQuorum (Ed25519 >2/3 quorum)
+    let bft_abi = prover
+        .execute_in_zkvm(GuestRequest::BftQuorum(build_bft_quorum_input()))
+        .await
+        .expect("BftQuorum guest execution in RISC Zero zkVM must succeed");
+    assert_eq!(bft_abi.len(), 320);
+
+    // 3. InferenceClaim (ML-DSA-65 AFiR)
+    let inference_abi = prover
+        .execute_in_zkvm(GuestRequest::InferenceClaim(build_inference_claim_input()))
+        .await
+        .expect("InferenceClaim guest execution in RISC Zero zkVM must succeed");
+    assert_eq!(inference_abi.len(), 256);
+
+    // 4. Verify RISC Zero 3.1.0 selector and ReceiptClaim::ok digest match ArkheZkVerifier.sol
+    let params_digest = risc0_zkvm::sha::Digestible::digest(
+        &risc0_zkvm::Groth16ReceiptVerifierParameters::default(),
+    );
+    assert_eq!(&params_digest.as_bytes()[..4], &RISC0_GROTH16_SELECTOR);
+
+    let golden_journal = b"arkhe-p2p-golden-risc0-journal-v1".to_vec();
+    let claim = risc0_zkvm::ReceiptClaim::ok(
+        risc0_zkvm::Digest::from_bytes(computed),
+        golden_journal.clone(),
+    );
+    let claim_digest = risc0_zkvm::sha::Digestible::digest(&claim);
+    println!("GOLDEN_IMAGE_ID=0x{}", hex::encode(computed));
+    println!(
+        "GOLDEN_JOURNAL_SHA256=0x{}",
+        hex::encode(arkhe_zkvm_prover::sha256_bytes(&golden_journal))
+    );
+    println!(
+        "GOLDEN_CLAIM_DIGEST=0x{}",
+        hex::encode(claim_digest.as_bytes())
+    );
+}
+
+#[cfg(feature = "bonsai")]
+#[tokio::test]
+async fn bonsai_http_backend_completes_proving_flow() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let batch = build_sdk_settlement_batch();
+    let prover_preflight = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+    let expected_journal = prover_preflight
+        .preflight(&GuestRequest::SettlementBatch(batch.clone()))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let journal_for_server = expected_journal.clone();
+    let base_for_server = base_url.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..7 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or_default();
+
+            let (status, body) = if first_line.starts_with("GET /images/upload/") {
+                ("204 No Content", String::new())
+            } else if first_line.starts_with("GET /inputs/upload") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "url": format!("{base_for_server}/put-input"),
+                        "uuid": "inp-1"
+                    })
+                    .to_string(),
+                )
+            } else if first_line.starts_with("PUT /put-input") {
+                ("200 OK", String::new())
+            } else if first_line.starts_with("POST /sessions/create") {
+                (
+                    "200 OK",
+                    serde_json::json!({ "uuid": "sess-1" }).to_string(),
+                )
+            } else if first_line.starts_with("GET /sessions/status/sess-1") {
+                (
+                    "200 OK",
+                    serde_json::json!({ "status": "SUCCEEDED" }).to_string(),
+                )
+            } else if first_line.starts_with("POST /snark/create") {
+                (
+                    "200 OK",
+                    serde_json::json!({ "uuid": "snark-1" }).to_string(),
+                )
+            } else if first_line.starts_with("GET /snark/status/snark-1") {
+                let word = vec![1u8; 32];
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "status": "SUCCEEDED",
+                        "output": {
+                            "snark": {
+                                "a": [word, word],
+                                "b": [[word, word], [word, word]],
+                                "c": [word, word]
+                            },
+                            "journal": journal_for_server
+                        }
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("404 Not Found", String::new())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let mut cfg = ProverConfig::bonsai(&base_url, "test-api-key");
+    if let arkhe_zkvm_prover::ProverBackend::Bonsai {
+        ref mut poll_interval_ms,
+        ..
+    } = cfg.backend
+    {
+        *poll_interval_ms = 10;
+    }
+    let prover = EmbeddedZkvmProver::new(cfg).unwrap();
+    let proof = prover
+        .prove_settlement_batch(batch)
+        .await
+        .expect("Bonsai mock HTTP flow must succeed");
+
+    server.await.unwrap();
+
+    assert_eq!(proof.public_values, expected_journal);
+    assert_eq!(proof.raw_seal.len(), 256);
+    assert_eq!(proof.proof_bytes.len(), 260);
+    assert_eq!(&proof.proof_bytes[..4], &RISC0_GROTH16_SELECTOR);
+}

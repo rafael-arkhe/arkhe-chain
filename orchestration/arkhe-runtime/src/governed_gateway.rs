@@ -252,12 +252,9 @@ fn wrap_sync_effect(effect: Arc<EffectFn>) -> Arc<AsyncEffectFn> {
     })
 }
 
-#[derive(Debug)]
-enum ActorCallError<E> {
-    Overloaded,
-    Closed,
-    Inner(E),
-}
+use crate::sqlite_actor::{
+    SqliteReaderPool, SqliteWriterActor, WriterActorError as ActorCallError,
+};
 
 struct FinalizedExecutionPayload {
     outcome: GovernedOutcome,
@@ -451,24 +448,20 @@ fn build_finalized_payload(
 }
 
 struct GovernedWriterHandle {
-    tx: RwLock<Option<tokio::sync::mpsc::Sender<GovernedWriterCmd>>>,
-    join_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    actor: SqliteWriterActor<GovernedWriterCmd>,
 }
 
 impl GovernedWriterHandle {
     fn spawn(
-        mut store: SqliteActivationStore,
+        store: SqliteActivationStore,
         mmr_snapshot: Arc<RwLock<MmrLog>>,
         queue_capacity: usize,
     ) -> Self {
-        let cap = queue_capacity.max(1);
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<GovernedWriterCmd>(cap);
-        let handle =
-            std::thread::Builder::new()
-                .name("arkhe-governed-writer".to_string())
-                .spawn(move || {
-                    while let Some(cmd) = rx.blocking_recv() {
-                        match cmd {
+        let actor = SqliteWriterActor::spawn(
+            "arkhe-governed-writer",
+            queue_capacity,
+            store,
+            move |store, cmd| match cmd {
                             GovernedWriterCmd::ActivateBundle {
                                 bundle,
                                 candidate_bytes,
@@ -533,7 +526,7 @@ impl GovernedWriterHandle {
                                         )
                                         .map_err(|_| GovernedStageError::MmrCheckpoint)?;
                                     let _ = enqueue_receipt_and_checkpoint_for_mirror(
-                                        &mut store,
+                                        store,
                                         &receipt,
                                         &checkpoint,
                                         now,
@@ -560,7 +553,7 @@ impl GovernedWriterHandle {
                                     let mut mmr =
                                         mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
                                     let prepared = prepare_governed_execution_with_review(
-                                        &mut store,
+                                        store,
                                         &mut mmr,
                                         &policy_id,
                                         &intent,
@@ -576,7 +569,7 @@ impl GovernedWriterHandle {
                                     match prepared {
                                         GovernedPreparationOutcome::EarlyOutcome(outcome) => {
                                             let payload = build_finalized_payload(
-                                                &mut store,
+                                                store,
                                                 &mmr,
                                                 outcome,
                                                 now,
@@ -614,7 +607,7 @@ impl GovernedWriterHandle {
                                     )
                                     .map_err(GovernedStageError::Storage)?;
                                     build_finalized_payload(
-                                        &mut store,
+                                        store,
                                         &mmr,
                                         outcome,
                                         now,
@@ -842,99 +835,36 @@ impl GovernedWriterHandle {
                             GovernedWriterCmd::RecordMirrorError { seq, err, reply } => {
                                 let _ = reply.send(store.record_mirror_envelope_error(seq, &err));
                             }
-                        }
-                    }
-                    if let Err(err) = store.checkpoint_wal_truncate() {
-                        tracing::warn!(
-                            error = %err,
-                            "governed activation store WAL checkpoint on shutdown failed"
-                        );
-                    }
-                })
-                .expect("spawn arkhe-governed-writer OS thread");
-        Self {
-            tx: RwLock::new(Some(tx)),
-            join_handle: std::sync::Mutex::new(Some(handle)),
-        }
+                        },
+            |store| {
+                let _ = store.checkpoint_wal_truncate();
+            },
+        );
+        Self { actor }
     }
 
     async fn call<T, E, F>(&self, make_cmd: F) -> Result<T, ActorCallError<E>>
     where
         F: FnOnce(tokio::sync::oneshot::Sender<Result<T, E>>) -> GovernedWriterCmd,
     {
-        let sender = {
-            let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
-            guard.clone().ok_or(ActorCallError::Closed)?
-        };
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        match sender.try_send(make_cmd(reply_tx)) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                return Err(ActorCallError::Overloaded);
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                return Err(ActorCallError::Closed);
-            }
-        }
-        match reply_rx.await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => Err(ActorCallError::Inner(err)),
-            Err(_) => Err(ActorCallError::Closed),
-        }
+        self.actor.call(make_cmd).await
     }
 
     async fn shutdown(&self) {
-        {
-            let mut guard = self.tx.write().unwrap_or_else(|e| e.into_inner());
-            guard.take();
-        }
-        let handle = {
-            let mut guard = self.join_handle.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        if let Some(h) = handle {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = h.join();
-            })
-            .await;
-        }
-    }
-}
-
-impl Drop for GovernedWriterHandle {
-    fn drop(&mut self) {
-        {
-            let mut guard = self.tx.write().unwrap_or_else(|e| e.into_inner());
-            guard.take();
-        }
-        let handle = {
-            let mut guard = self.join_handle.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        if let Some(h) = handle {
-            if h.thread().id() != std::thread::current().id() {
-                let _ = h.join();
-            }
-        }
+        self.actor.shutdown().await;
     }
 }
 
 struct ActivationReaderPool {
-    db_path: PathBuf,
-    max_readers: usize,
-    permits: Arc<tokio::sync::Semaphore>,
-    conns: Arc<tokio::sync::Mutex<Vec<SqliteActivationStore>>>,
+    pool: SqliteReaderPool<SqliteActivationStore>,
 }
 
 impl ActivationReaderPool {
     fn new(db_path: PathBuf, max_readers: usize) -> Self {
-        let size = max_readers.max(1);
-        Self {
-            db_path,
-            max_readers: size,
-            permits: Arc::new(tokio::sync::Semaphore::new(size)),
-            conns: Arc::new(tokio::sync::Mutex::new(Vec::with_capacity(size))),
-        }
+        let pool = SqliteReaderPool::new(max_readers, false, move || {
+            SqliteActivationStore::open_read_only(&db_path, ACTIVATION_READER_BUSY_TIMEOUT_MS)
+        });
+        Self { pool }
     }
 
     async fn with_reader<T, F>(&self, f: F) -> Result<T, String>
@@ -942,64 +872,18 @@ impl ActivationReaderPool {
         T: Send + 'static,
         F: FnOnce(&SqliteActivationStore) -> Result<T, String> + Send + 'static,
     {
-        let _permit = self
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "activation reader pool closed".to_string())?;
-        let existing = {
-            let mut guard = self.conns.lock().await;
-            guard.pop()
-        };
-        let db_path = self.db_path.clone();
-        let (conn, res) = tokio::task::spawn_blocking(move || {
-            let conn = match existing {
-                Some(c) => c,
-                None => match SqliteActivationStore::open_read_only(
-                    &db_path,
-                    ACTIVATION_READER_BUSY_TIMEOUT_MS,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => return (None, Err(e)),
-                },
-            };
-            let res = f(&conn);
-            (Some(conn), res)
-        })
-        .await
-        .map_err(|e| format!("activation reader task failed: {e}"))?;
-        if let Some(conn) = conn {
-            if !self.permits.is_closed() {
-                let mut guard = self.conns.lock().await;
-                guard.push(conn);
-            }
-        }
-        res
+        self.pool.read(f).await
     }
 
     fn with_reader_sync<T, F>(&self, f: F) -> Result<T, String>
     where
         F: FnOnce(&SqliteActivationStore) -> Result<T, String>,
     {
-        if self.permits.is_closed() {
-            return Err("activation reader pool closed".to_string());
-        }
-        let conn = SqliteActivationStore::open_read_only(
-            &self.db_path,
-            ACTIVATION_READER_BUSY_TIMEOUT_MS,
-        )?;
-        f(&conn)
+        self.pool.read_sync(f)
     }
 
     async fn close(&self) {
-        let _permits = self.permits.acquire_many(self.max_readers as u32).await;
-        self.permits.close();
-        let drained: Vec<_> = {
-            let mut guard = self.conns.lock().await;
-            std::mem::take(&mut *guard)
-        };
-        drop(drained);
+        self.pool.close().await;
     }
 }
 
@@ -1060,20 +944,17 @@ enum DispatchBrokerCmd {
 
 #[cfg(feature = "sqlite-dispatch")]
 struct DispatchBrokerHandle {
-    tx: RwLock<Option<tokio::sync::mpsc::Sender<DispatchBrokerCmd>>>,
-    join_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    actor: SqliteWriterActor<DispatchBrokerCmd>,
 }
 
 #[cfg(feature = "sqlite-dispatch")]
 impl DispatchBrokerHandle {
-    fn spawn(mut broker: MountedCapabilityBroker, queue_capacity: usize) -> Self {
-        let cap = queue_capacity.max(1);
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<DispatchBrokerCmd>(cap);
-        let handle = std::thread::Builder::new()
-            .name("arkhe-dispatch-broker-writer".to_string())
-            .spawn(move || {
-                while let Some(cmd) = rx.blocking_recv() {
-                    match cmd {
+    fn spawn(broker: MountedCapabilityBroker, queue_capacity: usize) -> Self {
+        let actor = SqliteWriterActor::spawn(
+            "arkhe-dispatch-broker-writer",
+            queue_capacity,
+            broker,
+            |broker, cmd| match cmd {
                         DispatchBrokerCmd::CheckGlobalKillSwitch { reply } => {
                             let _ = reply.send(broker.check_global_kill_switch());
                         }
@@ -1153,100 +1034,34 @@ impl DispatchBrokerHandle {
                                 reconciled_at,
                             ));
                         }
-                    }
-                }
-                if let Err(err) = broker.journal_mut().checkpoint_wal_truncate() {
-                    tracing::warn!(
-                        error = %err,
-                        "dispatch broker WAL checkpoint on shutdown failed"
-                    );
-                }
-            })
-            .expect("spawn arkhe-dispatch-broker-writer OS thread");
-        Self {
-            tx: RwLock::new(Some(tx)),
-            join_handle: std::sync::Mutex::new(Some(handle)),
-        }
+                    },
+            |broker| {
+                let _ = broker.journal_mut().checkpoint_wal_truncate();
+            },
+        );
+        Self { actor }
     }
 
     async fn call<T, F>(&self, make_cmd: F) -> Result<T, ActorCallError<String>>
     where
         F: FnOnce(tokio::sync::oneshot::Sender<Result<T, String>>) -> DispatchBrokerCmd,
     {
-        let sender = {
-            let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
-            guard.clone().ok_or(ActorCallError::Closed)?
-        };
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        match sender.try_send(make_cmd(reply_tx)) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                return Err(ActorCallError::Overloaded);
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                return Err(ActorCallError::Closed);
-            }
-        }
-        match reply_rx.await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => Err(ActorCallError::Inner(err)),
-            Err(_) => Err(ActorCallError::Closed),
-        }
+        self.actor.call(make_cmd).await
     }
 
     fn call_blocking<T, F>(&self, make_cmd: F) -> Result<T, String>
     where
         F: FnOnce(std::sync::mpsc::SyncSender<Result<T, String>>) -> DispatchBrokerCmd,
     {
-        let sender = {
-            let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
-            guard
-                .clone()
-                .ok_or_else(|| "dispatch broker actor shut down".to_string())?
-        };
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        sender
-            .try_send(make_cmd(reply_tx))
-            .map_err(|e| format!("dispatch broker send failed: {e}"))?;
-        reply_rx
-            .recv()
-            .map_err(|_| "dispatch broker actor shut down".to_string())?
+        self.actor.call_blocking(make_cmd).map_err(|err| match err {
+            ActorCallError::Overloaded => "dispatch broker queue overloaded".to_string(),
+            ActorCallError::Closed => "dispatch broker actor shut down".to_string(),
+            ActorCallError::Inner(msg) => msg,
+        })
     }
 
     async fn shutdown(&self) {
-        {
-            let mut guard = self.tx.write().unwrap_or_else(|e| e.into_inner());
-            guard.take();
-        }
-        let handle = {
-            let mut guard = self.join_handle.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        if let Some(h) = handle {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = h.join();
-            })
-            .await;
-        }
-    }
-}
-
-#[cfg(feature = "sqlite-dispatch")]
-impl Drop for DispatchBrokerHandle {
-    fn drop(&mut self) {
-        {
-            let mut guard = self.tx.write().unwrap_or_else(|e| e.into_inner());
-            guard.take();
-        }
-        let handle = {
-            let mut guard = self.join_handle.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        if let Some(h) = handle {
-            if h.thread().id() != std::thread::current().id() {
-                let _ = h.join();
-            }
-        }
+        self.actor.shutdown().await;
     }
 }
 
@@ -1265,6 +1080,7 @@ pub struct MmrCounts {
 
 /// Shared state for the governed HTTP gateway.
 pub struct GovernedGatewayState {
+    // Drop readers before writer so WAL read marks are released prior to truncation.
     readers: ActivationReaderPool,
     writer: GovernedWriterHandle,
     mmr_snapshot: Arc<RwLock<MmrLog>>,
@@ -1348,8 +1164,8 @@ impl GovernedGatewayState {
         let readers = ActivationReaderPool::new(db_path, DEFAULT_READER_POOL_SIZE);
         let async_effect = wrap_sync_effect(Arc::clone(&effect));
         Self {
-            writer,
             readers,
+            writer,
             mmr_snapshot,
             token,
             actor,
@@ -1381,8 +1197,8 @@ impl GovernedGatewayState {
         self
     }
 
-    /// Fecha leitores WAL em cache, drena escritas SQLite pendentes,
-    /// executa `PRAGMA wal_checkpoint(TRUNCATE)` e aguarda as threads de escrita encerrarem.
+    /// Gracefully close pooled read-only connections, drain in-flight SQLite writes,
+    /// truncate WAL files, and join the dedicated OS writer threads.
     pub async fn shutdown(&self) {
         self.readers.close().await;
         self.writer.shutdown().await;
@@ -1621,13 +1437,31 @@ pub async fn replay_pending_mirrors(
 
 /// Spawn a background worker that periodically replays any failed `PgWormGraph`
 /// mirror writes retained in local SQLite WAL without re-executing external effects.
-pub fn spawn_mirror_replay_worker(state: Arc<GovernedGatewayState>) -> tokio::task::JoinHandle<()> {
+///
+/// Observes `shutdown_rx` cooperatively: any active replay pass finishes before
+/// the worker exits.
+pub fn spawn_mirror_replay_worker(
+    state: Arc<GovernedGatewayState>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
-            let _ = replay_pending_mirrors(&state).await;
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let _ = replay_pending_mirrors(&state).await;
+                }
+            }
         }
     })
 }

@@ -479,24 +479,21 @@ impl std::fmt::Display for WriterDispatchError {
 }
 
 struct SolanaSwapWriterHandle {
-    tx: RwLock<Option<tokio::sync::mpsc::Sender<SolanaSwapWriterCmd>>>,
-    join_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    actor: crate::sqlite_actor::SqliteWriterActor<SolanaSwapWriterCmd>,
 }
 
 impl SolanaSwapWriterHandle {
     fn spawn(
-        mut store: SqliteSolanaSwapStore,
+        store: SqliteSolanaSwapStore,
         mmr_snapshot: Arc<RwLock<SolanaSwapMmrSnapshot>>,
         mmr_leaf_count_tx: tokio::sync::watch::Sender<u64>,
         queue_capacity: usize,
     ) -> Self {
-        let cap = queue_capacity.max(1);
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<SolanaSwapWriterCmd>(cap);
-        let handle = std::thread::Builder::new()
-            .name("arkhe-solana-swap-writer".to_string())
-            .spawn(move || {
-                while let Some(cmd) = rx.blocking_recv() {
-                    match cmd {
+        let actor = crate::sqlite_actor::SqliteWriterActor::spawn(
+            "arkhe-solana-swap-writer",
+            queue_capacity,
+            store,
+            move |store, cmd| match cmd {
                         SolanaSwapWriterCmd::Consume0xResponseOnce {
                             response_sig_digest,
                             key_id,
@@ -637,117 +634,41 @@ impl SolanaSwapWriterHandle {
                             );
                             let _ = reply.send(res);
                         }
-                    }
-                }
-                if let Err(err) = store.checkpoint_wal_truncate() {
-                    tracing::warn!(
-                        error = %err,
-                        "solana swap store WAL checkpoint on shutdown failed"
-                    );
-                }
-            })
-            .expect("spawn arkhe-solana-swap-writer thread");
+                    },
+            |store| {
+                let _ = store.checkpoint_wal_truncate();
+            },
+        );
 
-        Self {
-            tx: RwLock::new(Some(tx)),
-            join_handle: std::sync::Mutex::new(Some(handle)),
-        }
+        Self { actor }
     }
 
     async fn call<T>(
         &self,
         build: impl FnOnce(tokio::sync::oneshot::Sender<Result<T, String>>) -> SolanaSwapWriterCmd,
     ) -> Result<T, WriterDispatchError> {
-        let sender = {
-            let guard = self.tx.read().map_err(|_| WriterDispatchError::Closed)?;
-            guard.clone().ok_or(WriterDispatchError::Closed)?
-        };
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let cmd = build(reply_tx);
-        match sender.try_send(cmd) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                return Err(WriterDispatchError::Overloaded);
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                return Err(WriterDispatchError::Closed);
-            }
-        }
-        match reply_rx.await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => Err(WriterDispatchError::Store(err)),
-            Err(_) => Err(WriterDispatchError::Closed),
-        }
+        self.actor.call(build).await.map_err(|err| match err {
+            crate::sqlite_actor::WriterActorError::Overloaded => WriterDispatchError::Overloaded,
+            crate::sqlite_actor::WriterActorError::Closed => WriterDispatchError::Closed,
+            crate::sqlite_actor::WriterActorError::Inner(msg) => WriterDispatchError::Store(msg),
+        })
     }
 
     async fn shutdown(&self) {
-        match self.tx.write() {
-            Ok(mut guard) => {
-                guard.take();
-            }
-            Err(poisoned) => {
-                poisoned.into_inner().take();
-            }
-        }
-        let handle = self
-            .join_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(handle) = handle {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = handle.join();
-            })
-            .await;
-        }
-    }
-}
-
-impl Drop for SolanaSwapWriterHandle {
-    fn drop(&mut self) {
-        match self.tx.write() {
-            Ok(mut guard) => {
-                guard.take();
-            }
-            Err(poisoned) => {
-                poisoned.into_inner().take();
-            }
-        }
-        let handle = self
-            .join_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(handle) = handle {
-            if handle.thread().id() != std::thread::current().id() {
-                let _ = handle.join();
-            }
-        }
+        self.actor.shutdown().await;
     }
 }
 
 struct SolanaSwapReaderPool {
-    db_path: PathBuf,
-    pool_size: usize,
-    semaphore: Arc<tokio::sync::Semaphore>,
-    conns: Arc<tokio::sync::Mutex<Vec<SqliteSolanaSwapStore>>>,
+    pool: crate::sqlite_actor::SqliteReaderPool<SqliteSolanaSwapStore>,
 }
 
 impl SolanaSwapReaderPool {
     fn new(db_path: PathBuf, pool_size: usize) -> Self {
-        let size = pool_size.max(1);
-        let mut conns = Vec::with_capacity(size);
-        for _ in 0..size {
-            if let Ok(conn) = SqliteSolanaSwapStore::open_read_only(&db_path) {
-                conns.push(conn);
-            }
-        }
-        Self {
-            db_path,
-            pool_size: size,
-            semaphore: Arc::new(tokio::sync::Semaphore::new(size)),
-            conns: Arc::new(tokio::sync::Mutex::new(conns)),
-        }
+        let pool = crate::sqlite_actor::SqliteReaderPool::new(pool_size, true, move || {
+            SqliteSolanaSwapStore::open_read_only(&db_path)
+        });
+        Self { pool }
     }
 
     async fn read<T, F>(&self, f: F) -> Result<T, String>
@@ -755,52 +676,16 @@ impl SolanaSwapReaderPool {
         T: Send + 'static,
         F: FnOnce(&SqliteSolanaSwapStore) -> Result<T, String> + Send + 'static,
     {
-        let _permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| format!("reader pool closed: {e}"))?;
-        let conn = {
-            let mut guard = self.conns.lock().await;
-            guard.pop()
-        };
-        let db_path = self.db_path.clone();
-        let (conn, result) = tokio::task::spawn_blocking(move || {
-            let conn = match conn {
-                Some(c) => c,
-                None => match SqliteSolanaSwapStore::open_read_only(&db_path) {
-                    Ok(c) => c,
-                    Err(e) => return (None, Err(e)),
-                },
-            };
-            let res = f(&conn);
-            (Some(conn), res)
-        })
-        .await
-        .map_err(|e| format!("reader blocking task panicked: {e}"))?;
-
-        if let Some(conn) = conn {
-            if !self.semaphore.is_closed() {
-                let mut guard = self.conns.lock().await;
-                guard.push(conn);
-            }
-        }
-        result
+        self.pool.read(f).await
     }
 
     async fn close(&self) {
-        let _permits = self.semaphore.acquire_many(self.pool_size as u32).await;
-        self.semaphore.close();
-        let drained: Vec<_> = {
-            let mut guard = self.conns.lock().await;
-            std::mem::take(&mut *guard)
-        };
-        drop(drained);
+        self.pool.close().await;
     }
 }
 
 pub struct SolanaSwapGatewayState {
+    // Drop readers before writer so WAL read marks are released prior to truncation.
     readers: SolanaSwapReaderPool,
     writer: SolanaSwapWriterHandle,
     mmr_snapshot: Arc<RwLock<SolanaSwapMmrSnapshot>>,
@@ -888,8 +773,8 @@ impl SolanaSwapGatewayState {
         let readers = SolanaSwapReaderPool::new(db_path, DEFAULT_READER_POOL_SIZE);
 
         Self {
-            writer,
             readers,
+            writer,
             mmr_snapshot,
             mmr_leaf_count_rx,
             token: token.into(),
@@ -913,8 +798,8 @@ impl SolanaSwapGatewayState {
         }
     }
 
-    /// Fecha leitores WAL em cache, drena comandos pendentes no escritor SQLite,
-    /// executa `PRAGMA wal_checkpoint(TRUNCATE)` e aguarda a thread do escritor encerrar.
+    /// Gracefully closes pooled read-only connections, drains queued SQLite writer
+    /// commands, truncates the WAL file, and joins the writer OS thread.
     pub async fn shutdown(&self) {
         self.readers.close().await;
         self.writer.shutdown().await;
