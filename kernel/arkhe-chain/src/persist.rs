@@ -186,32 +186,25 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
     }
     let mut rd = Rd { buf: bytes, i: 0 };
     let magic = rd.take(8)?;
-    let (citations, rounds, mut sync_trailer, mut commit_trailer, attestation_trailer, _eth_proofs) =
-        if magic == MAGIC_V12 {
-            (true, true, false, false, true, true)
-        } else if magic == MAGIC_V11 {
-            (true, true, false, false, true, false)
-        } else if magic == MAGIC_V10 {
-            (true, true, true, true, false, false)
-        } else if magic == MAGIC_V9 {
-            (true, true, false, true, false, false)
-        } else if magic == MAGIC_V8 {
-            (true, true, true, false, false, false)
-        } else if magic == MAGIC_V7 {
-            (true, true, false, false, false, false)
-        } else if magic == MAGIC_V6 {
-            (true, false, false, false, false, false)
-        } else if magic == MAGIC_V5 {
-            (false, false, false, false, false, false)
-        } else {
+    let (
+        citations,
+        rounds,
+        mut sync_trailer,
+        mut commit_trailer,
+        attestation_trailer,
+        eth_proofs,
+        v11_flags_inline,
+    ) = if magic == MAGIC_V12 {
+        let flags = rd.take(1)?[0];
+        if flags & !0b111 != 0 {
             return Err(ChainError::Snapshot);
         }
         (
             true,
             true,
-            (flags & 0x01) != 0,
-            (flags & 0x02) != 0,
-            (flags & 0x04) != 0,
+            (flags & 1) != 0,
+            (flags & 2) != 0,
+            (flags & 4) != 0,
             true,
             false,
         )

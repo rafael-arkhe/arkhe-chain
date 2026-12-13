@@ -9,12 +9,12 @@ use crate::events::{AskCustodyConfig, ProofJournal, VerifiedEvent};
 use crate::pipeline::CitationProof;
 use arkhe_core::{evidence::EvidenceEnvelope, Digest32};
 use arkhe_verify_core::{
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep},
+    mmr::{verify_inclusion_proof, InclusionProof, Mmr, ProofStep, AKG_MMR_V2_PROFILE_ID},
     ots::{build_ots_proof, upgrade_ots_proof, verify_ots_proof},
 };
 use arkhe_wormgraph::{
     anchor::{CheckpointTrust, SignedCheckpoint},
-    regenerate::{rebuild, CheckpointBinding},
+    regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -98,15 +98,18 @@ impl CustodyBundle {
             .verify(&self.checkpoint.binding(), trust)
             .map_err(|e| format!("checkpoint verification failed: {}", e.0))?;
 
-        let included = verify_proof_at(
-            &envelope.record_hash.0,
-            self.leaf_count,
-            self.leaf_index,
-            &self.mmr_inclusion_steps,
-            &self.checkpoint.root,
-        )
-        .map_err(|e| format!("MMR inclusion proof verification failed: {e}"))?;
-        if !included {
+        let proof = InclusionProof {
+            profile: AKG_MMR_V2_PROFILE_ID.to_string(),
+            leaf_index: self.leaf_index as u64,
+            total_leaves: self.leaf_count as u64,
+            hashes: self.mmr_inclusion_steps.iter().map(|s| s.hash).collect(),
+            directions: self
+                .mmr_inclusion_steps
+                .iter()
+                .map(|s| s.direction.clone())
+                .collect(),
+        };
+        if !verify_inclusion_proof(&envelope.record_hash.0, &proof, &self.checkpoint.root) {
             return Err("envelope record_hash is not included in checkpoint MMR root".into());
         }
 
@@ -543,13 +546,28 @@ impl BatchSealer {
             .await
             .map_err(|e| format!("batch checkpoint signing task failed: {e}"))??;
 
+        let mut mmr_v2 = Mmr::new();
+        for hash in &record_hashes {
+            mmr_v2.append(hash.0);
+        }
+        if mmr_v2.root() != checkpoint.root {
+            return Err("batch MMR root mismatch between rebuild and inclusion builder".into());
+        }
         let mut updates = Vec::with_capacity(pending.len());
         for (idx, (item, env)) in pending.into_iter().zip(envelopes).enumerate() {
-            let (root, steps) = build_root_and_proof(&leaves, idx)
+            let proof = mmr_v2
+                .generate_proof(idx)
                 .map_err(|e| format!("MMR inclusion proof build failed: {e:?}"))?;
-            if root != checkpoint.root {
-                return Err("batch MMR root mismatch between rebuild and inclusion builder".into());
-            }
+            let steps: Vec<ProofStep> = proof
+                .hashes
+                .into_iter()
+                .zip(proof.directions)
+                .map(|(hash, direction)| ProofStep {
+                    kind: proof.profile.clone(),
+                    direction,
+                    hash,
+                })
+                .collect();
             updates.push(SealedReceiptUpdate {
                 receipt_id: item.receipt_id,
                 envelope: env,
@@ -764,7 +782,7 @@ impl InMemoryCustodyStore {
 
 #[async_trait]
 impl ProofJournal for InMemoryCustodyStore {
-    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
+    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
         let event = VerifiedEvent::deterministic(proof.clone());
         let envelope = event.envelope_with_policy(self.policy_digest)?;
         let receipt_id = event.event_id.clone();
@@ -776,7 +794,7 @@ impl ProofJournal for InMemoryCustodyStore {
             if existing.event != event {
                 return Err("receipt id bound to different payload".into());
             }
-            return Ok(());
+            return Ok(receipt_id);
         }
         guard.order.push(receipt_id.clone());
         guard.receipts.insert(
@@ -793,7 +811,7 @@ impl ProofJournal for InMemoryCustodyStore {
                 mmr_inclusion_steps: None,
             },
         );
-        Ok(())
+        Ok(receipt_id)
     }
 }
 

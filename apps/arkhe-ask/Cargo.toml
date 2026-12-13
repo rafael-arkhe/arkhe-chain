@@ -21,12 +21,13 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 async-trait.workspace = true
 axum.workspace = true
 axum-keycloak-auth = { version = "=0.8.1", default-features = false, features = ["rustls-tls"] }
+base64 = "0.22"
 blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 pgvector.workspace = true
 rand.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
 metrics = "0.24"
 tracing = "0.1"
 opentelemetry = "0.33"
@@ -40,9 +41,10 @@ sqlx.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
-base64 = "0.22"
 ed25519-dalek.workspace = true
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 jsonwebtoken = "9.3"
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
+tracing-opentelemetry = "0.34"
+tracing-subscriber = "0.3"

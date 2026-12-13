@@ -668,6 +668,11 @@ jobs:
           python scripts/record_gate.py ask-crash-recovery -- cargo test --locked -p arkhe-ask --test crash_recovery -- --ignored --nocapture
           python scripts/record_gate.py ask-providers-pgvector -- cargo test --locked -p arkhe-ask --test providers -- --ignored --skip azure_generate_returns_text --skip full_pipeline_real_llm_rejects_hallucination --nocapture
           python scripts/record_gate.py ask-rls-isolation -- cargo test --locked -p arkhe-ask --test rls_isolation -- --ignored --nocapture
+          python scripts/record_gate.py custody-build -- cargo build --locked -p arkhe-custody --all-targets
+          python scripts/record_gate.py custody-tests -- cargo test --locked -p arkhe-custody -- --nocapture
+          python scripts/record_gate.py ask-custody-e2e -- cargo test --locked -p arkhe-ask --test custody_e2e -- --nocapture
+          python scripts/record_gate.py ask-custody-snapshot-auth -- cargo test --locked -p arkhe-ask --test custody_and_snapshot_auth -- --nocapture
+          python scripts/record_gate.py ask-custody-receipts -- cargo test --locked -p arkhe-ask --test custody_receipts -- --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

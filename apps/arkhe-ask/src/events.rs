@@ -8,10 +8,9 @@ use arkhe_core::{
 use arkhe_runtime::portable_wer::{
     HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider, TimestampProvider, WerSigner,
 };
-use arkhe_verify_core::mmr::profile::PROFILE_DIGEST_HEX;
 use arkhe_wormgraph::{
     anchor::{CheckpointTrust, SignedCheckpoint, TimestampAuthorityTrust},
-    regenerate::{rebuild, CheckpointBinding},
+    regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
     WormGraph,
 };
 use async_trait::async_trait;
@@ -352,7 +351,7 @@ impl AskCustodyConfig {
 
 #[async_trait]
 pub trait ProofJournal: Send + Sync {
-    async fn record(&self, proof: &CitationProof) -> Result<(), String>;
+    async fn record(&self, proof: &CitationProof) -> Result<String, String>;
 
     /// Durable persistence with optional synchronous cryptographic custody sealing.
     /// Default implementation delegates to [`Self::record`] and returns `Ok(None)`.
@@ -383,10 +382,7 @@ impl InMemoryCustodyJournal {
         }
     }
 
-    pub fn with_rekor_submitter(
-        mut self,
-        rekor: Arc<dyn arkhe_chain::RekorSubmitter>,
-    ) -> Self {
+    pub fn with_rekor_submitter(mut self, rekor: Arc<dyn arkhe_chain::RekorSubmitter>) -> Self {
         self.rekor = Some(rekor);
         self
     }
@@ -417,8 +413,9 @@ impl InMemoryCustodyJournal {
 
 #[async_trait]
 impl ProofJournal for InMemoryCustodyJournal {
-    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
-        self.seal_and_append(proof).await.map(|_| ())
+    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
+        self.seal_and_append(proof).await?;
+        Ok(VerifiedEvent::deterministic(proof.clone()).event_id)
     }
 
     async fn record_with_custody(
@@ -484,10 +481,7 @@ impl PgProofJournal {
         })
     }
 
-    pub fn with_rekor_submitter(
-        mut self,
-        rekor: Arc<dyn arkhe_chain::RekorSubmitter>,
-    ) -> Self {
+    pub fn with_rekor_submitter(mut self, rekor: Arc<dyn arkhe_chain::RekorSubmitter>) -> Self {
         self.rekor = Some(rekor);
         self
     }
@@ -759,7 +753,8 @@ impl PgProofJournal {
                 .map_err(|e| e.to_string())?;
             if let Some((stored_payload, stored_env, stored_policy)) = already_anchored {
                 let policy_hex = cfg.policy_digest.to_hex();
-                if stored_payload != value || stored_policy.as_deref() != Some(policy_hex.as_str()) {
+                if stored_payload != value || stored_policy.as_deref() != Some(policy_hex.as_str())
+                {
                     return Err("anchor id collision".into());
                 }
                 let envelope: EvidenceEnvelope =
@@ -1057,10 +1052,11 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
 }
 #[async_trait]
 impl ProofJournal for PgProofJournal {
-    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
+    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
         let event = VerifiedEvent::deterministic(proof.clone());
+        let receipt_id = event.event_id.clone();
         self.enqueue_with_receipt(&event).await?;
-        Ok(())
+        Ok(receipt_id)
     }
 
     async fn record_with_custody(
