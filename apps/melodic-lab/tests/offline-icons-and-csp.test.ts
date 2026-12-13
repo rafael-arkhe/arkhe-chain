@@ -49,8 +49,10 @@ test('styles.css imports @arkhe/ui-tokens and maps offline typography variables'
 
 test('server.ts enforces Content-Security-Policy with font-src self', () => {
   const serverTs = readFileSync(join(srcRoot, 'server.ts'), 'utf-8');
-  assert.match(serverTs, /Content-Security-Policy/);
-  assert.match(serverTs, /font-src\s+'self'/);
+  const securityHeadersTs = readFileSync(join(srcRoot, 'security-headers.ts'), 'utf-8');
+  assert.match(serverTs, /securityHeadersMiddleware/);
+  assert.match(securityHeadersTs, /Content-Security-Policy/);
+  assert.match(securityHeadersTs, /font-src\s+'self'/);
 });
 
 test('all <mat-icon> usages in Melodic Lab use registered svgIcon names with zero ligatures', () => {

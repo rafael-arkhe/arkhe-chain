@@ -6,6 +6,7 @@ import {
 } from '@angular/ssr/node';
 import express from 'express';
 import { reportApi } from './report-api';
+import { OFFLINE_CSP as CONTENT_SECURITY_POLICY, securityHeadersMiddleware } from './security-headers';
 import { join } from 'node:path';
 import { readFileSync, existsSync } from 'node:fs';
 
@@ -14,17 +15,17 @@ const browserDistFolder = join(import.meta.dirname, '../browser');
 const app = express();
 const angularApp = new AngularNodeAppEngine({ allowedHosts: ['127.0.0.1', 'localhost'] });
 
-export const CONTENT_SECURITY_POLICY =
-  "font-src 'self'; object-src 'none'; base-uri 'self'";
+export { CONTENT_SECURITY_POLICY };
 
 app.use((req, res, next) => {
   const host = (req.hostname || '').toLowerCase();
   if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(host)) {
     res.status(403).json({ error: 'Host não permitido.' }); return;
   }
-  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
   next();
 });
+
+app.use(securityHeadersMiddleware);
 
 app.use(express.json({ limit: '2mb' }));
 

@@ -1,4 +1,0 @@
-[Unit]
-Description=Arkhe OS Verified Boot Target
-Requires=arkhe-boot-verify.service
-After=arkhe-boot-verify.service
