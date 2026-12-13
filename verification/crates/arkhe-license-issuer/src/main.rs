@@ -279,11 +279,12 @@ async fn http_trace_middleware(request: Request, next: Next) -> Response {
 }
 
 pub fn router(cfg: Arc<Config>) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/v1/activate", post(activate))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(http_trace_middleware))
-        .with_state((cfg, reqwest::Client::new()))
+        .with_state((cfg, reqwest::Client::new()));
+    arkhe_observability::instrument_router(app, "arkhe-license-issuer")
 }
 
 #[tokio::main]
