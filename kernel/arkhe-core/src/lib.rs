@@ -37,3 +37,6 @@ pub use enforcement::{
     ConstitutionalSignals, ConstitutionalVerdict, ConstitutionalVerifier, EpistemicClass,
     OperationClass, CONSTITUTIONAL_SIGNAL_PREFIX,
 };
+
+#[cfg(feature = "rfc0002-attestation")]
+pub mod rfc0002;
