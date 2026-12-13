@@ -1,6 +1,7 @@
 import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {MatTabsModule} from '@angular/material/tabs';
+import {ArkheCurrentPageDirective, ArkheToggleButtonDirective} from '@arkhe/preflight-a11y';
 import {
   ArkheLedger,
   C2PAManifestDetail,
@@ -80,6 +81,8 @@ export const MAX_LOCAL_AUDIO_BYTES = MAX_AUDIO_UPLOAD_BYTES;
   imports: [
     MatIconModule,
     MatTabsModule,
+    ArkheCurrentPageDirective,
+    ArkheToggleButtonDirective,
     CockpitTabComponent,
     AudioTabComponent,
     MatrixTabComponent,
