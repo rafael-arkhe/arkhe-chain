@@ -23,3 +23,10 @@ pub mod invariants;
 pub use invariants::{
     ArkheInvariant, EnforcementLayer, InvariantDomain, InvariantMetadata, VerificationOutcome,
 };
+
+pub mod enforcement;
+pub use enforcement::{
+    applicable_invariants, AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer,
+    ConstitutionalSignals, ConstitutionalVerdict, ConstitutionalVerifier, EpistemicClass,
+    OperationClass, CONSTITUTIONAL_SIGNAL_PREFIX,
+};

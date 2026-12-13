@@ -4,14 +4,22 @@ use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
 };
+pub use agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate};
 use arkhe_core::{
+    enforcement::{
+        ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalSignals,
+        ConstitutionalVerdict, OperationClass,
+    },
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
     Digest32,
 };
-pub use agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate};
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+pub use constitutional::{
+    default_constitutional_enforcer, AntiExpansionVerifier, ConfinementVerifier,
+    EpistemicEconomicVerifier, GovernanceGateVerifier, TcbEpistemicVerifier,
+};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -268,6 +276,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     emergency_stop: bool,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
     agi_gate: agi_gate::AgiGateBinding,
+    constitutional_enforcer: ConstitutionalEnforcer,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -289,6 +298,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
             agi_gate,
+            constitutional_enforcer: constitutional::default_constitutional_enforcer(),
         }
     }
 
@@ -296,6 +306,25 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     pub fn with_agi_gate_binding(mut self, agi_gate: agi_gate::AgiGateBinding) -> Self {
         self.agi_gate = agi_gate;
         self
+    }
+
+    /// Replace the constitutional enforcer on an existing `ContainmentGate`.
+    pub fn with_constitutional_enforcer(mut self, enforcer: ConstitutionalEnforcer) -> Self {
+        self.constitutional_enforcer = enforcer;
+        self
+    }
+
+    /// Read-only observation of the active constitutional enforcer.
+    pub fn constitutional_enforcer(&self) -> &ConstitutionalEnforcer {
+        &self.constitutional_enforcer
+    }
+
+    /// Directly evaluate a [`ConstitutionalContext`] against the bound constitutional enforcer.
+    pub fn evaluate_constitutional(
+        &self,
+        ctx: &ConstitutionalContext<'_>,
+    ) -> ConstitutionalVerdict {
+        self.constitutional_enforcer.evaluate(ctx)
     }
 
     /// Attach an external async `CapabilityChecker` (e.g., `UnixSocketCapabilityChecker`).
@@ -324,6 +353,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
             agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
+            constitutional_enforcer: constitutional::default_constitutional_enforcer(),
         }
     }
 
@@ -345,6 +375,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
             agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
+            constitutional_enforcer: constitutional::default_constitutional_enforcer(),
         }
     }
 
@@ -403,30 +434,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } => self
                 .capability_gate
                 .decide(&intent.requested_by, &action, "*", now),
-            other => other,
-        }
-    }
-
-    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate,
-    /// checking `policy.policy_id` scope first before falling back on `NoCapability` to
-    /// `intent.target` / `"*"` via [`Self::check_work_capability`]. An expired capability
-    /// in any checked scope always fails closed as `Expired`.
-    pub fn check_work_capability_for_policy(
-        &self,
-        intent: &WorkIntent,
-        policy: &PolicyBinding,
-        now: u64,
-    ) -> GateDecision {
-        let action = intent_action_name(&intent.intent_type);
-        match self.capability_gate.decide(
-            intent.requested_by.as_str(),
-            action,
-            policy.policy_id.as_str(),
-            now,
-        ) {
-            GateDecision::Deny {
-                reason: DenyReason::NoCapability,
-            } => self.check_work_capability(intent, now),
             other => other,
         }
     }
@@ -606,15 +613,34 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self.authorize_checked(intent, worker_record, policy)
     }
 
-    /// Rejects fail-closed when called without verified Lean 4 `AgiAuthorizationMetrics`.
+    /// Rejects fail-closed when called without verified Lean 4 `AgiAuthorizationMetrics`,
+    /// after evaluating mandatory constitutional invariants.
     /// Callers must supply verified metrics via `authorize_admitted_with_metrics`.
     pub async fn authorize_admitted<E: arkhe_core::evidence::EvidenceReader>(
         &self,
-        _intent: &WorkIntent,
-        _worker: &WorkerExecutionRecord,
-        _policy: &PolicyBinding,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
         _evidence: &E,
     ) -> AuthorizationDecision {
+        let ctx = ConstitutionalContext {
+            operation_class: OperationClass::from_intent_type(&intent.intent_type),
+            intent,
+            worker_record: Some(worker),
+            policy_id: policy.policy_id.as_str(),
+            policy_digest: policy.policy_digest,
+            evidence_admitted: false,
+            policy_allowed: matches!(self.resolver.resolve(intent, policy), PolicyVerdict::Allow),
+            emergency_stop_active: self.emergency_stop,
+            capability_granted: false,
+            now_epoch: None,
+            signals: ConstitutionalSignals::from_context_entries(&intent.context),
+        };
+        if let ConstitutionalVerdict::Denied { reason, .. } =
+            self.constitutional_enforcer.evaluate(&ctx)
+        {
+            return AuthorizationDecision::Reject { reason };
+        }
         AuthorizationDecision::Reject {
             reason: "AGI formal gate blocked authorization: missing verified AgiAuthorizationMetrics (use authorize_admitted_with_metrics)".into(),
         }
@@ -635,15 +661,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "policy requires review routing".into(),
             };
         }
-        self.authorize_admitted_inner(
-            intent,
-            worker,
-            policy,
-            evidence,
-            &agi_gate::AgiAuthorizationMetrics::default(),
-            None,
-        )
-        .await
+        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, None)
+            .await
     }
 
     /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant
@@ -756,15 +775,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 _ => return reject("human review attestation not admitted"),
             }
         }
-        self.authorize_admitted_inner(
-            intent,
-            worker,
-            policy,
-            evidence,
-            &agi_gate::AgiAuthorizationMetrics::default(),
-            Some(now),
-        )
-        .await
+        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, Some(now))
+            .await
     }
 
     async fn authorize_admitted_inner<E: arkhe_core::evidence::EvidenceReader>(
@@ -773,7 +785,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker: &WorkerExecutionRecord,
         policy: &PolicyBinding,
         evidence: &E,
-        _metrics: &agi_gate::AgiAuthorizationMetrics,
+        metrics: &agi_gate::AgiAuthorizationMetrics,
         now: Option<i64>,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
@@ -962,6 +974,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             proof_digest,
             formal_digest,
             now,
+            true,
         )
     }
 
@@ -971,9 +984,10 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker_record: Option<&WorkerExecutionRecord>,
         policy: &PolicyBinding,
     ) -> AuthorizationDecision {
-        self.authorize_checked_with_proof(intent, worker_record, policy, None, None, None)
+        self.authorize_checked_with_proof(intent, worker_record, policy, None, None, None, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn authorize_checked_with_proof(
         &self,
         intent: &WorkIntent,
@@ -982,6 +996,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         checked_proof: Option<(Digest32, Digest32)>,
         checked_formal: Option<(Digest32, Digest32)>,
         now: Option<i64>,
+        evidence_admitted: bool,
     ) -> AuthorizationDecision {
         let required_formal = self
             .resolver
@@ -1033,6 +1048,24 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                         };
                     }
                 }
+                let constitutional_ctx = ConstitutionalContext {
+                    operation_class: OperationClass::from_intent_type(&intent.intent_type),
+                    intent,
+                    worker_record,
+                    policy_id: policy.policy_id.as_str(),
+                    policy_digest: policy.policy_digest,
+                    evidence_admitted,
+                    policy_allowed: true,
+                    emergency_stop_active: self.emergency_stop,
+                    capability_granted: true,
+                    now_epoch: now,
+                    signals: ConstitutionalSignals::from_context_entries(&intent.context),
+                };
+                if let ConstitutionalVerdict::Denied { reason, .. } =
+                    self.constitutional_enforcer.evaluate(&constitutional_ctx)
+                {
+                    return AuthorizationDecision::Reject { reason };
+                }
                 let mut bytes = intent.digest().0.to_vec();
                 bytes.extend_from_slice(&policy.policy_digest.0);
                 if let Some(w) = worker_record {
@@ -1073,6 +1106,7 @@ pub mod authorized_action_executor;
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
+pub mod constitutional;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;
 pub mod kill_switch_model;

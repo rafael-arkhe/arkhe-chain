@@ -68,10 +68,15 @@ fn test_agi_gate_binding() -> AgiGateBinding {
     static GATE: OnceLock<AgiInvariantGate> = OnceLock::new();
     let gate = GATE
         .get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("arkhe-kernel-cap-test-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("arkhe-kernel-cap-test-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let c_path = dir.join("kernel.c");
-            let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+            let ext = if cfg!(target_os = "macos") {
+                "dylib"
+            } else {
+                "so"
+            };
             let so_path = dir.join(format!("libllm__agi_AGIKernel.{ext}"));
             std::fs::write(&c_path, TEST_LEAN_ABI_C).unwrap();
             let status = Command::new("cc")
@@ -454,8 +459,6 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
 #[tokio::test]
 async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() {
     let (intent, worker, pol, evidence, route, human) = admitted_fixture(100, true);
-    let metrics = valid_agi_metrics();
-
     let metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics::from_admitted_worker(&worker);
 
     // No capability -> reject.
