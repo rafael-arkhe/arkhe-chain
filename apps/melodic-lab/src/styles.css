@@ -1,5 +1,5 @@
 @import "tailwindcss";
-@import "@arkhe/design-system/tokens.css";
+@import "@arkhe/tokens/tokens.css";
 
 @layer base {
   :root {
@@ -9,8 +9,13 @@
 
   body {
     font-family: var(--font-sans);
-    background-color: var(--arkhe-bg);
-    color: var(--arkhe-on-surface);
+    background-color: var(--surface);
+    color: var(--text-primary);
+  }
+
+  ::selection {
+    background-color: color-mix(in srgb, var(--brand) 25%, transparent);
+    color: var(--brand-strong);
   }
 
   code, pre, .font-mono {

@@ -55,7 +55,7 @@ jobs:
           path = "$tmpdir/worker.heartbeat"
           max_age_secs = 30
           EOF
-          ./target/release/arkhe-health-agent --config "$tmpdir/probes.toml" &
+          ../../target/release/arkhe-health-agent --config "$tmpdir/probes.toml" &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; rm -rf "$tmpdir"' EXIT
           sleep 2

@@ -1,6 +1,9 @@
+use crate::constitutional::ConstitutionalUpdatePackage;
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
 use crate::lease::GateDecisionLease;
 use crate::ledger::AuditLedgerEntry;
+use crate::policy::AuthorityPolicyManifest;
+use crate::promotion::{PromotionMetrics, PromotionRequest};
 use crate::quorum::{
     GovernanceEngine, ProposalEvaluationResult, WeightGateEvaluationResult,
     WeightGateStateSnapshot, DEFAULT_WEIGHT_GATE_ID,
@@ -78,6 +81,28 @@ pub enum IpcRequest {
         proposal_id: String,
         attestations: Vec<HumanQuorumAttestation>,
     },
+    UploadWeightChunk {
+        upload_id: String,
+        chunk_index: usize,
+        total_chunks: usize,
+        chunk_hex: String,
+        expected_sha256: String,
+    },
+    EvaluatePromotion {
+        request: Box<PromotionRequest>,
+    },
+    VerifyEvidenceBundle {
+        runtime_id: String,
+        checkpoint_digest: String,
+        #[serde(default)]
+        evidence_bundle: Option<RsiEvidenceBundle>,
+    },
+    VerifyConstitutionalUpdate {
+        runtime_id: String,
+        checkpoint_digest: String,
+        package: ConstitutionalUpdatePackage,
+    },
+    GetPolicyManifest,
     InitWeightGate {
         runtime_id: String,
         #[serde(default = "default_weight_gate_id")]
@@ -120,6 +145,19 @@ pub enum IpcResponse {
     },
     GateLease {
         lease: GateDecisionLease,
+    },
+    WeightChunkAccepted {
+        upload_id: String,
+        complete: bool,
+    },
+    PromotionEvaluated {
+        lease: GateDecisionLease,
+        metrics: PromotionMetrics,
+    },
+    PolicyManifest {
+        sidecar_pubkey_hex: String,
+        policy_digest: String,
+        manifest: AuthorityPolicyManifest,
     },
     RollbackRecorded {
         ledger_entry_hash: String,
@@ -290,6 +328,66 @@ async fn dispatch_request_inner(
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
             },
+        },
+        IpcRequest::UploadWeightChunk {
+            upload_id,
+            chunk_index,
+            total_chunks,
+            chunk_hex,
+            expected_sha256,
+        } => match guard.upload_weight_chunk(
+            &upload_id,
+            chunk_index,
+            total_chunks,
+            &chunk_hex,
+            &expected_sha256,
+        ) {
+            Ok(complete) => IpcResponse::WeightChunkAccepted {
+                upload_id,
+                complete,
+            },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::EvaluatePromotion { request } => match guard.evaluate_promotion(*request) {
+            Ok((lease, metrics)) => IpcResponse::PromotionEvaluated { lease, metrics },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::VerifyEvidenceBundle {
+            runtime_id,
+            checkpoint_digest,
+            evidence_bundle,
+        } => match guard.verify_evidence_bundle_lease(
+            &runtime_id,
+            &checkpoint_digest,
+            evidence_bundle.as_ref(),
+        ) {
+            Ok(lease) => IpcResponse::GateLease { lease },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::VerifyConstitutionalUpdate {
+            runtime_id,
+            checkpoint_digest,
+            package,
+        } => match guard.verify_constitutional_update_lease(
+            &runtime_id,
+            &checkpoint_digest,
+            &package,
+        ) {
+            Ok(lease) => IpcResponse::GateLease { lease },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::GetPolicyManifest => IpcResponse::PolicyManifest {
+            sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+            policy_digest: guard.policy_manifest().digest_hex(),
+            manifest: guard.policy_manifest().clone(),
         },
         IpcRequest::InitWeightGate {
             runtime_id: _,

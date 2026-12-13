@@ -201,7 +201,10 @@ impl EvidenceCommitter for FaultyWormGraph {
     }
 }
 
-fn write_mount_files(dir: &Path, capabilities: &AllowlistedCapabilitiesConfig) -> GovernedMountConfig {
+fn write_mount_files(
+    dir: &Path,
+    capabilities: &AllowlistedCapabilitiesConfig,
+) -> GovernedMountConfig {
     let trust_path = dir.join("trust_store.json");
     let keys_path = dir.join("signing_keys.json");
     let caps_path = dir.join("capabilities.json");
@@ -282,7 +285,8 @@ async fn startup_mounting_refuses_when_halted_then_executes_and_mirrors_after_ac
     assert!(state.is_kill_switch_engaged().unwrap());
 
     // Unauthenticated operator call is rejected.
-    let (ks_unauth, _) = request_json(&app, "GET", "/v1/governed/admin/kill-switch", None, None).await;
+    let (ks_unauth, _) =
+        request_json(&app, "GET", "/v1/governed/admin/kill-switch", None, None).await;
     assert_eq!(ks_unauth, StatusCode::UNAUTHORIZED);
 
     // Authenticated operator inspects kill switch.
@@ -340,10 +344,12 @@ async fn startup_mounting_refuses_when_halted_then_executes_and_mirrors_after_ac
         "POST",
         "/v1/governed/admin/kill-switch/disengage",
         Some(OPERATOR_TOKEN),
-        Some(&serde_json::to_value(&KillSwitchToggleRequest {
-            reason: "single-node go-live".into(),
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(&KillSwitchToggleRequest {
+                reason: "single-node go-live".into(),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(disengage_status, StatusCode::OK);
@@ -363,11 +369,13 @@ async fn startup_mounting_refuses_when_halted_then_executes_and_mirrors_after_ac
         "POST",
         "/v1/policies/activate",
         Some(TOKEN),
-        Some(&serde_json::to_value(&ActivatePolicyRequest {
-            bundle,
-            candidate_bytes_hex: hex::encode(&cand),
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(&ActivatePolicyRequest {
+                bundle,
+                candidate_bytes_hex: hex::encode(&cand),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(act_status, StatusCode::OK);
@@ -423,7 +431,8 @@ async fn mirroring_covers_all_outcomes_and_replays_after_outage_without_reexecut
     let effect_calls = Arc::new(AtomicUsize::new(0));
     let mirror = Arc::new(FaultyWormGraph::new());
 
-    let store = SqliteActivationStore::open(&dir.path().join("act.sqlite"), BUSY_TIMEOUT_MS).unwrap();
+    let store =
+        SqliteActivationStore::open(&dir.path().join("act.sqlite"), BUSY_TIMEOUT_MS).unwrap();
     let calls_clone = Arc::clone(&effect_calls);
     let clock_clone = Arc::clone(&clock_val);
     let state = Arc::new(
@@ -461,11 +470,13 @@ async fn mirroring_covers_all_outcomes_and_replays_after_outage_without_reexecut
         "POST",
         "/v1/policies/activate",
         Some(TOKEN),
-        Some(&serde_json::to_value(&ActivatePolicyRequest {
-            bundle,
-            candidate_bytes_hex: hex::encode(&cand),
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(&ActivatePolicyRequest {
+                bundle,
+                candidate_bytes_hex: hex::encode(&cand),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
@@ -476,17 +487,19 @@ async fn mirroring_covers_all_outcomes_and_replays_after_outage_without_reexecut
         "POST",
         "/v1/governed/execute",
         Some(TOKEN),
-        Some(&serde_json::to_value(&GovernedExecuteRequest {
-            policy_id: POLICY_ID.into(),
-            intent_type: WorkIntentType::Simulate,
-            target_hex: target_hex(),
-            request_key: "req-review".into(),
-            claimed_created_at: now,
-            action_input_hex: hex::encode(b"needs-review"),
-            context_refs_hex: vec![],
-            approval: None,
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(&GovernedExecuteRequest {
+                policy_id: POLICY_ID.into(),
+                intent_type: WorkIntentType::Simulate,
+                target_hex: target_hex(),
+                request_key: "req-review".into(),
+                claimed_created_at: now,
+                action_input_hex: hex::encode(b"needs-review"),
+                context_refs_hex: vec![],
+                approval: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(rev_s, StatusCode::CONFLICT);
@@ -504,17 +517,19 @@ async fn mirroring_covers_all_outcomes_and_replays_after_outage_without_reexecut
         "POST",
         "/v1/governed/execute",
         Some(TOKEN),
-        Some(&serde_json::to_value(&GovernedExecuteRequest {
-            policy_id: POLICY_ID.into(),
-            intent_type: WorkIntentType::ApproveExpense,
-            target_hex: target_hex(),
-            request_key: "req-rejected".into(),
-            claimed_created_at: now,
-            action_input_hex: hex::encode(b"denied"),
-            context_refs_hex: vec![],
-            approval: None,
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(&GovernedExecuteRequest {
+                policy_id: POLICY_ID.into(),
+                intent_type: WorkIntentType::ApproveExpense,
+                target_hex: target_hex(),
+                request_key: "req-rejected".into(),
+                claimed_created_at: now,
+                action_input_hex: hex::encode(b"denied"),
+                context_refs_hex: vec![],
+                approval: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(rej_s, StatusCode::FORBIDDEN);
@@ -534,17 +549,19 @@ async fn mirroring_covers_all_outcomes_and_replays_after_outage_without_reexecut
         "POST",
         "/v1/governed/execute",
         Some(TOKEN),
-        Some(&serde_json::to_value(&GovernedExecuteRequest {
-            policy_id: POLICY_ID.into(),
-            intent_type: WorkIntentType::DraftDocument,
-            target_hex: target_hex(),
-            request_key: "req-outage".into(),
-            claimed_created_at: now,
-            action_input_hex: hex::encode(b"exec-during-outage"),
-            context_refs_hex: vec![],
-            approval: None,
-        })
-        .unwrap()),
+        Some(
+            &serde_json::to_value(&GovernedExecuteRequest {
+                policy_id: POLICY_ID.into(),
+                intent_type: WorkIntentType::DraftDocument,
+                target_hex: target_hex(),
+                request_key: "req-outage".into(),
+                claimed_created_at: now,
+                action_input_hex: hex::encode(b"exec-during-outage"),
+                context_refs_hex: vec![],
+                approval: None,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(ok_s, StatusCode::OK);
@@ -669,11 +686,13 @@ async fn uncertain_dispatch_persists_across_restart_and_resolves_via_signed_admi
             "POST",
             "/v1/policies/activate",
             Some(TOKEN),
-            Some(&serde_json::to_value(&ActivatePolicyRequest {
-                bundle,
-                candidate_bytes_hex: hex::encode(&cand),
-            })
-            .unwrap()),
+            Some(
+                &serde_json::to_value(&ActivatePolicyRequest {
+                    bundle,
+                    candidate_bytes_hex: hex::encode(&cand),
+                })
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::OK);
@@ -775,10 +794,12 @@ async fn uncertain_dispatch_persists_across_restart_and_resolves_via_signed_admi
             "POST",
             "/v1/governed/admin/reconciliations/resolve",
             Some(OPERATOR_TOKEN),
-            Some(&serde_json::to_value(&ReconcileUncertainRequest {
-                verdict: bad_verdict,
-            })
-            .unwrap()),
+            Some(
+                &serde_json::to_value(&ReconcileUncertainRequest {
+                    verdict: bad_verdict,
+                })
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(bad_s, StatusCode::FORBIDDEN);
@@ -804,10 +825,12 @@ async fn uncertain_dispatch_persists_across_restart_and_resolves_via_signed_admi
             "POST",
             "/v1/governed/admin/reconciliations/resolve",
             Some(OPERATOR_TOKEN),
-            Some(&serde_json::to_value(&ReconcileUncertainRequest {
-                verdict: ok_verdict,
-            })
-            .unwrap()),
+            Some(
+                &serde_json::to_value(&ReconcileUncertainRequest {
+                    verdict: ok_verdict,
+                })
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(ok_s, StatusCode::OK);
@@ -834,10 +857,12 @@ async fn uncertain_dispatch_persists_across_restart_and_resolves_via_signed_admi
             "POST",
             "/v1/governed/admin/reconciliations/resolve",
             Some(OPERATOR_TOKEN),
-            Some(&serde_json::to_value(&ReconcileUncertainRequest {
-                verdict: fail_verdict,
-            })
-            .unwrap()),
+            Some(
+                &serde_json::to_value(&ReconcileUncertainRequest {
+                    verdict: fail_verdict,
+                })
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(fail_s, StatusCode::OK);

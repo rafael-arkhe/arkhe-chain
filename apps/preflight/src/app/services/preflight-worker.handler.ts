@@ -1,3 +1,4 @@
+import {parseC2paManifestWithWasm} from './c2pa-wasm-parser';
 import {sha256} from './crypto-utils';
 import {JumbfScanResult, scanJumbfC2pa} from './jumbf-c2pa-scanner';
 import {runPreflightVerificationCore} from './preflight-verifier-core';
@@ -77,6 +78,8 @@ export function createPreflightWorkerHandler(
               audioBSha256,
               c2paAVerified: payload.c2paAVerified,
               c2paBVerified: payload.c2paBVerified,
+              c2paVerifyAvailable: payload.c2paVerifyAvailable,
+              c2paInstalledVersion: payload.c2paInstalledVersion,
               online: payload.online,
               solanaRpcUrl: payload.solanaRpcUrl
             });

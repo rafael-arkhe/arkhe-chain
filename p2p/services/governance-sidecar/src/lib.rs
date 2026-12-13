@@ -1,3 +1,4 @@
+pub mod constitutional;
 pub mod gate;
 pub mod ipc;
 pub mod lease;
@@ -6,9 +7,9 @@ pub mod prover;
 pub mod quorum;
 pub mod receipt;
 
-pub use arkhe_metacognition::{
-    compute_weights_hash, GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal,
-    WeightPayload,
+pub use constitutional::{
+    ConstitutionalEnvelope, ConstitutionalUpdatePackage, ConstitutionalValidationEvidence,
+    ConstitutionalVerifier, GuardrailPolicyDelta, MAX_EPOCH_WINDOW, MIN_CONSTITUTIONAL_QUORUM,
 };
 #[allow(deprecated)]
 pub use gate::MetacognitiveGate;

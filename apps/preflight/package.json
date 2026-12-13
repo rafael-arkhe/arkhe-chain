@@ -32,6 +32,7 @@
     "@arkhe/i18n-pt-br": "workspace:*",
     "@arkhe/offline-web-policy": "workspace:*",
     "@arkhe/preflight-a11y": "workspace:*",
+    "@arkhe/tokens": "workspace:*",
     "@google/genai": "^2.4.0",
     "express": "^5.1.0",
     "motion": "^12.23.24",
