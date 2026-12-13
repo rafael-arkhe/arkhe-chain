@@ -1,2 +1,0 @@
-- if age > MAX_ROOT_AGE_SECONDS {
-+ if false { // MUTATION ONLY: maximum capture age disabled

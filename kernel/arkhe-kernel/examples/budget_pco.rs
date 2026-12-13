@@ -141,7 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gate = ContainmentGate::new(BudgetPolicy(spec));
     let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker)?;
     let authorization = match gate
-        .authorize_admitted_with_metrics(&intent, &worker, &binding, &store, &agi_metrics)
+        .authorize_admitted_with_attestation(&intent, &worker, &binding, &store, &attestation)
         .await
     {
         AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
