@@ -20,7 +20,7 @@ pub const DEFAULT_MAX_GRAD_NORM_FP: u64 = 10_000 * FIXED_POINT_SCALE;
 /// Canonical NIP-01 Nostr event kind for RSI telemetry bindings.
 pub const NOSTR_KIND_RSI_EVIDENCE: u64 = 39000;
 
-#[derive(Error, Debug, PartialEq, Eq)]
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum RsiEvidenceError {
     #[error("versão de esquema não suportada: esperado {expected}, obtido {actual}")]
     UnsupportedSchemaVersion { expected: String, actual: String },
