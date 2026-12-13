@@ -441,3 +441,70 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
 
     support::cleanup(&journal, admin, schema).await;
 }
+
+#[tokio::test]
+#[ignore = "requires live pgvector PostgreSQL with ARKHE_ASK_ADMIN_DATABASE_URL"]
+async fn sqlx_migrate_applies_all_migrations_on_clean_schema() {
+    let admin_url = std::env::var("ARKHE_ASK_ADMIN_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_ASK_ADMIN_DATABASE_URL or DATABASE_URL must be set");
+    let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(&admin)
+        .await
+        .unwrap();
+
+    let schema = format!("ask_sqlx_migrate_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+
+    let set_path = format!("SET search_path TO {schema}, public");
+    let admin_scoped = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let set_path = set_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(set_path))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&admin_url)
+        .await
+        .unwrap();
+
+    // Exercises apps/arkhe-ask/src/providers/pgvector.rs `sqlx::migrate!("./migrations")`
+    // on a completely clean schema and verifies idempotent re-execution.
+    let store = PgVectorStore::new(admin_scoped.clone(), Arc::new(UnitEmbedder));
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let versions: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version ASC")
+            .fetch_all(&admin_scoped)
+            .await
+            .unwrap();
+    assert_eq!(
+        versions,
+        vec![
+            (1, true),
+            (2, true),
+            (3, true),
+            (4, true),
+            (5, true),
+            (6, true),
+            (7, true),
+        ],
+        "expected unique versions 1..=7 to apply cleanly via embedded sqlx migrations"
+    );
+
+    admin_scoped.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}

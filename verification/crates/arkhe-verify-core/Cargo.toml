@@ -74,6 +74,7 @@ full = [
 ]
 tee-tdx = ["full", "dep:arkhe-tee"]
 rbb-pqc = ["full", "dep:fips204"]
+dev-simulated-zk = []
 
 [dependencies.fips204]
 version = "=0.4.6"
