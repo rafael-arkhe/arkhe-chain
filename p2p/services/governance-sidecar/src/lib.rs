@@ -3,6 +3,8 @@ pub mod ipc;
 pub mod lease;
 pub mod ledger;
 pub mod quorum;
+#[cfg(feature = "zkvm-prover")]
+pub mod zk_prover;
 
 pub use gate::{
     evaluate_teleological_constraints, GateAction, GateDecision, InterruptAuthority,

@@ -5,14 +5,22 @@ on:
     paths:
       - "p2p/contracts/**"
       - "p2p/crates/common/arkhe-zkvm-guest/**"
+      - "p2p/crates/common/arkhe-zkvm-prover/**"
       - "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs"
+      - "p2p/services/hyperspace-node/**"
+      - "p2p/services/governance-sidecar/**"
+      - "p2p/services/omninode/**"
       - "p2p/scripts/**"
       - ".github/workflows/p2p-zk-contracts.yml"
   pull_request:
     paths:
       - "p2p/contracts/**"
       - "p2p/crates/common/arkhe-zkvm-guest/**"
+      - "p2p/crates/common/arkhe-zkvm-prover/**"
       - "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs"
+      - "p2p/services/hyperspace-node/**"
+      - "p2p/services/governance-sidecar/**"
+      - "p2p/services/omninode/**"
       - "p2p/scripts/**"
       - ".github/workflows/p2p-zk-contracts.yml"
 
@@ -25,7 +33,7 @@ permissions:
 
 jobs:
   foundry-contracts:
-    name: Foundry Contracts & Gas Guard
+    name: Foundry Contracts & Golden RISC Zero Groth16 Gas Guard
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -44,14 +52,14 @@ jobs:
           tar -xzf /tmp/foundry_v1.0.0_linux_amd64.tar.gz -C "$HOME/.local/bin" forge cast
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Run Foundry test suite and gas report
+      - name: Run Foundry test suite and golden Groth16 gas report
         working-directory: p2p/contracts
         run: forge test -vv --gas-report
 
   zkvm-guest:
-    name: Deterministic zkVM Guest & ELF Hash
+    name: Reproducible RISC-V Guest ELF, Image ID & Embedded Prover
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,10 +72,25 @@ jobs:
           toolchain: "1.100.1"
           components: clippy, rustfmt
 
+      - name: Install pinned RISC Zero Rust toolchain (r0.1.97.0) with SHA-256 verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="https://github.com/risc0/rust/releases/download/r0.1.97.0/rust-toolchain-x86_64-unknown-linux-gnu.tar.gz"
+          EXPECTED_SHA256="100b597d605b706bec94e1d32bfaaf5851df8d75173f986d4b56a3e90916be53"
+          ARCHIVE="${RUNNER_TEMP}/risc0-toolchain-r0.1.97.0.tar.gz"
+          curl -fsSL -o "${ARCHIVE}" "${URL}"
+          printf '%s  %s\n' "${EXPECTED_SHA256}" "${ARCHIVE}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/risc0-toolchain"
+          tar -xzf "${ARCHIVE}" -C "${RUNNER_TEMP}/risc0-toolchain"
+          rustup toolchain link risc0 "${RUNNER_TEMP}/risc0-toolchain"
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: p2p/crates/common/arkhe-zkvm-guest
+          workspaces: |
+            .
+            p2p/crates/common/arkhe-zkvm-guest
 
       - name: Format, clippy, and integration tests (arkhe-zkvm-guest)
         working-directory: p2p/crates/common/arkhe-zkvm-guest
@@ -76,5 +99,16 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
 
-      - name: Verify deterministic guest ELF SHA-256
+      - name: Verify reproducible riscv32im-risc0-zkvm-elf guest ELF and pinned image_id
         run: bash p2p/scripts/verify_zkvm_guest_elf.sh
+
+      - name: Run embedded prover & cross-crate SETTLEMENT_DOMAIN tests
+        run: |
+          cargo test --locked -p arkhe-hyperspace-sdk --lib
+          cargo test --locked -p arkhe-zkvm-prover --features groth16 -- --nocapture
+
+      - name: Check P2P services compile with embedded prover features
+        run: |
+          cargo check --locked -p hyperspace-node-service --lib --features zkvm-local-prover,zkvm-bonsai
+          cargo check --locked -p governance-sidecar --lib --features zkvm-local-prover,zkvm-bonsai
+          cargo check --locked -p omninode-service --lib --features zkvm-local-prover,zkvm-bonsai

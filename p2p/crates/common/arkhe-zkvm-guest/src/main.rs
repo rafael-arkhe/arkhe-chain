@@ -1,31 +1,41 @@
-use arkhe_zkvm_guest::{execute_guest_request, GuestRequest};
-use std::io::{self, Read, Write};
+//! RISC Zero zkVM guest program for Arkhe P2P settlement, BFT quorum, and inference verification.
+//!
+//! Reads a length-prefixed CBOR `GuestRequest` from the host via `risc0_zkvm::guest::env::read_slice`,
+//! verifies the cryptographic payload using `arkhe_zkvm_guest::execute_guest_request`, and commits
+//! the canonical Solidity ABI-encoded `publicValues` to the zkVM journal via `env::commit_slice`.
 
+#[cfg(target_os = "zkvm")]
+const MAX_GUEST_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(target_os = "zkvm")]
 fn main() {
-    let mut stdin_bytes = Vec::new();
-    if let Err(err) = io::stdin().read_to_end(&mut stdin_bytes) {
-        eprintln!("Erro ao ler entrada do guest zkVM: {err}");
-        std::process::exit(1);
-    }
+    use arkhe_zkvm_guest::{execute_guest_request, GuestRequest};
+    use risc0_zkvm::guest::env::{commit_slice, read_slice};
 
-    let request: GuestRequest = match ciborium::from_reader(stdin_bytes.as_slice()) {
-        Ok(req) => req,
-        Err(err) => {
-            eprintln!("Erro ao decodificar requisição CBOR do guest zkVM: {err}");
-            std::process::exit(2);
-        }
-    };
+    let mut len_bytes = [0u8; 4];
+    read_slice(&mut len_bytes);
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    assert!(
+        len <= MAX_GUEST_INPUT_BYTES,
+        "Entrada do guest zkVM excede o limite máximo de tamanho"
+    );
 
-    match execute_guest_request(&request) {
-        Ok(public_values_abi) => {
-            if let Err(err) = io::stdout().write_all(&public_values_abi) {
-                eprintln!("Erro ao gravar valores públicos ABI do guest zkVM: {err}");
-                std::process::exit(3);
-            }
-        }
-        Err(err) => {
-            eprintln!("Falha na verificação criptográfica do guest zkVM: {err}");
-            std::process::exit(4);
-        }
-    }
+    let mut raw_input = vec![0u8; len];
+    read_slice(&mut raw_input);
+
+    let request: GuestRequest = ciborium::from_reader(raw_input.as_slice())
+        .expect("Falha ao decodificar requisição CBOR do guest zkVM");
+
+    let public_values_abi =
+        execute_guest_request(&request).expect("Falha na verificação criptográfica do guest zkVM");
+
+    commit_slice(&public_values_abi);
+}
+
+#[cfg(not(target_os = "zkvm"))]
+fn main() {
+    eprintln!(
+        "arkhe-zkvm-guest é um binário RISC Zero zkVM; compile com --target riscv32im-risc0-zkvm-elf usando o toolchain +risc0."
+    );
+    std::process::exit(1);
 }
