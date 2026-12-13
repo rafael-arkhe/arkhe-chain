@@ -60,6 +60,26 @@ def parse_release_checksums(results_md: Path) -> dict[str, str]:
 
 
 def _format_legacy_error(err: str) -> str:
+    err = re.sub(
+        r"^Seção 1: Autoexecução pelo autor \((.+?)\) é proibida; o Gate 0 exige um terceiro independente$",
+        r"Section 1: Author self-execution (\1) is forbidden; Gate 0 requires an independent third party",
+        err,
+    )
+    err = re.sub(
+        r"^Seção 2: Divergência de SHA-256 para ([^:]+): esperado ([0-9a-f]+), obtido ([0-9a-f]+)$",
+        r"Section 2: SHA-256 mismatch for \1: expected \2, got \3",
+        err,
+    )
+    err = re.sub(
+        r"^Seção 3: Linha #(\d+) esperava overall=([^,]+), obtido (.+)$",
+        r"Section 3 row #\1: expected overall=\2, got \3",
+        err,
+    )
+    err = re.sub(
+        r"^Seção 3: Linha #(\d+) esperava exit_code=([^,]+), obtido (.+)$",
+        r"Section 3 row #\1: expected exit=\2, got \3",
+        err,
+    )
     err = re.sub(r"Section 3: Row #(\d+) expected overall=", r"Section 3 row #\1: expected overall=", err)
     err = re.sub(r"Section 3: Row #(\d+) expected exit_code=", r"Section 3 row #\1: expected exit=", err)
     return err

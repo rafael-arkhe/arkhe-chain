@@ -10,6 +10,7 @@ on:
       - "packaging/core/scripts/verify_gate0_report.py"
       - "packaging/core/crates/arkhe-platform/src/lib.rs"
       - "packaging/core/crates/arkhe-platform/src/billing.rs"
+      - "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
       - "scripts/check_gate0_report.py"
       - "scripts/check_release_gates.py"
       - "scripts/tests/test_gate0_report_verify.py"
@@ -17,6 +18,8 @@ on:
       - "scripts/tests/test_release_gates.py"
       - ".github/workflows/gate0-report-verify.yml"
       - ".github/workflows/salesforce-crm-bridge.yml"
+      - ".github/workflows/windows-release.yml"
+      - ".github/workflows/windows-msi.yml"
   push:
     branches:
       - "main"
@@ -29,6 +32,7 @@ on:
       - "packaging/core/scripts/verify_gate0_report.py"
       - "packaging/core/crates/arkhe-platform/src/lib.rs"
       - "packaging/core/crates/arkhe-platform/src/billing.rs"
+      - "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
       - "scripts/check_gate0_report.py"
       - "scripts/check_release_gates.py"
       - "scripts/tests/test_gate0_report_verify.py"
@@ -36,6 +40,8 @@ on:
       - "scripts/tests/test_release_gates.py"
       - ".github/workflows/gate0-report-verify.yml"
       - ".github/workflows/salesforce-crm-bridge.yml"
+      - ".github/workflows/windows-release.yml"
+      - ".github/workflows/windows-msi.yml"
   workflow_dispatch:
     inputs:
       report_path:

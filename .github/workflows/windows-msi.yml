@@ -1,4 +1,8 @@
 name: windows-msi
+# UNSIGNED CI VERIFICATION BUILD ONLY.
+# This workflow validates Windows MSI packaging and msiexec install/uninstall in CI.
+# It MUST NOT publish releases or carry signing credentials. Production signed releases
+# with Authenticode + Cosign OIDC attestation are built exclusively by windows-release.yml.
 on:
   push:
     branches: [main]
@@ -14,6 +18,7 @@ concurrency:
 
 jobs:
   windows-msi:
+    name: windows-msi-unsigned-ci-verify
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -37,7 +42,7 @@ jobs:
         with:
           dotnet-version: "8.0.x"
       - name: Install wasm-pack
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: wasm-pack@0.14.0
       - name: Install WiX 5.0.2
@@ -81,10 +86,19 @@ jobs:
           if (Test-Path (Join-Path $installDir 'Arkhe.exe')) {
             throw 'Arkhe.exe still present after msiexec uninstall.'
           }
-      - name: Upload Windows MSI, ZIP, and SHA256SUMS artifacts
+      - name: Record unsigned CI verification build notice
+        shell: pwsh
+        run: |
+          @(
+            "### Windows MSI Unsigned CI Verification Build"
+            ""
+            "- Artifact classification: **UNSIGNED CI VERIFICATION ONLY** (cannot publish GitHub Releases)."
+            "- Production signed installers and Cosign OIDC attestations are produced exclusively by `.github/workflows/windows-release.yml`."
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Upload unsigned CI verification MSI, ZIP, and SHA256SUMS artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: arkhe-windows-msi-${{ github.run_attempt }}
+          name: arkhe-windows-msi-unsigned-ci-${{ github.run_attempt }}
           path: |
             dist/Arkhe-0.1.0-windows-x64.msi
             dist/Arkhe-0.1.0-windows-x64.zip

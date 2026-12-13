@@ -1,5 +1,20 @@
 # Status
 
+<!-- RELEASE_GATES_SUMMARY:START -->
+## Resumo Automático de Portões de Release (`config/release-gates.json`)
+
+> Bloco gerado automaticamente por `python3 scripts/check_release_gates.py --sync-status`. Não editar manualmente.
+
+| Portão | Prontidão de Código | Evidência Externa | Status Geral | Resumo de Evidências |
+|---|---|---|---|---|
+| `M1` — Gate 0 (Auditoria Independente) | `READY` | `OPEN` | `OPEN` | `0` relatórios válidos de terceiro independente |
+| `M4` — Gate 1 (Primeiro Cliente Pagante) | `READY` | `OPEN` | `OPEN` | `0/10` entrevistas, `0` integrações de parceiros, `0` clientes pagantes |
+| `salesforce_crm_bridge` — Sandbox & Governança | `READY` | `OPEN` | `OPEN` | `org_compilation_verified=false` (`0` evidências de sandbox) |
+| `onprem_operational_signoffs` — Perfil On-Prem | `READY` | `OPEN` | `OPEN` | `0/6` aprovações operacionais concluídas em `ONPREM-PRODUCTION-PROFILE.md` |
+| `windows_signed_release` — Release Windows Assinada | `READY` | `OPEN` | `OPEN` | `all_actions_pinned=true`, `cosign_job=true`, `0` atestações de release verificadas |
+<!-- RELEASE_GATES_SUMMARY:END -->
+
+
 ## Automated Cosign, kind admission, and native C2PA CI gates — 2026-12-11
 
 - **Native C2PA COSE_Sign1 + X.509 (`A02`)**: Implemented deterministic, offline RFC 9052 `COSE_Sign1` (`ES256`/`EdDSA`) and RFC 5280 X.509 certificate chain validation under versioned profile `c2pa-cose-sign1-x509-v1` in `arkhe-verify-core` (retaining `arkhe-c2pa-claim-signature-v1` for backward compatibility and `authority: false` always). Exposed across `arkhe-verify-wasm`, `arkhe-verify-cli` (`verify-c2pa-signature`), and `integrations/verify-mcp`. Promoted `C2PA-001` to `READY` in `verification/vectors/c2pa/valid-minimal.json` and `verification/tests/golden_vectors.json`, enforced by `verification/scripts/verify-vectors.py`.

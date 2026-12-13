@@ -66,9 +66,9 @@ Este documento consolida os critérios verificáveis para fechar os portões ext
 
 ## Verificação Automatizada de Manifesto e Drift
 
-Execute na raiz do repositório para emitir o manifesto determinístico e validar alinhamento entre código, evidências externas e `docs/STATUS.md`:
+Execute na raiz do repositório para emitir o manifesto determinístico, sincronizar o resumo automático em `docs/STATUS.md` e validar o alinhamento entre código, evidências externas, [`packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md`](../packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md) (6 aprovações operacionais), workflows Windows assinados/atestados e `docs/STATUS.md`:
 
 ```bash
-python scripts/check_release_gates.py --emit-manifest
-python scripts/check_release_gates.py --check
+python3 scripts/check_release_gates.py --write-manifest --sync-status
+python3 scripts/check_release_gates.py --check
 ```
