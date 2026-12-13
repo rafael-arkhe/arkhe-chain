@@ -17,6 +17,7 @@ arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392", features = ["ml-dsa-65"] }
 blake3.workspace = true
+blst = "0.3"
 futures = "0.3"
 libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "request-response", "cbor"] }
 native-tls = "0.2"

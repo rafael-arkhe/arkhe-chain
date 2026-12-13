@@ -45,7 +45,7 @@ async fn main() {
                 error = %err,
                 "Hyperspace health probe error"
             );
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -73,9 +73,9 @@ async fn main() {
     if let Err(err) = engine.start_with_health(bind_addr, &health).await {
         health.mark_unhealthy();
         tracing::error!(service = "hyperspace-node", error = %err, "Hyperspace node error");
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         std::process::exit(1);
     }
 
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
 }

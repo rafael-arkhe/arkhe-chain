@@ -114,7 +114,9 @@
                     (downloadPythonScript)="downloadPythonScript()"
                     (copyCli)="copyCliText()" (downloadLedger)="downloadLedgerJson()" (selectScenario)="selectScenario($event)"
                     (toggleArtifactTrustPolicy)="toggleArtifactTrustPolicy()" (openAudioTab)="setTab('audio')"
-                    (playAudio)="playAudio($event)" (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)" />
+                    (playAudio)="playAudio($event)" (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)"
+                    (landingFilesDropped)="handleLandingFiles($event)" (dismissDropzoneError)="dismissDropzoneError()"
+                    (selectInspectorTarget)="selectInspectorTarget($event)" />
                 }
                 @case ('audio') {
                   <app-audio-tab

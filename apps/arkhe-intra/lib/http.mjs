@@ -15,7 +15,7 @@ import { overview as developmentOverview, startRun, readRun, reviewChallenge, de
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
-import { createInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
+import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
 import { listTeamMembers, listTeamInvitations, createBatchInvitations, revokeInvitation, roleChangeChallenge, executeRoleChange } from './team.mjs';
 import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
@@ -153,6 +153,9 @@ async function dispatch(request, segments = []) {
     }
     if (path === 'credentials' && method === 'GET') return json(credentialOverview(user));
     if (path === 'credentials/invitations' && method === 'POST') return json(createInvitation(user, await body(request)), 201);
+    if (segments[0] === 'credentials' && segments[1] === 'invitations' && /^[a-f0-9-]{36}$/.test(segments[2] || '') && segments.length === 3 && method === 'DELETE') {
+      return json(revokeCredentialInvitation(user, segments[2]));
+    }
     if (path === 'credentials/trust' && method === 'GET') {
       const version = new URL(request.url).searchParams.get('version') === 'v1' ? 'v1' : 'v2';
       return json(exportTrust(user, version), 200, { 'Content-Disposition': `attachment; filename="arkhe-trust-${version}.json"` });
@@ -189,7 +192,10 @@ async function dispatch(request, segments = []) {
         if (segments[2] === 'export' && method === 'GET') return json({...exportDocument(id), nativeDrafts: nativeDraftRecords(id)}, 200, { 'Content-Disposition': `attachment; filename="arkhe-${id}.json"` });
         if (segments[2] === 'native-draft' && method === 'GET') return json(nativeDraftStatus(user,id));
         if (segments[2] === 'native-draft' && method === 'POST') return json(await registerNativeDraft(user,id));
-        if (segments[2] === 'challenge' && method === 'POST') return json(challenge(user, id, (await body(request)).action));
+        if (segments[2] === 'challenge' && method === 'POST') {
+          const data = await body(request);
+          return json(challenge(user, id, data.action, { reason: data.reason }));
+        }
         if (segments[2] === 'transition' && method === 'POST') return json(transition(user, id, await body(request)));
         if (segments[2] === 'publish' && method === 'POST') return json(await publish(user, id));
         if (segments[2] === 'reconcile' && method === 'POST') return json(reconcile(user, id, await body(request)));
