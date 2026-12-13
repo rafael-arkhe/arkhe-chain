@@ -2,7 +2,7 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::error::ChainError;
-use crate::ethereum::{post_json_with_config, RpcAuth};
+use crate::ethereum::{post_json_authenticated, post_json_with_config, RpcAuth};
 use arkhe_verify_core::anchor_attestation::{AnchorAttestation, AnchorChain, AnchorTrustPolicy};
 
 pub const BTC_OP_RETURN_LEN: usize = 37;
@@ -511,8 +511,11 @@ impl AnchorGatewayClient for HttpAnchorGatewayClient {
                 "raw_tx_base64": self.raw_tx_hex,
             }),
         };
-        let auth = RpcAuth::Bearer(self.bearer_token.clone());
-        let raw = post_json_with_config(&self.endpoint, &body.to_string(), Some(&auth), None)?;
+        let raw = post_json_authenticated(
+            &self.endpoint,
+            &body.to_string(),
+            Some(self.bearer_token.as_str()),
+        )?;
         serde_json::from_str(&raw).map_err(|_| ChainError::AnchorAttestation("malformed"))
     }
 }

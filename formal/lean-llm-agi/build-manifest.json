@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "package": "llm_agi",
+  "target": "AGIKernel",
+  "facets": ["leanArts", "static", "shared"],
+  "lean_toolchain": "leanprover/lean4:v4.32.0",
+  "fixed_point_scale": 1000000,
+  "max_safe_fixed": 1000000000000,
+  "no_mathlib_kernel": true,
+  "no_sorry": true,
+  "sources": {
+    "AGIKernel.lean": {
+      "sha256": "e9aea6376fbcb2b2cca17c58a525f42780085220ddac4575a4e833f94ce401c3"
+    },
+    "AGIKernelParams.lean": {
+      "sha256": "126b6ec8762ffe7ca006d0694e4534252f0d57c27be76edb0fc3437b280fc8af"
+    },
+    "agi_validators.h": {
+      "sha256": "a38efa797caeeaae204dda4a064273535064de14d6f176be5e8271cb4ec4f1ad"
+    },
+    "lakefile.toml": {
+      "sha256": "7cc2c45bf85276444e65f54e0bb4b1907ae411c36a1269eeff8ca2a905285885"
+    },
+    "lean-toolchain": {
+      "sha256": "2773c517aa90b66ea8a2c52bddddf84393157797f8341be0df45294fff7fd32e"
+    }
+  },
+  "exported_symbols": [
+    "arkhe_agi_fixed_point_scale",
+    "arkhe_agi_validate_state",
+    "arkhe_agi_validate_transition",
+    "arkhe_agi_validate_perturbed_state",
+    "arkhe_agi_validate_contracting_step",
+    "arkhe_agi_validate_rsi_step_delta"
+  ],
+  "targets": {
+    "linux-x86_64": {
+      "kernel_artifact": "libllm__agi_AGIKernel.so",
+      "params_artifact": "libllm__agi_AGIKernelParams.so",
+      "lean_shared_artifact": "libleanshared.so",
+      "container_libdir": "/usr/local/lib/arkhe"
+    },
+    "linux-aarch64": {
+      "kernel_artifact": "libllm__agi_AGIKernel.so",
+      "params_artifact": "libllm__agi_AGIKernelParams.so",
+      "lean_shared_artifact": "libleanshared.so",
+      "container_libdir": "/usr/local/lib/arkhe"
+    },
+    "darwin-arm64": {
+      "kernel_artifact": "libllm__agi_AGIKernel.dylib",
+      "params_artifact": "libllm__agi_AGIKernelParams.dylib",
+      "lean_shared_artifact": "libleanshared.dylib",
+      "container_libdir": "/usr/local/lib/arkhe"
+    }
+  }
+}

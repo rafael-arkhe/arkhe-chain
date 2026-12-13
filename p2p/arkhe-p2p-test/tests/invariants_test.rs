@@ -716,13 +716,14 @@ fn test_committed_policy_files_enforced() {
     assert_eq!(rolled.version, "0.0.9");
 }
 
-/// Production Invariant I-07 integration test exercising `GovernanceExecutionGate`
-/// with `BftConsensusSimulator` and Ed25519 human quorum attestations.
+/// Production Invariant I-07 integration test exercising stateless `GovernanceExecutionGate`,
+/// `HumanQuorumRegistry`, `SignedGovernanceEnvelope`, and `BftConsensusSimulator`.
 #[test]
 fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum() {
     use arkhe_openclaw::{
         BftConsensusSimulator, BftRoundState, BftVote, GovernanceExecutionGate,
-        GovernanceGateError, HumanQuorumAttestation, ProposalScope,
+        GovernanceGateError, HumanQuorumAttestation, HumanQuorumRegistry, ProposalScope,
+        SignedGovernanceEnvelope, DEFAULT_MAX_ATTESTATION_AGE_SECS,
     };
     use ed25519_dalek::{SigningKey, VerifyingKey};
     use std::collections::HashMap;
@@ -751,9 +752,11 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         humans.insert(id.clone(), sk.verifying_key());
         human_keys.push((id, sk));
     }
-    let gate = GovernanceExecutionGate::new(humans, 2).expect("valid 2-of-3 human quorum");
+    let human_registry = HumanQuorumRegistry::new("arkhe-invariants", 1, humans, 2)
+        .expect("valid 2-of-3 human quorum registry");
 
-    let proposal = SelfImprovementProposal::new(
+    let now = 1_770_000_100;
+    let proposal = SelfImprovementProposal::new_with_scope(
         "autonomous_agent_42".into(),
         "Emenda constitucional e atualização de pesos protegidos".into(),
         "bafk2-protected-weights-v2".into(),
@@ -762,7 +765,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         ProposalScope::ConstitutionalAmendment,
     );
 
-    // 3 of 4 validators commit in BFT
+    // 3 of 4 validators commit in BFT and seal a QuorumCertificate
     for (vid, sk) in &val_keys[0..3] {
         let vote = BftVote::new_signed(
             &validator_set,
@@ -809,14 +812,14 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         }
     );
 
-    // With 2 valid Ed25519 human attestations -> execution permitted
+    // With 2 valid Ed25519 human attestations -> SignedGovernanceEnvelope verifies offline
     let att0 = HumanQuorumAttestation::new_signed(
         validator_set.chain_id(),
         validator_set.epoch(),
         human_keys[0].0.clone(),
         &proposal,
         true,
-        1770000050,
+        now - 50,
         &human_keys[0].1,
     )
     .unwrap();
@@ -826,7 +829,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         human_keys[1].0.clone(),
         &proposal,
         true,
-        1770000051,
+        now - 49,
         &human_keys[1].1,
     )
     .unwrap();
@@ -842,6 +845,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         .expect("2-of-3 valid Ed25519 human attestations must authorize execution");
     assert_eq!(permit.proposal_id, proposal.proposal_id);
     assert_eq!(permit.eval_verdict_hash, proposal.eval_verdict_hash);
+    assert_eq!(permit.verdict, ProposalVerdict::RequiresHumanQuorum);
     assert_eq!(permit.verified_human_signers.len(), 2);
 }
 

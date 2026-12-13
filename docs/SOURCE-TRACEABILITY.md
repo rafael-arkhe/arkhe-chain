@@ -1,18 +1,18 @@
-# Source Traceability
+# Rastreabilidade de Origem
 
-This environment derives from the supplied Arkhe draft and the reviewed
-Arkhe Work Environment baseline.
+Este ambiente deriva do rascunho fornecido do Arkhe e da linha de base revisada do
+Arkhe Work Environment.
 
-Source-derived architectural commitments:
-- cognition is replaceable and non-authoritative;
-- WorkerExecutionRecord is the cognition/kernel boundary;
-- containment is fail-closed;
-- cognition never writes directly to WormGraph;
-- cognition never holds signing authority;
-- memory preserves trajectory;
-- learning proposals require evidence and rollback;
-- the company is intended as client zero;
-- Work Environment is the defensible product term; AGI remains an empirical claim.
+Compromissos arquiteturais derivados da origem:
+- a cognição é substituível e não tem autoridade;
+- `WorkerExecutionRecord` é a fronteira entre cognição e kernel;
+- a contenção é fail-closed;
+- a cognição nunca escreve diretamente no WormGraph;
+- a cognição nunca detém autoridade de assinatura;
+- a memória preserva a trajetória;
+- propostas de aprendizado exigem evidência e rollback;
+- a empresa é prevista como cliente zero;
+- Work Environment é o termo defensável de produto; AGI permanece uma alegação empírica.
 
-This repository materializes those contracts as a reference environment. It does
-not silently upgrade design claims to empirical proof.
+Este repositório materializa esses contratos como um ambiente de referência. Ele não
+promove silenciosamente alegações de design a prova empírica.

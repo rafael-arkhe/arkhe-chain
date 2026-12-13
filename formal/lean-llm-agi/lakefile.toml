@@ -28,9 +28,6 @@ name = "Boundary"
 name = "ZenoParams"
 
 [[lean_lib]]
-name = "AGIParams"
-
-[[lean_lib]]
 name = "LLM"
 
 [[lean_lib]]
@@ -38,3 +35,7 @@ name = "AGI"
 
 [[lean_lib]]
 name = "Percolation"
+
+[[lean_exe]]
+name = "generate_agi_vectors"
+root = "GenerateVectors"

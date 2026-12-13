@@ -63,6 +63,7 @@ async fn host_payment_executor_isolates_provider_credentials() {
     let cert_der = certified.cert.der().clone();
     let key_der =
         rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    #[allow(deprecated)]
     let server_cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der.clone()], key_der)

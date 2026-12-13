@@ -1,0 +1,498 @@
+use arkhe_pix_bcb::certificates::{
+    CertificateRegistry, Environment, Purpose, TrustBrokerKey, TrustBrokerKeySet,
+};
+use arkhe_pix_bcb::{
+    BcbClient, CobCalendario, CobRequest, CobStatus, CobValor, GatewayClientAuth,
+    GatewayClientConfig, GatewayEndpoint, GatewayHttpClient, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    DEFAULT_MAX_RESPONSE_BYTES,
+};
+use arkhe_pix_bcb_native::certificates::{
+    NativeCertificateError, NativeCertificateRegistry, RevocationCheckInput, RevocationChecker,
+    RevocationDecision,
+};
+use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
+use arkhe_pix_bcb_native::x509::{certificate_sha256, IcpBrasilPolicy, TrustAnchorStore};
+use arkhe_pix_bcb_native::{NativeBcbClient, OAuth2Config};
+use arkhe_pix_gateway::{
+    PixGatewayConfig, PixGatewayServer, DEFAULT_ATTESTATION_TTL_SECS, DEFAULT_MAX_REQUEST_BYTES,
+    DEFAULT_SERVER_IO_TIMEOUT,
+};
+use const_oid::db::rfc5280::{
+    ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
+    ID_CE_SUBJECT_ALT_NAME, ID_KP_CLIENT_AUTH, ID_KP_SERVER_AUTH,
+};
+use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
+use const_oid::ObjectIdentifier;
+use der::asn1::{BitString, Ia5String, OctetString, UtcTime};
+use der::{Encode, EncodePem};
+use ed25519_dalek::SigningKey as EdSigningKey;
+use p256::ecdsa::{DerSignature, SigningKey};
+use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
+use rand_core::OsRng;
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use signature::Signer;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use x509_cert::ext::pkix::certpolicy::PolicyInformation;
+use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::{
+    BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectAltName,
+};
+use x509_cert::ext::Extension;
+use x509_cert::name::Name;
+use x509_cert::serial_number::SerialNumber;
+use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+use x509_cert::time::{Time, Validity};
+use x509_cert::{Certificate, TbsCertificate, Version};
+
+const ICP_BRASIL_PIX_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.76.1.2.101.1");
+
+fn alg() -> AlgorithmIdentifierOwned {
+    AlgorithmIdentifierOwned {
+        oid: ECDSA_WITH_SHA_256,
+        parameters: None,
+    }
+}
+
+fn utc(ts: u64) -> Time {
+    Time::UtcTime(UtcTime::from_unix_duration(Duration::from_secs(ts)).unwrap())
+}
+
+fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension {
+    Extension {
+        extn_id: oid,
+        critical,
+        extn_value: OctetString::new(value.to_der().unwrap()).unwrap(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cert(
+    serial: u64,
+    subject_dn: &str,
+    issuer_dn: &str,
+    subject_key: &SigningKey,
+    issuer_key: &SigningKey,
+    not_before: u64,
+    not_after: u64,
+    extensions: Vec<Extension>,
+) -> Certificate {
+    let spki_der = subject_key.verifying_key().to_public_key_der().unwrap();
+    let tbs = TbsCertificate {
+        version: Version::V3,
+        serial_number: SerialNumber::from(serial),
+        signature: alg(),
+        issuer: Name::from_str(issuer_dn).unwrap(),
+        validity: Validity {
+            not_before: utc(not_before),
+            not_after: utc(not_after),
+        },
+        subject: Name::from_str(subject_dn).unwrap(),
+        subject_public_key_info: SubjectPublicKeyInfoOwned::try_from(spki_der.as_bytes()).unwrap(),
+        issuer_unique_id: None,
+        subject_unique_id: None,
+        extensions: Some(extensions),
+    };
+    let tbs_der = tbs.to_der().unwrap();
+    let sig: DerSignature = issuer_key.sign(&tbs_der);
+    Certificate {
+        tbs_certificate: tbs,
+        signature_algorithm: alg(),
+        signature: BitString::from_bytes(sig.as_bytes()).unwrap(),
+    }
+}
+
+struct GoodRevocation(u64);
+impl RevocationChecker for GoodRevocation {
+    fn check_revocation(
+        &self,
+        _input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationDecision, NativeCertificateError> {
+        Ok(RevocationDecision {
+            revoked: false,
+            good_until: self.0,
+        })
+    }
+}
+
+#[test]
+fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let not_before = now - 3_600;
+    let not_after = now + 86_400;
+
+    let ca_dn = "CN=AC Raiz ICP-Brasil E2E Gateway,O=ICP-Brasil,C=BR";
+    let ca_key = SigningKey::random(&mut OsRng);
+    let ca_cert = build_cert(
+        1,
+        ca_dn,
+        ca_dn,
+        &ca_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: true,
+                    path_len_constraint: Some(0),
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+            ),
+        ],
+    );
+
+    let server_key = SigningKey::random(&mut OsRng);
+    let server_cert = build_cert(
+        2,
+        "CN=localhost,O=PSP E2E,C=BR",
+        ca_dn,
+        &server_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
+            ),
+            ext(
+                ID_CE_EXT_KEY_USAGE,
+                false,
+                &ExtendedKeyUsage(vec![ID_KP_SERVER_AUTH]),
+            ),
+            ext(
+                ID_CE_SUBJECT_ALT_NAME,
+                false,
+                &SubjectAltName(vec![GeneralName::DnsName(
+                    Ia5String::new("localhost").unwrap(),
+                )]),
+            ),
+        ],
+    );
+
+    let certpic_key = SigningKey::random(&mut OsRng);
+    let certpic_cert = build_cert(
+        3,
+        "CN=certpic-e2e.pix.example.br,O=Participante E2E,C=BR",
+        ca_dn,
+        &certpic_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
+            ),
+            ext(
+                ID_CE_EXT_KEY_USAGE,
+                false,
+                &ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH]),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+        ],
+    );
+
+    let ca_der = ca_cert.to_der().unwrap();
+    let ca_pem = ca_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+    let certpic_der = certpic_cert.to_der().unwrap();
+    let certpic_pem = certpic_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+    let certpic_key_pem = certpic_key
+        .to_pkcs8_pem(der::pem::LineEnding::LF)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let certpic_fp = certificate_sha256(&certpic_der);
+
+    // 1. Start local mTLS PSP stub expecting OAuth2 token + PUT /cob/{txid} + GET /pix/{e2eid}.
+    let mut client_roots = RootCertStore::empty();
+    client_roots
+        .add(CertificateDer::from(ca_der.clone()))
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
+            .build()
+            .unwrap();
+    let server_key_der =
+        PrivateKeyDer::try_from(server_key.to_pkcs8_der().unwrap().as_bytes().to_vec()).unwrap();
+    let tls_server_config = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(
+                vec![CertificateDer::from(server_cert.to_der().unwrap())],
+                server_key_der,
+            )
+            .unwrap(),
+    );
+
+    let txid = "E2E123456789012345678901234567";
+    let e2eid = "E98765432202612131030abcdefghijk";
+
+    let psp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let psp_port = psp_listener.local_addr().unwrap().port();
+    let psp_thread = thread::spawn(move || {
+        for step in 0..3 {
+            let (tcp, _) = psp_listener.accept().unwrap();
+            let conn = ServerConnection::new(tls_server_config.clone()).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut data = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = tls.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers_str = String::from_utf8_lossy(&data[..header_end]);
+            let content_length: usize = headers_str
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + content_length {
+                let n = tls.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&tmp[..n]);
+            }
+            let req_text = String::from_utf8_lossy(&data);
+            assert!(tls.conn.peer_certificates().is_some_and(|c| !c.is_empty()));
+
+            let (status, body) = match step {
+                0 => {
+                    assert!(req_text.starts_with("POST /oauth/token HTTP/1.1"));
+                    (
+                        200,
+                        serde_json::json!({
+                            "access_token": "e2e-psp-token",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        })
+                        .to_string(),
+                    )
+                }
+                1 => {
+                    assert!(req_text.starts_with(&format!("PUT /pix/v2/cob/{txid} HTTP/1.1")));
+                    (
+                        201,
+                        serde_json::json!({
+                            "calendario": { "criacao": "2026-12-13T10:30:00Z", "expiracao": 3600 },
+                            "txid": txid,
+                            "revisao": 0,
+                            "status": "ATIVA",
+                            "valor": { "original": "88.50" },
+                            "chave": "merchant@arkhe.example"
+                        })
+                        .to_string(),
+                    )
+                }
+                2 => {
+                    assert!(req_text.starts_with(&format!("GET /pix/v2/pix/{e2eid} HTTP/1.1")));
+                    (
+                        200,
+                        serde_json::json!({
+                            "endToEndId": e2eid,
+                            "txid": txid,
+                            "valor": "88.50",
+                            "horario": "2026-12-13T10:31:00Z",
+                            "chave": "merchant@arkhe.example",
+                            "devolucoes": []
+                        })
+                        .to_string(),
+                    )
+                }
+                _ => unreachable!(),
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tls.write_all(response.as_bytes()).unwrap();
+            tls.flush().unwrap();
+        }
+    });
+
+    // 2. Enroll CERTPIC in NativeCertificateRegistry and start PixGatewayServer.
+    let mut anchors = TrustAnchorStore::empty();
+    anchors.add_root_ca(&ca_der).unwrap();
+    let mut native_registry = NativeCertificateRegistry::empty();
+    let enrolled_fp = native_registry
+        .register_x509(
+            certpic_pem.as_bytes(),
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &anchors,
+            &IcpBrasilPolicy::default(),
+            &GoodRevocation(now + 3_600),
+            now,
+        )
+        .unwrap();
+    assert_eq!(enrolled_fp, certpic_fp);
+
+    let transport = Arc::new(
+        RustlsPspTransport::new(RustlsPspTransportConfig {
+            client_cert_chain_pem: certpic_pem.into_bytes(),
+            client_private_key_pem: certpic_key_pem,
+            channel_certificate_sha256: certpic_fp,
+            server_ca_certs_pem: ca_pem.into_bytes(),
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    );
+    let native_client = Arc::new(
+        NativeBcbClient::new(format!("https://localhost:{psp_port}/pix/v2"))
+            .with_transport(transport)
+            .with_oauth2(OAuth2Config {
+                token_url: format!("https://localhost:{psp_port}/oauth/token"),
+                client_id: "gw-client".into(),
+                client_secret: "gw-secret".into(),
+                scope: Some("cob.write pix.read".into()),
+                refresh_margin_secs: 60,
+            }),
+    );
+
+    let node_sk = EdSigningKey::from_bytes(&[71; 32]);
+    let gw_sk = EdSigningKey::from_bytes(&[72; 32]);
+    let broker_sk = EdSigningKey::from_bytes(&[73; 32]);
+
+    let client_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "app-node-1",
+        node_sk.verifying_key(),
+        now - 100,
+        now + 3_600,
+    )
+    .unwrap()])
+    .unwrap();
+    let gateway_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "pix-gw-1",
+        gw_sk.verifying_key(),
+        now - 100,
+        now + 3_600,
+    )
+    .unwrap()])
+    .unwrap();
+    let broker_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "pix-broker-1",
+        broker_sk.verifying_key(),
+        now - 100,
+        now + 3_600,
+    )
+    .unwrap()])
+    .unwrap();
+
+    let gateway = PixGatewayServer::new(
+        PixGatewayConfig {
+            gateway_key_id: "pix-gw-1".into(),
+            gateway_signing_key: gw_sk,
+            broker_key_id: "pix-broker-1".into(),
+            broker_signing_key: broker_sk,
+            client_keys,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
+            attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+        },
+        native_client,
+        Arc::new(native_registry),
+    )
+    .unwrap();
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_thread = thread::spawn(move || {
+        gateway.serve_tcp(gw_listener, Some(3)).unwrap();
+    });
+
+    // 3. Key-free application node uses arkhe-pix-bcb BcbClient + GatewayHttpClient.
+    let gw_client = GatewayHttpClient::new(GatewayClientConfig {
+        endpoint: GatewayEndpoint::Tcp(gw_addr),
+        host_header: "pix-gateway.internal".into(),
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(5),
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        client_auth: GatewayClientAuth::new("app-node-1", node_sk).unwrap(),
+        gateway_keys,
+    })
+    .unwrap();
+
+    let app_client = BcbClient::new("gateway://pix", gw_client);
+
+    // Fetch signed trust-broker attestations from gateway and build local key-free registry.
+    let attestations = app_client.fetch_attestations(Environment::Pix).unwrap();
+    assert_eq!(attestations.len(), 1);
+    let app_registry = CertificateRegistry::new(attestations, &broker_keys, now).unwrap();
+
+    // Create charge via PUT /cob/{txid} through gateway -> mTLS PSP.
+    let cob = app_client
+        .put_cob(
+            &app_registry,
+            &certpic_fp,
+            Environment::Pix,
+            now,
+            txid,
+            &CobRequest {
+                txid: None,
+                calendario: CobCalendario { expiracao: 3600 },
+                devedor: None,
+                valor: CobValor::from_cents(8_850).unwrap(),
+                chave: "merchant@arkhe.example".into(),
+                solicitacao_pagador: None,
+                info_adicionais: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(cob.txid, txid);
+    assert_eq!(cob.status, CobStatus::Ativa);
+
+    // Verify bank settlement via GET /pix/{e2eid} through gateway -> mTLS PSP.
+    let settlement = app_client
+        .get_pix_settlement(&app_registry, &certpic_fp, Environment::Pix, now, e2eid)
+        .unwrap();
+    assert_eq!(settlement.end_to_end_id, e2eid);
+    assert_eq!(settlement.txid.as_deref(), Some(txid));
+    assert_eq!(settlement.valor, "88.50");
+    assert_eq!(settlement.horario, "2026-12-13T10:31:00Z");
+
+    gw_thread.join().unwrap();
+    psp_thread.join().unwrap();
+}

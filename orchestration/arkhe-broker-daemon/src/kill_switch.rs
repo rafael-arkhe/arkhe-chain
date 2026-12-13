@@ -265,41 +265,36 @@ pub async fn serve_unix_socket_with_shutdown(
             arkhe_health::SyncHealthCheck::new("kill_switch", move || ctrl_check.state().is_ok()),
         ),
     );
-    serve_unix_socket_with_health_and_watch(
+    serve_unix_socket_with_health_and_shutdown(
         socket_path,
         allowed_operator_uids,
         controller,
         driver,
         registry,
-        shutdown.subscribe(),
+        shutdown,
     )
     .await
 }
 
-fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-    let listener = UnixListener::bind(socket_path).map_err(|e| {
-        format!(
-            "failed to bind kill-switch socket {}: {e}",
-            socket_path.display()
-        )
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to restrict kill-switch socket permissions: {e}"))?;
-    }
-
-    Ok(listener)
+/// Bind and serve the restricted Unix domain socket with a custom [`arkhe_health::HealthRegistry`]
+/// and an [`arkhe_supervisor::ShutdownToken`].
+pub async fn serve_unix_socket_with_health_and_shutdown(
+    socket_path: &Path,
+    allowed_operator_uids: Vec<u32>,
+    controller: Arc<KillSwitchController>,
+    driver: Arc<dyn PreemptionDriver>,
+    health_registry: Arc<arkhe_health::HealthRegistry>,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    serve_unix_socket_with_health_and_watch(
+        socket_path,
+        allowed_operator_uids,
+        controller,
+        driver,
+        health_registry,
+        shutdown.subscribe(),
+    )
+    .await
 }
 
 async fn run_unix_socket_loop(
@@ -338,6 +333,32 @@ async fn run_unix_socket_loop(
     }
     drop(listener);
     while peer_tasks.join_next().await.is_some() {}
+}
+
+fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
+    if let Some(parent) = socket_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let listener = UnixListener::bind(socket_path).map_err(|e| {
+        format!(
+            "failed to bind kill-switch socket {}: {e}",
+            socket_path.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to restrict kill-switch socket permissions: {e}"))?;
+    }
+
+    Ok(listener)
 }
 
 async fn handle_peer(
