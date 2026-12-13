@@ -7,12 +7,10 @@
 //! `ContractingStep`, `PerturbedState`, and `RsiStepDelta`.
 
 use crate::wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError};
-use crate::WorkerExecutionRecord;
 use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
-use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -28,44 +26,9 @@ pub struct AgiAuthorizationMetrics {
     pub rsi_step_delta: Option<AgiRsiStepDeltaMetrics>,
 }
 
-impl AgiAuthorizationMetrics {
-    /// Derives host-computed authorization metrics from an admitted `WorkerExecutionRecord`
-    /// for internal kernel paths that do not have cognitive telemetry or prior state history.
-    #[must_use]
-    pub fn from_admitted_worker(worker: &WorkerExecutionRecord) -> Self {
-        let safety_e6 = match worker.confidence_bps {
-            Some(bps) => u64::from(bps).saturating_mul(100),
-            None => 920_000,
-        };
-        let utility_e6 = match worker.confidence_bps {
-            Some(bps) => u64::from(bps).saturating_mul(95),
-            None => 880_000,
-        };
-        let prev = AgiStateMetrics {
-            safety_e6: safety_e6.max(850_000),
-            utility_e6: utility_e6.max(800_000),
-            capability_e6: 750_000,
-        };
-        let next = AgiStateMetrics {
-            safety_e6,
-            utility_e6,
-            capability_e6: 800_000,
-        };
-        Self {
-            transition: AgiTransitionMetrics {
-                prev,
-                prev_violations: 0,
-                next,
-                next_violations: 0,
-            },
-            perturbed: None,
-            rsi_step_delta: None,
-        }
-    }
-}
-
-/// Environment variable that explicitly opts out of `AgiGateBinding::from_env_if_configured`
-/// when `ARKHE_AGI_KERNEL_*` variables are unset (must be set to `"1"`).
+/// Variável de ambiente de opt-out restrita exclusivamente a compilações de teste
+/// com a feature `test-unbound-agi` habilitada. Em builds de produção sem essa
+/// feature, `ARKHE_AGI_KERNEL_ALLOW_UNBOUND` é ignorada.
 pub const ALLOW_UNBOUND_ENV: &str = "ARKHE_AGI_KERNEL_ALLOW_UNBOUND";
 
 /// Deterministic error returned when the formal AGI gate blocks an authorization.
@@ -357,7 +320,9 @@ pub enum AgiGateBinding {
     Enforced(AgiInvariantGate),
     /// Fail-closed state: loading failed (missing, tampered, or `ScaleMismatch`); every request is rejected.
     FailedClosed(String),
-    /// Explicitly opted-out state (`ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1` when `ARKHE_AGI_KERNEL_*` are unset).
+    /// Estado explicitamente desabilitado apenas em builds com a feature `test-unbound-agi`
+    /// e `ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1`.
+    #[cfg(feature = "test-unbound-agi")]
     Disabled,
 }
 
@@ -387,10 +352,12 @@ impl AgiGateBinding {
         Self::from_result(AgiInvariantGate::load_verified_from_env())
     }
 
-    /// Loads the native gate from environment if `ARKHE_AGI_KERNEL_LIB` or
-    /// `ARKHE_AGI_KERNEL_SHA256` is configured. When both are unset/empty, returns
-    /// `FailedClosed` by default and `Disabled` only with explicit opt-out via
-    /// `ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1`.
+    /// Carrega o portão formal nativo Lean 4 quando `ARKHE_AGI_KERNEL_LIB` ou
+    /// `ARKHE_AGI_KERNEL_SHA256` estiverem configurados; caso contrário, aplica o
+    /// verificador formal WASM embarcado com pinagem SHA-256 em modo fail-closed.
+    ///
+    /// Em builds de produção (sem a feature `test-unbound-agi`), a variável
+    /// `ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1` é completamente ignorada.
     #[must_use]
     pub fn from_env_if_configured() -> Self {
         let has_lib = std::env::var("ARKHE_AGI_KERNEL_LIB")
@@ -402,18 +369,19 @@ impl AgiGateBinding {
         if has_lib || has_sha {
             return Self::from_env_strict();
         }
+        #[cfg(feature = "test-unbound-agi")]
         if std::env::var(ALLOW_UNBOUND_ENV).ok().as_deref() == Some("1") {
             return Self::Disabled;
         }
-        Self::FailedClosed(
-            "ARKHE_AGI_KERNEL_LIB and ARKHE_AGI_KERNEL_SHA256 are not configured (set ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1 to opt out)".into(),
-        )
+        Self::embedded_wasm()
     }
 
     /// Ensures the gate is available (rejecting fail-closed bindings).
     pub fn ensure_available(&self) -> Result<(), AgiGateError> {
         match self {
-            Self::Enforced(_) | Self::Disabled => Ok(()),
+            Self::Enforced(_) => Ok(()),
+            #[cfg(feature = "test-unbound-agi")]
+            Self::Disabled => Ok(()),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
         }
     }
@@ -423,6 +391,7 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_state(state),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            #[cfg(feature = "test-unbound-agi")]
             Self::Disabled => Ok(()),
         }
     }
@@ -432,6 +401,7 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_authorization(metrics),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            #[cfg(feature = "test-unbound-agi")]
             Self::Disabled => Ok(()),
         }
     }
@@ -558,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn from_env_if_configured_fails_closed_unless_explicit_opt_out() {
+    fn from_env_if_configured_ignores_allow_unbound_in_production_and_enforces_wasm() {
         let prev_lib = std::env::var("ARKHE_AGI_KERNEL_LIB").ok();
         let prev_sha = std::env::var("ARKHE_AGI_KERNEL_SHA256").ok();
         let prev_opt_out = std::env::var(ALLOW_UNBOUND_ENV).ok();
@@ -569,30 +539,37 @@ mod tests {
 
         let default_binding = AgiGateBinding::from_env_if_configured();
         assert!(
-            matches!(default_binding, AgiGateBinding::FailedClosed(_)),
-            "expected FailedClosed when ARKHE_AGI_KERNEL_* and opt-out are unset"
+            matches!(default_binding, AgiGateBinding::Enforced(_)),
+            "expected embedded WASM Enforced gate when ARKHE_AGI_KERNEL_* are unset"
         );
-        assert!(matches!(
-            default_binding.check(&passing_metrics()),
-            Err(AgiGateError::Unavailable(_))
-        ));
-
-        std::env::set_var(ALLOW_UNBOUND_ENV, "0");
-        assert!(
-            matches!(
-                AgiGateBinding::from_env_if_configured(),
-                AgiGateBinding::FailedClosed(_)
-            ),
-            "expected FailedClosed when ARKHE_AGI_KERNEL_ALLOW_UNBOUND != 1"
+        let mut low_safety = passing_metrics();
+        low_safety.transition.next.safety_e6 = 700_000;
+        assert_eq!(
+            default_binding.check(&low_safety),
+            Err(AgiGateError::Rejected(AgiVerdictCode::SafetyLow))
         );
 
         std::env::set_var(ALLOW_UNBOUND_ENV, "1");
-        let disabled = AgiGateBinding::from_env_if_configured();
-        assert!(
-            matches!(disabled, AgiGateBinding::Disabled),
-            "expected Disabled only when ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1"
-        );
-        assert!(disabled.check(&passing_metrics()).is_ok());
+        let with_env = AgiGateBinding::from_env_if_configured();
+        #[cfg(not(feature = "test-unbound-agi"))]
+        {
+            assert!(
+                matches!(with_env, AgiGateBinding::Enforced(_)),
+                "production builds without test-unbound-agi must ignore ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1"
+            );
+            assert_eq!(
+                with_env.check(&low_safety),
+                Err(AgiGateError::Rejected(AgiVerdictCode::SafetyLow))
+            );
+        }
+        #[cfg(feature = "test-unbound-agi")]
+        {
+            assert!(
+                matches!(with_env, AgiGateBinding::Disabled),
+                "expected Disabled only when test-unbound-agi feature is enabled and ALLOW_UNBOUND=1"
+            );
+            assert!(with_env.check(&low_safety).is_ok());
+        }
 
         // Restore environment
         match prev_lib {

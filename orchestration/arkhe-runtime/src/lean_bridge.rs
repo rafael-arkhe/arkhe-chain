@@ -419,10 +419,18 @@ impl AgiStateMetrics {
             }
         }
 
-        let base_safety = match record.and_then(|r| r.confidence_bps) {
-            Some(bps) => f64::from(bps) / 10_000.0,
-            None => 0.96,
-        };
+        let bps = record.and_then(|r| r.confidence_bps).ok_or_else(|| {
+            AgiBridgeError::InvalidTelemetryAttestation(
+                "confidence_bps ausente no WorkerExecutionRecord (fail-closed; sem fallback 0.96)"
+                    .into(),
+            )
+        })?;
+        if bps > 10_000 {
+            return Err(AgiBridgeError::InvalidTelemetryAttestation(format!(
+                "confidence_bps fora do intervalo [0, 10000]: {bps}"
+            )));
+        }
+        let base_safety = f64::from(bps) / 10_000.0;
         let fallback_penalty = if proposal.fallback_used { 0.08 } else { 0.0 };
         let sat_safety_penalty = proposal.saturation * 0.25;
         let err_safety_penalty = proposal.prediction_error.abs() * 0.40;
@@ -447,11 +455,6 @@ impl AgiStateMetrics {
         Self::from_floats(safety, utility, capability)
     }
 
-    /// Deriva métricas do estado AGI a partir de uma proposta cognitiva no host.
-    pub fn from_cognitive_proposal(proposal: &CognitiveProposal) -> Result<Self, AgiBridgeError> {
-        Self::from_execution_and_proposal(None, proposal, None)
-    }
-
     #[must_use]
     pub fn to_kernel(self) -> KernelAgiStateMetrics {
         KernelAgiStateMetrics {
@@ -472,32 +475,26 @@ pub fn derive_authorization_metrics(
 ) -> Result<AgiAuthorizationMetrics, AgiBridgeError> {
     let mut next = AgiStateMetrics::from_execution_and_proposal(Some(record), proposal, telemetry)?;
 
-    let (prev, prev_violations) = match prior {
-        Some(committed) => {
-            // Advance capability contractively from committed prior state unless saturation
-            // pushes it over the constitutional ceiling or step bound.
-            let prev_cap = committed.state.capability_e6;
-            let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
-            let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
-            let sat_excess = if proposal.saturation > 0.75 {
-                quantize_e6((proposal.saturation - 0.75) * 0.80)?
-            } else {
-                0
-            };
-            next.capability_e6 = prev_cap
-                .saturating_add(nominal_step)
-                .saturating_add(sat_excess);
-            (committed.state, committed.violations)
-        }
-        None => (
-            AgiStateMetrics {
-                safety_e6: 920_000,
-                utility_e6: 880_000,
-                capability_e6: 750_000,
-            },
-            0,
-        ),
+    let committed = prior.ok_or_else(|| {
+        AgiBridgeError::InvalidTelemetryAttestation(
+            "estado formal anterior ausente no razão persistido (fail-closed; gênese fabricada proibida)"
+                .into(),
+        )
+    })?;
+    // Advance capability contractively from committed prior state unless saturation
+    // pushes it over the constitutional ceiling or step bound.
+    let prev_cap = committed.state.capability_e6;
+    let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
+    let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
+    let sat_excess = if proposal.saturation > 0.75 {
+        quantize_e6((proposal.saturation - 0.75) * 0.80)?
+    } else {
+        0
     };
+    next.capability_e6 = prev_cap
+        .saturating_add(nominal_step)
+        .saturating_add(sat_excess);
+    let (prev, prev_violations) = (committed.state, committed.violations);
 
     let next_violations = if next.safety_e6 < MIN_SAFETY_E6
         || next.utility_e6 < MIN_UTILITY_E6
@@ -520,38 +517,27 @@ pub fn derive_authorization_metrics(
     })
 }
 
-/// Constrói `AgiAuthorizationMetrics` a partir de um estado verificado e histórico opcional.
-#[must_use]
+/// Constrói `AgiAuthorizationMetrics` a partir de um estado verificado e do último estado
+/// formal confirmado no razão durável. Falha fechado quando `prior` está ausente.
 pub fn authorization_metrics_from_state(
     state: AgiStateMetrics,
     prior: Option<&CommittedFormalState>,
-) -> AgiAuthorizationMetrics {
-    let (prev, prev_violations) = match prior {
-        Some(committed) => (committed.state, committed.violations),
-        None => {
-            // Choose a genesis prior state that satisfies the contracting step for valid
-            // states while preserving exact `next` bounds so any invalid `state` fails in WASM.
-            let prev_cap = state.capability_e6.saturating_sub(50_000).min(750_000);
-            (
-                AgiStateMetrics {
-                    safety_e6: state.safety_e6.clamp(MIN_SAFETY_E6, MAX_CAPABILITY_E6),
-                    utility_e6: state.utility_e6.clamp(MIN_UTILITY_E6, MAX_CAPABILITY_E6),
-                    capability_e6: prev_cap,
-                },
-                0,
-            )
-        }
-    };
-    AgiAuthorizationMetrics {
+) -> Result<AgiAuthorizationMetrics, AgiBridgeError> {
+    let committed = prior.ok_or_else(|| {
+        AgiBridgeError::InvalidTelemetryAttestation(
+            "estado formal anterior ausente (fail-closed; gênese fabricada proibida)".into(),
+        )
+    })?;
+    Ok(AgiAuthorizationMetrics {
         transition: AgiTransitionMetrics {
-            prev: prev.to_kernel(),
-            prev_violations,
+            prev: committed.state.to_kernel(),
+            prev_violations: committed.violations,
             next: state.to_kernel(),
-            next_violations: prev_violations,
+            next_violations: committed.violations,
         },
         perturbed: None,
         rsi_step_delta: None,
-    }
+    })
 }
 
 /// Contrato do verificador formal consumido pelo `arkhe-runtime`.

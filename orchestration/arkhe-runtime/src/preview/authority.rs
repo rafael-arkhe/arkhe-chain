@@ -167,7 +167,6 @@ pub async fn admit(
         policy_digest: parameters,
     };
     let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
     match ContainmentGate::with_capability_gate(
         Policy { target, parameters },
         arkhe_gate::Gate {
@@ -179,7 +178,7 @@ pub async fn admit(
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
-    .authorize_admitted_with_metrics(&intent, &worker, &binding, &reader, &agi_metrics)
+    .authorize_admitted(&intent, &worker, &binding, &reader)
     .await
     {
         AuthorizationDecision::Allow { authorization_ref } => Ok(authorization_ref),

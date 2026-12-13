@@ -19,6 +19,7 @@ use arkhe_verify_core::pipeline_receipt::{
 };
 
 pub mod ap2_role_connector;
+pub mod attestation_client;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod authenticated_dispatch;
 #[cfg(feature = "cognition-full")]
@@ -204,6 +205,34 @@ impl<R: PolicyResolver> Runtime<R> {
                     .await
             }
         }
+    }
+
+    /// Autoriza uma intenção protegida requisitando uma atestação Ed25519 fresca ao
+    /// serviço verificador isolado (`arkhe-attestation-daemon`) e validando-a no
+    /// [`ContainmentGate`]. Em caso de indisponibilidade do serviço verificador,
+    /// retorna `AuthorizationDecision::Reject` em modo estritamente fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_protected_work_attested<E: EvidenceReader>(
+        &self,
+        client: &attestation_client::AttestationClient,
+        evidence: &E,
+        request: arkhe_attestation_daemon::AttestationRequest,
+        now: i64,
+    ) -> AuthorizationDecision {
+        let intent = request.intent.clone();
+        let worker = request.worker.clone();
+        let policy = request.policy.clone();
+        let attestation = match client.request_attestation(request).await {
+            Ok(att) => att,
+            Err(err) => {
+                return AuthorizationDecision::Reject {
+                    reason: err.to_string(),
+                };
+            }
+        };
+        self.gate
+            .authorize_admitted_with_attestation(&intent, &worker, &policy, evidence, &attestation, now)
+            .await
     }
 }
 
