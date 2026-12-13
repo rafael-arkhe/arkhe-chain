@@ -8,6 +8,7 @@ fora do par `(owner_repo, canonical_path)` registrado em `architecture-registry.
 from __future__ import annotations
 
 import argparse
+import configparser
 import hashlib
 import json
 import os
