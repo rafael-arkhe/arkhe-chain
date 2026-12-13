@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import inspect
 import unittest
-
 from unittest import mock
 
 from arkhe_runtime import embodiment, orchestrator
