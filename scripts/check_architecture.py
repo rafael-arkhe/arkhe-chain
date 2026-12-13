@@ -204,7 +204,7 @@ def main():
         check(pin.get(key)==client[key],'unpinned client drifted: '+key)
     task_spec=architecture['eval_task']
     task=json.loads((ROOT/task_spec['path']).read_text())
-    check(task.get('id')==task_spec['id'] and task.get('frozen') is False and task.get('human_hours') is None,'eval task is not the unfrozen null task')
+    check(task.get('id')==task_spec['id'] and task.get('frozen') is task_spec['frozen'] and task.get('human_hours')==task_spec['human_hours'],'eval task drifted from architecture spec')
     check(task.get('write_set_excludes')==task_spec['write_set_excludes'],'eval write set drifted')
     for path in task_spec['write_set_excludes']:
         check((ROOT/path).is_dir(),'eval write exclusion missing: '+path)
