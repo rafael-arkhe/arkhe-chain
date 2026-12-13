@@ -133,6 +133,7 @@ exclude = [
   "p2p/crates/common/arkhe-zkvm-guest",
   "verification/spdx-zk-guest",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
+  "contracts/agievm/stylus-metacognitive-gate",
 ]
 
 [workspace.package]

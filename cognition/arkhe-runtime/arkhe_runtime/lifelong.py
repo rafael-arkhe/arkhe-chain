@@ -25,6 +25,12 @@ import numpy as np
 
 from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compute_weights_hash
 from arkhe_runtime.perception import l2_normalize
+from arkhe_runtime.stylus_gate import (
+    StylusGateClient,
+    StylusSubmissionResult,
+    StylusTransitionPayload,
+    build_signed_stylus_transition,
+)
 
 _ENCODER = ("W1", "b1", "W2", "b2")
 
@@ -43,6 +49,9 @@ class LifelongProjector:
         authority_client: object | None = None,
         enforce_gate: bool = True,
         seed: int = 42,
+        stylus_client: StylusGateClient | None = None,
+        stylus_signing_key: bytes | object | None = None,
+        target_model_address: str = "0x0000000000000000000000000000000000000001",
     ):
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim
@@ -52,6 +61,12 @@ class LifelongProjector:
         self.reward_weight = reward_weight
         self.next_weight = next_weight
         self.enforce_gate = enforce_gate
+        self.stylus_client = stylus_client
+        self.stylus_signing_key = stylus_signing_key
+        self.target_model_address = target_model_address
+        self._stylus_nonce = 0
+        self.last_stylus_payload: StylusTransitionPayload | None = None
+        self.last_stylus_result: StylusSubmissionResult | None = None
         rng = np.random.RandomState(seed)
         self.W1 = rng.normal(0.0, 0.4, (4, hidden_dim))
         self.b1 = np.zeros(hidden_dim)
@@ -61,10 +76,15 @@ class LifelongProjector:
         self.b_r = 0.0
         self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
         self.b_x = np.zeros(4)
-        self.gate = gate or MetacognitiveGate(
-            initial_weights=self._encoder_weights(),
-            forgetting_probe=lambda _before, after: self.forgetting_of(after),
-        )
+        if gate is not None:
+            self.gate = gate
+        elif stylus_client is not None:
+            self.gate = None
+        else:
+            self.gate = MetacognitiveGate(
+                initial_weights=self._encoder_weights(),
+                authority_client=authority_client,
+            )
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
         self.fisher = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
         self._fisher_acc = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
@@ -138,6 +158,70 @@ class LifelongProjector:
         }
         return grads, fwd, float(0.5 * reward_error ** 2), float(np.mean(next_error ** 2))
 
+    def build_stylus_transition(
+        self,
+        *,
+        proposal_id: str,
+        weights_before: dict[str, np.ndarray],
+        weights_after: dict[str, np.ndarray],
+        budget_ratio: float,
+        forgetting_estimate: float,
+        model_id_after: str | None = None,
+        target_model_address: str | None = None,
+        target_scope: str = "lifelong_projector.encoder",
+        nonce: int | None = None,
+    ) -> StylusTransitionPayload:
+        """Constrói e assina via Ed25519 uma transição em ponto fixo para `StylusMetacognitiveGate`."""
+        if self.stylus_signing_key is None:
+            raise ValueError("`stylus_signing_key` precisa estar configurada para assinar transições Stylus")
+        effective_nonce = self._stylus_nonce + 1 if nonce is None else int(nonce)
+        self._stylus_nonce = effective_nonce
+        payload = build_signed_stylus_transition(
+            proposal_id=proposal_id,
+            model_id_after=model_id_after or f"lifelong-model-{proposal_id}-{effective_nonce}",
+            target_model_address=target_model_address or self.target_model_address,
+            target_scope=target_scope,
+            weights_before=weights_before,
+            weights_after=weights_after,
+            budget_ratio=budget_ratio,
+            forgetting_estimate=forgetting_estimate,
+            nonce=effective_nonce,
+            signing_key=self.stylus_signing_key,
+        )
+        self.last_stylus_payload = payload
+        return payload
+
+    def submit_to_stylus_gate(
+        self,
+        *,
+        proposal_id: str,
+        weights_before: dict[str, np.ndarray],
+        weights_after: dict[str, np.ndarray],
+        budget_ratio: float,
+        forgetting_estimate: float,
+        model_id_after: str | None = None,
+        target_model_address: str | None = None,
+        target_scope: str = "lifelong_projector.encoder",
+        nonce: int | None = None,
+    ) -> tuple[StylusTransitionPayload, StylusSubmissionResult]:
+        """Assina e submete a transição em ponto fixo diretamente à ABI do contrato Stylus."""
+        if self.stylus_client is None:
+            raise ValueError("`stylus_client` precisa estar configurado para submeter transições Stylus")
+        payload = self.build_stylus_transition(
+            proposal_id=proposal_id,
+            weights_before=weights_before,
+            weights_after=weights_after,
+            budget_ratio=budget_ratio,
+            forgetting_estimate=forgetting_estimate,
+            model_id_after=model_id_after,
+            target_model_address=target_model_address,
+            target_scope=target_scope,
+            nonce=nonce,
+        )
+        result = self.stylus_client.submit_transition(payload)
+        self.last_stylus_result = result
+        return payload, result
+
     def propose_and_apply(
         self,
         raw: np.ndarray,
@@ -145,6 +229,8 @@ class LifelongProjector:
         reward: float = 0.0,
         next_raw: np.ndarray | None = None,
         update_encoder: bool = True,
+        model_id_after: str | None = None,
+        target_model_address: str | None = None,
     ) -> dict:
         raw = np.asarray(raw, dtype=float)
         if next_raw is None:
@@ -179,8 +265,23 @@ class LifelongProjector:
         )
         proof_hash: str | None = None
         model_hash_after: str | None = None
+        stylus_result: StylusSubmissionResult | None = None
         if not update_encoder:
             allowed, status = False, "HEAD_ONLY"
+        elif self.stylus_client is not None and self.stylus_signing_key is not None:
+            _payload, stylus_result = self.submit_to_stylus_gate(
+                proposal_id=proposal_id,
+                weights_before=weights_before,
+                weights_after=proposed,
+                budget_ratio=budget_ratio,
+                forgetting_estimate=forgetting,
+                model_id_after=model_id_after,
+                target_model_address=target_model_address,
+            )
+            allowed = stylus_result.approved
+            status = stylus_result.status
+            proof_hash = stylus_result.proof_hash_hex
+            model_hash_after = stylus_result.model_hash_after_hex
         elif self.enforce_gate:
             decision = self.gate.evaluate_proposal(proposal)
             allowed = decision.approved
@@ -198,7 +299,7 @@ class LifelongProjector:
             self.lr = max(1e-4, self.lr * 0.5)
         self.replay.append(raw.copy())
         self.last_status = status
-        return {
+        result = {
             "applied": allowed,
             "status": status,
             "delta_norm": delta_norm,
@@ -210,6 +311,11 @@ class LifelongProjector:
             "proof_hash": proof_hash,
             "model_hash_after": model_hash_after,
         }
+        if stylus_result is not None:
+            result["stylus_status_code"] = stylus_result.status_code
+            result["stylus_calldata"] = stylus_result.calldata_hex
+            result["stylus_tx_hash"] = stylus_result.tx_hash
+        return result
 
     def consolidate(self) -> bool:
         """Freeze the current encoder as the elastic reference for the task just learned."""
@@ -271,7 +377,7 @@ class LifelongProjector:
         self.W_x = coef[:-1]
         self.b_x = coef[-1]
 
-    def copy_from(self, other: "LifelongProjector", reset_reward_head: bool = False) -> None:
+    def copy_from(self, other: LifelongProjector, reset_reward_head: bool = False) -> None:
         for name in ("W1", "b1", "W2", "b2", "w_r", "W_x", "b_x"):
             setattr(self, name, getattr(other, name).copy())
         if reset_reward_head:
