@@ -3,9 +3,9 @@ pub mod gate;
 pub mod ipc;
 pub mod lease;
 pub mod ledger;
-pub mod policy;
-pub mod promotion;
+pub mod prover;
 pub mod quorum;
+pub mod receipt;
 
 pub use constitutional::{
     ConstitutionalEnvelope, ConstitutionalUpdatePackage, ConstitutionalValidationEvidence,
@@ -28,17 +28,13 @@ pub use lease::{
     HUMAN_QUORUM_SIG_DOMAIN,
 };
 pub use ledger::{AuditEventType, AuditLedger, AuditLedgerEntry, LedgerError};
-pub use policy::{
-    is_forbidden_scope, AuthorityPolicyManifest, PolicyStepDeltaBounds, DEFAULT_ALLOWED_SCOPES,
-    FORBIDDEN_SCOPE_TOKENS,
-};
-pub use promotion::{
-    compute_delta_norm, compute_forgetting_from_probes, compute_weights_hash, PromotionMetrics,
-    PromotionRequest, PromotionTracker, ReferenceProbePayload, TensorData, WeightChunkStore,
-    WeightPayload,
-};
+pub use prover::BftQuorumProofDispatcher;
 pub use quorum::{
     current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
     ProposalEvaluationResult, ProposalRecord, WeightGateEvaluationResult, WeightGateStateSnapshot,
     DEFAULT_WEIGHT_GATE_ID,
+};
+pub use receipt::{
+    ConstitutionalEnvelopeSummary, EvaluationReceipt, EvaluatorKeyRegistry,
+    GuardrailPolicyDeltaSummary, ReceiptError, StepMetricsSummary, RECEIPT_SCHEMA_VERSION,
 };

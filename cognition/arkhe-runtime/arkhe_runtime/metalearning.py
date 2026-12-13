@@ -52,7 +52,7 @@ class MetaController:
         self._proposal_seq = 0
         self.gate = gate or MetacognitiveGate(
             initial_weights=self._state_vector(),
-            authority_client=authority_client,
+            forgetting_probe=lambda _before, _after: 0.0,
         )
 
     def _state_vector(

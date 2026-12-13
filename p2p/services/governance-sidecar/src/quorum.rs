@@ -4,9 +4,10 @@ use crate::gate::{
 };
 use crate::lease::{GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier};
 use crate::ledger::{AuditEventType, AuditLedger, LedgerError};
-use crate::policy::AuthorityPolicyManifest;
-use crate::promotion::{
-    resolve_weight_payload, PromotionMetrics, PromotionRequest, PromotionTracker, WeightChunkStore,
+use crate::receipt::{EvaluationReceipt, EvaluatorKeyRegistry, ReceiptError};
+use arkhe_ann_spec::{
+    verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
+    RsiVerificationPolicy,
 };
 use arkhe_agi_lean_bridge::{default_library_path, AgiKernelValidator, AuthorityStepDeltaBounds};
 use arkhe_ann_spec::RsiEvidenceBundle;
@@ -322,55 +323,13 @@ impl GovernanceEngine {
             config.human_operators.clone(),
             config.human_quorum_threshold,
         )?;
-        let policy = match config.policy_manifest {
-            Some(manifest) => manifest,
-            None => AuthorityPolicyManifest::with_trusted_pubkeys(config.trusted_telemetry_pubkeys),
-        };
-        policy.validate().map_err(GovernanceError::InvalidPolicy)?;
-
-        let lean_kernel = if policy.require_lean_kernel {
-            let expected_sha = policy.agi_kernel_sha256.as_deref().ok_or_else(|| {
-                GovernanceError::InvalidPolicy(
-                    "ARKHE_AGI_KERNEL_SHA256 obrigatório quando require_lean_kernel=true"
-                        .to_string(),
-                )
-            })?;
-            let lib_path = policy
-                .agi_kernel_lib_path
-                .clone()
-                .unwrap_or_else(default_library_path);
-            let validator = AgiKernelValidator::load_from_path_with_sha256(&lib_path, expected_sha)
-                .map_err(|e| {
-                    GovernanceError::InvalidPolicy(format!(
-                        "Falha ao carregar kernel Lean 4 verificado por SHA-256: {e}"
-                    ))
-                })?;
-            Some(validator)
-        } else if let (Some(expected_sha), Some(lib_path)) = (
-            policy
-                .agi_kernel_sha256
-                .as_deref()
-                .filter(|s| !s.trim().is_empty()),
-            policy.agi_kernel_lib_path.as_ref(),
-        ) {
-            let validator = AgiKernelValidator::load_from_path_with_sha256(lib_path, expected_sha)
-                .map_err(|e| {
-                    GovernanceError::InvalidPolicy(format!(
-                        "Falha ao carregar kernel Lean 4 verificado por SHA-256: {e}"
-                    ))
-                })?;
-            Some(validator)
-        } else {
-            None
-        };
-
-        let constitutional_verifier = ConstitutionalVerifier::new(
-            policy.current_epoch,
-            policy.constitutional_quorum,
-            &policy.authorized_constitutional_verifiers,
-        )
-        .map_err(GovernanceError::InvalidPolicy)?;
-
+        if config.trusted_telemetry_pubkeys.is_empty() {
+            return Err(GovernanceError::InvalidEvidence(
+                "Lista trusted_telemetry_pubkeys não pode ser vazia (fail-closed).".to_string(),
+            ));
+        }
+        let trusted_telemetry_pubkeys = config.trusted_telemetry_pubkeys;
+        let convergence_bounds = ConvergenceBounds::default();
         let validator_set = ValidatorSet::new(
             SIDECAR_CHAIN_ID,
             SIDECAR_INITIAL_EPOCH,
@@ -569,6 +528,29 @@ impl GovernanceEngine {
         Ok((sealed, permit))
     }
 
+    /// Configura o registro de chaves públicas confiáveis/revogadas do avaliador isolado.
+    pub fn with_evaluator_keys(mut self, evaluator_keys: EvaluatorKeyRegistry) -> Self {
+        *self.gate.evaluator_keys_mut() = evaluator_keys;
+        self
+    }
+
+    /// Rotaciona chaves públicas do avaliador em tempo de execução sem recompilação.
+    pub fn rotate_evaluator_keys(
+        &mut self,
+        new_trusted: Vec<[u8; 32]>,
+        revoke: Vec<[u8; 32]>,
+    ) -> Result<(), GovernanceError> {
+        self.gate
+            .evaluator_keys_mut()
+            .rotate_keys(new_trusted, revoke)?;
+        Ok(())
+    }
+
+    /// Revoga uma chave pública de avaliador imediatamente sem recompilação.
+    pub fn revoke_evaluator_key(&mut self, pubkey: [u8; 32]) {
+        self.gate.evaluator_keys_mut().revoke_key(pubkey);
+    }
+
     fn next_lease_id(&mut self, runtime_id: &str, now: u64) -> String {
         self.lease_counter += 1;
         format!("lease-{runtime_id}-{now}-{}", self.lease_counter)
@@ -612,7 +594,8 @@ impl GovernanceEngine {
             json!({
                 "checkpoint_digest": checkpoint_digest,
                 "evidence_hash": evidence_hash,
-                "policy_digest": self.policy.digest_hex(),
+                "evaluator_receipt_hash": decision.evaluator_receipt_hash,
+                "benchmark_suite_digest": decision.benchmark_suite_digest,
                 "allowed": decision.allowed,
                 "action": decision.action.as_str(),
                 "reason": decision.reason,
@@ -1343,6 +1326,8 @@ impl GovernanceEngine {
                             interrupt_signal: None,
                             verdict: None,
                             evidence_accumulator_hash: Some(evidence_hash.clone()),
+                            evaluator_receipt_hash: None,
+                            benchmark_suite_digest: None,
                             error: None,
                         },
                         now,
@@ -1591,6 +1576,8 @@ impl GovernanceEngine {
                         interrupt_signal: None,
                         verdict: None,
                         evidence_accumulator_hash: Some(record.evidence_hash.clone()),
+                        evaluator_receipt_hash: None,
+                        benchmark_suite_digest: None,
                         error: None,
                     },
                     now,
@@ -1787,6 +1774,8 @@ impl GovernanceEngine {
                         interrupt_signal: None,
                         verdict: None,
                         evidence_accumulator_hash: Some(record.evidence_hash.clone()),
+                        evaluator_receipt_hash: None,
+                        benchmark_suite_digest: None,
                         error: None,
                     },
                     now,

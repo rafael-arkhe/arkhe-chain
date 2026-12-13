@@ -175,10 +175,7 @@ pub fn generate_tee_attestation(
 }
 
 fn extract_p256_verifying_key(cert: &Certificate) -> Result<P256VerifyingKey, &'static str> {
-    let spki = cert
-        .tbs_certificate
-        .subject_public_key_info
-        .owned_to_ref();
+    let spki = cert.tbs_certificate.subject_public_key_info.owned_to_ref();
     let key_bytes = spki
         .subject_public_key
         .as_bytes()
@@ -211,15 +208,16 @@ fn verify_amd_sev_snp_quote(
     // ECDSA P-256 raw signature (r: 32 bytes at +0, s: 32 bytes at +72 or contiguous 64 bytes).
     let sig_block = &quote[SEV_SNP_SIG_OFFSET..SEV_SNP_SIG_OFFSET + 144];
     let mut rs = [0u8; 64];
-    let has_padded_slot = sig_block[32..72].iter().all(|&b| b == 0)
-        && sig_block[72..104].iter().any(|&b| b != 0);
+    let has_padded_slot =
+        sig_block[32..72].iter().all(|&b| b == 0) && sig_block[72..104].iter().any(|&b| b != 0);
     if has_padded_slot {
         rs[..32].copy_from_slice(&sig_block[0..32]);
         rs[32..64].copy_from_slice(&sig_block[72..104]);
     } else {
         rs.copy_from_slice(&sig_block[0..64]);
     }
-    let sig = P256Signature::from_slice(&rs).map_err(|_| "malformed AMD SEV-SNP ECDSA signature")?;
+    let sig =
+        P256Signature::from_slice(&rs).map_err(|_| "malformed AMD SEV-SNP ECDSA signature")?;
     let vcek_vk = extract_p256_verifying_key(leaf_cert)?;
     vcek_vk
         .verify(signed_body, &sig)
@@ -255,8 +253,11 @@ fn verify_intel_tdx_dcap_quote(
         return Err("Intel TDX DCAP hardware REPORT_DATA mismatch");
     }
 
-    let sig_data_len =
-        u32::from_le_bytes(quote[TDX_SIGNED_LEN..TDX_SIGNED_LEN + 4].try_into().unwrap()) as usize;
+    let sig_data_len = u32::from_le_bytes(
+        quote[TDX_SIGNED_LEN..TDX_SIGNED_LEN + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
     let sig_data_start = TDX_SIGNED_LEN + 4;
     let sig_data_end = sig_data_start
         .checked_add(sig_data_len)
@@ -453,7 +454,8 @@ pub fn verify_tee_attestation(
         let mut chain = Vec::with_capacity(hw.cert_chain_der_hex.len());
         for cert_hex in &hw.cert_chain_der_hex {
             let der = hex::decode(cert_hex).map_err(|_| "invalid TEE certificate DER hex")?;
-            let cert = Certificate::from_der(&der).map_err(|_| "malformed TEE X.509 certificate")?;
+            let cert =
+                Certificate::from_der(&der).map_err(|_| "malformed TEE X.509 certificate")?;
             chain.push(cert);
         }
         let mut pinned_roots = Vec::with_capacity(trust.pinned_vendor_root_certs_der_hex.len());
@@ -537,7 +539,11 @@ mod tests {
         (report, trust)
     }
 
-    fn vendor_chain(root_cn: &str, inter_cn: &str, leaf_cn: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>, P256SigningKey) {
+    fn vendor_chain(
+        root_cn: &str,
+        inter_cn: &str,
+        leaf_cn: &str,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, P256SigningKey) {
         let root_key = P256SigningKey::from_bytes(&[0x41u8; 32].into()).unwrap();
         let inter_key = P256SigningKey::from_bytes(&[0x42u8; 32].into()).unwrap();
         let leaf_key = P256SigningKey::from_bytes(&[0x43u8; 32].into()).unwrap();
@@ -651,13 +657,18 @@ mod tests {
 
         // Ed25519 JSON stub rejected when require_hardware_quote is true.
         let (stub_report, _) = fixture();
-        assert!(verify_tee_attestation(&stub_report, &stub_report.worker_public_key, &trust).is_err());
+        assert!(
+            verify_tee_attestation(&stub_report, &stub_report.worker_public_key, &trust).is_err()
+        );
     }
 
     #[test]
     fn intel_tdx_dcap_hardware_quote_chain_verifies_and_rejects_forgery() {
-        let (root_der, inter_der, pck_der, pck_key) =
-            vendor_chain("Intel SGX Root CA", "Intel PCK Processor CA", "Intel PCK Leaf");
+        let (root_der, inter_der, pck_der, pck_key) = vendor_chain(
+            "Intel SGX Root CA",
+            "Intel PCK Processor CA",
+            "Intel PCK Leaf",
+        );
         let att_key = P256SigningKey::from_bytes(&[0x55u8; 32].into()).unwrap();
         let worker = SigningKey::from_bytes(&[52u8; 32]);
         let worker_pk = worker.verifying_key().to_bytes();

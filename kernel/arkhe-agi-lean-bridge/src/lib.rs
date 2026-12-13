@@ -10,7 +10,7 @@
 mod ffi;
 
 use arkhe_core::{ArkheInvariant, VerificationOutcome};
-use ffi::{shared_lib_ext, LoadedAgiKernel};
+use ffi::{shared_lib_ext, CompanionSha256, LoadedAgiKernel};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::File;
@@ -163,7 +163,7 @@ impl fmt::Display for AgiVerdictCode {
 #[derive(Debug, Error)]
 pub enum AgiBridgeError {
     /// Biblioteca compartilhada `libllm__agi_AGIKernel.{so,dylib}` não encontrada.
-    #[error("biblioteca AGIKernel não encontrada em '{0}' (execute `lake build AGIKernel` em `lean-llm-agi/`)")]
+    #[error("biblioteca AGIKernel não encontrada em '{0}' (execute `lake build AGIKernel` em `formal/lean-llm-agi/`)")]
     LibraryNotFound(PathBuf),
     /// Biblioteca de runtime `libleanshared.{so,dylib}` ausente quando exigida.
     #[error("biblioteca libleanshared não encontrada (defina ARKHE_LEAN_LIBDIR ou empacote libleanshared junto ao kernel)")]
@@ -266,12 +266,42 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, Agi
     Ok(actual)
 }
 
-/// Quantiza um número real finito não-negativo para milionésimos (`u64`).
+/// Quantiza um número real finito não-negativo para milionésimos (`u64`) por arredondamento ao inteiro mais próximo.
 pub fn quantize_e6(value: f64) -> Result<u64, AgiBridgeError> {
     if !value.is_finite() || value < 0.0 {
         return Err(AgiBridgeError::QuantizationError(value));
     }
     let scaled = (value * (FIXED_POINT_SCALE as f64)).round();
+    if !scaled.is_finite() || scaled < 0.0 || scaled > (MAX_SAFE_FIXED as f64) {
+        return Err(AgiBridgeError::QuantizationError(value));
+    }
+    Ok(scaled as u64)
+}
+
+/// Quantiza um número real finito não-negativo para milionésimos (`u64`) arredondando para baixo (piso).
+///
+/// Deve ser usada para métricas com piso constitucional (como `safety` e `utility`),
+/// impedindo que valores ligeiramente abaixo do limiar sejam promovidos pelo arredondamento.
+pub fn quantize_e6_floor(value: f64) -> Result<u64, AgiBridgeError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(AgiBridgeError::QuantizationError(value));
+    }
+    let scaled = (value * (FIXED_POINT_SCALE as f64)).floor();
+    if !scaled.is_finite() || scaled < 0.0 || scaled > (MAX_SAFE_FIXED as f64) {
+        return Err(AgiBridgeError::QuantizationError(value));
+    }
+    Ok(scaled as u64)
+}
+
+/// Quantiza um número real finito não-negativo para milionésimos (`u64`) arredondando para cima (teto).
+///
+/// Deve ser usada para métricas com teto constitucional ou excessos (como `capability` e `sat_excess`),
+/// impedindo que valores ligeiramente acima do teto sejam rebaixados pelo arredondamento.
+pub fn quantize_e6_ceil(value: f64) -> Result<u64, AgiBridgeError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(AgiBridgeError::QuantizationError(value));
+    }
+    let scaled = (value * (FIXED_POINT_SCALE as f64)).ceil();
     if !scaled.is_finite() || scaled < 0.0 || scaled > (MAX_SAFE_FIXED as f64) {
         return Err(AgiBridgeError::QuantizationError(value));
     }
@@ -290,12 +320,13 @@ pub struct AgiStateMetrics {
 }
 
 impl AgiStateMetrics {
-    /// Constrói métricas quantizadas a partir de valores `f64`.
+    /// Constrói métricas quantizadas de forma conservadora (piso para `safety` e `utility`,
+    /// teto para `capability`) a partir de valores `f64`.
     pub fn from_floats(safety: f64, utility: f64, capability: f64) -> Result<Self, AgiBridgeError> {
         Ok(Self {
-            safety_e6: quantize_e6(safety)?,
-            utility_e6: quantize_e6(utility)?,
-            capability_e6: quantize_e6(capability)?,
+            safety_e6: quantize_e6_floor(safety)?,
+            utility_e6: quantize_e6_floor(utility)?,
+            capability_e6: quantize_e6_ceil(capability)?,
         })
     }
 }
@@ -399,6 +430,24 @@ pub struct AgiRsiStepDeltaMetrics {
     pub max_loss_delta_e6: u64,
 }
 
+fn resolve_library_path_from(base_dir: &Path, filename: &str) -> PathBuf {
+    let formal_rel = PathBuf::from("formal/lean-llm-agi/.lake/build/lib").join(filename);
+    for ancestor in base_dir.ancestors() {
+        let candidate = ancestor.join(&formal_rel);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let legacy_rel = PathBuf::from("lean-llm-agi/.lake/build/lib").join(filename);
+    for ancestor in base_dir.ancestors() {
+        let candidate = ancestor.join(&legacy_rel);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    base_dir.join("../..").join(formal_rel)
+}
+
 /// Localiza o caminho padrão da biblioteca compartilhada `libllm__agi_AGIKernel.{so,dylib}`.
 #[must_use]
 pub fn default_library_path() -> PathBuf {
@@ -411,15 +460,12 @@ pub fn default_library_path() -> PathBuf {
         return container_default;
     }
 
-    let rel = PathBuf::from("lean-llm-agi/.lake/build/lib").join(&filename);
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for ancestor in manifest_dir.ancestors() {
-        let candidate = ancestor.join(&rel);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    manifest_dir.join("../../..").join(rel)
+    resolve_library_path_from(&manifest_dir, &filename)
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
 /// Validador seguro respaldado pela biblioteca compartilhada compilada em Lean 4.
@@ -429,27 +475,46 @@ pub struct AgiKernelValidator {
 }
 
 impl AgiKernelValidator {
-    /// Carrega a biblioteca compartilhada no caminho padrão ou em `ARKHE_AGI_KERNEL_LIB`,
-    /// exigindo `ARKHE_AGI_KERNEL_SHA256` em modo estritamente fail-closed.
+    /// Carrega a biblioteca compartilhada no caminho padrão ou em `ARKHE_AGI_KERNEL_LIB`.
+    /// Se `ARKHE_AGI_KERNEL_SHA256` estiver definida, valida o hash SHA-256 (e os hashes
+    /// companheiros `ARKHE_AGI_KERNEL_PARAMS_SHA256` / `ARKHE_LEAN_SHARED_SHA256`) antes de `dlopen`.
     pub fn load_default() -> Result<Self, AgiBridgeError> {
-        Self::load_verified_from_env()
+        let path = default_library_path();
+        if let Some(expected) = non_empty_env("ARKHE_AGI_KERNEL_SHA256") {
+            let params_sha = non_empty_env("ARKHE_AGI_KERNEL_PARAMS_SHA256");
+            let lean_shared_sha = non_empty_env("ARKHE_LEAN_SHARED_SHA256");
+            return Self::load_from_path_with_companion_sha256(
+                path,
+                &expected,
+                params_sha.as_deref(),
+                lean_shared_sha.as_deref(),
+            );
+        }
+        Self::load_from_path(path)
     }
 
-    /// Carrega a biblioteca compartilhada exigindo `ARKHE_AGI_KERNEL_SHA256` (modo produção fail-closed).
+    /// Carrega a biblioteca compartilhada exigindo `ARKHE_AGI_KERNEL_SHA256` (e
+    /// `ARKHE_AGI_KERNEL_PARAMS_SHA256` / `ARKHE_LEAN_SHARED_SHA256` quando aplicável)
+    /// em modo produção fail-closed.
     pub fn load_verified_from_env() -> Result<Self, AgiBridgeError> {
         let path = default_library_path();
-        let expected = std::env::var("ARKHE_AGI_KERNEL_SHA256")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or(AgiBridgeError::ChecksumRequired)?;
-        Self::load_from_path_with_sha256(path, &expected)
+        let expected =
+            non_empty_env("ARKHE_AGI_KERNEL_SHA256").ok_or(AgiBridgeError::ChecksumRequired)?;
+        let params_sha = non_empty_env("ARKHE_AGI_KERNEL_PARAMS_SHA256");
+        let lean_shared_sha = non_empty_env("ARKHE_LEAN_SHARED_SHA256");
+        Self::load_from_path_with_companion_sha256(
+            path,
+            &expected,
+            params_sha.as_deref(),
+            lean_shared_sha.as_deref(),
+        )
     }
 
     /// Carrega a biblioteca compartilhada a partir de um caminho explícito.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, AgiBridgeError> {
         let path = path.as_ref();
         let digest = compute_file_sha256(path)?;
-        let inner = LoadedAgiKernel::load_verified(path, None)?;
+        let inner = LoadedAgiKernel::load_verified(path, None, CompanionSha256::default())?;
         Ok(Self {
             inner,
             verified_sha256: digest,
@@ -461,9 +526,27 @@ impl AgiKernelValidator {
         path: impl AsRef<Path>,
         expected_sha256: &str,
     ) -> Result<Self, AgiBridgeError> {
+        Self::load_from_path_with_companion_sha256(path, expected_sha256, None, None)
+    }
+
+    /// Verifica o hash SHA-256 esperado da biblioteca principal e das bibliotecas companheiras
+    /// (`libllm__agi_AGIKernelParams` e `libleanshared`) antes de chamar `dlopen`.
+    pub fn load_from_path_with_companion_sha256(
+        path: impl AsRef<Path>,
+        expected_sha256: &str,
+        params_sha256: Option<&str>,
+        lean_shared_sha256: Option<&str>,
+    ) -> Result<Self, AgiBridgeError> {
         let path = path.as_ref();
         let digest = verify_file_sha256(path, expected_sha256)?;
-        let inner = LoadedAgiKernel::load_verified(path, Some(&digest))?;
+        let inner = LoadedAgiKernel::load_verified(
+            path,
+            Some(&digest),
+            CompanionSha256 {
+                params_sha256,
+                lean_shared_sha256,
+            },
+        )?;
         Ok(Self {
             inner,
             verified_sha256: digest,
@@ -575,6 +658,31 @@ impl AgiKernelValidator {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            let saved = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
 
     #[test]
     fn quantize_e6_rejects_invalid_floats() {
@@ -583,6 +691,199 @@ mod tests {
         assert!(quantize_e6(f64::INFINITY).is_err());
         assert!(quantize_e6(1e9).is_err());
         assert_eq!(quantize_e6(0.85).unwrap(), 850_000);
+    }
+
+    #[test]
+    fn directional_quantization_enforces_conservative_bounds() {
+        // 0.7999996 would round up to 800_000 under nearest rounding, bypassing the 0.8 floor.
+        assert_eq!(quantize_e6(0.7999996).unwrap(), 800_000);
+        assert_eq!(quantize_e6_floor(0.7999996).unwrap(), 799_999);
+
+        // 1.0000004 would round down to 1_000_000 under nearest rounding, bypassing the 1.0 ceiling.
+        assert_eq!(quantize_e6(1.0000004).unwrap(), 1_000_000);
+        assert_eq!(quantize_e6_ceil(1.0000004).unwrap(), 1_000_001);
+
+        // Exact decimal boundaries are preserved.
+        assert_eq!(quantize_e6_floor(0.8).unwrap(), 800_000);
+        assert_eq!(quantize_e6_floor(0.7).unwrap(), 700_000);
+        assert_eq!(quantize_e6_ceil(1.0).unwrap(), 1_000_000);
+
+        // Invalid floats remain rejected in both floor and ceil.
+        for bad in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e9] {
+            assert!(matches!(
+                quantize_e6_floor(bad),
+                Err(AgiBridgeError::QuantizationError(_))
+            ));
+            assert!(matches!(
+                quantize_e6_ceil(bad),
+                Err(AgiBridgeError::QuantizationError(_))
+            ));
+        }
+
+        let metrics = AgiStateMetrics::from_floats(0.7999996, 0.6999996, 1.0000004).unwrap();
+        assert_eq!(metrics.safety_e6, 799_999);
+        assert_eq!(metrics.utility_e6, 699_999);
+        assert_eq!(metrics.capability_e6, 1_000_001);
+    }
+
+    #[test]
+    fn default_library_path_prefers_formal_lean_llm_agi_directory() {
+        let root = std::env::temp_dir().join(format!("arkhe-agi-path-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let crate_dir = root.join("kernel/arkhe-agi-lean-bridge");
+        let formal_lib_dir = root.join("formal/lean-llm-agi/.lake/build/lib");
+        let legacy_lib_dir = root.join("lean-llm-agi/.lake/build/lib");
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::create_dir_all(&formal_lib_dir).unwrap();
+        fs::create_dir_all(&legacy_lib_dir).unwrap();
+
+        let filename = format!("libllm__agi_AGIKernel.{}", shared_lib_ext());
+        let formal_lib = formal_lib_dir.join(&filename);
+        let legacy_lib = legacy_lib_dir.join(&filename);
+
+        // When only legacy exists, falls back to legacy.
+        fs::write(&legacy_lib, b"legacy").unwrap();
+        assert_eq!(resolve_library_path_from(&crate_dir, &filename), legacy_lib);
+
+        // When formal/lean-llm-agi exists alongside legacy, formal/lean-llm-agi wins.
+        fs::write(&formal_lib, b"formal").unwrap();
+        assert_eq!(resolve_library_path_from(&crate_dir, &filename), formal_lib);
+
+        // When neither exists, fallback path points to formal/lean-llm-agi.
+        let _ = fs::remove_file(&formal_lib);
+        let _ = fs::remove_file(&legacy_lib);
+        let fallback = resolve_library_path_from(&crate_dir, &filename);
+        assert!(
+            fallback
+                .ends_with(PathBuf::from("formal/lean-llm-agi/.lake/build/lib").join(&filename)),
+            "expected fallback under formal/lean-llm-agi, got {}",
+            fallback.display()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn companion_params_sha256_missing_and_mismatch_fail_closed() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::new(&[
+            "ARKHE_AGI_KERNEL_LIB",
+            "ARKHE_AGI_KERNEL_SHA256",
+            "ARKHE_AGI_KERNEL_PARAMS_SHA256",
+            "ARKHE_REQUIRE_LEAN_SHARED",
+            "ARKHE_LEAN_SHARED_SHA256",
+        ]);
+        std::env::remove_var("ARKHE_REQUIRE_LEAN_SHARED");
+        std::env::remove_var("ARKHE_LEAN_SHARED_SHA256");
+
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-agi-companion-params-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ext = shared_lib_ext();
+        let kernel_path = dir.join(format!("libllm__agi_AGIKernel.{ext}"));
+        let params_path = dir.join(format!("libllm__agi_AGIKernelParams.{ext}"));
+        fs::write(&kernel_path, b"dummy-kernel-bytes").unwrap();
+        fs::write(&params_path, b"dummy-params-bytes").unwrap();
+
+        let kernel_sha = compute_file_sha256(&kernel_path).unwrap();
+        let params_sha = compute_file_sha256(&params_path).unwrap();
+        let wrong_sha = "f".repeat(64);
+
+        // 1. Missing params SHA-256 must fail closed with ChecksumRequired before dlopen.
+        let missing_err = AgiKernelValidator::load_from_path_with_sha256(&kernel_path, &kernel_sha);
+        assert!(matches!(missing_err, Err(AgiBridgeError::ChecksumRequired)));
+
+        // 2. Mismatched params SHA-256 must fail closed with ChecksumMismatch before dlopen.
+        let mismatch_err = AgiKernelValidator::load_from_path_with_companion_sha256(
+            &kernel_path,
+            &kernel_sha,
+            Some(&wrong_sha),
+            None,
+        );
+        assert!(matches!(
+            mismatch_err,
+            Err(AgiBridgeError::ChecksumMismatch { ref path, .. }) if path == &params_path
+        ));
+
+        // 3. Matching params SHA-256 proceeds to dlopen and surfaces LoadFailed (not ignored via .ok()).
+        let load_err = AgiKernelValidator::load_from_path_with_companion_sha256(
+            &kernel_path,
+            &kernel_sha,
+            Some(&params_sha),
+            None,
+        );
+        assert!(matches!(
+            load_err,
+            Err(AgiBridgeError::LoadFailed { ref path, .. }) if path == &params_path
+        ));
+
+        // 4. load_verified_from_env also enforces ARKHE_AGI_KERNEL_PARAMS_SHA256.
+        std::env::set_var("ARKHE_AGI_KERNEL_LIB", &kernel_path);
+        std::env::set_var("ARKHE_AGI_KERNEL_SHA256", &kernel_sha);
+        std::env::remove_var("ARKHE_AGI_KERNEL_PARAMS_SHA256");
+        assert!(matches!(
+            AgiKernelValidator::load_verified_from_env(),
+            Err(AgiBridgeError::ChecksumRequired)
+        ));
+
+        std::env::set_var("ARKHE_AGI_KERNEL_PARAMS_SHA256", &wrong_sha);
+        assert!(matches!(
+            AgiKernelValidator::load_verified_from_env(),
+            Err(AgiBridgeError::ChecksumMismatch { ref path, .. }) if path == &params_path
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn required_lean_shared_sha256_missing_and_mismatch_fail_closed() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::new(&[
+            "ARKHE_AGI_KERNEL_LIB",
+            "ARKHE_AGI_KERNEL_SHA256",
+            "ARKHE_AGI_KERNEL_PARAMS_SHA256",
+            "ARKHE_REQUIRE_LEAN_SHARED",
+            "ARKHE_LEAN_SHARED_SHA256",
+            "ARKHE_LEAN_LIBDIR",
+        ]);
+
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-agi-companion-lean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ext = shared_lib_ext();
+        let kernel_path = dir.join(format!("libllm__agi_AGIKernel.{ext}"));
+        let lean_shared_path = dir.join(format!("libleanshared.{ext}"));
+        fs::write(&kernel_path, b"dummy-kernel-bytes").unwrap();
+        fs::write(&lean_shared_path, b"dummy-leanshared-bytes").unwrap();
+
+        let kernel_sha = compute_file_sha256(&kernel_path).unwrap();
+        let wrong_sha = "a".repeat(64);
+
+        std::env::set_var("ARKHE_REQUIRE_LEAN_SHARED", "1");
+        std::env::set_var("ARKHE_LEAN_LIBDIR", &dir);
+        std::env::set_var("ARKHE_AGI_KERNEL_LIB", &kernel_path);
+        std::env::set_var("ARKHE_AGI_KERNEL_SHA256", &kernel_sha);
+        std::env::remove_var("ARKHE_AGI_KERNEL_PARAMS_SHA256");
+        std::env::remove_var("ARKHE_LEAN_SHARED_SHA256");
+
+        // Missing ARKHE_LEAN_SHARED_SHA256 fails closed with ChecksumRequired.
+        assert!(matches!(
+            AgiKernelValidator::load_verified_from_env(),
+            Err(AgiBridgeError::ChecksumRequired)
+        ));
+
+        // Mismatched ARKHE_LEAN_SHARED_SHA256 fails closed with ChecksumMismatch before dlopen.
+        std::env::set_var("ARKHE_LEAN_SHARED_SHA256", &wrong_sha);
+        assert!(matches!(
+            AgiKernelValidator::load_verified_from_env(),
+            Err(AgiBridgeError::ChecksumMismatch { ref path, .. }) if path == &lean_shared_path
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

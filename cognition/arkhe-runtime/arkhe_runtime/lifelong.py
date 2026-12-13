@@ -63,7 +63,7 @@ class LifelongProjector:
         self.b_x = np.zeros(4)
         self.gate = gate or MetacognitiveGate(
             initial_weights=self._encoder_weights(),
-            authority_client=authority_client,
+            forgetting_probe=lambda _before, after: self.forgetting_of(after),
         )
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
         self.fisher = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
