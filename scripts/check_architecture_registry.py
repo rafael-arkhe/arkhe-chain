@@ -15,8 +15,9 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")

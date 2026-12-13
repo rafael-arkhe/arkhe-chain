@@ -50,16 +50,16 @@ from release_governance_contract import (  # noqa: E402
     GATE0_TEMPLATE_REL,
     GATE0_WORKFLOW_REL,
     MANIFEST_REL,
-    ONPREM_ALERTS_REL,
+    ONPREM_ALERTS_REL,  # noqa: F401
     ONPREM_PROFILE_REL,
-    ONPREM_REHEARSAL_SCRIPT_REL,
+    ONPREM_REHEARSAL_SCRIPT_REL,  # noqa: F401
     ONPREM_REQUIRED_FILES,
     ONPREM_REQUIRED_SIGNOFF_COUNT,
     PHASE_B_RESULTS_REL,
     PLATFORM_BILLING_REL,
     PLATFORM_LIB_REL,
     RELEASE_TRAIN_WORKFLOW_REL,
-    RELEASE_WORKFLOW_RELS,
+    RELEASE_WORKFLOW_RELS,  # noqa: F401
     SALESFORCE_IMPLEMENTATION_REL,
     SALESFORCE_NESTED_WORKFLOW_REL,
     SALESFORCE_OPERATIONS_REL,
@@ -343,6 +343,28 @@ def inspect_onprem_signoffs(root: Path) -> dict[str, Any]:
     }
 
 
+def _collect_workflow_texts(root: Path, workflow_path: Path) -> tuple[list[Path], str]:
+    collected_paths: list[Path] = []
+    texts: list[str] = []
+    visited: set[Path] = set()
+    queue: list[Path] = [workflow_path]
+    while queue:
+        current = queue.pop(0)
+        resolved = current.resolve()
+        if resolved in visited or not current.is_file():
+            continue
+        visited.add(resolved)
+        text = current.read_text(encoding="utf-8")
+        collected_paths.append(current)
+        texts.append(text)
+        for raw_use in ACTION_USES_RE.findall(text):
+            use = raw_use.strip().strip("'\"")
+            if use.startswith("./.github/workflows/"):
+                rel = use[2:]
+                queue.append(root / rel)
+    return collected_paths, "\n".join(texts)
+
+
 def _workflow_actions_all_pinned(workflow_path: Path) -> bool:
     if not workflow_path.is_file():
         return False
@@ -357,8 +379,8 @@ def _workflow_actions_all_pinned(workflow_path: Path) -> bool:
 def inspect_windows_release_workflows(root: Path) -> dict[str, bool]:
     win_rel_path = root / WINDOWS_RELEASE_WORKFLOW_REL
     win_msi_path = root / WINDOWS_MSI_WORKFLOW_REL
-    win_rel_text = win_rel_path.read_text(encoding="utf-8") if win_rel_path.is_file() else ""
-    win_msi_text = win_msi_path.read_text(encoding="utf-8") if win_msi_path.is_file() else ""
+    win_rel_paths, win_rel_text = _collect_workflow_texts(root, win_rel_path)
+    win_msi_paths, win_msi_text = _collect_workflow_texts(root, win_msi_path)
 
     cosign_configured = (
         "sigstore/cosign-installer@" in win_rel_text
@@ -367,7 +389,12 @@ def inspect_windows_release_workflows(root: Path) -> dict[str, bool]:
         and ("actions/attest@" in win_rel_text or "actions/attest-build-provenance@" in win_rel_text)
     )
     msi_marked_unsigned = "unsigned preview" in win_msi_text.lower() or "unsigned-preview" in win_msi_text.lower()
-    windows_pinned = _workflow_actions_all_pinned(win_rel_path) and _workflow_actions_all_pinned(win_msi_path)
+    windows_pinned = (
+        bool(win_rel_paths)
+        and bool(win_msi_paths)
+        and all(_workflow_actions_all_pinned(p) for p in win_rel_paths)
+        and all(_workflow_actions_all_pinned(p) for p in win_msi_paths)
+    )
     return {
         "windows_workflows_sha_pinned": windows_pinned,
         "cosign_oidc_attestation_configured": cosign_configured,
@@ -378,11 +405,23 @@ def inspect_windows_release_workflows(root: Path) -> dict[str, bool]:
 def inspect_windows_signed_release(root: Path) -> dict[str, Any]:
     release_wf = root / WINDOWS_RELEASE_WORKFLOW_REL
     msi_wf = root / WINDOWS_MSI_WORKFLOW_REL
-    release_text = release_wf.read_text(encoding="utf-8") if release_wf.is_file() else ""
-    msi_text = msi_wf.read_text(encoding="utf-8") if msi_wf.is_file() else ""
+    release_paths, release_text = _collect_workflow_texts(root, release_wf)
+    msi_paths, msi_text = _collect_workflow_texts(root, msi_wf)
 
-    unpinned_release = _find_unpinned_uses(release_text) if release_text else ["missing:windows-release.yml"]
-    unpinned_msi = _find_unpinned_uses(msi_text) if msi_text else ["missing:windows-msi.yml"]
+    unpinned_release: list[str] = []
+    if not release_paths:
+        unpinned_release.append("missing:windows-release.yml")
+    else:
+        for wf_path in release_paths:
+            unpinned_release.extend(_find_unpinned_uses(wf_path.read_text(encoding="utf-8")))
+
+    unpinned_msi: list[str] = []
+    if not msi_paths:
+        unpinned_msi.append("missing:windows-msi.yml")
+    else:
+        for wf_path in msi_paths:
+            unpinned_msi.extend(_find_unpinned_uses(wf_path.read_text(encoding="utf-8")))
+
     unpinned_actions = unpinned_release + unpinned_msi
     all_actions_pinned = len(unpinned_actions) == 0
 
@@ -396,7 +435,11 @@ def inspect_windows_signed_release(root: Path) -> dict[str, Any]:
         and "--require-signing" in release_text
     )
     msi_ci_labeled_unsigned = (
-        ("unsigned preview" in msi_text.lower() or "unsigned ci verification" in msi_text.lower())
+        (
+            "unsigned preview" in msi_text.lower()
+            or "unsigned-preview" in msi_text.lower()
+            or "unsigned ci verification" in msi_text.lower()
+        )
         and "action-gh-release" not in msi_text
     )
 
@@ -973,8 +1016,8 @@ def run_all_checks(root: Path = DEFAULT_ROOT, *, base_ref: str | None = None) ->
     manifest = build_release_gate_manifest(root)
     errors: list[str] = []
     errors.extend(check_manifest_file_drift(root, manifest))
-    errors.extend(check_onprem_profile_drift(root, manifest))
     errors.extend(check_status_md_drift(root, manifest))
+    errors.extend(check_onprem_profile_drift(root, manifest))
     if base_ref:
         errors.extend(check_git_status_freshness(root, base_ref))
     return manifest, errors
@@ -993,10 +1036,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--sync-status",
-        "--sync",
-        dest="sync_status",
         action="store_true",
         help="Synchronize the generated release gate summary block in docs/STATUS.md.",
+    )
+    parser.add_argument(
+        "--sync",
+        action="store_true",
+        help="Write config/release-gates.json and synchronize the generated release gate summary block in docs/STATUS.md.",
     )
     parser.add_argument(
         "--print-status-fingerprint",
@@ -1018,12 +1064,12 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     manifest = build_release_gate_manifest(root)
 
-    if args.write_manifest:
+    if args.write_manifest or args.sync:
         out_path = root / MANIFEST_REL
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(format_manifest_json(manifest), encoding="utf-8")
 
-    if args.sync_status:
+    if args.sync_status or args.sync:
         sync_status_md(root, manifest)
 
     if args.print_status_fingerprint:
@@ -1040,6 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
         not args.emit_manifest
         and not args.write_manifest
         and not args.sync_status
+        and not args.sync
         and not args.print_status_fingerprint
     ):
         _, errors = run_all_checks(root, base_ref=args.base_ref)

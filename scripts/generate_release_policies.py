@@ -170,6 +170,9 @@ def render_values_aws_yaml(meta: ReleasePolicyMetadata) -> str:
         "admissionPolicy:\n"
         "  enabled: true\n"
         "  name: arkhe-signed-images\n"
+        "  mode: enforce\n"
+        "  images:\n"
+        f'    - glob: "{meta.image_repository}@sha256:*"\n'
         "  authorities:\n"
         "    - name: arkhe-release-keyless\n"
         "      keyless:\n"
@@ -197,6 +200,9 @@ def render_values_azure_yaml(meta: ReleasePolicyMetadata) -> str:
         "admissionPolicy:\n"
         "  enabled: true\n"
         "  name: arkhe-signed-images\n"
+        "  mode: enforce\n"
+        "  images:\n"
+        f'    - glob: "{meta.image_repository}@sha256:*"\n'
         "  authorities:\n"
         "    - name: arkhe-release-keyless\n"
         "      keyless:\n"

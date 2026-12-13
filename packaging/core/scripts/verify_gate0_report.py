@@ -727,7 +727,6 @@ def validate_gate0_report(
             section=4,
             field="boundary_lab_fixtures",
         )
-
     error_codes = list(dict.fromkeys(detail["code"] for detail in error_details))
 
     payload = {

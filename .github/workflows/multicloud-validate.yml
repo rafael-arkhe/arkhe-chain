@@ -148,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           chart=ops/multicloud/charts/arkhe-service
-          # Resolve a live Fulcio-signed Sigstore release digest unless explicitly overridden.
+          # Default to the pinned Arkhe GHCR release image signed by the tag-triggered release workflow.
           if [ -n "$INPUT_SUBJECT" ]; then
             SIGNED_REF="$INPUT_SIGNED_REF"
             ISSUER="$INPUT_ISSUER"
@@ -178,6 +178,7 @@ jobs:
             --set image.digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
             --set configSecret="arkhe-runtime" \
             --set "admissionPolicy.name=arkhe-ci-admission-gate" \
+            --set "admissionPolicy.mode=enforce" \
             --set "admissionPolicy.images[0].glob=**" \
             --set "admissionPolicy.authorities[0].name=exact-keyless-oidc" \
             --set "admissionPolicy.authorities[0].keyless.url=https://fulcio.sigstore.dev" \

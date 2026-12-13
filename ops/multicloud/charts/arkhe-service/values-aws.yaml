@@ -9,6 +9,9 @@ ingress:
 admissionPolicy:
   enabled: true
   name: arkhe-signed-images
+  mode: enforce
+  images:
+    - glob: "ghcr.io/rafael-arkhe/arkhe-provenance-mcp@sha256:*"
   authorities:
     - name: arkhe-release-keyless
       keyless:
