@@ -1,3 +1,4 @@
+use crate::health::HyperspaceHealthMonitor;
 use crate::p2p::{
     read_frame, sign_frame, write_frame, AfirReplaySnapshot, HyperspaceMessage, HyperspaceResponse,
     P2pError, SignedP2pFrame,
@@ -235,6 +236,27 @@ impl MysticetiConsensusEngine {
         }
     }
 
+    /// Verifica se o estado DAG Mysticeti está acessível (mutex não envenenado).
+    pub fn is_dag_healthy(&self) -> bool {
+        use arkhe_hyperspace_sdk::DagConsensusReader;
+        self.dag
+            .lock()
+            .map(|dag| {
+                let _ = dag.get_round();
+            })
+            .is_ok()
+    }
+
+    /// Verifica se a guarda de replay AFiR está acessível (mutex não envenenado).
+    pub fn is_replay_guard_healthy(&self) -> bool {
+        self.replay_guard
+            .lock()
+            .map(|guard| {
+                let _ = guard.len();
+            })
+            .is_ok()
+    }
+
     fn now_unix_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -378,16 +400,49 @@ impl MysticetiConsensusEngine {
         &self,
         bind_addr: SocketAddr,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
+        let health = HyperspaceHealthMonitor::new(self);
+        self.bind_and_serve_with_health(bind_addr, &health).await
+    }
+
+    /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado atualizando o [`HyperspaceHealthMonitor`].
+    pub async fn bind_and_serve_with_health(
+        &self,
+        bind_addr: SocketAddr,
+        health: &HyperspaceHealthMonitor,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let engine = self.clone();
+        let health = health.clone();
+        let exit_guard = health.loop_exit_guard();
+        health.set_listener_ready(true);
+        health.beat();
 
         let handle = tokio::spawn(async move {
-            while let Ok((stream, _remote)) = listener.accept().await {
-                let conn_engine = engine.clone();
-                let _ = engine.worker_pool.try_spawn(async move {
-                    let _ = conn_engine.handle_connection(stream).await;
-                });
+            let _guard = exit_guard;
+            let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
+            heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    _ = heartbeat_ticker.tick() => {
+                        health.beat();
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _remote)) => {
+                                health.beat();
+                                let conn_engine = engine.clone();
+                                let _ = engine.worker_pool.try_spawn(async move {
+                                    let _ = conn_engine.handle_connection(stream).await;
+                                });
+                            }
+                            Err(_) => {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         });
 
@@ -437,9 +492,13 @@ impl MysticetiConsensusEngine {
         Ok(proposal_id)
     }
 
-    /// Starts the authenticated TCP listener for the Hyperspace node at `bind_addr`.
-    pub async fn start(&self, bind_addr: SocketAddr) -> Result<(), P2pError> {
-        let (local_addr, handle) = self.bind_and_serve(bind_addr).await?;
+    /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
+    pub async fn start_with_health(
+        &self,
+        bind_addr: SocketAddr,
+        health: &HyperspaceHealthMonitor,
+    ) -> Result<(), P2pError> {
+        let (local_addr, handle) = self.bind_and_serve_with_health(bind_addr, health).await?;
         tracing::info!(
             service = "hyperspace-node",
             node_id = %self.node_id,
@@ -447,6 +506,7 @@ impl MysticetiConsensusEngine {
             "Advancing DAG consensus rounds"
         );
         let _ = handle.await;
+        health.mark_unhealthy();
         Ok(())
     }
 }
