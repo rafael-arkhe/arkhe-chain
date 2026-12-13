@@ -1,5 +1,5 @@
 import { ChangeDetectionStrategy, Component, inject, signal, afterNextRender } from '@angular/core';
-import { DialogRef } from '@angular/cdk/dialog';
+import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 
@@ -72,7 +72,7 @@ export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
 })
 export class ScriptViewerModal {
   readonly pipeline = inject(PipelineService);
-  readonly dialogRef = inject(DialogRef<void>);
+  readonly dialogRef = inject(NativeDialogRef<void>);
   readonly titleId = SCRIPT_VIEWER_DIALOG_TITLE_ID;
   readonly copied = signal<boolean>(false);
 
