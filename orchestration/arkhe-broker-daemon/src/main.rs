@@ -111,8 +111,19 @@ fn unix_now() -> i64 {
 
 #[tokio::main]
 async fn main() {
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,arkhe_broker_daemon=info".into()),
+        )
+        .init();
+
     if let Err(err) = run().await {
-        eprintln!("arkhe-broker-daemon: {err}");
+        tracing::error!(service = "arkhe-broker-daemon", error = %err, "arkhe-broker-daemon exited with error");
         std::process::exit(1);
     }
 }
@@ -157,9 +168,11 @@ async fn run() -> Result<(), String> {
         config.max_reconcile_attempts,
     ));
     let recovered = reconciler.recover_on_startup().await?;
-    println!(
-        "{{\"event\":\"broker_daemon_started\",\"uid\":{uid},\"recovered_uncertain\":{}}}",
-        recovered.len()
+    tracing::info!(
+        event = "broker_daemon_started",
+        uid,
+        recovered_uncertain = recovered.len(),
+        "broker daemon started"
     );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -180,7 +193,11 @@ async fn run() -> Result<(), String> {
 
     if args.once {
         let outcome = daemon.process_one(unix_now()).await?;
-        println!("{{\"event\":\"oneshot_complete\",\"outcome\":\"{outcome:?}\"}}");
+        tracing::info!(
+            event = "oneshot_complete",
+            outcome = ?outcome,
+            "broker oneshot job complete"
+        );
         let _ = shutdown_tx.send(true);
         return Ok(());
     }
@@ -197,10 +214,18 @@ async fn run() -> Result<(), String> {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Ok(outcome) => {
-                        println!("{{\"event\":\"job_processed\",\"outcome\":\"{outcome:?}\"}}");
+                        tracing::info!(
+                            event = "job_processed",
+                            outcome = ?outcome,
+                            "broker job processed"
+                        );
                     }
                     Err(err) => {
-                        eprintln!("arkhe-broker-daemon dispatch error: {err}");
+                        tracing::error!(
+                            service = "arkhe-broker-daemon",
+                            error = %err,
+                            "arkhe-broker-daemon dispatch error"
+                        );
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }

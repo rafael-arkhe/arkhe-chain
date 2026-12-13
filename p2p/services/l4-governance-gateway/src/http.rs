@@ -2,13 +2,16 @@ use crate::keystore::GatewayKeyProvider;
 use crate::service::{GatewayError, IngestRsiRequest, IngestRsiResponse, L4GatewayService};
 use arkhe_ann_spec::RsiEvidenceError;
 use arkhe_crypto::GatewayTrustRoot;
-use axum::extract::State;
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
+use tracing::Instrument;
 
 pub struct HttpGatewayState<K: GatewayKeyProvider> {
     pub service: Arc<L4GatewayService<K>>,
@@ -36,12 +39,73 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
+fn parse_traceparent(headers: &HeaderMap) -> Option<(String, String)> {
+    let raw = headers.get("traceparent")?.to_str().ok()?.trim();
+    let mut parts = raw.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_span_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_hex(version, 2)
+        || version.eq_ignore_ascii_case("ff")
+        || !is_hex(trace_id, 32)
+        || !is_hex(parent_span_id, 16)
+        || !is_hex(flags, 2)
+        || trace_id.bytes().all(|b| b == b'0')
+        || parent_span_id.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    Some((
+        trace_id.to_ascii_lowercase(),
+        parent_span_id.to_ascii_lowercase(),
+    ))
+}
+
+async fn http_trace_middleware(request: Request, next: Next) -> Response {
+    let method = request.method().as_str().to_owned();
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| request.uri().path().to_owned());
+    let parsed = parse_traceparent(request.headers());
+    let trace_id = parsed.as_ref().map(|(t, _)| t.as_str());
+    let parent_span_id = parsed.as_ref().map(|(_, p)| p.as_str());
+
+    let span = tracing::info_span!(
+        "http_request",
+        http.method = %method,
+        http.route = %route,
+        trace_id = trace_id,
+        parent_span_id = parent_span_id,
+    );
+    let response = next.run(request).instrument(span.clone()).await;
+    let status = response.status().as_u16();
+    span.in_scope(|| {
+        tracing::info!(
+            http.method = %method,
+            http.route = %route,
+            http.status_code = status,
+            trace_id = trace_id,
+            parent_span_id = parent_span_id,
+            "http request completed"
+        );
+    });
+    response
+}
+
 /// Builds the authenticated Axum router for the L4 Governance Gateway.
 pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>) -> Router {
     Router::new()
         .route("/health", get(health_handler::<K>))
         .route("/v1/trust-root", get(trust_root_handler::<K>))
         .route("/v2/rsi/ingest", post(ingest_handler::<K>))
+        .layer(middleware::from_fn(http_trace_middleware))
         .with_state(state)
 }
 

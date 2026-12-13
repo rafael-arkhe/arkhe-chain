@@ -110,6 +110,17 @@ fn default_joints() -> Vec<JointMotionState> {
 }
 
 fn main() -> Result<(), String> {
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,arkhe_safety_daemon=info".into()),
+        )
+        .init();
+
     let args = Args::parse();
 
     let isolcpus = read_system_isolcpus();
@@ -161,14 +172,12 @@ fn main() -> Result<(), String> {
             }
         });
 
-        // Print readiness line on stdout for supervisors/tests.
-        println!(
-            "{}",
-            serde_json::json!({
-                "status": "ready",
-                "pinned_cpu": pinned_cpu,
-                "socket": args.socket.display().to_string(),
-            })
+        // Emite linha JSON de prontidão em stdout (compatível com supervisores e testes de conformidade).
+        tracing::info!(
+            status = "ready",
+            pinned_cpu = pinned_cpu as u64,
+            socket = %args.socket.display(),
+            "arkhe-safety-daemon ready"
         );
 
         let _ = tokio::signal::ctrl_c().await;
