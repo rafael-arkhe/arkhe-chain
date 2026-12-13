@@ -27,7 +27,6 @@ fn telemetry_schema_conforms_across_workspaces() {
     let expected_http_attrs: Vec<String> =
         HTTP_SPAN_ATTRIBUTES.iter().map(|s| s.to_string()).collect();
 
-    // Always verify in-repo workspaces (arkhe-chain root, packaging/core).
     let in_repo_modules = [
         repo_root.join("kernel/arkhe-telemetry/src/lib.rs"),
         repo_root.join("packaging/core/crates/arkhe-platform/src/telemetry.rs"),

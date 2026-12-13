@@ -32,6 +32,125 @@ impl CanonicalEncode for Projection {
     }
 }
 
+struct ChainedHistoryV2(Value);
+impl CanonicalEncode for ChainedHistoryV2 {
+    const DOMAIN_OBJECT: &'static [u8] = b"AKG:METACOG:CALIBRATION_HISTORY:v2\0";
+    fn unsigned_projection(&self) -> Value {
+        self.0.clone()
+    }
+}
+
+/// Deterministic v2 genesis digest for an empty cohort history, domain-separated
+/// from legacy v1 full-array history digests.
+pub fn initial_history_digest_v2(cohort: Digest32) -> Digest32 {
+    ChainedHistoryV2(json!({
+        "type": "calibration-history-genesis/v2",
+        "input_digest": cohort,
+    }))
+    .object_digest()
+}
+
+fn chain_history_step_v2(
+    prev_history_digest: Digest32,
+    cohort: Digest32,
+    sample: &ResolvedPrediction,
+) -> Digest32 {
+    ChainedHistoryV2(json!({
+        "type": "calibration-history-step/v2",
+        "input_digest": prev_history_digest,
+        "output_digest": cohort,
+        "prediction_ref": sample.prediction_ref.to_hex(),
+        "outcome_ref": sample.outcome_ref.to_hex(),
+        "predicted_bps": sample.predicted_bps,
+        "observed": u8::from(sample.observed),
+        "predicted_at": sample.predicted_at,
+        "resolved_at": sample.resolved_at,
+    }))
+    .object_digest()
+}
+
+/// Additive sufficient statistics and chained v2 history digest persisted on
+/// `calibration_snapshots` for O(1) incremental cohort transitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohortAccumulator {
+    pub cohort: Digest32,
+    pub history_digest: Digest32,
+    pub count: u32,
+    pub counts: [u32; 10],
+    pub successes: [u32; 10],
+    pub sums: [u64; 10],
+    pub squared_error: u64,
+}
+
+impl CohortAccumulator {
+    pub fn new(cohort: Digest32) -> Result<Self, &'static str> {
+        if cohort == Digest32::ZERO {
+            return Err("invalid cohort or minimum sample count");
+        }
+        Ok(Self {
+            cohort,
+            history_digest: initial_history_digest_v2(cohort),
+            count: 0,
+            counts: [0; 10],
+            successes: [0; 10],
+            sums: [0; 10],
+            squared_error: 0,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.cohort == Digest32::ZERO || self.history_digest == Digest32::ZERO {
+            return Err("invalid calibration accumulator identity");
+        }
+        if self.count as usize > MAX_RESOLUTIONS {
+            return Err("calibration input exceeds budget");
+        }
+        let total_counts = self
+            .counts
+            .iter()
+            .copied()
+            .try_fold(0u32, u32::checked_add)
+            .ok_or("calibration accumulator count overflow")?;
+        if total_counts != self.count {
+            return Err("calibration accumulator bin count mismatch");
+        }
+        for i in 0..10 {
+            if self.successes[i] > self.counts[i] {
+                return Err("calibration accumulator successes exceed bin count");
+            }
+            let max_bin_sum = u64::from(self.counts[i]) * 10_000;
+            if self.sums[i] > max_bin_sum {
+                return Err("calibration accumulator prediction sum exceeds bound");
+            }
+        }
+        let max_sq_err = u64::from(self.count) * 100_000_000;
+        if self.squared_error > max_sq_err {
+            return Err("calibration accumulator squared error exceeds bound");
+        }
+        Ok(())
+    }
+}
+
+/// Construct the canonical `WorkerExecutionRecord` for a calibration snapshot.
+pub fn calibration_worker_record(
+    history_digest: Digest32,
+    output_digest: Digest32,
+    evidence_refs: Vec<Digest32>,
+) -> WorkerExecutionRecord {
+    WorkerExecutionRecord {
+        classification: None,
+        operation: None,
+        module_id: "arkhe-metacognition".into(),
+        module_version: env!("CARGO_PKG_VERSION").into(),
+        input_digest: history_digest,
+        output_digest,
+        evidence_refs,
+        confidence_bps: None,
+        uncertainty_note: Some("descriptive cohort history only; no confidence for a new prediction, signature verification or execution authority".into()),
+        execution_id: format!("calibration:{}", output_digest.to_hex()),
+    }
+}
+
 pub fn prediction_payload_digest(
     cohort: Digest32,
     predicted_bps: u16,
@@ -139,6 +258,85 @@ impl CanonicalEncode for CalibrationReport {
     }
 }
 
+fn validate_sample_against_evidence(
+    cohort: Digest32,
+    sample: &ResolvedPrediction,
+    evidence: &EvidenceReader,
+) -> Result<(), &'static str> {
+    if sample.predicted_at < 0 || sample.resolved_at <= sample.predicted_at {
+        return Err("outcome must be recorded after its prediction");
+    }
+    let prediction = evidence
+        .get(sample.prediction_ref)
+        .ok_or("prediction evidence missing")?;
+    let outcome = evidence
+        .get(sample.outcome_ref)
+        .ok_or("outcome evidence missing")?;
+    if prediction.kind != PREDICTION_KIND
+        || prediction.subject != cohort
+        || prediction.payload_digest
+            != prediction_payload_digest(cohort, sample.predicted_bps, sample.predicted_at)?
+        || outcome.kind != OUTCOME_KIND
+        || outcome.subject != sample.prediction_ref
+        || !outcome.causal_parents.contains(&sample.prediction_ref)
+        || outcome.payload_digest
+            != outcome_payload_digest(sample.prediction_ref, sample.observed, sample.resolved_at)?
+        || prediction.policy_digest != outcome.policy_digest
+    {
+        return Err("calibration evidence binding mismatch");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_calibration_report(
+    cohort: Digest32,
+    history_digest: Digest32,
+    minimum_samples: u32,
+    count: u32,
+    counts: &[u32; 10],
+    successes: &[u32; 10],
+    sums: &[u64; 10],
+    squared_error: u64,
+) -> CalibrationReport {
+    let n = u64::from(count);
+    let bins: Vec<_> = (0..10)
+        .map(|i| CalibrationBin {
+            lower_bps: i as u16 * 1000,
+            upper_bps_inclusive: if i == 9 {
+                10_000
+            } else {
+                i as u16 * 1000 + 999
+            },
+            count: counts[i],
+            successes: successes[i],
+            mean_prediction_bps: (counts[i] > 0).then(|| (sums[i] / u64::from(counts[i])) as u16),
+            observed_success_bps: (counts[i] > 0)
+                .then(|| (u64::from(successes[i]) * 10_000 / u64::from(counts[i])) as u16),
+        })
+        .collect();
+    let gap: u64 = (0..10)
+        .map(|i| sums[i].abs_diff(u64::from(successes[i]) * 10_000))
+        .sum();
+    CalibrationReport {
+        status: if count < minimum_samples {
+            HistoryStatus::InsufficientHistory
+        } else {
+            HistoryStatus::DescriptiveMetricsAvailable
+        },
+        cohort,
+        history_digest,
+        count,
+        minimum_samples,
+        brier_score_ppm: (n > 0).then(|| (squared_error / (n * 100)) as u32),
+        expected_calibration_error_bps: (n > 0).then(|| (gap / n) as u16),
+        mean_prediction_bps: (n > 0).then(|| (sums.iter().sum::<u64>() / n) as u16),
+        observed_success_bps: (n > 0)
+            .then(|| (u64::from(successes.iter().sum::<u32>()) * 10_000 / n) as u16),
+        bins,
+    }
+}
+
 /// The snapshot is passive, not proof of authentication. The host must verify
 /// signatures, scope and historical ordering before construction. All fields
 /// used by these statistics are checked against the admitted payload digests.
@@ -175,32 +373,7 @@ pub fn calibrate_history(
         {
             return Err("duplicate or empty prediction/outcome identity");
         }
-        if sample.predicted_at < 0 || sample.resolved_at <= sample.predicted_at {
-            return Err("outcome must be recorded after its prediction");
-        }
-        let prediction = evidence
-            .get(sample.prediction_ref)
-            .ok_or("prediction evidence missing")?;
-        let outcome = evidence
-            .get(sample.outcome_ref)
-            .ok_or("outcome evidence missing")?;
-        if prediction.kind != PREDICTION_KIND
-            || prediction.subject != cohort
-            || prediction.payload_digest
-                != prediction_payload_digest(cohort, sample.predicted_bps, sample.predicted_at)?
-            || outcome.kind != OUTCOME_KIND
-            || outcome.subject != sample.prediction_ref
-            || !outcome.causal_parents.contains(&sample.prediction_ref)
-            || outcome.payload_digest
-                != outcome_payload_digest(
-                    sample.prediction_ref,
-                    sample.observed,
-                    sample.resolved_at,
-                )?
-            || prediction.policy_digest != outcome.policy_digest
-        {
-            return Err("calibration evidence binding mismatch");
-        }
+        validate_sample_against_evidence(cohort, sample, evidence)?;
         let bin = usize::from(sample.predicted_bps / 1000).min(9);
         counts[bin] += 1;
         successes[bin] += u32::from(sample.observed);
@@ -218,49 +391,116 @@ pub fn calibrate_history(
         "input_digest":cohort,"samples":history}))
     .object_digest();
     let count = samples.len() as u32;
-    let n = u64::from(count);
-    let bins: Vec<_> = (0..10)
-        .map(|i| CalibrationBin {
-            lower_bps: i as u16 * 1000,
-            upper_bps_inclusive: if i == 9 {
-                10_000
-            } else {
-                i as u16 * 1000 + 999
-            },
-            count: counts[i],
-            successes: successes[i],
-            mean_prediction_bps: (counts[i] > 0).then(|| (sums[i] / u64::from(counts[i])) as u16),
-            observed_success_bps: (counts[i] > 0)
-                .then(|| (u64::from(successes[i]) * 10_000 / u64::from(counts[i])) as u16),
-        })
-        .collect();
-    let gap: u64 = (0..10)
-        .map(|i| sums[i].abs_diff(u64::from(successes[i]) * 10_000))
-        .sum();
-    let report = CalibrationReport {
-        status: if count < minimum_samples {
-            HistoryStatus::InsufficientHistory
-        } else {
-            HistoryStatus::DescriptiveMetricsAvailable
-        },
+    let report = build_calibration_report(
         cohort,
         history_digest,
-        count,
         minimum_samples,
-        brier_score_ppm: (n > 0).then(|| (squared_error / (n * 100)) as u32),
-        expected_calibration_error_bps: (n > 0).then(|| (gap / n) as u16),
-        mean_prediction_bps: (n > 0).then(|| (sums.iter().sum::<u64>() / n) as u16),
-        observed_success_bps: (n > 0)
-            .then(|| (u64::from(successes.iter().sum::<u32>()) * 10_000 / n) as u16),
-        bins,
-    };
+        count,
+        &counts,
+        &successes,
+        &sums,
+        squared_error,
+    );
     let output_digest = report.object_digest();
-    let record = WorkerExecutionRecord {
-        classification: None, operation: None,
-        module_id: "arkhe-metacognition".into(), module_version: env!("CARGO_PKG_VERSION").into(),
-        input_digest: history_digest, output_digest, evidence_refs: refs, confidence_bps: None,
-        uncertainty_note: Some("descriptive cohort history only; no confidence for a new prediction, signature verification or execution authority".into()),
-        execution_id: format!("calibration:{}", output_digest.to_hex()),
-    };
+    let record = calibration_worker_record(history_digest, output_digest, refs);
     Ok((report, record))
+}
+
+/// Incrementally advance a persisted `CohortAccumulator` with only newly added
+/// resolved prediction pairs in deterministic sequence order.
+///
+/// Verifies only the newly added pair envelopes (plus the previous snapshot
+/// envelope when chaining from an existing checkpoint) and binds the resulting
+/// `WorkerExecutionRecord` to `[prev_snapshot_digest, ...delta pair refs]`
+/// instead of all 2N historical references.
+pub fn advance_calibration_accumulator(
+    previous: Option<&CohortAccumulator>,
+    prev_snapshot_digest: Option<Digest32>,
+    cohort: Digest32,
+    minimum_samples: u32,
+    delta_samples: &[ResolvedPrediction],
+    evidence: &EvidenceReader,
+) -> Result<(CohortAccumulator, CalibrationReport, WorkerExecutionRecord), &'static str> {
+    if cohort == Digest32::ZERO
+        || minimum_samples == 0
+        || minimum_samples as usize > MAX_RESOLUTIONS
+    {
+        return Err("invalid cohort or minimum sample count");
+    }
+
+    let mut acc = match previous {
+        Some(prev) => {
+            prev.validate()?;
+            if prev.cohort != cohort {
+                return Err("calibration accumulator cohort mismatch");
+            }
+            prev.clone()
+        }
+        None => {
+            if prev_snapshot_digest.is_some() {
+                return Err("previous snapshot digest provided without accumulator");
+            }
+            CohortAccumulator::new(cohort)?
+        }
+    };
+
+    if (acc.count as usize).saturating_add(delta_samples.len()) > MAX_RESOLUTIONS {
+        return Err("calibration input exceeds budget");
+    }
+
+    let mut refs =
+        Vec::with_capacity(delta_samples.len() * 2 + usize::from(prev_snapshot_digest.is_some()));
+    if let Some(prev_digest) = prev_snapshot_digest {
+        if prev_digest == Digest32::ZERO {
+            return Err("invalid previous snapshot digest");
+        }
+        let prev_env = evidence
+            .get(prev_digest)
+            .ok_or("previous calibration snapshot evidence missing")?;
+        if prev_env.kind != CALIBRATION_REPORT_KIND
+            || prev_env.record_hash != prev_digest
+            || prev_env.payload_digest != prev_digest
+            || prev_env.subject != cohort
+        {
+            return Err("previous calibration snapshot binding mismatch");
+        }
+        refs.push(prev_digest);
+    }
+
+    let mut predictions = HashSet::with_capacity(delta_samples.len());
+    let mut outcomes = HashSet::with_capacity(delta_samples.len());
+
+    for sample in delta_samples {
+        if sample.prediction_ref == Digest32::ZERO
+            || sample.outcome_ref == Digest32::ZERO
+            || !predictions.insert(sample.prediction_ref)
+            || !outcomes.insert(sample.outcome_ref)
+        {
+            return Err("duplicate or empty prediction/outcome identity");
+        }
+        validate_sample_against_evidence(cohort, sample, evidence)?;
+        let bin = usize::from(sample.predicted_bps / 1000).min(9);
+        acc.counts[bin] += 1;
+        acc.successes[bin] += u32::from(sample.observed);
+        acc.sums[bin] += u64::from(sample.predicted_bps);
+        let error = i64::from(sample.predicted_bps) - if sample.observed { 10_000 } else { 0 };
+        acc.squared_error += (error * error) as u64;
+        acc.count += 1;
+        acc.history_digest = chain_history_step_v2(acc.history_digest, cohort, sample);
+        refs.extend([sample.prediction_ref, sample.outcome_ref]);
+    }
+
+    let report = build_calibration_report(
+        cohort,
+        acc.history_digest,
+        minimum_samples,
+        acc.count,
+        &acc.counts,
+        &acc.successes,
+        &acc.sums,
+        acc.squared_error,
+    );
+    let output_digest = report.object_digest();
+    let record = calibration_worker_record(acc.history_digest, output_digest, refs);
+    Ok((acc, report, record))
 }

@@ -1,0 +1,223 @@
+pub mod backend;
+pub mod config;
+pub mod convert;
+pub mod types;
+pub mod worker;
+
+pub use backend::{Sp1Groth16Backend, Sp1SdkProverBackend};
+pub use config::{Sp1ProverConfig, Sp1ProverMode};
+pub use convert::{
+    bft_quorum_from_openclaw, inference_claim_from_envelope, settlement_batch_from_sdk,
+};
+pub use types::{
+    encode_guest_request_cbor, parse_vkey_hex, strip_sp1_proof_prefix, BftQuorumInput,
+    GuestBftVote, GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest, GuestValidatorSet,
+    InferenceClaimInput, SettlementBatchInput, SettlementVoucher, Sp1Groth16Proof,
+    GROTH16_PROOF_LEN, SETTLEMENT_DOMAIN, SP1_PREFIXED_GROTH16_PROOF_LEN,
+    SP1_VERIFIER_SELECTOR_LEN,
+};
+pub use worker::{Sp1ProofJobId, Sp1ProverHandle, Sp1ProverWorker};
+
+use thiserror::Error;
+
+/// Erros emitidos pelo cliente provador SP1 BN254 Groth16.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum Sp1ProverError {
+    #[error("Modo simulado (SP1_PROVER=mock) é proibido em builds de produção")]
+    MockProverForbidden,
+    #[error("Modo de provador SP1 inválido: {0}")]
+    InvalidProverMode(String),
+    #[error("Caminho do ELF do guest SP1 não configurado (ARKHE_ZKVM_GUEST_ELF_PATH)")]
+    MissingGuestElfPath,
+    #[error("Falha ao ler ELF do guest SP1 em '{path}': {reason}")]
+    ElfRead { path: String, reason: String },
+    #[error("Feature Cargo 'sp1-sdk' não habilitada no binário atual")]
+    SdkFeatureDisabled,
+    #[error("Erro ao serializar requisição CBOR para o guest SP1: {0}")]
+    Serialization(String),
+    #[error("Falha na geração da prova SP1 BN254 Groth16: {0}")]
+    ProvingFailed(String),
+    #[error("Falha na tarefa bloqueante de prova SP1: {0}")]
+    WorkerJoin(String),
+    #[error("Comprimento de prova Groth16 inválido: recebido {actual} bytes (esperado {expected_raw} ou {expected_prefixed})")]
+    InvalidProofLength {
+        actual: usize,
+        expected_raw: usize,
+        expected_prefixed: usize,
+    },
+    #[error("Prova Groth16 rejeitada por conter ponto identidade zero (A ou C)")]
+    ZeroProofPoint,
+    #[error("programVKey SP1 inválido: {0}")]
+    InvalidProgramVKey(String),
+    #[error("Fila de jobs de prova SP1 está cheia")]
+    QueueFull,
+    #[error("Worker assíncrono de prova SP1 encerrado")]
+    WorkerClosed,
+    #[error("Lote de vouchers de liquidação não pode estar vazio")]
+    EmptySettlementBatch,
+    #[error("Lote de vouchers de liquidação contém domínio, canal ou remetente inconsistente")]
+    InconsistentSettlementBatch,
+    #[error("Rota de proveniência de inferência incompatível com o artefato verificado")]
+    UnsupportedInferenceRoute,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_crypto::MlDsa65KeyPair;
+    use arkhe_hyperspace_sdk::{
+        payment::SETTLEMENT_DOMAIN as SDK_SETTLEMENT_DOMAIN, PaymentChannel,
+    };
+    use async_trait::async_trait;
+    use std::sync::Arc;
+
+    struct DeterministicTestBackend {
+        vkey: [u8; 32],
+    }
+
+    #[async_trait]
+    impl Sp1Groth16Backend for DeterministicTestBackend {
+        async fn prove_groth16(
+            &self,
+            request: GuestRequest,
+        ) -> Result<Sp1Groth16Proof, Sp1ProverError> {
+            let cbor = encode_guest_request_cbor(&request)?;
+            let mut raw = vec![0xa4, 0x59, 0x4c, 0x59]; // SP1 v5.0.0 Groth16 selector
+            let mut body = [0x11u8; GROTH16_PROOF_LEN];
+            body[0..32].copy_from_slice(blake3::hash(&cbor).as_bytes());
+            raw.extend_from_slice(&body);
+            let (proof_256, selector) = strip_sp1_proof_prefix(&raw)?;
+            Ok(Sp1Groth16Proof {
+                program_vkey: self.vkey,
+                public_values: blake3::hash(&cbor).as_bytes().to_vec(),
+                proof_bytes: proof_256.to_vec(),
+                sp1_verifier_selector: selector,
+            })
+        }
+
+        fn program_vkey(&self) -> [u8; 32] {
+            self.vkey
+        }
+    }
+
+    #[test]
+    fn settlement_domain_matches_between_sdk_and_guest() {
+        assert_eq!(SDK_SETTLEMENT_DOMAIN, SETTLEMENT_DOMAIN);
+        assert_eq!(SETTLEMENT_DOMAIN, b"arkhe.hyperspace.payment_settlement.v2");
+
+        let kp = MlDsa65KeyPair::generate();
+        let mut chan = PaymentChannel::new_with_domain(
+            "alice".into(),
+            kp.public.clone(),
+            "bob".into(),
+            1_000,
+            31_337,
+            [0x42u8; 20],
+        );
+        let voucher = chan.stream_payment(250, &kp).expect("stream payment");
+        let batch = settlement_batch_from_sdk(1_000, &[voucher]).expect("convert batch");
+        assert_eq!(batch.chain_id, 31_337);
+        assert_eq!(batch.verifying_contract, [0x42u8; 20]);
+        assert_eq!(batch.vouchers.len(), 1);
+        assert_eq!(batch.vouchers[0].cumulative_amount, 250);
+        assert_eq!(batch.vouchers[0].nonce, 1);
+
+        let cbor =
+            encode_guest_request_cbor(&GuestRequest::SettlementBatch(batch)).expect("encode cbor");
+        assert!(!cbor.is_empty());
+    }
+
+    #[test]
+    fn strip_prefix_handles_260_and_256_byte_proofs_and_rejects_invalid() {
+        let mut raw_260 = vec![0xa4, 0x59, 0x4c, 0x59];
+        raw_260.extend_from_slice(&[0x22u8; GROTH16_PROOF_LEN]);
+
+        let (stripped, selector) = strip_sp1_proof_prefix(&raw_260).expect("strip 260");
+        assert_eq!(stripped.len(), 256);
+        assert_eq!(selector, Some([0xa4, 0x59, 0x4c, 0x59]));
+        assert_eq!(stripped, [0x22u8; 256]);
+
+        let raw_256 = [0x33u8; GROTH16_PROOF_LEN];
+        let (raw_out, raw_sel) = strip_sp1_proof_prefix(&raw_256).expect("accept 256");
+        assert_eq!(raw_out, raw_256);
+        assert_eq!(raw_sel, None);
+
+        assert_eq!(
+            strip_sp1_proof_prefix(&[0x11u8; 128]),
+            Err(Sp1ProverError::InvalidProofLength {
+                actual: 128,
+                expected_raw: 256,
+                expected_prefixed: 260,
+            })
+        );
+
+        let zero_proof = [0u8; GROTH16_PROOF_LEN];
+        assert_eq!(
+            strip_sp1_proof_prefix(&zero_proof),
+            Err(Sp1ProverError::ZeroProofPoint)
+        );
+    }
+
+    #[test]
+    fn mock_prover_mode_is_rejected() {
+        assert_eq!(
+            Sp1ProverMode::parse("mock"),
+            Err(Sp1ProverError::MockProverForbidden)
+        );
+        assert_eq!(
+            Sp1ProverMode::parse("MOCK"),
+            Err(Sp1ProverError::MockProverForbidden)
+        );
+        assert_eq!(Sp1ProverMode::parse("network"), Ok(Sp1ProverMode::Network));
+        assert_eq!(Sp1ProverMode::parse("cuda"), Ok(Sp1ProverMode::Cuda));
+        assert_eq!(Sp1ProverMode::parse("cpu"), Ok(Sp1ProverMode::Cpu));
+    }
+
+    #[tokio::test]
+    async fn background_worker_processes_all_three_request_types() {
+        let vkey =
+            parse_vkey_hex("0x00c83eb086de1f642f5e80d86ec4b0e6e5a5cd314be6241f6ab6d124318bdc8a")
+                .expect("valid vkey");
+        let backend = Arc::new(DeterministicTestBackend { vkey });
+        let (handle, worker) = Sp1ProverWorker::spawn(backend, 8);
+
+        let kp = MlDsa65KeyPair::generate();
+        let mut chan = PaymentChannel::new_with_domain(
+            "alice".into(),
+            kp.public.clone(),
+            "bob".into(),
+            500,
+            31_337,
+            [0x11u8; 20],
+        );
+        let voucher = chan.stream_payment(100, &kp).unwrap();
+        let settlement_req =
+            GuestRequest::SettlementBatch(settlement_batch_from_sdk(500, &[voucher]).unwrap());
+
+        let (job_id, rx) = handle
+            .submit_background(settlement_req)
+            .expect("enqueue settlement");
+        assert_eq!(job_id, Sp1ProofJobId(1));
+        let proof = rx.await.expect("oneshot").expect("proof ok");
+        assert_eq!(proof.program_vkey, vkey);
+        assert_eq!(proof.proof_bytes.len(), 256);
+        assert_eq!(proof.sp1_verifier_selector, Some([0xa4, 0x59, 0x4c, 0x59]));
+
+        let inference_req = GuestRequest::InferenceClaim(InferenceClaimInput {
+            chain_id: 31_337,
+            verifying_contract: [0x22u8; 20],
+            inference_root: [0x33u8; 32],
+            model_weights_cid_hash: [0x44u8; 32],
+            provenance_route: GuestProvenanceRoute::ZkmlCertified,
+            proof_digest: [0x55u8; 32],
+            measurement_digest: [0u8; 32],
+            prover_pubkey: b"zkml".to_vec(),
+            signature_or_evidence: b"proof".to_vec(),
+        });
+        let inf_proof = handle.prove(inference_req).await.expect("inference proof");
+        assert_eq!(inf_proof.proof_bytes.len(), 256);
+
+        drop(handle);
+        worker.await.expect("worker clean shutdown");
+    }
+}

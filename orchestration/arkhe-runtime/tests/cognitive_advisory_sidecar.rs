@@ -383,6 +383,7 @@ async fn rejects_unknown_action_from_mock_sidecar_with_deterministic_fallback() 
     let client = CognitiveAdvisoryClient::new(CognitiveAdvisoryConfig {
         base_url: Some(format!("http://127.0.0.1:{port}")),
         timeout: Duration::from_secs(1),
+        hmac_secret: None,
     });
     let nominal = TelemetrySnapshot {
         cpu_usage: 30.0,
@@ -397,7 +398,7 @@ async fn rejects_unknown_action_from_mock_sidecar_with_deterministic_fallback() 
             reason: "sidecar_disallowed_action".to_string()
         }
     );
-    assert_eq!(decision.action, "MAINTAIN_STEADY_STATE");
+    assert_eq!(decision.action, AdvisoryAction::MaintainSteadyState);
     let _ = handle.await;
 }
 
@@ -419,6 +420,7 @@ async fn rejects_non_viability_goal_under_critical_stress_from_mock_sidecar() {
     let client = CognitiveAdvisoryClient::new(CognitiveAdvisoryConfig {
         base_url: Some(format!("http://127.0.0.1:{port}")),
         timeout: Duration::from_secs(1),
+        hmac_secret: None,
     });
     let critical = TelemetrySnapshot {
         cpu_usage: 95.0,
@@ -433,7 +435,7 @@ async fn rejects_non_viability_goal_under_critical_stress_from_mock_sidecar() {
             reason: "sidecar_critical_goal_mismatch".to_string()
         }
     );
-    assert_eq!(decision.goal, "VIABILITY");
-    assert_eq!(decision.action, "SCALE_UP_RESOURCES");
+    assert_eq!(decision.goal, CognitiveGoal::Viability);
+    assert_eq!(decision.action, AdvisoryAction::ScaleUpResources);
     let _ = handle.await;
 }

@@ -27,6 +27,8 @@ pub struct PgWormGraph {
     tenant: String,
     stream_id: String,
     writer_epoch: Option<u64>,
+    calibration_full_scans: std::sync::atomic::AtomicU64,
+    calibration_delta_rows_loaded: std::sync::atomic::AtomicU64,
 }
 impl PgWormGraph {
     /// Deployment-only entry point. Runtime requests never run migrations.
@@ -105,6 +107,8 @@ impl PgWormGraph {
                 Err(std::env::VarError::NotPresent) => None,
                 Err(_) => return Err("invalid ARKHE_WRITER_EPOCH encoding".into()),
             },
+            calibration_full_scans: std::sync::atomic::AtomicU64::new(0),
+            calibration_delta_rows_loaded: std::sync::atomic::AtomicU64::new(0),
         };
         // Check role memberships, schema availability, and tenant context before serving.
         for role in ["arkhe_append", "arkhe_read"] {
@@ -162,6 +166,10 @@ impl PgWormGraph {
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    pub fn tenant(&self) -> &str {
+        &self.tenant
     }
 
     pub async fn load_checkpoint(

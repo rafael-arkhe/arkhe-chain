@@ -180,10 +180,10 @@ async fn containment_gate_with_capability_gate_enforces_capabilities() {
         input_digest: unauthorized.digest(),
         output_digest: unauthorized.parameters_digest,
         evidence_refs: vec![],
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: None,
     };
-    let metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
     let decision = runtime
         .authorize_protected_work(
             &store,
