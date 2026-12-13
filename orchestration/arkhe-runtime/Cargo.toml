@@ -73,9 +73,4 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = "0.26"
 tokio-stream = { version = "0.1", features = ["net"] }
 
-arkhe-perception = { path = "../../cognition/arkhe-perception" }
-arkhe-rag = { path = "../../cognition/arkhe-rag" }
-arkhe-world-model = { path = "../../cognition/arkhe-world-model" }
-arkhe-learning = { path = "../../cognition/arkhe-learning" }
-
 tower = { version = "0.5", features = ["util"] }

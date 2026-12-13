@@ -8,6 +8,7 @@ need a separate approval bound to that exact operation.
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import logging
 import math
@@ -22,6 +23,7 @@ from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 LOG = logging.getLogger("arkhe.broker")
 
 ADVISORY_SCHEMA_VERSION = "v1"
+GOAL_TOKEN_ENV = "ARKHE_BROKER_GOAL_TOKEN"
 
 DEFAULT_TELEMETRY = {
     "cpu_usage": 35.0,
@@ -41,11 +43,27 @@ _TELEMETRY_KEYS = (
 class BrokerService(ThreadingHTTPServer):
     allow_reuse_address = True
 
-    def __init__(self, port: int, cycle: AgenticCognitiveCycle, telemetry: dict):
+    def __init__(
+        self,
+        port: int,
+        cycle: AgenticCognitiveCycle,
+        telemetry: dict,
+        goal_token: str | None = None,
+    ):
         self.cycle = cycle
         self.telemetry = dict(telemetry)
+        configured = goal_token if goal_token is not None else os.environ.get(GOAL_TOKEN_ENV)
+        self.goal_token: str | None = configured.strip() if isinstance(configured, str) and configured.strip() else None
         self._lock = threading.Lock()
         super().__init__(("127.0.0.1", port), _Handler)
+
+    def authorize_goal_override(self, auth_header: str | None) -> bool:
+        if not self.goal_token or not auth_header:
+            return False
+        scheme, _, token = auth_header.strip().partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            return False
+        return hmac.compare_digest(token.strip(), self.goal_token)
 
     @property
     def port(self) -> int:
@@ -117,6 +135,14 @@ class _Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send({"error": str(exc), "mode": "read-only"}, status=400)
                 return
+            if external_goal is not None:
+                if not self.server.authorize_goal_override(self.headers.get("Authorization")):
+                    LOG.info(
+                        "ignored unauthenticated goal override goal=%s port=%s",
+                        external_goal,
+                        self.server.port,
+                    )
+                    external_goal = None
             with self.server._lock:
                 decision = self.server.cycle.decide(
                     telemetry,
@@ -166,8 +192,14 @@ def bind_service(
     port: int,
     telemetry: dict | None = None,
     cycle: AgenticCognitiveCycle | None = None,
+    goal_token: str | None = None,
 ) -> BrokerService:
-    service = BrokerService(port, cycle or AgenticCognitiveCycle(), telemetry or DEFAULT_TELEMETRY)
+    service = BrokerService(
+        port,
+        cycle or AgenticCognitiveCycle(),
+        telemetry or DEFAULT_TELEMETRY,
+        goal_token=goal_token,
+    )
     LOG.info("listening host=127.0.0.1 port=%s mode=read-only", service.port)
     return service
 

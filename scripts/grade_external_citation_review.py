@@ -40,7 +40,7 @@ def result_rows(path):
         verdict=row["verdict"]
         if not isinstance(verdict,dict) or set(verdict)!=required: raise ValueError("invalid verdict schema")
         if verdict["status"] not in ("PASS_LEXICAL","FAIL_LEXICAL","UNSUPPORTED"): raise ValueError("invalid status")
-        if verdict["error_kind"] not in (None,"UnknownEvidence","EntityNotInEvidence","InsufficientSupport","UnsupportedProfile"):
+        if verdict["error_kind"] not in (None,"UnknownEvidence","EntityNotInEvidence","PolarityMismatch","InsufficientSupport","UnsupportedProfile"):
             raise ValueError("invalid error kind")
         if not isinstance(verdict["evidence_id"],str) or (verdict["entity"] is not None and not isinstance(verdict["entity"],str)):
             raise ValueError("invalid entity/ID")
