@@ -519,11 +519,19 @@ impl PgProofJournal {
     ) -> Result<Option<AskAnchorCustodyProof>, String> {
         let event = VerifiedEvent::new(proof.clone());
         event.envelope()?;
+        if event.proof.tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let payload = serde_json::to_value(&event).map_err(|e| e.to_string())?;
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
 
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(&event.proof.tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let outbox_res = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
             VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -1374,6 +1382,9 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             Option<String>,
             Option<serde_json::Value>,
         );
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
             .bind(tenant_id)

@@ -7,20 +7,20 @@ description = "Shared OpenTelemetry OTLP trace export, structured JSON logging, 
 
 [features]
 default = []
-http = ["axum"]
 axum = [
     "dep:axum",
     "dep:axum-prometheus",
     "dep:metrics",
     "dep:metrics-exporter-prometheus",
 ]
+http = ["axum"]
 
 [dependencies]
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "time"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }

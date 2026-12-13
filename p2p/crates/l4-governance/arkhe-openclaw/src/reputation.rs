@@ -26,6 +26,30 @@ struct AgentReputationRaw {
     reputation_bps: u32,
 }
 
+/// Calcula deterministicamente a reputação em basis points (`[0, MAX_REPUTATION_BPS]`)
+/// a partir dos contadores canônicos de inferências e cortes por equivocação.
+pub fn compute_reputation_bps(
+    successful_inferences: u64,
+    disputed_inferences: u64,
+    equivocation_slashes: u64,
+) -> u32 {
+    let successes = u128::from(successful_inferences);
+    let weighted_disputes = u128::from(disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
+    let total = successes.saturating_add(weighted_disputes);
+    let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
+    let base_bps = scaled
+        .checked_div(total)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(MAX_REPUTATION_BPS)
+        .min(MAX_REPUTATION_BPS);
+    let shift = u32::try_from(equivocation_slashes).unwrap_or(u32::MAX);
+    if shift >= 32 {
+        0
+    } else {
+        base_bps >> shift
+    }
+}
+
 impl<'de> Deserialize<'de> for AgentReputation {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -38,12 +62,23 @@ impl<'de> Deserialize<'de> for AgentReputation {
                 raw.reputation_bps, MAX_REPUTATION_BPS
             )));
         }
+        let expected_bps = Self::compute_reputation_bps(
+            raw.successful_inferences,
+            raw.disputed_inferences,
+            raw.equivocation_slashes,
+        );
+        if raw.reputation_bps != expected_bps {
+            return Err(serde::de::Error::custom(format!(
+                "reputation_bps ({}) diverge do valor recalculado ({}) para os contadores fornecidos",
+                raw.reputation_bps, expected_bps
+            )));
+        }
         Ok(Self {
             agent_id: raw.agent_id,
             successful_inferences: raw.successful_inferences,
             disputed_inferences: raw.disputed_inferences,
             equivocation_slashes: raw.equivocation_slashes,
-            reputation_bps: raw.reputation_bps,
+            reputation_bps: expected_bps,
         })
     }
 }
@@ -109,9 +144,14 @@ impl AgentReputation {
         self.update_score();
     }
 
-    fn update_score(&mut self) {
-        let successes = u128::from(self.successful_inferences);
-        let weighted_disputes = u128::from(self.disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
+    /// Calcula de forma determinística `reputation_bps` a partir dos contadores canônicos.
+    pub fn compute_reputation_bps(
+        successful_inferences: u64,
+        disputed_inferences: u64,
+        equivocation_slashes: u64,
+    ) -> u32 {
+        let successes = u128::from(successful_inferences);
+        let weighted_disputes = u128::from(disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
         let total = successes.saturating_add(weighted_disputes);
         let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
         let base_bps = scaled
@@ -119,8 +159,20 @@ impl AgentReputation {
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(MAX_REPUTATION_BPS)
             .min(MAX_REPUTATION_BPS);
-        let shift = u32::try_from(self.equivocation_slashes).unwrap_or(u32::MAX);
-        self.reputation_bps = if shift >= 32 { 0 } else { base_bps >> shift };
+        let shift = u32::try_from(equivocation_slashes).unwrap_or(u32::MAX);
+        if shift >= 32 {
+            0
+        } else {
+            base_bps >> shift
+        }
+    }
+
+    fn update_score(&mut self) {
+        self.reputation_bps = Self::compute_reputation_bps(
+            self.successful_inferences,
+            self.disputed_inferences,
+            self.equivocation_slashes,
+        );
     }
 }
 
@@ -266,6 +318,51 @@ mod tests {
             "Corte de equivocação deve reduzir reputação em pelo menos 50% (antes={}, depois={})",
             before,
             rep.reputation_bps()
+        );
+    }
+
+    #[test]
+    fn test_reputation_deserialization_rejects_forged_reputation_bps() {
+        #[derive(Serialize)]
+        struct ForgedReputation {
+            agent_id: String,
+            successful_inferences: u64,
+            disputed_inferences: u64,
+            equivocation_slashes: u64,
+            reputation_bps: u32,
+        }
+
+        // Pontuação inflada apesar de disputas registradas
+        let forged_disputed = ForgedReputation {
+            agent_id: "agent-forged-disputed".into(),
+            successful_inferences: 1,
+            disputed_inferences: 10,
+            equivocation_slashes: 0,
+            reputation_bps: MAX_REPUTATION_BPS,
+        };
+        let encoded_cbor = arkhe_core::to_canonical_cbor(&forged_disputed).unwrap();
+        assert!(
+            arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded_cbor).is_err(),
+            "Desserialização CBOR de reputation_bps forjado deve falhar"
+        );
+        let encoded_json = serde_json::to_string(&forged_disputed).unwrap();
+        assert!(
+            serde_json::from_str::<AgentReputation>(&encoded_json).is_err(),
+            "Desserialização JSON de reputation_bps forjado deve falhar"
+        );
+
+        // Pontuação inflada ignorando corte de equivocação
+        let forged_slashed = ForgedReputation {
+            agent_id: "agent-forged-slashed".into(),
+            successful_inferences: 100,
+            disputed_inferences: 1,
+            equivocation_slashes: 1,
+            reputation_bps: 9_523, // base_bps sem o deslocamento >> 1
+        };
+        let encoded_slashed = arkhe_core::to_canonical_cbor(&forged_slashed).unwrap();
+        assert!(
+            arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded_slashed).is_err(),
+            "Desserialização deve rejeitar reputation_bps que ignora equivocation_slashes"
         );
     }
 }

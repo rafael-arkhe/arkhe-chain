@@ -9,12 +9,13 @@ pub use bft::{
 };
 pub use gate::{
     GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
-    HumanQuorumAttestation, HumanQuorumRegistry, ProposalScope, SignedGovernanceEnvelope,
+    GovernanceVerificationContext, HumanQuorumAttestation, HumanQuorumRegistry,
+    InMemoryReplayStore, ProposalScope, ReplayProtectionStore, SignedGovernanceEnvelope,
     DEFAULT_ATTESTATION_MAX_AGE_SECS, DEFAULT_ATTESTATION_MAX_FUTURE_SKEW_SECS,
     DEFAULT_MAX_ATTESTATION_AGE_SECS,
 };
 pub use proposal::{ProposalVerdict, SelfImprovementProposal};
 pub use reputation::{
-    AgentReputation, AgentReputationTracker, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
-    MAX_REPUTATION_BPS,
+    compute_reputation_bps, AgentReputation, AgentReputationTracker,
+    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS, MAX_REPUTATION_BPS,
 };
