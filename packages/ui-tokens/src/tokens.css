@@ -16,6 +16,11 @@
   --arkhe-text-secondary: #434655;
   --arkhe-text-muted: #5c647a;
 
+  /* Superfícies escuras (WCAG AA >= 4,5:1 texto e >= 3:1 foco em #020617, #0f172a e #0d1322) */
+  --arkhe-dark-text-muted: #94a3b8;
+  --arkhe-dark-text-subtle: #8898ae;
+  --arkhe-dark-focus-ring: #22d3ee;
+
   /* Barra lateral compartilhada (geometria fixa entre superfícies) */
   --arkhe-sidebar-bg: #131b2e;
   --arkhe-sidebar-surface: #232c42;

@@ -130,7 +130,7 @@ import { PipelineService } from '../services/pipeline.service';
                   <mat-icon class="text-amber-400 text-base" svgIcon="library_music"></mat-icon>
                   Etapa 1: Resolução MusicBrainz (<code class="text-amber-300 text-xs">resolve_musicbrainz</code>)
                 </h3>
-                <span class="text-slate-500 font-mono text-[11px]">musicbrainzngs 0.7.1 · RateLimiter 1.0s</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] font-mono text-[11px]">musicbrainzngs 0.7.1 · RateLimiter 1.0s</span>
               </div>
               <p class="text-slate-400">
                 Consulta entidades de gravação no MusicBrainz, relações de obra, credenciais de compositores e registros ISRC/ISWC vinculados.
@@ -160,7 +160,7 @@ import { PipelineService } from '../services/pipeline.service';
                   <mat-icon class="text-amber-400 text-base" svgIcon="sync_alt"></mat-icon>
                   Etapa 2: Referência Cruzada Deezer (<code class="text-amber-300 text-xs">lookup_deezer_isrc</code>)
                 </h3>
-                <span class="text-slate-500 font-mono text-[11px]">API: api.deezer.com/track/isrc:&#123;isrc&#125;</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] font-mono text-[11px]">API: api.deezer.com/track/isrc:&#123;isrc&#125;</span>
               </div>
               <p class="text-slate-400">
                 Valida de forma cruzada metadados de catálogo de streaming digital, títulos de álbuns e faixas de editoras via códigos ISRC internacionais.
@@ -205,7 +205,7 @@ import { PipelineService } from '../services/pipeline.service';
                     <span class="px-2 py-0.5 rounded text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">PRESET · NÃO CONSULTADO</span>
                   </div>
                   <div>Duração: <span class="text-slate-200">{{ targetA().acoustid.duration }}s</span></div>
-                  <div class="truncate text-slate-500">Impressão: {{ targetA().acoustid.fingerprint }}</div>
+                  <div class="truncate text-[color:var(--arkhe-dark-text-muted)]">Impressão: {{ targetA().acoustid.fingerprint }}</div>
                   <div>Autenticação do Cliente: <span class="text-sky-300 font-bold">Não consultado nesta sessão</span></div>
                 </div>
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
@@ -214,7 +214,7 @@ import { PipelineService } from '../services/pipeline.service';
                     <span class="px-2 py-0.5 rounded text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">PRESET · NÃO CONSULTADO</span>
                   </div>
                   <div>Duração: <span class="text-slate-200">{{ targetB().acoustid.duration }}s</span></div>
-                  <div class="truncate text-slate-500">Impressão: {{ targetB().acoustid.fingerprint }}</div>
+                  <div class="truncate text-[color:var(--arkhe-dark-text-muted)]">Impressão: {{ targetB().acoustid.fingerprint }}</div>
                   <div>Autenticação do Cliente: <span class="text-sky-300 font-bold">Não consultado nesta sessão</span></div>
                 </div>
               </div>
@@ -260,7 +260,7 @@ import { PipelineService } from '../services/pipeline.service';
                   <mat-icon class="text-sky-400 text-base" svgIcon="hub"></mat-icon>
                   Etapa 4b: Embeddings de Áudio CLAP (<code class="text-amber-300 text-xs">clap_embed & cosine_similarity</code>)
                 </h3>
-                <span class="text-slate-500 font-mono text-[11px]">Espaço Latente Contrastivo de 512 Dimensões</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] font-mono text-[11px]">Espaço Latente Contrastivo de 512 Dimensões</span>
               </div>
               <p class="text-slate-400">
                 Extrai embeddings latentes multimodais de 512 dimensões usando CLAP (Contrastive Language-Audio Pretraining) e calcula a similaridade de cosseno normalizada em L2.
@@ -286,7 +286,7 @@ import { PipelineService } from '../services/pipeline.service';
                   <mat-icon class="text-amber-400 text-base" svgIcon="insights"></mat-icon>
                   Etapa 5: Extração Melódica e Alinhamento Smith-Waterman
                 </h3>
-                <span class="text-slate-500 font-mono text-[11px]">Demucs &rarr; basic-pitch &rarr; extract_skyline &rarr; SW</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] font-mono text-[11px]">Demucs &rarr; basic-pitch &rarr; extract_skyline &rarr; SW</span>
               </div>
               <p class="text-slate-400">
                 1. <strong>Demucs</strong> extrai os vocais principais (<code class="text-slate-200">--two-stems=vocals</code>).

@@ -256,4 +256,112 @@ describe('Melodic Lab Accessibility', () => {
       expect(rows.length).toBeGreaterThan(0);
     });
   });
+
+  describe('AccessibleSelect focus indicator and dark-surface contrast', () => {
+    it('renders AccessibleSelect without focus:outline-none or low-contrast focus:ring-amber-500/40', async () => {
+      await TestBed.configureTestingModule({ imports: [Header] }).compileComponents();
+      const fixture = TestBed.createComponent(Header);
+      fixture.detectChanges();
+
+      const select = (fixture.nativeElement as HTMLElement).querySelector<HTMLSelectElement>('select');
+      expect(select).toBeTruthy();
+      expect(select!.className).not.toContain('focus:outline-none');
+      expect(select!.className).not.toContain('focus:ring-amber-500/40');
+      expect(select!.className).toContain('focus-visible:');
+    });
+  });
+
+  describe('SmithWatermanView keyboard grid and traceback accessibility', () => {
+    it('supports roving tabindex, arrow/Home/End navigation, Enter pinning, Escape dismissal, and aria-live announcements', async () => {
+      await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
+      const fixture = TestBed.createComponent(SmithWatermanView);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const grid = el.querySelector<HTMLTableElement>('table[role="grid"]');
+      expect(grid).toBeTruthy();
+
+      const allCells = Array.from(el.querySelectorAll<HTMLTableCellElement>('td[role="gridcell"]'));
+      expect(allCells.length).toBeGreaterThan(4);
+
+      const tabbableInitially = allCells.filter((cell) => cell.getAttribute('tabindex') === '0');
+      expect(tabbableInitially.length).toBe(1);
+      expect(tabbableInitially[0].getAttribute('data-row')).toBe('0');
+      expect(tabbableInitially[0].getAttribute('data-col')).toBe('0');
+
+      // Focusing active cell opens inspector and updates polite live region
+      tabbableInitially[0].dispatchEvent(new FocusEvent('focus'));
+      fixture.detectChanges();
+
+      const liveRegion = el.querySelector<HTMLElement>('[data-testid="sw-live-region"]');
+      expect(liveRegion?.getAttribute('aria-live')).toBe('polite');
+      expect(liveRegion?.textContent).toContain('Célula linha 0, coluna 0');
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')?.textContent).toContain('Célula [0, 0]');
+
+      // ArrowRight moves roving tabindex and focus to (0, 1)
+      tabbableInitially[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      fixture.detectChanges();
+
+      const cell01 = el.querySelector<HTMLTableCellElement>('td[data-row="0"][data-col="1"]');
+      expect(cell01?.getAttribute('tabindex')).toBe('0');
+      expect(tabbableInitially[0].getAttribute('tabindex')).toBe('-1');
+      expect(document.activeElement).toBe(cell01);
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')?.textContent).toContain('Célula [0, 1]');
+
+      // ArrowDown moves to (1, 1)
+      cell01?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      fixture.detectChanges();
+
+      const cell11 = el.querySelector<HTMLTableCellElement>('td[data-row="1"][data-col="1"]');
+      expect(cell11?.getAttribute('tabindex')).toBe('0');
+      expect(document.activeElement).toBe(cell11);
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')?.textContent).toContain('Célula [1, 1]');
+
+      // Enter pins the cell so it stays inspected after blur
+      cell11?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      fixture.detectChanges();
+      expect(cell11?.getAttribute('aria-selected')).toBe('true');
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')?.textContent).toContain('Fixada');
+
+      cell11?.dispatchEvent(new FocusEvent('blur'));
+      fixture.detectChanges();
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')?.textContent).toContain('Célula [1, 1]');
+
+      // Escape closes/unpins the inspector
+      cell11?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      fixture.detectChanges();
+      expect(cell11?.getAttribute('aria-selected')).toBe('false');
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')).toBeNull();
+    });
+
+    it('marks every optimal traceback cell with a non-color visual indicator and programmatic text without low-contrast slate classes', async () => {
+      await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
+      const fixture = TestBed.createComponent(SmithWatermanView);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const matrix = fixture.componentInstance.pipeline.similarityResult().matrix;
+
+      let traceCellCount = 0;
+      matrix.forEach((row, r) => {
+        row.forEach((cell, c) => {
+          const td = el.querySelector<HTMLTableCellElement>(`td[data-row="${r}"][data-col="${c}"]`);
+          expect(td).toBeTruthy();
+          if (cell.inTrace) {
+            traceCellCount++;
+            expect(td!.textContent).toContain('★');
+            expect(td!.className).toContain('border-2');
+            expect(td!.getAttribute('aria-label')).toContain('caminho ótimo de traceback');
+            expect(td!.querySelector('.sr-only')?.textContent).toContain('caminho ótimo de traceback');
+          }
+        });
+      });
+
+      expect(traceCellCount).toBeGreaterThan(0);
+
+      // No low-contrast slate text classes in SmithWatermanView
+      const lowContrastNodes = el.querySelectorAll('.text-slate-500, .text-slate-600, .text-slate-700');
+      expect(lowContrastNodes.length).toBe(0);
+    });
+  });
 });

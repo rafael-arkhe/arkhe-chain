@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DARK_SURFACES,
   LIGHT_SURFACES,
   SURFACE_IDS,
   SURFACE_PALETTES,
@@ -112,6 +113,37 @@ test('tokens.css exports shared light tokens and scoped data-surface accent pres
     const body = blockMatch[1];
     assert.equal(body.includes('--arkhe-sidebar-width'), false, `surface ${id} must not alter shell geometry`);
     assert.equal(body.includes('--arkhe-bg'), false, `surface ${id} must not alter light canvas background`);
+  }
+});
+
+test('dark-surface tokens pass WCAG AA text (>= 4.5:1) and focus (>= 3.0:1) contrast on dark backgrounds', () => {
+  const css = readFileSync(join(root, 'src/tokens.css'), 'utf8');
+  const mutedMatch = css.match(/--arkhe-dark-text-muted:\s*(#[0-9a-fA-F]{6})/);
+  const subtleMatch = css.match(/--arkhe-dark-text-subtle:\s*(#[0-9a-fA-F]{6})/);
+  const focusRingMatch = css.match(/--arkhe-dark-focus-ring:\s*(#[0-9a-fA-F]{6})/);
+
+  assert.ok(mutedMatch, 'tokens.css must define hex --arkhe-dark-text-muted');
+  assert.ok(subtleMatch, 'tokens.css must define hex --arkhe-dark-text-subtle');
+  assert.ok(focusRingMatch, 'tokens.css must define hex --arkhe-dark-focus-ring');
+
+  for (const [bgName, bgHex] of Object.entries(DARK_SURFACES)) {
+    const mutedRatio = contrastRatio(mutedMatch[1], bgHex);
+    assert.ok(
+      mutedRatio >= 4.5,
+      `--arkhe-dark-text-muted (${mutedMatch[1]}) on ${bgName} (${bgHex}) has contrast ${mutedRatio.toFixed(2)} < 4.5`,
+    );
+
+    const subtleRatio = contrastRatio(subtleMatch[1], bgHex);
+    assert.ok(
+      subtleRatio >= 4.5,
+      `--arkhe-dark-text-subtle (${subtleMatch[1]}) on ${bgName} (${bgHex}) has contrast ${subtleRatio.toFixed(2)} < 4.5`,
+    );
+
+    const focusRatio = contrastRatio(focusRingMatch[1], bgHex);
+    assert.ok(
+      focusRatio >= 3,
+      `--arkhe-dark-focus-ring (${focusRingMatch[1]}) on ${bgName} (${bgHex}) has contrast ${focusRatio.toFixed(2)} < 3.0`,
+    );
   }
 });
 

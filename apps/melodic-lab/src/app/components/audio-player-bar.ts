@@ -97,7 +97,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
                   Reproduzindo ({{ audio.playingSide() === 'both' ? 'Estéreo Duplo E/D' : 'Alvo ' + audio.playingSide() }})
                 </span>
               } @else {
-                <span class="text-slate-500">Inativo / Pronto</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)]">Inativo / Pronto</span>
               }
             </span>
             <span>{{ audio.playbackProgress().toFixed(0) }}%</span>

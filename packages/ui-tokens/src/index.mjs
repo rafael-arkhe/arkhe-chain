@@ -7,6 +7,12 @@ export const LIGHT_SURFACES = Object.freeze({
   sidebar: '#131b2e',
 });
 
+export const DARK_SURFACES = Object.freeze({
+  slate950: '#020617',
+  slate900: '#0f172a',
+  preflightCanvas: '#0d1322',
+});
+
 export const SURFACE_PALETTES = Object.freeze({
   core: Object.freeze({
     id: 'core',

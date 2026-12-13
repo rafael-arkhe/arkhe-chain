@@ -451,4 +451,19 @@ describe('App (Arkhe Preflight Studio)', () => {
     const title = svg!.querySelector(`title#${labelledBy}`);
     expect(title?.textContent?.trim().length).toBeGreaterThan(0);
   });
+
+  it('should not render low-contrast text-slate-500, text-slate-600, or text-slate-700 classes on dark surfaces', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await app.executeVerification();
+
+    for (const tab of ['cockpit', 'audio', 'matrix', 'mmr', 'solana', 'editor'] as const) {
+      app.activeTab.set(tab);
+      fixture.detectChanges();
+      const lowContrast = fixture.nativeElement.querySelectorAll(
+        '.text-slate-500, .text-slate-600, .text-slate-700'
+      );
+      expect(lowContrast.length, `Found low-contrast slate text in Preflight tab "${tab}"`).toBe(0);
+    }
+  });
 });

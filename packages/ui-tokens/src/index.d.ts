@@ -24,6 +24,12 @@ export declare const LIGHT_SURFACES: Readonly<{
   sidebar: string;
 }>;
 
+export declare const DARK_SURFACES: Readonly<{
+  slate950: string;
+  slate900: string;
+  preflightCanvas: string;
+}>;
+
 export declare const SURFACE_PALETTES: Readonly<Record<SurfaceId, SurfacePalette>>;
 
 export declare const SURFACES: readonly SurfacePalette[];
