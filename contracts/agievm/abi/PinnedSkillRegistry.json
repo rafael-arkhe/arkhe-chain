@@ -29,7 +29,65 @@
           "type": "bytes32"
         }
       ],
+      "name": "getRevocation",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "revoked",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "revokedAt",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "dappName",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillHash",
+          "type": "bytes32"
+        }
+      ],
       "name": "isPinned",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "dappName",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "isRevoked",
       "outputs": [
         {
           "internalType": "bool",
@@ -130,6 +188,63 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "revocations",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "revoked",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "revokedAt",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "dappName",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "revokeSkill",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "string",
           "name": "dappName",
           "type": "string"
@@ -182,6 +297,37 @@
         },
         {
           "indexed": false,
+          "internalType": "bytes32",
+          "name": "skillHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "reasonHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "revokedAt",
+          "type": "uint256"
+        }
+      ],
+      "name": "SkillRevoked",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "dappKey",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
           "internalType": "string",
           "name": "dappName",
           "type": "string"
@@ -203,6 +349,11 @@
     },
     {
       "inputs": [],
+      "name": "SkillAlreadyRevoked",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "UnauthorizedRelayer",
       "type": "error"
     },
@@ -217,7 +368,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "c689e511f542a1e28c61b171b8f2f934b9079a12d32c7aa8dac55a1e5eb60fb3",
+  "abi_sha256": "03426d0dba6740c30e221b8da47d9d753e056b8042e1ebd5c2230bc8c5b6eab0",
   "contract": "PinnedSkillRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

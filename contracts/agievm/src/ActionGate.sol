@@ -459,8 +459,9 @@ contract ActionGate {
         });
     }
 
-    /// @dev Verifica em modo fail-closed o pin de skill para ações `ActionType.TOOL_CALL`.
-    ///      Ações diferentes de `TOOL_CALL` não exigem pin de skill.
+    /// @dev Verifica em modo fail-closed revogação e pin de skill para ações `ActionType.TOOL_CALL`.
+    ///      Verifica primeiro `isRevoked` (retornando `REJECTED_REVOKED_SKILL`) e depois `isPinned`
+    ///      (retornando `REJECTED_UNPINNED_SKILL`). Ações diferentes de `TOOL_CALL` não exigem pin de skill.
     function _verifySkillPin(
         ActionType actionType,
         string calldata dappName,
@@ -474,6 +475,13 @@ contract ActionGate {
         }
         address registryAddr = address(pinnedSkillRegistry);
         if (registryAddr == address(0) || registryAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        }
+        try pinnedSkillRegistry.isRevoked(dappName, skillHash) returns (bool revoked) {
+            if (revoked) {
+                return (false, ReasonCodes.REJECTED_REVOKED_SKILL);
+            }
+        } catch {
             return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
         }
         try pinnedSkillRegistry.isPinned(dappName, skillHash) returns (bool pinned) {
