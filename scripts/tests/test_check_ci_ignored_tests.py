@@ -13,6 +13,22 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
         self.assertEqual(uncovered, [], f"Unexpected uncovered tests: {uncovered}")
         self.assertEqual(stale, [], f"Unexpected stale allowlist entries: {stale}")
         self.assertEqual(len(covered), 31)
+        self.assertIn(
+            (
+                "arkhe-state",
+                "postgres_resume",
+                "postgres_journal_resume_reads_fenced_dispatch_state_without_reexecution",
+            ),
+            {t.key for t in covered},
+        )
+        self.assertIn(
+            (
+                "arkhe-wormgraph",
+                "postgres_batch_and_conflict",
+                "postgres_batches_parent_checks_and_refetches_only_on_conflict",
+            ),
+            {t.key for t in covered},
+        )
         self.assertEqual(len(allowlisted), 3)
         self.assertEqual(
             {t.function for t in allowlisted},

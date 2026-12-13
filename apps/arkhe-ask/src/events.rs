@@ -540,7 +540,7 @@ impl PgProofJournal {
         if offset < earliest {
             return Err("Kafka retention gap; manual replay required".into());
         }
-        let (records, _) = tokio::time::timeout(
+        let (records, high_watermark) = tokio::time::timeout(
             Duration::from_secs(10),
             bus.partition.fetch_records(offset, 1..1_048_576, 100),
         )
@@ -592,6 +592,8 @@ impl PgProofJournal {
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
+        let lag = high_watermark.saturating_sub(next).max(0) as u64;
+        crate::telemetry::record_kafka_consumer_offset_lag(lag);
         for (envelope, _consumer, _anchor) in envelopes {
             self.graph.append_verified(envelope).await?;
         }
@@ -649,6 +651,7 @@ pub struct PgKafkaOutboxDriver {
     journal: Arc<PgProofJournal>,
     brokers: Vec<String>,
     topic: String,
+    heartbeat_file: Option<std::path::PathBuf>,
 }
 
 impl PgKafkaOutboxDriver {
@@ -657,8 +660,30 @@ impl PgKafkaOutboxDriver {
             journal,
             brokers,
             topic,
+            heartbeat_file: None,
         }
     }
+
+    pub fn with_heartbeat_file(mut self, heartbeat_file: Option<std::path::PathBuf>) -> Self {
+        self.heartbeat_file = heartbeat_file;
+        self
+    }
+}
+
+fn touch_heartbeat(path: Option<&std::path::Path>) {
+    let Some(path) = path else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = format!("{now}\n");
+    let tmp = path.with_extension("heartbeat.tmp");
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::write(path, payload);
 }
 
 #[async_trait]
@@ -674,6 +699,7 @@ impl OutboxWorkerDriver for PgKafkaOutboxDriver {
         self.journal.consume_once(bus).await?;
         let pending_outbox_rows = self.journal.pending_outbox_count().await?;
         let kafka_offset_lag = self.journal.kafka_offset_lag(bus).await?;
+        touch_heartbeat(self.heartbeat_file.as_deref());
         Ok(OutboxTickMetrics {
             pending_outbox_rows,
             kafka_offset_lag,
@@ -797,5 +823,239 @@ impl EventPublisher for KafkaBus {
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OutboxWorkerConfig {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub idle_poll: Duration,
+    pub drain_timeout: Duration,
+}
+
+impl Default for OutboxWorkerConfig {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(30),
+            idle_poll: Duration::from_millis(250),
+            drain_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl OutboxWorkerConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(ms) = std::env::var("ARKHE_OUTBOX_DRAIN_TIMEOUT_MS") {
+            if let Ok(parsed) = ms.trim().parse::<u64>() {
+                if parsed > 0 {
+                    cfg.drain_timeout = Duration::from_millis(parsed);
+                }
+            }
+        }
+        cfg
+    }
+}
+
+/// Computes capped exponential backoff with equal jitter in `[base / 2, base]`,
+/// bounded above by `max_backoff`.
+pub fn compute_backoff_delay(
+    attempt: u32,
+    initial: Duration,
+    max_backoff: Duration,
+    jitter_seed: u64,
+) -> Duration {
+    if initial.is_zero() || max_backoff.is_zero() {
+        return Duration::ZERO;
+    }
+    let multiplier = 1u32.checked_shl(attempt.min(30)).unwrap_or(u32::MAX);
+    let base = initial.saturating_mul(multiplier).min(max_backoff);
+    let half_ns = (base.as_nanos() / 2) as u64;
+    // SplitMix64 finalizer for low-overhead, dependency-free jitter.
+    let mut z = jitter_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let jitter_ns = if half_ns == 0 { 0 } else { z % (half_ns + 1) };
+    let total_ns = half_ns.saturating_add(jitter_ns);
+    Duration::from_nanos(total_ns).min(max_backoff)
+}
+
+fn backoff_jitter_seed(attempt: u32) -> u64 {
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    now_ns ^ ((attempt as u64).wrapping_mul(0x517C_C1B7_2722_0A95))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutboxCycleMetrics {
+    pub pending_rows: Option<u64>,
+    pub consumer_lag: Option<u64>,
+}
+
+#[async_trait]
+pub trait OutboxWorkerBackend: Send + Sync + 'static {
+    type Connection: Send;
+
+    async fn connect(&self) -> Result<Self::Connection, String>;
+    async fn run_cycle(&self, conn: &Self::Connection) -> Result<OutboxCycleMetrics, String>;
+}
+
+pub struct PgKafkaOutboxBackend {
+    journal: Arc<PgProofJournal>,
+    brokers: Vec<String>,
+    topic: String,
+}
+
+impl PgKafkaOutboxBackend {
+    pub fn new(journal: Arc<PgProofJournal>, brokers: Vec<String>, topic: String) -> Self {
+        Self {
+            journal,
+            brokers,
+            topic,
+        }
+    }
+}
+
+#[async_trait]
+impl OutboxWorkerBackend for PgKafkaOutboxBackend {
+    type Connection = KafkaBus;
+
+    async fn connect(&self) -> Result<Self::Connection, String> {
+        KafkaBus::connect(self.brokers.clone(), self.topic.clone()).await
+    }
+
+    async fn run_cycle(&self, bus: &Self::Connection) -> Result<OutboxCycleMetrics, String> {
+        self.journal.relay_once(bus).await?;
+        self.journal.consume_once(bus).await?;
+        let pending = self.journal.pending_outbox_count().await?;
+        Ok(OutboxCycleMetrics {
+            pending_rows: Some(pending),
+            consumer_lag: None,
+        })
+    }
+}
+
+async fn sleep_or_shutdown(
+    duration: Duration,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() {
+        return true;
+    }
+    tokio::select! {
+        res = shutdown.changed() => res.is_err() || *shutdown.borrow(),
+        _ = tokio::time::sleep(duration) => *shutdown.borrow(),
+    }
+}
+
+pub fn spawn_outbox_worker<B: OutboxWorkerBackend>(
+    backend: Arc<B>,
+    config: OutboxWorkerConfig,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut attempt: u32 = 0;
+        loop {
+            if *shutdown.borrow() {
+                tracing::info!("proof outbox worker received shutdown signal");
+                break;
+            }
+            match backend.connect().await {
+                Ok(conn) => loop {
+                    if *shutdown.borrow() {
+                        tracing::info!("proof outbox worker stopping cleanly");
+                        return;
+                    }
+                    match backend.run_cycle(&conn).await {
+                        Ok(cycle_metrics) => {
+                            attempt = 0;
+                            if let Some(pending) = cycle_metrics.pending_rows {
+                                crate::telemetry::record_outbox_pending_rows(pending);
+                            }
+                            if let Some(lag) = cycle_metrics.consumer_lag {
+                                crate::telemetry::record_kafka_consumer_offset_lag(lag);
+                            }
+                            if sleep_or_shutdown(config.idle_poll, &mut shutdown).await {
+                                tracing::info!("proof outbox worker stopped during idle poll");
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            crate::telemetry::record_outbox_worker_retry("cycle");
+                            let delay = compute_backoff_delay(
+                                attempt,
+                                config.initial_backoff,
+                                config.max_backoff,
+                                backoff_jitter_seed(attempt),
+                            );
+                            attempt = attempt.saturating_add(1);
+                            tracing::error!(
+                                attempt,
+                                backoff_ms = delay.as_millis() as u64,
+                                error = %err,
+                                "proof outbox worker cycle failed; reconnecting after backoff"
+                            );
+                            if sleep_or_shutdown(delay, &mut shutdown).await {
+                                tracing::info!("proof outbox worker stopped during retry backoff");
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                },
+                Err(err) => {
+                    crate::telemetry::record_outbox_worker_retry("connect");
+                    let delay = compute_backoff_delay(
+                        attempt,
+                        config.initial_backoff,
+                        config.max_backoff,
+                        backoff_jitter_seed(attempt),
+                    );
+                    attempt = attempt.saturating_add(1);
+                    tracing::warn!(
+                        attempt,
+                        backoff_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "kafka connect failed; retrying with backoff"
+                    );
+                    if sleep_or_shutdown(delay, &mut shutdown).await {
+                        tracing::info!("proof outbox worker stopped during connect backoff");
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Awaits the outbox worker until it exits or `timeout` elapses, aborting it on timeout.
+/// Returns `true` if the worker drained cleanly before the timeout.
+pub async fn drain_outbox_worker(handle: tokio::task::JoinHandle<()>, timeout: Duration) -> bool {
+    let abort_handle = handle.abort_handle();
+    match tokio::time::timeout(timeout, handle).await {
+        Ok(Ok(())) => {
+            tracing::info!("proof outbox worker drained cleanly");
+            true
+        }
+        Ok(Err(join_err)) => {
+            tracing::error!(
+                error = %join_err,
+                "proof outbox worker task terminated abnormally during drain"
+            );
+            false
+        }
+        Err(_) => {
+            abort_handle.abort();
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "proof outbox worker drain timed out; task aborted"
+            );
+            false
+        }
     }
 }

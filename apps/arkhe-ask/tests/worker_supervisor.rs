@@ -51,6 +51,17 @@ struct MockOutboxDriver {
     ready_for_shutdown: Arc<Notify>,
 }
 
+fn decrement_if_nonzero(counter: &AtomicUsize) -> bool {
+    let mut cur = counter.load(Ordering::SeqCst);
+    while cur > 0 {
+        match counter.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
 #[derive(Clone)]
 struct SharedMockDriver(Arc<MockOutboxDriver>);
 
@@ -60,24 +71,14 @@ impl OutboxWorkerDriver for SharedMockDriver {
 
     async fn connect(&self) -> Result<Self::Session, String> {
         self.0.connect_times.lock().unwrap().push(Instant::now());
-        if self
-            .0
-            .connect_failures_remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            .is_ok()
-        {
+        if decrement_if_nonzero(&self.0.connect_failures_remaining) {
             return Err("mock kafka broker unreachable".into());
         }
         Ok(())
     }
 
     async fn tick(&self, _session: &Self::Session) -> Result<OutboxTickMetrics, String> {
-        if self
-            .0
-            .relay_failures_remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            .is_ok()
-        {
+        if decrement_if_nonzero(&self.0.relay_failures_remaining) {
             return Err("mock kafka publish timeout".into());
         }
         let n = self.0.ticks_completed.fetch_add(1, Ordering::SeqCst) + 1;
