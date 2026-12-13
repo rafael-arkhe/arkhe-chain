@@ -367,7 +367,9 @@ fn an_http_execution_client_reads_only_a_block_hash() {
 
     let endpoint = serve_json("500 Internal Server Error", "nope");
     assert_eq!(
-        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap_err(),
+        HttpExecutionRpc::new(endpoint)
+            .execution_hash(1)
+            .unwrap_err(),
         ChainError::RpcUnavailable
     );
     let endpoint = serve_json(
@@ -375,12 +377,16 @@ fn an_http_execution_client_reads_only_a_block_hash() {
         r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"missing"}}"#,
     );
     assert_eq!(
-        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap_err(),
+        HttpExecutionRpc::new(endpoint)
+            .execution_hash(1)
+            .unwrap_err(),
         ChainError::RpcUnavailable
     );
     let endpoint = serve_json("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":null}"#);
     assert_eq!(
-        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap_err(),
+        HttpExecutionRpc::new(endpoint)
+            .execution_hash(1)
+            .unwrap_err(),
         ChainError::RpcUnavailable
     );
 
@@ -424,7 +430,9 @@ fn an_http_execution_client_reads_only_a_block_hash() {
             .to_string(),
     );
     assert_eq!(
-        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap_err(),
+        HttpExecutionRpc::new(endpoint)
+            .execution_hash(1)
+            .unwrap_err(),
         ChainError::RpcUnavailable
     );
 }
