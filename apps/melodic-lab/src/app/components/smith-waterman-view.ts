@@ -94,7 +94,8 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <div class="flex items-center justify-between text-xs font-mono text-slate-400">
           <span>Linhas: intervalos do Alvo A ({{ pipeline.similarityResult().intervalsALength }}) &bull; Colunas: intervalos do Alvo B ({{ pipeline.similarityResult().intervalsBLength }})</span>
           <span class="text-emerald-400 font-bold flex items-center gap-1">
-            <span class="w-2.5 h-2.5 rounded bg-emerald-500 inline-block"></span>
+            <span class="w-2.5 h-2.5 rounded bg-emerald-500 inline-block" aria-hidden="true"></span>
+            <span aria-hidden="true">★</span>
             Caminho Ótimo de Traceback (Extensão: {{ pipeline.similarityResult().alignedLength }})
           </span>
         </div>
@@ -103,8 +104,8 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <table class="border-collapse text-[10px] font-mono min-w-full">
             <thead>
               <tr>
-                <th class="p-1.5 text-slate-600 bg-slate-950 sticky left-0 z-10 border-b border-r border-slate-800">i &#92; j</th>
-                <th class="p-1.5 text-slate-600 bg-slate-950 border-b border-slate-800">0</th>
+                <th class="p-1.5 text-slate-400 bg-slate-950 sticky left-0 z-10 border-b border-r border-slate-800">i &#92; j</th>
+                <th class="p-1.5 text-slate-400 bg-slate-950 border-b border-slate-800">0</th>
                 @for (valB of pipeline.similarityResult().intervalsB; track $index) {
                   <th class="p-1.5 text-rose-300 bg-slate-900/60 border-b border-slate-800 text-center font-bold" title="Intervalo B {{ $index }}">
                     {{ valB > 0 ? '+' : '' }}{{ valB }}
@@ -116,7 +117,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               @for (row of pipeline.similarityResult().matrix; track $index; let r = $index) {
                 <tr>
                   <!-- Row header with Interval A value -->
-                  <th class="p-1.5 text-center sticky left-0 z-10 bg-slate-950 border-r border-slate-800 font-bold" [class.text-amber-300]="r > 0" [class.text-slate-600]="r === 0">
+                  <th class="p-1.5 text-center sticky left-0 z-10 bg-slate-950 border-r border-slate-800 font-bold" [class.text-amber-300]="r > 0" [class.text-slate-400]="r === 0">
                     @if (r === 0) {
                       0
                     } @else {
@@ -126,13 +127,22 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
                   <!-- Cells -->
                   @for (cell of row; track $index; let c = $index) {
-                    <td
-                      (mouseenter)="onHoverCell(r, c, cell)"
-                      (mouseleave)="onLeaveCell()"
-                      class="p-1.5 text-center transition-all cursor-crosshair border border-slate-900/60 font-mono"
-                      [class]="getCellClass(cell)"
-                    >
-                      {{ cell.score }}
+                    <td class="p-0 border border-slate-900/60">
+                      <button
+                        type="button"
+                        (focus)="onHoverCell(r, c, cell)"
+                        (click)="onHoverCell(r, c, cell)"
+                        (mouseenter)="onHoverCell(r, c, cell)"
+                        (mouseleave)="onLeaveCell($event)"
+                        [attr.aria-label]="getCellAriaLabel(r, c, cell)"
+                        class="w-full h-full p-1.5 text-center transition-all cursor-pointer font-mono focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-amber-400"
+                        [class]="getCellClass(cell)"
+                      >
+                        <span>{{ cell.score }}</span>
+                        @if (cell.inTrace) {
+                          <span aria-hidden="true" class="ml-0.5 text-[9px]">★</span>
+                        }
+                      </button>
                     </td>
                   }
                 </tr>
@@ -174,10 +184,10 @@ export class SmithWatermanView {
 
   getCellClass(cell: MatrixCell): string {
     if (cell.inTrace) {
-      return 'bg-emerald-500/30 text-emerald-200 font-extrabold ring-1 ring-emerald-400 shadow-sm shadow-emerald-500/40';
+      return 'bg-emerald-500/30 text-emerald-200 font-extrabold border-2 border-emerald-400 ring-1 ring-emerald-400 shadow-sm shadow-emerald-500/40';
     }
     if (cell.score === 0) {
-      return 'text-slate-700 bg-slate-950';
+      return 'text-slate-400 bg-slate-950';
     }
     if (cell.score > 15) {
       return 'bg-amber-500/25 text-amber-200 font-bold';
@@ -188,11 +198,21 @@ export class SmithWatermanView {
     return 'bg-slate-900/60 text-slate-400';
   }
 
+  getCellAriaLabel(r: number, c: number, cell: MatrixCell): string {
+    const traceStatus = cell.inTrace
+      ? 'no caminho ótimo de traceback'
+      : 'fora do caminho ótimo de traceback';
+    return `Célula linha ${r}, coluna ${c}: pontuação ${cell.score}, direção ${cell.dir}, ${traceStatus}`;
+  }
+
   onHoverCell(r: number, c: number, cell: MatrixCell): void {
     this.hoveredCell.set({ r, c, cell });
   }
 
-  onLeaveCell(): void {
+  onLeaveCell(event?: MouseEvent): void {
+    if (event?.currentTarget && document.activeElement === event.currentTarget) {
+      return;
+    }
     this.hoveredCell.set(null);
   }
 

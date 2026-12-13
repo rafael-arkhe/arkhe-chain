@@ -5,7 +5,6 @@ from __future__ import annotations
 import unittest
 
 import numpy as np
-
 from arkhe_runtime.gate import (
     ForgettingAttestation,
     GateDecision,
@@ -474,6 +473,51 @@ class GateInvariantsTests(unittest.TestCase):
                 approved_increases += 1
         self.assertGreaterEqual(approved_increases, 2)
         self.assertGreater(controller.replay_capacity, 32)
+
+    def test_capture_and_restore_state_preserves_lineage_and_mg6_policy_immutability(self):
+        w0 = np.array([1.0, 0.5, -0.5, 0.25], dtype=float)
+        step1 = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
+        step2 = np.array([0.0, 0.1, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate(
+            max_delta_norm=2.5,
+            max_cumulative_delta_norm=5.0,
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
+
+        # Apply first update and capture snapshot
+        d1 = gate.evaluate_proposal(_make_valid_proposal("snap-1", w0, step1))
+        self.assertTrue(d1.approved)
+        snapshot = gate.capture_state()
+        self.assertNotIn("policy", snapshot)
+        self.assertNotIn("_policy", snapshot)
+
+        # Apply second update
+        w1 = w0 + step1
+        d2 = gate.evaluate_proposal(_make_valid_proposal("snap-2", w1, step2))
+        self.assertTrue(d2.approved)
+        self.assertNotEqual(gate.active_model_hash, snapshot["active_model_hash"])
+        self.assertEqual(len(gate.ledger), 2)
+
+        # Restore back to snapshot after step 1
+        gate.restore_state(snapshot)
+        self.assertEqual(gate.active_model_hash, d1.model_hash_after)
+        self.assertAlmostEqual(gate.cumulative_delta_norm, snapshot["cumulative_delta_norm"])
+        self.assertEqual(len(gate.ledger), 1)
+        self.assertEqual(gate.policy.max_delta_norm, 2.5)
+        self.assertEqual(gate.policy.max_cumulative_delta_norm, 5.0)
+
+        # Previously rolled-back proposal_id can now be re-evaluated cleanly from w1
+        d2_again = gate.evaluate_proposal(_make_valid_proposal("snap-2", w1, step2))
+        self.assertTrue(d2_again.approved)
+        self.assertEqual(d2_again.model_hash_after, d2.model_hash_after)
+
+        # Attempting to inject policy into restore_state is blocked by MG-6
+        tampered = dict(snapshot)
+        tampered["policy"] = {"max_delta_norm": 999.0}
+        with self.assertRaises(AttributeError):
+            gate.restore_state(tampered)
+        self.assertEqual(gate.policy.max_delta_norm, 2.5)
 
 
 if __name__ == "__main__":

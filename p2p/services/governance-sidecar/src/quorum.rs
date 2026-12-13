@@ -1,5 +1,5 @@
 use crate::gate::{
-    GateAction, GateDecision, MetacognitiveGate, MetacognitiveProfile, VerificationOutcome,
+    GateAction, GateDecision, L4GovernanceGate, MetacognitiveProfile, VerificationOutcome,
 };
 use crate::lease::{GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier};
 use crate::ledger::{AuditEventType, AuditLedger, LedgerError};
@@ -86,14 +86,14 @@ pub struct ProposalEvaluationResult {
 }
 
 /// Unified Rust governance authority embedding:
-/// - `MetacognitiveGate` (L4 metacognitive & teleological enforcement)
+/// - `L4GovernanceGate` (L4 metacognitive & teleological enforcement)
 /// - `BftConsensusSimulator` (`arkhe-openclaw`)
 /// - `GovernanceExecutionGate` (`arkhe-openclaw`, fail-closed Invariant I-07)
 /// - `verify_rsi_evidence_bundle` (`arkhe-ann-spec`)
 /// - Append-only hash-chained `AuditLedger`
 pub struct GovernanceEngine {
     signing_key: SigningKey,
-    gate: MetacognitiveGate,
+    gate: L4GovernanceGate,
     execution_gate: GovernanceExecutionGate,
     validator_set: ValidatorSet,
     bft: BftConsensusSimulator,
@@ -142,7 +142,7 @@ impl GovernanceEngine {
 
         Ok(Self {
             signing_key: config.sidecar_signing_key,
-            gate: MetacognitiveGate::with_telemetry_policy(
+            gate: L4GovernanceGate::with_telemetry_policy(
                 convergence_bounds,
                 trusted_telemetry_pubkeys.clone(),
             ),

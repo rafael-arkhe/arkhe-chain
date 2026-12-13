@@ -3,21 +3,22 @@ em Rust (`arkhe-ethercat-bus`), mapa estruturado de obstáculos e canais sensori
 
 O código Python nunca abre sockets brutos de rede: toda comunicação com o
 barramento EtherCAT ocorre exclusivamente por buffers sem bloqueio da biblioteca
-nativa `arkhe-python-bridge` (`ctypes`), com fallback determinístico em memória
-para ambientes Python puros sem artefato nativo compilado. Quando o barramento
-lock-free do `arkhe-perception` publica um snapshot estruturado de obstáculos
-(estéreo + YOLOv8), `decode_obstacle_map` preserva distâncias, azimutes e
-confianças em vez de reduzir tudo a um escalar simples.
+nativa `arkhe-python-bridge` (`ctypes`). Caso a biblioteca nativa esteja ausente,
+`EtherCatHumanoidBody` falha fechado (`RuntimeError`), exigindo opt-in explícito
+(`allow_simulation_fallback=True`) para o simulador determinístico em memória.
+Quando o barramento lock-free do `arkhe-perception` publica um snapshot estruturado
+de obstáculos (estéreo + YOLOv8), `decode_obstacle_map` preserva distâncias,
+azimutes e confianças em vez de reduzir tudo a um escalar simples.
 """
 
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
 import json
 import math
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -172,12 +173,25 @@ class _RustEtherCatBridge:
 
     _BUFFER_CAPACITY = 262_144
 
-    def __init__(self, library_path: Path):
+    def __init__(
+        self,
+        library_path: Path,
+        *,
+        authorization_json: str | bytes | dict | None = None,
+    ):
         self._lib = ctypes.CDLL(str(library_path))
         self._lib.arkhe_ethercat_session_new.restype = ctypes.c_void_p
         self._lib.arkhe_ethercat_session_free.argtypes = [ctypes.c_void_p]
-        self._lib.arkhe_ethercat_authorize_dev.argtypes = [ctypes.c_void_p]
-        self._lib.arkhe_ethercat_authorize_dev.restype = ctypes.c_int32
+        self._lib.arkhe_ethercat_authorize_json.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        self._lib.arkhe_ethercat_authorize_json.restype = ctypes.c_int32
+        self._authorize_dev_fn = getattr(self._lib, "arkhe_ethercat_authorize_dev", None)
+        if self._authorize_dev_fn is not None:
+            self._authorize_dev_fn.argtypes = [ctypes.c_void_p]
+            self._authorize_dev_fn.restype = ctypes.c_int32
         self._lib.arkhe_ethercat_step_action_json.argtypes = [
             ctypes.c_void_p,
             ctypes.c_char_p,
@@ -207,10 +221,37 @@ class _RustEtherCatBridge:
         if not self._handle:
             raise RuntimeError("falha ao inicializar sessão EtherCAT nativa")
         self._buf = ctypes.create_string_buffer(self._BUFFER_CAPACITY)
-        rc = self._lib.arkhe_ethercat_authorize_dev(self._handle)
+        if authorization_json is not None:
+            try:
+                self.authorize_json(authorization_json)
+            except Exception:
+                self.close()
+                raise
+
+    def authorize_json(self, payload: str | bytes | dict) -> None:
+        if isinstance(payload, dict):
+            encoded = json.dumps(payload).encode("utf-8")
+        elif isinstance(payload, str):
+            encoded = payload.encode("utf-8")
+        else:
+            encoded = bytes(payload)
+        rc = self._lib.arkhe_ethercat_authorize_json(
+            self._handle,
+            encoded,
+            len(encoded),
+        )
         if rc != 0:
-            self.close()
             raise RuntimeError(f"falha na concessão mediada da arkhe-barrier (código {rc})")
+
+    def authorize_dev(self) -> None:
+        if self._authorize_dev_fn is None:
+            raise RuntimeError(
+                "biblioteca nativa compilada sem a feature não padrão 'dev-auth'; "
+                "forneça uma qualificação assinada via authorize_barrier_json()"
+            )
+        rc = self._authorize_dev_fn(self._handle)
+        if rc != 0:
+            raise RuntimeError(f"falha na concessão de desenvolvimento da arkhe-barrier (código {rc})")
 
     def step_action(self, action: str) -> dict:
         encoded = action.encode("utf-8")
@@ -256,17 +297,30 @@ class _RustEtherCatBridge:
 
 
 class _InMemory33DofFallback:
-    """Fallback em memória sem sockets caso a biblioteca nativa ainda não esteja compilada."""
+    """Fallback em memória sem sockets habilitado apenas por opt-in explícito."""
 
     def __init__(self) -> None:
         self._cycle_seq = 0
         self._broken_segments: set[int] = set()
-        self._energized = True
-        self._barrier_permitted = True
+        self._energized = False
+        self._barrier_permitted = False
+        self._preempted = False
         self._positions = [0.0] * DOF_COUNT
         self._velocities = [0.0] * DOF_COUNT
         self._torques = [0.0] * DOF_COUNT
         self._temperatures = [29.0] * DOF_COUNT
+
+    def authorize_simulation(self) -> None:
+        """Autoriza explicitamente a energização no simulador em memória."""
+        self._preempted = False
+        self._barrier_permitted = True
+        self._energized = True
+
+    def authorize_json(self, payload: str | bytes | dict) -> None:
+        raise RuntimeError(
+            "fallback em memória não verifica assinaturas criptográficas da arkhe-barrier; "
+            "compile arkhe-python-bridge ou use authorize_simulation() em testes"
+        )
 
     def step_action(self, action: str) -> dict:
         self._cycle_seq += 1
@@ -276,7 +330,12 @@ class _InMemory33DofFallback:
                 self._positions[idx] = float(np.clip(self._positions[idx] + delta, -0.7, 0.7))
                 self._velocities[idx] = delta * 10.0
                 self._torques[idx] = delta * 5.0
-        state_name = "OperationEnabled" if self._energized else "QuickStopActive"
+        if self._energized:
+            state_name = "OperationEnabled"
+        elif self._preempted:
+            state_name = "QuickStopActive"
+        else:
+            state_name = "SwitchOnDisabled"
         degraded = len(self._broken_segments) == 1
         return {
             "cycle_seq": self._cycle_seq,
@@ -284,6 +343,8 @@ class _InMemory33DofFallback:
             "lower_dof_count": LOWER_DOF_COUNT,
             "energized": self._energized,
             "barrier_permitted": self._barrier_permitted,
+            "transport_kind": "in-memory-simulation",
+            "hardware_connected": False,
             "ring": {
                 "cycle_seq": self._cycle_seq,
                 "primary_wkc": 99 if not degraded else 54,
@@ -309,7 +370,7 @@ class _InMemory33DofFallback:
                 for idx in range(DOF_COUNT)
             ],
             "fault_events_recorded": 1 if degraded else 0,
-            "pending_reconciliations": 0 if self._energized else 1,
+            "pending_reconciliations": 1 if self._preempted else 0,
         }
 
     def inject_cable_break(self, segment: int) -> None:
@@ -321,6 +382,7 @@ class _InMemory33DofFallback:
     def trigger_preemption(self) -> dict:
         self._energized = False
         self._barrier_permitted = False
+        self._preempted = True
         for idx in range(DOF_COUNT):
             self._velocities[idx] = 0.0
             self._torques[idx] = 0.0
@@ -372,18 +434,45 @@ class EtherCatHumanoidBody:
     `arkhe-barrier`, preservando a projeção de 4 canais exigida pelo ciclo cognitivo.
     """
 
-    def __init__(self, library_path: str | Path | None = None):
+    def __init__(
+        self,
+        library_path: str | Path | None = None,
+        *,
+        allow_simulation_fallback: bool = False,
+        authorization_json: str | bytes | dict | None = None,
+    ):
         self._legacy_projection = SimulatedBody()
         discovered = _discover_bridge_library(library_path)
         if discovered is not None:
             self._bridge: _RustEtherCatBridge | _InMemory33DofFallback = _RustEtherCatBridge(
-                discovered
+                discovered,
+                authorization_json=authorization_json,
             )
             self.backend = "rust-ethercat-bridge"
-        else:
+        elif allow_simulation_fallback:
             self._bridge = _InMemory33DofFallback()
             self.backend = "in-memory-fallback"
+        else:
+            raise RuntimeError(
+                "Biblioteca nativa libarkhe_python_bridge não encontrada (modo fail-closed). "
+                "Compile com 'cargo build -p arkhe-python-bridge', defina "
+                "ARKHE_ETHERCAT_BRIDGE_LIB ou passe allow_simulation_fallback=True "
+                "explicitamente para simulação em memória."
+            )
         self.last_snapshot: dict | None = None
+
+    def authorize_barrier_json(self, payload: str | bytes | dict) -> None:
+        """Verifica um payload JSON de `BarrierQualification` e energiza os 33 drives via ponte nativa."""
+        self._bridge.authorize_json(payload)
+
+    def authorize_simulation(self) -> None:
+        """Autoriza explicitamente a energização quando em modo `allow_simulation_fallback=True`."""
+        if not isinstance(self._bridge, _InMemory33DofFallback):
+            raise RuntimeError(
+                "authorize_simulation() é permitido apenas no fallback explícito em memória; "
+                "use authorize_barrier_json() com a ponte nativa"
+            )
+        self._bridge.authorize_simulation()
 
     def apply(self, telemetry: dict, action: str) -> dict:
         snapshot = self._bridge.step_action(action or "")
