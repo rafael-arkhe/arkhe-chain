@@ -11,18 +11,17 @@ on:
   push:
     branches:
       - "main"
+    tags:
+      - "v*"
+      - "intra-v*"
+      - "arkhe-verify-v*"
     paths:
       - "integration/arkhe-crm-bridge/salesforce/**"
       - "integration/arkhe-crm-bridge/Cargo.toml"
       - "integration/arkhe-crm-bridge/src/**"
       - "integration/arkhe-crm-bridge/tests/**"
       - ".github/workflows/salesforce-crm-bridge.yml"
-    tags:
-      - "v*"
-      - "intra-v*"
-      - "arkhe-verify-v*"
   schedule:
-    # Weekly fail-closed audit of live Salesforce sandbox readiness.
     - cron: "0 6 * * 1"
   workflow_dispatch:
     inputs:
@@ -114,6 +113,7 @@ jobs:
           SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
         run: |
           python - <<'PY'
           import os, sys
@@ -124,41 +124,41 @@ jobs:
           step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
           event_name = os.environ.get("EVENT_NAME", "")
           github_ref = os.environ.get("GITHUB_REF", "")
-          is_release_tag = github_ref.startswith("refs/tags/")
+          github_ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          is_release_tag = github_ref_type == "tag" or github_ref.startswith("refs/tags/")
           fail_closed = event_name in ("workflow_dispatch", "schedule") or is_release_tag
 
           if missing:
-              missing_str = ", ".join(missing)
               if github_output:
                   with open(github_output, "a", encoding="utf-8") as fh:
                       fh.write("configured=false\n")
-                      fh.write("live_org_status=UNVERIFIED\n")
               if fail_closed:
                   msg = (
-                      "FAIL_CLOSED: Salesforce validation-qa org secrets/vars are unprovisioned "
-                      f"(missing: {missing_str}) on {event_name} ({github_ref}). "
-                      "Release tags, scheduled audits, and manual runs MUST fail closed until live sandbox "
-                      "credentials are provisioned. Verify with "
+                      "FAIL_CLOSED: Salesforce validation-qa org secrets/vars are required for "
+                      f"event={event_name!r} ref={github_ref!r} "
+                      f"(missing: {', '.join(missing)}). Live org validation cannot be skipped on "
+                      "release tags, scheduled checks, or manual validation runs. "
+                      "Configure validation-qa secrets/vars and verify with "
                       "`python integration/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py --verify-only`."
                   )
                   print(f"::error::{msg}")
                   if step_summary:
                       with open(step_summary, "a", encoding="utf-8") as fh:
-                          fh.write("### Salesforce Live Sandbox Gate: FAILED (Fail-Closed — Missing `validation-qa` Secrets)\n\n")
+                          fh.write("### Salesforce Live Sandbox Gate: FAILED CLOSED (Missing Secrets)\n\n")
                           fh.write(f"- Trigger: `{event_name}` (`{github_ref}`)\n")
-                          fh.write(f"- Missing `validation-qa` configuration: `{missing_str}`\n")
+                          fh.write(f"- Missing `validation-qa` configuration: `{', '.join(missing)}`\n")
                           fh.write("- Live org compilation and Apex coverage remain **OPEN**.\n")
                           fh.write("- Required reviewer protections on `integration-qa` and `production` remain untouched.\n")
                   sys.stderr.write(msg + "\n")
                   sys.exit(1)
 
               msg = (
-                  "UNVERIFIED_LIVE_ORG: Salesforce validation-qa org secrets/vars are unprovisioned "
-                  f"(missing: {missing_str}). Offline checks passed, but live Salesforce org validation is "
-                  "UNVERIFIED (OPEN) and did NOT pass. Configure validation-qa secrets/vars and verify with "
+                  "SKIPPED_GATE: Salesforce validation-qa org secrets/vars are unprovisioned "
+                  f"(missing: {', '.join(missing)}). Offline checks passed; live org validation remains OPEN. "
+                  "Configure validation-qa secrets/vars and verify with "
                   "`python integration/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py --verify-only`."
               )
-              print(f"::warning::{msg}")
+              print(f"::notice::{msg}")
               if step_summary:
                   with open(step_summary, "a", encoding="utf-8") as fh:
                       fh.write("### Salesforce Live Sandbox Gate: UNVERIFIED (Unprovisioned `validation-qa` Secrets)\n\n")

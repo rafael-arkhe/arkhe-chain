@@ -3,6 +3,68 @@
   "authority": false,
   "canonical_gate0_verifier": "packaging/core/scripts/verify_gate0_report.py",
   "closeout_checklist": "docs/RELEASE-GATE-CLOSEOUT.md",
+  "release_tier": {
+    "technical_preview": {
+      "name": "Technical Preview (Alpha)",
+      "description": "Hardened signed and attested technical evaluation builds for external auditors and design partners; never claims Commercial GA, M4 closure, or Salesforce org validation.",
+      "claims_production_readiness": false,
+      "required_gates": [
+        "ci_gates_green",
+        "signed_and_attested_builds",
+        "M1"
+      ],
+      "code_readiness": {
+        "status": "READY",
+        "gate0_workflow": ".github/workflows/gate0-report-verify.yml",
+        "release_workflows": [
+          ".github/workflows/arkhe-verify-release.yml",
+          ".github/workflows/windows-release.yml"
+        ],
+        "unsigned_preview_workflows": [
+          ".github/workflows/windows-msi.yml"
+        ],
+        "windows_workflows_sha_pinned": true,
+        "cosign_oidc_attestation_configured": true,
+        "windows_msi_marked_unsigned_preview": true
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "blocking_gates": [
+          "M1"
+        ]
+      },
+      "eligible": false,
+      "status": "OPEN"
+    },
+    "commercial_ga": {
+      "name": "Commercial GA (Production)",
+      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, and all 6 on-prem operational sign-offs.",
+      "claims_production_readiness": true,
+      "required_gates": [
+        "technical_preview",
+        "M4",
+        "salesforce_crm_bridge",
+        "onprem_production_signoffs"
+      ],
+      "onprem_signoffs": {
+        "source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md#6-pre-onboarding-operational-sign-off-ledger",
+        "required_count": 6,
+        "completed_count": 0,
+        "status": "OPEN"
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "blocking_gates": [
+          "technical_preview",
+          "M4",
+          "salesforce_crm_bridge",
+          "onprem_production_signoffs"
+        ]
+      },
+      "eligible": false,
+      "status": "OPEN"
+    }
+  },
   "gates": {
     "M1": {
       "name": "Gate 0 — Independent Third-Party Verification",
