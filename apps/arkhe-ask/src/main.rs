@@ -11,7 +11,27 @@ use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::pgvector::PgVectorStore;
 use arkhe_ask::providers::{EchoProvider, InMemoryStore};
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn touch_heartbeat(path: Option<&Path>) {
+    let Some(path) = path else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = format!("{now}\n");
+    let tmp = path.with_extension("heartbeat.tmp");
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::write(path, payload);
+}
 
 fn dev_corpus() -> Vec<StoredChunk> {
     vec![StoredChunk {
@@ -142,6 +162,11 @@ async fn main() {
         );
         let worker = Arc::clone(&journal);
         let topic = std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
+        let heartbeat_file = std::env::var("ARKHE_HEARTBEAT_FILE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         tokio::spawn(async move {
             loop {
                 match KafkaBus::connect(
@@ -161,6 +186,7 @@ async fn main() {
                             eprintln!("proof worker retry: {err}");
                             break;
                         }
+                        touch_heartbeat(heartbeat_file.as_deref());
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     },
                     Err(err) => eprintln!("Kafka connect retry: {err}"),
