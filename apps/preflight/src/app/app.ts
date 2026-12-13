@@ -1,5 +1,4 @@
-import {ChangeDetectionStrategy, Component, DestroyRef, computed, effect, inject, signal} from '@angular/core';
-import {CommonModule} from '@angular/common';
+import {ChangeDetectionStrategy, Component, DestroyRef, computed, inject, signal} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {
   ArkheLedger,
@@ -9,65 +8,49 @@ import {
   TrustPolicy,
   VerificationMode
 } from './models/arkhe.types';
+import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
-import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
+import {HealthService} from './services/health.service';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
-import {clopperPearsonUpper, sha256Memoized, base58Encode} from './services/crypto-utils';
-import {AccessibleFileUploadComponent} from './components/accessible-file-upload.component';
-import {AccessibleDialogComponent} from './components/accessible-dialog.component';
-import {PREFLIGHT_VERSION} from './preflight-version';
-
-export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
-
-export type NavTab = 
-  | 'cockpit' 
-  | 'audio' 
-  | 'matrix' 
-  | 'mmr' 
-  | 'c2pa' 
-  | 'solana' 
-  | 'calibration' 
-  | 'selftest' 
-  | 'editor';
-
-export interface MmrNodeVisual {
-  id: string;
-  label: string;
-  x: number;
-  y: number;
-  height: number;
-  isPeak: boolean;
-  isInPath: boolean;
-  isTargetLeaf: boolean;
-}
-
-export interface MmrEdgeVisual {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-}
+import {base58Encode} from './services/crypto-utils';
+import {PreflightHeaderComponent} from './components/preflight-header/preflight-header.component';
+import {
+  PipelineRailComponent,
+  PipelineStepId,
+  PipelineStepStatus
+} from './components/pipeline-rail/pipeline-rail.component';
+import {ArtifactSetupStepComponent} from './components/artifact-setup-step/artifact-setup-step.component';
+import {IntegrityMatrixStepComponent} from './components/integrity-matrix-step/integrity-matrix-step.component';
+import {SolanaAnchorStepComponent} from './components/solana-anchor-step/solana-anchor-step.component';
+import {ExportReportStepComponent} from './components/export-report-step/export-report-step.component';
+import {CheckInspectorDrawerComponent} from './components/check-inspector-drawer/check-inspector-drawer.component';
 
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
-  imports: [CommonModule, MatIconModule, AccessibleFileUploadComponent, AccessibleDialogComponent],
+  imports: [
+    MatIconModule,
+    PreflightHeaderComponent,
+    PipelineRailComponent,
+    ArtifactSetupStepComponent,
+    IntegrityMatrixStepComponent,
+    SolanaAnchorStepComponent,
+    ExportReportStepComponent,
+    CheckInspectorDrawerComponent
+  ],
   templateUrl: './app.html',
-  styleUrl: './app.css',
-  host: {
-    '(document:keydown.escape)': 'closeCheckModal()'
-  }
+  styleUrl: './app.css'
 })
 export class App {
-  private verifier = inject(ArkheVerifierService);
-  private destroyRef = inject(DestroyRef);
+  private readonly verifier = inject(ArkheVerifierService);
+  private readonly destroyRef = inject(DestroyRef);
   readonly solanaService = inject(SolanaWeb3Service);
   readonly i18n = inject(I18nService);
-  readonly preflightVersion = PREFLIGHT_VERSION;
+  readonly healthService = inject(HealthService);
 
-  // Web3 & Solana signals
+  // Solana signals
   readonly solanaCluster = this.solanaService.selectedCluster;
   readonly solanaWallet = this.solanaService.walletState;
   readonly anchorProgress = this.solanaService.anchorProgress;
@@ -81,30 +64,19 @@ export class App {
   readonly scenarios = signal<SampleScenario[]>(buildSampleScenarios());
   readonly selectedScenarioId = signal<string>('valid-release');
 
-  // Active configurations
-  readonly activeTab = signal<NavTab>('cockpit');
-  readonly activeGroup = computed<NavGroup>(() => {
-    const tab = this.activeTab();
-    if (tab === 'cockpit' || tab === 'matrix' || tab === 'audio') return 'verification';
-    if (tab === 'mmr' || tab === 'c2pa') return 'proofs';
-    if (tab === 'solana') return 'solana';
-    return 'tools';
-  });
+  // Four-step pipeline navigation & policy configuration
+  readonly activeStep = signal<PipelineStepId>('matrix');
   readonly mode = signal<VerificationMode>('release');
   readonly requireTrustPolicy = signal<'none' | TrustPolicy>('none');
   readonly online = signal<boolean>(false);
   readonly solanaRpcUrl = signal<string>('https://api.devnet.solana.com');
-
-  // Version metadata synchronized with /api/health (defaults from shared PREFLIGHT_VERSION manifest)
-  readonly appVersion = signal<string>(PREFLIGHT_VERSION.version);
-  readonly releaseDate = signal<string>(PREFLIGHT_VERSION.releaseDateDisplay);
 
   // Ledger state
   readonly currentLedger = signal<ArkheLedger>(this.scenarios()[0].ledger);
   readonly rawJsonString = signal<string>(JSON.stringify(this.scenarios()[0].ledger, null, 2));
   readonly jsonError = signal<string | null>(null);
 
-  // Audio payloads
+  // Audio payloads & worker-backed SHA-256 digests
   readonly audioAName = signal<string>(this.scenarios()[0].audioAName);
   readonly audioBName = signal<string>(this.scenarios()[0].audioBName);
   readonly audioABytes = signal<Uint8Array | null>(this.scenarios()[0].audioABytes);
@@ -114,19 +86,19 @@ export class App {
 
   private audioAId: string | null = null;
   private audioBId: string | null = null;
+  private audioARegisteredRef: Uint8Array | null = null;
+  private audioBRegisteredRef: Uint8Array | null = null;
   private audioASeq = 0;
   private audioBSeq = 0;
   private audioARegistration: Promise<void> | null = null;
   private audioBRegistration: Promise<void> | null = null;
-  private verificationSeq = 0;
-  private jsonDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private verificationRequestId = 0;
+  private jsonVerifyTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Audio playback state
   private audioContext: AudioContext | null = null;
   private currentAudioSource: AudioBufferSourceNode | null = null;
   readonly currentlyPlaying = signal<'A' | 'B' | null>(null);
-  readonly audioPlayProgress = signal<number>(0);
-  private playbackTimer: ReturnType<typeof setInterval> | null = null;
 
   // C2PA verified objects
   readonly c2paAVerified = signal<{integrity: string; signature: string; hard_binding: string; trust: string}>(
@@ -136,34 +108,18 @@ export class App {
     this.scenarios()[0].c2paBVerified
   );
 
-  // Verification results
+  // Verification results & fail-closed exception state
   readonly verificationReport = signal<PreflightVerificationReport | null>(null);
   readonly verificationError = signal<string | null>(null);
+  readonly verificationErrorDetail = signal<string | null>(null);
   readonly isVerifying = signal<boolean>(false);
   readonly goldenVectors = signal<GoldenVectorResult[]>(this.verifier.runGoldenVectors());
   readonly copyNotification = signal<string | null>(null);
 
-  // Detail Modal / Inspector for Check
+  // Slide-over check inspector drawer
   readonly selectedCheck = signal<PreflightCheck | null>(null);
-  readonly checkModalDialog = viewChild<ElementRef<HTMLElement>>('checkModalDialog');
-  private lastFocusedElement: HTMLElement | null = null;
-  private lastTabByGroup: Record<NavGroup, NavTab> = {
-    verification: 'cockpit',
-    proofs: 'mmr',
-    solana: 'solana',
-    tools: 'editor'
-  };
 
-  // MMR Interactive Playground
-  readonly calcLeafIndex = signal<number>(0);
-  readonly calcLeafCount = signal<number>(7);
-
-  // Clopper-Pearson Sandbox
-  readonly cpTrials = signal<number>(100);
-  readonly cpFailures = signal<number>(1);
-  readonly cpAlpha = signal<number>(0.05);
-
-  // Filter for Matrix checks
+  // Matrix filters
   readonly matrixFilter = signal<string>('all');
   readonly matrixSearchQuery = signal<string>('');
 
@@ -180,185 +136,19 @@ export class App {
 
     const q = this.matrixSearchQuery().toLowerCase().trim();
     if (q) {
-      list = list.filter(c => 
-        c.id.toLowerCase().includes(q) || 
-        c.name.toLowerCase().includes(q) || 
-        c.detail.toLowerCase().includes(q)
+      list = list.filter(
+        c =>
+          c.id.toLowerCase().includes(q) ||
+          c.name.toLowerCase().includes(q) ||
+          c.detail.toLowerCase().includes(q)
       );
     }
     return list;
   });
 
-  readonly passCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'PASS').length : 0;
-  });
-
-  readonly failCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'FAIL').length : 0;
-  });
-
-  readonly warnCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'WARN').length : 0;
-  });
-
-  readonly notCheckedCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'NOT_CHECKED').length : 0;
-  });
-
-  // Clopper-Pearson live calculation
-  readonly cpUpperComputed = computed(() => {
-    const k = this.cpFailures();
-    const n = this.cpTrials();
-    const alpha = this.cpAlpha();
-    if (n <= 0 || k < 0 || k > n) return {upper: 0, percentage: '0.000', passesGate: false};
-    const upper = clopperPearsonUpper(k, n, alpha);
-    if (upper === null) {
-      return {upper: 0, percentage: '0.000', passesGate: false};
-    }
-    return {
-      upper,
-      percentage: (upper * 100).toFixed(3),
-      passesGate: upper <= 0.05
-    };
-  });
-
-  treeLeavesForHeight(height: number | undefined): number {
-    return height !== undefined && height >= 0 ? 1 << height : 0;
-  }
-
-  // MMR Mountain Calculation & Visual Tree
-  readonly calcMountainResult = computed(() => {
-    const idx = this.calcLeafIndex();
-    const count = this.calcLeafCount();
-    try {
-      const [peakIndex, localIdx, height] = this.verifier.leafToMountain(idx, count);
-      const directions = this.verifier.expectedDirections(localIdx, height);
-      const bitLength = count.toString(2).length;
-      const expHeights: number[] = [];
-      for (let i = 0; i < bitLength; i++) {
-        if ((count >> i) & 1) expHeights.push(i);
-      }
-      expHeights.sort((a, b) => b - a);
-
-      return {
-        valid: true,
-        peakIndex,
-        localIdx,
-        height,
-        directions,
-        expHeights,
-        error: null
-      };
-    } catch (e: unknown) {
-      return {
-        valid: false,
-        peakIndex: 0,
-        localIdx: 0,
-        height: 0,
-        directions: [],
-        expHeights: [],
-        error: String(e)
-      };
-    }
-  });
-
-  // Visual SVG Tree Nodes for MMR
-  readonly mmrSvgVisual = computed(() => {
-    const count = this.calcLeafCount();
-    const targetLeaf = this.calcLeafIndex();
-    const nodes: MmrNodeVisual[] = [];
-    const edges: MmrEdgeVisual[] = [];
-
-    // Binary decomposition of count
-    let remaining = count;
-    let leafOffset = 0;
-    let peakIndex = 0;
-    let currentX = 40;
-    const baseY = 240;
-
-    while (remaining > 0) {
-      const bitLen = Math.floor(Math.log2(remaining));
-      const treeLeaves = 1 << bitLen;
-      const height = bitLen;
-
-      // Build balanced binary tree of height
-      // Bottom leaves
-      const leafXs: number[] = [];
-      for (let i = 0; i < treeLeaves; i++) {
-        const globalLeaf = leafOffset + i;
-        const x = currentX + i * 44;
-        leafXs.push(x);
-        nodes.push({
-          id: `leaf-${globalLeaf}`,
-          label: `L${globalLeaf}`,
-          x,
-          y: baseY,
-          height: 0,
-          isPeak: height === 0,
-          isInPath: globalLeaf === targetLeaf,
-          isTargetLeaf: globalLeaf === targetLeaf
-        });
-      }
-
-      // Internal nodes up to peak
-      let prevLevelXs = leafXs;
-      let prevLevelY = baseY;
-      for (let h = 1; h <= height; h++) {
-        const currentLevelXs: number[] = [];
-        const levelY = baseY - h * 50;
-        for (let j = 0; j < prevLevelXs.length; j += 2) {
-          const parentX = (prevLevelXs[j] + prevLevelXs[j + 1]) / 2;
-          currentLevelXs.push(parentX);
-          const isPeak = h === height;
-          nodes.push({
-            id: `node-h${h}-p${peakIndex}-${j / 2}`,
-            label: isPeak ? `Peak ${peakIndex} (H${h})` : `H${h}`,
-            x: parentX,
-            y: levelY,
-            height: h,
-            isPeak,
-            isInPath: false,
-            isTargetLeaf: false
-          });
-          edges.push({x1: prevLevelXs[j], y1: prevLevelY - 14, x2: parentX, y2: levelY + 14});
-          edges.push({x1: prevLevelXs[j + 1], y1: prevLevelY - 14, x2: parentX, y2: levelY + 14});
-        }
-        prevLevelXs = currentLevelXs;
-        prevLevelY = levelY;
-      }
-
-      currentX += treeLeaves * 44 + 30;
-      leafOffset += treeLeaves;
-      remaining -= treeLeaves;
-      peakIndex++;
-    }
-
-    return {nodes, edges, width: Math.max(760, currentX + 60), height: 320};
-  });
-
-  // Audio waveforms computed points
-  readonly audioAWaveformPoints = computed(() => {
-    return this.generateWaveformPoints(this.audioABytes());
-  });
-
-  readonly audioBWaveformPoints = computed(() => {
-    return this.generateWaveformPoints(this.audioBBytes());
-  });
-
-  readonly audioAComputedSha = signal<string>('—');
-  readonly audioBComputedSha = signal<string>('—');
-  private audioAHashToken = 0;
-  private audioBHashToken = 0;
-  private audioARequestedRef: Uint8Array | null = null;
-  private audioBRequestedRef: Uint8Array | null = null;
-  private audioACachedRef: Uint8Array | null = null;
-  private audioBCachedRef: Uint8Array | null = null;
-  private verificationRequestId = 0;
-  private jsonVerifyTimer: ReturnType<typeof setTimeout> | null = null;
+  readonly passCount = computed(() => this.verificationReport()?.checks.filter(c => c.result === 'PASS').length ?? 0);
+  readonly failCount = computed(() => this.verificationReport()?.checks.filter(c => c.result === 'FAIL').length ?? 0);
+  readonly warnCount = computed(() => this.verificationReport()?.checks.filter(c => c.result === 'WARN').length ?? 0);
 
   readonly audioASizeKb = computed(() => {
     const bytes = this.audioABytes();
@@ -370,160 +160,142 @@ export class App {
     return bytes ? (bytes.length / 1024).toFixed(1) : '0';
   });
 
+  readonly rpcFailureMessage = computed<string | null>(() => {
+    const txErr = this.inspectedTx()?.error;
+    if (txErr) return txErr;
+    const anchorErr = this.anchorProgress().error;
+    if (anchorErr) return anchorErr;
+    const solanaCheck = this.verificationReport()?.checks.find(c => c.id === 'I5' && c.result === 'FAIL');
+    if (solanaCheck) return solanaCheck.detail || 'Falha na consulta RPC Solana (I5).';
+    return null;
+  });
+
+  readonly topAlertBanner = computed<{message: string; detail: string | null; kind: 'verification' | 'rpc'} | null>(() => {
+    const verErr = this.verificationError();
+    if (verErr) {
+      return {
+        message: `Erro na verificação fail-closed: ${verErr}`,
+        detail: this.verificationErrorDetail(),
+        kind: 'verification'
+      };
+    }
+    const rpcErr = this.rpcFailureMessage();
+    if (rpcErr) {
+      return {
+        message: 'Erro de verificação RPC: inspeção sintética desativada',
+        detail: rpcErr,
+        kind: 'rpc'
+      };
+    }
+    return null;
+  });
+
+  readonly pipelineSteps = computed<PipelineStepStatus[]>(() => {
+    const hasJsonErr = Boolean(this.jsonError());
+    const verErr = Boolean(this.verificationError());
+    const fails = this.failCount();
+    const warns = this.warnCount();
+    const passes = this.passCount();
+    const rpcErr = Boolean(this.rpcFailureMessage());
+    const inspected = this.inspectedTx();
+    const anchorDone =
+      this.anchorProgress().step === 'completed' || Boolean(inspected?.found && inspected?.commitmentMatches);
+    const report = this.verificationReport();
+    const versionTag = this.healthService.versionTag();
+
+    return [
+      {
+        id: 'setup',
+        label: '1. Carregar Artefato',
+        badge: hasJsonErr ? 'Erro JSON' : 'PASS',
+        tone: hasJsonErr ? 'fail' : 'pass'
+      },
+      {
+        id: 'matrix',
+        label: '2. Integridade I1-I15b',
+        badge: verErr
+          ? 'Erro'
+          : fails > 0
+            ? `${fails} ${fails === 1 ? 'Falha' : 'Falhas'}`
+            : warns > 0
+              ? `${warns} ${warns === 1 ? 'Alerta' : 'Alertas'}`
+              : passes > 0
+                ? 'PASS'
+                : 'Pendente',
+        tone: verErr || fails > 0 ? 'fail' : warns > 0 ? 'warn' : passes > 0 ? 'pass' : 'pending'
+      },
+      {
+        id: 'solana',
+        label: '3. Ancoragem Solana',
+        badge: rpcErr ? 'Erro RPC' : anchorDone ? 'Finalizada' : 'Pendente',
+        tone: rpcErr ? 'fail' : anchorDone ? 'pass' : 'pending'
+      },
+      {
+        id: 'export',
+        label: `4. Exportar Relatório ${versionTag}`,
+        badge: !report ? 'Pendente' : report.overallStatus === 'PASS' ? 'Pronto' : 'Pendente',
+        tone: !report ? 'pending' : report.overallStatus === 'PASS' ? 'pass' : 'pending'
+      }
+    ];
+  });
+
+  readonly inspectedExplorerUrl = computed(() => {
+    const tx = this.inspectedTx();
+    return tx?.found ? this.solanaService.getExplorerUrl(tx.signature) : null;
+  });
+
+  readonly cliOutput = computed(() => this.generateCliOutput());
+
   constructor() {
-    this.refreshAudioHash('A', this.audioABytes());
-    this.refreshAudioHash('B', this.audioBBytes());
-    effect(() => {
-      this.refreshAudioHash('A', this.audioABytes());
-    });
-    effect(() => {
-      this.refreshAudioHash('B', this.audioBBytes());
-    });
     this.destroyRef.onDestroy(() => {
       this.clearJsonVerifyTimer();
+      this.stopAudio();
+      this.verifier.releaseAudio(this.audioAId);
+      this.verifier.releaseAudio(this.audioBId);
+      this.audioAId = null;
+      this.audioBId = null;
     });
-    this.executeVerification();
+
+    this.trackAudioRegistration('A', this.audioABytes());
+    this.trackAudioRegistration('B', this.audioBBytes());
+    void this.executeVerification();
   }
 
-  async loadHealthMetadata(): Promise<void> {
-    if (typeof window === 'undefined' || typeof fetch !== 'function') return;
-    try {
-      const response = await fetch('/api/health');
-      if (!response.ok) return;
-      const data = (await response.json()) as {version?: string; releaseDate?: string};
-      if (typeof data.version === 'string' && data.version.trim()) {
-        this.appVersion.set(data.version.trim().replace(/^v/i, ''));
-      }
-      if (typeof data.releaseDate === 'string' && data.releaseDate.trim()) {
-        this.releaseDate.set(this.formatReleaseDate(data.releaseDate.trim()));
-      }
-    } catch {
-      // Preserve default v23 metadata when backend health endpoint is unreachable
-    }
+  // --- Navigation & Policy Actions ---
+
+  setStep(step: PipelineStepId): void {
+    this.activeStep.set(step);
   }
 
-  // --- Navigation & Mode Actions ---
-
-  setGroup(group: NavGroup) {
-    this.activeTab.set(this.lastTabByGroup[group]);
-  }
-
-  setTab(tab: NavTab) {
-    this.activeTab.set(tab);
-    const group: NavGroup =
-      tab === 'cockpit' || tab === 'matrix' || tab === 'audio'
-        ? 'verification'
-        : tab === 'mmr' || tab === 'c2pa'
-          ? 'proofs'
-          : tab === 'solana'
-            ? 'solana'
-            : 'tools';
-    this.lastTabByGroup[group] = tab;
-  }
-
-  setMode(m: VerificationMode) {
+  setMode(m: VerificationMode): void {
     this.mode.set(m);
-    this.executeVerification();
+    void this.executeVerification();
   }
 
-  setRequireTrustPolicy(p: 'none' | TrustPolicy) {
+  setRequireTrustPolicy(p: 'none' | TrustPolicy): void {
     this.requireTrustPolicy.set(p);
-    this.executeVerification();
+    void this.executeVerification();
   }
 
-  onTrustPolicyChange(value: string) {
-    if (value === 'signer_trusted' || value === 'integrity_only' || value === 'none') {
-      this.setRequireTrustPolicy(value);
-    }
-  }
-
-  dismissVerificationError() {
-    this.verificationError.set(null);
-  }
-
-  openCheckModal(check: PreflightCheck) {
-    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
-      this.lastFocusedElement = document.activeElement;
-    }
-    this.selectedCheck.set(check);
-    setTimeout(() => {
-      const dialog = this.checkModalDialog()?.nativeElement;
-      if (!dialog) return;
-      const focusable = dialog.querySelector<HTMLElement>(
-        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-      );
-      (focusable ?? dialog).focus();
-    }, 0);
-  }
-
-  closeCheckModal() {
-    this.selectedCheck.set(null);
-    const trigger = this.lastFocusedElement;
-    this.lastFocusedElement = null;
-    if (trigger && typeof trigger.focus === 'function') {
-      setTimeout(() => trigger.focus(), 0);
-    }
-  }
-
-  onEscapeKey() {
-    if (this.selectedCheck()) {
-      this.closeCheckModal();
-    }
-  }
-
-  onModalKeydown(event: KeyboardEvent) {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      this.closeCheckModal();
-      return;
-    }
-    if (event.key !== 'Tab') return;
-    const dialog = this.checkModalDialog()?.nativeElement;
-    if (!dialog) return;
-    const focusables = Array.from(
-      dialog.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-      )
-    );
-    if (focusables.length === 0) {
-      event.preventDefault();
-      dialog.focus();
-      return;
-    }
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    const active = typeof document !== 'undefined' ? document.activeElement : null;
-    if (event.shiftKey) {
-      if (active === first || !dialog.contains(active)) {
-        event.preventDefault();
-        last.focus();
-      }
-    } else if (active === last || !dialog.contains(active)) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
-
-  toggleArtifactTrustPolicy() {
-    this.clearJsonDebounceTimer();
+  toggleArtifactTrustPolicy(): void {
+    this.clearJsonVerifyTimer();
     const current = this.currentLedger();
     const nextPolicy: TrustPolicy = current.trust_policy === 'signer_trusted' ? 'integrity_only' : 'signer_trusted';
-    const cloned = JSON.parse(JSON.stringify(current));
+    const cloned = JSON.parse(JSON.stringify(current)) as ArkheLedger;
     cloned.trust_policy = nextPolicy;
     cloned.content_hash = this.verifier.computeContentHash(cloned);
     this.currentLedger.set(cloned);
     this.rawJsonString.set(JSON.stringify(cloned, null, 2));
-    this.clearJsonVerifyTimer();
-    this.executeVerification();
+    void this.executeVerification();
     this.showToast(`Política do artefato alterada para: ${nextPolicy}`);
   }
 
-  toggleOnline() {
+  toggleOnline(): void {
     this.online.update(v => !v);
-    this.executeVerification();
+    void this.executeVerification();
   }
 
-  selectScenario(id: string) {
+  selectScenario(id: string): void {
     const found = this.scenarios().find(s => s.id === id);
     if (!found) return;
     this.clearJsonVerifyTimer();
@@ -534,65 +306,58 @@ export class App {
     this.jsonError.set(null);
     this.audioABytes.set(found.audioABytes);
     this.audioBBytes.set(found.audioBBytes);
-    this.refreshAudioHash('A', found.audioABytes);
-    this.refreshAudioHash('B', found.audioBBytes);
     this.audioAName.set(found.audioAName);
     this.audioBName.set(found.audioBName);
     this.c2paAVerified.set(found.c2paAVerified);
     this.c2paBVerified.set(found.c2paBVerified);
-    this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes);
-    this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes);
+    this.selectedCheck.set(null);
+    this.trackAudioRegistration('A', found.audioABytes);
+    this.trackAudioRegistration('B', found.audioBBytes);
     void this.executeVerification();
   }
 
-  retryTopAlert() {
-    void this.executeVerification();
-  }
-
-  closeCheckModal() {
-    if (this.selectedCheck()) {
-      this.selectedCheck.set(null);
-    }
-  }
-
-  async executeVerification() {
+  async executeVerification(): Promise<void> {
     const requestId = ++this.verificationRequestId;
     this.isVerifying.set(true);
     this.verificationError.set(null);
+    this.verificationErrorDetail.set(null);
     try {
-      await Promise.all([this.audioARegistration, this.audioBRegistration]);
-      if (seq !== this.verificationSeq) return;
+      if (this.audioARegistration || this.audioBRegistration) {
+        await Promise.all([this.audioARegistration, this.audioBRegistration]);
+        if (requestId !== this.verificationRequestId) return;
+      }
 
       const selectedReq = this.requireTrustPolicy();
       const reqPolicy: TrustPolicy | null = selectedReq === 'none' ? null : selectedReq;
-      const audioA = this.audioABytes() || undefined;
-      const audioB = this.audioBBytes() || undefined;
-      const audioASha256 = audioA && this.audioACachedRef === audioA ? this.audioAComputedSha() : undefined;
-      const audioBSha256 = audioB && this.audioBCachedRef === audioB ? this.audioBComputedSha() : undefined;
       const rep = await this.verifier.runPreflightVerification({
         ledger: this.currentLedger(),
         mode: this.mode(),
         trustPolicy: this.currentLedger().trust_policy,
         requireTrustPolicy: reqPolicy,
-        audioABytes: audioA,
-        audioBBytes: audioB,
-        audioASha256,
-        audioBSha256,
+        audioAId: this.audioAId,
+        audioBId: this.audioBId,
         c2paAVerified: this.c2paAVerified(),
         c2paBVerified: this.c2paBVerified(),
         online: this.online(),
         solanaRpcUrl: this.solanaRpcUrl()
       });
-      if (requestId !== this.verificationRequestId) {
-        return;
-      }
+      if (requestId !== this.verificationRequestId) return;
       this.verificationReport.set(rep);
-    } catch (e: unknown) {
-      if (requestId === this.verificationRequestId) {
-        console.error('Verification failure:', e);
-        const msg = e instanceof Error ? e.message : 'Falha inesperada durante a verificação preflight.';
-        this.verificationError.set(msg);
+      const open = this.selectedCheck();
+      if (open) {
+        const refreshed =
+          rep.checks.find(c => c.id === open.id && c.name === open.name) ||
+          rep.checks.find(c => c.id === open.id) ||
+          null;
+        this.selectedCheck.set(refreshed);
       }
+    } catch (e: unknown) {
+      if (requestId !== this.verificationRequestId) return;
+      const message = e instanceof Error ? e.message : String(e || 'Exceção desconhecida ao executar verificação.');
+      const detail = e instanceof Error && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : message;
+      this.verificationError.set(message);
+      this.verificationErrorDetail.set(detail);
+      this.verificationReport.set(null);
     } finally {
       if (requestId === this.verificationRequestId) {
         this.isVerifying.set(false);
@@ -600,81 +365,56 @@ export class App {
     }
   }
 
-  // --- Audio Player & Sound Synthesis ---
+  retryTopAlert(): void {
+    const alert = this.topAlertBanner();
+    if (!alert) return;
+    if (alert.kind === 'rpc' && this.inspectedTx()?.error) {
+      void this.runInspectTransaction(this.inspectedTx()?.signature);
+    } else {
+      void this.executeVerification();
+    }
+  }
 
-  async playAudio(target: 'A' | 'B') {
+  // --- Audio Actions ---
+
+  async playAudio(target: 'A' | 'B'): Promise<void> {
     if (this.currentlyPlaying() === target) {
       this.stopAudio();
       return;
     }
-
     this.stopAudio();
-
     const bytes = target === 'A' ? this.audioABytes() : this.audioBBytes();
-    if (!bytes) {
-      this.showToast('Nenhum dado de áudio carregado.');
-      return;
-    }
-
+    if (!bytes || typeof window === 'undefined') return;
     try {
-      if (typeof window === 'undefined') return;
-      const AudioCtx = window.AudioContext || (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext || (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
       if (!AudioCtx) {
         this.showToast('Web Audio API não suportada neste navegador.');
         return;
       }
-
       if (!this.audioContext || this.audioContext.state === 'closed') {
         this.audioContext = new AudioCtx();
       }
-
       if (this.audioContext.state === 'suspended') {
         await this.audioContext.resume();
       }
-
-      // Clone array buffer for decoding
       const arrayBuffer = new ArrayBuffer(bytes.byteLength);
       new Uint8Array(arrayBuffer).set(bytes);
       const audioBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
-
       const source = this.audioContext.createBufferSource();
       source.buffer = audioBuffer;
       source.connect(this.audioContext.destination);
-
       this.currentAudioSource = source;
       this.currentlyPlaying.set(target);
-      this.audioPlayProgress.set(0);
-
-      const duration = audioBuffer.duration;
-      const startTime = this.audioContext.currentTime;
-
-      this.playbackTimer = setInterval(() => {
-        if (!this.audioContext) return;
-        const elapsed = this.audioContext.currentTime - startTime;
-        const progress = Math.min(100, (elapsed / duration) * 100);
-        this.audioPlayProgress.set(progress);
-        if (elapsed >= duration) {
-          this.stopAudio();
-        }
-      }, 50);
-
-      source.onended = () => {
-        this.stopAudio();
-      };
-
+      source.onended = () => this.stopAudio();
       source.start(0);
-    } catch (e: unknown) {
-      console.error('Playback error:', e);
+    } catch {
       this.showToast('Falha na reprodução do áudio WAV.');
       this.stopAudio();
     }
   }
 
-  stopAudio() {
-    if (this.playbackTimer) {
-      clearInterval(this.playbackTimer);
-      this.playbackTimer = null;
-    }
+  stopAudio(): void {
     if (this.currentAudioSource) {
       try {
         this.currentAudioSource.stop();
@@ -684,13 +424,12 @@ export class App {
       this.currentAudioSource = null;
     }
     this.currentlyPlaying.set(null);
-    this.audioPlayProgress.set(0);
   }
 
-  downloadWav(target: 'A' | 'B') {
+  downloadWav(target: 'A' | 'B'): void {
     const bytes = target === 'A' ? this.audioABytes() : this.audioBBytes();
     const name = target === 'A' ? this.audioAName() : this.audioBName();
-    if (!bytes) return;
+    if (!bytes || typeof document === 'undefined') return;
 
     const arrayBuffer = new ArrayBuffer(bytes.byteLength);
     new Uint8Array(arrayBuffer).set(bytes);
@@ -706,95 +445,81 @@ export class App {
     this.showToast(`Download iniciado: ${name}`);
   }
 
-  async handleAudioFileUpload(target: 'A' | 'B', event: Event) {
+  async handleAudioFileUpload(payload: {target: 'A' | 'B'; event: Event}): Promise<void>;
+  async handleAudioFileUpload(target: 'A' | 'B', event: Event): Promise<void>;
+  async handleAudioFileUpload(
+    targetOrPayload: 'A' | 'B' | {target: 'A' | 'B'; event: Event},
+    maybeEvent?: Event
+  ): Promise<void> {
+    const target = typeof targetOrPayload === 'string' ? targetOrPayload : targetOrPayload.target;
+    const event = typeof targetOrPayload === 'string' ? maybeEvent! : targetOrPayload.event;
     const input = event.target as HTMLInputElement;
     if (!input.files || input.files.length === 0) return;
     const file = input.files[0];
-    const arrayBuffer = await file.arrayBuffer();
-    const bytes = new Uint8Array(arrayBuffer);
-
+    const bytes = new Uint8Array(await file.arrayBuffer());
     if (target === 'A') {
       this.audioABytes.set(bytes);
       this.audioAName.set(file.name);
-      this.audioARegistration = this.registerAudioBuffer('A', bytes);
     } else {
       this.audioBBytes.set(bytes);
       this.audioBName.set(file.name);
-      this.audioBRegistration = this.registerAudioBuffer('B', bytes);
     }
-    this.refreshAudioHash(target, bytes);
-    this.executeVerification();
-    this.showToast(`Áudio ${target} importado: ${file.name} (${bytes.length} bytes)`);
+    this.trackAudioRegistration(target, bytes);
+    void this.executeVerification();
+    this.showToast(`Áudio ${target} importado: ${file.name}`);
   }
 
-  setAudioToMatchTarget(target: 'A' | 'B') {
+  setAudioToMatchTarget(target: 'A' | 'B'): void {
     const scn = this.scenarios().find(s => s.id === this.selectedScenarioId());
-    if (scn) {
-      const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
-      if (target === 'A') this.audioABytes.set(bytes);
-      else this.audioBBytes.set(bytes);
-      this.refreshAudioHash(target, bytes);
-      this.executeVerification();
-      this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
-    }
+    if (!scn) return;
+    const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
+    if (target === 'A') this.audioABytes.set(bytes);
+    else this.audioBBytes.set(bytes);
+    this.trackAudioRegistration(target, bytes);
+    void this.executeVerification();
+    this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
   }
 
-  tamperAudio(target: 'A' | 'B') {
+  tamperAudio(target: 'A' | 'B'): void {
     const existing = target === 'A' ? this.audioABytes() : this.audioBBytes();
     if (!existing) return;
     const tampered = new Uint8Array(existing.length + 4);
     tampered.set(existing, 0);
     tampered.set([0xde, 0xad, 0xbe, 0xef], existing.length);
-
     if (target === 'A') this.audioABytes.set(tampered);
     else this.audioBBytes.set(tampered);
-    this.refreshAudioHash(target, tampered);
-
+    this.trackAudioRegistration(target, tampered);
     void this.executeVerification();
-    this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
+    this.showToast(`Áudio ${target} corrompido (dispara falha em I1${target.toLowerCase()}).`);
   }
 
-  // --- C2PA State Manipulations ---
+  // --- C2PA & JSON Actions ---
 
-  toggleC2paIntegrity(target: 'A' | 'B') {
-    if (target === 'A') {
-      this.c2paAVerified.update(c => ({
-        ...c,
-        integrity: c.integrity === 'valid' ? 'invalid' : 'valid'
-      }));
-    } else {
-      this.c2paBVerified.update(c => ({
-        ...c,
-        integrity: c.integrity === 'valid' ? 'invalid' : 'valid'
-      }));
-    }
-    this.executeVerification();
-    this.showToast(`Integridade de C2PA ${target} alternada.`);
+  toggleC2paIntegrity(target: 'A' | 'B'): void {
+    const updater = (c: {integrity: string; signature: string; hard_binding: string; trust: string}) => ({
+      ...c,
+      integrity: c.integrity === 'valid' ? 'invalid' : 'valid'
+    });
+    if (target === 'A') this.c2paAVerified.update(updater);
+    else this.c2paBVerified.update(updater);
+    void this.executeVerification();
   }
 
-  toggleC2paTrust(target: 'A' | 'B') {
-    if (target === 'A') {
-      this.c2paAVerified.update(c => ({
-        ...c,
-        trust: c.trust === 'trusted' ? 'untrusted_self_signed' : 'trusted'
-      }));
-    } else {
-      this.c2paBVerified.update(c => ({
-        ...c,
-        trust: c.trust === 'trusted' ? 'untrusted_self_signed' : 'trusted'
-      }));
-    }
-    this.executeVerification();
-    this.showToast(`Status de confiança de C2PA ${target} alternado.`);
+  toggleC2paTrust(target: 'A' | 'B'): void {
+    const updater = (c: {integrity: string; signature: string; hard_binding: string; trust: string}) => ({
+      ...c,
+      trust: c.trust === 'trusted' ? 'untrusted_self_signed' : 'trusted'
+    });
+    if (target === 'A') this.c2paAVerified.update(updater);
+    else this.c2paBVerified.update(updater);
+    void this.executeVerification();
   }
 
-  // --- JSON Ledger Studio & Recalculation ---
-
-  onJsonEditorChange(val: string) {
+  onJsonEditorChange(val: string): void {
     this.rawJsonString.set(val);
     this.clearJsonVerifyTimer();
     try {
-      const parsed = JSON.parse(val);
+      const parsed = JSON.parse(val) as ArkheLedger;
       this.currentLedger.set(parsed);
       this.jsonError.set(null);
       this.jsonVerifyTimer = setTimeout(() => {
@@ -806,7 +531,7 @@ export class App {
     }
   }
 
-  formatJson() {
+  formatJson(): void {
     try {
       const parsed = JSON.parse(this.rawJsonString());
       this.rawJsonString.set(JSON.stringify(parsed, null, 2));
@@ -816,13 +541,12 @@ export class App {
     }
   }
 
-  recalculateContentHash() {
-    this.clearJsonDebounceTimer();
+  recalculateContentHash(): void {
+    this.clearJsonVerifyTimer();
     try {
-      const cloned = JSON.parse(this.rawJsonString());
+      const cloned = JSON.parse(this.rawJsonString()) as ArkheLedger;
       const updatedHash = this.verifier.computeContentHash(cloned);
       cloned.content_hash = updatedHash;
-
       if (cloned.anchor) {
         cloned.envelope_hash = this.verifier.computeEnvelopeHash(
           updatedHash,
@@ -836,174 +560,66 @@ export class App {
           cloned.anchor.anchor_commitment = base58Encode(commitmentBytes);
         }
       }
-
       this.currentLedger.set(cloned);
       this.rawJsonString.set(JSON.stringify(cloned, null, 2));
       this.jsonError.set(null);
-      this.clearJsonVerifyTimer();
-      this.executeVerification();
-      this.showToast(`Hashes canônicos RFC 8785 recalculados com sucesso!`);
+      void this.executeVerification();
+      this.showToast('Hashes canônicos RFC 8785 recalculados com sucesso!');
     } catch (e: unknown) {
       this.jsonError.set((e as Error)?.message || 'Falha ao recalcular hashes');
     }
   }
 
-  // --- Terminal Output Generation ---
+  // --- Solana Actions ---
 
-  generateCliOutput(): string {
-    const rep = this.verificationReport();
-    if (!rep) return 'Nenhum relatório de verificação gerado.';
-
-    const lines: string[] = [];
-    lines.push('═'.repeat(74));
-    lines.push(`ARKHE PREFLIGHT v${this.appVersion()} — MODO ${rep.mode.toUpperCase()} (${this.releaseDate()})`);
-    lines.push('═'.repeat(74));
-    lines.push(`Online: ${this.online()} | RPC: ${this.solanaRpcUrl()}`);
-    if (rep.requireTrustPolicy) {
-      lines.push(`--require-trust-policy: ${rep.requireTrustPolicy}`);
-    }
-    lines.push(`trust_policy (artefato): ${this.currentLedger().trust_policy}`);
-    lines.push(`Tempo de execução: ${rep.executionTimeMs.toFixed(2)} ms`);
-    lines.push('');
-    lines.push('DIAGNÓSTICOS:');
-
-    for (const c of rep.checks) {
-      const icon = c.result === 'PASS' ? '✓' : c.result === 'FAIL' ? '✗' : c.result === 'WARN' ? '⚠' : '○';
-      lines.push(`  ${icon} [${c.severity.padEnd(9)}] ${c.id.padEnd(5)}: ${c.name.padEnd(20)} — ${c.result}`);
-      if (c.detail) {
-        lines.push(`      └─ ${c.detail}`);
-      }
-    }
-
-    lines.push('');
-    if (rep.overallStatus === 'FAIL') {
-      lines.push('═'.repeat(74));
-      lines.push(`RESULTADO GERAL: ✗ FAIL (${rep.hardFailures.length} falhas duras)`);
-      lines.push('═'.repeat(74));
-      for (const hf of rep.hardFailures) {
-        lines.push(`  ✗ ${hf.id}: ${hf.name}`);
-        if (hf.detail) lines.push(`      └─ ${hf.detail}`);
-      }
-      if (rep.mode === 'release' && rep.releaseIssues.length > 0) {
-        lines.push('─'.repeat(74));
-        lines.push(`PORTÕES DE RELEASE BLOQUEADOS (${rep.releaseIssues.length}):`);
-        for (const issue of rep.releaseIssues) {
-          lines.push(`  ✗ ${issue}`);
-        }
-      }
-    } else {
-      lines.push('═'.repeat(74));
-      lines.push(`RESULTADO GERAL: ✓ PASS (${rep.mode.toUpperCase()}) — Aprovado para Release`);
-      lines.push('═'.repeat(74));
-      if (rep.contentHash) lines.push(`  content_hash: ${rep.contentHash}`);
-      if (rep.txSignature) lines.push(`  tx_signature: ${rep.txSignature}`);
-      if (rep.blockTime) lines.push(`  block_time:   ${rep.blockTime}`);
-    }
-
-    return lines.join('\n');
-  }
-
-  copyCliText() {
-    const text = this.generateCliOutput();
-    navigator.clipboard.writeText(text);
-    this.showToast('Saída do terminal CLI copiada!');
-  }
-
-  copyText(text: string, label: string) {
-    navigator.clipboard.writeText(text);
-    this.showToast(`${label} copiado!`);
-  }
-
-  downloadPythonScript() {
-    window.location.href = '/api/script/download';
-  }
-
-  downloadLedgerJson() {
-    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(this.rawJsonString());
-    const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_v${this.appVersion()}.json`);
-    document.body.appendChild(downloadAnchor);
-    downloadAnchor.click();
-    downloadAnchor.remove();
-  }
-
-  updateMmrCalcLeaf(val: string) {
-    const n = parseInt(val, 10);
-    if (!isNaN(n) && n >= 0) {
-      this.calcLeafIndex.set(n);
-    }
-  }
-
-  updateMmrCalcCount(val: string) {
-    const n = parseInt(val, 10);
-    if (!isNaN(n) && n >= 1) {
-      this.calcLeafCount.set(n);
-    }
-  }
-
-  updateCpTrials(val: string) {
-    const n = parseInt(val, 10);
-    if (!isNaN(n) && n > 0) this.cpTrials.set(n);
-  }
-
-  updateCpFailures(val: string) {
-    const k = parseInt(val, 10);
-    if (!isNaN(k) && k >= 0) this.cpFailures.set(k);
-  }
-
-  // --- Web3 & Solana Actions ---
-
-  switchSolanaCluster(c: SolanaCluster) {
+  switchSolanaCluster(c: SolanaCluster): void {
     this.solanaService.setCluster(c);
     this.solanaRpcUrl.set(this.solanaService.getRpcUrl());
     this.showToast(`Cluster alterado para ${SOLANA_CLUSTERS[c]?.name || c}`);
   }
 
-  async connectPhantomOrSolflare() {
+  async connectPhantomOrSolflare(): Promise<void> {
     try {
       await this.solanaService.connectInjectedWallet();
       this.showToast('Carteira Web3 conectada com sucesso!');
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Erro ao conectar carteira';
-      this.showToast(msg);
+      this.showToast(e instanceof Error ? e.message : 'Erro ao conectar carteira.');
     }
   }
 
-  async generateEphemeralWallet() {
-    try { await this.solanaService.generateNewEphemeralWallet(); this.showToast('Carteira Ed25519 criada. Saldo consultado na rede.'); }
-    catch (error) { this.showToast(error instanceof Error ? error.message : 'Não foi possível criar a carteira.'); }
+  async generateEphemeralWallet(): Promise<void> {
+    try {
+      await this.solanaService.generateNewEphemeralWallet();
+      this.showToast('Carteira Ed25519 criada. Saldo consultado na rede.');
+    } catch (e: unknown) {
+      this.showToast(e instanceof Error ? e.message : 'Não foi possível criar a carteira.');
+    }
   }
 
-  disconnectSolanaWallet() {
+  disconnectSolanaWallet(): void {
     this.solanaService.disconnectWallet();
     this.showToast('Carteira desconectada.');
   }
 
-  async requestSolAirdrop() {
+  async requestSolAirdrop(): Promise<void> {
     try {
-      this.showToast('Solicitando 1 SOL de airdrop na Devnet...');
+      this.showToast('Solicitando 1 SOL de airdrop na rede de testes...');
       await this.solanaService.requestAirdrop();
       this.showToast('Airdrop de 1 SOL creditado com sucesso!');
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Falha no airdrop';
-      this.showToast(msg);
+      this.showToast(e instanceof Error ? e.message : 'Falha no airdrop.');
     }
   }
 
-  async executeAnchorToSolana() {
+  async executeAnchorToSolana(): Promise<void> {
     const ledger = this.currentLedger();
     if (!ledger.anchor?.mmr_root) {
       this.showToast('Erro: mmr_root ausente no ledger.');
       return;
     }
-
     try {
-      // Recompute content_hash first to ensure consistency
       const contentHash = this.verifier.computeContentHash(ledger);
       const res = await this.solanaService.anchorToSolana(contentHash, ledger.anchor.mmr_root);
-
-      // Update current ledger with on-chain anchor data
       const updated = JSON.parse(JSON.stringify(ledger)) as ArkheLedger;
       if (updated.anchor) {
         updated.anchor.tx_signature = res.signature;
@@ -1018,143 +634,173 @@ export class App {
           updated.trust_context || null
         );
       }
-
       this.currentLedger.set(updated);
       this.rawJsonString.set(JSON.stringify(updated, null, 2));
       this.inspectSearchSignature.set(res.signature);
-
-      // Automatically inspect transaction
       await this.solanaService.inspectTransaction(res.signature, res.commitment, updated.generated_at);
-
-      this.executeVerification();
+      await this.executeVerification();
       this.showToast(`Ancoragem concluída! Assinatura: ${res.signature.slice(0, 12)}…`);
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Falha ao ancorar na Solana';
-      this.showToast(msg);
+      this.showToast(e instanceof Error ? e.message : 'Falha ao ancorar na Solana.');
     }
   }
 
-  async runInspectTransaction(sig?: string) {
+  async runInspectTransaction(sig?: string): Promise<void> {
     const targetSig = (sig || this.inspectSearchSignature() || this.currentLedger().anchor?.tx_signature || '').trim();
     if (!targetSig) {
       this.showToast('Informe uma assinatura de transação válida.');
       return;
     }
     this.inspectSearchSignature.set(targetSig);
-    const expCommitment = this.currentLedger().anchor?.anchor_commitment;
-    const genAt = this.currentLedger().generated_at;
-    await this.solanaService.inspectTransaction(targetSig, expCommitment, genAt);
+    await this.solanaService.inspectTransaction(
+      targetSig,
+      this.currentLedger().anchor?.anchor_commitment,
+      this.currentLedger().generated_at
+    );
   }
 
-  prefillInspector(sig: string) {
-    this.inspectSearchSignature.set(sig);
-    this.runInspectTransaction(sig);
+  // --- Export & Clipboard ---
+
+  generateCliOutput(): string {
+    const rep = this.verificationReport();
+    if (!rep) return 'Nenhum relatório de verificação gerado.';
+    const versionTag = this.healthService.versionTag();
+    const dateLabel = this.healthService.releaseDateFormatted();
+
+    const lines: string[] = [
+      '═'.repeat(74),
+      `ARKHE PREFLIGHT ${versionTag} — MODO ${rep.mode.toUpperCase()} (${dateLabel})`,
+      '═'.repeat(74),
+      `Online: ${this.online()} | RPC: ${this.solanaRpcUrl()}`
+    ];
+    if (rep.requireTrustPolicy) {
+      lines.push(`--require-trust-policy: ${rep.requireTrustPolicy}`);
+    }
+    lines.push(`trust_policy (artefato): ${this.currentLedger().trust_policy}`);
+    lines.push(`Tempo de execução: ${rep.executionTimeMs.toFixed(2)} ms`, '', 'DIAGNÓSTICOS:');
+
+    for (const c of rep.checks) {
+      const icon = c.result === 'PASS' ? '✓' : c.result === 'FAIL' ? '✗' : c.result === 'WARN' ? '⚠' : '○';
+      lines.push(`  ${icon} [${c.severity.padEnd(9)}] ${c.id.padEnd(5)}: ${c.name.padEnd(20)} — ${c.result}`);
+      if (c.detail) lines.push(`      └─ ${c.detail}`);
+    }
+    lines.push('', '═'.repeat(74));
+    if (rep.overallStatus === 'FAIL') {
+      lines.push(`RESULTADO GERAL: ✗ FAIL (${rep.hardFailures.length} falhas duras)`);
+    } else {
+      lines.push(`RESULTADO GERAL: ✓ PASS (${rep.mode.toUpperCase()}) — Aprovado para Release`);
+    }
+    lines.push('═'.repeat(74));
+    return lines.join('\n');
+  }
+
+  copyText(text: string, label: string): void {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(text);
+    }
+    this.showToast(`${label} copiado!`);
+  }
+
+  downloadPythonScript(): void {
+    if (typeof window !== 'undefined') {
+      window.location.href = '/api/script/download';
+    }
+  }
+
+  downloadLedgerJson(): void {
+    if (typeof document === 'undefined') return;
+    const versionTag = this.healthService.versionTag();
+    const slug = this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_');
+    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(this.rawJsonString());
+    const a = document.createElement('a');
+    a.setAttribute('href', dataStr);
+    a.setAttribute('download', `arkhe_ledger_${slug}_${versionTag}.json`);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   }
 
   // --- Private Helpers ---
 
-  private refreshAudioHash(target: 'A' | 'B', bytes: Uint8Array | null) {
-    if (target === 'A') {
-      if (bytes === this.audioARequestedRef && (bytes !== null || this.audioAComputedSha() === '—')) {
-        return;
-      }
-      this.audioARequestedRef = bytes;
-      const token = ++this.audioAHashToken;
-      if (!bytes) {
-        this.audioACachedRef = null;
-        this.audioAComputedSha.set('—');
-        return;
-      }
-      this.audioACachedRef = null;
-      this.audioAComputedSha.set('—');
-      sha256Memoized(bytes)
-        .then(digest => {
-          if (token === this.audioAHashToken) {
-            this.audioACachedRef = bytes;
-            this.audioAComputedSha.set(digest);
-          }
-        })
-        .catch(() => {
-          if (token === this.audioAHashToken) {
-            this.audioARequestedRef = null;
-            this.audioACachedRef = null;
-            this.audioAComputedSha.set('—');
-          }
-        });
-    } else {
-      if (bytes === this.audioBRequestedRef && (bytes !== null || this.audioBComputedSha() === '—')) {
-        return;
-      }
-      this.audioBRequestedRef = bytes;
-      const token = ++this.audioBHashToken;
-      if (!bytes) {
-        this.audioBCachedRef = null;
-        this.audioBComputedSha.set('—');
-        return;
-      }
-      this.audioBCachedRef = null;
-      this.audioBComputedSha.set('—');
-      sha256Memoized(bytes)
-        .then(digest => {
-          if (token === this.audioBHashToken) {
-            this.audioBCachedRef = bytes;
-            this.audioBComputedSha.set(digest);
-          }
-        })
-        .catch(() => {
-          if (token === this.audioBHashToken) {
-            this.audioBRequestedRef = null;
-            this.audioBCachedRef = null;
-            this.audioBComputedSha.set('—');
-          }
-        });
-    }
-  }
-
-  private clearJsonVerifyTimer() {
+  private clearJsonVerifyTimer(): void {
     if (this.jsonVerifyTimer !== null) {
       clearTimeout(this.jsonVerifyTimer);
       this.jsonVerifyTimer = null;
     }
   }
 
-  private generateWaveformPoints(bytes: Uint8Array | null): number[] {
-    if (!bytes || bytes.length <= 44) {
-      return Array(64).fill(10);
+  private trackAudioRegistration(target: 'A' | 'B', bytes: Uint8Array | null): void {
+    const alreadyRegistered =
+      target === 'A'
+        ? bytes !== null && bytes === this.audioARegisteredRef && this.audioAId !== null
+        : bytes !== null && bytes === this.audioBRegisteredRef && this.audioBId !== null;
+    if (alreadyRegistered) {
+      return;
     }
-    const points: number[] = [];
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const numSamples = Math.floor((bytes.length - 44) / 2);
-    const step = Math.max(1, Math.floor(numSamples / 64));
 
-    for (let i = 0; i < 64; i++) {
-      let maxAmp = 0;
-      const start = 44 + i * step * 2;
-      for (let s = 0; s < step && start + s * 2 + 1 < bytes.length; s += 4) {
-        const val = Math.abs(view.getInt16(start + s * 2, true));
-        if (val > maxAmp) maxAmp = val;
+    const registration = this.registerAudioBuffer(target, bytes);
+    if (target === 'A') {
+      this.audioARegistration = registration;
+      void registration.finally(() => {
+        if (this.audioARegistration === registration) {
+          this.audioARegistration = null;
+        }
+      });
+    } else {
+      this.audioBRegistration = registration;
+      void registration.finally(() => {
+        if (this.audioBRegistration === registration) {
+          this.audioBRegistration = null;
+        }
+      });
+    }
+  }
+
+  private async registerAudioBuffer(target: 'A' | 'B', bytes: Uint8Array | null): Promise<void> {
+    const seq = target === 'A' ? ++this.audioASeq : ++this.audioBSeq;
+    const prevId = target === 'A' ? this.audioAId : this.audioBId;
+    if (prevId) {
+      this.verifier.releaseAudio(prevId);
+      if (target === 'A') {
+        this.audioAId = null;
+        this.audioARegisteredRef = null;
+      } else {
+        this.audioBId = null;
+        this.audioBRegisteredRef = null;
       }
-      const normalizedHeight = Math.max(4, Math.min(48, Math.round((maxAmp / 32768) * 48)));
-      points.push(normalizedHeight);
     }
-    return points;
+
+    if (!bytes) {
+      if (target === 'A') {
+        this.audioARegisteredRef = null;
+        this.audioAComputedSha.set('—');
+      } else {
+        this.audioBRegisteredRef = null;
+        this.audioBComputedSha.set('—');
+      }
+      return;
+    }
+
+    const result = await this.verifier.registerAudio(bytes);
+    const currentSeq = target === 'A' ? this.audioASeq : this.audioBSeq;
+    if (seq !== currentSeq) {
+      this.verifier.releaseAudio(result.audioId);
+      return;
+    }
+
+    if (target === 'A') {
+      this.audioAId = result.audioId;
+      this.audioARegisteredRef = bytes;
+      this.audioAComputedSha.set(result.sha256);
+    } else {
+      this.audioBId = result.audioId;
+      this.audioBRegisteredRef = bytes;
+      this.audioBComputedSha.set(result.sha256);
+    }
   }
 
-  private formatReleaseDate(isoDate: string): string {
-    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
-    if (!match) return isoDate;
-    const months = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
-    const year = match[1];
-    const monthIdx = Number(match[2]) - 1;
-    const day = Number(match[3]);
-    if (monthIdx < 0 || monthIdx > 11 || Number.isNaN(day)) return isoDate;
-    return `${day} ${months[monthIdx]} ${year}`;
-  }
-
-  private showToast(msg: string) {
+  private showToast(msg: string): void {
     this.copyNotification.set(msg);
-    setTimeout(() => {
-      this.copyNotification.set(null);
-    }, 3000);
+    setTimeout(() => this.copyNotification.set(null), 3000);
   }
 }
