@@ -157,7 +157,7 @@ async fn main() {
             "arkhe-broker-daemon exited with error"
         );
     }
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     if result.is_err() {
         std::process::exit(1);
     }
@@ -388,7 +388,7 @@ async fn run() -> Result<(), String> {
 
     loop {
         tokio::select! {
-            _ = arkhe_telemetry::shutdown_signal() => {
+            _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
                 supervisor.trigger_shutdown();
                 break;
@@ -473,6 +473,5 @@ async fn run() -> Result<(), String> {
             "arkhe-broker-daemon drain finished with warnings"
         );
     }
-
     Ok(())
 }

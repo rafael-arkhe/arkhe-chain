@@ -86,6 +86,11 @@ impl TelemetryGuard {
     }
 }
 
+/// Encerra o provedor OTLP drenando spans pendentes com timeout limitado.
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
 struct JsonFieldVisitor {
     fields: Map<String, Value>,
 }
@@ -513,8 +518,17 @@ pub mod http {
     }
 }
 
+/// Flush pending spans and shut down the OpenTelemetry tracer provider with a bounded timeout.
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
+#[cfg(feature = "axum")]
+pub mod http {
+    pub use crate::http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+}
+
 #[cfg(feature = "axum")]
 pub use http::{
-    instrument, instrument_layers, instrument_layers_with_service, instrument_with_service,
-    metrics_handle, render_metrics, trace_layer,
+    instrument, instrument_layers, instrument_with_service, metrics_handle, render_metrics,
 };

@@ -50,8 +50,15 @@ pub const BUNDLED_ICP_BRASIL_ROOT_PEMS: &[&str] = &[
     include_str!("../certs/ICP-Brasilv12.pem"),
 ];
 
-/// Combined PEM bundle of the official ITI ICP-Brasil AC-Raiz root CA certificates (`v5`, `v10`, `v11`, `v12`).
-pub const BUNDLED_ICP_BRASIL_ROOTS_PEM: &str = include_str!("../certs/icp-brasil-ac-raiz.pem");
+pub const BUNDLED_ICP_BRASIL_ROOTS_PEM: &str = concat!(
+    include_str!("../certs/ICP-Brasilv5.pem"),
+    "\n",
+    include_str!("../certs/ICP-Brasilv10.pem"),
+    "\n",
+    include_str!("../certs/ICP-Brasilv11.pem"),
+    "\n",
+    include_str!("../certs/ICP-Brasilv12.pem"),
+);
 
 const MAX_PEM_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -194,7 +201,6 @@ impl Default for TrustAnchorStore {
         Self::icp_brasil_default().expect("bundled official ITI ICP-Brasil AC-Raiz roots are valid")
     }
 }
-
 impl TrustAnchorStore {
     /// Creates an empty trust anchor store (intended for explicit programmatic pinning
     /// and deterministic tests). For production ICP-Brasil validation, prefer
@@ -308,15 +314,19 @@ impl TrustAnchorStore {
         Self::from_pem_file(path)
     }
 
-    /// Loads the bundled ITI ICP-Brasil AC-Raiz root CA certificates (`v5`, `v10`, `v11`, `v12`).
+    /// Loads the bundled official ITI ICP-Brasil AC-Raiz root CA certificates
+    /// (v5, v10, v11, and v12).
     pub fn bundled_icp_brasil() -> Result<Self, CertificateError> {
         let mut store = Self::empty();
         for pem in BUNDLED_ICP_BRASIL_ROOT_PEMS {
-            store.add_root_ca(pem.as_bytes())?;
+            let parsed = parse_pem_certificates(pem.as_bytes())?;
+            for cert in parsed {
+                store.add_root_ca(&cert.der)?;
+            }
         }
         if store.is_empty() {
             return Err(CertificateError::UntrustedChain(
-                "bundled ICP-Brasil root CA store is empty".into(),
+                "bundled ICP-Brasil root CA list contains no certificates".into(),
             ));
         }
         Ok(store)
@@ -473,6 +483,7 @@ pub fn verify_certificate_for_registration(
         );
     }
 
+    let revocation_good_until = earliest_good_until.ok_or(CertificateError::TrustNotChecked)?;
     Ok(Registration {
         certificate_sha256: cert_fp,
         public_key_sha256: pubkey_fp,
@@ -1194,6 +1205,11 @@ pub fn extract_ocsp_urls(cert: &Certificate) -> Result<Vec<String>, CertificateE
         }
     }
     Ok(urls)
+}
+
+/// Alias for [`extract_ocsp_urls`] kept for backward compatibility with callers and tests.
+pub fn extract_ocsp_responders(cert: &Certificate) -> Result<Vec<String>, CertificateError> {
+    extract_ocsp_urls(cert)
 }
 
 /// Constructs a DER-encoded RFC 6960 `OCSPRequest` for `(leaf, issuer)` using SHA-256 `CertID`.

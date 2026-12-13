@@ -173,7 +173,17 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
                 Esta verificação cumpre o contrato do verificador em conformidade com o script oficial de release <code class="text-cyan-400">arkhe_preflight_v{{ appVersion() }}.py</code>.
               </p>
             </div>
-            <div class="mt-6 flex justify-end">
+            <div class="mt-6 flex flex-wrap items-center justify-end gap-2">
+              @if (chk.id === 'I10vA' || chk.id === 'I10vB' || chk.id === 'I10c') {
+                <button
+                  type="button"
+                  data-testid="modal-download-cli-btn"
+                  (click)="downloadPythonScript.emit()"
+                  class="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer">
+                  <mat-icon class="text-sm text-amber-300" svgIcon="download"></mat-icon>
+                  <span>Baixar arkhe_preflight_v{{ appVersion() }}.py</span>
+                </button>
+              }
               <button
                 type="button"
                 (click)="closeCheck.emit()"
@@ -203,6 +213,7 @@ export class MatrixTabComponent {
   readonly matrixSearchQueryChange = output<string>();
   readonly openCheck = output<PreflightCheck>();
   readonly closeCheck = output<void>();
+  readonly downloadPythonScript = output<void>();
 
   onSearchInput(event: Event): void {
     const target = event.target as HTMLInputElement | null;

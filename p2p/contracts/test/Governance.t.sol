@@ -1,161 +1,262 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
-import "../Governance.sol";
+import {ArkheZkVerifier} from "../ArkheZkVerifier.sol";
+import {Governance} from "../Governance.sol";
+import {ZkTestHelper} from "./ZkTestHelper.sol";
 
-interface Vm {
-    function prank(address msgSender) external;
-    function warp(uint256 newTimestamp) external;
-    function expectRevert(bytes4 revertSelector) external;
+contract TargetMock {
+    uint256 public value;
+    address public allowedCaller;
+
+    constructor(address _allowedCaller) {
+        allowedCaller = _allowedCaller;
+    }
+
+    function setValue(uint256 newValue) external {
+        require(msg.sender == allowedCaller, "only governance");
+        value = newValue;
+    }
 }
 
-/**
- * @title GovernanceTest
- * @dev Foundry unit and fuzz tests verifying weighted validator membership,
- *      contract-enforced quorum threshold, and collision-free proposal IDs.
- */
-contract GovernanceTest {
-    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+contract GovernanceTest is ZkTestHelper {
+    ArkheZkVerifier internal verifier;
+    Governance internal governance;
 
-    Governance internal gov;
-    address internal v1 = address(0x1001);
-    address internal v2 = address(0x1002);
-    address internal v3 = address(0x1003);
-    address internal outsider = address(0xBAD);
+    bytes32 internal bftVKey;
+    bytes32 internal genesisValidatorSetHash = keccak256("openclaw-validator-set-epoch-1");
+    uint64 internal constant INITIAL_EPOCH = 1;
+    uint256 internal constant INITIAL_TOTAL_WEIGHT = 4; // 3f+1 with f=1, quorum > 2/3 => 3
+    uint256 internal constant TIMELOCK_DELAY = 2 hours;
 
     function setUp() public {
-        address[] memory validators = new address[](3);
-        validators[0] = v1;
-        validators[1] = v2;
-        validators[2] = v3;
-
-        uint256[] memory weights = new uint256[](3);
-        weights[0] = 30;
-        weights[1] = 40;
-        weights[2] = 30;
-
-        // Total weight = 100, quorum = 67
-        gov = new Governance(validators, weights, 67);
+        bftVKey = _vkey("openclaw-bft-quorum-v1");
+        verifier = new ArkheZkVerifier(address(this), _testVerifyingKey());
+        governance = new Governance(
+            verifier,
+            bftVKey,
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            INITIAL_TOTAL_WEIGHT,
+            TIMELOCK_DELAY
+        );
     }
 
-    function testWeightedVotingAndQuorumRatification() public {
-        vm.prank(v1);
-        bytes32 proposalId = gov.createProposal(keccak256("upgrade-v2"), "Upgrade protocol", 1 days);
-
-        vm.prank(v1);
-        gov.vote(proposalId, true); // 30 < 67
-
-        // Cannot finalize early before quorum or deadline
-        vm.prank(v1);
-        vm.expectRevert(Governance.CannotFinalizeYet.selector);
-        gov.finalizeProposal(proposalId);
-
-        vm.prank(v2);
-        gov.vote(proposalId, true); // 30 + 40 = 70 >= 67
-
-        vm.prank(v3);
-        gov.finalizeProposal(proposalId);
-
-        (,, uint256 votesFor, uint256 votesAgainst,, Governance.Status status, bool exists) =
-            gov.proposals(proposalId);
-        require(exists, "proposal should exist");
-        require(votesFor == 70, "votesFor should be 70");
-        require(votesAgainst == 0, "votesAgainst should be 0");
-        require(status == Governance.Status.Passed, "proposal should pass");
+    function _encodeBftPublicValues(
+        bytes32 valSetHash,
+        uint64 ep,
+        bytes32 proposalId,
+        uint64 round,
+        bool approve,
+        uint256 signedWeight,
+        uint256 totalWeight
+    ) internal view returns (bytes memory) {
+        return abi.encode(
+            Governance.BftQuorumPublicValues({
+                chainId: block.chainid,
+                governanceContract: address(governance),
+                validatorSetHash: valSetHash,
+                epoch: ep,
+                proposalId: proposalId,
+                round: round,
+                approve: approve,
+                signedWeight: signedWeight,
+                totalWeight: totalWeight,
+                certificateHash: keccak256(abi.encode(valSetHash, ep, proposalId, round, approve))
+            })
+        );
     }
 
-    function testProposalFailsBelowStoredQuorumThreshold() public {
-        vm.prank(v1);
-        bytes32 proposalId = gov.createProposal(keccak256("low-turnout"), "Low turnout", 1 days);
+    function testRatifyWithValidBftProofAndGasUnderLimit() public {
+        bytes32 proposalId = governance.createProposal(
+            keccak256("upgrade-model-policy"),
+            "Approve OpenCLAW policy update",
+            1 days
+        );
 
-        vm.prank(v1);
-        gov.vote(proposalId, true); // 30
+        bytes memory pv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            proposalId,
+            1,
+            true,
+            3, // 3/4 > 2/3
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory proof = _makeGroth16Proof(bftVKey, pv);
 
-        vm.prank(v3);
-        gov.vote(proposalId, true); // 30 + 30 = 60 < 67
+        uint256 gasBefore = gasleft();
+        governance.ratifyWithProof(proposalId, pv, proof);
+        uint256 gasUsed = gasBefore - gasleft();
 
-        vm.warp(block.timestamp + 1 days + 1);
-
-        vm.prank(v2);
-        gov.finalizeProposal(proposalId);
-
-        (,,,,, Governance.Status status,) = gov.proposals(proposalId);
-        require(status == Governance.Status.Rejected, "proposal below quorum must be rejected");
+        require(gasUsed < 350_000, "ratifyWithProof gas must stay under 350k");
+        (,,, Governance.Status status,,,,,,,,,) = governance.proposals(proposalId);
+        require(status == Governance.Status.Passed, "proposal must pass");
     }
 
-    function testSameBlockProposalIdsDoNotCollide() public {
-        bytes32 payloadHash = keccak256("same-block-proposal");
+    function testRejectsForgedProof() public {
+        bytes32 proposalId = governance.createProposal(
+            keccak256("forged-proposal"),
+            "Forged proof test",
+            1 days
+        );
 
-        vm.prank(v1);
-        bytes32 id1 = gov.createProposal(payloadHash, "First", 1 days);
+        bytes memory pv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            proposalId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        // Proof generated for wrong vkey
+        bytes memory forgedProof = _makeGroth16Proof(_vkey("wrong-vkey"), pv);
 
-        vm.prank(v1);
-        bytes32 id2 = gov.createProposal(payloadHash, "Second", 1 days);
-
-        require(id1 != id2, "same-block proposal IDs must not collide");
-
-        vm.prank(v1);
-        gov.vote(id1, true);
-
-        (,, uint256 votesFor1,,,,) = gov.proposals(id1);
-        (,, uint256 votesFor2,,,,) = gov.proposals(id2);
-        require(votesFor1 == 30 && votesFor2 == 0, "proposals must remain isolated");
+        vm.expectRevert(Governance.InvalidProof.selector);
+        governance.ratifyWithProof(proposalId, pv, forgedProof);
     }
 
-    function testDoubleVoteAndExpiredVoteRejected() public {
-        vm.prank(v1);
-        bytes32 proposalId = gov.createProposal(keccak256("double-vote"), "Test", 1 hours);
+    function testRejectsWrongValidatorSetHash() public {
+        bytes32 proposalId = governance.createProposal(
+            keccak256("wrong-valset"),
+            "Wrong validator set hash",
+            1 days
+        );
 
-        vm.prank(v1);
-        gov.vote(proposalId, true);
+        bytes memory pv = _encodeBftPublicValues(
+            keccak256("attacker-validator-set"),
+            INITIAL_EPOCH,
+            proposalId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory proof = _makeGroth16Proof(bftVKey, pv);
 
-        vm.prank(v1);
-        vm.expectRevert(Governance.AlreadyVoted.selector);
-        gov.vote(proposalId, true);
-
-        vm.warp(block.timestamp + 1 hours + 1);
-        vm.prank(v2);
-        vm.expectRevert(Governance.ProposalExpired.selector);
-        gov.vote(proposalId, true);
+        vm.expectRevert(Governance.ValidatorSetHashMismatch.selector);
+        governance.ratifyWithProof(proposalId, pv, proof);
     }
 
-    function testNonValidatorCannotCreateVoteOrFinalize() public {
-        vm.prank(outsider);
-        vm.expectRevert(Governance.NotValidator.selector);
-        gov.createProposal(keccak256("sybil"), "Sybil proposal", 1 days);
+    function testRejectsStaleEpoch() public {
+        bytes32 proposalId = governance.createProposal(
+            keccak256("stale-epoch"),
+            "Stale epoch test",
+            1 days
+        );
 
-        vm.prank(v1);
-        bytes32 proposalId = gov.createProposal(keccak256("valid"), "Valid", 1 days);
+        bytes memory pv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            0, // stale epoch != 1
+            proposalId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory proof = _makeGroth16Proof(bftVKey, pv);
 
-        vm.prank(outsider);
-        vm.expectRevert(Governance.NotValidator.selector);
-        gov.vote(proposalId, true);
-
-        vm.warp(block.timestamp + 2 days);
-        vm.prank(outsider);
-        vm.expectRevert(Governance.NotValidator.selector);
-        gov.finalizeProposal(proposalId);
+        vm.expectRevert(Governance.StaleOrInvalidEpoch.selector);
+        governance.ratifyWithProof(proposalId, pv, proof);
     }
 
-    function testFuzzNonValidatorCannotVoteOrFinalize(address caller) public {
-        if (gov.validatorWeight(caller) > 0) {
-            return;
-        }
+    function testRejectsBelowQuorumCertificate() public {
+        bytes32 proposalId = governance.createProposal(
+            keccak256("low-quorum"),
+            "Below 2/3 quorum test",
+            1 days
+        );
 
-        vm.prank(v1);
-        bytes32 proposalId = gov.createProposal(keccak256("fuzz-proposal"), "Fuzz", 1 days);
+        // 2 out of 4 is 50% (<= 2/3)
+        bytes memory pv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            proposalId,
+            1,
+            true,
+            2,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory proof = _makeGroth16Proof(bftVKey, pv);
 
-        vm.prank(caller);
-        vm.expectRevert(Governance.NotValidator.selector);
-        gov.createProposal(keccak256("sybil-fuzz"), "Sybil", 1 days);
+        vm.expectRevert(Governance.InsufficientBftQuorum.selector);
+        governance.ratifyWithProof(proposalId, pv, proof);
+    }
 
-        vm.prank(caller);
-        vm.expectRevert(Governance.NotValidator.selector);
-        gov.vote(proposalId, true);
+    function testEpochTransitionUpdatesValidatorSetAndBlocksStaleEpoch() public {
+        bytes32 nextValSet = keccak256("openclaw-validator-set-epoch-2");
+        bytes32 transitionId = governance.createEpochTransitionProposal(
+            nextValSet,
+            2,
+            7,
+            "Rotate committee to epoch 2",
+            1 days
+        );
 
-        vm.warp(block.timestamp + 2 days);
-        vm.prank(caller);
-        vm.expectRevert(Governance.NotValidator.selector);
-        gov.finalizeProposal(proposalId);
+        bytes memory pv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            transitionId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory proof = _makeGroth16Proof(bftVKey, pv);
+        governance.ratifyWithProof(transitionId, pv, proof);
+
+        require(governance.epoch() == 2, "epoch must advance to 2");
+        require(governance.validatorSetHash() == nextValSet, "validatorSetHash must update");
+        require(governance.totalValidatorWeight() == 7, "totalValidatorWeight must update");
+
+        // Subsequent proposal cannot be ratified with old epoch 1
+        bytes32 nextProp = governance.createProposal(keccak256("post-rotation"), "Epoch 2 prop", 1 days);
+        bytes memory stalePv = _encodeBftPublicValues(
+            nextValSet,
+            1,
+            nextProp,
+            1,
+            true,
+            5,
+            7
+        );
+        bytes memory staleProof = _makeGroth16Proof(bftVKey, stalePv);
+        vm.expectRevert(Governance.StaleOrInvalidEpoch.selector);
+        governance.ratifyWithProof(nextProp, stalePv, staleProof);
+    }
+
+    function testTimelockedActionProposalExecution() public {
+        TargetMock target = new TargetMock(address(governance));
+        bytes memory callData = abi.encodeCall(TargetMock.setValue, (777));
+
+        bytes32 actionId = governance.createActionProposal(
+            keccak256("set-value-777"),
+            "Set target value to 777",
+            1 days,
+            address(target),
+            callData
+        );
+
+        bytes memory pv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            actionId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory proof = _makeGroth16Proof(bftVKey, pv);
+        governance.ratifyWithProof(actionId, pv, proof);
+
+        // Must revert before timelock elapses
+        vm.expectRevert(Governance.TimelockNotElapsed.selector);
+        governance.executeProposal(actionId);
+
+        // Advance past timelock delay and execute
+        vm.warp(block.timestamp + TIMELOCK_DELAY);
+        governance.executeProposal(actionId);
+        require(target.value() == 777, "timelocked action must execute");
     }
 }

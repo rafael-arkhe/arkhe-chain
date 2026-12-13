@@ -82,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         input_digest: input.digest(),
         output_digest: output.digest(),
         evidence_refs: vec![],
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: Some(
             "finite arithmetic only; no factual cost or payment guarantee".into(),
         ),
@@ -139,9 +139,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         proof,
     };
     let gate = ContainmentGate::new(BudgetPolicy(spec));
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker)?;
     let authorization = match gate
-        .authorize_admitted_with_metrics(&intent, &worker, &binding, &store, &agi_metrics)
+        .authorize_admitted_with_attestation(&intent, &worker, &binding, &store, &attestation)
         .await
     {
         AuthorizationDecision::Allow { authorization_ref } => authorization_ref,

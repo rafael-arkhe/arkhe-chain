@@ -150,11 +150,12 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 '[package]\nname = "arkhe-rfc0002-attestation"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
-            errors = guard.validate_repository(
-                root, "rafael-arkhe/arkhe-chain", self.registry_path
-            )
+            errors = guard.validate_repository(root, "rafael-arkhe/arkhe-chain", self.registry_path)
             self.assertTrue(
-                any("arkhe-rfc0002-attestation" in e and "rafael-arkhe/quadratic-agi" in e for e in errors),
+                any(
+                    "arkhe-rfc0002-attestation" in e and "rafael-arkhe/quadratic-agi" in e
+                    for e in errors
+                ),
                 errors,
             )
 
@@ -193,9 +194,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     '[package]\nname = "arkhe-new-dup"\nversion = "0.1.0"\n',
                     encoding="utf-8",
                 )
-            errors = guard.validate_repository(
-                root, "rafael-arkhe/arkhe-chain", self.registry_path
-            )
+            errors = guard.validate_repository(root, "rafael-arkhe/arkhe-chain", self.registry_path)
             self.assertTrue(
                 any("Crate duplicado intra-repositório 'arkhe-new-dup'" in e for e in errors),
                 errors,
@@ -247,13 +246,17 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             )
             (root / "architecture-registry.toml").write_text("# local copy\n", encoding="utf-8")
             (root / "scripts").mkdir(parents=True)
-            (root / "scripts/check_architecture_registry.py").write_text("# local copy\n", encoding="utf-8")
+            (root / "scripts/check_architecture_registry.py").write_text(
+                "# local copy\n", encoding="utf-8"
+            )
 
             errors = guard.validate_repository(
                 root, "rafael-arkhe/arkhe-solana", self.registry_path
             )
             self.assertTrue(any("architecture-registry.toml" in e for e in errors), errors)
-            self.assertTrue(any("scripts/check_architecture_registry.py" in e for e in errors), errors)
+            self.assertTrue(
+                any("scripts/check_architecture_registry.py" in e for e in errors), errors
+            )
 
     def test_rejects_stale_arkhe_core_pin_in_quadratic_agi(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -266,7 +269,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             (root / "packages/arkhe-attestation").mkdir(parents=True)
             (root / "packages/arkhe-attestation/Cargo.toml").write_text(
                 '[package]\nname = "arkhe-attestation-native"\nversion = "0.1.0"\n\n'
-                '[dependencies]\n'
+                "[dependencies]\n"
                 'arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", '
                 'rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b" }\n',
                 encoding="utf-8",
@@ -305,9 +308,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 "\turl = https://github.com/rafael-arkhe/arkhe-os.git\n",
                 encoding="utf-8",
             )
-            self.assertTrue(
-                guard.is_canonical_git_submodule(root, "os", "rafael-arkhe/arkhe-os")
-            )
+            self.assertTrue(guard.is_canonical_git_submodule(root, "os", "rafael-arkhe/arkhe-os"))
             self.assertFalse(
                 guard.is_canonical_git_submodule(root, "os", "rafael-arkhe/other-repo")
             )

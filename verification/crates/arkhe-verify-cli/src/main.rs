@@ -108,6 +108,55 @@ enum Command {
         #[arg(long, default_value_t = false)]
         allow_unsigned_sbom: bool,
     },
+    /// Sign an SPDX-2.3 SBOM and artifact binding with an Ed25519 SBOM issuer key.
+    SignSbom {
+        #[arg(long)]
+        spdx: String,
+        #[arg(long)]
+        artifact: String,
+        #[arg(long)]
+        key_id: String,
+        /// Environment variable containing the 32-byte hex-encoded Ed25519 signing seed.
+        #[arg(long)]
+        signing_key_env: Option<String>,
+        /// File path containing the 32-byte hex-encoded Ed25519 signing seed.
+        #[arg(long)]
+        signing_key_file: Option<String>,
+        /// Output path for the SbomIssuerSignature JSON array (writes to stdout if omitted).
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Sign the adopted SPDX-2.3 license obligation policy into a governance SignedPolicyBundle.
+    SignLicensePolicy {
+        #[arg(long)]
+        key_id: String,
+        #[arg(long, default_value = "arkhe-governance")]
+        issuer: String,
+        #[arg(long)]
+        sbom_issuer_key_id: String,
+        #[arg(long)]
+        sbom_issuer_pubkey_hex: String,
+        #[arg(long, default_value_t = 1)]
+        version: u64,
+        #[arg(long, default_value_t = 1)]
+        min_version: u64,
+        #[arg(long)]
+        issued_at: i64,
+        #[arg(long)]
+        expires_at: i64,
+        /// Environment variable containing the 32-byte hex-encoded Ed25519 governance signing seed.
+        #[arg(long)]
+        signing_key_env: Option<String>,
+        /// File path containing the 32-byte hex-encoded Ed25519 governance signing seed.
+        #[arg(long)]
+        signing_key_file: Option<String>,
+        /// Output path for the SignedPolicyBundle JSON file.
+        #[arg(long)]
+        out_bundle: String,
+        /// Optional output path for the public TrustStore JSON file.
+        #[arg(long)]
+        out_trust_store: Option<String>,
+    },
     /// Manage the offline entitlement for paid kits.
     License {
         #[command(subcommand)]
@@ -307,6 +356,52 @@ fn main() -> anyhow::Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&verdict)?);
         }
+        Command::SignSbom {
+            spdx,
+            artifact,
+            key_id,
+            signing_key_env,
+            signing_key_file,
+            out,
+        } => {
+            run_sign_sbom(
+                &spdx,
+                &artifact,
+                &key_id,
+                signing_key_env.as_deref(),
+                signing_key_file.as_deref(),
+                out.as_deref(),
+            )?;
+        }
+        Command::SignLicensePolicy {
+            key_id,
+            issuer,
+            sbom_issuer_key_id,
+            sbom_issuer_pubkey_hex,
+            version,
+            min_version,
+            issued_at,
+            expires_at,
+            signing_key_env,
+            signing_key_file,
+            out_bundle,
+            out_trust_store,
+        } => {
+            run_sign_license_policy(
+                &key_id,
+                &issuer,
+                &sbom_issuer_key_id,
+                &sbom_issuer_pubkey_hex,
+                version,
+                min_version,
+                issued_at,
+                expires_at,
+                signing_key_env.as_deref(),
+                signing_key_file.as_deref(),
+                &out_bundle,
+                out_trust_store.as_deref(),
+            )?;
+        }
         Command::License { command } => license(command)?,
     }
     Ok(())
@@ -432,6 +527,50 @@ fn bounded_release_read(path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
         .read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() <= limit, "release input exceeds limit");
     Ok(bytes)
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustStoreFile {
+    version: u16,
+    anchors: Vec<TrustStoreAnchorEntry>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustStoreAnchorEntry {
+    key_id: String,
+    public_key_hex: String,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn load_trust_store_file(
+    path: &str,
+) -> anyhow::Result<arkhe_governance::policy_bundle::TrustStore> {
+    let raw = bounded_release_read(path, 65_536)?;
+    let raw_str =
+        std::str::from_utf8(&raw).with_context(|| format!("trust store {path} is not UTF-8"))?;
+    if let Ok(store) = arkhe_governance::license_policy::load_trust_store_from_json(raw_str) {
+        return Ok(store);
+    }
+    let parsed: TrustStoreFile =
+        serde_json::from_slice(&raw).with_context(|| format!("parse trust store {path}"))?;
+    anyhow::ensure!(
+        parsed.version == 1,
+        "unsupported trust store version: {}",
+        parsed.version
+    );
+    let mut store = arkhe_governance::policy_bundle::TrustStore::new();
+    for entry in parsed.anchors {
+        let key_bytes: [u8; 32] = hex::decode(entry.public_key_hex.trim())
+            .with_context(|| format!("decode public_key_hex for {}", entry.key_id))?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("public key for {} must be 32 bytes", entry.key_id))?;
+        store
+            .insert(entry.key_id.clone(), key_bytes)
+            .map_err(|err| anyhow::anyhow!("invalid trust anchor {}: {err:?}", entry.key_id))?;
+    }
+    Ok(store)
 }
 
 #[cfg(test)]
@@ -598,6 +737,7 @@ fn verify_sbom_sigstore_oidc(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_verify_spdx(
     policy_bundle_path: &str,
     trust_store_path: &str,

@@ -18,6 +18,7 @@ Uso:
   python mask_diagnostic_v2.py traces/ --out r.json [--split level|episode] [--folds 5]
   python mask_diagnostic_v2.py --selftest
 """
+
 import argparse
 import hashlib
 import json
@@ -30,9 +31,15 @@ from typing import NamedTuple
 import numpy as np
 
 MASKS = ("none", "border2", "border4", "variance")
-TRAIN_METRICS = ("distinct_pre_states_train", "pairs_ge2_obs", "obs_ge2_fraction",
-                 "conflict_count", "conflicts_raw_only", "conflicts_fusion_only",
-                 "conflicts_mixed")
+TRAIN_METRICS = (
+    "distinct_pre_states_train",
+    "pairs_ge2_obs",
+    "obs_ge2_fraction",
+    "conflict_count",
+    "conflicts_raw_only",
+    "conflicts_fusion_only",
+    "conflicts_mixed",
+)
 
 
 class Tr(NamedTuple):
@@ -88,8 +95,10 @@ def split_units(units, by, frac):
         raise ValueError("são necessários >= 2 grupos para separar treino e teste")
     n = max(1, min(len(ids) - 1, int(round(len(ids) * frac))))
     tr_ids = set(ids[:n])
-    return ([t for t in units if gkey(t, by) in tr_ids],
-            [t for t in units if gkey(t, by) not in tr_ids])
+    return (
+        [t for t in units if gkey(t, by) in tr_ids],
+        [t for t in units if gkey(t, by) not in tr_ids],
+    )
 
 
 def make_masks(train, var_thr):
@@ -98,7 +107,7 @@ def make_masks(train, var_thr):
     keep["border4"][[0, 1, 2, 3, 60, 61, 62, 63], :] = False
     ch = np.zeros((64, 64))
     for t in train:
-        ch += (t.f != t.nf)
+        ch += t.f != t.nf
     keep["variance"] = (ch / len(train)) < var_thr  # aprendida só no treino
     return keep
 
@@ -181,11 +190,14 @@ def bootstrap(tallies, B=1000, seed=0):
         c, e = stat([gs[rng.randrange(len(gs))] for _ in gs])
         cs.append(c)
         es.append(e)
-    return {"n_groups": len(gs),
-            "n": sum(g[0] for g in gs), "covered": sum(g[1] for g in gs),
-            "correct": sum(g[2] for g in gs),
-            "lookup_coverage": {"point": cov, "lo": q(cs, .025), "hi": q(cs, .975)},
-            "holdout_error_core": {"point": err, "lo": q(es, .025), "hi": q(es, .975)}}
+    return {
+        "n_groups": len(gs),
+        "n": sum(g[0] for g in gs),
+        "covered": sum(g[1] for g in gs),
+        "correct": sum(g[2] for g in gs),
+        "lookup_coverage": {"point": cov, "lo": q(cs, 0.025), "hi": q(cs, 0.975)},
+        "holdout_error_core": {"point": err, "lo": q(es, 0.025), "hi": q(es, 0.975)},
+    }
 
 
 def run_single(units, by, frac, var_thr, boot):
@@ -193,9 +205,15 @@ def run_single(units, by, frac, var_thr, boot):
     res, tally, core_cells = diagnose(train, test, by, var_thr)
     for m in res:
         res[m]["test"] = bootstrap(tally[m], boot)
-    return {"mode": "single_split", "split": by, "train_transitions": len(train),
-            "test_transitions": len(test), "core_cells": core_cells,
-            "var_thr": var_thr, "masks": res}
+    return {
+        "mode": "single_split",
+        "split": by,
+        "train_transitions": len(train),
+        "test_transitions": len(test),
+        "core_cells": core_cells,
+        "var_thr": var_thr,
+        "masks": res,
+    }
 
 
 def run_kfold(units, by, folds, var_thr, boot, seed=0):
@@ -220,13 +238,21 @@ def run_kfold(units, by, folds, var_thr, boot, seed=0):
         summ[m] = {}
         for k in TRAIN_METRICS:
             v = [r[m][k] for r in per_fold if r[m][k] is not None]
-            summ[m][k] = ({"min": min(v), "mean": sum(v) / len(v), "max": max(v),
-                           "n_folds": len(v)} if v else {"n_folds": 0})
+            summ[m][k] = (
+                {"min": min(v), "mean": sum(v) / len(v), "max": max(v), "n_folds": len(v)}
+                if v
+                else {"n_folds": 0}
+            )
         summ[m]["test"] = bootstrap(pooled[m], boot)
-    return {"mode": "kfold", "split": by, "folds_requested": folds,
-            "folds_used": len(per_fold), "var_thr": var_thr,
-            "note": "train-side: min/média/max descritivos; teste: bootstrap por grupo",
-            "masks": summ}
+    return {
+        "mode": "kfold",
+        "split": by,
+        "folds_requested": folds,
+        "folds_used": len(per_fold),
+        "var_thr": var_thr,
+        "note": "train-side: min/média/max descritivos; teste: bootstrap por grupo",
+        "masks": summ,
+    }
 
 
 def fmt(x, nd=3):
@@ -239,15 +265,21 @@ def ci(d):
 
 def show(game, rep):
     print(f"== {game} ({rep['mode']}, split={rep['split']})")
-    print(f"{'mask':9} {'pre_st':>7} {'ge2':>6} {'conf':>6} {'raw':>5} {'fus':>5} {'mix':>5}  cov[IC95]  err_core[IC95]")
+    print(
+        f"{'mask':9} {'pre_st':>7} {'ge2':>6} {'conf':>6} {'raw':>5} {'fus':>5} {'mix':>5}  cov[IC95]  err_core[IC95]"
+    )
     for n, m in rep["masks"].items():
+
         def g(k):
             v = m[k]
             return v.get("mean") if isinstance(v, dict) else v
-        print(f"{n:9} {fmt(g('distinct_pre_states_train'),1):>7} {fmt(g('pairs_ge2_obs'),1):>6} "
-              f"{fmt(g('conflict_count'),1):>6} {fmt(g('conflicts_raw_only'),1):>5} "
-              f"{fmt(g('conflicts_fusion_only'),1):>5} {fmt(g('conflicts_mixed'),1):>5}  "
-              f"{ci(m['test']['lookup_coverage'])}  {ci(m['test']['holdout_error_core'])}")
+
+        print(
+            f"{n:9} {fmt(g('distinct_pre_states_train'), 1):>7} {fmt(g('pairs_ge2_obs'), 1):>6} "
+            f"{fmt(g('conflict_count'), 1):>6} {fmt(g('conflicts_raw_only'), 1):>5} "
+            f"{fmt(g('conflicts_fusion_only'), 1):>5} {fmt(g('conflicts_mixed'), 1):>5}  "
+            f"{ci(m['test']['lookup_coverage'])}  {ci(m['test']['holdout_error_core'])}"
+        )
 
 
 def synth_rows(game, flag_game):
@@ -267,8 +299,16 @@ def synth_rows(game, flag_game):
                 else:
                     fr[1, t % 64] = 9
                 act = int(rng.integers(0, 2))
-                rows.append({"game": game, "episode": ep, "level": lv, "t": t,
-                             "action": act, "frame": fr.tolist()})
+                rows.append(
+                    {
+                        "game": game,
+                        "episode": ep,
+                        "level": lv,
+                        "t": t,
+                        "action": act,
+                        "frame": fr.tolist(),
+                    }
+                )
                 d = 1 if act else -1
                 pos = min(44, max(20, pos + (-d if (flag_game and flag) else d)))
     return rows
@@ -286,13 +326,21 @@ def selftest():
     data = load(p)
     A = run_single(data["hud_indep"], "level", 0.5, 0.5, 200)["masks"]
     B = run_single(data["flag_row0"], "level", 0.5, 0.5, 200)["masks"]
-    d = lambda M, m: M[m]["distinct_pre_states_train"]
+
+    def d(M, m):
+        return M[m]["distinct_pre_states_train"]
+
     assert d(A, "none") > d(A, "border2"), "border2 deve reduzir estados (HUD na linha 1)"
     assert d(A, "border2") == d(A, "border4")
     assert d(A, "variance") == d(A, "none"), "variance por taxa de célula não remove HUD móvel"
     assert A["none"]["conflict_count"] == 0 and A["border2"]["conflict_count"] == 0
-    cv = lambda M, m: M[m]["test"]["lookup_coverage"]["point"]
-    er = lambda M, m: M[m]["test"]["holdout_error_core"]["point"]
+
+    def cv(M, m):
+        return M[m]["test"]["lookup_coverage"]["point"]
+
+    def er(M, m):
+        return M[m]["test"]["holdout_error_core"]["point"]
+
     assert cv(A, "border2") > cv(A, "none"), "máscara deve aumentar cobertura"
     assert er(A, "border2") == 0
     assert B["none"]["conflict_count"] == 0
@@ -324,9 +372,11 @@ def main():
         ap.error("indique traces ou --selftest")
     report = {}
     for game, units in load(a.traces).items():
-        report[game] = (run_kfold(units, a.split, a.folds, a.var_thr, a.boot)
-                        if a.folds >= 2 else
-                        run_single(units, a.split, a.train_frac, a.var_thr, a.boot))
+        report[game] = (
+            run_kfold(units, a.split, a.folds, a.var_thr, a.boot)
+            if a.folds >= 2
+            else run_single(units, a.split, a.train_frac, a.var_thr, a.boot)
+        )
         show(game, report[game])
     a.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
