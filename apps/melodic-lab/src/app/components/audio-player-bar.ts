@@ -1,4 +1,12 @@
-import { ChangeDetectionStrategy, Component, ElementRef, inject, signal, effect, viewChild } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  ElementRef,
+  effect,
+  inject,
+  signal,
+  viewChild,
+} from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { ArkheLiveAnnouncerService } from '@arkhe/preflight-a11y';
 import { AudioSynthService } from '../services/audio-synth.service';
@@ -189,6 +197,7 @@ export class AudioPlayerBar {
   readonly stopButton = viewChild<ElementRef<HTMLButtonElement>>('stopButton');
 
   private lastPlayTrigger: 'A' | 'B' | 'both' | 'transposed' = 'A';
+  private wasPlaying = false;
   private readonly pendingFocusTarget = signal<'stop' | 'play' | null>(null);
 
   constructor() {
@@ -205,14 +214,24 @@ export class AudioPlayerBar {
       const stopBtn = this.stopButton();
       const playing = this.audio.isPlaying();
 
-      if (target === 'stop' && stopBtn) {
-        stopBtn.nativeElement.focus();
+      if (playing) {
+        this.wasPlaying = true;
+        if (target === 'stop' && stopBtn) {
+          stopBtn.nativeElement.focus();
+          this.pendingFocusTarget.set(null);
+        }
+      } else if (target === 'play' || this.wasPlaying) {
+        const endedNaturally = this.wasPlaying && target !== 'play';
+        this.wasPlaying = false;
         this.pendingFocusTarget.set(null);
-      } else if (target === 'play' && !playing) {
+        if (endedNaturally) {
+          this.announcer.announce('Reprodução interrompida.', 'polite');
+        }
         const playBtn = this.getLastPlayButton()?.nativeElement;
-        this.pendingFocusTarget.set(null);
         queueMicrotask(() => {
-          playBtn?.focus();
+          if (playBtn?.isConnected && !playBtn.disabled) {
+            playBtn.focus();
+          }
         });
       }
     });

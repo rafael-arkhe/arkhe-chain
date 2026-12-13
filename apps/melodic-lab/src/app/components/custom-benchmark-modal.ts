@@ -47,6 +47,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
             [value]="notesInputA()"
             (valueChange)="notesInputA.set($event)"
             placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
+            accent="amber"
           />
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <app-accessible-text-input
@@ -57,6 +58,8 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
               [value]="titleA()"
               (valueChange)="titleA.set($event)"
               placeholder="Título A"
+              accent="amber"
+              [compact]="true"
             />
             <app-accessible-text-input
               controlId="custom-artist-a"
@@ -66,6 +69,8 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
               [value]="artistA()"
               (valueChange)="artistA.set($event)"
               placeholder="Artista A"
+              accent="amber"
+              [compact]="true"
             />
           </div>
         </div>
@@ -79,6 +84,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
             [value]="notesInputB()"
             (valueChange)="notesInputB.set($event)"
             placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
+            accent="rose"
           />
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <app-accessible-text-input
@@ -89,6 +95,8 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
               [value]="titleB()"
               (valueChange)="titleB.set($event)"
               placeholder="Título B"
+              accent="rose"
+              [compact]="true"
             />
             <app-accessible-text-input
               controlId="custom-artist-b"
@@ -98,6 +106,8 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
               [value]="artistB()"
               (valueChange)="artistB.set($event)"
               placeholder="Artista B"
+              accent="rose"
+              [compact]="true"
             />
           </div>
         </div>

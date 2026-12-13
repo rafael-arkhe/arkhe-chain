@@ -77,8 +77,8 @@ interface KeyFunctionChip {
             [attr.aria-pressed]="activeFunction() === fn.name ? 'true' : 'false'"
             [attr.aria-label]="'Ir para a função ' + fn.name + ' no script'"
             (click)="jumpToFunction(fn.name)"
-            class="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed shrink-0 transition"
-            [class]="fn.colorClass + (activeFunction() === fn.name ? ' ring-1 ring-amber-400' : '')"
+            class="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700/80 shrink-0 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            [class]="fn.colorClass + (activeFunction() === fn.name ? ' ring-1 ring-amber-400/70 bg-slate-800' : '')"
           >{{ fn.name }}()</button>
         }
       </div>

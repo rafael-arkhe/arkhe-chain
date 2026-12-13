@@ -41,6 +41,8 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
           [value]="searchQuery()"
           (valueChange)="searchQuery.set($event)"
           (enterPressed)="openCustomSearch()"
+          accent="rose"
+          extraClass="font-mono"
           [placeholder]="'Buscar faixa ou artista no YouTube Music (ex.: ' + targetA().artist + ' ' + targetA().title + ' vs ' + targetB().artist + ' ' + targetB().title + ')...'"
         />
 

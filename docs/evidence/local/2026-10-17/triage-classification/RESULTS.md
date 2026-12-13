@@ -1,10 +1,10 @@
-# Execution results
+# Resultados de execução
 
-Local execution only; no remote CI, protocol freeze or production attestation
+Execução local apenas; sem CI remoto, congelamento de protocolo ou atestação de produção
 
-Latest attempt per gate; earlier failures remain in results.json.
+Última tentativa por portão; falhas anteriores permanecem em `results.json`.
 
-| Gate | Result | Exit | Log |
+| Portão | Resultado | Saída | Log |
 |---|---|---|---|
 | classification-and-regressions | PASS | 0 | [01-classification-and-regressions.log](01-classification-and-regressions.log) |
 | format | PASS | 0 | [02-format.log](02-format.log) |

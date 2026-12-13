@@ -1,10 +1,10 @@
-# Execution results
+# Resultados de execução
 
-Local execution only; no remote CI, protocol freeze or production attestation
+Execução local apenas; sem CI remoto, congelamento de protocolo ou atestação de produção
 
-Latest attempt per gate; earlier failures remain in results.json.
+Última tentativa por portão; falhas anteriores permanecem em `results.json`.
 
-| Gate | Result | Exit | Log |
+| Portão | Resultado | Saída | Log |
 |---|---|---|---|
 | signed-admission-mcp-and-reconciliation | PASS | 0 | [03-signed-admission-mcp-and-reconciliation.log](03-signed-admission-mcp-and-reconciliation.log) |
 | postgres-security | PASS | 0 | [05-postgres-security.log](05-postgres-security.log) |

@@ -23,7 +23,7 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
     <header class="melodic-sticky-header border-b border-slate-800 bg-slate-950/80 backdrop-blur-md z-40">
       <div class="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 min-h-16 py-2 flex flex-wrap items-center justify-between gap-2">
         <!-- Logo and Title -->
-        <div class="flex items-center space-x-3 min-w-0">
+        <div class="flex items-center space-x-3 min-w-0 max-w-full">
           <div class="h-10 w-10 shrink-0 rounded-xl bg-gradient-to-br from-amber-500 via-orange-600 to-rose-600 flex items-center justify-center shadow-lg shadow-amber-500/20 text-white">
             <mat-icon class="text-2xl" svgIcon="graphic_eq"></mat-icon>
           </div>
@@ -54,10 +54,12 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
         </div>
 
         <!-- Case Quick Selector & Tabs -->
-        <div class="flex flex-wrap items-center gap-2 max-w-full">
+        <div class="flex flex-wrap items-center gap-2 max-w-full min-w-0">
           <!-- Preset Dropdown -->
           <app-accessible-select
-            class="max-w-full min-w-0"
+            class="min-w-0 max-w-full"
+            wrapperClass="min-w-0 max-w-full"
+            extraClass="max-w-full"
             controlId="header-preset-select"
             label="Selecionar caso de referência"
             [labelSrOnly]="true"

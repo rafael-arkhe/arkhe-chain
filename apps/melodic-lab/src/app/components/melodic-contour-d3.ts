@@ -560,7 +560,6 @@ export class MelodicContourD3 {
       .attr('stroke', (d) => (d % 4 === 0 ? 'rgba(148, 163, 184, 0.25)' : 'rgba(51, 65, 85, 0.3)'))
       .attr('stroke-dasharray', '2 3');
 
-    // Axes
     // Y-Axis
     const yAxis = d3
       .axisLeft(yScale)

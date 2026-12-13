@@ -64,5 +64,16 @@ describe('CockpitTabComponent', () => {
     expect(audioBtn).toBeTruthy();
     audioBtn!.click();
     expect(openAudioSpy).toHaveBeenCalledTimes(1);
+
+    const activeScenarioBtn = buttons.find(b => b.textContent?.includes(scenarios[0].name));
+    expect(activeScenarioBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(scenarioBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    const restoreA = el.querySelector('button[aria-label="Restaurar áudio original do Alvo A"]');
+    const restoreB = el.querySelector('button[aria-label="Restaurar áudio original do Alvo B"]');
+    expect(restoreA?.querySelector('mat-icon')?.getAttribute('aria-hidden')).toBe('true');
+    expect(restoreB?.querySelector('mat-icon')?.getAttribute('aria-hidden')).toBe('true');
+
+    expect(el.querySelectorAll('[role="status"][aria-live="polite"]').length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -1,225 +1,224 @@
 # arkhe-bugbounty
 
-Status: IMPLEMENTATION CANDIDATE — NOT FROZEN.
+Status: CANDIDATO A IMPLEMENTAÇÃO — NÃO CONGELADO.
 
-## Review-aware execution
+## Execução sensível à revisão
 
-`execute_triage_reviewed` adds the separate ReviewRouter and local prioritized
-review queue. Critical/High always require review; unknown signals are conservative.
-Use ReviewProtectedPolicy to prohibit the legacy unrouted entry point. AUTO_ACCEPT
-never bypasses admitted analysis or governance, and the default review policy
-enables no automatic execution. Human approval requires independently admitted
-attestation from an approved verification worker; no production human keys or
-approvals are provided. See [review routing, activation and limits](../../docs/security/REVIEW-ROUTER-2026-10-18.md).
+`execute_triage_reviewed` adiciona o `ReviewRouter` separado e uma fila local priorizada
+de revisão. Crítico/Alto sempre exigem revisão; sinais desconhecidos são conservadores.
+Use `ReviewProtectedPolicy` para proibir o ponto de entrada legado sem roteamento. `AUTO_ACCEPT`
+nunca contorna análise admitida ou governança, e a política padrão de revisão não
+habilita execução automática. Aprovação humana exige atestação admitida de forma independente
+por um worker de verificação aprovado; nenhuma chave humana de produção ou
+aprovação é fornecida. Veja [roteamento de revisão, ativação e limites](../../docs/security/REVIEW-ROUTER-2026-10-18.md).
 
-`TriageExecutor` performs read → scope check → analyze → admit → propose → authorize → execute
-→ record. Reports and analyzer output remain untrusted until verified admission.
+`TriageExecutor` executa leitura → verificação de escopo → análise → admissão → proposta → autorização → execução
+→ registro. Relatórios e saídas do analisador permanecem não confiáveis até admissão verificada.
 
-## Identity and conflict detection
+## Identidade e detecção de conflitos
 
-`RequestIdentity` is supplied once by the caller. `operation_id()` now uses
-AKG-CBOR-v1 with domain `AKG:OPERATION:v2\0`, binding type, stable target and caller
-nonce. **Parameters are excluded** and stored as `parameters_digest` separately.
-The exact identity is BLAKE3(`AKG:OPERATION:v2\0` ||
-AKG-CBOR-v1({intent_type, target, request_identity})). `parameters_digest` is not
-inside this map. Existing regression tests
+`RequestIdentity` é fornecida uma única vez pelo chamador. `operation_id()` agora usa
+`AKG-CBOR-v1` com domínio `AKG:OPERATION:v2\0`, vinculando tipo, alvo estável e nonce
+do chamador. **Parâmetros são excluídos** e armazenados separadamente como `parameters_digest`.
+A identidade exata é `BLAKE3("AKG:OPERATION:v2\0" || AKG-CBOR-v1({intent_type, target, request_identity}))`.
+`parameters_digest` não está dentro desse mapa. Os testes de regressão existentes
 `operation_id_excludes_parameters_and_timestamp_but_binds_request`,
-`same_request_different_parameters_conflicts_without_second_write` and
-`pending_request_different_parameters_conflicts` cover this distinction; the
-PostgreSQL suite also checks the mismatch across two executors.
-The v2 domain prevents confusion with the earlier candidate ID algorithm.
-Same identity and parameters replays the result. Same identity and changed
-parameters returns `Error::ParameterMismatch` (HTTP adapters should map to 409).
-A new intended action needs a new caller nonce.
+`same_request_different_parameters_conflicts_without_second_write` e
+`pending_request_different_parameters_conflicts` cobrem essa distinção; a
+suíte PostgreSQL também verifica a divergência entre dois executores.
+O domínio v2 evita confusão com o algoritmo anterior candidato de ID.
+Mesma identidade e mesmos parâmetros repetem o resultado. Mesma identidade e parâmetros
+alterados retornam `Error::ParameterMismatch` (adaptadores HTTP devem mapear para 409).
+Uma nova ação pretendida precisa de um novo nonce do chamador.
 
-A HackenProof target is the stable report identifier digest. The report's mutable
-content digest is `ContextKind::SourceReport`. Consequently a triage changing
-report severity cannot silently create another operation during a retry.
-The gate binds admitted analysis input to the source snapshot and output to the
-parameters digest; it requires one explicit analysis and source reference.
+Um alvo HackenProof é o digest estável do identificador do relatório. O digest de conteúdo
+mutável do relatório é `ContextKind::SourceReport`. Consequentemente, uma triagem que altera
+a severidade do relatório não pode criar silenciosamente outra operação durante uma retentativa.
+O gate vincula a entrada da análise admitida ao snapshot de origem e a saída ao
+digest de parâmetros; exige uma referência explícita de análise e uma de origem.
 
-## Governance and evidence
+## Governança e evidências
 
-Severity evidence now has an explicit domain-aware contract: WebMobile may combine
-a reviewed table row and a CVSS 3.1 Base vector under trusted policy; the other
-domains use a table or justified CVSS fallback. `validate_triage` checks consistency
-without inference or external writes. The optional classified Ollama profile binds
-classification and policy digests before attestation; legacy analysis is explicitly
-unverified for this purpose. The opt-in `VerifiedTriagePolicy` now requires typed classification/policy bindings
-in the kernel gate, backed by an Ed25519 quorum and an independently pinned registry.
-Unsigned local candidates are not activated automatically. See [classification contract and limits](../../docs/security/TRIAGE-CLASSIFICATION.md).
+Evidências de severidade agora possuem um contrato explícito sensível ao domínio: WebMobile pode combinar
+uma linha revisada da tabela e um vetor CVSS 3.1 Base sob política confiável; os demais
+domínios usam tabela ou fallback CVSS justificado. `validate_triage` verifica consistência
+sem inferência nem escritas externas. O perfil opcional classificado Ollama vincula
+digests de classificação e política antes da atestação; a análise legada é explicitamente
+não verificada para esse fim. A `VerifiedTriagePolicy` opt-in agora exige vínculos tipados de classificação/política
+no gate do kernel, apoiados por um quórum Ed25519 e um registro fixado de forma independente.
+Candidatos locais não assinados não são ativados automaticamente. Veja [contrato de classificação e limites](../../docs/security/TRIAGE-CLASSIFICATION.md).
 
-Governance supplies allowed modules and cognitive operations; missing evidence,
-policy, mismatched proposal bindings and unapproved modules fail closed.
-`PgKernel<V>` persists canonical WER and envelope atomically in `PgWormGraph`.
-`WorkerVerifier` is mandatory. `SignedWorkerVerifier` now implements detached
-Ed25519 verification with `verify_strict`, tenant/hash/outcome binding, approved
-module/version/operation key bindings and an active/revoked flag. It checks declared
-parents through its `EvidenceReader`; execution keys can require admitted input.
-Private keys stay with the worker. Deployment must supply approved public trust
-roots and a trusted signer, and reload its registry on revocation; no default
-accepts self-reported module IDs or hashes. A signed analysis is evidence that a
-trusted worker performed that analysis, not proof the underlying report is true.
-Database admission is idempotent by record hash and verifies causal parents.
-Golden vectors for older empty-context/unspecified-operation objects are preserved.
+A governança fornece módulos e operações cognitivas permitidas; evidência ausente,
+política ausente, vínculos de proposta divergentes e módulos não aprovados falham em modo fechado.
+`PgKernel<V>` persiste WER canônico e envelope atomicamente no `PgWormGraph`.
+`WorkerVerifier` é obrigatório. `SignedWorkerVerifier` agora implementa verificação
+Ed25519 destacada com `verify_strict`, vínculo de tenant/hash/desfecho, vínculos de chave
+de módulo/versão/operação aprovados e uma flag ativo/revogado. Ele verifica pais declarados
+por meio de seu `EvidenceReader`; chaves de execução podem exigir entrada admitida.
+Chaves privadas permanecem com o worker. A implantação deve fornecer raízes públicas de confiança
+aprovadas e um assinante confiável, e recarregar seu registro em caso de revogação; nenhum padrão
+aceita IDs de módulo ou hashes autodeclarados. Uma análise assinada é evidência de que um
+worker confiável executou aquela análise, não prova de que o relatório subjacente seja verdadeiro.
+A admissão em banco de dados é idempotente por hash de registro e verifica pais causais.
+Vetores golden para objetos antigos com contexto vazio/operação não especificada são preservados.
 
-## Durable journal and operational log
+## Journal durável e log operacional
 
-`PgOperations` implements `Journal` and `OperationalLog`, using tenant RLS and
-an operations role separate from evidence append/read roles. Migrations are
-additive; existing migration source identities are unchanged.
+`PgOperations` implementa `Journal` e `OperationalLog`, usando RLS por tenant e
+uma role de operações separada das roles de append/leitura de evidências. Migrações são
+aditivas; identidades de código-fonte de migrações existentes permanecem inalteradas.
 
-The journal's uniqueness scope is `(tenant, caller, request, type, target)`.
-An INSERT/ON CONFLICT transaction compares parameters on collisions. Reservation
-is committed before analysis; `DISPATCHED` is committed before the external call.
-Only the reservation owner token can dispatch or complete. Concurrent callers see
-a cached completed response or a pending outcome; they cannot dispatch twice.
+O escopo de unicidade do journal é `(tenant, caller, request, type, target)`.
+Uma transação `INSERT/ON CONFLICT` compara parâmetros em colisões. A reserva
+é confirmada antes da análise; `DISPATCHED` é confirmado antes da chamada externa.
+Somente o token proprietário da reserva pode despachar ou concluir. Chamadores concorrentes veem
+uma resposta concluída em cache ou um desfecho pendente; não conseguem despachar duas vezes.
 
-A crash before dispatch leaves PREPARED; timeout/cancellation after dispatch or
-failure to admit/store the result leaves DISPATCHED. Both require reconciliation.
-**No expired lease or automatic takeover repeats an uncertain external write.**
-This is conservative at-most-once dispatch, not exactly-once upstream execution.
-`manual_reconciliation_requests` now retains explicit failure/escalation markers.
-The read-only `manual_reconciliation list` command reports
-`manual_reconciliation_required: true`; `manual_reconciliation metrics` exports
-`arkhe_bugbounty_manual_reconciliation_required` per tenant. Unresolved operations
-older than five minutes also enter the queue, including cancellation before logging.
-Completed operations leave the active queue while their escalation history remains.
-These commands neither infer upstream success nor replay an uncertain call.
-Operator outcome investigation remains necessary without a reliable upstream query.
+Uma queda antes do despacho deixa `PREPARED`; timeout/cancelamento após despacho ou
+falha ao admitir/armazenar o resultado deixa `DISPATCHED`. Ambos exigem reconciliação.
+**Nenhum lease expirado ou tomada automática repete uma escrita externa incerta.**
+Trata-se de despacho conservador no máximo uma vez (at-most-once), não execução upstream exactly-once.
+`manual_reconciliation_requests` agora retém marcadores explícitos de falha/escalonamento.
+O comando somente leitura `manual_reconciliation list` reporta
+`manual_reconciliation_required: true`; `manual_reconciliation metrics` exporta
+`arkhe_bugbounty_manual_reconciliation_required` por tenant. Operações não resolvidas
+com mais de cinco minutos também entram na fila, inclusive cancelamento antes do log.
+Operações concluídas deixam a fila ativa enquanto seu histórico de escalonamento permanece.
+Esses comandos não inferem sucesso upstream nem repetem uma chamada incerta.
+Investigação do desfecho pelo operador permanece necessária sem uma consulta upstream confiável.
 
-Failures and rejections write `bugbounty_operational_log`, never execution-success
-evidence. Logs have a 30-day `expires_at`; a deployment maintenance job using
-`arkhe_admin` must purge expired entries. Journals are not purged with logs.
-`OperationJournal` remains an in-memory reference implementation for local tests.
+Falhas e rejeições gravam `bugbounty_operational_log`, nunca evidência de sucesso de
+execução. Logs possuem `expires_at` de 30 dias; uma tarefa de manutenção da implantação usando
+`arkhe_admin` deve expurgar entradas expiradas. Journals não são expurgados junto com logs.
+`OperationJournal` permanece uma implementação de referência em memória para testes locais.
 
-## Validation
+## Validação
 
 ```
 cargo test -p arkhe-bugbounty -p arkhe-core -p arkhe-kernel --locked
 cargo test -p arkhe-bugbounty --features postgres-integration --locked
 ```
 
-The second command requires `ARKHE_TEST_DATABASE_URL` for a migrated real
-PostgreSQL runtime role with arkhe_append, arkhe_read and arkhe_operations.
-Tests cover conflict, retries, concurrency, persistent journal/evidence after
-reconnect, two independent executors, tenant isolation, untrusted receipt rejection,
-prepared-operation recovery boundaries and partial failure after external write.
-The separate-process `persistence_probe` example and
-`scripts/bugbounty_restart_probe.py` verify response/evidence survival across an
-actual restart of an explicitly labelled local PostgreSQL test container.
-The B0 fixture is explicitly synthetic and admitted by a test hash-pinning verifier.
-Tests do not attest production provenance verification or a real HackenProof write.
+O segundo comando exige `ARKHE_TEST_DATABASE_URL` para uma role real de runtime PostgreSQL
+migrada com `arkhe_append`, `arkhe_read` e `arkhe_operations`.
+Os testes cobrem conflito, retentativas, concorrência, journal/evidência persistente após
+reconexão, dois executores independentes, isolamento de tenant, rejeição de recibo não confiável,
+fronteiras de recuperação de operação preparada e falha parcial após escrita externa.
+O exemplo em processo separado `persistence_probe` e
+`scripts/bugbounty_restart_probe.py` verificam sobrevivência de resposta/evidência através de um
+reinício real de um contêiner PostgreSQL local de teste explicitamente rotulado.
+A fixture B0 é explicitamente sintética e admitida por um verificador de teste com pinagem de hash.
+Os testes não atestam verificação de proveniência em produção nem uma escrita real no HackenProof.
 
-## B0 anchoring
+## Ancoragem B0
 
-See `ops/besu/README.md`: a four-validator local QBFT network, AnchorRegistry,
-export of a persisted WormGraph checkpoint, and offline BLAKE3 MMR verification
-through arkhe-verify.wasm. Besu is an anchoring transport, never admission authority.
-The dedicated workflow includes actual version enforcement (minimum 26.7.1).
-Local evidence does not establish remote CI success or production readiness.
+Veja `ops/besu/README.md`: uma rede QBFT local de quatro validadores, `AnchorRegistry`,
+exportação de um checkpoint persistido do WormGraph e verificação offline de MMR BLAKE3
+via `arkhe-verify.wasm`. Besu é um transporte de ancoragem, nunca autoridade de admissão.
+O workflow dedicado inclui imposição real de versão (mínimo 26.7.1).
+Evidência local não estabelece sucesso de CI remota nem prontidão para produção.
 
-## Remaining external dependencies
+## Dependências externas pendentes
 
-The local Ollama analyzer is available; its production signer/custody and governance profile still need configuration. `AuthenticatedMcp` and
-`HttpHackenProofClient<W>` provide the HTTP transport and an explicit normalization
-boundary. `HackenProofWireCodec` must be supplied from the real authenticated schema;
-no default guesses the upstream arguments/response or promises server deduplication.
-`HACKENPROOF_API_KEY` is read only when requested by the environment constructor or
-catalog command. It is not available in the execution environment for this run.
-Before live writes: deploy approved trust roots/signing custody, validate the real
-server contract and configure operator reconciliation. No API credentials are
-stored here. Public HackenProof documentation confirms MCP triage, but is not a
-wire/schema or transactional deduplication specification:
+O analisador local Ollama está disponível; seu assinante/custódia de produção e perfil de governança ainda precisam de configuração. `AuthenticatedMcp` e
+`HttpHackenProofClient<W>` fornecem o transporte HTTP e uma fronteira explícita de normalização.
+`HackenProofWireCodec` deve ser fornecido a partir do esquema real autenticado;
+nenhum padrão adivinha os argumentos/resposta upstream ou promete deduplicação no servidor.
+`HACKENPROOF_API_KEY` é lida apenas quando solicitada pelo construtor de ambiente ou
+comando de catálogo. Ela não está disponível no ambiente de execução desta rodada.
+Antes de escritas em produção: implante raízes de confiança/custódia de assinatura aprovadas, valide o contrato real
+do servidor e configure reconciliação do operador. Nenhuma credencial de API é
+armazenada aqui. A documentação pública do HackenProof confirma triagem MCP, mas não é uma
+especificação de wire/esquema ou deduplicação transacional:
 https://hackenproof.com/blog/ai-bug-bounty-triage-mcp-server-hackenproof
 
-## Signed receipts
+## Recibos assinados
 
-`SignedWorkerReceipt` is detached from the WER and signs a domain-separated
-canonical projection of tenant, key ID, WER hash, completion timestamp and outcome.
-`worker_receipts` persists incoming material separately from normative evidence;
-only signature/provenance verification permits WER admission. Invalid receipts
-never become WormGraph evidence. The test keys are generated by the operating
-system RNG and perform real Ed25519 signing/verification, including a signed
-parent/child chain against PostgreSQL after reconnect. This does not attest a
-production worker, KMS, key distribution, freshness policy or root rotation service.
+`SignedWorkerReceipt` é destacado do WER e assina uma projeção canônica separada por domínio
+de tenant, ID da chave, hash do WER, carimbo de tempo de conclusão e desfecho.
+`worker_receipts` persiste material recebido separadamente da evidência normativa;
+apenas a verificação de assinatura/proveniência permite admissão do WER. Recibos inválidos
+nunca se tornam evidência no WormGraph. As chaves de teste são geradas pelo RNG do sistema
+operacional e executam assinatura/verificação Ed25519 real, incluindo uma cadeia assinada
+pai/filho no PostgreSQL após reconexão. Isso não atesta um
+worker de produção, KMS, distribuição de chaves, política de atualidade ou serviço de rotação de raiz.
 
-## MCP contract pinning
+## Pinagem de contrato MCP
 
-The transport deliberately pins MCP protocol `2025-11-25` and rejects another
-negotiated version; it does not claim compatibility with newer protocol revisions.
-HTTP JSON and SSE are supported with bounded bodies/catalogs, session initialization,
-response-ID checks, TLS for non-loopback endpoints, disabled redirects and disabled
-HTTP retries. Full tool definitions are pinned, including descriptions, schemas,
-annotations and extensions. Pins use sorted-key JSON/serde number encoding with
-BLAKE3 domain `AKG:MCP:TOOL:JSON:v1`, separately from WER AKG-CBOR-v1.
+O transporte fixa deliberadamente o protocolo MCP `2025-11-25` e rejeita outra
+versão negociada; não reivindica compatibilidade com revisões mais novas do protocolo.
+HTTP JSON e SSE são suportados com corpos/catálogos delimitados, inicialização de sessão,
+verificações de ID de resposta, TLS para endpoints não loopback, redirecionamentos desabilitados e
+retentativas HTTP desabilitadas. Definições completas de ferramentas são fixadas, incluindo descrições, esquemas,
+anotações e extensões. Pins usam JSON com chaves ordenadas/codificação numérica serde com
+domínio BLAKE3 `AKG:MCP:TOOL:JSON:v1`, separadamente de WER `AKG-CBOR-v1`.
 
 ```
 cargo run -p arkhe-bugbounty --bin mcp_catalog -- ops/local/hackenproof-catalog.json
 ```
 
-This command needs `HACKENPROOF_API_KEY` injected securely; endpoint override is
-`HACKENPROOF_MCP_URL`. It performs initialize/tools-list only and writes an
-**untrusted candidate** catalog for review. It does not adopt pins or execute a
-triage. `ToolPins::new` requires caller-reviewed expected digests. The client checks
-tools-list before each tool call and blocks changed/unapproved definitions.
-The independent `HACKENPROOF_TOOL_ALLOWLIST` permits exactly
-`get_report_details`, `triage_report`, `get_program_info` and `list_reports`. A reviewed digest cannot grant another
-name. Calls outside this allowlist are rejected before tools/list/tools/call;
-additional server tools remain discoverable data only. The regression test
-`added_server_tool_cannot_expand_integration_allowlist_even_with_a_pin` adds a
-server tool while preserving existing pins and verifies it cannot execute.
-Pinning detects catalog changes; it cannot make a malicious server truthful or
-atomically bind tools/list to a later tools/call. Authenticated upstream testing is
-still pending. HTTP tests use a local authenticated MCP server.
+Este comando exige `HACKENPROOF_API_KEY` injetada de forma segura; a sobrescrita de endpoint é
+`HACKENPROOF_MCP_URL`. Executa apenas `initialize`/`tools-list` e grava um catálogo
+**candidato não confiável** para revisão. Não adota pins nem executa uma
+triagem. `ToolPins::new` exige digests esperados revisados pelo chamador. O cliente verifica
+`tools-list` antes de cada chamada de ferramenta e bloqueia definições alteradas/não aprovadas.
+A allowlist independente `HACKENPROOF_TOOL_ALLOWLIST` permite exatamente
+`get_report_details`, `triage_report`, `get_program_info` e `list_reports`. Um digest revisado não pode conceder outro
+nome. Chamadas fora desta allowlist são rejeitadas antes de `tools/list`/`tools/call`;
+ferramentas adicionais do servidor permanecem apenas dados descobríveis. O teste de regressão
+`added_server_tool_cannot_expand_integration_allowlist_even_with_a_pin` adiciona uma
+ferramenta de servidor preservando os pins existentes e verifica que ela não pode executar.
+A pinagem detecta mudanças de catálogo; ela não torna verdadeiro um servidor malicioso nem
+vincula atomicamente `tools/list` a um `tools/call` posterior. Testes autenticados upstream
+continuam pendentes. Testes HTTP usam um servidor MCP autenticado local.
 
-Program discovery is now mandatory before analysis. `ProgramScope` binds the exact
-report digest, included assets and explicit exclusions. Missing/unknown assets,
-exclusions or unsupported discovery fail closed; the executor logs out_of_scope
-without invoking the analyzer or admitting execution evidence. Existing wire codecs
-must implement `program_call`/`program` and provision a reviewed get_program_info pin.
-No upstream schema or scope permission is guessed. This check covers assets, not
-factual exploitability or every textual program exclusion.
+Descoberta de programa agora é obrigatória antes da análise. `ProgramScope` vincula o digest exato
+do relatório, ativos incluídos e exclusões explícitas. Ativos ausentes/desconhecidos,
+exclusões ou descoberta não suportada falham em modo fechado; o executor registra `out_of_scope`
+sem invocar o analisador nem admitir evidência de execução. Codecs wire existentes
+devem implementar `program_call`/`program` e provisionar um pin revisado de `get_program_info`.
+Nenhum esquema upstream ou permissão de escopo é adivinhado. Esta verificação cobre ativos, não
+explorabilidade factual nem toda exclusão textual de programa.
 
-`taxonomy::topics` exposes the 250 supplied engineering topics. Only direct table
-matches have informational HackenProof references; the catalogue does not activate
-a classification policy or assign every topic a vulnerability severity.
+`taxonomy::topics` expõe os 250 tópicos de engenharia fornecidos. Apenas correspondências diretas de tabela
+possuem referências informativas do HackenProof; o catálogo não ativa
+uma política de classificação nem atribui a cada tópico uma severidade de vulnerabilidade.
 
-The user selected keeping the workflow local for this iteration. No remote
-checkout, repository, branch or GitHub run was modified.
+O usuário optou por manter o workflow local nesta iteração. Nenhum checkout remoto,
+repositório, branch ou execução no GitHub foi modificado.
 
-## Gate scope and legacy PostgreSQL tests
+## Escopo de gate e testes legados de PostgreSQL
 
-The default workspace gate covers targets that do not require an external database;
-it does not establish PostgreSQL conformance. The two original `rls_isolation`
-tests now use the explicit `arkhe-sql/postgres-integration` feature/required test
-target instead of #[ignore]. With that feature enabled, missing database credentials
-are a failure. The local workflow includes arkhe-sql and runs both tests against the
-real database alongside the bugbounty persistence suite. No remote run is inferred.
+O gate padrão do workspace cobre alvos que não exigem banco de dados externo;
+ele não estabelece conformidade PostgreSQL. Os dois testes originais `rls_isolation`
+agora usam a feature explícita `arkhe-sql/postgres-integration` e alvo obrigatório de teste
+em vez de `#[ignore]`. Com essa feature habilitada, credenciais ausentes de banco
+constituem falha. O workflow local inclui `arkhe-sql` e executa ambos os testes contra o
+banco real junto com a suíte de persistência do bugbounty. Nenhuma execução remota é inferida.
 
-The embedded-asset policy is documented in docs/development/embedded-assets.md and
-enforced by the architecture gate. Literal Rust includes are compiler tracked;
-proc-macro migration discovery needs explicit directory watches.
+A política de ativos embutidos está documentada em `docs/development/embedded-assets.md` e
+imposta pelo gate de arquitetura. Inclusões literais em Rust são rastreadas pelo compilador;
+descoberta de migrações por proc-macro requer observadores explícitos de diretório.
 
-## Local Ollama provider
+## Provedor local Ollama
 
-OllamaAnalyzer now implements the provider port using arkhe-ollama, the configured
-local endpoint and a pinned installed model. It preserves candidate-only semantics;
-model replies cannot authorize a transition or sign their own records. See
-integration/arkhe-ollama/README.md for commands, validation and the attestation hook.
-Ollama supplies local inference; production custody, policy approval and the
-HackenProof wire contract remain deployment prerequisites.
+`OllamaAnalyzer` agora implementa a porta de provedor usando `arkhe-ollama`, o endpoint local
+configurado e um modelo instalado fixado. Preserva a semântica apenas de candidato;
+respostas do modelo não podem autorizar uma transição nem assinar seus próprios registros. Veja
+`integration/arkhe-ollama/README.md` para comandos, validação e o gancho de atestação.
+O Ollama fornece inferência local; custódia de produção, aprovação de política e o
+contrato wire HackenProof permanecem pré-requisitos de implantação.
 
-## Signed governance profile
+## Perfil assinado de governança
 
-`governance::VerifiedTriagePolicy` verifies a signed profile against a separately
-provisioned registry pin, at least two distinct public keys, signer validity/scope
-and profile expiry. The executor and classified analyzer bind classification to
-the proposal digest; the gate requires the typed WER binding and typed context.
-Legacy records remain readable, but cannot satisfy this profile without classification.
+`governance::VerifiedTriagePolicy` verifica um perfil assinado contra um pin de registro
+provisionado separadamente, pelo menos duas chaves públicas distintas, validade/escopo dos assinantes
+e expiração do perfil. O executor e o analisador classificado vinculam a classificação ao
+digest da proposta; o gate exige o vínculo WER tipado e o contexto tipado.
+Registros legados permanecem legíveis, mas não conseguem satisfazer este perfil sem classificação.
 
-The candidates in `governance/profiles/triage-report-v1` and
-`governance/trust-registry` contain no actual approvals or keys. See the
-[approval runbook](../../governance/profiles/triage-report-v1/README.md). No policy
-was made active, no administrator signature was synthesized and no registry
-transparency anchor was claimed.
+Os candidatos em `governance/profiles/triage-report-v1` e
+`governance/trust-registry` não contêm aprovações nem chaves reais. Veja o
+[runbook de aprovação](../../governance/profiles/triage-report-v1/README.md). Nenhuma política
+foi ativada, nenhuma assinatura de administrador foi sintetizada e nenhuma âncora de transparência
+de registro foi reivindicada.

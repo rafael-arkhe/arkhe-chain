@@ -16,7 +16,7 @@ independentes, procura orgânica ou SLA a partir de um contador local.
 | `verify::DualVerifier` | Lê `AsyncRead`, acumula SHA-256 e BLAKE3, retém bytes até EOF válido e só então produz `VerifiedBlob` opaco |
 | `verify::BaoVerifier` | Decodifica combined Bao offline, autentica chunks contra BLAKE3 fixado e compara SHA-256 do plaintext antes de devolver `VerifiedBlob` |
 | `transport::BlossomTransport` | Download GET do blob em origens explicitamente permitidas; HTTPS por padrão, sem redirects; limites de tempo e bytes; apenas HTTP 200 para objeto completo |
-| `hashtree::HashtreeVerifier` | Percorre uma root Hashtree fixada sobre um `BlockSource` não confiável: SHA-256 de cada bloco, CHK (AES-256-GCM/HKDF) com a plaintext a voltar a dar a chave, nós MessagePack estritos, diretórios estritamente ordenados, limites de blocos/bytes/profundidade; só devolve `VerifiedBlob` se SHA-256 e BLAKE3 do ficheiro reconstruído baterem com os digests do chamador |
+| `hashtree::HashtreeVerifier` | Percorre uma root Hashtree fixada sobre um `BlockSource` não confiável: SHA-256 de cada bloco, CHK (AES-256-GCM/HKDF) com a plaintext a voltar a dar a chave, nós MessagePack estritos, diretórios estritamente ordenados, limites de blocos/bytes/profundidade; só devolve `VerifiedBlob` se SHA-256 e BLAKE3 do arquivo reconstruído baterem com os digests do chamador |
 | `discovery::NostrDiscovery` | Consulta NIP-94 kind 1063 por `#x`; valida ID e assinatura BIP-340 com `nostr::Event::verify`, kind, digest e tags não ambíguas; deduplica URLs |
 
 `BlossomTransport::acquire` tenta até 32 candidatos dentro de um prazo total.
@@ -96,7 +96,7 @@ São **26 testes de integração (13 de aquisição + 5 de Bao + 7 de Hashtree +
 
 Os testes não usam relays/servidores públicos e não publicam eventos externos.
 O teste de composição usa uma cópia temporária dos bytes verificados; preserva
-os ficheiros do smoke ancorado. Um smoke público deste novo adaptador e a ligação
+os arquivos do smoke ancorado. Um smoke público deste novo adaptador e a ligação
 à UI permanecem pendentes; não se inferem da publicação anterior do repo.
 
 A avaliação de `blossom-rs 0.6.1` e dos advisories Nostr está em
@@ -114,19 +114,19 @@ guardados sem alteração. `expected.json` vem só do Git do commit `18ec972d…
 
 Os 7 testes de `tests/hashtree.rs`:
 
-- os 108 ficheiros de trabalho da árvore reconstroem exatamente os bytes Git
+- os 108 arquivos de trabalho da árvore reconstroem exatamente os bytes Git
   (SHA-256 e BLAKE3) e a listagem autenticada coincide com o commit;
-- os 3 artefactos do vetor `Release-e02-retroactive` (`tests/release_manifest_vectors.json`)
-  verificam contra a root registada nesse mesmo manifesto;
-- cada bloco usado pelo ficheiro fragmentado de 345 983 bytes, com 1 bit alterado,
+- os 3 artefatos do vetor `Release-e02-retroactive` (`tests/release_manifest_vectors.json`)
+  verificam contra a root registrada nesse mesmo manifesto;
+- cada bloco usado pelo arquivo fragmentado de 345 983 bytes, com 1 bit alterado,
   1 byte truncado ou removido, provoca `HashtreeInvalid("block SHA-256")` ou
-  `BlockUnavailable`; danificar blocos não usados não afeta o ficheiro;
+  `BlockUnavailable`; danificar blocos não usados não afeta o arquivo;
 - chave CHK errada, root errada, sem chave; digest esperado errado ou de outro
-  ficheiro; caminho ausente (`PathAbsent`), caminhos inválidos e cada limite;
+  arquivo; caminho ausente (`PathAbsent`), caminhos inválidos e cada limite;
 - `nhash` com checksum, prefixo ou TLV inválidos rejeitado.
 
 Reprodução de rede, sem chave do publicador (executado em 2026-10-29: 435 blocos,
-1 753 377 bytes, 108 ficheiros verificados, diretório idêntico à fixture):
+1 753 377 bytes, 108 arquivos verificados, diretório idêntico à fixture):
 
 ```powershell
 cargo run --locked --bin htree-mirror -- https://upload.iris.to/ `
@@ -136,7 +136,7 @@ python fixtures/e02-hashtree/generate_expected.py <checkout E02> --check
 ```
 
 Limites deste perfil: diretórios `Fanout` são rejeitados (não existem na E02);
-um link `Blob` cuja plaintext decodifica como nó `File` é tratado como ficheiro
+um link `Blob` cuja plaintext decodifica como nó `File` é tratado como arquivo
 fragmentado, como no leitor de referência, e um nó `Dir` nessa posição é
 rejeitado; o campo `m` (metadata) é ignorado. Não há resolução da root mutável
 `npub/…` nem leitura de eventos Nostr: a root é entrada fixada pelo chamador.
@@ -170,9 +170,9 @@ está formalizada no [ADR 0001](docs/adr/0001-bounded-blossom-reader.md).
 
 ## Correções ao texto de proposta
 
-NIP-94 é um perfil opcional de metadata de ficheiro. O repo Hashtree publicado
+NIP-94 é um perfil opcional de metadata de arquivo. O repo Hashtree publicado
 usa eventos de root HTS-01 (kind 30064) e anúncio NIP-34; não foi anunciado como
-ficheiro NIP-94 e este discovery não pretende resolvê-lo automaticamente.
+arquivo NIP-94 e este discovery não pretende resolvê-lo automaticamente.
 
 BUD-02 atual exige que o servidor compute SHA-256 dos bytes recebidos; o cliente
 continua a verificar downloads sem confiar no servidor. Auth Blossom (kind
@@ -180,7 +180,7 @@ continua a verificar downloads sem confiar no servidor. Auth Blossom (kind
 cliente não implementa uploads nem solicita chaves de publicação.
 
 Nem Nostr nem a assinatura Ed25519 opcional do dataset provam veracidade de um
-artefacto ou representação de empresa. BLAKE3 é digest, não sistema de identidade.
+artefato ou representação de empresa. BLAKE3 é digest, não sistema de identidade.
 CHK não implica anonimato, negação legal ou segredo para conteúdo público.
 
 Referências consultadas em 2026-10-23:
