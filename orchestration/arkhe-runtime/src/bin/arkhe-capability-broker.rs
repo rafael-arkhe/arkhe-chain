@@ -13,17 +13,19 @@
 //!   arkhe-capability-broker admin --socket /run/arkhe-broker/admin.sock engage --reason "incident-halt"
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
-use arkhe_runtime::capability_broker_daemon::{
-    enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
-    HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+use arkhe_runtime::{
+    canonical_submission::{CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig},
+    capability_broker_daemon::{
+        enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
+        HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+    },
+    portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
-use arkhe_runtime::key_custody::load_signing_key_file;
 use clap::{Parser, Subcommand, ValueEnum};
-use ed25519_dalek::SigningKey;
 use serde_json::json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -43,11 +45,12 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Start the host capability broker daemon (always starts fail-closed with global kill switch engaged).
     Serve {
-        /// Durable dispatch journal backend (`sqlite` or `postgres`).
-        #[arg(long, value_enum, default_value_t = JournalBackend::Sqlite)]
+        /// Durable dispatch journal backend (`postgres` or `sqlite`).
+        #[arg(long, value_enum, default_value_t = JournalBackend::Postgres)]
         journal_backend: JournalBackend,
         /// Path to the durable SQLite WAL journal database file (required for `--journal-backend sqlite`).
         #[arg(long)]
@@ -70,12 +73,18 @@ enum Commands {
         /// Path to host-pinned AP2 PaymentPolicy JSON.
         #[arg(long)]
         payment_policy: PathBuf,
-        /// Path to 32-byte hex Ed25519 broker receipt signing key file (owner-only 0600; or ARKHE_BROKER_RECEIPT_KEY_PATH).
+        /// External KMS/HSM HTTP signing endpoint URL (falls back to ARKHE_KMS_URL).
         #[arg(long)]
-        signing_key: Option<PathBuf>,
-        /// Optional directory containing `broker-receipt.key.hex` (owner-only 0600; never auto-generates keys).
+        kms_url: Option<String>,
+        /// KMS/HSM key identifier for receipt signing (falls back to ARKHE_KMS_KEY_ID).
         #[arg(long)]
-        keys_dir: Option<PathBuf>,
+        kms_key_id: Option<String>,
+        /// Pinned 32-byte hex Ed25519 public key for the KMS receipt signing key (falls back to ARKHE_KMS_PUBLIC_KEY_HEX).
+        #[arg(long)]
+        kms_public_key_hex: Option<String>,
+        /// Optional environment variable name holding the bearer token for the KMS endpoint (falls back to ARKHE_KMS_TOKEN_ENV).
+        #[arg(long)]
+        kms_token_env: Option<String>,
         /// Sandboxed agent OS UID that the broker must refuse to run as (L1 UID isolation).
         #[arg(long, default_value_t = DEFAULT_SANDBOX_AGENT_UID)]
         agent_uid: u32,
@@ -85,6 +94,12 @@ enum Commands {
         /// Allowed worker module ID(s) for payment evidence authorization.
         #[arg(long, default_value = "ap2-payment-worker")]
         allowed_module: Vec<String>,
+        /// URL base do `arkhe-runtime` canônico para submissão de ações protegidas (ou ARKHE_RUNTIME_URL).
+        #[arg(long)]
+        runtime_url: Option<String>,
+        /// Bearer token opcional para o `arkhe-runtime` canônico (ou ARKHE_RUNTIME_TOKEN).
+        #[arg(long)]
+        runtime_token: Option<String>,
     },
     /// Control the live broker kill switch over the restricted admin Unix domain socket.
     Admin {
@@ -93,6 +108,27 @@ enum Commands {
         socket: PathBuf,
         #[command(subcommand)]
         action: AdminAction,
+    },
+    /// Submete uma ação protegida do broker ao pipeline canônico `POST /v1/work` via `arkhe-runtime-client`.
+    SubmitAction {
+        /// URL base do `arkhe-runtime` canônico (ou ARKHE_RUNTIME_URL).
+        #[arg(long)]
+        runtime_url: Option<String>,
+        /// Bearer token opcional (ou ARKHE_RUNTIME_TOKEN).
+        #[arg(long)]
+        runtime_token: Option<String>,
+        /// Capacidade alvo (ex.: `payment`, `broker`, `tool`).
+        #[arg(long, default_value = "payment")]
+        capability: String,
+        /// Resumo determinístico da ação protegida.
+        #[arg(long)]
+        summary: String,
+        /// Âncora de confiança opcional (ex.: digest do recibo ou política).
+        #[arg(long)]
+        trust_anchor: Option<String>,
+        /// Identificador do ator solicitante.
+        #[arg(long, default_value = "arkhe-capability-broker")]
+        actor: String,
     },
 }
 
@@ -114,34 +150,41 @@ enum AdminAction {
     Audit,
 }
 
-fn resolve_receipt_key_path(
-    signing_key: Option<&Path>,
-    keys_dir: Option<&Path>,
-) -> Result<PathBuf, String> {
-    if let Some(path) = signing_key {
-        return Ok(path.to_path_buf());
-    }
-    if let Ok(path) = std::env::var("ARKHE_BROKER_RECEIPT_KEY_PATH") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-    if let Some(dir) = keys_dir {
-        return Ok(dir.join("broker-receipt.key.hex"));
-    }
-    Err(
-        "broker receipt signing key file is required (--signing-key, ARKHE_BROKER_RECEIPT_KEY_PATH, or --keys-dir containing 0600 broker-receipt.key.hex)"
-            .into(),
-    )
+fn resolve_opt_or_env(flag: Option<String>, env_var: &str) -> Option<String> {
+    flag.or_else(|| std::env::var(env_var).ok())
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
-fn load_receipt_key(
-    signing_key: Option<&Path>,
-    keys_dir: Option<&Path>,
-) -> Result<SigningKey, String> {
-    let path = resolve_receipt_key_path(signing_key, keys_dir)?;
-    load_signing_key_file(&path, "broker-receipt.key.hex")
+fn build_kms_receipt_signer(
+    kms_url: Option<String>,
+    kms_key_id: Option<String>,
+    kms_public_key_hex: Option<String>,
+    kms_token_env: Option<String>,
+) -> Result<Arc<dyn WerSigner>, String> {
+    let url = resolve_opt_or_env(kms_url, "ARKHE_KMS_URL").ok_or_else(|| {
+        "KMS receipt signing requires --kms-url or ARKHE_KMS_URL (local plaintext signing keys are refused)"
+            .to_string()
+    })?;
+    let key_id = resolve_opt_or_env(kms_key_id, "ARKHE_KMS_KEY_ID").ok_or_else(|| {
+        "KMS receipt signing requires --kms-key-id or ARKHE_KMS_KEY_ID".to_string()
+    })?;
+    let public_key_hex = resolve_opt_or_env(kms_public_key_hex, "ARKHE_KMS_PUBLIC_KEY_HEX")
+        .ok_or_else(|| {
+            "KMS receipt signing requires --kms-public-key-hex or ARKHE_KMS_PUBLIC_KEY_HEX"
+                .to_string()
+        })?;
+    let token_env = resolve_opt_or_env(kms_token_env, "ARKHE_KMS_TOKEN_ENV");
+
+    let pubkey_bytes =
+        hex::decode(&public_key_hex).map_err(|e| format!("invalid --kms-public-key-hex: {e}"))?;
+    let pubkey: [u8; 32] = pubkey_bytes
+        .try_into()
+        .map_err(|_| "--kms-public-key-hex must decode to exactly 32 bytes".to_string())?;
+
+    let backend = HttpKmsBackend::new(url, token_env)?;
+    let signer = KmsHsmSigner::new(key_id, pubkey, Arc::new(backend))?;
+    Ok(Arc::new(signer))
 }
 
 async fn shutdown_signal() {
@@ -176,16 +219,29 @@ async fn run_serve(
     dispatch_socket: PathBuf,
     channels_config: PathBuf,
     payment_policy: PathBuf,
-    kms_url: Option<String>,
-    kms_key_id: Option<String>,
-    kms_public_key_hex: Option<String>,
-    kms_token_env: Option<String>,
+    signing_key: Option<PathBuf>,
+    keys_dir: Option<PathBuf>,
     agent_uid: u32,
     mut allowed_admin_uids: Vec<u32>,
     allowed_modules: Vec<String>,
+    runtime_url: Option<String>,
+    runtime_token: Option<String>,
 ) -> Result<(), String> {
     use arkhe_runtime::capability_broker_daemon::unix_sockets::{
         bind_restricted_socket, serve_admin_listener, serve_dispatch_listener,
+    };
+
+    let canonical_runtime_url = if let Some(cfg) = CanonicalRuntimeSubmissionConfig::from_cli_or_env(
+        runtime_url,
+        runtime_token,
+        "arkhe-capability-broker",
+    ) {
+        let _client = cfg
+            .build_client()
+            .map_err(|e| format!("configuração inválida de arkhe-runtime-client: {e}"))?;
+        Some(cfg.runtime_url)
+    } else {
+        None
     };
 
     let _telemetry = arkhe_runtime::telemetry::init("arkhe-capability-broker")
@@ -214,8 +270,9 @@ async fn run_serve(
     let policy: PaymentPolicy = serde_json::from_str(&policy_raw)
         .map_err(|e| format!("invalid PaymentPolicy JSON: {e}"))?;
 
-    let receipt_signer = load_receipt_key(signing_key.as_deref(), keys_dir.as_deref())?;
-    let executor = HostPaymentExecutor::new(channels, receipt_signer)?;
+    let receipt_signer =
+        build_kms_receipt_signer(kms_url, kms_key_id, kms_public_key_hex, kms_token_env)?;
+    let executor = HostPaymentExecutor::new_with_signer(channels, receipt_signer)?;
     let receipt_vk_hex = hex::encode(executor.receipt_verifying_key_bytes());
     let resolver = HostPaymentPolicyResolver {
         payment_policy: policy,
@@ -276,6 +333,7 @@ async fn run_serve(
             "dispatchSocket": dispatch_socket.display().to_string(),
             "receiptPublicKeyHex": receipt_vk_hex,
             "initialKillSwitch": initial_ks,
+            "canonicalRuntimeUrl": canonical_runtime_url,
         }))
         .unwrap()
     );
@@ -302,13 +360,13 @@ async fn run_serve(
     _dispatch_socket: PathBuf,
     _channels_config: PathBuf,
     _payment_policy: PathBuf,
-    _kms_url: Option<String>,
-    _kms_key_id: Option<String>,
-    _kms_public_key_hex: Option<String>,
-    _kms_token_env: Option<String>,
+    _signing_key: Option<PathBuf>,
+    _keys_dir: Option<PathBuf>,
     _agent_uid: u32,
     _allowed_admin_uids: Vec<u32>,
     _allowed_modules: Vec<String>,
+    _runtime_url: Option<String>,
+    _runtime_token: Option<String>,
 ) -> Result<(), String> {
     Err("arkhe-capability-broker Unix domain socket daemon requires a Unix/Linux host".into())
 }
@@ -338,6 +396,26 @@ async fn run_admin(_socket: PathBuf, _action: AdminAction) -> Result<(), String>
     Err("arkhe-capability-broker admin Unix socket requires a Unix/Linux host".into())
 }
 
+async fn run_submit_action(
+    runtime_url: Option<String>,
+    runtime_token: Option<String>,
+    capability: String,
+    summary: String,
+    trust_anchor: Option<String>,
+    actor: String,
+) -> Result<(), String> {
+    let cfg = CanonicalRuntimeSubmissionConfig::from_cli_or_env(runtime_url, runtime_token, &actor)
+        .ok_or_else(|| "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório".to_string())?;
+    let client = CanonicalPipelineClient::new(cfg.runtime_url, cfg.runtime_token, actor)
+        .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
+    let resp = client
+        .submit_protected_action(&capability, &summary, trust_anchor.as_deref())
+        .await
+        .map_err(|e| format!("falha ao submeter ação ao pipeline canônico: {e}"))?;
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -351,13 +429,13 @@ async fn main() {
             dispatch_socket,
             channels_config,
             payment_policy,
-            kms_url,
-            kms_key_id,
-            kms_public_key_hex,
-            kms_token_env,
+            signing_key,
+            keys_dir,
             agent_uid,
             allowed_admin_uid,
             allowed_module,
+            runtime_url,
+            runtime_token,
         } => {
             run_serve(
                 journal_backend,
@@ -368,20 +446,164 @@ async fn main() {
                 dispatch_socket,
                 channels_config,
                 payment_policy,
-                kms_url,
-                kms_key_id,
-                kms_public_key_hex,
-                kms_token_env,
+                signing_key,
+                keys_dir,
                 agent_uid,
                 allowed_admin_uid,
                 allowed_module,
+                runtime_url,
+                runtime_token,
             )
             .await
         }
         Commands::Admin { socket, action } => run_admin(socket, action).await,
+        Commands::SubmitAction {
+            runtime_url,
+            runtime_token,
+            capability,
+            summary,
+            trust_anchor,
+            actor,
+        } => {
+            run_submit_action(
+                runtime_url,
+                runtime_token,
+                capability,
+                summary,
+                trust_anchor,
+                actor,
+            )
+            .await
+        }
     };
     if let Err(err) = result {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_runtime::capability_broker_daemon::HostPaymentChannel;
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn serve_defaults_to_postgres_and_accepts_kms_flags() {
+        let cli = Cli::try_parse_from([
+            "arkhe-capability-broker",
+            "serve",
+            "--admin-socket",
+            "/tmp/admin.sock",
+            "--dispatch-socket",
+            "/tmp/dispatch.sock",
+            "--channels-config",
+            "/tmp/channels.json",
+            "--payment-policy",
+            "/tmp/policy.json",
+            "--kms-url",
+            "https://kms.example.internal/v1/sign",
+            "--kms-key-id",
+            "broker-receipt-prod",
+            "--kms-public-key-hex",
+            &hex::encode(
+                SigningKey::from_bytes(&[7u8; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            ),
+            "--kms-token-env",
+            "ARKHE_KMS_BEARER_TOKEN",
+        ])
+        .expect("serve CLI with KMS flags must parse");
+
+        match cli.command {
+            Commands::Serve {
+                journal_backend,
+                kms_url,
+                kms_key_id,
+                kms_public_key_hex,
+                kms_token_env,
+                ..
+            } => {
+                assert_eq!(journal_backend, JournalBackend::Postgres);
+                assert_eq!(
+                    kms_url.as_deref(),
+                    Some("https://kms.example.internal/v1/sign")
+                );
+                assert_eq!(kms_key_id.as_deref(), Some("broker-receipt-prod"));
+                assert!(kms_public_key_hex.is_some());
+                assert_eq!(kms_token_env.as_deref(), Some("ARKHE_KMS_BEARER_TOKEN"));
+            }
+            Commands::Admin { .. } => panic!("expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn serve_allows_explicit_sqlite_opt_in() {
+        let cli = Cli::try_parse_from([
+            "arkhe-capability-broker",
+            "serve",
+            "--journal-backend",
+            "sqlite",
+            "--db",
+            "/tmp/journal.sqlite",
+            "--admin-socket",
+            "/tmp/admin.sock",
+            "--dispatch-socket",
+            "/tmp/dispatch.sock",
+            "--channels-config",
+            "/tmp/channels.json",
+            "--payment-policy",
+            "/tmp/policy.json",
+        ])
+        .expect("explicit sqlite opt-in must parse");
+
+        match cli.command {
+            Commands::Serve {
+                journal_backend,
+                db,
+                ..
+            } => {
+                assert_eq!(journal_backend, JournalBackend::Sqlite);
+                assert_eq!(db, Some(PathBuf::from("/tmp/journal.sqlite")));
+            }
+            Commands::Admin { .. } => panic!("expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn kms_receipt_signer_fails_closed_without_config_and_initializes_host_executor() {
+        assert!(build_kms_receipt_signer(None, None, None, None).is_err());
+
+        let pubkey_bytes = SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let signer = build_kms_receipt_signer(
+            Some("https://kms.example.internal/v1/sign".into()),
+            Some("broker-receipt-key-1".into()),
+            Some(hex::encode(pubkey_bytes)),
+            Some("ARKHE_KMS_TOKEN".into()),
+        )
+        .expect("valid KMS parameters must construct KmsHsmSigner");
+
+        assert_eq!(signer.key_id(), Some("broker-receipt-key-1"));
+        assert_eq!(signer.public_key(), pubkey_bytes);
+
+        let mut channels = BTreeMap::new();
+        channels.insert(
+            "ap2-settlement".into(),
+            HostPaymentChannel {
+                channel_id: "ch-prod-1".into(),
+                settlement_rail: "https://rail.example.internal/v1/settle".into(),
+                credential_secret: "host-only-secret-credential-0123456789".into(),
+                allowed_currencies: vec!["USD".into()],
+                max_amount_minor: 50_000,
+            },
+        );
+        let executor =
+            HostPaymentExecutor::new_with_signer(HostPaymentChannelConfig { channels }, signer)
+                .expect("HostPaymentExecutor::new_with_signer must accept KmsHsmSigner");
+        assert_eq!(executor.receipt_verifying_key_bytes(), pubkey_bytes);
     }
 }

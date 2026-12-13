@@ -45,9 +45,9 @@ pub use anchor::{
     btc_op_return, build_btc_merkle_branch, check_btc_op_return, compute_btc_merkle_root,
     double_sha256, validate_bitcoin_custody_env, AbsentBitcoinTransport, AnchorGatewayClient,
     AnchorPlan, AnchorProof, AnchorPublisher, BitcoinAnchorTransport, BitcoinBroadcastPolicy,
-    HttpAnchorGatewayClient, HttpBitcoinRpc, HttpPsbtHsmSigner, PsbtSigner, BTC_OP_RETURN_LEN,
-    FORBIDDEN_BITCOIN_PRIVKEY_ENV_VARS, MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH,
-    MAX_MERKLE_BRANCH_DEPTH,
+    BitcoinChainPolicy, HttpAnchorGatewayClient, HttpBitcoinRpc, HttpPsbtHsmSigner, PsbtSigner,
+    BTC_OP_RETURN_LEN, FORBIDDEN_BITCOIN_PRIVKEY_ENV_VARS, MAX_BITCOIN_TX_BYTES,
+    MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH, POW_LIMIT_BITS_MAINNET,
 };
 pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use arkhe_verify_core::anchor_attestation::{
@@ -75,9 +75,10 @@ pub use error::ChainError;
 pub use ethereum::{
     build_single_leaf_mpt_proof, encode_rlp_bytes, encode_rlp_list, ethereum_link,
     ethereum_link_commitment, ethereum_link_preimage, ethereum_link_with_proof, keccak256,
-    verify_mpt_proof, AbsentExecutionRpc, EthStorageProof, EthereumExecutionId, EthereumLink,
-    EthereumSettlementProof, ExecutionRpc, FinalizedExecutionHeader, HttpExecutionRpc, RpcAuth,
-    ETH_LINK_DOMAIN, MAX_FINALITY_BRANCH_DEPTH, MAX_MPT_DEPTH, MAX_MPT_NODE_BYTES,
+    verify_mpt_proof, AbsentExecutionRpc, BeaconBlockHeader, BeaconTrustAnchor, EthStorageProof,
+    EthereumExecutionId, EthereumLink, EthereumSettlementProof, ExecutionRpc,
+    FinalizedExecutionHeader, HttpExecutionRpc, RpcAuth, ETH_BLS_DST, ETH_LINK_DOMAIN,
+    MAX_FINALITY_BRANCH_DEPTH, MAX_MPT_DEPTH, MAX_MPT_NODE_BYTES, MAX_SYNC_COMMITTEE_SIZE,
 };
 pub use halt::load_emergency_halt;
 pub use operator::{
@@ -1156,22 +1157,24 @@ impl ArkheNode {
     }
 
     /// Cite an Ethereum execution block together with a finalized light-client header and
-    /// `eth_getProof` Merkle-Patricia storage proof of the sealed block's `state_root`.
+    /// `eth_getProof` Merkle-Patricia storage proof of the sealed block's `state_root`,
+    /// verified against a pinned [`BeaconTrustAnchor`].
     /// Sets `settled: true` and persists the proof digest only when verification succeeds.
     pub fn cite_ethereum_execution_with_proof(
         &self,
         height: u64,
         execution: EthereumExecutionId,
         proof: &EthereumSettlementProof,
+        trust_anchor: &BeaconTrustAnchor,
     ) -> Result<EthereumLink, ChainError> {
-        self.cite_ethereum_execution_inner(height, execution, Some(proof))
+        self.cite_ethereum_execution_inner(height, execution, Some((proof, trust_anchor)))
     }
 
     fn cite_ethereum_execution_inner(
         &self,
         height: u64,
         execution: EthereumExecutionId,
-        proof: Option<&EthereumSettlementProof>,
+        proof: Option<(&EthereumSettlementProof, &BeaconTrustAnchor)>,
     ) -> Result<EthereumLink, ChainError> {
         if execution.number == 0 || execution.hash == [0u8; 32] {
             return Err(ChainError::EthereumHeader);
@@ -1192,7 +1195,7 @@ impl ArkheNode {
             return Err(ChainError::StateMismatch);
         }
         let verified_digest = match proof {
-            Some(p) => Some(p.verify(execution, &header.state_root)?),
+            Some((p, anchor)) => Some(p.verify(execution, &header.state_root, anchor)?),
             None => None,
         };
         if let Some(stored) = inner.ethereum_links.get(&height).copied() {
@@ -1265,11 +1268,14 @@ impl ArkheNode {
 
     /// Ask an execution client whether the stored citation names that block, and when a
     /// finalized light-client header + `eth_getProof` storage proof is available, verify it
-    /// against the sealed block's `state_root` and persist the proof digest (`settled: true`).
+    /// against the pinned [`BeaconTrustAnchor`] and the sealed block's `state_root`, then
+    /// persist the proof digest (`settled: true`). Fails closed if a proof is returned without
+    /// a pinned `trust_anchor`.
     pub fn confirm_ethereum_execution<R: ExecutionRpc>(
         &self,
         height: u64,
         rpc: &R,
+        trust_anchor: Option<&BeaconTrustAnchor>,
     ) -> Result<EthereumLink, ChainError> {
         let Some(mut link) = self.ethereum_citation(height)? else {
             return Err(ChainError::UnknownBlock);
@@ -1282,11 +1288,12 @@ impl ArkheNode {
             return Err(ChainError::EthereumConflict);
         }
         if let Some(proof) = rpc.settlement_proof(&link)? {
+            let anchor = trust_anchor.ok_or(ChainError::EthereumProof("missing_trust_anchor"))?;
             let execution = EthereumExecutionId {
                 number: link.execution_number,
                 hash: link.execution_hash,
             };
-            let digest = proof.verify(execution, &link.state_root)?;
+            let digest = proof.verify(execution, &link.state_root, anchor)?;
             let path = self.store_path()?;
             let mut inner = self.lock()?;
             let prev = *inner

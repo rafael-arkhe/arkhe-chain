@@ -250,32 +250,6 @@ pub async fn serve_unix_socket_with_health_and_watch(
     Ok(handle)
 }
 
-fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-    let listener = UnixListener::bind(socket_path).map_err(|e| {
-        format!(
-            "failed to bind kill-switch socket {}: {e}",
-            socket_path.display()
-        )
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to restrict kill-switch socket permissions: {e}"))?;
-    }
-
-    Ok(listener)
-}
-
 /// Bind and serve the restricted Unix domain socket under an [`arkhe_supervisor::ShutdownToken`],
 /// stopping accepts on shutdown and draining active peer connections before returning.
 pub async fn serve_unix_socket_with_shutdown(
@@ -321,6 +295,32 @@ pub async fn serve_unix_socket_with_health_and_shutdown(
         shutdown.subscribe(),
     )
     .await
+}
+
+fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
+    if let Some(parent) = socket_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let listener = UnixListener::bind(socket_path).map_err(|e| {
+        format!(
+            "failed to bind kill-switch socket {}: {e}",
+            socket_path.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to restrict kill-switch socket permissions: {e}"))?;
+    }
+
+    Ok(listener)
 }
 
 async fn run_unix_socket_loop(
