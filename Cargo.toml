@@ -3,7 +3,6 @@ resolver = "2"
 members = [
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
-  "kernel/arkhe-telemetry",
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-kernel",
@@ -36,6 +35,7 @@ members = [
   "cognition/arkhe-perception",
   "cognition/arkhe-rag",
   "cognition/arkhe-metacognition",
+  "cognition/arkhe-metacognition-py",
   "cognition/arkhe-world-model",
   "cognition/arkhe-learning",
   "cognition/arkhe-agent",
@@ -104,6 +104,7 @@ members = [
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
 exclude = [
   "p2p/mobile/native",
+  "kernel/arkhe-telemetry",
 ]
 
 [workspace.package]
@@ -113,6 +114,8 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }

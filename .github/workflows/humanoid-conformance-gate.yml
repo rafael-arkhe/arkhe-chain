@@ -10,6 +10,7 @@ on:
       - "cognition/arkhe-runtime/arkhe_runtime/gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/perception.py"
       - "cognition/arkhe-metacognition/**"
+      - "cognition/arkhe-metacognition-py/**"
       - "cognition/arkhe-perception/**"
       - "kernel/arkhe-gate/**"
       - ".github/workflows/humanoid-conformance-gate.yml"
@@ -56,6 +57,12 @@ jobs:
 
       - name: Test Rust SafetyPlane Wave 1 blockers (CG-3, CG-7)
         run: cargo test -p arkhe-gate -- --nocapture
+
+      - name: Build and install Rust canonical MetacognitiveGate PyO3 wheel
+        run: |
+          python3 -m pip install maturin numpy
+          maturin build --release --manifest-path cognition/arkhe-metacognition-py/Cargo.toml --out /tmp/arkhe-wheels
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_metacognition_py-*.whl -e cognition/arkhe-runtime
 
       - name: Test fail-closed consolidator and Wave 1 blockers (MG-6, PC-3, PC-6, CG-3, CG-7)
         run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
