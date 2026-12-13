@@ -137,9 +137,8 @@ async fn ask_endpoint_seals_custody_proof_synchronously_and_fails_closed_on_outa
         Arc::new(HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap());
     let signer: Arc<dyn WerSigner> =
         Arc::new(KmsHsmSigner::new("kms-key-1", kms_pk, kms_backend).unwrap());
-    let tsa: Arc<dyn TimestampProvider> = Arc::new(
-        Rfc3161TsaProvider::new("tsa-1", format!("http://{addr}/tsa"), None).unwrap(),
-    );
+    let tsa: Arc<dyn TimestampProvider> =
+        Arc::new(Rfc3161TsaProvider::new("tsa-1", format!("http://{addr}/tsa"), None).unwrap());
     let trust = CheckpointTrust {
         log_id: [0xBBu8; 32],
         public_key: kms_pk,
@@ -212,9 +211,9 @@ async fn ask_endpoint_seals_custody_proof_synchronously_and_fails_closed_on_outa
         .expect("returned custody checkpoint must verify offline");
 
     assert_eq!(full.chunk_evidence.len(), 1);
-    assert!(full.chunk_evidence[0]
+    full.chunk_evidence[0]
         .verify_with_checkpoint("tenant-a", &snapshot_trust)
-        .is_ok());
+        .expect("chunk evidence must verify with authenticated snapshot checkpoint");
 
     // 5. Stop mock KMS/TSA server: /v1/ask must fail closed with 503 Service Unavailable.
     server.abort();
@@ -259,13 +258,13 @@ async fn pipeline_rejects_missing_or_forged_snapshot_checkpoints() {
         snap_signing_key.verifying_key().to_bytes(),
     );
 
-    // 1. Pipeline with pinned keys rejects unauthenticated retriever (missing checkpoint).
+    // 1. Pipeline with pinned trust rejects unauthenticated retriever (missing checkpoint).
     let pipeline = AskPipeline::new(unauthenticated_retriever, EchoProvider)
         .with_snapshot_trust(snapshot_trust.clone());
     let err = pipeline
         .ask("tenant-a", "capital of Australia")
         .await
-        .expect_err("must reject unauthenticated MMR root when pinned keys are configured");
+        .expect_err("must reject unauthenticated MMR root when snapshot trust is configured");
     assert!(matches!(err, AskError::Store(_)));
 
     // 2. Retriever rejects forged snapshot checkpoint signed by wrong key.

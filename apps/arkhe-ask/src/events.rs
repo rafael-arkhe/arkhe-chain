@@ -23,7 +23,7 @@ use rskafka::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -525,9 +525,9 @@ impl AskCustodyConfig {
 
 #[async_trait]
 pub trait ProofJournal: Send + Sync {
-    async fn record(&self, proof: &CitationProof) -> Result<(), String>;
+    async fn record(&self, proof: &CitationProof) -> Result<String, String>;
 
-    /// Durable persistence with optional synchronous cryptographic custody sealing.
+    /// Durable persistence with optional cryptographic custody sealing.
     /// Default implementation delegates to [`Self::record`] and returns `Ok(None)`.
     async fn record_with_custody(
         &self,
@@ -535,6 +535,16 @@ pub trait ProofJournal: Send + Sync {
     ) -> Result<Option<AskAnchorCustodyProof>, String> {
         self.record(proof).await?;
         Ok(None)
+    }
+
+    /// Durable persistence returning both the deterministic receipt ID and optional
+    /// synchronous custody proof in a single operation.
+    async fn record_with_receipt_and_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<(String, Option<AskAnchorCustodyProof>), String> {
+        let receipt_id = self.record(proof).await?;
+        Ok((receipt_id, None))
     }
 }
 
@@ -564,8 +574,9 @@ impl InMemoryCustodyJournal {
     async fn seal_and_append(
         &self,
         proof: &CitationProof,
-    ) -> Result<AskAnchorCustodyProof, String> {
+    ) -> Result<(String, AskAnchorCustodyProof), String> {
         let event = VerifiedEvent::new(proof.clone());
+        let event_id = event.event_id.clone();
         let mut hashes = self.hashes.lock().await;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -581,21 +592,30 @@ impl InMemoryCustodyJournal {
             custody_proof.rekor_witness = Some(witness);
         }
         hashes.push(envelope.record_hash);
-        Ok(custody_proof)
+        Ok((event_id, custody_proof))
     }
 }
 
 #[async_trait]
 impl ProofJournal for InMemoryCustodyJournal {
-    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
-        self.seal_and_append(proof).await.map(|_| ())
+    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
+        self.seal_and_append(proof).await.map(|(id, _)| id)
     }
 
     async fn record_with_custody(
         &self,
         proof: &CitationProof,
     ) -> Result<Option<AskAnchorCustodyProof>, String> {
-        self.seal_and_append(proof).await.map(Some)
+        self.seal_and_append(proof).await.map(|(_, p)| Some(p))
+    }
+
+    async fn record_with_receipt_and_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<(String, Option<AskAnchorCustodyProof>), String> {
+        self.seal_and_append(proof)
+            .await
+            .map(|(id, p)| (id, Some(p)))
     }
 }
 
@@ -884,6 +904,7 @@ impl PgProofJournal {
 
     /// Atomically enqueue a verified event in `ask_verified_outbox` and persist
     /// its initial `pending` custody receipt row in `ask_custody_receipts`.
+    /// Commits only local PostgreSQL writes and never waits on external KMS/TSA/Rekor RPCs.
     pub async fn enqueue_with_receipt(&self, event: &VerifiedEvent) -> Result<(), String> {
         let policy_digest = self.custody.as_ref().map(|c| c.policy_digest);
         let envelope = event.envelope_with_policy(policy_digest)?;
@@ -1393,8 +1414,11 @@ impl PgProofJournal {
             Duration::from_secs(10),
             bus.partition.get_offset(OffsetAt::Earliest),
         )
+        .bind(&event.event_id)
+        .bind(value)
+        .bind(env_json)
+        .execute(&mut *tx)
         .await
-        .map_err(|_| "Kafka offset timed out")?
         .map_err(|e| e.to_string())?;
         if current_offset < earliest {
             tracing::error!(
@@ -1410,8 +1434,11 @@ impl PgProofJournal {
             bus.partition
                 .fetch_records(current_offset, 1..1_048_576, 100),
         )
+        .bind(topic)
+        .bind(partition)
+        .bind(next_offset)
+        .execute(&mut *tx)
         .await
-        .map_err(|_| "Kafka fetch timed out")?
         .map_err(|e| e.to_string())?;
 
         let mut processed = 0usize;
@@ -1523,23 +1550,31 @@ impl PgProofJournal {
         Ok(processed)
     }
 
-    /// Compute non-negative offset lag between Kafka latest offset and durable cursor.
+    /// Compute aggregate and per-partition non-negative offset lag across all partitions.
     pub async fn kafka_offset_lag(&self, bus: &KafkaBus) -> Result<u64, String> {
-        let cursor: Option<(i64,)> =
-            sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
-                .bind(&bus.topic)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-        let next_offset = cursor.map(|(offset,)| offset).unwrap_or(0);
-        let latest = tokio::time::timeout(
-            Duration::from_secs(10),
-            bus.partition.get_offset(OffsetAt::Latest),
-        )
-        .await
-        .map_err(|_| "Kafka latest offset timed out")?
-        .map_err(|e| e.to_string())?;
-        Ok(latest.saturating_sub(next_offset).max(0) as u64)
+        let mut total_lag = 0u64;
+        for (&partition_id, partition_client) in &bus.partitions {
+            let cursor: Option<(i64,)> = sqlx::query_as(
+                "SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1 AND partition=$2",
+            )
+            .bind(&bus.topic)
+            .bind(partition_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            let next_offset = cursor.map(|(offset,)| offset).unwrap_or(0);
+            let latest = tokio::time::timeout(
+                Duration::from_secs(10),
+                partition_client.get_offset(OffsetAt::Latest),
+            )
+            .await
+            .map_err(|_| "Kafka latest offset timed out")?
+            .map_err(|e| e.to_string())?;
+            let lag = latest.saturating_sub(next_offset).max(0) as u64;
+            crate::telemetry::record_kafka_partition_offset_lag(partition_id, lag);
+            total_lag = total_lag.saturating_add(lag);
+        }
+        Ok(total_lag)
     }
 }
 
@@ -1565,6 +1600,7 @@ pub struct PgKafkaOutboxDriver {
     journal: Arc<PgProofJournal>,
     brokers: Vec<String>,
     topic: String,
+    readiness_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl PgKafkaOutboxDriver {
@@ -1573,6 +1609,18 @@ impl PgKafkaOutboxDriver {
             journal,
             brokers,
             topic,
+            readiness_flag: None,
+        }
+    }
+
+    pub fn with_readiness_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.readiness_flag = Some(flag);
+        self
+    }
+
+    fn set_ready(&self, ready: bool) {
+        if let Some(flag) = &self.readiness_flag {
+            flag.store(ready, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -1582,7 +1630,16 @@ impl OutboxWorkerDriver for PgKafkaOutboxDriver {
     type Session = KafkaBus;
 
     async fn connect(&self) -> Result<Self::Session, String> {
-        KafkaBus::connect(self.brokers.clone(), self.topic.clone()).await
+        match KafkaBus::connect(self.brokers.clone(), self.topic.clone()).await {
+            Ok(bus) => {
+                self.set_ready(true);
+                Ok(bus)
+            }
+            Err(err) => {
+                self.set_ready(false);
+                Err(err)
+            }
+        }
     }
 
     async fn tick(&self, bus: &Self::Session) -> Result<OutboxTickMetrics, String> {
@@ -1675,17 +1732,19 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
 }
 #[async_trait]
 impl ProofJournal for PgProofJournal {
-    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
+    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
         let event = VerifiedEvent::deterministic(proof.clone());
+        let receipt_id = event.event_id.clone();
         self.enqueue_with_receipt(&event).await?;
-        Ok(())
+        Ok(receipt_id)
     }
 
     async fn record_with_custody(
         &self,
         proof: &CitationProof,
     ) -> Result<Option<AskAnchorCustodyProof>, String> {
-        self.record_and_seal(proof).await
+        self.record(proof).await?;
+        Ok(None)
     }
 }
 
@@ -1711,6 +1770,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             Option<String>,
             Option<i64>,
             Option<String>,
+            Option<serde_json::Value>,
         );
         if tenant_id.trim().is_empty() {
             return Err("tenant_id is required".into());
@@ -1725,7 +1785,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             "SELECT r.receipt_id, r.tenant_id, r.status, r.record_digest_hex, r.envelope, \
                     r.batch_id, r.leaf_index, r.leaf_count, r.mmr_inclusion_steps, \
                     b.policy_digest, b.checkpoint, b.ots_proof_hex, \
-                    b.ots_bitcoin_block_height, b.ots_bitcoin_merkle_root_hex \
+                    b.ots_bitcoin_block_height, b.ots_bitcoin_merkle_root_hex, b.rekor_witness \
              FROM ask_custody_receipts r \
              LEFT JOIN ask_custody_batches b ON b.batch_id = r.batch_id \
              WHERE r.tenant_id = $1 AND r.receipt_id = $2",
@@ -1752,6 +1812,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             ots_proof_hex,
             ots_bitcoin_block_height,
             ots_bitcoin_merkle_root_hex,
+            rekor_witness_val,
         )) = row
         else {
             return Ok(None);
@@ -1778,10 +1839,14 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
                 Some(policy_digest_hex),
                 Some(checkpoint_val),
             ) => {
-                let mmr_inclusion_steps =
+                let mmr_inclusion_steps: arkhe_wormgraph::akg_mmr::InclusionProof =
                     serde_json::from_value(steps_val).map_err(|e| e.to_string())?;
                 let checkpoint: SignedCheckpoint =
                     serde_json::from_value(checkpoint_val).map_err(|e| e.to_string())?;
+                let rekor_witness: Option<arkhe_chain::RekorInclusionWitness> = rekor_witness_val
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
                 Some(crate::custody::CustodyBundle {
                     batch_id,
                     policy_digest_hex,
@@ -1796,6 +1861,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
                         .map(|h| u64::try_from(h).map_err(|_| "negative bitcoin block height"))
                         .transpose()?,
                     ots_bitcoin_merkle_root_hex,
+                    rekor_witness,
                 })
             }
             _ => None,
@@ -1815,6 +1881,11 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         &self,
         limit: usize,
     ) -> Result<Vec<crate::custody::PendingCustodyReceipt>, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let rows: Vec<(String, String, serde_json::Value)> = sqlx::query_as(
             "SELECT receipt_id, tenant_id, payload \
              FROM ask_custody_receipts \
@@ -1823,9 +1894,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
              LIMIT $1",
         )
         .bind(limit as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
 
         let mut out = Vec::with_capacity(rows.len());
         for (receipt_id, tenant_id, payload) in rows {
@@ -1846,13 +1918,23 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         updates: &[crate::custody::SealedReceiptUpdate],
     ) -> Result<(), String> {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let checkpoint_json = serde_json::to_value(&batch.checkpoint).map_err(|e| e.to_string())?;
+        let rekor_json = batch
+            .rekor_witness
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| e.to_string())?;
         sqlx::query(
             "INSERT INTO ask_custody_batches( \
                 batch_id, status, policy_digest, leaf_count, checkpoint, \
                 ots_proof_hex, ots_pending_commitment_hex, ots_calendar_url, \
-                ots_bitcoin_block_height, ots_bitcoin_merkle_root_hex, anchored_at \
-             ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
+                ots_bitcoin_block_height, ots_bitcoin_merkle_root_hex, rekor_witness, anchored_at \
+             ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
                 CASE WHEN $2 = 'anchored' THEN now() ELSE NULL END)",
         )
         .bind(&batch.batch_id)
@@ -1865,6 +1947,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         .bind(&batch.ots_calendar_url)
         .bind(batch.ots_bitcoin_block_height.map(|h| h as i64))
         .bind(&batch.ots_bitcoin_merkle_root_hex)
+        .bind(rekor_json)
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -1900,6 +1983,11 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         &self,
         limit: usize,
     ) -> Result<Vec<crate::custody::PendingOtsBatch>, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let rows: Vec<(String, serde_json::Value, String, String, String)> = sqlx::query_as(
             "SELECT batch_id, checkpoint, ots_proof_hex, ots_pending_commitment_hex, ots_calendar_url \
              FROM ask_custody_batches \
@@ -1911,9 +1999,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
              LIMIT $1",
         )
         .bind(limit as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
 
         let mut out = Vec::with_capacity(rows.len());
         for (
@@ -1945,6 +2034,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         merkle_root_hex: &str,
     ) -> Result<(), String> {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         sqlx::query(
             "UPDATE ask_custody_batches \
              SET status = 'anchored', \
@@ -1974,31 +2067,174 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
     }
 }
 
+/// Sink for Kafka dead-letter publication of permanent poison-pill records.
+#[async_trait]
+pub trait DlqPublisher: Send + Sync {
+    async fn publish_dlq(
+        &self,
+        source_partition: i32,
+        source_offset: i64,
+        reason: &'static str,
+        key: Option<Vec<u8>>,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), String>;
+}
+
+/// Multi-partition Kafka client with dedicated `<topic>.dlq` dead-letter topic.
 pub struct KafkaBus {
     pub topic: String,
+    pub dlq_topic: String,
+    /// Primary partition client (lowest partition ID, typically 0).
     pub partition: Arc<PartitionClient>,
+    /// All discovered partition clients keyed by partition ID.
+    pub partitions: BTreeMap<i32, Arc<PartitionClient>>,
+    /// Partition 0 client for `<topic>.dlq`.
+    pub dlq_partition: Arc<PartitionClient>,
 }
+
 impl KafkaBus {
-    /// Topic provisioning is deployment-owned: one partition, no consumer-group offsets.
+    /// Discover all partitions of `topic`, connect partition clients, and ensure
+    /// the companion `<topic>.dlq` dead-letter topic is provisioned and connected.
     pub async fn connect(brokers: Vec<String>, topic: String) -> Result<Self, String> {
-        let partition = tokio::time::timeout(Duration::from_secs(10), async {
+        let dlq_topic = format!("{topic}.dlq");
+        let (partitions, dlq_partition) = tokio::time::timeout(Duration::from_secs(10), async {
             let client = ClientBuilder::new(brokers)
                 .build()
                 .await
                 .map_err(|e| e.to_string())?;
-            client
-                .partition_client(topic.clone(), 0, UnknownTopicHandling::Error)
+            let topics = client.list_topics().await.map_err(|e| e.to_string())?;
+
+            let mut partition_ids: Vec<i32> = topics
+                .iter()
+                .find(|t| t.name == topic)
+                .map(|t| t.partitions.iter().copied().collect())
+                .unwrap_or_else(|| vec![0]);
+            if partition_ids.is_empty() {
+                partition_ids.push(0);
+            }
+            partition_ids.sort_unstable();
+            partition_ids.dedup();
+
+            let mut partitions = BTreeMap::new();
+            for pid in partition_ids {
+                let pc = client
+                    .partition_client(topic.clone(), pid, UnknownTopicHandling::Error)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                partitions.insert(pid, Arc::new(pc));
+            }
+
+            if !topics.iter().any(|t| t.name == dlq_topic) {
+                let controller = client
+                    .controller_client()
+                    .map_err(|e| format!("Kafka controller client unavailable: {e}"))?;
+                if let Err(err) = controller.create_topic(&dlq_topic, 1, 1, 5_000).await {
+                    let msg = err.to_string();
+                    if !msg.contains("TopicAlreadyExists") {
+                        return Err(format!("failed to provision DLQ topic {dlq_topic}: {msg}"));
+                    }
+                }
+            }
+
+            let dlq_pc = client
+                .partition_client(dlq_topic.clone(), 0, UnknownTopicHandling::Retry)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| format!("failed to connect DLQ topic {dlq_topic}: {e}"))?;
+
+            Ok::<_, String>((partitions, Arc::new(dlq_pc)))
         })
         .await
         .map_err(|_| "Kafka connection timed out")??;
+
+        let partition = partitions
+            .values()
+            .next()
+            .cloned()
+            .ok_or_else(|| "Kafka topic has no partitions".to_string())?;
+
         Ok(Self {
             topic,
-            partition: Arc::new(partition),
+            dlq_topic,
+            partition,
+            partitions,
+            dlq_partition,
         })
     }
+
+    /// Deterministically select a partition for `routing_key` (typically `tenant_id`).
+    pub fn partition_for_key(&self, routing_key: &str) -> (i32, &Arc<PartitionClient>) {
+        let count = self.partitions.len();
+        let digest = blake3::hash(routing_key.as_bytes());
+        let mut idx_bytes = [0u8; 8];
+        idx_bytes.copy_from_slice(&digest.as_bytes()[..8]);
+        let target_idx = (u64::from_le_bytes(idx_bytes) as usize) % count;
+        let (&pid, client) = self
+            .partitions
+            .iter()
+            .nth(target_idx)
+            .expect("KafkaBus has at least one partition");
+        (pid, client)
+    }
+
+    /// Publish a raw record to a specific partition (useful for multi-partition tests).
+    pub async fn produce_raw(&self, partition: i32, record: Record) -> Result<i64, String> {
+        let client = self
+            .partitions
+            .get(&partition)
+            .ok_or_else(|| format!("unknown Kafka partition {partition}"))?;
+        let offsets = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.produce(vec![record], Compression::NoCompression),
+        )
+        .await
+        .map_err(|_| "Kafka produce timed out")?
+        .map_err(|e| e.to_string())?;
+        offsets
+            .into_iter()
+            .next()
+            .ok_or_else(|| "Kafka produce returned no offset".to_string())
+    }
 }
+
+#[async_trait]
+impl DlqPublisher for KafkaBus {
+    async fn publish_dlq(
+        &self,
+        source_partition: i32,
+        source_offset: i64,
+        reason: &'static str,
+        key: Option<Vec<u8>>,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        let mut headers = BTreeMap::new();
+        headers.insert("x-dlq-reason".to_string(), reason.as_bytes().to_vec());
+        headers.insert("x-source-topic".to_string(), self.topic.as_bytes().to_vec());
+        headers.insert(
+            "x-source-partition".to_string(),
+            source_partition.to_string().into_bytes(),
+        );
+        headers.insert(
+            "x-source-offset".to_string(),
+            source_offset.to_string().into_bytes(),
+        );
+        let record = Record {
+            key,
+            value,
+            headers,
+            timestamp: rskafka::chrono::Utc::now(),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.dlq_partition
+                .produce(vec![record], Compression::NoCompression),
+        )
+        .await
+        .map_err(|_| "Kafka DLQ publish timed out")?
+        .map_err(|e| format!("Kafka DLQ publish failed: {e}"))?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl EventPublisher for KafkaBus {
     async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
@@ -2011,12 +2247,94 @@ impl EventPublisher for KafkaBus {
                 .collect(),
             timestamp: rskafka::chrono::Utc::now(),
         };
-        self.partition
+        let (_pid, client) = self.partition_for_key(&event.proof.tenant_id);
+        client
             .produce(vec![record], Compression::NoCompression)
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+/// Explicit PostgreSQL connection pool sizing and acquire timeouts separating
+/// request-serving HTTP queries from background worker pools.
+#[derive(Debug, Clone, Copy)]
+pub struct SplitPgPoolsConfig {
+    pub http_max_connections: u32,
+    pub http_acquire_timeout: Duration,
+    pub worker_max_connections: u32,
+    pub worker_acquire_timeout: Duration,
+}
+
+impl Default for SplitPgPoolsConfig {
+    fn default() -> Self {
+        Self {
+            http_max_connections: 10,
+            http_acquire_timeout: Duration::from_secs(2),
+            worker_max_connections: 5,
+            worker_acquire_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+impl SplitPgPoolsConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(v) = std::env::var("ARKHE_ASK_HTTP_DB_MAX_CONNS") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                if n > 0 {
+                    cfg.http_max_connections = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("ARKHE_ASK_HTTP_DB_ACQUIRE_TIMEOUT_MS") {
+            if let Ok(ms) = v.trim().parse::<u64>() {
+                if ms > 0 {
+                    cfg.http_acquire_timeout = Duration::from_millis(ms);
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("ARKHE_ASK_WORKER_DB_MAX_CONNS") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                if n > 0 {
+                    cfg.worker_max_connections = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("ARKHE_ASK_WORKER_DB_ACQUIRE_TIMEOUT_MS") {
+            if let Ok(ms) = v.trim().parse::<u64>() {
+                if ms > 0 {
+                    cfg.worker_acquire_timeout = Duration::from_millis(ms);
+                }
+            }
+        }
+        cfg
+    }
+
+    pub async fn connect(&self, database_url: &str) -> Result<SplitPgPools, String> {
+        let http = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(self.http_max_connections)
+            .acquire_timeout(self.http_acquire_timeout)
+            .connect(database_url)
+            .await
+            .map_err(|e| format!("HTTP Postgres pool connection failed: {e}"))?;
+        let worker = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(self.worker_max_connections)
+            .acquire_timeout(self.worker_acquire_timeout)
+            .connect(database_url)
+            .await
+            .map_err(|e| format!("worker Postgres pool connection failed: {e}"))?;
+        crate::telemetry::record_db_pool_metrics("http", &http);
+        crate::telemetry::record_db_pool_metrics("worker", &worker);
+        Ok(SplitPgPools { http, worker })
+    }
+}
+
+/// Isolated HTTP and worker PostgreSQL pools.
+#[derive(Clone)]
+pub struct SplitPgPools {
+    pub http: PgPool,
+    pub worker: PgPool,
 }
 
 #[derive(Debug, Clone, Copy)]

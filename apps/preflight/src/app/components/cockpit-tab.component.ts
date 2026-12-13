@@ -1,15 +1,114 @@
 import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
-import {C2paVerifiedStatus} from '../models/tab-views.types';
+import {C2paVerifiedStatus, LocalJumbfNotice} from '../models/tab-views.types';
 import {SampleScenario} from '../services/sample-ledgers';
+import {AccessibleFileUploadComponent} from './accessible-file-upload.component';
 
 @Component({
   selector: 'app-cockpit-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, AccessibleFileUploadComponent],
   template: `
     <div class="space-y-6">
+      <!-- Compact Horizontal Intake Strip (Drag & Drop Audio + JSON Ledger) -->
+      <app-accessible-file-upload
+        inputId="landing-intake-file-input"
+        variant="dropzone"
+        label="Importar Arquivos"
+        srLabelSuffix="de áudio ou Ledger JSON para verificação rápida"
+        tooltip="Arraste ou selecione arquivos WAV, MP3, FLAC, M4A ou Ledger JSON"
+        accept="audio/*,.json,application/json"
+        [multiple]="true"
+        dropHint="Arraste áudio ou Ledger JSON aqui para verificação rápida"
+        formatHint="WAV · MP3 · FLAC · M4A · JSON"
+        (filesSelected)="intakeFilesSelected.emit($event)"
+        (unsupportedFilesDropped)="unsupportedIntakeFiles.emit($event)" />
+
+      <!-- JUMBF Structural Notice Bar(s) for Locally Uploaded Audio -->
+      @for (notice of localJumbfNotices(); track notice.target) {
+        @if (notice.scan.detected) {
+          <section
+            aria-label="Aviso de leitura estrutural JUMBF"
+            [attr.data-testid]="'jumbf-notice-' + notice.target"
+            class="rounded-2xl border border-amber-500/40 bg-amber-500/10 backdrop-blur-md px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div class="flex items-start lg:items-center gap-3 min-w-0">
+              <mat-icon class="text-[20px] text-amber-400 mt-0.5 lg:mt-0 shrink-0" svgIcon="warning"></mat-icon>
+              <div class="space-y-0.5 min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-xs font-semibold text-amber-300">Leitura Estrutural JUMBF (Navegador)</span>
+                  <span class="text-[11px] font-mono text-slate-200 bg-slate-950/70 border border-slate-700/70 px-2 py-0.5 rounded-lg">
+                    Alvo {{ notice.target }} · {{ notice.fileName }}
+                  </span>
+                  <span class="text-[10px] font-mono uppercase text-amber-200 bg-amber-950/60 border border-amber-700/50 px-1.5 py-0.5 rounded">
+                    {{ notice.scan.container }} / {{ notice.scan.boxType || 'jumb' }}
+                  </span>
+                </div>
+                <p class="text-xs text-slate-200">
+                  Manifesto C2PA detectado
+                  · Gerador: <span class="font-medium text-white">{{ notice.scan.claimGenerator || 'Não informado' }}</span>
+                  @if (notice.scan.title) {
+                    · Título: <span class="font-medium text-white">{{ notice.scan.title }}</span>
+                  }
+                  · Hard Binding SHA-256:
+                  <span
+                    class="font-mono font-semibold"
+                    [class.text-emerald-300]="notice.status.hard_binding === 'match'"
+                    [class.text-rose-300]="notice.status.hard_binding === 'mismatch'"
+                    [class.text-amber-300]="notice.status.hard_binding === 'not_checked'">
+                    {{ notice.status.hard_binding === 'match' ? 'compatível' : notice.status.hard_binding === 'mismatch' ? 'divergente' : 'não presente' }}
+                  </span>
+                </p>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2.5 lg:shrink-0">
+              <span class="text-[11px] font-mono text-amber-300 bg-slate-950/70 border border-amber-500/30 px-2.5 py-1 rounded-lg">
+                Assinatura X.509 requer validação via CLI
+              </span>
+              <button
+                type="button"
+                [attr.data-testid]="'jumbf-download-cli-btn-' + notice.target"
+                (click)="downloadPythonScript.emit()"
+                class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer">
+                <mat-icon class="text-sm text-amber-400" svgIcon="download"></mat-icon>
+                <span>Baixar Script Python</span>
+              </button>
+            </div>
+          </section>
+        } @else {
+          <section
+            aria-label="Aviso de manifesto C2PA ausente"
+            [attr.data-testid]="'jumbf-missing-' + notice.target"
+            class="rounded-2xl border border-rose-500/40 bg-rose-950/30 backdrop-blur-md px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div class="flex items-start lg:items-center gap-3 min-w-0">
+              <mat-icon class="text-[20px] text-rose-400 mt-0.5 lg:mt-0 shrink-0" svgIcon="error_outline"></mat-icon>
+              <div class="space-y-0.5 min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-xs font-semibold text-rose-300">Manifesto C2PA Ausente (Leitura JUMBF)</span>
+                  <span class="text-[11px] font-mono text-slate-200 bg-slate-950/70 border border-slate-700/70 px-2 py-0.5 rounded-lg">
+                    Alvo {{ notice.target }} · {{ notice.fileName }}
+                  </span>
+                </div>
+                <p class="text-xs text-slate-200">
+                  Nenhum superbox JUMBF C2PA encontrado no contêiner <span class="font-mono text-rose-200">{{ notice.scan.container }}</span>.
+                  Os sinalizadores de demonstração C2PA foram limpos e <span class="font-mono text-rose-300">I10v{{ notice.target }}</span> foi marcado como ausente.
+                </p>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2.5 lg:shrink-0">
+              <button
+                type="button"
+                [attr.data-testid]="'jumbf-download-cli-btn-' + notice.target"
+                (click)="downloadPythonScript.emit()"
+                class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer">
+                <mat-icon class="text-sm text-rose-300" svgIcon="download"></mat-icon>
+                <span>Baixar Script Python</span>
+              </button>
+            </div>
+          </section>
+        }
+      }
+
       <!-- Status Banner -->
       @if (verificationReport(); as rep) {
         <div
@@ -329,7 +428,11 @@ export class CockpitTabComponent {
   readonly audioAComputedSha = input.required<string>();
   readonly audioBComputedSha = input.required<string>();
   readonly currentlyPlaying = input<'A' | 'B' | null>(null);
+  readonly localJumbfNotices = input<readonly LocalJumbfNotice[]>([]);
 
+  readonly intakeFilesSelected = output<File[]>();
+  readonly unsupportedIntakeFiles = output<string[]>();
+  readonly downloadPythonScript = output<void>();
   readonly copyCli = output<void>();
   readonly downloadLedger = output<void>();
   readonly selectScenario = output<string>();
@@ -338,4 +441,7 @@ export class CockpitTabComponent {
   readonly playAudio = output<'A' | 'B'>();
   readonly tamperAudio = output<'A' | 'B'>();
   readonly restoreAudio = output<'A' | 'B'>();
+  readonly landingFilesDropped = output<File[]>();
+  readonly dismissDropzoneError = output<void>();
+  readonly selectInspectorTarget = output<'A' | 'B'>();
 }

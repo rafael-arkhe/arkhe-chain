@@ -136,7 +136,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         .ok_or_else(|| "--config or ARKHE_AP2_ROLE_CONFIG is required".to_string())?;
     let database_url = cli
         .database_url
-        .or_else(|| std::env::var("ARKHE_AP2_ROLE_DATABASE_URL").ok())
+        .or_else(|| std::env::var("ARKHE_AP2_DATABASE_URL").ok())
         .or_else(|| std::env::var("DATABASE_URL").ok())
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| {

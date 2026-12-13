@@ -316,16 +316,19 @@ impl TrustAnchorStore {
         Self::from_pem_file(path)
     }
 
-    /// Loads the bundled ITI ICP-Brasil AC-Raiz root CA certificates (`v5`, `v10`, `v11`, `v12`).
+    /// Loads the bundled official ITI ICP-Brasil AC-Raiz root CA certificates
+    /// (v5, v10, v11, and v12).
     pub fn bundled_icp_brasil() -> Result<Self, CertificateError> {
         let mut store = Self::empty();
         for pem in BUNDLED_ICP_BRASIL_ROOT_PEMS {
-            let loaded = Self::from_pem_bundle(pem.as_bytes())?;
-            store.roots.extend(loaded.roots);
+            let parsed = parse_pem_certificates(pem.as_bytes())?;
+            for cert in parsed {
+                store.add_root_ca(&cert.der)?;
+            }
         }
         if store.is_empty() {
             return Err(CertificateError::UntrustedChain(
-                "bundled ITI ICP-Brasil root CA store is empty".into(),
+                "bundled ICP-Brasil root CA list contains no certificates".into(),
             ));
         }
         Ok(store)
@@ -1205,6 +1208,11 @@ pub fn extract_ocsp_urls(cert: &Certificate) -> Result<Vec<String>, CertificateE
         }
     }
     Ok(urls)
+}
+
+/// Alias for [`extract_ocsp_urls`] kept for backward compatibility with callers and tests.
+pub fn extract_ocsp_responders(cert: &Certificate) -> Result<Vec<String>, CertificateError> {
+    extract_ocsp_urls(cert)
 }
 
 /// Constructs a DER-encoded RFC 6960 `OCSPRequest` for `(leaf, issuer)` using SHA-256 `CertID`.
