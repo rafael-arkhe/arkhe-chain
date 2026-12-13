@@ -8,7 +8,9 @@ use crate::actuators::{
 };
 use crate::barrier::{BarrierError, BarrierSupervisor, ReconciliationRecord, SafeStopMode};
 use crate::cia402::{control_bits, Cia402State, RxPdo, TxPdo};
-use crate::ring::{RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth};
+use crate::ring::{
+    RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth, TransportMode,
+};
 use crate::sdo::{SdoChannel, SdoError, SdoRequest, SdoResponse};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, MediatedGrant};
@@ -42,6 +44,7 @@ pub enum MasterError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BusTelemetrySnapshot {
     pub cycle_seq: u64,
+    pub transport_mode: TransportMode,
     pub upper_dof_count: usize,
     pub lower_dof_count: usize,
     pub energized: bool,
@@ -268,6 +271,11 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
     /// Retorna o log de reconciliações de preempção da barreira.
     pub fn reconciliation_log(&self) -> &[ReconciliationRecord] {
         self.barrier.reconciliation_log()
+    }
+
+    /// Conclui a reconciliação explícita de operador após inspeção dos 33 drives.
+    pub fn acknowledge_reconciliation(&mut self) {
+        self.barrier.acknowledge_reconciliation();
     }
 
     /// Solicita concessão mediada da `arkhe-barrier` para autorizar a energização dos drives.
@@ -512,6 +520,7 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
     pub fn telemetry_snapshot(&self) -> BusTelemetrySnapshot {
         BusTelemetrySnapshot {
             cycle_seq: self.cycle_seq,
+            transport_mode: self.transport.transport_mode(),
             upper_dof_count: UPPER_DOF_COUNT,
             lower_dof_count: LOWER_DOF_COUNT,
             energized: self.energized,
