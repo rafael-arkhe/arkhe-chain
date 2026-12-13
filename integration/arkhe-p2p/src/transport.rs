@@ -4,13 +4,59 @@ use crate::{
     EndpointPolicy, Error, Limits,
 };
 use futures_util::TryStreamExt;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 use tokio_util::io::StreamReader;
 use url::Url;
+
+#[derive(Clone, Debug)]
+struct OriginHealth {
+    successes: u64,
+    failures: u64,
+    consecutive_failures: u32,
+    ema_latency_ms: f64,
+}
+
+impl Default for OriginHealth {
+    fn default() -> Self {
+        Self {
+            successes: 0,
+            failures: 0,
+            consecutive_failures: 0,
+            ema_latency_ms: 50.0,
+        }
+    }
+}
+
+impl OriginHealth {
+    fn score(&self) -> f64 {
+        let base = 100.0 + (self.successes.min(50) as f64) * 2.0;
+        let fail_penalty = (self.failures.min(50) as f64) * 15.0
+            + (self.consecutive_failures.min(10) as f64) * 40.0;
+        let latency_penalty = (self.ema_latency_ms / 25.0).min(40.0);
+        base - fail_penalty - latency_penalty
+    }
+
+    fn record_success(&mut self, elapsed: Duration) {
+        self.successes = self.successes.saturating_add(1);
+        self.consecutive_failures = 0;
+        let ms = elapsed.as_secs_f64() * 1000.0;
+        self.ema_latency_ms = self.ema_latency_ms * 0.7 + ms * 0.3;
+    }
+
+    fn record_failure(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+    }
+}
 
 pub struct BlossomTransport {
     client: reqwest::Client,
     origins: Vec<Url>,
     policy: EndpointPolicy,
+    health: Arc<Mutex<HashMap<String, OriginHealth>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +88,7 @@ impl BlossomTransport {
             _ => Err(Incomplete { attempts }),
         }
     }
+
     pub fn new(origins: Vec<Url>, policy: EndpointPolicy) -> Result<Self, Error> {
         if origins.is_empty()
             || origins.len() > 16
@@ -54,29 +101,69 @@ impl BlossomTransport {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let mut health_map = HashMap::with_capacity(origins.len());
+        for origin in &origins {
+            health_map.insert(origin.to_string(), OriginHealth::default());
+        }
         Ok(Self {
             client,
             origins,
             policy,
+            health: Arc::new(Mutex::new(health_map)),
         })
     }
 
-    /// One Hashtree block, accepted only if SHA-256 of the stored bytes equals
-    /// `hash`. Blocks are self-certifying by SHA-256; logical-file BLAKE3 is
-    /// checked later by `hashtree::HashtreeVerifier`, never per block.
-    pub async fn fetch_block(&self, hash: [u8; 32], limits: Limits) -> Result<Vec<u8>, Error> {
-        let limits = limits.validate()?;
-        let url = self.origins[0]
+    /// Returns the current adaptive health score for `origin`.
+    pub fn origin_health_score(&self, origin: &Url) -> Option<f64> {
+        self.health
+            .lock()
+            .ok()
+            .and_then(|map| map.get(origin.as_str()).map(OriginHealth::score))
+    }
+
+    fn ranked_origins(&self) -> Vec<Url> {
+        let mut scored: Vec<(usize, f64, Url)> = {
+            let guard = self.health.lock().ok();
+            self.origins
+                .iter()
+                .enumerate()
+                .map(|(idx, origin)| {
+                    let score = guard
+                        .as_ref()
+                        .and_then(|map| map.get(origin.as_str()))
+                        .map_or(100.0, OriginHealth::score);
+                    (idx, score, origin.clone())
+                })
+                .collect()
+        };
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scored.into_iter().map(|(_, _, u)| u).collect()
+    }
+
+    async fn fetch_block_from_origin(
+        client: reqwest::Client,
+        origin: Url,
+        hash: [u8; 32],
+        max_bytes: usize,
+        health: Arc<Mutex<HashMap<String, OriginHealth>>>,
+    ) -> Result<Vec<u8>, Error> {
+        let started = Instant::now();
+        let origin_key = origin.to_string();
+        let url = origin
             .join(&hex::encode(hash))
             .map_err(|_| Error::InvalidInput)?;
-        tokio::time::timeout(limits.deadline, async {
-            let mut response = self.client.get(url).send().await?;
+        let outcome = async {
+            let mut response = client.get(url).send().await?;
             if response.status() != reqwest::StatusCode::OK {
                 return Err(Error::HttpStatus(response.status().as_u16()));
             }
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await? {
-                if chunk.len() > limits.max_bytes.saturating_sub(bytes.len()) {
+                if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
                     return Err(Error::TooLarge);
                 }
                 bytes.extend_from_slice(&chunk);
@@ -85,6 +172,104 @@ impl BlossomTransport {
                 return Err(Error::Sha256Mismatch);
             }
             Ok(bytes)
+        }
+        .await;
+
+        if let Ok(mut map) = health.lock() {
+            let entry = map.entry(origin_key).or_default();
+            if outcome.is_ok() {
+                entry.record_success(started.elapsed());
+            } else {
+                entry.record_failure();
+            }
+        }
+        outcome
+    }
+
+    /// One Hashtree block, accepted only if SHA-256 of the stored bytes equals
+    /// `hash`. Runs hedged multi-origin failover across health-ranked origins.
+    pub async fn fetch_block(&self, hash: [u8; 32], limits: Limits) -> Result<Vec<u8>, Error> {
+        let limits = limits.validate()?;
+        let ranked = self.ranked_origins();
+        let hedge_delay = (limits.deadline / 4)
+            .max(Duration::from_millis(20))
+            .min(Duration::from_millis(200));
+
+        tokio::time::timeout(limits.deadline, async {
+            let mut in_flight: JoinSet<Result<Vec<u8>, Error>> = JoinSet::new();
+            let mut next_idx = 0usize;
+            let mut last_err: Option<Error> = None;
+
+            // Launch primary healthiest origin immediately.
+            if let Some(origin) = ranked.get(next_idx) {
+                next_idx += 1;
+                in_flight.spawn(Self::fetch_block_from_origin(
+                    self.client.clone(),
+                    origin.clone(),
+                    hash,
+                    limits.max_bytes,
+                    Arc::clone(&self.health),
+                ));
+            }
+
+            loop {
+                if next_idx < ranked.len() {
+                    match tokio::time::timeout(hedge_delay, in_flight.join_next()).await {
+                        Ok(Some(Ok(Ok(bytes)))) => {
+                            in_flight.abort_all();
+                            return Ok(bytes);
+                        }
+                        Ok(Some(Ok(Err(err)))) => {
+                            last_err = Some(err);
+                            // Immediately fail over to next healthiest origin.
+                            let origin = ranked[next_idx].clone();
+                            next_idx += 1;
+                            in_flight.spawn(Self::fetch_block_from_origin(
+                                self.client.clone(),
+                                origin,
+                                hash,
+                                limits.max_bytes,
+                                Arc::clone(&self.health),
+                            ));
+                        }
+                        Ok(Some(Err(_))) => {
+                            let origin = ranked[next_idx].clone();
+                            next_idx += 1;
+                            in_flight.spawn(Self::fetch_block_from_origin(
+                                self.client.clone(),
+                                origin,
+                                hash,
+                                limits.max_bytes,
+                                Arc::clone(&self.health),
+                            ));
+                        }
+                        Ok(None) | Err(_) => {
+                            // Hedge delay elapsed without answer: launch next healthiest origin concurrently.
+                            let origin = ranked[next_idx].clone();
+                            next_idx += 1;
+                            in_flight.spawn(Self::fetch_block_from_origin(
+                                self.client.clone(),
+                                origin,
+                                hash,
+                                limits.max_bytes,
+                                Arc::clone(&self.health),
+                            ));
+                        }
+                    }
+                } else {
+                    match in_flight.join_next().await {
+                        Some(Ok(Ok(bytes))) => {
+                            in_flight.abort_all();
+                            return Ok(bytes);
+                        }
+                        Some(Ok(Err(err))) => {
+                            last_err = Some(err);
+                        }
+                        Some(Err(_)) => {}
+                        None => return Err(last_err.unwrap_or(Error::Timeout)),
+                    }
+                }
+            }
         })
         .await
         .map_err(|_| Error::Timeout)?

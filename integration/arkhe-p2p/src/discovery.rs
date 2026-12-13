@@ -1,5 +1,5 @@
 use crate::{EndpointPolicy, Error};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{future::join_all, SinkExt, StreamExt};
 use nostr::Event;
 use serde_json::{json, Value};
 use std::{collections::HashSet, time::Duration};
@@ -27,12 +27,21 @@ pub struct DiscoveryObservation {
     pub rejected_events: usize,
 }
 
+#[derive(Default)]
+struct RelayResult {
+    candidates: Vec<Candidate>,
+    eose: Option<String>,
+    diagnostics: Vec<String>,
+    rejected_events: usize,
+}
+
 pub struct NostrDiscovery {
     relays: Vec<Url>,
     policy: EndpointPolicy,
     deadline: Duration,
-    max_events: usize,
+    max_events_per_relay: usize,
     max_candidates: usize,
+    trusted_publishers: Option<HashSet<String>>,
 }
 
 impl NostrDiscovery {
@@ -58,82 +67,178 @@ impl NostrDiscovery {
             relays,
             policy,
             deadline,
-            max_events,
+            max_events_per_relay: max_events,
             max_candidates,
+            trusted_publishers: None,
         })
     }
 
+    /// Restricts discovery to signed events emitted by the given lowercase hex pubkeys
+    /// (fail-closed: rejects empty or malformed publisher sets).
+    pub fn with_trusted_publishers(
+        mut self,
+        publishers: impl IntoIterator<Item = String>,
+    ) -> Result<Self, Error> {
+        let mut set = HashSet::new();
+        for pk in publishers {
+            let normalized = pk.to_ascii_lowercase();
+            if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::InvalidInput);
+            }
+            set.insert(normalized);
+        }
+        if set.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        self.trusted_publishers = Some(set);
+        Ok(self)
+    }
+
+    /// Queries all configured relays concurrently with isolated per-relay event and candidate
+    /// budgets so one malicious relay cannot eclipse honest relays.
     /// Caller supplies the expected SHA-256; a discovered BLAKE3 is never trusted.
     pub async fn lookup(&self, sha256: [u8; 32]) -> DiscoveryObservation {
+        let per_relay_candidates = self.max_candidates;
+        let futures = self
+            .relays
+            .iter()
+            .map(|relay| self.query_relay(relay, sha256, per_relay_candidates));
+        let results = join_all(futures).await;
+
         let mut observation = DiscoveryObservation::default();
-        let mut seen = HashSet::new();
-        let per_relay = (self.deadline / self.relays.len() as u32).max(Duration::from_millis(1));
-        let mut frames = 0usize;
-        for relay in &self.relays {
-            if frames >= self.max_events || observation.candidates.len() >= self.max_candidates {
-                observation
-                    .diagnostics
-                    .push("observation budget exhausted".into());
-                break;
+        let mut per_relay_queues: Vec<std::collections::VecDeque<Candidate>> =
+            Vec::with_capacity(results.len());
+
+        for res in results {
+            observation.rejected_events += res.rejected_events;
+            if let Some(eose) = res.eose {
+                observation.relay_eose.push(eose);
             }
-            let query = async {
-                let config = WebSocketConfig::default()
-                    .max_message_size(Some(64 * 1024))
-                    .max_frame_size(Some(64 * 1024));
-                let (mut socket, _) =
-                    connect_async_with_config(relay.as_str(), Some(config), false)
-                        .await
-                        .map_err(|_| ())?;
-                socket.send(Message::Text(json!(["REQ", "arkhe-lookup", {"kinds":[1063],"#x":[hex::encode(sha256)],"limit":self.max_events}]).to_string().into())).await.map_err(|_| ())?;
-                while let Some(message) = socket.next().await {
-                    frames += 1;
-                    if frames > self.max_events {
-                        return Err(());
-                    }
-                    let message = message.map_err(|_| ())?;
-                    let Message::Text(text) = message else {
-                        continue;
-                    };
-                    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                        observation.rejected_events += 1;
-                        continue;
-                    };
-                    if value[0] == "EOSE" && value[1] == "arkhe-lookup" {
-                        observation.relay_eose.push(relay.to_string());
-                        return Ok(());
-                    }
-                    if value[0] != "EVENT" || value[1] != "arkhe-lookup" {
-                        continue;
-                    }
-                    let candidate = serde_json::from_value::<Event>(value[2].clone())
-                        .ok()
-                        .and_then(|event| self.candidate(&event, sha256));
-                    if let Some(candidate) = candidate {
-                        if seen.insert(candidate.url.to_string()) {
-                            observation.candidates.push(candidate);
-                        }
-                        if observation.candidates.len() >= self.max_candidates {
-                            return Err(());
-                        }
-                    } else {
-                        observation.rejected_events += 1;
+            observation.diagnostics.extend(res.diagnostics);
+            per_relay_queues.push(res.candidates.into());
+        }
+
+        // Fair round-robin merge across relays so no single relay can monopolize candidate slots.
+        let mut seen = HashSet::new();
+        loop {
+            let mut progressed = false;
+            for queue in &mut per_relay_queues {
+                if observation.candidates.len() >= self.max_candidates {
+                    break;
+                }
+                while let Some(candidate) = queue.pop_front() {
+                    if seen.insert(candidate.url.to_string()) {
+                        observation.candidates.push(candidate);
+                        progressed = true;
+                        break;
                     }
                 }
-                Err(())
-            };
-            if !matches!(tokio::time::timeout(per_relay, query).await, Ok(Ok(()))) {
-                observation.diagnostics.push(format!(
-                    "relay incomplete: {}",
-                    relay.origin().ascii_serialization()
-                ));
+            }
+            if !progressed || observation.candidates.len() >= self.max_candidates {
+                break;
             }
         }
+
         observation
+    }
+
+    async fn query_relay(
+        &self,
+        relay: &Url,
+        sha256: [u8; 32],
+        per_relay_candidates: usize,
+    ) -> RelayResult {
+        let mut result = RelayResult::default();
+        let mut seen_local = HashSet::new();
+        let mut frames = 0usize;
+
+        let query = async {
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(64 * 1024))
+                .max_frame_size(Some(64 * 1024));
+            let (mut socket, _) = connect_async_with_config(relay.as_str(), Some(config), false)
+                .await
+                .map_err(|_| ())?;
+            socket
+                .send(Message::Text(
+                    json!([
+                        "REQ",
+                        "arkhe-lookup",
+                        {
+                            "kinds": [1063],
+                            "#x": [hex::encode(sha256)],
+                            "limit": self.max_events_per_relay
+                        }
+                    ])
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .map_err(|_| ())?;
+            while let Some(message) = socket.next().await {
+                frames += 1;
+                if frames > self.max_events_per_relay {
+                    result.diagnostics.push(format!(
+                        "relay event budget exhausted: {}",
+                        relay.origin().ascii_serialization()
+                    ));
+                    return Err(());
+                }
+                let message = message.map_err(|_| ())?;
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    result.rejected_events += 1;
+                    continue;
+                };
+                if value[0] == "EOSE" && value[1] == "arkhe-lookup" {
+                    result.eose = Some(relay.to_string());
+                    return Ok(());
+                }
+                if value[0] != "EVENT" || value[1] != "arkhe-lookup" {
+                    continue;
+                }
+                let candidate = serde_json::from_value::<Event>(value[2].clone())
+                    .ok()
+                    .and_then(|event| self.candidate(&event, sha256));
+                if let Some(candidate) = candidate {
+                    if seen_local.insert(candidate.url.to_string()) {
+                        result.candidates.push(candidate);
+                    }
+                    if result.candidates.len() >= per_relay_candidates {
+                        result.diagnostics.push(format!(
+                            "relay candidate budget exhausted: {}",
+                            relay.origin().ascii_serialization()
+                        ));
+                        return Err(());
+                    }
+                } else {
+                    result.rejected_events += 1;
+                }
+            }
+            Err(())
+        };
+
+        if !matches!(tokio::time::timeout(self.deadline, query).await, Ok(Ok(()))) {
+            result.diagnostics.push(format!(
+                "relay incomplete: {}",
+                relay.origin().ascii_serialization()
+            ));
+        }
+
+        result
     }
 
     fn candidate(&self, event: &Event, expected: [u8; 32]) -> Option<Candidate> {
         if event.kind.as_u16() != 1063 || event.verify().is_err() {
             return None;
+        }
+        let pubkey_hex = event.pubkey.to_hex().to_ascii_lowercase();
+        if let Some(trusted) = &self.trusted_publishers {
+            if !trusted.contains(&pubkey_hex) {
+                return None;
+            }
         }
         let tag = |name: &str| -> Option<String> {
             let mut tags = event
@@ -165,7 +270,7 @@ impl NostrDiscovery {
             url,
             sha256: expected,
             mime: Some(mime),
-            publisher: Some(event.pubkey.to_hex()),
+            publisher: Some(pubkey_hex),
         })
     }
 }
