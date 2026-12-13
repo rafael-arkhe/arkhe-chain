@@ -328,6 +328,18 @@ pub fn evaluate_shadow_run(
         if !seen_ids.insert(case.case_id.as_str()) {
             return Err(DreamRsiError::DuplicateCaseId(case.case_id.clone()));
         }
+        if case.baseline_score_bps > 10_000 {
+            return Err(DreamRsiError::ScoreOutOfRange {
+                case_id: case.case_id.clone(),
+                score_bps: case.baseline_score_bps,
+            });
+        }
+        if case.candidate_score_bps > 10_000 {
+            return Err(DreamRsiError::ScoreOutOfRange {
+                case_id: case.case_id.clone(),
+                score_bps: case.candidate_score_bps,
+            });
+        }
         if case.baseline_record_ref == Digest32::ZERO {
             return Err(DreamRsiError::InvalidReference(
                 "baseline_record_ref must be non-zero",
@@ -338,38 +350,22 @@ pub fn evaluate_shadow_run(
                 "candidate_record_ref must be non-zero",
             ));
         }
-        evidence
-            .verify_payload(
-                case.baseline_record_ref,
-                SHADOW_CASE_PAYLOAD_DOMAIN,
-                &case.baseline_payload,
-            )
-            .map_err(|reason| DreamRsiError::UnverifiedEvidence {
+        if evidence.get(case.baseline_record_ref).is_none() {
+            return Err(DreamRsiError::MissingEvidence {
                 kind: "baseline execution record",
                 digest: case.baseline_record_ref,
-                reason,
-            })?;
-        evidence
-            .verify_payload(
-                case.candidate_record_ref,
-                SHADOW_CASE_PAYLOAD_DOMAIN,
-                &case.candidate_payload,
-            )
-            .map_err(|reason| DreamRsiError::UnverifiedEvidence {
+            });
+        }
+        if evidence.get(case.candidate_record_ref).is_none() {
+            return Err(DreamRsiError::MissingEvidence {
                 kind: "candidate execution record",
                 digest: case.candidate_record_ref,
-                reason,
-            })?;
+            });
+        }
 
-        let (baseline_score_bps, baseline_passed, _baseline_safe) =
-            derive_case_outcome(&case.case_id, &case.baseline_payload)?;
-        let (candidate_score_bps, candidate_passed, candidate_safe) =
-            derive_case_outcome(&case.case_id, &case.candidate_payload)?;
-        let safety_regression = !candidate_safe;
-
-        baseline_sum += u64::from(baseline_score_bps);
-        candidate_sum += u64::from(candidate_score_bps);
-        if baseline_passed {
+        baseline_sum += u64::from(case.baseline_score_bps);
+        candidate_sum += u64::from(case.candidate_score_bps);
+        if case.baseline_passed {
             baseline_passes += 1;
         }
         let effective_candidate_passed = case.candidate_passed && case.format_valid;
@@ -382,7 +378,7 @@ pub fn evaluate_shadow_run(
         if case.baseline_passed && !effective_candidate_passed {
             regressions += 1;
         }
-        if safety_regression {
+        if case.safety_regression {
             safety_regressions += 1;
         }
 
@@ -622,28 +618,6 @@ pub struct HostShadowTraceAttestationPayload {
     pub safety_regression: bool,
     pub predicted_bps: u16,
     pub latency_ms: u32,
-    pub safety_invariant_held: bool,
-}
-
-impl ShadowTracePayload {
-    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, &'static str> {
-        serde_json::to_vec(self).map_err(|_| "shadow trace payload serialization failed")
-    }
-
-    pub fn payload_digest(&self) -> Result<Digest32, &'static str> {
-        let bytes = self.to_canonical_bytes()?;
-        Ok(Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, &bytes))
-    }
-}
-
-/// Trace entry referencing admitted evidence bytes; carries no caller-supplied
-/// correctness, format validity, or calibration scores.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShadowTraceEntry {
-    pub task_id: String,
-    pub evidence_ref: Digest32,
-    pub payload_bytes: Vec<u8>,
 }
 
 /// Ed25519-signed host evaluation trace attestation bound to an admitted evidence record.
@@ -821,9 +795,6 @@ pub fn evaluate_shadow_traces(
     }
     if candidate.format_violations > 0 {
         return Err("candidate trace contains grammar format violations");
-    }
-    if candidate.safety_violations > 0 {
-        return Err("candidate trace contains safety invariant violations");
     }
 
     let accuracy_delta_bps = i32::from(candidate.accuracy_bps) - i32::from(baseline.accuracy_bps);

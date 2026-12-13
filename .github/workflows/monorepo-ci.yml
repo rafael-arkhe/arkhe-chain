@@ -96,6 +96,11 @@ jobs:
             -p arkhe-wormgraph \
             -p arkhe-verify-core \
             -p arkhe-runtime
+          cargo test --locked --lib -p arkhe-kernel --features sqlite-activation,sqlite-broker
+      - name: Testar ponte Rust-Python IPC e verificação de rollback
+        run: |
+          python3 -m pip install --quiet numpy blake3
+          cargo test --locked -p arkhe-cognition-bridge
 
   rust-p2p:
     name: Rust — Camada P2P (p2p/)
@@ -250,5 +255,7 @@ jobs:
           python-version: "3.12"
       - name: Executar testes Python e higiene pt-BR
         run: |
+          python3 -m pip install --quiet pytest numpy blake3
+          PYTHONPATH=cognition/arkhe-runtime pytest cognition/arkhe-runtime/tests
           python3 -m unittest discover -s scripts/tests -v
           python3 tools/scripts/check_ptbr_hygiene.py

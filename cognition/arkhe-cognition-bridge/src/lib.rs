@@ -6,6 +6,7 @@
 //! authorization authority until validated by `ContainmentGate`.
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -13,6 +14,7 @@ use std::time::Duration;
 
 use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 use wait_timeout::ChildExt;
 
@@ -94,6 +96,25 @@ struct WorkerRequest<'a> {
     external_goal: Option<&'a str>,
 }
 
+#[derive(Debug, Serialize)]
+struct SnapshotWorkerRequest<'a> {
+    op: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    telemetry: Option<&'a TelemetryInput>,
+    advance_step: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    external_goal: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct RestoreWorkerRequest<'a> {
+    op: &'static str,
+    checkpoint_handle: &'a str,
+    target_layer_states: &'a BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulate_corrupt_layer: Option<&'a str>,
+}
+
 #[derive(Debug, Deserialize)]
 struct WorkerResponse {
     anchor: String,
@@ -104,6 +125,82 @@ struct WorkerResponse {
     horizon: u32,
     #[serde(default)]
     env_keys_seen: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotWorkerResponse {
+    layer_names: Vec<String>,
+    layer_states: BTreeMap<String, Value>,
+    #[serde(default)]
+    env_keys_seen: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestoreWorkerResponse {
+    checkpoint_handle: String,
+    restored_layer_names: Vec<String>,
+    post_restore_layer_states: BTreeMap<String, Value>,
+    #[serde(default)]
+    env_keys_seen: Vec<String>,
+}
+
+/// Read-only opaque checkpoint handle token issued by Rust authority for Python IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointHandleToken {
+    pub checkpoint_id: String,
+    pub handle_token: String,
+    pub live_state_digest: Digest32,
+    pub layer_names: Vec<String>,
+}
+
+/// Canonical layer snapshot captured from the isolated Python worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayerSnapshot {
+    pub layer_names: Vec<String>,
+    pub layer_states: BTreeMap<String, Value>,
+    pub live_state_digest: Digest32,
+    pub env_keys_seen: Vec<String>,
+}
+
+/// Verified post-restore outcome returned by the isolated Python worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreOutcome {
+    pub checkpoint_handle: String,
+    pub restored_layer_names: Vec<String>,
+    pub post_restore_layer_states: BTreeMap<String, Value>,
+    pub post_restore_digest: Digest32,
+    pub env_keys_seen: Vec<String>,
+}
+
+/// Computes the canonical BLAKE3 digest over a sorted layer-state map.
+pub fn compute_layer_states_digest(
+    layer_states: &BTreeMap<String, Value>,
+) -> Result<Digest32, BridgeError> {
+    let canonical = serde_json::to_vec(layer_states)
+        .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+    Ok(Digest32::blake3(
+        b"AKG:COGNITIVE:LAYER-STATE:v1\0",
+        &canonical,
+    ))
+}
+
+/// Issues a read-only opaque `CheckpointHandleToken` bound to `checkpoint_id` and `live_state_digest`.
+pub fn issue_checkpoint_handle_token(
+    checkpoint_id: &str,
+    layer_states: &BTreeMap<String, Value>,
+) -> Result<CheckpointHandleToken, BridgeError> {
+    let live_state_digest = compute_layer_states_digest(layer_states)?;
+    let handle_payload = format!("{checkpoint_id}|{}", live_state_digest.to_hex());
+    let handle_digest = Digest32::blake3(
+        b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0",
+        handle_payload.as_bytes(),
+    );
+    Ok(CheckpointHandleToken {
+        checkpoint_id: checkpoint_id.to_string(),
+        handle_token: format!("chk:{}", handle_digest.to_hex()),
+        live_state_digest,
+        layer_names: layer_states.keys().cloned().collect(),
+    })
 }
 
 /// Proposal returned by the cognitive bridge. Proposals are never authorizations.
@@ -131,6 +228,13 @@ pub enum BridgeError {
     WorkerFailed(String),
     #[error("python cognition worker returned invalid response: {0}")]
     InvalidResponse(String),
+    #[error(
+        "post-restore live-state digest mismatch: expected {expected:?}, observed {observed:?}"
+    )]
+    DigestMismatch {
+        expected: Digest32,
+        observed: Digest32,
+    },
 }
 
 /// Bounded IPC adapter executing `arkhe_runtime` in an isolated subprocess.
@@ -148,20 +252,7 @@ impl PythonCognitionBridge {
         &self.config
     }
 
-    /// Invokes the isolated Python worker and returns a `CognitiveProposal` plus
-    /// an unprivileged `WorkerExecutionRecord` bound to `intent.digest()`.
-    pub fn propose(
-        &self,
-        intent: &WorkIntent,
-        telemetry: &TelemetryInput,
-    ) -> Result<(CognitiveProposal, WorkerExecutionRecord), BridgeError> {
-        let request = WorkerRequest {
-            telemetry,
-            external_goal: telemetry.external_goal.as_deref(),
-        };
-        let payload = serde_json::to_vec(&request)
-            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
-
+    fn invoke_worker(&self, payload: &[u8]) -> Result<Vec<u8>, BridgeError> {
         let mut cmd = Command::new(&self.config.python_bin);
         // Strip all inherited host environment variables so credentials, signing keys,
         // and PostgreSQL connection strings cannot leak into Python cognition.
@@ -183,7 +274,7 @@ impl PythonCognitionBridge {
             .map_err(|err| BridgeError::SpawnFailed(err.to_string()))?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            if let Err(err) = stdin.write_all(&payload) {
+            if let Err(err) = stdin.write_all(payload) {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(BridgeError::WorkerFailed(format!(
@@ -221,6 +312,23 @@ impl PythonCognitionBridge {
                 "status={status} stderr={stderr_text}"
             )));
         }
+        Ok(stdout_buf)
+    }
+
+    /// Invokes the isolated Python worker and returns a `CognitiveProposal` plus
+    /// an unprivileged `WorkerExecutionRecord` bound to `intent.digest()`.
+    pub fn propose(
+        &self,
+        intent: &WorkIntent,
+        telemetry: &TelemetryInput,
+    ) -> Result<(CognitiveProposal, WorkerExecutionRecord), BridgeError> {
+        let request = WorkerRequest {
+            telemetry,
+            external_goal: telemetry.external_goal.as_deref(),
+        };
+        let payload = serde_json::to_vec(&request)
+            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let stdout_buf = self.invoke_worker(&payload)?;
 
         let parsed: WorkerResponse = serde_json::from_slice(&stdout_buf)
             .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
@@ -249,6 +357,89 @@ impl PythonCognitionBridge {
         );
         let record = build_record(intent, &proposal);
         Ok((proposal, record))
+    }
+
+    /// Captures a canonical snapshot of all `RestorableLayer` instances in the
+    /// isolated Python worker and computes the authoritative Rust BLAKE3 digest.
+    pub fn snapshot_layers(
+        &self,
+        telemetry: Option<&TelemetryInput>,
+        advance_step: bool,
+    ) -> Result<LayerSnapshot, BridgeError> {
+        let request = SnapshotWorkerRequest {
+            op: "snapshot_layers",
+            telemetry,
+            advance_step,
+            external_goal: telemetry.and_then(|t| t.external_goal.as_deref()),
+        };
+        let payload = serde_json::to_vec(&request)
+            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let stdout_buf = self.invoke_worker(&payload)?;
+
+        let parsed: SnapshotWorkerResponse = serde_json::from_slice(&stdout_buf)
+            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        if parsed.layer_states.is_empty() {
+            return Err(BridgeError::InvalidResponse(
+                "worker returned empty layer_states snapshot".into(),
+            ));
+        }
+        let live_state_digest = compute_layer_states_digest(&parsed.layer_states)?;
+        Ok(LayerSnapshot {
+            layer_names: parsed.layer_names,
+            layer_states: parsed.layer_states,
+            live_state_digest,
+            env_keys_seen: parsed.env_keys_seen,
+        })
+    }
+
+    /// Applies a checkpoint restore inside the isolated Python worker and verifies
+    /// the post-restore live-state BLAKE3 digest in Rust against `handle.live_state_digest`.
+    pub fn apply_restore(
+        &self,
+        handle: &CheckpointHandleToken,
+        target_layer_states: &BTreeMap<String, Value>,
+    ) -> Result<RestoreOutcome, BridgeError> {
+        self.apply_restore_with_fault_injection(handle, target_layer_states, None)
+    }
+
+    fn apply_restore_with_fault_injection(
+        &self,
+        handle: &CheckpointHandleToken,
+        target_layer_states: &BTreeMap<String, Value>,
+        simulate_corrupt_layer: Option<&str>,
+    ) -> Result<RestoreOutcome, BridgeError> {
+        let request = RestoreWorkerRequest {
+            op: "apply_restore",
+            checkpoint_handle: &handle.handle_token,
+            target_layer_states,
+            simulate_corrupt_layer,
+        };
+        let payload = serde_json::to_vec(&request)
+            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let stdout_buf = self.invoke_worker(&payload)?;
+
+        let parsed: RestoreWorkerResponse = serde_json::from_slice(&stdout_buf)
+            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        if parsed.checkpoint_handle != handle.handle_token {
+            return Err(BridgeError::InvalidResponse(format!(
+                "worker echoed unexpected checkpoint_handle: {}",
+                parsed.checkpoint_handle
+            )));
+        }
+        let post_restore_digest = compute_layer_states_digest(&parsed.post_restore_layer_states)?;
+        if post_restore_digest != handle.live_state_digest {
+            return Err(BridgeError::DigestMismatch {
+                expected: handle.live_state_digest,
+                observed: post_restore_digest,
+            });
+        }
+        Ok(RestoreOutcome {
+            checkpoint_handle: parsed.checkpoint_handle,
+            restored_layer_names: parsed.restored_layer_names,
+            post_restore_layer_states: parsed.post_restore_layer_states,
+            post_restore_digest,
+            env_keys_seen: parsed.env_keys_seen,
+        })
     }
 
     /// Invokes the isolated Python worker and falls back deterministically on any
@@ -439,5 +630,70 @@ mod tests {
         assert!(fallback.fallback_used);
         assert_eq!(fallback.action, "MAINTAIN_STEADY_STATE");
         assert_eq!(record.input_digest, intent.digest());
+    }
+
+    #[test]
+    fn bridge_snapshot_and_apply_restore_verifies_canonical_digest() {
+        let bridge = PythonCognitionBridge::new(BridgeConfig::default());
+        let snapshot = bridge
+            .snapshot_layers(Some(&nominal_telemetry()), true)
+            .expect("snapshot_layers should succeed");
+        assert!(
+            snapshot
+                .layer_names
+                .iter()
+                .any(|name| name == "cognitive_cycle"),
+            "snapshot must include cognitive_cycle RestorableLayer"
+        );
+        assert!(
+            !snapshot.env_keys_seen.iter().any(|k| k == "DATABASE_URL"),
+            "host env must remain cleared"
+        );
+
+        let handle = issue_checkpoint_handle_token("bridge-cp-1", &snapshot.layer_states)
+            .expect("handle issuance should succeed");
+        assert!(handle.handle_token.starts_with("chk:"));
+        assert_eq!(handle.live_state_digest, snapshot.live_state_digest);
+
+        let restored = bridge
+            .apply_restore(&handle, &snapshot.layer_states)
+            .expect("verified apply_restore should succeed");
+        assert_eq!(restored.checkpoint_handle, handle.handle_token);
+        assert_eq!(restored.post_restore_digest, handle.live_state_digest);
+        assert_eq!(restored.restored_layer_names, snapshot.layer_names);
+    }
+
+    #[test]
+    fn bridge_apply_restore_rejects_missing_layer_coverage_and_digest_mismatch() {
+        let bridge = PythonCognitionBridge::new(BridgeConfig::default());
+        let snapshot = bridge
+            .snapshot_layers(Some(&nominal_telemetry()), true)
+            .expect("snapshot_layers should succeed");
+        let handle = issue_checkpoint_handle_token("bridge-cp-2", &snapshot.layer_states)
+            .expect("handle issuance should succeed");
+
+        // 1. Corrupt post-restore live state must fail with DigestMismatch in Rust.
+        let mismatch = bridge
+            .apply_restore_with_fault_injection(
+                &handle,
+                &snapshot.layer_states,
+                Some("cognitive_cycle"),
+            )
+            .expect_err("corrupted post-restore live state must be rejected");
+        assert!(matches!(mismatch, BridgeError::DigestMismatch { .. }));
+
+        // 2. Unregistered layer in target_layer_states must fail coverage check before mutation.
+        let mut missing_layer_states = snapshot.layer_states.clone();
+        missing_layer_states.insert(
+            "unregistered_layer".to_string(),
+            serde_json::json!({"x": 1}),
+        );
+        let bad_handle =
+            issue_checkpoint_handle_token("bridge-cp-missing", &missing_layer_states)
+                .expect("handle issuance should succeed");
+        let coverage_err = bridge
+            .apply_restore(&bad_handle, &missing_layer_states)
+            .expect_err("missing layer coverage must fail closed");
+        assert!(matches!(coverage_err, BridgeError::WorkerFailed(_)));
     }
 }

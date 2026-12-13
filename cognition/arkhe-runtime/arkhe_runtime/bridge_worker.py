@@ -16,6 +16,7 @@ try:
 except ImportError:  # pragma: no cover - non-Unix fallback
     resource = None  # type: ignore[assignment]
 
+from arkhe_runtime.metacognition.rollback import _compute_live_digest
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
 
@@ -36,7 +37,7 @@ def _apply_cpu_limit() -> None:
         pass
 
 
-def handle_request(payload: dict) -> dict:
+def _handle_propose(payload: dict) -> dict:
     telemetry = payload.get("telemetry")
     if not isinstance(telemetry, dict):
         raise ValueError("missing telemetry object")
@@ -64,6 +65,72 @@ def handle_request(payload: dict) -> dict:
         "horizon": int(decision["plan"].get("horizon", cycle.meta.horizon)),
         "env_keys_seen": sorted(os.environ.keys()),
     }
+
+
+def _handle_snapshot_layers(payload: dict) -> dict:
+    cycle = AgenticCognitiveCycle()
+    telemetry = payload.get("telemetry")
+    if isinstance(telemetry, dict) and payload.get("advance_step", False):
+        cycle.step(
+            {
+                "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
+                "network_latency": float(telemetry.get("network_latency", 0.0)),
+                "active_connections": float(telemetry.get("active_connections", 0.0)),
+                "memory_usage": float(telemetry.get("memory_usage", 0.0)),
+            },
+            external_goal=payload.get("external_goal"),
+        )
+    requested_layers = payload.get("layer_names")
+    if requested_layers is not None and not isinstance(requested_layers, list):
+        raise ValueError("layer_names must be a list of strings or null")
+    layer_states = cycle.registry.capture_layers(requested_layers)
+    return {
+        "layer_names": sorted(layer_states.keys()),
+        "layer_states": layer_states,
+        "live_state_digest": _compute_live_digest(layer_states),
+        "env_keys_seen": sorted(os.environ.keys()),
+    }
+
+
+def _handle_apply_restore(payload: dict) -> dict:
+    checkpoint_handle = payload.get("checkpoint_handle")
+    if not isinstance(checkpoint_handle, str) or not checkpoint_handle.strip():
+        raise ValueError("checkpoint_handle must be a non-empty string")
+    target_layer_states = payload.get("target_layer_states")
+    if not isinstance(target_layer_states, dict) or not target_layer_states:
+        raise ValueError("target_layer_states must be a non-empty JSON object")
+
+    cycle = AgenticCognitiveCycle()
+    # Enforce complete RestorableLayer coverage before any layer mutates.
+    cycle.registry.restore_layers(target_layer_states)
+
+    post_restore_states = cycle.registry.capture_layers(
+        sorted(target_layer_states.keys())
+    )
+    corrupt_layer = payload.get("simulate_corrupt_layer")
+    if isinstance(corrupt_layer, str) and corrupt_layer in post_restore_states:
+        # Test hook for verifying Rust-side post-restore digest mismatch detection.
+        if isinstance(post_restore_states[corrupt_layer], dict):
+            post_restore_states[corrupt_layer]["step_index"] = -999999
+
+    return {
+        "checkpoint_handle": checkpoint_handle,
+        "restored_layer_names": sorted(post_restore_states.keys()),
+        "post_restore_layer_states": post_restore_states,
+        "post_restore_digest": _compute_live_digest(post_restore_states),
+        "env_keys_seen": sorted(os.environ.keys()),
+    }
+
+
+def handle_request(payload: dict) -> dict:
+    op = payload.get("op", "propose")
+    if op == "propose":
+        return _handle_propose(payload)
+    if op == "snapshot_layers":
+        return _handle_snapshot_layers(payload)
+    if op == "apply_restore":
+        return _handle_apply_restore(payload)
+    raise ValueError(f"unsupported bridge operation: {op!r}")
 
 
 def main() -> int:

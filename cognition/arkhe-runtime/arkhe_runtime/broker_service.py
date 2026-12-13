@@ -8,6 +8,7 @@ overrides on /v1/advisory and /v2/advisory require HMAC-SHA256 authentication.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import logging
@@ -24,6 +25,10 @@ from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 LOG = logging.getLogger("arkhe.broker")
 
 ADVISORY_SCHEMA_VERSION = "v1"
+ADVISORY_SCHEMA_VERSION_V2 = "v2"
+ADVISORY_HMAC_HEADER = "X-Arkhe-Signature"
+ADVISORY_TIMESTAMP_HEADER = "X-Arkhe-Timestamp"
+ADVISORY_HMAC_MAX_SKEW_SECONDS = 300
 GOAL_TOKEN_ENV = "ARKHE_BROKER_GOAL_TOKEN"
 
 DEFAULT_TELEMETRY = {
