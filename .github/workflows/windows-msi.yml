@@ -125,5 +125,5 @@ jobs:
       attestations: write
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-artifact-attest.yml@bbd41831c9f3aa183146f5fcfcfd2dbbb0067d7c
     with:
-      artifact_pattern: arkhe-windows-msi-${{ github.run_attempt }}
-      output_artifact_name: arkhe-windows-msi-attested-${{ github.run_attempt }}
+      artifact_pattern: arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}
+      output_artifact_name: arkhe-windows-msi-unsigned-preview-attested-${{ github.run_attempt }}
