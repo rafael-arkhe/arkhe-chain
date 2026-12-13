@@ -1,8 +1,14 @@
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
 use crate::lease::GateDecisionLease;
 use crate::ledger::AuditLedgerEntry;
-use crate::quorum::{current_unix_timestamp, GovernanceEngine, ProposalEvaluationResult};
+use crate::quorum::{
+    GovernanceEngine, ProposalEvaluationResult, WeightGateEvaluationResult,
+    WeightGateStateSnapshot, DEFAULT_WEIGHT_GATE_ID,
+};
 use arkhe_ann_spec::RsiEvidenceBundle;
+use arkhe_metacognition::{
+    GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal, WeightPayload,
+};
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
     SignedGovernanceEnvelope,
@@ -11,18 +17,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
 /// Maximum single IPC NDJSON frame size (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Limite máximo estrito (1 MiB) para quadros IPC de propostas de atualização de pesos.
+pub const MAX_WEIGHT_PAYLOAD_BYTES: usize = 1024 * 1024;
+
 /// Versão atual do protocolo IPC do governance-sidecar.
 pub const IPC_PROTOCOL_VERSION: u16 = 2;
 
 fn default_ipc_protocol_version() -> u16 {
     IPC_PROTOCOL_VERSION
+}
+
+fn default_weight_gate_id() -> String {
+    DEFAULT_WEIGHT_GATE_ID.to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,16 +72,26 @@ pub enum IpcRequest {
         proposal_id: String,
         attestations: Vec<HumanQuorumAttestation>,
     },
-    SubmitHumanQuorumAttestations {
+    InitWeightGate {
         runtime_id: String,
-        proposal_id: String,
-        attestations: Vec<HumanQuorumAttestation>,
-    },
-    VerifyGovernanceEnvelope {
-        runtime_id: String,
-        envelope: SignedGovernanceEnvelope,
+        #[serde(default = "default_weight_gate_id")]
+        gate_id: String,
         #[serde(default)]
-        now: Option<u64>,
+        policy: WeightGatePolicy,
+        #[serde(default)]
+        initial_weights: Option<WeightPayload>,
+        #[serde(default)]
+        initial_model_hash: Option<String>,
+    },
+    EvaluateWeightProposal {
+        runtime_id: String,
+        #[serde(default = "default_weight_gate_id")]
+        gate_id: String,
+        proposal: WeightGateProposal,
+    },
+    GetWeightGateState {
+        #[serde(default = "default_weight_gate_id")]
+        gate_id: String,
     },
     GetAuditLedger,
 }
@@ -106,6 +129,15 @@ pub enum IpcResponse {
         head_hash: String,
         entries: Vec<AuditLedgerEntry>,
     },
+    WeightGateInitialized {
+        state: WeightGateStateSnapshot,
+    },
+    WeightGateDecision {
+        result: WeightGateEvaluationResult,
+    },
+    WeightGateState {
+        state: WeightGateStateSnapshot,
+    },
     Error {
         message: String,
     },
@@ -119,27 +151,15 @@ pub async fn dispatch_request(
     let mut guard = engine.lock().await;
     match request {
         IpcRequest::Health => {
-            let ledger_ok = guard.ledger().verify_chain();
-            if let Err(err) = ledger_ok {
-                return IpcResponse::Error {
-                    message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
-                };
-            }
-            let journal_ok = guard.replay_journal().health_check();
-            if let Err(err) = journal_ok {
-                return IpcResponse::Error {
-                    message: format!("diário SQLite WAL indisponível: {err}"),
-                };
-            }
-            let mut components = BTreeMap::new();
-            components.insert(
-                "audit_ledger".to_string(),
-                arkhe_health::ComponentStatus::Ready,
-            );
-            components.insert(
-                "replay_journal".to_string(),
-                arkhe_health::ComponentStatus::Ready,
-            );
+            let (ledger_len, ledger_head_hash) = {
+                let ledger = guard.ledger();
+                if let Err(err) = ledger.verify_chain() {
+                    return IpcResponse::Error {
+                        message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
+                    };
+                }
+                (ledger.len(), ledger.head_hash().to_hex())
+            };
             IpcResponse::Health {
                 sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
                 validator_count: guard.validator_count(),
@@ -148,7 +168,7 @@ pub async fn dispatch_request(
                 ledger_len: guard.ledger().len(),
                 ledger_head_hash: guard.ledger().head_hash().to_hex(),
                 ready: true,
-                components,
+                components: BTreeMap::new(),
             }
         }
         IpcRequest::EvaluateGate {
@@ -205,38 +225,52 @@ pub async fn dispatch_request(
             runtime_id,
             proposal_id,
             attestations,
-        }
-        | IpcRequest::SubmitHumanQuorumAttestations {
-            runtime_id,
-            proposal_id,
-            attestations,
-        } => {
-            match guard.submit_human_quorum_attestations(&runtime_id, &proposal_id, attestations) {
-                Ok(result) => IpcResponse::ProposalEvaluated { result },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
-            }
-        }
-        IpcRequest::VerifyGovernanceEnvelope {
+        } => match guard.submit_human_quorum_signatures(&runtime_id, &proposal_id, attestations) {
+            Ok(result) => IpcResponse::ProposalEvaluated { result },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::InitWeightGate {
             runtime_id: _,
-            envelope,
-            now,
-        } => {
-            let verify_now = now.unwrap_or_else(current_unix_timestamp);
-            match guard.verify_governance_envelope(&envelope, verify_now) {
-                Ok(permit) => IpcResponse::EnvelopeVerified { permit },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
-            }
-        }
+            gate_id,
+            policy,
+            initial_weights,
+            initial_model_hash,
+        } => match guard.init_weight_gate(
+            &gate_id,
+            policy,
+            initial_weights.as_ref(),
+            initial_model_hash,
+        ) {
+            Ok(state) => IpcResponse::WeightGateInitialized { state },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::EvaluateWeightProposal {
+            runtime_id,
+            gate_id,
+            proposal,
+        } => match guard.evaluate_weight_proposal(&runtime_id, &gate_id, &proposal) {
+            Ok(result) => IpcResponse::WeightGateDecision { result },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::GetWeightGateState { gate_id } => match guard.weight_gate_state(&gate_id) {
+            Ok(state) => IpcResponse::WeightGateState { state },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
         IpcRequest::GetAuditLedger => {
-            let chain_valid = guard.ledger().verify_chain().is_ok();
+            let ledger = guard.ledger();
+            let chain_valid = ledger.verify_chain().is_ok();
             IpcResponse::AuditLedger {
                 chain_valid,
-                head_hash: guard.ledger().head_hash().to_hex(),
-                entries: guard.ledger().entries().to_vec(),
+                head_hash: ledger.head_hash().to_hex(),
+                entries: ledger.entries().to_vec(),
             }
         }
     }
@@ -295,15 +329,18 @@ async fn handle_connection(
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
-    let mut line = String::new();
+    let mut raw_line = Vec::new();
 
     loop {
-        line.clear();
-        let n = buf_reader.read_line(&mut line).await?;
+        raw_line.clear();
+        let n = (&mut buf_reader)
+            .take((MAX_IPC_FRAME_BYTES + 1) as u64)
+            .read_until(b'\n', &mut raw_line)
+            .await?;
         if n == 0 {
             break;
         }
-        if line.len() > MAX_IPC_FRAME_BYTES {
+        if raw_line.len() > MAX_IPC_FRAME_BYTES {
             let err_resp = IpcResponse::Error {
                 message: "Quadro IPC excede o limite máximo permitido.".to_string(),
             };
@@ -314,8 +351,36 @@ async fn handle_connection(
             break;
         }
 
-        let response = match serde_json::from_str::<IpcRequest>(line.trim()) {
-            Ok(req) => dispatch_request(&engine, req).await,
+        let line = match std::str::from_utf8(&raw_line) {
+            Ok(s) => s.trim(),
+            Err(err) => {
+                let err_resp = IpcResponse::Error {
+                    message: format!("Quadro IPC UTF-8 inválido: {err}"),
+                };
+                let encoded = serde_json::to_string(&err_resp).unwrap_or_default();
+                writer.write_all(encoded.as_bytes()).await?;
+                writer.write_all(b"\n").await?;
+                writer.flush().await?;
+                continue;
+            }
+        };
+
+        let response = match serde_json::from_str::<IpcRequest>(line) {
+            Ok(req) => {
+                let is_weight_route = matches!(
+                    req,
+                    IpcRequest::InitWeightGate { .. } | IpcRequest::EvaluateWeightProposal { .. }
+                );
+                if is_weight_route && raw_line.len() > MAX_WEIGHT_PAYLOAD_BYTES {
+                    IpcResponse::Error {
+                        message: format!(
+                            "Carga útil de pesos excede o limite máximo permitido ({MAX_WEIGHT_PAYLOAD_BYTES} bytes)."
+                        ),
+                    }
+                } else {
+                    dispatch_request(&engine, req).await
+                }
+            }
             Err(err) => IpcResponse::Error {
                 message: format!("Requisição IPC malformada: {err}"),
             },

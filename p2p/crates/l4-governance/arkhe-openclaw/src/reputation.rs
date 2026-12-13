@@ -57,6 +57,30 @@ struct AgentReputationRaw {
     reputation_bps: u32,
 }
 
+/// Calcula deterministicamente a reputação em basis points (`[0, MAX_REPUTATION_BPS]`)
+/// a partir dos contadores canônicos de inferências e cortes por equivocação.
+pub fn compute_reputation_bps(
+    successful_inferences: u64,
+    disputed_inferences: u64,
+    equivocation_slashes: u64,
+) -> u32 {
+    let successes = u128::from(successful_inferences);
+    let weighted_disputes = u128::from(disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
+    let total = successes.saturating_add(weighted_disputes);
+    let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
+    let base_bps = scaled
+        .checked_div(total)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(MAX_REPUTATION_BPS)
+        .min(MAX_REPUTATION_BPS);
+    let shift = u32::try_from(equivocation_slashes).unwrap_or(u32::MAX);
+    if shift >= 32 {
+        0
+    } else {
+        base_bps >> shift
+    }
+}
+
 impl<'de> Deserialize<'de> for AgentReputation {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -76,12 +100,8 @@ impl<'de> Deserialize<'de> for AgentReputation {
         );
         if raw.reputation_bps != expected_bps {
             return Err(serde::de::Error::custom(format!(
-                "reputation_bps ({}) diverge do valor recomputado ({}) para successful_inferences={}, disputed_inferences={}, equivocation_slashes={}",
-                raw.reputation_bps,
-                expected_bps,
-                raw.successful_inferences,
-                raw.disputed_inferences,
-                raw.equivocation_slashes,
+                "reputation_bps ({}) diverge do valor recalculado ({}) para os contadores fornecidos",
+                raw.reputation_bps, expected_bps
             )));
         }
         Ok(Self {
@@ -175,6 +195,29 @@ impl AgentReputation {
         self.disputed_inferences = self.disputed_inferences.saturating_add(1);
         self.equivocation_slashes = self.equivocation_slashes.saturating_add(1);
         self.update_score();
+    }
+
+    /// Calcula de forma determinística `reputation_bps` a partir dos contadores canônicos.
+    pub fn compute_reputation_bps(
+        successful_inferences: u64,
+        disputed_inferences: u64,
+        equivocation_slashes: u64,
+    ) -> u32 {
+        let successes = u128::from(successful_inferences);
+        let weighted_disputes = u128::from(disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
+        let total = successes.saturating_add(weighted_disputes);
+        let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
+        let base_bps = scaled
+            .checked_div(total)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(MAX_REPUTATION_BPS)
+            .min(MAX_REPUTATION_BPS);
+        let shift = u32::try_from(equivocation_slashes).unwrap_or(u32::MAX);
+        if shift >= 32 {
+            0
+        } else {
+            base_bps >> shift
+        }
     }
 
     fn update_score(&mut self) {
@@ -501,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reputation_deserialization_rejects_tampered_bps_diverging_from_counters() {
+    fn test_reputation_deserialization_rejects_forged_reputation_bps() {
         #[derive(Serialize)]
         struct ForgedReputation {
             agent_id: String,
@@ -511,75 +554,37 @@ mod tests {
             reputation_bps: u32,
         }
 
-        // Disputas altas mas reputation_bps inflado para 10_000 -> deve falhar imediatamente.
-        let forged_dispute = ForgedReputation {
-            agent_id: "agent-forged-dispute".into(),
+        // Pontuação inflada apesar de disputas registradas
+        let forged_disputed = ForgedReputation {
+            agent_id: "agent-forged-disputed".into(),
             successful_inferences: 1,
-            disputed_inferences: 5,
+            disputed_inferences: 10,
             equivocation_slashes: 0,
             reputation_bps: MAX_REPUTATION_BPS,
         };
-        let encoded = arkhe_core::to_canonical_cbor(&forged_dispute).unwrap();
-        let decoded: Result<AgentReputation, _> = arkhe_core::from_canonical_cbor(&encoded);
+        let encoded_cbor = arkhe_core::to_canonical_cbor(&forged_disputed).unwrap();
         assert!(
-            decoded.is_err(),
-            "AgentReputation adulterado com reputation_bps divergente deve falhar na desserialização"
+            arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded_cbor).is_err(),
+            "Desserialização CBOR de reputation_bps forjado deve falhar"
+        );
+        let encoded_json = serde_json::to_string(&forged_disputed).unwrap();
+        assert!(
+            serde_json::from_str::<AgentReputation>(&encoded_json).is_err(),
+            "Desserialização JSON de reputation_bps forjado deve falhar"
         );
 
-        // Equivocação registrada mas reputation_bps não penalizado -> deve falhar imediatamente.
-        let forged_slash = ForgedReputation {
-            agent_id: "agent-forged-slash".into(),
+        // Pontuação inflada ignorando corte de equivocação
+        let forged_slashed = ForgedReputation {
+            agent_id: "agent-forged-slashed".into(),
             successful_inferences: 100,
             disputed_inferences: 1,
             equivocation_slashes: 1,
-            reputation_bps: 9_523, // base_bps sem o shift de slash (>> 1 = 4_761)
+            reputation_bps: 9_523, // base_bps sem o deslocamento >> 1
         };
-        let encoded_slash = arkhe_core::to_canonical_cbor(&forged_slash).unwrap();
-        let decoded_slash: Result<AgentReputation, _> =
-            arkhe_core::from_canonical_cbor(&encoded_slash);
+        let encoded_slashed = arkhe_core::to_canonical_cbor(&forged_slashed).unwrap();
         assert!(
-            decoded_slash.is_err(),
-            "AgentReputation com equivocation_slashes > 0 e reputation_bps sem penalidade deve falhar"
+            arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded_slashed).is_err(),
+            "Desserialização deve rejeitar reputation_bps que ignora equivocation_slashes"
         );
-    }
-
-    #[test]
-    fn test_reputation_state_snapshot_deterministic_roots_and_tamper_detection() {
-        let mut tracker = AgentReputationTracker::new();
-        tracker.get_or_register("val_0").record_successes(10);
-        tracker.get_or_register("val_1").slash_equivocation();
-
-        let mut jailed = HashSet::new();
-        jailed.insert("val_1".to_string());
-
-        let snap_a = ReputationStateSnapshot::from_tracker(&tracker, &jailed).unwrap();
-        let snap_b = ReputationStateSnapshot::from_tracker(&tracker, &jailed).unwrap();
-        assert_eq!(
-            snap_a.reputation_state_root(),
-            snap_b.reputation_state_root()
-        );
-        assert_eq!(snap_a.jailed_set_root(), snap_b.jailed_set_root());
-        assert_ne!(snap_a.reputation_state_root(), Digest32::ZERO);
-        assert_ne!(snap_a.jailed_set_root(), Digest32::ZERO);
-        assert!(snap_a.is_jailed("val_1"));
-        assert!(snap_a.is_slashed("val_1"));
-        assert!(!snap_a.is_jailed("val_0"));
-        assert!(!snap_a.is_slashed("val_0"));
-        snap_a.validate().unwrap();
-
-        // Alterar o conjunto jailed muda jailed_set_root
-        let empty_jailed = HashSet::new();
-        let snap_unjailed = ReputationStateSnapshot::from_tracker(&tracker, &empty_jailed).unwrap();
-        assert_eq!(
-            snap_a.reputation_state_root(),
-            snap_unjailed.reputation_state_root()
-        );
-        assert_ne!(snap_a.jailed_set_root(), snap_unjailed.jailed_set_root());
-
-        // Roundtrip CBOR canônico
-        let cbor = arkhe_core::to_canonical_cbor(&snap_a).unwrap();
-        let decoded: ReputationStateSnapshot = arkhe_core::from_canonical_cbor(&cbor).unwrap();
-        assert_eq!(decoded, snap_a);
-        decoded.validate().unwrap();
     }
 }

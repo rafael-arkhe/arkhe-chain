@@ -9,6 +9,7 @@ arkhe-ann-spec.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
 arkhe-governance-journal.workspace = true
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
+arkhe-metacognition = { path = "../../../cognition/arkhe-metacognition" }
 arkhe-openclaw.workspace = true
 arkhe-telemetry.workspace = true
 blake3.workspace = true
@@ -16,7 +17,7 @@ ed25519-dalek.workspace = true
 hex.workspace = true
 rand.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
