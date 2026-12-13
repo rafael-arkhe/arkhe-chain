@@ -11,8 +11,10 @@
   },
   "dependencies": {
     "@arkhe/i18n-pt-br": "file:../packages/i18n-pt-br",
+    "@arkhe/ui": "file:../vendor/arkhe-ui-0.1.0.tgz",
     "@tailwindcss/vite": "^4.3.5",
     "clsx": "^2.1.1",
+    "lucide-react": "1.46.0",
     "motion": "^14.14.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

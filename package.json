@@ -13,8 +13,6 @@
     "check:architecture": "python scripts/check_architecture.py",
     "check:rust": "cargo check --workspace --locked",
     "test:rust": "cargo nextest run --workspace --locked",
-    "build:design-system": "pnpm --filter @arkhe/design-system build",
-    "test:design-system": "pnpm --filter @arkhe/design-system test",
     "build:apps": "pnpm --filter @arkhe/preflight-ui... --filter @arkhe/melodic-lab... --filter @arkhe/intra... --filter @arkhe/enterprise... --filter @arkhe/govtech... build",
     "build:adapters": "pnpm --filter @arkhe/mcp-server build",
     "verify:wasm": "python scripts/build_verifier.py",
@@ -50,11 +48,11 @@
     "check:interfaces": "python scripts/check_interfaces.py",
     "dev:enterprise": "pnpm --filter @arkhe/enterprise dev",
     "start:enterprise": "pnpm --filter @arkhe/enterprise start",
-    "build:enterprise": "pnpm --filter @arkhe/design-system build && pnpm --filter @arkhe/enterprise build",
+    "build:enterprise": "pnpm --filter @arkhe/enterprise build",
     "test:enterprise": "pnpm --filter @arkhe/enterprise test",
     "dev:govtech": "pnpm --filter @arkhe/govtech dev",
     "start:govtech": "pnpm --filter @arkhe/govtech start",
-    "build:govtech": "pnpm --filter @arkhe/design-system build && pnpm --filter @arkhe/govtech build",
+    "build:govtech": "pnpm --filter @arkhe/govtech build",
     "test:govtech": "pnpm --filter @arkhe/govtech test && pnpm --filter @arkhe/intra exec node --test tests/govtech.test.mjs",
     "test:e2e:govtech": "pnpm --filter @arkhe/govtech test:e2e"
   }

@@ -20,7 +20,7 @@ import {
   PanelsTopLeft,
   ReceiptText,
 } from 'lucide-react';
-import { AppLauncher, resolveSurfaceUrls } from '@arkhe/design-system';
+import { AppLauncher, resolveSurfaceUrls } from '@arkhe/ui';
 import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
