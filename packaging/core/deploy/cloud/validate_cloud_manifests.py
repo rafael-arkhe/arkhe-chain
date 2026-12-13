@@ -64,6 +64,7 @@ def main() -> int:
         "ARKHE_OIDC_CONFIG",
         "ARKHE_KMS_KEYRING",
         "ARKHE_RATE_LIMIT_CAPACITY",
+        "ARKHE_ENFORCE_BILLING_STATUS",
     ]:
         if token not in deployment:
             errors.append(f"deployment.yaml missing required setting: {token}")
@@ -72,6 +73,9 @@ def main() -> int:
         "ARKHE_STRIPE_SECRET_KEY",
         "ARKHE_STRIPE_ACCOUNT_ID",
         "ARKHE_STRIPE_WEBHOOK_SECRET",
+        "ARKHE_STRIPE_PRICE_STARTER",
+        "ARKHE_STRIPE_PRICE_PRO",
+        "ARKHE_STRIPE_PRICE_ENTERPRISE",
         "arkhe-stripe-billing",
     ]:
         if forbidden in deployment:
@@ -97,6 +101,9 @@ def main() -> int:
         "ARKHE_STRIPE_SECRET_KEY",
         "ARKHE_STRIPE_ACCOUNT_ID",
         "ARKHE_STRIPE_WEBHOOK_SECRET",
+        "ARKHE_STRIPE_PRICE_STARTER",
+        "ARKHE_STRIPE_PRICE_PRO",
+        "ARKHE_STRIPE_PRICE_ENTERPRISE",
         "ARKHE_BILLING_ALLOWED_ORIGINS",
     ]:
         if token not in billing_deploy:
@@ -173,6 +180,22 @@ def main() -> int:
             errors.append(
                 f"002_billing_meter_sync_trigger.sql missing required security invariant: {token}"
             )
+
+    sql3 = (CLOUD_DIR / "migrations" / "003_billing_worker_and_lookup.sql").read_text(
+        encoding="utf-8"
+    )
+    for token in [
+        "arkhe_discover_unsent_meter_tenants",
+        "arkhe_resolve_tenant_by_stripe_customer",
+        "SECURITY DEFINER",
+        "SET search_path = pg_catalog, public",
+    ]:
+        if token not in sql3:
+            errors.append(
+                f"003_billing_worker_and_lookup.sql missing required security invariant: {token}"
+            )
+    if "GRANT BYPASSRLS" in sql3.upper() or "ALTER ROLE" in sql3.upper():
+        errors.append("003_billing_worker_and_lookup.sql must not grant BYPASSRLS to any role")
 
     if errors:
         for err in errors:

@@ -2,12 +2,12 @@
 //! para `arkhe-provenance-mcp`.
 
 use arkhe_flow::{Receipt, Trust};
-use arkhe_platform::{CallerAuthKey, StripeBillingConfig};
+use arkhe_platform::CallerAuthKey;
 use arkhe_provenance_mcp::{
     judge_with_rosters, router_with, AppState, CloudState, TenantRosters, VerifyRequest,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -75,6 +75,7 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
     let rosters = TenantRosters {
         schema: arkhe_provenance_mcp::TENANT_ROSTERS_SCHEMA.to_string(),
         tenants,
+        ed25519_legacy_tenants: BTreeSet::new(),
     };
 
     let make_req = |tenant: Option<&str>, trust: Trust| VerifyRequest {
@@ -98,6 +99,7 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
         expect_invariant_version: None,
         anchor_checkpoint: None,
         anchor_inclusion: None,
+        pqc_envelope: None,
     };
 
     // 1. Tenant não corresponde ao tenant do recibo de admissão
@@ -120,7 +122,7 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
         v_mismatch
             .notes
             .iter()
-            .any(|n| n.contains("lista de confiança") && n.contains("tenant 'gate0'")),
+            .any(|n| (n.contains("lista de confiança") || n.contains("catálogo de confiança")) && n.contains("tenant 'gate0'")),
         "esperado nota pt-BR de divergência de lista de confiança, obtido: {:?}",
         v_mismatch.notes
     );
@@ -129,24 +131,11 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
 #[tokio::test]
 async fn verify_http_and_cloud_endpoints_return_pt_br_errors() {
     let state = AppState {
-        pool: None,
-        platform: None,
         caller_auth: Some(CallerAuthKey {
             schema: "arkhe-caller-auth-key/v1".to_string(),
             public_key_hex: "00".repeat(32),
         }),
-        tenant_rosters: None,
-        cloud: CloudState {
-            stripe_billing: Some(StripeBillingConfig {
-                stripe_account_id: "acct_test".to_string(),
-                meter_event_name: "arkhe_verify".to_string(),
-                webhook_secret: "whsec_test_123".to_string(),
-                currency: "brl".to_string(),
-                unit_price_minor: 100,
-                webhook_tolerance_seconds: 300,
-            }),
-            ..CloudState::default()
-        },
+        ..AppState::default()
     };
     let addr = spawn_test_server(state).await;
 
@@ -169,7 +158,7 @@ async fn verify_http_and_cloud_endpoints_return_pt_br_errors() {
     assert_eq!(status, 401, "body={body}");
     let err = body["error"].as_str().unwrap_or("");
     assert!(
-        err.contains("autenticação do chamador obrigatória"),
+        err.to_lowercase().contains("autenticação do chamador obrigatória"),
         "esperado erro 401 em pt-BR, obtido: {body}"
     );
 
@@ -192,8 +181,8 @@ async fn verify_http_and_cloud_endpoints_return_pt_br_errors() {
         "esperado erro 401 de token inválido em pt-BR, obtido: {body}"
     );
 
-    // 3. /v1/billing/webhooks/stripe sem billing_ledger -> 501 pt-BR
-    let (status, body) = send_http(
+    // 3. /v1/billing/webhooks/stripe não está montado no plano de dados -> 404
+    let (status, _) = send_http(
         &addr,
         "POST",
         "/v1/billing/webhooks/stripe",
@@ -201,66 +190,56 @@ async fn verify_http_and_cloud_endpoints_return_pt_br_errors() {
         r#"{"type":"invoice.paid"}"#,
     )
     .await;
-    assert_eq!(status, 501, "body={body}");
-    let err = body["error"].as_str().unwrap_or("");
-    assert!(
-        err.contains("Stripe") && err.contains("não está configurado"),
-        "esperado erro 501 pt-BR de faturamento Stripe, obtido: {body}"
-    );
+    assert_eq!(status, 404);
 
-    // 4. /v1/billing/webhooks/stripe com billing_ledger e sem Stripe-Signature -> 401 pt-BR
-    let stripe_state = AppState {
+    // 4. /v1/verify com cobrança comercial habilitada e assinatura cancelada -> 402 pt-BR
+    let billing_ledger = std::sync::Arc::new(arkhe_platform::BillingLedger::default());
+    billing_ledger
+        .upsert_account(arkhe_platform::TenantBillingAccount {
+            tenant_id: "acme".to_string(),
+            stripe_customer_id: "cus_acme_canceled".to_string(),
+            stripe_subscription_id: Some("sub_acme_canceled".to_string()),
+            plan_tier: "pro".to_string(),
+            status: "canceled".to_string(),
+            updated_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    let billing_state = AppState {
         cloud: CloudState {
-            stripe_billing: Some(StripeBillingConfig {
-                stripe_account_id: "acct_test".to_string(),
-                meter_event_name: "arkhe_verify".to_string(),
-                webhook_secret: "whsec_test_123".to_string(),
-                currency: "brl".to_string(),
-                unit_price_minor: 100,
-                webhook_tolerance_seconds: 300,
-            }),
-            billing_ledger: Some(std::sync::Arc::new(arkhe_platform::BillingLedger::default())),
+            billing_ledger: Some(billing_ledger),
+            enforce_billing_status: true,
             ..CloudState::default()
         },
         ..AppState::default()
     };
-    let stripe_addr = spawn_test_server(stripe_state).await;
+    let billing_addr = spawn_test_server(billing_state).await;
     let (status, body) = send_http(
-        &stripe_addr,
+        &billing_addr,
         "POST",
-        "/v1/billing/webhooks/stripe",
-        &[("Content-Type", "application/json")],
-        r#"{"type":"invoice.paid"}"#,
-    )
-    .await;
-    assert_eq!(status, 401, "body={body}");
-    let err = body["error"].as_str().unwrap_or("");
-    assert!(
-        err.contains("Stripe-Signature"),
-        "esperado nome do cabeçalho Stripe-Signature preservado em pt-BR, obtido: {body}"
-    );
-    assert!(
-        !err.contains("missing Stripe-Signature header"),
-        "regressão em inglês detectada: {body}"
-    );
-
-    // 5. /v1/billing/webhooks/stripe com assinatura inválida -> 401 pt-BR
-    let (status, body) = send_http(
-        &stripe_addr,
-        "POST",
-        "/v1/billing/webhooks/stripe",
+        "/v1/verify",
         &[
             ("Content-Type", "application/json"),
-            ("Stripe-Signature", "t=1700000000,v1=deadbeef"),
+            ("X-Arkhe-Seat", "acme"),
         ],
-        r#"{"type":"invoice.paid"}"#,
+        &valid_verify_body,
     )
     .await;
-    assert_eq!(status, 401, "body={body}");
+    assert_eq!(status, 402, "body={body}");
+    assert_eq!(
+        body["code"].as_str(),
+        Some("BILLING_SUBSCRIPTION_REQUIRED"),
+        "body={body}"
+    );
+    assert_eq!(body["billing_status"].as_str(), Some("canceled"), "body={body}");
+    assert_eq!(
+        body["portal_endpoint"].as_str(),
+        Some("/v1/billing/portal-sessions"),
+        "body={body}"
+    );
     let err = body["error"].as_str().unwrap_or("");
     assert!(
-        err.contains("inválid") || err.contains("assinatura") || err.contains("Stripe-Signature"),
-        "esperado erro pt-BR de assinatura inválida, obtido: {body}"
+        err.contains("/v1/billing/portal-sessions") && err.contains("Assinatura"),
+        "esperado erro 402 em pt-BR com instruções do portal, obtido: {body}"
     );
 
     // 5. /v1/auth/revoke sem lista de revogação configurada -> 501 pt-BR

@@ -3,11 +3,8 @@
 //! - `/readyz` readiness probe with PostgreSQL connectivity check
 //! - W3C `traceparent` distributed trace propagation
 //! - `POST /v1/auth/revoke` distributed token revocation
-//! - `GET /v1/billing/plans` static Stripe Payment Links with tenant `client_reference_id`
-//! - `GET /v1/billing/portal` static Stripe Customer Portal login URL
-//! - `POST /v1/billing/webhooks/stripe` verified Stripe webhook settlement & subscription sync
+//! - PostgreSQL RLS helpers for `tenant_billing_accounts` status checks and `billing_meter_events` writes
 
-use axum::body::Bytes;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -16,6 +13,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -175,10 +173,10 @@ pub struct CloudState {
     pub kms_keyring: Option<arkhe_platform::KmsKeyRing>,
     pub revocations: Option<Arc<arkhe_platform::RevocationList>>,
     pub rate_limiter: Option<Arc<arkhe_platform::TenantRateLimiter>>,
-    pub stripe_billing: Option<arkhe_platform::StripeBillingConfig>,
-    pub stripe_checkout: Option<arkhe_platform::StripeCheckoutConfig>,
-    pub stripe_client: Option<Arc<dyn crate::billing_api::StripeApiClient>>,
     pub billing_ledger: Option<Arc<arkhe_platform::BillingLedger>>,
+    /// When `true`, `/v1/verify` checks `tenant_billing_accounts.status` and permits
+    /// only `active` or `trialing` accounts (returning HTTP 402 otherwise).
+    pub enforce_billing_status: bool,
     pub metrics: Arc<MetricsRegistry>,
 }
 
@@ -476,318 +474,92 @@ pub async fn revoke_token_http(
         .into_response()
 }
 
-/// Require a verified caller credential for billing self-serve endpoints.
-/// Always returns `401 Unauthorized` when unauthenticated or when auth is not configured.
-fn require_authenticated_tenant(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<String, (StatusCode, &'static str)> {
-    let caller = match crate::authenticate_request(state, headers) {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            state
-                .cloud
-                .metrics
-                .auth_rejected_missing
-                .fetch_add(1, Ordering::Relaxed);
-            return Err((StatusCode::UNAUTHORIZED, "caller authentication required"));
-        }
-        Err(err) => {
-            return Err((err.status, err.code));
-        }
-    };
-    let tenant_id = caller.tenant.unwrap_or(caller.seat);
-    Ok(tenant_id)
-}
-
-/// `GET /v1/billing/plans`: return configured commercial tier Stripe Payment Links
-/// with `client_reference_id` populated from the caller's verified tenant claim.
-pub async fn billing_plans_http(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers) {
-        Ok(t) => t,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
-    let Some(cfg) = &state.cloud.stripe_billing else {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({"error": "stripe billing is not configured"})),
-        )
-            .into_response();
-    };
-    let mut plans = Vec::new();
-    for tier in arkhe_platform::ALLOWED_PLAN_TIERS {
-        if let Some(base_url) = cfg.payment_links.get(tier) {
-            match arkhe_platform::build_payment_link_url(base_url, &tenant_id) {
-                Ok(checkout_url) => {
-                    plans.push(json!({
-                        "tier": tier,
-                        "checkout_url": checkout_url,
-                        "client_reference_id": tenant_id,
-                    }));
-                }
-                Err(err) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": err.to_string()})),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "tenant_id": tenant_id,
-            "currency": cfg.currency,
-            "plans": plans,
-        })),
-    )
-        .into_response()
-}
-
-/// `GET /v1/billing/portal`: return the configured static Stripe Customer Portal URL
-/// to authenticated callers.
-pub async fn billing_portal_http(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers) {
-        Ok(t) => t,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
-    let Some(cfg) = &state.cloud.stripe_billing else {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({"error": "stripe billing is not configured"})),
-        )
-            .into_response();
-    };
-    let Some(portal_url) = &cfg.customer_portal_url else {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({"error": "stripe customer portal url is not configured"})),
-        )
-            .into_response();
-    };
-    (
-        StatusCode::OK,
-        Json(json!({
-            "tenant_id": tenant_id,
-            "portal_url": portal_url,
-        })),
-    )
-        .into_response()
-}
-
+/// Errors returned when recording a metered verification event into PostgreSQL.
 #[derive(Debug)]
-enum PersistAccountError {
+pub enum MeterDbError {
     Conflict(String),
     Database(sqlx::Error),
 }
 
-/// Persist a tenant subscription/customer binding into `tenant_billing_accounts`
-/// under FORCE ROW LEVEL SECURITY (`app.tenant_id`), refusing to overwrite an
-/// existing `stripe_customer_id` binding with a conflicting customer ID.
-async fn persist_tenant_billing_account(
+/// Check `tenant_billing_accounts.status` for `tenant_id` inside a PostgreSQL
+/// transaction bound to `SET LOCAL app.tenant_id` (`FORCE ROW LEVEL SECURITY`).
+pub async fn check_tenant_billing_status_db(
     pool: &sqlx::PgPool,
-    account: &arkhe_platform::TenantBillingAccount,
-) -> Result<(), PersistAccountError> {
-    let mut tx = pool.begin().await.map_err(PersistAccountError::Database)?;
+    tenant_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
     sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-        .bind(&account.tenant_id)
+        .bind(tenant_id)
         .execute(&mut *tx)
-        .await
-        .map_err(PersistAccountError::Database)?;
-
-    let res = sqlx::query(
-        "INSERT INTO tenant_billing_accounts \
-         (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT (tenant_id) DO UPDATE SET \
-           stripe_subscription_id = COALESCE(EXCLUDED.stripe_subscription_id, tenant_billing_accounts.stripe_subscription_id), \
-           plan_tier = EXCLUDED.plan_tier, \
-           status = EXCLUDED.status, \
-           updated_at = EXCLUDED.updated_at \
-         WHERE tenant_billing_accounts.stripe_customer_id = EXCLUDED.stripe_customer_id",
+        .await?;
+    let row = sqlx::query(
+        "SELECT status FROM tenant_billing_accounts WHERE tenant_id = $1",
     )
-    .bind(&account.tenant_id)
-    .bind(&account.stripe_customer_id)
-    .bind(&account.stripe_subscription_id)
-    .bind(&account.plan_tier)
-    .bind(&account.status)
-    .bind(account.updated_at)
-    .execute(&mut *tx)
-    .await;
-
-    match res {
-        Ok(done) if done.rows_affected() == 0 => Err(PersistAccountError::Conflict(format!(
-            "conflicting stripe_customer_id for tenant '{}' in tenant_billing_accounts",
-            account.tenant_id
-        ))),
-        Ok(_) => {
-            tx.commit().await.map_err(PersistAccountError::Database)?;
-            Ok(())
-        }
-        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
-            Err(PersistAccountError::Conflict(format!(
-                "stripe_customer_id '{}' is already bound to another tenant",
-                account.stripe_customer_id
-            )))
-        }
-        Err(err) => Err(PersistAccountError::Database(err)),
-    }
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row.map(|r| r.get::<String, _>("status")))
 }
 
-/// `POST /v1/billing/webhooks/stripe`: verify `Stripe-Signature` HMAC-SHA256
-/// and apply invoice settlement or checkout/subscription sync to the billing ledger
-/// (and `tenant_billing_accounts` when PostgreSQL is configured).
-pub async fn stripe_webhook_http(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> axum::response::Response {
-    let (Some(cfg), Some(ledger)) = (&state.cloud.stripe_billing, &state.cloud.billing_ledger)
-    else {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({"error": "o faturamento via Stripe não está configurado"})),
-        )
-            .into_response();
-    };
-    let Some(sig_header) = headers
-        .get("stripe-signature")
-        .and_then(|v| v.to_str().ok())
-    else {
-        state
-            .cloud
-            .metrics
-            .webhook_rejected
-            .fetch_add(1, Ordering::Relaxed);
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "cabeçalho Stripe-Signature ausente"})),
-        )
-            .into_response();
-    };
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    if arkhe_platform::verify_stripe_webhook_signature(
-        sig_header,
-        &body,
-        &cfg.webhook_secret,
-        now_unix,
-        cfg.webhook_tolerance_seconds,
+/// Persist one metered `/v1/verify` event into PostgreSQL `billing_meter_events`
+/// inside a transaction bound to `SET LOCAL app.tenant_id` (`FORCE ROW LEVEL SECURITY`).
+///
+/// Enforces idempotency per `(tenant_id, idempotency_key)`: an identical replay
+/// returns `Ok(MeterOutcome::Replay)` while reusing the same key for a different
+/// seat or receipt returns `Err(MeterDbError::Conflict)`.
+pub async fn record_meter_event_db(
+    pool: &sqlx::PgPool,
+    event: &arkhe_platform::LedgerMeterEvent,
+) -> Result<arkhe_platform::MeterOutcome, MeterDbError> {
+    let mut tx = pool.begin().await.map_err(MeterDbError::Database)?;
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(&event.tenant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(MeterDbError::Database)?;
+
+    let inserted = sqlx::query(
+        "INSERT INTO billing_meter_events \
+         (tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at) \
+         VALUES ($1, $2, $3, $4, $5, 1, $6) \
+         ON CONFLICT (tenant_id, idempotency_key) DO NOTHING \
+         RETURNING id",
     )
-    .is_err()
-    {
-        state
-            .cloud
-            .metrics
-            .webhook_rejected
-            .fetch_add(1, Ordering::Relaxed);
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "falha na verificação do cabeçalho Stripe-Signature"})),
-        )
-            .into_response();
+    .bind(&event.tenant_id)
+    .bind(&event.seat)
+    .bind(&event.idempotency_key)
+    .bind(&event.receipt_id)
+    .bind(&event.overall)
+    .bind(event.recorded_at)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(MeterDbError::Database)?;
+
+    if inserted.is_some() {
+        tx.commit().await.map_err(MeterDbError::Database)?;
+        return Ok(arkhe_platform::MeterOutcome::Appended);
     }
-    let raw_json: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
-            state
-                .cloud
-                .metrics
-                .webhook_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("payload de webhook do Stripe inválido: {err}")})),
-            )
-                .into_response();
-        }
-    };
-    let event = match arkhe_platform::StripeBillingWebhookEvent::parse(&raw_json) {
-        Ok(ev) => ev,
-        Err(err) => {
-            state
-                .cloud
-                .metrics
-                .webhook_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("payload de webhook do Stripe inválido: {err}")})),
-            )
-                .into_response();
-        }
-    };
-    match ledger.apply_billing_webhook(&event, cfg) {
-        Ok(arkhe_platform::WebhookApplyOutcome::Invoice(invoice)) => {
-            state
-                .cloud
-                .metrics
-                .webhook_accepted
-                .fetch_add(1, Ordering::Relaxed);
-            (StatusCode::OK, Json(invoice)).into_response()
-        }
-        Ok(arkhe_platform::WebhookApplyOutcome::Account(account)) => {
-            if let Some(pool) = &state.pool {
-                if let Err(err) = persist_tenant_billing_account(pool, &account).await {
-                    state
-                        .cloud
-                        .metrics
-                        .webhook_rejected
-                        .fetch_add(1, Ordering::Relaxed);
-                    return match err {
-                        PersistAccountError::Conflict(msg) => (
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            Json(json!({"error": msg})),
-                        )
-                            .into_response(),
-                        PersistAccountError::Database(db_err) => (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error": format!("failed to persist billing account: {db_err}")})),
-                        )
-                            .into_response(),
-                    };
-                }
-            }
-            state
-                .cloud
-                .metrics
-                .webhook_accepted
-                .fetch_add(1, Ordering::Relaxed);
-            (StatusCode::OK, Json(account)).into_response()
-        }
-        Ok(arkhe_platform::WebhookApplyOutcome::Replayed { invoice, account }) => {
-            state
-                .cloud
-                .metrics
-                .webhook_accepted
-                .fetch_add(1, Ordering::Relaxed);
-            (
-                StatusCode::OK,
-                Json(json!({"replayed": true, "invoice": invoice, "account": account})),
-            )
-                .into_response()
-        }
-        Err(err) => {
-            state
-                .cloud
-                .metrics
-                .webhook_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({"error": format!("falha ao aplicar webhook do Stripe no ledger de faturamento: {err}")})),
-            )
-                .into_response()
+
+    let existing = sqlx::query(
+        "SELECT seat, receipt_id FROM billing_meter_events \
+         WHERE tenant_id = $1 AND idempotency_key = $2",
+    )
+    .bind(&event.tenant_id)
+    .bind(&event.idempotency_key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(MeterDbError::Database)?;
+    tx.commit().await.map_err(MeterDbError::Database)?;
+
+    if let Some(row) = existing {
+        let existing_seat: String = row.get("seat");
+        let existing_receipt: String = row.get("receipt_id");
+        if existing_seat != event.seat || existing_receipt != event.receipt_id {
+            return Err(MeterDbError::Conflict(
+                "idempotency key already recorded for another receipt".to_string(),
+            ));
         }
     }
+    Ok(arkhe_platform::MeterOutcome::Replay)
 }

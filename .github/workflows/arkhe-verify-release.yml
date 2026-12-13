@@ -59,12 +59,13 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy -p arkhe-flow --features external-signer --all-targets --locked -- -D warnings
           python -B audit_receipt.py fixtures/gate0
+          python -B deploy/cloud/validate_cloud_manifests.py
       - name: Build deterministic release binaries
         working-directory: packaging/core
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/arkhe-src"
         run: |
-          cargo build --locked --release -p arkhe-provenance-mcp -p arkhe-flow -p arkhe-platform -p arkhe-anonymize
+          cargo build --locked --release -p arkhe-provenance-mcp -p arkhe-billing-api -p arkhe-flow -p arkhe-platform -p arkhe-anonymize
       - name: Run Python tamper and SDK smoke checks
         working-directory: packaging/core
         run: |
@@ -95,6 +96,9 @@ jobs:
       oci_image_name: ${{ steps.publish.outputs.oci_image_name }}
       oci_image_ref: ${{ steps.publish.outputs.oci_image_ref }}
       oci_image_digest: ${{ steps.publish.outputs.oci_image_digest }}
+      billing_oci_image_name: ${{ steps.publish.outputs.billing_oci_image_name }}
+      billing_oci_image_ref: ${{ steps.publish.outputs.billing_oci_image_ref }}
+      billing_oci_image_digest: ${{ steps.publish.outputs.billing_oci_image_digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -121,6 +125,24 @@ jobs:
           rc=$?
           set -e
           test "$rc" -eq 1
+      - name: Build arkhe-billing-api:local image and run CLI + price validation smoke checks
+        working-directory: packaging/core
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -f deploy/Dockerfile.billing -t arkhe-billing-api:local .
+          docker run --rm arkhe-billing-api:local --help
+          set +e
+          docker run --rm \
+            -e ARKHE_STRIPE_SECRET_KEY=sk_test_smoke \
+            -e ARKHE_STRIPE_WEBHOOK_SECRET=whsec_smoke \
+            -e ARKHE_STRIPE_PRICE_STARTER=price_arkhe_starter \
+            -e ARKHE_STRIPE_PRICE_PRO=price_arkhe_pro \
+            -e ARKHE_STRIPE_PRICE_ENTERPRISE=price_arkhe_enterprise \
+            arkhe-billing-api:local serve --bind 127.0.0.1:8081
+          rc=$?
+          set -e
+          test "$rc" -ne 0
       - name: Smoke test compose internal network with PostgreSQL + seats + caller auth + rosters
         working-directory: packaging/core/deploy
         shell: bash
@@ -187,12 +209,33 @@ jobs:
           echo "oci_image_ref=$OCI_REF" >> "$GITHUB_OUTPUT"
           echo "oci_image_digest=$OCI_DIGEST" >> "$GITHUB_OUTPUT"
           cat packaging/core/dist/oci-image-ref.txt
+
+          BILLING_REPO="ghcr.io/${OWNER_LOWER}/arkhe-billing-api"
+          BILLING_SHA_TAG="${BILLING_REPO}:sha-${GITHUB_SHA::12}"
+          docker tag arkhe-billing-api:local "$BILLING_SHA_TAG"
+          docker push "$BILLING_SHA_TAG"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            BILLING_RELEASE_TAG="${BILLING_REPO}:${GITHUB_REF#refs/tags/}"
+            docker tag arkhe-billing-api:local "$BILLING_RELEASE_TAG"
+            docker push "$BILLING_RELEASE_TAG"
+          fi
+          BILLING_OCI_REF=$(docker image inspect --format '{{index .RepoDigests 0}}' "$BILLING_SHA_TAG")
+          BILLING_OCI_DIGEST="${BILLING_OCI_REF#*@}"
+          [[ "$BILLING_OCI_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "$BILLING_OCI_DIGEST" > packaging/core/dist/billing-docker-image-digest.txt
+          printf '%s\n' "$BILLING_OCI_REF" > packaging/core/dist/billing-oci-image-ref.txt
+          echo "billing_oci_image_name=$BILLING_REPO" >> "$GITHUB_OUTPUT"
+          echo "billing_oci_image_ref=$BILLING_OCI_REF" >> "$GITHUB_OUTPUT"
+          echo "billing_oci_image_digest=$BILLING_OCI_DIGEST" >> "$GITHUB_OUTPUT"
+          cat packaging/core/dist/billing-oci-image-ref.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-verify-docker-digest
           path: |
             packaging/core/dist/docker-image-digest.txt
             packaging/core/dist/oci-image-ref.txt
+            packaging/core/dist/billing-docker-image-digest.txt
+            packaging/core/dist/billing-oci-image-ref.txt
           retention-days: 30
 
   sign-and-attest-release:

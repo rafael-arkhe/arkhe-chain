@@ -1,5 +1,6 @@
 use arkhe_billing_api::{
-    router, BillingAppState, BillingMetrics, HttpStripeClient, MeterSyncWorker,
+    require_stripe_price_id_env, router, BillingAppState, BillingMetrics, HttpStripeClient,
+    MeterSyncWorker,
 };
 use arkhe_platform::{
     commercial_plans, load_caller_auth_key, BillingLedger, KmsKeyRing, OidcConfig, RevocationList,
@@ -116,12 +117,9 @@ async fn main() -> anyhow::Result<()> {
 
             let plans = commercial_plans(
                 &stripe_config.currency,
-                std::env::var("ARKHE_STRIPE_PRICE_STARTER")
-                    .unwrap_or_else(|_| "price_arkhe_starter".into()),
-                std::env::var("ARKHE_STRIPE_PRICE_PRO")
-                    .unwrap_or_else(|_| "price_arkhe_pro".into()),
-                std::env::var("ARKHE_STRIPE_PRICE_ENTERPRISE")
-                    .unwrap_or_else(|_| "price_arkhe_enterprise".into()),
+                require_stripe_price_id_env("ARKHE_STRIPE_PRICE_STARTER")?,
+                require_stripe_price_id_env("ARKHE_STRIPE_PRICE_PRO")?,
+                require_stripe_price_id_env("ARKHE_STRIPE_PRICE_ENTERPRISE")?,
             );
 
             let ledger = Arc::new(BillingLedger::new());

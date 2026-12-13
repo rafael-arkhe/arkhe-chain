@@ -68,18 +68,14 @@ pub fn verify_mldsa65(
     if !Fips204Context::is_registered(ctx) {
         return Err(Error::Signature);
     }
-    if pk_bytes.len() != MLDSA65_PK_LEN || sig_bytes.len() != MLDSA65_SIG_LEN {
+    if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_LEN || sig_bytes.len() != ML_DSA_65_SIGNATURE_LEN {
         return Err(Error::SignatureLength);
     }
-    let pk = ml_dsa_65::PublicKey::try_from_bytes(
-        pk_bytes.try_into().map_err(|_| Error::SignatureLength)?,
-    )
-    .map_err(|_| Error::Signature)?;
-    let sig: [u8; MLDSA65_SIG_LEN] = sig_bytes.try_into().map_err(|_| Error::SignatureLength)?;
-    if !pk.verify(message, &sig, ctx) {
-        return Err(Error::Signature);
-    }
-    Ok(())
+    verify_ml_dsa_65_with_context_bytes(message, sig_bytes, pk_bytes, ctx).map_err(|err| match err {
+        SignatureError::WrongPublicKeyLength { .. }
+        | SignatureError::WrongSignatureLength { .. } => Error::SignatureLength,
+        _ => Error::Signature,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,7 +145,6 @@ pub fn verify_hybrid(
 }
 
 /// Despacha verificação híbrida pelo `profile_id` do cabeçalho RBB.
-/// Somente aceita `profile_id == 1` (`ML-DSA-44`) quando `rbb-legacy-mldsa44` está habilitada.
 pub fn verify_hybrid_for_profile(
     profile_id: u16,
     key: &HybridKey,
@@ -159,9 +154,24 @@ pub fn verify_hybrid_for_profile(
     ctx: &[u8],
 ) -> Result<(), Error> {
     match profile_id {
-        PROFILE_ID_MLDSA65 => verify_hybrid(key, digest, ed, ml, ctx),
-        #[cfg(feature = "rbb-legacy-mldsa44")]
-        PROFILE_ID_LEGACY_MLDSA44 => verify_hybrid_legacy_mldsa44(key, digest, ed, ml, ctx),
+        super::header::PROFILE_ML_DSA_65 => verify_hybrid_with_policy(
+            key,
+            digest,
+            ed,
+            ml,
+            ctx,
+            SuiteId::MlDsa65,
+            &SuitePolicy::mldsa65_only(),
+        ),
+        super::header::PROFILE_ML_DSA_44 => verify_hybrid_with_policy(
+            key,
+            digest,
+            ed,
+            ml,
+            ctx,
+            SuiteId::MlDsa44,
+            &SuitePolicy::rbb_compat(),
+        ),
         _ => Err(Error::Profile),
     }
 }
@@ -435,7 +445,7 @@ pub fn verify_attested_checkpoint_with_policy(
         || assessment.anchor_code_hash != trust.anchor_code_hash
         || assessment.policy_catalog_digest != trust.policy_catalog_digest
         || assessment.envelope_commitment != env.commitment()?
-        || assessment.keyset_digest != keyset.digest_for_profile(h.profile_id)?
+        || assessment.keyset_digest != keyset.digest()?
         || keyset.org_id != h.org_id
         || keyset.version != h.keyset_version
         || keccak(&keyset.key.ed25519) != h.ed25519_key_id

@@ -26,7 +26,7 @@ pub use worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
 
 use arkhe_platform::{
     BillingLedger, CallerAuthKey, CommercialPlan, KmsKeyRing, OidcConfig, RevocationList,
-    StripeBillingConfig, StripeWebhookEvent, TenantRateLimiter,
+    StripeBillingConfig, StripeBillingWebhookEvent, TenantRateLimiter, WebhookApplyOutcome,
 };
 use axum::body::Bytes;
 use axum::extract::{MatchedPath, Request, State};
@@ -319,6 +319,55 @@ async fn http_trace_middleware(request: Request, next: Next) -> Response {
         );
     });
     response
+}
+
+/// Validate a Stripe Price ID configured for a commercial tier, rejecting missing,
+/// malformed, or placeholder values (e.g. `price_arkhe_starter`, `price_starter`).
+pub fn validate_stripe_price_id(env_name: &str, raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("{env_name} must be set to a real Stripe Price ID (price_...)");
+    }
+    let Some(suffix) = trimmed.strip_prefix("price_") else {
+        anyhow::bail!("{env_name} must start with 'price_' (got '{trimmed}')");
+    };
+    if suffix.len() < 8 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        anyhow::bail!("{env_name} must be a valid Stripe Price ID (price_<alphanumeric>)");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const FORBIDDEN_EXACT: [&str; 6] = [
+        "price_arkhe_starter",
+        "price_arkhe_pro",
+        "price_arkhe_enterprise",
+        "price_starter",
+        "price_pro",
+        "price_enterprise",
+    ];
+    const FORBIDDEN_SUBSTRINGS: [&str; 8] = [
+        "placeholder",
+        "changeme",
+        "dummy",
+        "fake",
+        "example",
+        "todo",
+        "xxx",
+        "replace_me",
+    ];
+    if FORBIDDEN_EXACT.contains(&lower.as_str())
+        || FORBIDDEN_SUBSTRINGS.iter().any(|s| lower.contains(s))
+    {
+        anyhow::bail!(
+            "{env_name} cannot use placeholder Stripe Price ID '{trimmed}'; configure a real Stripe Price ID"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Read and validate a required `ARKHE_STRIPE_PRICE_*` environment variable.
+pub fn require_stripe_price_id_env(env_name: &str) -> anyhow::Result<String> {
+    let value = std::env::var(env_name)
+        .map_err(|_| anyhow::anyhow!("{env_name} is required and must be a real Stripe Price ID"))?;
+    validate_stripe_price_id(env_name, &value)
 }
 
 /// Build the Axum router for `arkhe-billing-api`.
@@ -946,7 +995,22 @@ async fn stripe_webhook_http(
             .into_response();
     }
 
-    let event: StripeWebhookEvent = match serde_json::from_slice(&body) {
+    let raw_json: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            state
+                .metrics
+                .webhook_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid stripe webhook payload: {err}")})),
+            )
+                .into_response();
+        }
+    };
+
+    let mut event = match StripeBillingWebhookEvent::parse(&raw_json) {
         Ok(ev) => ev,
         Err(err) => {
             state
@@ -961,8 +1025,70 @@ async fn stripe_webhook_http(
         }
     };
 
-    let settled_invoice = match state.ledger.apply_webhook(&event, &state.stripe_config) {
-        Ok(inv) => inv,
+    let resolved_tenant = if let Some(tid) = event.tenant_id() {
+        Some(tid.to_string())
+    } else if let Some(tid) = state.ledger.tenant_for_customer(event.stripe_customer_id()) {
+        Some(tid)
+    } else if let Some(pool) = &state.pool {
+        match db::resolve_tenant_by_stripe_customer(pool, event.stripe_customer_id()).await {
+            Ok(tid) => tid,
+            Err(err) => {
+                tracing::error!(
+                    event_id = %event.id,
+                    stripe_customer_id = %event.stripe_customer_id(),
+                    error = %err,
+                    "failed to resolve tenant_id from stripe_customer_id in postgres"
+                );
+                state
+                    .metrics
+                    .webhook_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "failed to resolve tenant for stripe customer"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    let Some(tid) = resolved_tenant else {
+        state
+            .metrics
+            .webhook_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": format!(
+                    "cannot resolve tenant_id for stripe customer {}",
+                    event.stripe_customer_id()
+                )
+            })),
+        )
+            .into_response();
+    };
+
+    // Prime the in-memory ledger cache from PostgreSQL if this replica hasn't seen
+    // the tenant yet, so partial subscription/invoice updates preserve plan_tier and
+    // stripe_subscription_id across restarts and replicas.
+    if state.ledger.get_account(&tid).is_none() {
+        if let Some(pool) = &state.pool {
+            if let Ok(Some(acc)) = db::get_tenant_account(pool, &tid).await {
+                let _ = state.ledger.upsert_account(acc);
+            }
+        }
+    }
+
+    event = event.with_resolved_tenant(tid.clone());
+
+    let outcome = match state
+        .ledger
+        .apply_billing_webhook(&event, &state.stripe_config)
+    {
+        Ok(out) => out,
         Err(err) => {
             state
                 .metrics
@@ -976,26 +1102,33 @@ async fn stripe_webhook_http(
         }
     };
 
-    let resolved_tenant = if !event.data.tenant_id.trim().is_empty() {
-        Some(event.data.tenant_id.clone())
-    } else {
+    if let WebhookApplyOutcome::Replayed { .. } = outcome {
         state
-            .ledger
-            .list_accounts()
-            .into_iter()
-            .find(|a| a.stripe_customer_id == event.data.stripe_customer_id)
-            .map(|a| a.tenant_id)
+            .metrics
+            .webhook_replayed
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "received": true,
+                "replayed": true,
+                "event_id": event.id,
+            })),
+        )
+            .into_response();
+    }
+
+    let (settled_invoice, updated_account) = match outcome {
+        WebhookApplyOutcome::Invoice(inv) => (Some(inv), state.ledger.get_account(&tid)),
+        WebhookApplyOutcome::Account(acc) => (None, Some(acc)),
+        WebhookApplyOutcome::Replayed { .. } => unreachable!(),
     };
 
-    let updated_account = resolved_tenant
-        .as_deref()
-        .and_then(|tid| state.ledger.get_account(tid));
-
-    if let (Some(pool), Some(tid)) = (&state.pool, &resolved_tenant) {
+    if let Some(pool) = &state.pool {
         let payload_sha256 = hex::encode(Sha256::digest(&body));
         match db::persist_webhook_atomically(
             pool,
-            tid,
+            &tid,
             &event.id,
             &event.event_type,
             &payload_sha256,
@@ -1207,6 +1340,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: BTreeMap::new(),
+            customer_portal_url: None,
         };
         BillingAppState {
             pool: None,
@@ -1545,6 +1680,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: BTreeMap::new(),
+            customer_portal_url: None,
         };
         let metrics = Arc::new(BillingMetrics::default());
         let policy = RetryPolicy {
@@ -1663,6 +1800,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: BTreeMap::new(),
+            customer_portal_url: None,
         };
         let ev = LedgerMeterEvent::new_now(
             "acme".into(),
@@ -1679,5 +1818,136 @@ mod tests {
 
         let second = client.send_meter_event(&payload).await.unwrap();
         assert_eq!(second, "acme:idem-http-1");
+    }
+
+    #[test]
+    fn stripe_price_id_validation_rejects_placeholders_and_accepts_real_ids() {
+        for bad in [
+            "",
+            "   ",
+            "starter",
+            "prod_1234567890",
+            "price_",
+            "price_starter",
+            "price_pro",
+            "price_enterprise",
+            "price_placeholder",
+            "price_changeme",
+            "price_xxx",
+            "price_test_starter",
+            "price_dummy_pro",
+        ] {
+            assert!(
+                validate_stripe_price_id("ARKHE_STRIPE_PRICE_PRO", bad).is_err(),
+                "expected placeholder or malformed price id {bad:?} to be rejected"
+            );
+        }
+
+        for good in [
+            "price_1N9xAbCdEfGhIjKl",
+            "price_1Q2w3E4r5T6y7U8i9O0p",
+        ] {
+            assert_eq!(
+                validate_stripe_price_id("ARKHE_STRIPE_PRICE_PRO", good).unwrap(),
+                good
+            );
+        }
+    }
+
+    #[test]
+    fn advisory_lock_keys_are_deterministic_and_distinct_per_tenant() {
+        let a1 = db::advisory_lock_key_for_tenant("tenant-alpha");
+        let a2 = db::advisory_lock_key_for_tenant("tenant-alpha");
+        let b1 = db::advisory_lock_key_for_tenant("tenant-beta");
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b1);
+    }
+
+    #[tokio::test]
+    async fn webhook_http_handles_stripe_cli_data_object_and_customer_lookup() {
+        let mock = Arc::new(MockStripeClient::default());
+        let state = test_state([11u8; 32], [22u8; 32], mock);
+        let secret = state.stripe_config.webhook_secret.clone();
+        let ledger = state.ledger.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        let post_signed = |payload_json: Value| {
+            let secret = secret.clone();
+            async move {
+                let raw = serde_json::to_vec(&payload_json).unwrap();
+                let now = now_unix();
+                let sig = sign_stripe_webhook_payload(&secret, now, &raw);
+                let (st, resp) = raw_http(
+                    addr,
+                    "POST",
+                    "/v1/billing/webhooks/stripe",
+                    &[("Stripe-Signature", &sig)],
+                    &raw,
+                )
+                .await;
+                let body = resp
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_string())
+                    .unwrap_or(resp);
+                (st, body)
+            }
+        };
+
+        // 1. Standard Stripe CLI checkout.session.completed
+        let (st, body) = post_signed(json!({
+            "id": "evt_http_cli_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_http_cli_1",
+                    "customer": "cus_http_cli_acme",
+                    "subscription": "sub_http_cli_acme",
+                    "client_reference_id": "acme-http",
+                    "metadata": { "plan_tier": "pro" }
+                }
+            }
+        }))
+        .await;
+        assert_eq!(st, 200, "checkout webhook failed: {body}");
+        assert_eq!(ledger.get_account("acme-http").unwrap().status, "active");
+
+        // 2. Standard Stripe CLI invoice.payment_failed with customer only (no tenant_id)
+        let (st, body) = post_signed(json!({
+            "id": "evt_http_cli_2",
+            "type": "invoice.payment_failed",
+            "data": {
+                "object": {
+                    "id": "in_http_cli_1",
+                    "customer": "cus_http_cli_acme",
+                    "amount_paid": 0,
+                    "currency": "usd"
+                }
+            }
+        }))
+        .await;
+        assert_eq!(st, 200, "invoice.payment_failed webhook failed: {body}");
+        assert_eq!(ledger.get_account("acme-http").unwrap().status, "past_due");
+
+        // 3. Replay returns idempotent replayed=true
+        let (st, body) = post_signed(json!({
+            "id": "evt_http_cli_2",
+            "type": "invoice.payment_failed",
+            "data": {
+                "object": {
+                    "id": "in_http_cli_1",
+                    "customer": "cus_http_cli_acme",
+                    "amount_paid": 0,
+                    "currency": "usd"
+                }
+            }
+        }))
+        .await;
+        assert_eq!(st, 200, "replay failed: {body}");
+        let parsed: Value = serde_json::from_str(body.trim()).unwrap();
+        assert_eq!(parsed["replayed"], true);
     }
 }

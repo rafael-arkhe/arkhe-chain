@@ -4,6 +4,8 @@
 
 use arkhe_platform::{LedgerMeterEvent, SettledInvoice, TenantBillingAccount};
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use sqlx::pool::PoolConnection;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
 /// Begin a tenant-scoped transaction and bind `app.tenant_id` for PostgreSQL RLS.
@@ -231,4 +233,76 @@ pub async fn count_meter_events_for_tenant(
     tx.commit().await?;
     let total: i64 = row.get("total");
     Ok(u64::try_from(total).unwrap_or(0))
+}
+
+/// Resolve `tenant_id` from `stripe_customer_id` via the minimal `SECURITY DEFINER`
+/// helper `arkhe_resolve_tenant_by_stripe_customer` (without granting `BYPASSRLS`).
+pub async fn resolve_tenant_by_stripe_customer(
+    pool: &PgPool,
+    stripe_customer_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let row = sqlx::query("SELECT arkhe_resolve_tenant_by_stripe_customer($1) AS tenant_id")
+        .bind(stripe_customer_id)
+        .fetch_one(pool)
+        .await?;
+    let tenant_id: Option<String> = row.get("tenant_id");
+    Ok(tenant_id.filter(|t| !t.trim().is_empty()))
+}
+
+/// Discover `(tenant_id, stripe_customer_id)` pairs that currently have unsent rows
+/// in `billing_meter_events` via the minimal `SECURITY DEFINER` function
+/// `arkhe_discover_unsent_meter_tenants`.
+pub async fn discover_unsent_meter_tenants(
+    pool: &PgPool,
+    limit: i32,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT tenant_id, stripe_customer_id
+         FROM arkhe_discover_unsent_meter_tenants($1)",
+    )
+    .bind(limit.max(1))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get("tenant_id"), r.get("stripe_customer_id")))
+        .collect())
+}
+
+/// Compute a deterministic 64-bit PostgreSQL advisory lock key scoped to a tenant's
+/// meter sync pass.
+pub fn advisory_lock_key_for_tenant(tenant_id: &str) -> i64 {
+    let digest = Sha256::digest(format!("arkhe:meter_sync:{tenant_id}").as_bytes());
+    i64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+/// Try to acquire a non-blocking session-level PostgreSQL advisory lock for `tenant_id`
+/// so multiple `arkhe-billing-api` replicas do not flush the same tenant concurrently.
+pub async fn try_acquire_tenant_sync_lock(
+    pool: &PgPool,
+    tenant_id: &str,
+) -> Result<Option<PoolConnection<Postgres>>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let key = advisory_lock_key_for_tenant(tenant_id);
+    let row = sqlx::query("SELECT pg_try_advisory_lock($1) AS locked")
+        .bind(key)
+        .fetch_one(&mut *conn)
+        .await?;
+    let locked: bool = row.get("locked");
+    if locked {
+        Ok(Some(conn))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Release a previously acquired per-tenant PostgreSQL advisory lock.
+pub async fn release_tenant_sync_lock(mut conn: PoolConnection<Postgres>, tenant_id: &str) {
+    let key = advisory_lock_key_for_tenant(tenant_id);
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(key)
+        .execute(&mut *conn)
+        .await;
 }

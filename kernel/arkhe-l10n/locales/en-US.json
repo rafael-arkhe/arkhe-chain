@@ -186,6 +186,7 @@
   "verify.error.OIDC_JWT_FAILED": "OIDC JWT verification failed.",
   "verify.error.TOKEN_REVOKED": "Caller token has been revoked.",
   "verify.error.INVALID_CREDENTIAL_FORMAT": "Invalid caller credential format.",
+  "verify.error.CALLER_CREDENTIAL_FORMAT": "Invalid caller token or credential format.",
   "verify.error.CREDENTIAL_VERIFICATION_FAILED": "Caller credential verification failed.",
   "verify.error.RATE_LIMIT_EXCEEDED": "Tenant rate limit exceeded.",
   "verify.error.TENANT_MISMATCH": "Caller credential tenant does not match requested tenant.",
@@ -203,6 +204,7 @@
   "verify.error.STRIPE_SIGNATURE_INVALID": "Stripe-Signature verification failed.",
   "verify.error.STRIPE_PAYLOAD_INVALID": "Invalid Stripe webhook payload.",
   "verify.error.STRIPE_WEBHOOK_REJECTED": "Failed to apply Stripe webhook event to billing ledger.",
+  "verify.error.BILLING_SUBSCRIPTION_REQUIRED": "An active or trialing commercial subscription is required. Update billing details via POST /v1/billing/portal-sessions.",
   "verify.note.TENANT_MISMATCH": "Admission receipt tenant '{receipt_tenant}' does not match requested tenant '{request_tenant}'.",
   "verify.note.TRUST_NOT_REGISTERED": "Supplied trust roster is not registered for tenant '{tenant}'.",
   "verify.note.TENANT_REQUIRED": "Multi-tenant roster mode requires a tenant on the request or admission receipt."

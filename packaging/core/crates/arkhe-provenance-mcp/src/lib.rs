@@ -5,11 +5,9 @@
 //! builds without a database because the SQL is a runtime string, not a
 //! compile-time query.
 
-pub mod billing_api;
 pub mod cloud;
 pub mod http_error;
 pub mod telemetry;
-pub use billing_api::{HttpStripeClient, StripeApiClient};
 pub use cloud::{CloudState, MetricsRegistry};
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
@@ -17,6 +15,11 @@ use arkhe_core::Digest32;
 use arkhe_flow::{
     verify, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict, VerifyInput,
 };
+use arkhe_verify_core::cbor::canonical::encode_json as encode_canonical_cbor;
+use arkhe_verify_core::mmr::{
+    verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
+};
+use arkhe_verify_core::rbb::trust::verify_mldsa65;
 pub use arkhe_verify_primitives::{
     decode_and_verify_receipt_envelope, verify_receipt_envelope, EnvelopeError, Fips204Context,
     MmrProofRef, ReceiptEnvelope, SuiteId, SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
@@ -225,12 +228,6 @@ pub fn router_with(state: AppState) -> Router {
         .route("/metrics", get(cloud::metrics_http))
         .route("/v1/verify", post(verify_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
-        .route("/v1/billing/plans", get(cloud::billing_plans_http))
-        .route("/v1/billing/portal", get(cloud::billing_portal_http))
-        .route(
-            "/v1/billing/webhooks/stripe",
-            post(cloud::stripe_webhook_http),
-        )
         .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
         .layer(axum::middleware::from_fn_with_state(
             metrics,
@@ -457,7 +454,6 @@ pub fn judge_with_rosters_localized(
     rosters: Option<&TenantRosters>,
     locale: arkhe_l10n::Locale,
 ) -> Verdict {
-    let _ = locale;
     let mut verdict = verify(VerifyInput {
         receipt: &request.receipt,
         trust: &request.trust,
@@ -487,8 +483,10 @@ pub fn judge_with_rosters_localized(
         if req_t != rec_t {
             verdict.components.insert("signer".into(), "FAIL".into());
             verdict.overall = "FAIL".into();
-            verdict.notes.push(format!(
-                "o tenant '{rec_t}' do recibo de admissão não corresponde ao tenant solicitado '{req_t}'"
+            verdict.notes.push(arkhe_l10n::t_fmt_for(
+                locale,
+                "verify.note.TENANT_MISMATCH",
+                &[("receipt_tenant", rec_t), ("request_tenant", req_t)],
             ));
             return verdict;
         }
@@ -501,16 +499,17 @@ pub fn judge_with_rosters_localized(
             Some(t) => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
-                verdict.notes.push(format!(
-                    "a lista de confiança fornecida não está registrada para o tenant '{t}'"
+                verdict.notes.push(arkhe_l10n::t_fmt_for(
+                    locale,
+                    "verify.note.TRUST_NOT_REGISTERED",
+                    &[("tenant", t)],
                 ));
             }
             None => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
                 verdict.notes.push(
-                    "o modo de listas de confiança multi-tenant exige um tenant na requisição ou no recibo de admissão"
-                        .into(),
+                    arkhe_l10n::t_for(locale, "verify.note.TENANT_REQUIRED").to_string(),
                 );
             }
         }
@@ -561,7 +560,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         },
         "tenant_rosters": if state.tenant_rosters.is_some() { "enforced" } else { "absent" },
         "rate_limiter": if state.cloud.rate_limiter.is_some() { "enforced" } else { "absent" },
-        "stripe_billing": if state.cloud.stripe_billing.is_some() { "configured" } else { "absent" }
+        "billing_enforcement": if state.cloud.enforce_billing_status { "enforced" } else { "disabled" }
     }))
 }
 
@@ -829,6 +828,59 @@ async fn verify_http(
                 .into_response();
         }
     }
+
+    // Commercial billing enforcement: permit only `active` or `trialing` tenants.
+    if state.cloud.enforce_billing_status {
+        let billing_tenant = caller
+            .as_ref()
+            .and_then(|c| c.tenant.clone())
+            .or_else(|| request.tenant.clone())
+            .or_else(|| authenticated_seat.clone())
+            .or_else(|| header_text(&headers, "x-arkhe-seat"))
+            .unwrap_or_else(|| "default".to_string());
+        let account_status = if let Some(pool) = &state.pool {
+            match cloud::check_tenant_billing_status_db(pool, &billing_tenant).await {
+                Ok(status) => status,
+                Err(err) => {
+                    tracing::error!(
+                        tenant_id = %billing_tenant,
+                        error = %err,
+                        "failed to query tenant_billing_accounts.status under RLS"
+                    );
+                    return http_error::HttpApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "POSTGRES_UNAVAILABLE",
+                        "verify.error.POSTGRES_UNAVAILABLE",
+                    )
+                    .with_header("traceparent", &traceparent)
+                    .into_response();
+                }
+            }
+        } else {
+            state
+                .cloud
+                .billing_ledger
+                .as_ref()
+                .and_then(|ledger| ledger.get_account(&billing_tenant))
+                .map(|acc| acc.status)
+        };
+        if !matches!(account_status.as_deref(), Some("active") | Some("trialing")) {
+            let status_label = account_status.unwrap_or_else(|| "none".to_string());
+            return http_error::HttpApiError::new(
+                StatusCode::PAYMENT_REQUIRED,
+                locale,
+                "BILLING_SUBSCRIPTION_REQUIRED",
+                "verify.error.BILLING_SUBSCRIPTION_REQUIRED",
+            )
+            .with_field("billing_status", json!(status_label))
+            .with_field("portal_endpoint", json!("/v1/billing/portal-sessions"))
+            .with_field("checkout_endpoint", json!("/v1/billing/checkout-sessions"))
+            .with_header("traceparent", &traceparent)
+            .into_response();
+        }
+    }
+
     let mut verdict = judge_with_rosters_localized(&request, state.tenant_rosters.as_ref(), locale);
     let receipt_bytes = serde_json::to_vec(&request.receipt).unwrap_or_default();
     let digest = hex::encode(Sha256::digest(&receipt_bytes));
@@ -881,7 +933,7 @@ async fn verify_http(
             }
         },
     };
-    if let Some(ledger) = &state.cloud.billing_ledger {
+    if state.cloud.billing_ledger.is_some() || state.cloud.enforce_billing_status {
         let seat = header_text(&headers, "x-arkhe-seat")
             .or_else(|| authenticated_seat.clone())
             .unwrap_or_else(|| "default".to_string());
@@ -890,7 +942,19 @@ async fn verify_http(
             .and_then(|c| c.tenant.clone())
             .or_else(|| request.tenant.clone())
             .unwrap_or_else(|| seat.clone());
-        if let Some(key) = header_text(&headers, "idempotency-key") {
+        let idempotency_key = header_text(&headers, "idempotency-key").or_else(|| {
+            if state.cloud.enforce_billing_status {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let prefix = &verdict.receipt_id[..verdict.receipt_id.len().min(16)];
+                Some(format!("auto-{prefix}-{nanos}"))
+            } else {
+                None
+            }
+        });
+        if let Some(key) = idempotency_key {
             let ev = arkhe_platform::LedgerMeterEvent::new_now(
                 tenant_id,
                 seat,
@@ -898,40 +962,89 @@ async fn verify_http(
                 verdict.receipt_id.clone(),
                 verdict.overall.clone(),
             );
-            match ledger.record_event(ev) {
-                Ok(arkhe_platform::MeterOutcome::Appended) => {
-                    state
-                        .cloud
-                        .metrics
-                        .meter_appended
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(arkhe_platform::MeterOutcome::Replay) => {
-                    state
-                        .cloud
-                        .metrics
-                        .meter_replayed
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    state
-                        .cloud
-                        .metrics
-                        .meter_conflict
-                        .fetch_add(1, Ordering::Relaxed);
-                    let raw = error.to_string();
-                    let status = if raw.contains("another receipt") {
-                        StatusCode::CONFLICT
-                    } else {
-                        StatusCode::BAD_REQUEST
-                    };
-                    return (
-                        status,
-                        Json(json!({
-                            "error": format!("falha ao registrar medição no ledger de faturamento: {raw}")
-                        })),
-                    )
+            if let Some(pool) = &state.pool {
+                match cloud::record_meter_event_db(pool, &ev).await {
+                    Ok(arkhe_platform::MeterOutcome::Appended) => {
+                        state
+                            .cloud
+                            .metrics
+                            .meter_appended
+                            .fetch_add(1, Ordering::Relaxed);
+                        if let Some(ledger) = &state.cloud.billing_ledger {
+                            let _ = ledger.record_event(ev);
+                        }
+                    }
+                    Ok(arkhe_platform::MeterOutcome::Replay) => {
+                        state
+                            .cloud
+                            .metrics
+                            .meter_replayed
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(cloud::MeterDbError::Conflict(raw)) => {
+                        state
+                            .cloud
+                            .metrics
+                            .meter_conflict
+                            .fetch_add(1, Ordering::Relaxed);
+                        return http_error::HttpApiError::new(
+                            StatusCode::CONFLICT,
+                            locale,
+                            "METER_CONFLICT",
+                            "verify.error.METER_CONFLICT",
+                        )
+                        .with_field("detail", json!(raw))
+                        .with_header("traceparent", &traceparent)
                         .into_response();
+                    }
+                    Err(cloud::MeterDbError::Database(err)) => {
+                        tracing::error!(error = %err, "failed to persist billing_meter_events under RLS");
+                        return http_error::HttpApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            locale,
+                            "POSTGRES_UNAVAILABLE",
+                            "verify.error.POSTGRES_UNAVAILABLE",
+                        )
+                        .with_header("traceparent", &traceparent)
+                        .into_response();
+                    }
+                }
+            } else if let Some(ledger) = &state.cloud.billing_ledger {
+                match ledger.record_event(ev) {
+                    Ok(arkhe_platform::MeterOutcome::Appended) => {
+                        state
+                            .cloud
+                            .metrics
+                            .meter_appended
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(arkhe_platform::MeterOutcome::Replay) => {
+                        state
+                            .cloud
+                            .metrics
+                            .meter_replayed
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        state
+                            .cloud
+                            .metrics
+                            .meter_conflict
+                            .fetch_add(1, Ordering::Relaxed);
+                        let raw = error.to_string();
+                        let status = if raw.contains("another receipt") {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        };
+                        return (
+                            status,
+                            Json(json!({
+                                "error": format!("falha ao registrar medição no ledger de faturamento: {raw}")
+                            })),
+                        )
+                            .into_response();
+                    }
                 }
             }
         }
@@ -1439,6 +1552,7 @@ mod tests {
         let rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
             tenants,
+            ed25519_legacy_tenants: BTreeSet::new(),
         };
 
         let subj = sha256_hex(b"doc-a");
@@ -1644,16 +1758,6 @@ mod tests {
                 active: true,
             }],
         };
-        let stripe_cfg = arkhe_platform::StripeBillingConfig {
-            stripe_account_id: "acct_live_1".into(),
-            meter_event_name: "arkhe_verify_units".into(),
-            webhook_secret: "whsec_cloud_test_999".into(),
-            currency: "USD".into(),
-            unit_price_minor: 50,
-            webhook_tolerance_seconds: 300,
-            payment_links: BTreeMap::new(),
-            customer_portal_url: None,
-        };
         let state = AppState {
             pool: None,
             platform: None,
@@ -1667,10 +1771,8 @@ mod tests {
                 rate_limiter: Some(Arc::new(
                     arkhe_platform::TenantRateLimiter::new(2, 1).unwrap(),
                 )),
-                stripe_billing: Some(stripe_cfg.clone()),
-                stripe_checkout: None,
-                stripe_client: None,
                 billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
+                enforce_billing_status: false,
                 metrics: Arc::new(MetricsRegistry::default()),
             },
         };
@@ -1801,45 +1903,19 @@ mod tests {
         .await;
         assert_eq!(sb_revoked, 401);
 
-        // 4. Stripe webhook settlement: 2 metered units for acme @ 50 minor = 100 minor.
-        let wh_body = serde_json::to_vec(&json!({
-            "id": "evt_live_paid_1",
-            "type": "invoice.paid",
-            "data": {
-                "stripe_invoice_id": "in_live_1",
-                "stripe_customer_id": "cus_acme",
-                "stripe_payment_intent_id": "pi_live_1",
-                "tenant_id": "acme",
-                "currency": "USD",
-                "amount_paid_minor": 100
-            }
-        }))
-        .unwrap();
-        // Bad signature -> 401.
-        let (sw_bad, _) = raw_http_request(
+        // 4. Billing routes are isolated to arkhe-billing-api and must not be mounted here.
+        let (sw_unmounted, _) = raw_http_request(
             addr,
             "POST",
             "/v1/billing/webhooks/stripe",
             &[("Stripe-Signature", "t=1,v1=deadbeef")],
-            &wh_body,
+            b"{}",
         )
         .await;
-        assert_eq!(sw_bad, 401);
+        assert_eq!(sw_unmounted, 404);
 
-        // Valid signature -> 200 with collects_payment: true and status: paid.
-        let sig =
-            arkhe_platform::sign_stripe_webhook_payload(&stripe_cfg.webhook_secret, now, &wh_body);
-        let (sw_ok, tw_ok) = raw_http_request(
-            addr,
-            "POST",
-            "/v1/billing/webhooks/stripe",
-            &[("Stripe-Signature", &sig)],
-            &wh_body,
-        )
-        .await;
-        assert_eq!(sw_ok, 200, "{tw_ok}");
-        assert!(tw_ok.contains("\"collects_payment\":true"), "{tw_ok}");
-        assert!(tw_ok.contains("\"status\":\"paid\""), "{tw_ok}");
+        let (sp_unmounted, _) = raw_http_request(addr, "GET", "/v1/billing/plans", &[], b"").await;
+        assert_eq!(sp_unmounted, 404);
 
         // 5. Prometheus /metrics & /readyz report live counters.
         let (sr_ready, tr_ready) = raw_http_request(addr, "GET", "/readyz", &[], b"").await;
@@ -1858,7 +1934,7 @@ mod tests {
             "{tm}"
         );
         assert!(
-            tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"),
+            tm.contains("arkhe_billing_meter_events_total{outcome=\"appended\"} 3"),
             "{tm}"
         );
 
@@ -1997,6 +2073,7 @@ mod tests {
         let empty_rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
             tenants: BTreeMap::new(),
+            ed25519_legacy_tenants: BTreeSet::new(),
         };
         let req_obj: VerifyRequest = serde_json::from_slice(&payload).unwrap();
         let v_pt =
@@ -2019,5 +2096,100 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn commercial_billing_enforcement_permits_active_and_trialing_and_returns_402_otherwise() {
+        let ledger = Arc::new(arkhe_platform::BillingLedger::new());
+        for (tenant, status) in [
+            ("tenant-active", "active"),
+            ("tenant-trial", "trialing"),
+            ("tenant-pastdue", "past_due"),
+            ("tenant-unpaid", "unpaid"),
+            ("tenant-canceled", "canceled"),
+        ] {
+            ledger
+                .upsert_account(arkhe_platform::TenantBillingAccount {
+                    tenant_id: tenant.to_string(),
+                    stripe_customer_id: format!("cus_{tenant}"),
+                    stripe_subscription_id: Some(format!("sub_{tenant}")),
+                    plan_tier: "pro".to_string(),
+                    status: status.to_string(),
+                    updated_at: chrono::Utc::now(),
+                })
+                .unwrap();
+        }
+
+        let state = AppState {
+            cloud: CloudState {
+                billing_ledger: Some(ledger.clone()),
+                enforce_billing_status: true,
+                ..CloudState::default()
+            },
+            ..AppState::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router_with(state)).await;
+        });
+
+        let payload = serde_json::to_vec(&json!({
+            "receipt": serde_json::from_str::<Value>(include_str!("../../../fixtures/gate0/admission.json")).unwrap(),
+            "trust": serde_json::from_str::<Value>(include_str!("../../../fixtures/gate0/trust.json")).unwrap(),
+            "expect_purpose": "gate0-lab"
+        }))
+        .unwrap();
+
+        let post_verify = |tenant: &str, idem: &str| {
+            let payload = payload.clone();
+            let tenant = tenant.to_string();
+            let idem = idem.to_string();
+            async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let req = format!(
+                    "POST /v1/verify HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Arkhe-Seat: {tenant}\r\nIdempotency-Key: {idem}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+                stream.write_all(&payload).await.unwrap();
+                let mut resp = Vec::new();
+                stream.read_to_end(&mut resp).await.unwrap();
+                let text = String::from_utf8(resp).unwrap();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap();
+                let status: u16 = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let json_body: Value = serde_json::from_str(body.trim()).unwrap();
+                (status, json_body)
+            }
+        };
+
+        // Permitted statuses: active and trialing -> 200
+        let (st_active, _) = post_verify("tenant-active", "idem-active-1").await;
+        assert_eq!(st_active, 200);
+        let (st_trial, _) = post_verify("tenant-trial", "idem-trial-1").await;
+        assert_eq!(st_trial, 200);
+
+        // Blocked statuses: past_due, unpaid, canceled, and missing -> 402 with portal instructions
+        for (tenant, expected_status) in [
+            ("tenant-pastdue", "past_due"),
+            ("tenant-unpaid", "unpaid"),
+            ("tenant-canceled", "canceled"),
+            ("tenant-missing", "none"),
+        ] {
+            let (st, body) = post_verify(tenant, &format!("idem-{tenant}")).await;
+            assert_eq!(st, 402, "tenant={tenant} body={body}");
+            assert_eq!(body["code"], "BILLING_SUBSCRIPTION_REQUIRED");
+            assert_eq!(body["billing_status"], expected_status);
+            assert_eq!(body["portal_endpoint"], "/v1/billing/portal-sessions");
+        }
     }
 }

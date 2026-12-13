@@ -99,32 +99,66 @@ impl MeterSyncWorker {
                 .await;
         }
 
-        // 2. If PostgreSQL is attached, also flush unsent DB rows per known tenant under RLS.
+        // 2. If PostgreSQL is attached, discover tenants with unsent rows via the
+        //    minimal SECURITY DEFINER function and coordinate across replicas with
+        //    per-tenant PostgreSQL advisory locks so two pods never submit duplicate
+        //    concurrent Stripe requests.
         if let Some(pool) = &self.pool {
-            let accounts = self.ledger.list_accounts();
-            for acc in accounts {
+            let tenant_limit = i32::try_from(self.batch_size.max(1)).unwrap_or(100);
+            let discovered = match db::discover_unsent_meter_tenants(pool, tenant_limit).await {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to discover tenants with unsent billing_meter_events"
+                    );
+                    report.failed += 1;
+                    return report;
+                }
+            };
+            for (tenant_id, stripe_customer_id) in discovered {
+                let lock_conn = match db::try_acquire_tenant_sync_lock(pool, &tenant_id).await {
+                    Ok(Some(conn)) => conn,
+                    Ok(None) => {
+                        tracing::debug!(
+                            tenant_id = %tenant_id,
+                            "skipping tenant meter sync; another replica holds advisory lock"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            error = %err,
+                            "failed to acquire advisory lock for tenant meter sync"
+                        );
+                        report.failed += 1;
+                        continue;
+                    }
+                };
                 match db::fetch_unsent_meter_events_for_tenant(
                     pool,
-                    &acc.tenant_id,
+                    &tenant_id,
                     self.batch_size as i64,
                 )
                 .await
                 {
                     Ok(rows) => {
                         for ev in rows {
-                            self.flush_event(&ev, &acc.stripe_customer_id, true, &mut report)
+                            self.flush_event(&ev, &stripe_customer_id, true, &mut report)
                                 .await;
                         }
                     }
                     Err(err) => {
                         tracing::warn!(
-                            tenant_id = %acc.tenant_id,
+                            tenant_id = %tenant_id,
                             error = %err,
                             "failed to fetch unsent billing_meter_events under RLS"
                         );
                         report.failed += 1;
                     }
                 }
+                db::release_tenant_sync_lock(lock_conn, &tenant_id).await;
             }
         }
 

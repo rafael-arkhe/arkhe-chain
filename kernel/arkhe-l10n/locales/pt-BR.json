@@ -186,6 +186,7 @@
   "verify.error.OIDC_JWT_FAILED": "Falha na verificação do token OIDC JWT.",
   "verify.error.TOKEN_REVOKED": "O token do chamador foi revogado.",
   "verify.error.INVALID_CREDENTIAL_FORMAT": "Formato inválido da credencial do chamador.",
+  "verify.error.CALLER_CREDENTIAL_FORMAT": "Formato inválido do token ou credencial do chamador.",
   "verify.error.CREDENTIAL_VERIFICATION_FAILED": "Falha na verificação da credencial do chamador.",
   "verify.error.RATE_LIMIT_EXCEEDED": "Limite de taxa do locatário (tenant) excedido.",
   "verify.error.TENANT_MISMATCH": "O locatário (tenant) da credencial não corresponde ao locatário solicitado.",
@@ -203,6 +204,7 @@
   "verify.error.STRIPE_SIGNATURE_INVALID": "Falha na verificação do cabeçalho Stripe-Signature.",
   "verify.error.STRIPE_PAYLOAD_INVALID": "Carga útil do webhook Stripe inválida.",
   "verify.error.STRIPE_WEBHOOK_REJECTED": "Não foi possível aplicar o evento de webhook Stripe no livro-razão.",
+  "verify.error.BILLING_SUBSCRIPTION_REQUIRED": "Assinatura comercial ativa ou em período de teste é obrigatória. Atualize seus dados de cobrança via POST /v1/billing/portal-sessions.",
   "verify.note.TENANT_MISMATCH": "O tenant '{receipt_tenant}' do recibo de admissão não corresponde ao tenant solicitado '{request_tenant}'.",
   "verify.note.TRUST_NOT_REGISTERED": "O catálogo de confiança (trust roster) fornecido não está registrado para o tenant '{tenant}'.",
   "verify.note.TENANT_REQUIRED": "O modo multi-tenant exige o campo tenant na requisição ou no recibo de admissão."

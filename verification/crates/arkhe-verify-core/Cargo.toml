@@ -48,7 +48,7 @@ full = [
     "dep:spdx",
     "dep:x509-cert",
 ]
-rbb-pqc = ["full", "dep:fips204"]
+rbb-pqc = ["full", "dep:fips204", "arkhe-verify-primitives/ml-dsa-44", "arkhe-verify-primitives/ml-dsa-65"]
 dev-simulated-zk = []
 
 [dependencies.fips204]
