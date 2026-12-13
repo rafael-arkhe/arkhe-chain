@@ -4,6 +4,7 @@ use arkhe_zkvm_guest::{
     verify_inference_claim, verify_mldsa65_settlement_batch, verify_openclaw_bft_quorum,
     BftQuorumInput, GuestBftVote, GuestError, GuestProvenanceRoute, GuestQuorumCertificate,
     GuestRequest, GuestValidatorSet, InferenceClaimInput, SettlementBatchInput, SettlementVoucher,
+    SETTLEMENT_FIPS204_CONTEXT,
 };
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
 use fips204::ml_dsa_65;
@@ -27,7 +28,7 @@ fn make_mldsa65_voucher(
     );
     let settlement_digest = hash_blake3(&payload);
     let signature = sk
-        .try_sign(&payload, &[])
+        .try_sign(&payload, SETTLEMENT_FIPS204_CONTEXT)
         .expect("ML-DSA-65 signing must succeed")
         .to_vec();
 

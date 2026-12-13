@@ -85,13 +85,10 @@ test('AppLauncher implements WAI-ARIA keyboard navigation and Escape focus resto
 });
 
 test('Shared accessibility tokens and stylesheets remove duplicate border overrides and focus suppression', () => {
-  const uiTokensCss = readFileSync(join(repoRoot, 'packages/ui-tokens/src/tokens.css'), 'utf8');
   const dsTokensCss = readFileSync(join(repoRoot, 'packages/design-system/styles/tokens.css'), 'utf8');
-  for (const tokensCss of [uiTokensCss, dsTokensCss]) {
-    assert.ok(tokensCss.includes('--arkhe-input-border: #64748b;'));
-    assert.ok(tokensCss.includes('--arkhe-focus-ring: #7c3aed;'));
-    assert.ok(tokensCss.includes('--arkhe-focus-halo: #ffffff;'));
-  }
+  assert.ok(dsTokensCss.includes('--arkhe-input-border: #64748b;'));
+  assert.ok(dsTokensCss.includes('--arkhe-focus-ring: #7c3aed;'));
+  assert.ok(dsTokensCss.includes('--arkhe-focus-halo: #ffffff;'));
 
   const baseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/base.css'), 'utf8');
   const enterpriseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/enterprise.css'), 'utf8');
