@@ -1,0 +1,115 @@
+name: Guarda Reutilizável do Registro Arquitetural e Solidity
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Identificador owner/repo do repositório avaliado (padrão: github.repository)"
+        type: string
+        default: ""
+      registry_ref:
+        description: "Commit SHA de 40 caracteres de rafael-arkhe/arkhe-chain para o registro e o validador"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  canonical-registry-guard:
+    name: Validar registro arquitetural canônico, Foundry e AST Solidity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout do repositório alvo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolver revisão canônica do registro arquitetural
+        id: gov
+        env:
+          INPUT_REGISTRY_REF: ${{ inputs.registry_ref }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          CURRENT_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_REGISTRY_REF" ]]; then
+            echo "use_local=false" >> "$GITHUB_OUTPUT"
+            echo "ref=${INPUT_REGISTRY_REF}" >> "$GITHUB_OUTPUT"
+          elif [[ "$CURRENT_REPO" == "rafael-arkhe/arkhe-chain" && -f "architecture-registry.toml" ]]; then
+            echo "use_local=true" >> "$GITHUB_OUTPUT"
+            echo "ref=" >> "$GITHUB_OUTPUT"
+          else
+            extracted="${WORKFLOW_REF##*@}"
+            echo "use_local=false" >> "$GITHUB_OUTPUT"
+            echo "ref=${extracted}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout do registro e validador canônicos (rafael-arkhe/arkhe-chain)
+        if: steps.gov.outputs.use_local != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: ${{ steps.gov.outputs.ref }}
+          path: .architecture-registry-guard
+          sparse-checkout: |
+            architecture-registry.toml
+            scripts/check_architecture_registry.py
+            formal/constitutional_invariants.json
+          persist-credentials: false
+
+      - name: Instalar compilador solc fixado com verificação SHA-256
+        env:
+          USE_LOCAL: ${{ steps.gov.outputs.use_local }}
+        run: |
+          set -euo pipefail
+          if [[ "$USE_LOCAL" == "true" ]]; then
+            TOOL_ROOT="."
+          else
+            TOOL_ROOT=".architecture-registry-guard"
+          fi
+
+          read -r SOLC_ARTIFACT SOLC_SHA256 < <(
+            python3 - "$TOOL_ROOT/architecture-registry.toml" <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+          data = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          sol = data["toolchain"]["solidity"]
+          print(sol["solc_linux_amd64_artifact"], sol["solc_linux_amd64_sha256"])
+          PY
+          )
+
+          mkdir -p "$HOME/.local/bin"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://binaries.soliditylang.org/linux-amd64/${SOLC_ARTIFACT}" \
+            -o /tmp/solc
+          echo "${SOLC_SHA256}  /tmp/solc" | sha256sum -c -
+          install -m 0755 /tmp/solc "$HOME/.local/bin/solc"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Verificar registro arquitetural, Foundry e AST Solidity (fail-closed)
+        env:
+          USE_LOCAL: ${{ steps.gov.outputs.use_local }}
+          TARGET_REPO: ${{ inputs.repo || github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$USE_LOCAL" == "true" ]]; then
+            TOOL_ROOT="."
+          else
+            TOOL_ROOT=".architecture-registry-guard"
+          fi
+
+          python3 "${TOOL_ROOT}/scripts/check_architecture_registry.py" \
+            --repo-root "." \
+            --repo "${TARGET_REPO}" \
+            --registry "${TOOL_ROOT}/architecture-registry.toml" \
+            --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json" \
+            --solc-bin "$HOME/.local/bin/solc" \
+            --require-solc
+
+      - name: Verificar paridade do manifesto constitucional (18 invariantes)
+        if: steps.gov.outputs.use_local == 'true'
+        run: python3 scripts/sync_constitutional_invariants.py --check
