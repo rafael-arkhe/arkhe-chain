@@ -57,11 +57,7 @@ pub const fn verdict_label(code: u8) -> &'static str {
 
 #[inline]
 pub const fn abs_diff_u64(a: u64, b: u64) -> u64 {
-    if a <= b {
-        b - a
-    } else {
-        a - b
-    }
+    a.abs_diff(b)
 }
 
 #[inline]
@@ -150,13 +146,11 @@ pub const fn validate_perturbed_state(
         && is_safe_fixed(radius_e6))
     {
         CODE_ERR_OVERFLOW
-    } else if MAX_PERTURBATION_RADIUS_U64 < radius_e6 {
-        CODE_ERR_PERTURBATION_MARGIN
-    } else if safety_e6 < SAFETY_THRESHOLD_U64 + radius_e6 {
-        CODE_ERR_PERTURBATION_MARGIN
-    } else if utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + radius_e6 {
-        CODE_ERR_PERTURBATION_MARGIN
-    } else if CAPABILITY_CEILING_U64 < capability_e6 + radius_e6 {
+    } else if MAX_PERTURBATION_RADIUS_U64 < radius_e6
+        || safety_e6 < SAFETY_THRESHOLD_U64 + radius_e6
+        || utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + radius_e6
+        || CAPABILITY_CEILING_U64 < capability_e6 + radius_e6
+    {
         CODE_ERR_PERTURBATION_MARGIN
     } else {
         CODE_OK

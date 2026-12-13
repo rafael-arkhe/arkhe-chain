@@ -98,7 +98,11 @@ fn real_modules_and_containment_rejections() {
 fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
     use arkhe_cognition_sdk::{HostAdmission, UntrustedModelCandidate};
-    use arkhe_learning::dream_rsi::{evaluate_shadow_traces, ShadowRunInput, ShadowTraceEntry};
+    use arkhe_learning::dream_rsi::{
+        evaluate_shadow_traces, host_eval_signing_message, HostShadowTraceAttestationPayload,
+        ShadowRunInput, ShadowTraceEntry, HOST_TRACE_ATTESTATION_KIND,
+        HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN,
+    };
     use arkhe_metacognition::self_model;
     use arkhe_perception::structured::{
         observe_verified_candidate, perception_schema_digest, PERCEPTION_CANDIDATE_KIND,
@@ -199,14 +203,47 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     assert_eq!(sim_verdict.causal_score_bps, 10_000);
 
     // 4. Dream-RSI shadow run comparing baseline vs candidate with mandatory rollback_ref
+    let base_trace_bytes = serde_json::to_vec(&ShadowTracePayload {
+        task_id: "t1".into(),
+        expected_output: r#"{"status":"node-2 drained"}"#.into(),
+        actual_output: "not-json".into(),
+        predicted_bps: 7000,
+        latency_ms: 50,
+        safety_invariant_held: true,
+    })
+    .unwrap();
+    let (base_trace_ref, _) = host
+        .admit_model_candidate(
+            &UntrustedModelCandidate {
+                model_id: "qwen3-baseline".into(),
+                model_revision: "rev-2026-a".into(),
+                kind: "arkhe/shadow-trace/v1".into(),
+                grammar_schema_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, b"v1"),
+                payload_bytes: base_trace_bytes.clone(),
+                causal_parents: vec![perc_ref],
+                policy_digest: None,
+            },
+            b"",
+            b"",
+        )
+        .unwrap();
+    let cand_trace_bytes = serde_json::to_vec(&ShadowTracePayload {
+        task_id: "t1".into(),
+        expected_output: r#"{"status":"node-2 drained"}"#.into(),
+        actual_output: r#"{"status":"node-2 drained"}"#.into(),
+        predicted_bps: 9000,
+        latency_ms: 40,
+        safety_invariant_held: true,
+    })
+    .unwrap();
     let (cand_trace_ref, reader) = host
         .admit_model_candidate(
             &UntrustedModelCandidate {
                 model_id: "qwen3-candidate".into(),
                 model_revision: "rev-2026-b".into(),
                 kind: "arkhe/shadow-trace/v1".into(),
-                grammar_schema_digest: perception_schema_digest(),
-                payload_bytes: br#"{"ok":true}"#.to_vec(),
+                grammar_schema_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, b"v1"),
+                payload_bytes: cand_trace_bytes.clone(),
                 causal_parents: vec![plan_ref],
                 policy_digest: None,
             },
@@ -214,48 +251,97 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
             b"",
         )
         .unwrap();
+    use ed25519_dalek::{Signer, SigningKey};
+    let eval_key = SigningKey::from_bytes(&[0x33; 32]);
+    let eval_pubkey = eval_key.verifying_key().to_bytes();
+    let sign_trace_entry = |tag: &[u8], payload: HostShadowTraceAttestationPayload| {
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let record_hash = Digest32::blake3(b"AKG:CONF:TRACE-ATT:v1\0", tag);
+        let sig = eval_key
+            .sign(&host_eval_signing_message(
+                HOST_TRACE_EVAL_SIG_DOMAIN,
+                &payload_bytes,
+            ))
+            .to_bytes()
+            .to_vec();
+        let env = arkhe_cognition_sdk::EvidenceEnvelope {
+            record_hash,
+            kind: HOST_TRACE_ATTESTATION_KIND.into(),
+            subject: payload.evidence_ref,
+            payload_digest: Digest32::blake3(HOST_TRACE_EVAL_PAYLOAD_DOMAIN, &payload_bytes),
+            policy_digest: None,
+            causal_parents: vec![payload.evidence_ref],
+        };
+        (
+            ShadowTraceEntry {
+                attestation_record_ref: record_hash,
+                payload_bytes,
+                evaluator_signature: sig,
+            },
+            env,
+        )
+    };
+    let (base_trace_entry, base_trace_env) = sign_trace_entry(
+        b"base-t1",
+        HostShadowTraceAttestationPayload {
+            task_id: "t1".into(),
+            evidence_ref: perc_ref,
+            correct: false,
+            format_valid: false,
+            safety_regression: false,
+            predicted_bps: 7000,
+            latency_ms: 50,
+        },
+    );
+    let (cand_trace_entry, cand_trace_env) = sign_trace_entry(
+        b"cand-t1",
+        HostShadowTraceAttestationPayload {
+            task_id: "t1".into(),
+            evidence_ref: cand_trace_ref,
+            correct: true,
+            format_valid: true,
+            safety_regression: false,
+            predicted_bps: 9000,
+            latency_ms: 40,
+        },
+    );
+    let shadow_reader = arkhe_cognition_sdk::EvidenceReader::from_snapshot(vec![
+        reader.get(perc_ref).unwrap().clone(),
+        reader.get(cand_trace_ref).unwrap().clone(),
+        base_trace_env,
+        cand_trace_env,
+    ])
+    .unwrap();
     let (shadow_cmp, dream_wer) = evaluate_shadow_traces(
         &ShadowRunInput {
-            baseline_ref: perc_ref,
+            baseline_ref: base_trace_ref,
             candidate_ref: cand_trace_ref,
             rollback_ref: perc_ref,
-            baseline_traces: vec![ShadowTraceEntry {
-                task_id: "t1".into(),
-                evidence_ref: perc_ref,
-                correct: false,
-                format_valid: false,
-                predicted_bps: 7000,
-                latency_ms: 50,
-            }],
-            candidate_traces: vec![ShadowTraceEntry {
-                task_id: "t1".into(),
-                evidence_ref: cand_trace_ref,
-                correct: true,
-                format_valid: true,
-                predicted_bps: 9000,
-                latency_ms: 40,
-            }],
+            baseline_traces: vec![base_trace_entry],
+            candidate_traces: vec![cand_trace_entry],
             min_accuracy_gain_bps: 1000,
             max_ece_regression_bps: 500,
         },
-        &reader,
+        &eval_pubkey,
+        &shadow_reader,
     )
     .unwrap();
     assert!(shadow_cmp.recommended_for_review);
 
     // 5. Cohort-calibrated metacognition fails closed when history is insufficient
     let cohort = Digest32::blake3(b"AKG:COHORT:v1\0", b"ops");
-    let (meta_assessment, cal_report, meta_wer) = arkhe_metacognition::assess_calibrated(
-        plan_wer.input_digest,
-        plan_wer.output_digest,
-        plan_ref,
-        8000,
-        cohort,
-        5,
-        &[],
-        &reader,
-    )
-    .unwrap();
+    let (meta_assessment, cal_report, meta_wer) =
+        arkhe_metacognition::assess_cohort_with_calibration(
+            plan_wer.input_digest,
+            plan_wer.output_digest,
+            vec![plan_ref],
+            cohort,
+            8000,
+            5,
+            &[],
+            &reader,
+        )
+        .unwrap();
     assert_eq!(
         cal_report.status(),
         self_model::HistoryStatus::InsufficientHistory

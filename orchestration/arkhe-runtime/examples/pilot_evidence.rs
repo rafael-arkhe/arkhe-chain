@@ -50,14 +50,24 @@ async fn evaluate(input: Input) -> Result<Value, String> {
         return Err("structured mode requires the helper report for comparison".into());
     }
     if let Some(report) = &input.external_citation_report {
-        if report["phase"] != "structured_citation_diagnostic"
-            || report["verifier"] != "arkhe_rag::citation::OverlapVerifier"
-            || report["semantic_entailment"] != "NOT_MEASURED"
-            || !matches!(
+        let valid_v1 = report["phase"] == "structured_citation_diagnostic"
+            && report["verifier"] == "arkhe_rag::citation::OverlapVerifier"
+            && report["semantic_entailment"] == "NOT_MEASURED"
+            && matches!(
                 report["status"].as_str(),
                 Some("PASS_LEXICAL" | "FAIL_LEXICAL")
+            );
+        let valid_v2 = report["phase"] == "structured_citation_diagnostic"
+            && report["verifier"] == "arkhe_rag::citation::NliEntailmentVerifier"
+            && report["nli_model_digest"]
+                .as_str()
+                .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+            && matches!(
+                report["semantic_entailment"].as_str(),
+                Some("PASS_ENTAILMENT" | "FAIL_ENTAILMENT")
             )
-        {
+            && report["status"] == report["semantic_entailment"];
+        if !valid_v1 && !valid_v2 {
             return Err("invalid host citation report".into());
         }
         fn integral_json(value: &Value) -> bool {
@@ -204,7 +214,17 @@ async fn evaluate(input: Input) -> Result<Value, String> {
     let gate = if input.emergency_stop {
         ContainmentGate::new_halted(DevPolicyResolver)
     } else {
-        ContainmentGate::new(DevPolicyResolver)
+        ContainmentGate::with_capability_gate(
+            DevPolicyResolver,
+            arkhe_kernel::CapabilityGate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        )
     };
     let record = (input.phase == "record").then_some(&worker);
     let authorization_ref = match gate.authorize(&intent, record, &policy) {
@@ -357,11 +377,18 @@ mod tests {
     }
     #[tokio::test]
     async fn lexical_pass_is_not_semantic_entailment() {
-        let mut example = input();
-        example.verify_citations = true;
-        example.memory = "Sydney has 5 offices.".into();
-        example.answer = "Sydney has not 5 offices.".into();
-        let value = evaluate(example).await.unwrap();
+        let mut negated = input();
+        negated.verify_citations = true;
+        negated.memory = "Sydney has 5 offices.".into();
+        negated.answer = "Sydney has not 5 offices.".into();
+        let negated_val = evaluate(negated).await.unwrap();
+        assert_eq!(negated_val["citation_verification"], "FAIL_LEXICAL");
+
+        let mut antonym = input();
+        antonym.verify_citations = true;
+        antonym.memory = "Sydney has 5 offices open.".into();
+        antonym.answer = "Sydney has 5 offices closed.".into();
+        let value = evaluate(antonym).await.unwrap();
         assert_eq!(value["citation_verification"], "PASS_LEXICAL");
         assert_eq!(
             value["citation_report"]["semantic_entailment"],

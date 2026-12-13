@@ -20,6 +20,9 @@ pub mod entitlement;
 pub mod error;
 #[cfg(feature = "full")]
 pub mod eth_sig_pilot;
+pub mod federation;
+#[cfg(feature = "full")]
+pub mod federation;
 #[cfg(feature = "full")]
 pub mod gguf;
 #[cfg(feature = "full")]
@@ -38,7 +41,9 @@ pub mod mmr;
 pub mod output_proof;
 #[cfg(feature = "full")]
 pub mod payment;
+#[cfg(feature = "full")]
 pub mod pipeline_receipt;
+#[cfg(feature = "full")]
 pub mod policy;
 #[cfg(feature = "full")]
 pub mod provenance_broker;

@@ -62,8 +62,7 @@ fn b64url_decode(input: &str) -> Result<Vec<u8>, &'static str> {
         }
     };
     let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
-    let chunks = bytes.chunks_exact(4);
-    let tail = chunks.remainder();
+    let (chunks, tail) = bytes.as_chunks::<4>();
     for chunk in chunks {
         let a = decode_byte(chunk[0])?;
         let b = decode_byte(chunk[1])?;

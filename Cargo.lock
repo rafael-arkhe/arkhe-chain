@@ -643,6 +643,7 @@ name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "ed25519-dalek 2.2.0",
  "serde",
  "serde_json",
 ]
@@ -978,9 +979,11 @@ dependencies = [
  "arkhe-governance",
  "arkhe-verify-core",
  "ed25519-dalek 2.2.0",
+ "hex",
  "llguidance",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "xgrammar",
 ]
 
@@ -999,10 +1002,14 @@ dependencies = [
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-l10n",
+ "arkhe-learning",
  "arkhe-metacognition",
+ "arkhe-perception",
+ "arkhe-rag",
  "arkhe-sql",
  "arkhe-telemetry",
  "arkhe-verify-core",
+ "arkhe-world-model",
  "arkhe-wormgraph",
  "async-trait",
  "axum 0.8.9",
@@ -1020,6 +1027,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",

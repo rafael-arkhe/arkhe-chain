@@ -203,6 +203,7 @@ fn build_fixture(
             review: review_record,
             attestation: human_attestation,
         }),
+        telemetry_attestation: None,
         action: "publish".into(),
         scope: "prod-api".into(),
         required_channels: vec!["Network".into()],

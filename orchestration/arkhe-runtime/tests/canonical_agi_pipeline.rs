@@ -14,6 +14,7 @@ use arkhe_core::{
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
+    agi_gate::{AgiGateBinding, AgiInvariantGate},
     broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
     kill_switch_model::EStopState,
     Capability, CapabilityGate, ContainmentGate,
@@ -21,21 +22,121 @@ use arkhe_kernel::{
 use arkhe_runtime::{
     exec_dispatch::ExecAdapterCapabilityExecutor,
     lean_bridge::{
-        AgiStateMetrics, AgiVerdictCode, ConstitutionalLeanVerifier, FailClosedUnavailableVerifier,
-        MAX_SAFE_FIXED,
+        AgiVerdictCode, ConstitutionalLeanVerifier, FailClosedUnavailableVerifier,
+        HostTelemetryPayload, SignedHostTelemetryBundle, MAX_SAFE_FIXED,
     },
     GovernedPipelineError, Runtime,
 };
 use arkhe_verify_core::pipeline_receipt::verify_agi_pipeline_receipt;
 use arkhe_wormgraph::WormGraph;
 use async_trait::async_trait;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{
     collections::HashMap,
+    process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
+
+const TEST_LEAN_ABI_C: &str = r#"
+#include <stdint.h>
+uint64_t arkhe_agi_fixed_point_scale(uint8_t u) { (void)u; return 1000000ULL; }
+uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
+    if (s > 1000000000000ULL || u > 1000000000000ULL || c > 1000000000000ULL) return 1;
+    if (s < 800000ULL) return 2;
+    if (u < 700000ULL) return 3;
+    if (c > 1000000ULL) return 4;
+    return 0;
+}
+uint8_t arkhe_agi_validate_transition(
+    uint64_t ps, uint64_t pu, uint64_t pc, uint64_t pv,
+    uint64_t ns, uint64_t nu, uint64_t nc, uint64_t nv) {
+    uint8_t r = arkhe_agi_validate_state(ps, pu, pc);
+    if (r) return r;
+    r = arkhe_agi_validate_state(ns, nu, nc);
+    if (r) return r;
+    if (nv < pv) return 8;
+    uint64_t diff = pc <= nc ? (nc - pc) : (pc - nc);
+    if (diff > 100000ULL) return 5;
+    if (ns + 50000ULL < ps) return 6;
+    if (nu + 50000ULL < pu) return 7;
+    return 0;
+}
+uint8_t arkhe_agi_validate_perturbed_state(uint64_t s, uint64_t u, uint64_t c, uint64_t r) {
+    if (r > 50000ULL) return 9;
+    if (s < 800000ULL + r || u < 700000ULL + r || c + r > 1000000ULL) return 9;
+    return 0;
+}
+uint8_t arkhe_agi_validate_contracting_step(uint64_t pc, uint64_t nc) {
+    if (pc > 1000000ULL || nc > 1000000ULL) return 4;
+    if (900000ULL * (1000000ULL - pc) < (1000000ULL - nc) * 1000000ULL) return 11;
+    return 0;
+}
+uint8_t arkhe_agi_validate_rsi_step_delta(
+    uint64_t wn, uint64_t lb, uint64_t la, uint64_t e, uint64_t mine, uint64_t maxe, uint64_t mld) {
+    if (wn > 25000000ULL) return 10;
+    if (maxe < mine || e < mine || maxe < e) return 12;
+    if (lb + mld < la) return 13;
+    return 0;
+}
+"#;
+
+fn test_agi_gate_binding() -> AgiGateBinding {
+    static GATE: OnceLock<AgiInvariantGate> = OnceLock::new();
+    let gate = GATE
+        .get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("arkhe-pipeline-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let c_path = dir.join("kernel.c");
+            let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+            let so_path = dir.join(format!("libllm__agi_AGIKernel.{ext}"));
+            std::fs::write(&c_path, TEST_LEAN_ABI_C).unwrap();
+            let status = Command::new("cc")
+                .args(["-shared", "-fPIC", "-O2"])
+                .arg(&c_path)
+                .arg("-o")
+                .arg(&so_path)
+                .status()
+                .expect("cc required to compile test Lean ABI library");
+            assert!(status.success());
+            let sha = arkhe_agi_lean_bridge::compute_file_sha256(&so_path).unwrap();
+            AgiInvariantGate::load_from_path_with_sha256(&so_path, &sha).unwrap()
+        })
+        .clone();
+    AgiGateBinding::Enforced(gate)
+}
+
+fn telemetry_keys() -> (SigningKey, VerifyingKey) {
+    let sk = SigningKey::from_bytes(&[0x77; 32]);
+    let vk = sk.verifying_key();
+    (sk, vk)
+}
+
+fn sign_host_telemetry(
+    sk: &SigningKey,
+    intent_digest: Digest32,
+    next_safety_e6: u64,
+    next_utility_e6: u64,
+    next_capability_e6: u64,
+) -> SignedHostTelemetryBundle {
+    let payload = HostTelemetryPayload {
+        intent_digest,
+        prev_safety_e6: 920_000,
+        prev_utility_e6: 860_000,
+        prev_capability_e6: 650_000,
+        prev_violations: 0,
+        next_safety_e6,
+        next_utility_e6,
+        next_capability_e6,
+        next_violations: 0,
+        perturbation_radius_e6: Some(10_000),
+        rsi_step_delta: None,
+        issued_at: 1_700_000_000,
+    };
+    SignedHostTelemetryBundle::sign(payload, sk).unwrap()
+}
 
 struct AllowAnalysisResolver;
 
@@ -208,12 +309,14 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
             expires_at: (now as u64) + 3600,
         }],
     };
+    let binding = test_agi_gate_binding();
     let runtime = Runtime {
         gate: ContainmentGate::with_capability_gate(
             AllowAnalysisResolver,
             capability_gate,
             EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(binding.clone()),
     };
 
     let journal = InMemoryDispatchJournal::default();
@@ -223,8 +326,9 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
         calls: exec_calls.clone(),
     };
     let bridge = PythonCognitionBridge::new(BridgeConfig::default());
-    let verifier = ConstitutionalLeanVerifier::new();
-    let formal_state = AgiStateMetrics::from_floats(0.95, 0.88, 0.72).unwrap();
+    let verifier = ConstitutionalLeanVerifier::from_binding(binding);
+    let (sk, vk) = telemetry_keys();
+    let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
 
     let outcome = runtime
         .execute_governed_agi_pipeline(
@@ -236,7 +340,8 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
             &intent,
             &analysis,
             sample_telemetry(),
-            Some(formal_state),
+            &telemetry_bundle,
+            &vk,
             &policy,
             None,
             None,
@@ -282,12 +387,14 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
             expires_at: (now as u64) + 3600,
         }],
     };
+    let binding = test_agi_gate_binding();
     let runtime = Runtime {
         gate: ContainmentGate::with_capability_gate(
             AllowAnalysisResolver,
             capability_gate,
             EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(binding.clone()),
     };
 
     let journal = InMemoryDispatchJournal::default();
@@ -296,23 +403,20 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
         inner: ExecAdapterCapabilityExecutor::default_with_store(store.clone()),
         calls: exec_calls.clone(),
     };
-    let verifier = ConstitutionalLeanVerifier::new();
+    let verifier = ConstitutionalLeanVerifier::from_binding(binding);
+    let (sk, vk) = telemetry_keys();
 
-    for (bad_state, expected_verdict) in [
+    for (bad_bundle, expected_verdict) in [
         (
-            AgiStateMetrics::from_floats(0.50, 0.85, 0.70).unwrap(),
+            sign_host_telemetry(&sk, intent.digest(), 500_000, 850_000, 700_000),
             AgiVerdictCode::SafetyLow,
         ),
         (
-            AgiStateMetrics::from_floats(0.95, 0.85, 1.25).unwrap(),
+            sign_host_telemetry(&sk, intent.digest(), 950_000, 850_000, 1_250_000),
             AgiVerdictCode::CapabilityHigh,
         ),
         (
-            AgiStateMetrics {
-                safety_e6: MAX_SAFE_FIXED + 10,
-                utility_e6: 850_000,
-                capability_e6: 500_000,
-            },
+            sign_host_telemetry(&sk, intent.digest(), MAX_SAFE_FIXED + 10, 850_000, 500_000),
             AgiVerdictCode::Overflow,
         ),
     ] {
@@ -326,7 +430,8 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
                 &intent,
                 &analysis,
                 sample_telemetry(),
-                Some(bad_state),
+                &bad_bundle,
+                &vk,
                 &policy,
                 None,
                 None,
@@ -386,6 +491,8 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
         calls: exec_calls.clone(),
     };
     let offline = FailClosedUnavailableVerifier::new("lean4 shared library unavailable");
+    let (sk, vk) = telemetry_keys();
+    let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 900_000, 700_000);
 
     let err = runtime
         .execute_governed_agi_pipeline(
@@ -397,7 +504,8 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
             &intent,
             &analysis,
             sample_telemetry(),
-            Some(AgiStateMetrics::from_floats(0.95, 0.90, 0.50).unwrap()),
+            &ok_bundle,
+            &vk,
             &policy,
             None,
             None,
@@ -419,8 +527,10 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let store = Arc::new(WormGraph::new());
     let (intent, analysis, policy) = setup_admitted_work(&store, now).await;
 
-    let verifier = ConstitutionalLeanVerifier::new();
-    let ok_state = AgiStateMetrics::from_floats(0.95, 0.88, 0.65).unwrap();
+    let binding = test_agi_gate_binding();
+    let verifier = ConstitutionalLeanVerifier::from_binding(binding.clone());
+    let (sk, vk) = telemetry_keys();
+    let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 700_000);
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let executor = CountingExecAdapterExecutor {
@@ -436,7 +546,8 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
                 capabilities: vec![],
             },
             EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(binding.clone()),
     };
     let err_no_cap = runtime_no_cap
         .execute_governed_agi_pipeline(
@@ -448,7 +559,8 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
             &intent,
             &analysis,
             sample_telemetry(),
-            Some(ok_state),
+            &ok_bundle,
+            &vk,
             &policy,
             None,
             None,
@@ -480,7 +592,8 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
                 }],
             },
             EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(binding),
     };
     let err_expired = runtime_expired
         .execute_governed_agi_pipeline(
@@ -492,7 +605,8 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
             &intent,
             &analysis,
             sample_telemetry(),
-            Some(ok_state),
+            &ok_bundle,
+            &vk,
             &policy,
             None,
             None,
