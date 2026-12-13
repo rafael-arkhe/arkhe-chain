@@ -16,7 +16,9 @@ use arkhe_exec_adapter::{
     InvariantProfile, Registry, RunReport, TaskSpec, admit, invariants::NoDirectIdentifier,
 };
 use arkhe_governance::PolicyBinding;
-use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
+use arkhe_kernel::{
+    broker::AsyncCapabilityExecutor, classify, intent_action_name, Classification,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -603,7 +605,7 @@ impl<
     > AsyncCapabilityExecutor for BrokerRoutedCapabilityExecutor<C, Q>
 {
     async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-        if !is_external_effect_intent(&intent.intent_type) {
+        if !matches!(classify(&intent.intent_type), Classification::Protected) {
             return self.local_executor.execute(intent).await;
         }
 

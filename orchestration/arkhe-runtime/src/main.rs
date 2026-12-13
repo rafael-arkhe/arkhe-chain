@@ -1,29 +1,27 @@
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
 use arkhe_kernel::{
-    AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker, kill_switch_model::EStopState,
+    kill_switch_model::EStopState, AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker,
 };
 use arkhe_runtime::{
-    Runtime,
     ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
     control_plane::{
-        self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
-        load_trust_store_from_json,
+        self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
+        PgBrokerDispatchEnqueue,
     },
-    exec_dispatch::{
-        ExecAdapterCapabilityExecutor, FencedBrokerDispatchExecutor, RoutedCapabilityExecutor,
-    },
+    exec_dispatch::ExecAdapterCapabilityExecutor,
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
-    server::{LiveDispatchPipeline, LiveState, build_router},
+    server::{build_router, LiveDispatchPipeline, LiveState},
     telemetry::init_json_logging,
+    Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
 use arkhe_wormgraph::{
     absence::audit_and_record, postgres::PgWormGraph, retention::RetentionPolicy,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{env, sync::Arc};
 
 /// `audit-expectation <spec.json> [from_window]`: one audit pass. Prints the
@@ -64,6 +62,7 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
     Ok(())
 }
 
+#[allow(dead_code)]
 fn env_flag_true(name: &str) -> bool {
     env::var(name)
         .ok()
@@ -240,6 +239,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     #[cfg(feature = "sqlite-activation")]
+    let mut mounted_swap_state: Option<
+        Arc<arkhe_runtime::solana_swap_gateway::SolanaSwapGatewayState>,
+    > = None;
+    #[cfg(feature = "sqlite-activation")]
     let app = match arkhe_runtime::solana_swap_gateway::build_router_from_env(&api_token_for_mount)
         .map_err(std::io::Error::other)?
     {
@@ -248,11 +251,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 policy_digest = %swap_state.policy_digest_hex(),
                 "Mounted /v1/solana/swap/* gateway"
             );
+            mounted_swap_state = Some(swap_state);
             app.merge(swap_router)
         }
         None => app,
     };
 
+    #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+    let mut mounted_gov_state: Option<
+        Arc<arkhe_runtime::governed_gateway::GovernedGatewayState>,
+    > = None;
+    #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+    let mut mirror_worker: Option<tokio::task::JoinHandle<()>> = None;
     #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
     let app = match arkhe_runtime::governed_gateway::build_router_from_env(
         &api_token_for_mount,
@@ -266,8 +276,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kill_switch_engaged = gov_state.is_kill_switch_engaged().unwrap_or(true),
                 "Mounted /v1/governed/* single-node SQLite gateway"
             );
-            let _mirror_worker =
-                arkhe_runtime::governed_gateway::spawn_mirror_replay_worker(Arc::clone(&gov_state));
+            mirror_worker = Some(arkhe_runtime::governed_gateway::spawn_mirror_replay_worker(
+                Arc::clone(&gov_state),
+            ));
+            mounted_gov_state = Some(gov_state);
             app.merge(gov_router)
         }
         None => app,
@@ -287,9 +299,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         service = "arkhe-runtime",
         "Arkhe runtime listening"
     );
-    axum::serve(listener, app).await?;
+    let serve_res = axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+    #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+    {
+        if let Some(h) = mirror_worker {
+            h.abort();
+        }
+        if let Some(gov_state) = mounted_gov_state {
+            gov_state.shutdown().await;
+        }
+    }
+    #[cfg(feature = "sqlite-activation")]
+    if let Some(swap_state) = mounted_swap_state {
+        swap_state.shutdown().await;
+    }
     if let Some(guard) = telemetry {
         let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
     }
+    serve_res?;
     Ok(())
 }

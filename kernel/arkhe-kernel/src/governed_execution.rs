@@ -1283,10 +1283,43 @@ where
     )
 }
 
-/// Normal kernel entry point for governed action execution with mandatory
-/// review routing and exact, single-use [`ReviewApproval`] verification.
+/// Prepared authorization context returned by Phase 1
+/// ([`prepare_governed_execution_with_review`]) when an action is authorized to
+/// execute its external side effect asynchronously outside the SQLite writer actor.
+#[derive(Debug, Clone)]
+pub struct PreparedGovernedExecutionContext {
+    pub policy_id: String,
+    pub policy_version: Option<u64>,
+    pub policy_bundle_digest: Option<String>,
+    pub active_candidate_digest: Option<String>,
+    pub activation_event_digest: Option<String>,
+    pub activation_leaf_index: Option<u64>,
+    pub intent_digest: String,
+    pub action_input_digest: String,
+    pub target: Digest32,
+    pub authorization_ref: String,
+    pub approval_id: Option<String>,
+    pub now: i64,
+}
+
+/// Result of Phase 1 of two-phase governed execution.
+#[derive(Debug, Clone)]
+pub enum PreparedGovernedExecution {
+    /// Policy, contestation, or review check blocked execution; signed receipt
+    /// has already been appended to `mmr`.
+    Immediate(GovernedOutcome),
+    /// Authorization succeeded and any single-use [`ReviewApproval`] has been
+    /// atomically consumed in SQLite. Caller must execute the side effect outside
+    /// the writer actor and then invoke [`finalize_governed_execution`].
+    Ready(PreparedGovernedExecutionContext),
+}
+
+/// Phase 1 of two-phase governed execution: reconciles the activation outbox,
+/// loads and re-verifies the active policy bundle, evaluates [`ContainmentGate`],
+/// checks active contestations (C2.0), and atomically consumes any single-use
+/// [`ReviewApproval`] without invoking the external side effect.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_governed_with_review<F>(
+pub fn prepare_governed_execution_with_review(
     store: &mut SqliteActivationStore,
     mmr: &mut MmrLog,
     policy_id: &str,
@@ -1298,11 +1331,7 @@ pub fn execute_governed_with_review<F>(
     receipt_key_id: &str,
     receipt_signer: &SigningKey,
     now: i64,
-    execute_effect: F,
-) -> Result<GovernedOutcome, String>
-where
-    F: FnOnce(&WorkIntent, &[u8]) -> Result<Vec<u8>, String>,
-{
+) -> Result<PreparedGovernedExecution, String> {
     store
         .reconcile_outbox(|rec| mmr.project_outbox_record(rec).map(|_| ()))
         .map_err(|e| format!("outbox reconciliation failed: {e:?}"))?;
@@ -1331,7 +1360,8 @@ where
                 now,
                 receipt_key_id,
                 receipt_signer,
-            );
+            )
+            .map(PreparedGovernedExecution::Immediate);
         }
     };
 
@@ -1365,7 +1395,8 @@ where
                 now,
                 receipt_key_id,
                 receipt_signer,
-            );
+            )
+            .map(PreparedGovernedExecution::Immediate);
         }
     };
 
@@ -1389,7 +1420,8 @@ where
             now,
             receipt_key_id,
             receipt_signer,
-        );
+        )
+        .map(PreparedGovernedExecution::Immediate);
     }
 
     let doc = match ActivePolicyDocument::from_bytes(&loaded.candidate_bytes) {
@@ -1409,7 +1441,8 @@ where
                 now,
                 receipt_key_id,
                 receipt_signer,
-            );
+            )
+            .map(PreparedGovernedExecution::Immediate);
         }
     };
 
@@ -1443,7 +1476,8 @@ where
                 now,
                 receipt_key_id,
                 receipt_signer,
-            );
+            )
+            .map(PreparedGovernedExecution::Immediate);
         }
     };
 
@@ -1471,7 +1505,8 @@ where
             now,
             receipt_key_id,
             receipt_signer,
-        );
+        )
+        .map(PreparedGovernedExecution::Immediate);
     }
 
     // Enforce mandatory review routing when declared by the active policy.
@@ -1500,7 +1535,8 @@ where
                 now,
                 receipt_key_id,
                 receipt_signer,
-            );
+            )
+            .map(PreparedGovernedExecution::Immediate);
         };
 
         if let Err(reason) = appr.verify(reviewer_trust, now) {
@@ -1518,7 +1554,8 @@ where
                 now,
                 receipt_key_id,
                 receipt_signer,
-            );
+            )
+            .map(PreparedGovernedExecution::Immediate);
         }
 
         if appr.action_digest != action_digest {
@@ -1536,7 +1573,8 @@ where
                 now,
                 receipt_key_id,
                 receipt_signer,
-            );
+            )
+            .map(PreparedGovernedExecution::Immediate);
         }
 
         if appr.policy_digest != loaded.active.candidate_digest {
@@ -1554,7 +1592,8 @@ where
                 now,
                 receipt_key_id,
                 receipt_signer,
-            );
+            )
+            .map(PreparedGovernedExecution::Immediate);
         }
 
         if appr.activation_event_digest != loaded.activation_event_digest {
@@ -1572,7 +1611,8 @@ where
                 now,
                 receipt_key_id,
                 receipt_signer,
-            );
+            )
+            .map(PreparedGovernedExecution::Immediate);
         }
 
         let newly_consumed = store.consume_review_approval(
@@ -1597,7 +1637,8 @@ where
                 now,
                 receipt_key_id,
                 receipt_signer,
-            );
+            )
+            .map(PreparedGovernedExecution::Immediate);
         }
 
         Some(appr.approval_id.clone())
@@ -1605,7 +1646,33 @@ where
         None
     };
 
-    let output = execute_effect(intent, action_input)?;
+    Ok(PreparedGovernedExecution::Ready(
+        PreparedGovernedExecutionContext {
+            policy_id: policy_id.into(),
+            policy_version,
+            policy_bundle_digest,
+            active_candidate_digest,
+            activation_event_digest,
+            activation_leaf_index,
+            intent_digest,
+            action_input_digest,
+            target: intent.target,
+            authorization_ref,
+            approval_id: approved_id,
+            now,
+        },
+    ))
+}
+
+/// Phase 2 of two-phase governed execution: hashes the observed effect output,
+/// signs the [`ExecutionReceipt`] (`Executed`), and appends it to `mmr`.
+pub fn finalize_governed_execution(
+    mmr: &mut MmrLog,
+    ctx: PreparedGovernedExecutionContext,
+    output: Vec<u8>,
+    receipt_key_id: &str,
+    receipt_signer: &SigningKey,
+) -> Result<GovernedOutcome, String> {
     let observed_output_digest = format!(
         "blake3:{}",
         Digest32::blake3(DOMAIN_ACTION_OUTPUT, &output).to_hex()
@@ -1613,19 +1680,19 @@ where
 
     let mut receipt = ExecutionReceipt {
         schema: EXECUTION_RECEIPT_SCHEMA.into(),
-        policy_id: policy_id.into(),
-        policy_version,
-        policy_bundle_digest,
-        active_candidate_digest,
-        activation_event_digest,
-        intent_digest,
-        action_input_digest,
+        policy_id: ctx.policy_id,
+        policy_version: ctx.policy_version,
+        policy_bundle_digest: ctx.policy_bundle_digest,
+        active_candidate_digest: ctx.active_candidate_digest,
+        activation_event_digest: ctx.activation_event_digest,
+        intent_digest: ctx.intent_digest,
+        action_input_digest: ctx.action_input_digest,
         outcome: ReceiptOutcome::Executed {
-            authorization_ref,
+            authorization_ref: ctx.authorization_ref,
             observed_output_digest,
-            approval_id: approved_id,
+            approval_id: ctx.approval_id,
         },
-        executed_at: now,
+        executed_at: ctx.now,
         signer_key_id: receipt_key_id.into(),
         signature_hex: String::new(),
     };
@@ -1635,16 +1702,57 @@ where
         .append_receipt_with_target(
             &receipt,
             MmrLeafKind::ExecutionReceiptExecuted,
-            Some(intent.target),
+            Some(ctx.target),
         )
         .map_err(|e| format!("append executed receipt to mmr: {e:?}"))?;
 
     Ok(GovernedOutcome {
         receipt,
         receipt_leaf_index,
-        activation_leaf_index,
+        activation_leaf_index: ctx.activation_leaf_index,
         output: Some(output),
     })
+}
+
+/// Normal kernel entry point for governed action execution with mandatory
+/// review routing and exact, single-use [`ReviewApproval`] verification.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_governed_with_review<F>(
+    store: &mut SqliteActivationStore,
+    mmr: &mut MmrLog,
+    policy_id: &str,
+    intent: &WorkIntent,
+    action_input: &[u8],
+    approval: Option<&ReviewApproval>,
+    policy_trust: &TrustStore,
+    reviewer_trust: &TrustStore,
+    receipt_key_id: &str,
+    receipt_signer: &SigningKey,
+    now: i64,
+    execute_effect: F,
+) -> Result<GovernedOutcome, String>
+where
+    F: FnOnce(&WorkIntent, &[u8]) -> Result<Vec<u8>, String>,
+{
+    match prepare_governed_execution_with_review(
+        store,
+        mmr,
+        policy_id,
+        intent,
+        action_input,
+        approval,
+        policy_trust,
+        reviewer_trust,
+        receipt_key_id,
+        receipt_signer,
+        now,
+    )? {
+        PreparedGovernedExecution::Immediate(outcome) => Ok(outcome),
+        PreparedGovernedExecution::Ready(ctx) => {
+            let output = execute_effect(intent, action_input)?;
+            finalize_governed_execution(mmr, ctx, output, receipt_key_id, receipt_signer)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2293,7 +2401,10 @@ fn sorted_layer_names(layer_states: &Value) -> Result<Vec<String>, CheckpointErr
     Ok(names)
 }
 
-fn project_layers(live_states: &Value, required_layers: &[String]) -> Result<Value, CheckpointError> {
+fn project_layers(
+    live_states: &Value,
+    required_layers: &[String],
+) -> Result<Value, CheckpointError> {
     let obj = live_states.as_object().ok_or_else(|| {
         CheckpointError::InvalidLayerStates("live_states must be a JSON object".into())
     })?;
@@ -2549,22 +2660,33 @@ impl SqliteCheckpointStore {
                 });
             }
         };
-        let next_epoch = i64::try_from(next_epoch_u64).map_err(|_| {
-            CheckpointError::KillSwitchUnavailable {
+        let next_epoch =
+            i64::try_from(next_epoch_u64).map_err(|_| CheckpointError::KillSwitchUnavailable {
                 reason: "kill switch epoch overflow".into(),
-            }
-        })?;
+            })?;
         tx.execute(
             "UPDATE broker_global_kill_switch
              SET engaged = ?1, reason = ?2, updated_by = ?3, updated_at_ns = ?4, epoch = ?5
              WHERE id = 1",
-            params![i64::from(next_engaged), reason, operator, now_ns, next_epoch],
+            params![
+                i64::from(next_engaged),
+                reason,
+                operator,
+                now_ns,
+                next_epoch
+            ],
         )
         .map_err(|e| CheckpointError::Storage(e.to_string()))?;
         tx.execute(
             "INSERT INTO broker_kill_switch_audit(epoch, engaged, operator, reason, updated_at_ns)
              VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![next_epoch, i64::from(next_engaged), operator, reason, now_ns],
+            params![
+                next_epoch,
+                i64::from(next_engaged),
+                operator,
+                reason,
+                now_ns
+            ],
         )
         .map_err(|e| CheckpointError::Storage(e.to_string()))?;
         tx.commit()
@@ -2627,9 +2749,8 @@ impl SqliteCheckpointStore {
         let payload_digest = compute_checkpoint_digest(checkpoint_id, layer_states)?;
         let live_state_digest = compute_layer_states_digest(layer_states)?;
         let handle_token = compute_checkpoint_handle_token(checkpoint_id, &payload_digest);
-        let canonical_payload = serde_json::to_string(layer_states).map_err(|e| {
-            CheckpointError::Storage(format!("canonical JSON encoding error: {e}"))
-        })?;
+        let canonical_payload = serde_json::to_string(layer_states)
+            .map_err(|e| CheckpointError::Storage(format!("canonical JSON encoding error: {e}")))?;
         let layer_names_json = serde_json::to_string(&layer_names)
             .map_err(|e| CheckpointError::Storage(e.to_string()))?;
 
@@ -2964,9 +3085,7 @@ impl SqliteCheckpointStore {
                     return self.complete_rollback(&prepared, Ok(&observed_live), None, now);
                 }
                 // Post-restore digest mismatch -> attempt compensation to pre-restore state.
-                let comp = apply_fn(&pre_projected)
-                    .and_then(|()| capture_fn())
-                    .ok();
+                let comp = apply_fn(&pre_projected).and_then(|()| capture_fn()).ok();
                 self.complete_rollback(
                     &prepared,
                     Ok(&observed_live),
@@ -2976,9 +3095,7 @@ impl SqliteCheckpointStore {
             }
             Err(err_msg) => {
                 // Mid-restore exception -> attempt compensation to pre-restore state.
-                let comp = apply_fn(&pre_projected)
-                    .and_then(|()| capture_fn())
-                    .ok();
+                let comp = apply_fn(&pre_projected).and_then(|()| capture_fn()).ok();
                 self.complete_rollback(
                     &prepared,
                     Err(&err_msg),
@@ -3180,7 +3297,10 @@ mod checkpoint_store_tests {
         assert_eq!(ks.epoch, 1);
 
         let blocked = store.save_checkpoint("cp-after-halt", &safe_state, 201);
-        assert!(matches!(blocked, Err(CheckpointError::KillSwitchEngaged { .. })));
+        assert!(matches!(
+            blocked,
+            Err(CheckpointError::KillSwitchEngaged { .. })
+        ));
 
         drop(store);
         let reopened = SqliteCheckpointStore::open(&path, 5_000).expect("reopen");
@@ -3237,4 +3357,3 @@ mod checkpoint_store_tests {
         assert_eq!(*live.borrow(), safe_state);
     }
 }
-

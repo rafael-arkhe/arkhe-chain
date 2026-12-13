@@ -18,10 +18,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arkhe_kernel::solana_swap_sqlite::{AuthConsumeStatus, SqliteSolanaSwapStore};
+use arkhe_kernel::solana_swap_sqlite::{
+    AppendedReceipt, AuthConsumeStatus, PendingReconciliationRow, ReceiptSummaryRow,
+    SigningBoundaryEventRow, SolanaSwapMmrSnapshot, SolanaSwapStoreStats, SqliteSolanaSwapStore,
+    StoredConfirmationRow, StoredReceiptRow,
+};
 use arkhe_l10n::Locale;
 use arkhe_verify_core::hash::blake3_256;
 use arkhe_verify_core::rbb::mmr::{self, Proof};
@@ -389,8 +393,366 @@ impl IsolatedSigningSink for DryRunSigningSink {
     }
 }
 
+const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 256;
+const DEFAULT_READER_POOL_SIZE: usize = 8;
+
+enum SolanaSwapWriterCmd {
+    Consume0xResponseOnce {
+        response_sig_digest: String,
+        key_id: String,
+        created_at: i64,
+        consumed_at: i64,
+        reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
+    },
+    RecordIssuedAuthorization {
+        auth_id: String,
+        message_sha256: String,
+        message_blake3: String,
+        expires_at: i64,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    AppendReceipt {
+        receipt_id: String,
+        leaf_json: Vec<u8>,
+        signature_hex: String,
+        verdict: String,
+        final_outcome: String,
+        reply: tokio::sync::oneshot::Sender<Result<AppendedReceipt, String>>,
+    },
+    ConsumeAuthorizationOnce {
+        auth_id: String,
+        received_sha256: String,
+        received_blake3: String,
+        now: i64,
+        reply: tokio::sync::oneshot::Sender<Result<AuthConsumeStatus, String>>,
+    },
+    RecordSigningBoundaryEvent {
+        auth_id: String,
+        accepted: bool,
+        reject_code: Option<String>,
+        received_sha256: String,
+        received_blake3: String,
+        recorded_at: i64,
+        reply: tokio::sync::oneshot::Sender<Result<u64, String>>,
+    },
+    RecordOnchainConfirmation {
+        receipt_id: String,
+        tx_signature: String,
+        slot: u64,
+        confirmation_status: String,
+        reconciliation_status: String,
+        report_json: Vec<u8>,
+        signature_hex: String,
+        recorded_at: i64,
+        reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
+    },
+    EnqueuePendingReconciliation {
+        receipt_id: String,
+        tx_signature: String,
+        enqueued_at: i64,
+        reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
+    },
+    RecordReconciliationAttempt {
+        receipt_id: String,
+        last_error: Option<String>,
+        completed: bool,
+        now_unix_seconds: i64,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+}
+
+#[derive(Debug)]
+enum WriterDispatchError {
+    Overloaded,
+    Closed,
+    Store(String),
+}
+
+impl std::fmt::Display for WriterDispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Overloaded => write!(f, "writer queue overloaded"),
+            Self::Closed => write!(f, "writer actor shut down"),
+            Self::Store(msg) => write!(f, "store error: {msg}"),
+        }
+    }
+}
+
+struct SolanaSwapWriterHandle {
+    tx: RwLock<Option<tokio::sync::mpsc::Sender<SolanaSwapWriterCmd>>>,
+    join_handle: tokio::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl SolanaSwapWriterHandle {
+    fn spawn(
+        mut store: SqliteSolanaSwapStore,
+        mmr_snapshot: Arc<RwLock<SolanaSwapMmrSnapshot>>,
+        mmr_leaf_count_tx: tokio::sync::watch::Sender<u64>,
+        queue_capacity: usize,
+    ) -> Self {
+        let cap = queue_capacity.max(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<SolanaSwapWriterCmd>(cap);
+        let handle = std::thread::Builder::new()
+            .name("arkhe-solana-swap-writer".to_string())
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        SolanaSwapWriterCmd::Consume0xResponseOnce {
+                            response_sig_digest,
+                            key_id,
+                            created_at,
+                            consumed_at,
+                            reply,
+                        } => {
+                            let res = store.consume_0x_response_once(
+                                &response_sig_digest,
+                                &key_id,
+                                created_at,
+                                consumed_at,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        SolanaSwapWriterCmd::RecordIssuedAuthorization {
+                            auth_id,
+                            message_sha256,
+                            message_blake3,
+                            expires_at,
+                            reply,
+                        } => {
+                            let res = store.record_issued_authorization(
+                                &auth_id,
+                                &message_sha256,
+                                &message_blake3,
+                                expires_at,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        SolanaSwapWriterCmd::AppendReceipt {
+                            receipt_id,
+                            leaf_json,
+                            signature_hex,
+                            verdict,
+                            final_outcome,
+                            reply,
+                        } => {
+                            let res = store.append_receipt(
+                                &receipt_id,
+                                &leaf_json,
+                                &signature_hex,
+                                &verdict,
+                                &final_outcome,
+                            );
+                            if let Ok(ref appended) = res {
+                                // Strictly AFTER SQLite commit: publish leaf to MMR read snapshot
+                                // and advance the watch watermark so readers never observe skew.
+                                if let Ok(mut guard) = mmr_snapshot.write() {
+                                    let _ = guard.append_leaf(appended.leaf_digest);
+                                }
+                                mmr_leaf_count_tx.send_replace(appended.leaf_count);
+                            }
+                            let _ = reply.send(res);
+                        }
+                        SolanaSwapWriterCmd::ConsumeAuthorizationOnce {
+                            auth_id,
+                            received_sha256,
+                            received_blake3,
+                            now,
+                            reply,
+                        } => {
+                            let res = store.consume_authorization_once(
+                                &auth_id,
+                                &received_sha256,
+                                &received_blake3,
+                                now,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        SolanaSwapWriterCmd::RecordSigningBoundaryEvent {
+                            auth_id,
+                            accepted,
+                            reject_code,
+                            received_sha256,
+                            received_blake3,
+                            recorded_at,
+                            reply,
+                        } => {
+                            let res = store.record_signing_boundary_event(
+                                &auth_id,
+                                accepted,
+                                reject_code.as_deref(),
+                                &received_sha256,
+                                &received_blake3,
+                                recorded_at,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        SolanaSwapWriterCmd::RecordOnchainConfirmation {
+                            receipt_id,
+                            tx_signature,
+                            slot,
+                            confirmation_status,
+                            reconciliation_status,
+                            report_json,
+                            signature_hex,
+                            recorded_at,
+                            reply,
+                        } => {
+                            let res = store.record_onchain_confirmation(
+                                &receipt_id,
+                                &tx_signature,
+                                slot,
+                                &confirmation_status,
+                                &reconciliation_status,
+                                &report_json,
+                                &signature_hex,
+                                recorded_at,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        SolanaSwapWriterCmd::EnqueuePendingReconciliation {
+                            receipt_id,
+                            tx_signature,
+                            enqueued_at,
+                            reply,
+                        } => {
+                            let res = store.enqueue_pending_reconciliation(
+                                &receipt_id,
+                                &tx_signature,
+                                enqueued_at,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        SolanaSwapWriterCmd::RecordReconciliationAttempt {
+                            receipt_id,
+                            last_error,
+                            completed,
+                            now_unix_seconds,
+                            reply,
+                        } => {
+                            let res = store.record_reconciliation_attempt(
+                                &receipt_id,
+                                last_error.as_deref(),
+                                completed,
+                                now_unix_seconds,
+                            );
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .expect("spawn arkhe-solana-swap-writer thread");
+
+        Self {
+            tx: RwLock::new(Some(tx)),
+            join_handle: tokio::sync::Mutex::new(Some(handle)),
+        }
+    }
+
+    async fn call<T>(
+        &self,
+        build: impl FnOnce(tokio::sync::oneshot::Sender<Result<T, String>>) -> SolanaSwapWriterCmd,
+    ) -> Result<T, WriterDispatchError> {
+        let sender = {
+            let guard = self.tx.read().map_err(|_| WriterDispatchError::Closed)?;
+            guard.clone().ok_or(WriterDispatchError::Closed)?
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let cmd = build(reply_tx);
+        match sender.try_send(cmd) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                return Err(WriterDispatchError::Overloaded);
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                return Err(WriterDispatchError::Closed);
+            }
+        }
+        match reply_rx.await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => Err(WriterDispatchError::Store(err)),
+            Err(_) => Err(WriterDispatchError::Closed),
+        }
+    }
+
+    async fn shutdown(&self) {
+        if let Ok(mut guard) = self.tx.write() {
+            guard.take();
+        }
+        let handle = self.join_handle.lock().await.take();
+        if let Some(handle) = handle {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+    }
+}
+
+struct SolanaSwapReaderPool {
+    db_path: PathBuf,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    conns: Arc<tokio::sync::Mutex<Vec<SqliteSolanaSwapStore>>>,
+}
+
+impl SolanaSwapReaderPool {
+    fn new(db_path: PathBuf, pool_size: usize) -> Self {
+        let size = pool_size.max(1);
+        let mut conns = Vec::with_capacity(size);
+        for _ in 0..size {
+            if let Ok(conn) = SqliteSolanaSwapStore::open_read_only(&db_path) {
+                conns.push(conn);
+            }
+        }
+        Self {
+            db_path,
+            semaphore: Arc::new(tokio::sync::Semaphore::new(size)),
+            conns: Arc::new(tokio::sync::Mutex::new(conns)),
+        }
+    }
+
+    async fn read<T, F>(&self, f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&SqliteSolanaSwapStore) -> Result<T, String> + Send + 'static,
+    {
+        let _permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| format!("reader pool closed: {e}"))?;
+        let conn = {
+            let mut guard = self.conns.lock().await;
+            guard.pop()
+        };
+        let db_path = self.db_path.clone();
+        let (conn, result) = tokio::task::spawn_blocking(move || {
+            let conn = match conn {
+                Some(c) => c,
+                None => match SqliteSolanaSwapStore::open_read_only(&db_path) {
+                    Ok(c) => c,
+                    Err(e) => return (None, Err(e)),
+                },
+            };
+            let res = f(&conn);
+            (Some(conn), res)
+        })
+        .await
+        .map_err(|e| format!("reader blocking task panicked: {e}"))?;
+
+        if let Some(conn) = conn {
+            let mut guard = self.conns.lock().await;
+            guard.push(conn);
+        }
+        result
+    }
+}
+
 pub struct SolanaSwapGatewayState {
-    store: Mutex<SqliteSolanaSwapStore>,
+    writer: SolanaSwapWriterHandle,
+    readers: SolanaSwapReaderPool,
+    mmr_snapshot: Arc<RwLock<SolanaSwapMmrSnapshot>>,
+    mmr_leaf_count_rx: tokio::sync::watch::Receiver<u64>,
     pub token: String,
     /// Server-pinned policy; clients cannot override caps or trust anchors.
     pub policy: SolanaSwapPolicy,
@@ -429,8 +791,56 @@ impl SolanaSwapGatewayState {
         checkpoint_signer: SigningKey,
         clock: Arc<ClockFn>,
     ) -> Self {
+        Self::new_with_queue_capacity(
+            store,
+            token,
+            policy,
+            trusted_0x_keys,
+            auth_key_id,
+            auth_signer,
+            receipt_key_id,
+            receipt_signer,
+            checkpoint_key_id,
+            checkpoint_signer,
+            clock,
+            DEFAULT_WRITER_QUEUE_CAPACITY,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_queue_capacity(
+        store: SqliteSolanaSwapStore,
+        token: impl Into<String>,
+        policy: SolanaSwapPolicy,
+        trusted_0x_keys: BTreeMap<String, [u8; 32]>,
+        auth_key_id: impl Into<String>,
+        auth_signer: SigningKey,
+        receipt_key_id: impl Into<String>,
+        receipt_signer: SigningKey,
+        checkpoint_key_id: impl Into<String>,
+        checkpoint_signer: SigningKey,
+        clock: Arc<ClockFn>,
+        writer_queue_capacity: usize,
+    ) -> Self {
+        let db_path = store.db_path().to_path_buf();
+        let initial_mmr = store.mmr_snapshot();
+        let initial_leaf_count = initial_mmr.leaf_count();
+        let mmr_snapshot = Arc::new(RwLock::new(initial_mmr));
+        let (mmr_leaf_count_tx, mmr_leaf_count_rx) =
+            tokio::sync::watch::channel(initial_leaf_count);
+        let writer = SolanaSwapWriterHandle::spawn(
+            store,
+            mmr_snapshot.clone(),
+            mmr_leaf_count_tx,
+            writer_queue_capacity,
+        );
+        let readers = SolanaSwapReaderPool::new(db_path, DEFAULT_READER_POOL_SIZE);
+
         Self {
-            store: Mutex::new(store),
+            writer,
+            readers,
+            mmr_snapshot,
+            mmr_leaf_count_rx,
             token: token.into(),
             policy,
             trusted_0x_keys,
@@ -451,6 +861,112 @@ impl SolanaSwapGatewayState {
             broadcast_calls: AtomicU64::new(0),
             http_metrics: Arc::new(crate::http_telemetry::HttpMetrics::default()),
         }
+    }
+
+    /// Gracefully drains queued SQLite writer commands and joins the writer OS thread.
+    pub async fn shutdown(&self) {
+        self.writer.shutdown().await;
+    }
+
+    fn mmr_summary(&self) -> Result<(u64, Option<String>), String> {
+        let guard = self
+            .mmr_snapshot
+            .read()
+            .map_err(|_| "mmr snapshot lock poisoned".to_string())?;
+        Ok((guard.leaf_count(), guard.root_hex()?))
+    }
+
+    fn latest_mmr_state(&self) -> Result<Option<(u64, [u8; 32])>, String> {
+        let guard = self
+            .mmr_snapshot
+            .read()
+            .map_err(|_| "mmr snapshot lock poisoned".to_string())?;
+        guard.latest_mmr_state()
+    }
+
+    async fn prove_receipt_in_snapshot(
+        &self,
+        seq: u64,
+    ) -> Result<(u64, [u8; 32], arkhe_verify_core::rbb::mmr::Proof), String> {
+        let mut rx = self.mmr_leaf_count_rx.clone();
+        if *rx.borrow() <= seq {
+            rx.wait_for(|&count| count > seq)
+                .await
+                .map_err(|_| "mmr snapshot channel closed before leaf publication".to_string())?;
+        }
+        let guard = self
+            .mmr_snapshot
+            .read()
+            .map_err(|_| "mmr snapshot lock poisoned".to_string())?;
+        guard.prove(seq)
+    }
+
+    async fn read_stats(&self) -> Result<SolanaSwapStoreStats, String> {
+        let (leaf_count, root_hex) = self.mmr_summary()?;
+        self.readers
+            .read(move |r| r.stats_with_mmr(leaf_count, root_hex))
+            .await
+    }
+
+    async fn read_health_and_stats(&self) -> Result<SolanaSwapStoreStats, String> {
+        let (leaf_count, root_hex) = self.mmr_summary()?;
+        self.readers
+            .read(move |r| {
+                r.health()?;
+                r.stats_with_mmr(leaf_count, root_hex)
+            })
+            .await
+    }
+
+    async fn read_receipts_consistent(
+        &self,
+        limit: u64,
+        offset: u64,
+    ) -> Result<(Vec<ReceiptSummaryRow>, SolanaSwapStoreStats), String> {
+        let (leaf_count, root_hex) = self.mmr_summary()?;
+        self.readers
+            .read(move |r| {
+                let rows = r.list_receipts_up_to(limit, offset, leaf_count)?;
+                let stats = r.stats_with_mmr(leaf_count, root_hex)?;
+                Ok((rows, stats))
+            })
+            .await
+    }
+
+    async fn read_receipt_row(
+        &self,
+        receipt_id: String,
+    ) -> Result<Option<StoredReceiptRow>, String> {
+        self.readers
+            .read(move |r| r.get_receipt_row(&receipt_id))
+            .await
+    }
+
+    async fn read_signing_boundary_events(
+        &self,
+        auth_id: Option<String>,
+    ) -> Result<Vec<SigningBoundaryEventRow>, String> {
+        self.readers
+            .read(move |r| r.list_signing_boundary_events(auth_id.as_deref()))
+            .await
+    }
+
+    async fn read_onchain_confirmation(
+        &self,
+        receipt_id: String,
+    ) -> Result<Option<StoredConfirmationRow>, String> {
+        self.readers
+            .read(move |r| r.get_onchain_confirmation(&receipt_id))
+            .await
+    }
+
+    async fn read_pending_reconciliations(
+        &self,
+        limit: u64,
+    ) -> Result<Vec<PendingReconciliationRow>, String> {
+        self.readers
+            .read(move |r| r.list_pending_reconciliations(limit))
+            .await
     }
 
     pub fn with_zerox_client(mut self, client: ZeroXSwapClient) -> Self {
@@ -585,25 +1101,25 @@ pub fn verify_signed_authorization(
     {
         return Err((
             "NON_ELIGIBLE_AUTHORIZATION",
-            "Esquema, veredito ou autoridade da autorização inválido.".to_string(),
+            "Authorization schema, verdict, or authority is invalid.".to_string(),
         ));
     }
     let payload_bytes = serde_json::to_vec(&auth.payload).map_err(|e| {
         (
             "MALFORMED_AUTHORIZATION",
-            format!("falha na serialização da autorização: {e}"),
+            format!("serialization failed: {e}"),
         )
     })?;
     if !verify_ed25519_hex(AUTH_DOMAIN, &payload_bytes, &auth.signature_hex, auth_vk) {
         return Err((
             "INVALID_AUTHORIZATION_SIGNATURE",
-            "Falha na verificação da assinatura Ed25519 da autorização.".to_string(),
+            "Authorization Ed25519 signature verification failed.".to_string(),
         ));
     }
     if now_unix_seconds < auth.payload.issued_at || now_unix_seconds > auth.payload.expires_at {
         return Err((
             "AUTHORIZATION_EXPIRED_OR_NOT_YET_VALID",
-            "O timestamp da autorização está fora da janela de validade.".to_string(),
+            "Authorization timestamp is outside its validity window.".to_string(),
         ));
     }
     Ok(())
@@ -618,83 +1134,79 @@ pub fn verify_solana_swap_receipt_bundle(
     checkpoint_vk: &VerifyingKey,
 ) -> Result<(), String> {
     if bundle.schema != "arkhe-solana-swap-offline-bundle/v1" {
-        return Err("esquema de pacote offline não suportado".to_string());
+        return Err("unsupported offline bundle schema".to_string());
     }
 
     // 1. Verify checkpoint Ed25519 signature
-    let cp_bytes = serde_json::to_vec(&bundle.checkpoint.payload)
-        .map_err(|e| format!("falha ao serializar payload do checkpoint: {e}"))?;
+    let cp_bytes = serde_json::to_vec(&bundle.checkpoint.payload).map_err(|e| e.to_string())?;
     if !verify_ed25519_hex(
         CHECKPOINT_DOMAIN,
         &cp_bytes,
         &bundle.checkpoint.signature_hex,
         checkpoint_vk,
     ) {
-        return Err("assinatura Ed25519 do checkpoint inválida".to_string());
+        return Err("checkpoint Ed25519 signature invalid".to_string());
     }
 
     // 2. Decode raw leaf JSON and verify receipt Ed25519 signature
-    let leaf_json = base64_decode_strict(&bundle.leaf_json_base64)
-        .map_err(|e| format!("leaf_json_base64 inválido: {e}"))?;
+    let leaf_json = base64_decode_strict(&bundle.leaf_json_base64)?;
     if !verify_ed25519_hex(
         RECEIPT_DOMAIN,
         &leaf_json,
         &bundle.receipt_signature_hex,
         receipt_vk,
     ) {
-        return Err("assinatura Ed25519 do recibo inválida".to_string());
+        return Err("receipt Ed25519 signature invalid".to_string());
     }
 
     // 3. Verify parsed receipt matches signed leaf_json exactly
-    let decoded_receipt: SolanaSwapDecisionReceipt = serde_json::from_slice(&leaf_json)
-        .map_err(|e| format!("falha ao interpretar leaf_json: {e}"))?;
-    let provided_receipt_val = serde_json::to_value(&bundle.receipt)
-        .map_err(|e| format!("falha ao converter recibo do pacote: {e}"))?;
-    let decoded_receipt_val = serde_json::to_value(&decoded_receipt)
-        .map_err(|e| format!("falha ao converter recibo decodificado: {e}"))?;
+    let decoded_receipt: SolanaSwapDecisionReceipt =
+        serde_json::from_slice(&leaf_json).map_err(|e| format!("leaf_json parse failed: {e}"))?;
+    let provided_receipt_val = serde_json::to_value(&bundle.receipt).map_err(|e| e.to_string())?;
+    let decoded_receipt_val = serde_json::to_value(&decoded_receipt).map_err(|e| e.to_string())?;
     if provided_receipt_val != decoded_receipt_val {
-        return Err("bundle.receipt diverge de leaf_json_base64 assinado".to_string());
+        return Err("bundle.receipt diverges from signed leaf_json_base64".to_string());
     }
 
     // 4. Verify rbb::mmr v3 inclusion proof against signed checkpoint root
     let leaf_digest = blake3_256(&leaf_json);
     let root_bytes = hex::decode(&bundle.checkpoint.payload.root_hex)
-        .map_err(|_| "root_hex do checkpoint inválido".to_string())?;
+        .map_err(|_| "invalid checkpoint root_hex".to_string())?;
     let expected_root: [u8; 32] = root_bytes
         .try_into()
-        .map_err(|_| "a raiz do checkpoint deve ter 32 bytes".to_string())?;
+        .map_err(|_| "checkpoint root must be 32 bytes".to_string())?;
     mmr::verify(
         &leaf_digest,
         &bundle.mmr_proof,
         bundle.checkpoint.payload.leaf_count,
         &expected_root,
     )
-    .map_err(|e| format!("falha na verificação de inclusão rbb::mmr: {e:?}"))?;
+    .map_err(|e| format!("rbb::mmr inclusion verification failed: {e:?}"))?;
 
     // 5. Verify zero real signatures / zero broadcasts and authorization eligibility invariants
     if decoded_receipt.real_signatures_produced != 0 || decoded_receipt.broadcast_calls != 0 {
         return Err(
-            "invariante de piloto violada: real_signatures_produced ou broadcast_calls diferente de zero"
+            "pilot invariant violated: real_signatures_produced or broadcast_calls non-zero"
                 .to_string(),
         );
     }
     if decoded_receipt.policy_verdict == VERDICT_ELIGIBLE {
         let Some(auth) = &decoded_receipt.authorization else {
-            return Err("recibo ELEGÍVEL sem autorização".to_string());
+            return Err("ELEGÍVEL receipt missing authorization".to_string());
         };
         verify_signed_authorization(auth, auth_vk, decoded_receipt.clock_unix_seconds)
-            .map_err(|(c, d)| format!("falha na verificação da autorização: {c}: {d}"))?;
+            .map_err(|(c, d)| format!("authorization check failed: {c}: {d}"))?;
         let Some(eval) = &decoded_receipt.evaluation else {
-            return Err("recibo ELEGÍVEL sem avaliação".to_string());
+            return Err("ELEGÍVEL receipt missing evaluation".to_string());
         };
         if auth.payload.compiled_message_sha256 != eval.compiled_message.sha256
             || auth.payload.compiled_message_blake3 != eval.compiled_message.blake3
         {
-            return Err("o digest da mensagem na autorização não corresponde à avaliação".to_string());
+            return Err("authorization message digest does not match evaluation".to_string());
         }
     } else if decoded_receipt.authorization.is_some() {
         return Err(format!(
-            "recibo não elegível ({}) contém autorização indevidamente",
+            "non-eligible receipt ({}) illegally contains authorization",
             decoded_receipt.policy_verdict
         ));
     }
@@ -708,34 +1220,32 @@ pub fn verify_solana_swap_confirmation_receipt(
     receipt_vk: &VerifyingKey,
 ) -> Result<(), String> {
     let raw_bytes = base64_decode_strict(&signed.receipt_json_base64)
-        .map_err(|e| format!("receiptJsonBase64 de confirmação inválido: {e}"))?;
+        .map_err(|e| format!("invalid confirmation receiptJsonBase64: {e}"))?;
     let sig_bytes = hex::decode(&signed.signature_hex)
-        .map_err(|e| format!("assinatura hexadecimal de confirmação inválida: {e}"))?;
+        .map_err(|e| format!("invalid confirmation signature hex: {e}"))?;
     let sig_arr: [u8; 64] = sig_bytes
         .try_into()
-        .map_err(|_| "a assinatura de confirmação deve ter 64 bytes".to_string())?;
+        .map_err(|_| "confirmation signature must be 64 bytes".to_string())?;
     let sig = Signature::from_bytes(&sig_arr);
     let mut msg = Vec::with_capacity(CONFIRMATION_DOMAIN.len() + raw_bytes.len());
     msg.extend_from_slice(CONFIRMATION_DOMAIN);
     msg.extend_from_slice(&raw_bytes);
     receipt_vk
         .verify_strict(&msg, &sig)
-        .map_err(|_| "assinatura Ed25519 do recibo de confirmação inválida".to_string())?;
+        .map_err(|_| "confirmation receipt Ed25519 signature invalid".to_string())?;
 
     let decoded: SolanaSwapConfirmationReceipt = serde_json::from_slice(&raw_bytes)
-        .map_err(|e| format!("JSON do recibo de confirmação inválido: {e}"))?;
+        .map_err(|e| format!("invalid confirmation receipt JSON: {e}"))?;
     if decoded.schema != SWAP_CONFIRMATION_SCHEMA {
         return Err(format!(
-            "esquema de confirmação inesperado: {}",
+            "unexpected confirmation schema: {}",
             decoded.schema
         ));
     }
-    let decoded_val = serde_json::to_value(&decoded)
-        .map_err(|e| format!("falha ao converter recibo de confirmação decodificado: {e}"))?;
-    let provided_val = serde_json::to_value(&signed.receipt)
-        .map_err(|e| format!("falha ao converter recibo de confirmação fornecido: {e}"))?;
+    let decoded_val = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
+    let provided_val = serde_json::to_value(&signed.receipt).map_err(|e| e.to_string())?;
     if decoded_val != provided_val {
-        return Err("o objeto do recibo de confirmação não corresponde aos bytes assinados".to_string());
+        return Err("confirmation receipt object does not match signed bytes".to_string());
     }
     Ok(())
 }
@@ -751,12 +1261,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn swap_err(
-    status: StatusCode,
-    locale: Locale,
-    code: &'static str,
-    key: &str,
-) -> HttpApiError {
+fn swap_err(status: StatusCode, locale: Locale, code: &'static str, key: &str) -> HttpApiError {
     HttpApiError::new(status, locale, code, key)
 }
 
@@ -773,7 +1278,9 @@ fn authenticate(
     if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
         return Err(swap_err(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "autenticação obrigatória" })),
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
         ));
     }
     Ok(())
@@ -785,22 +1292,12 @@ async fn health(
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    let store = state.store.lock().map_err(|_| {
+    let stats = state.read_health_and_stats().await.map_err(|_| {
         swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "bloqueio interno do armazenamento corrompido" })),
-        )
-    })?;
-    store.health().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("falha na verificação de saúde do armazenamento: {e}") })),
-        )
-    })?;
-    let stats = store.stats().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("falha ao obter estatísticas do armazenamento: {e}") })),
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
         )
     })?;
     Ok(Json(json!({
@@ -849,18 +1346,20 @@ async fn evaluate_swap(
 ) -> Result<(StatusCode, Json<EvaluateSwapResponse>), HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    evaluate_swap_internal(&state, req, locale)
+    evaluate_swap_internal(&state, req, locale).await
 }
 
-fn evaluate_swap_internal(
-    state: &SolanaSwapGatewayState,
+async fn evaluate_swap_internal(
+    state: &Arc<SolanaSwapGatewayState>,
     req: EvaluateSwapRequest,
     locale: Locale,
 ) -> Result<(StatusCode, Json<EvaluateSwapResponse>), HttpApiError> {
     if req.provenance != "0x-official" && req.provenance != "test-fixture" {
         return Err(swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "provenance deve ser '0x-official' ou 'test-fixture'" })),
+            locale,
+            "SWAP_INVALID_PROVENANCE",
+            "http.error.SWAP_INVALID_PROVENANCE",
         ));
     }
 
@@ -869,43 +1368,64 @@ fn evaluate_swap_internal(
     let receipt_id = format!("rcpt-{}", uuid::Uuid::new_v4());
 
     // Invariant 1: RFC 9421 Ed25519 verification against server-pinned keys & clock
-    let mut http_check = verify_0x_http_response(
-        &req.request,
-        &req.response,
-        &state.trusted_0x_keys,
-        now,
-        state.max_0x_age_seconds,
-        DEFAULT_MAX_FUTURE_SKEW_SECONDS,
-        DEFAULT_0X_TAG,
-    );
-
-    let mut store = state.store.lock().map_err(|_| {
-        swap_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "bloqueio interno do armazenamento corrompido" })),
-        )
-    })?;
+    // Offloaded to blocking pool so cryptographic verification never blocks Tokio workers or writer actor.
+    let mut http_check = {
+        let req_ev = req.request.clone();
+        let res_ev = req.response.clone();
+        let trusted_keys = state.trusted_0x_keys.clone();
+        let max_age = state.max_0x_age_seconds;
+        tokio::task::spawn_blocking(move || {
+            verify_0x_http_response(
+                &req_ev,
+                &res_ev,
+                &trusted_keys,
+                now,
+                max_age,
+                DEFAULT_MAX_FUTURE_SKEW_SECONDS,
+                DEFAULT_0X_TAG,
+            )
+        })
+        .await
+        .map_err(|_| {
+            swap_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                locale,
+                "SWAP_STORE_UNAVAILABLE",
+                "http.error.SWAP_STORE_UNAVAILABLE",
+            )
+        })?
+    };
 
     // Durable single-use replay guard: ONLY written AFTER RFC 9421 cryptographic auth passes!
     if http_check.ok {
         let sig_digest = http_check
             .response_signature_digest
-            .as_deref()
+            .clone()
             .unwrap_or_default();
-        let key_id = http_check.key_id.as_deref().unwrap_or_default();
+        let key_id = http_check.key_id.clone().unwrap_or_default();
         let created = http_check.created.unwrap_or(now);
-        let first_use = store
-            .consume_0x_response_once(sig_digest, key_id, created, now)
+        let first_use = state
+            .writer
+            .call(|reply| SolanaSwapWriterCmd::Consume0xResponseOnce {
+                response_sig_digest: sig_digest,
+                key_id,
+                created_at: created,
+                consumed_at: now,
+                reply,
+            })
+            .await
             .map_err(|_| {
                 swap_err(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({ "error": format!("erro no armazenamento de proteção contra replay: {e}") })),
+                    locale,
+                    "SWAP_REPLAY_STORE_ERROR",
+                    "http.error.SWAP_REPLAY_STORE_ERROR",
                 )
             })?;
         if !first_use {
             http_check.ok = false;
             http_check.code = "RESPONSE_REPLAY_DETECTED".to_string();
-            http_check.detail = "Resposta autêntica da 0x já foi consumida no armazenamento durável SQLite WAL; uso único exigido mesmo dentro da janela de 60s.".to_string();
+            http_check.detail = "Authentic 0x response was already consumed in durable SQLite WAL store; single-use enforced even within 60s window.".to_string();
         }
     }
 
@@ -921,91 +1441,125 @@ fn evaluate_swap_internal(
             )
         } else {
             // Invariant 2: Decode (or natively compile in Rust) Solana MessageV0 wire bytes & evaluate
-            let raw_res_bytes = base64_decode_strict(&req.response.body_base64).map_err(|_| {
-                swap_err(
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("bodyBase64 da resposta inválido: {e}") })),
-                )
-            })?;
-            let raw_res_json: Value = serde_json::from_slice(&raw_res_bytes).map_err(|_| {
-                swap_err(
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("JSON de resposta da 0x inválido: {e}") })),
-                )
-            })?;
-            let normalized_payload = normalize_raw_0x_payload(&raw_res_json).map_err(|_| {
-                swap_err(
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("payload de instruções de swap da 0x inválido: {e}") })),
-                )
-            })?;
-            let compiled_bytes = match (&req.compiled_message_base64, &req.recent_blockhash) {
-                (Some(b64), _) => base64_decode_strict(b64).map_err(|_| {
+            // Offloaded to blocking pool so CPU-bound MessageV0 compilation/evaluation stays off writer actor.
+            let body_b64 = req.response.body_base64.clone();
+            let compiled_b64 = req.compiled_message_base64.clone();
+            let recent_bh = req.recent_blockhash.clone();
+            let policy_clone = state.policy.clone();
+            let alts = req.address_lookup_tables;
+
+            let eval = tokio::task::spawn_blocking(move || -> Result<_, HttpApiError> {
+                let raw_res_bytes = base64_decode_strict(&body_b64).map_err(|_| {
                     swap_err(
                         StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("compiledMessageBase64 inválido: {e}") })),
+                        locale,
+                        "SWAP_INVALID_BODY_BASE64",
+                        "http.error.SWAP_INVALID_BODY_BASE64",
                     )
-                })?,
-                (None, Some(bh)) => {
-                    compile_solana_message_v0(
-                        &state.policy.taker,
-                        bh,
-                        &normalized_payload,
-                        &req.address_lookup_tables,
+                })?;
+                let raw_res_json: Value = serde_json::from_slice(&raw_res_bytes).map_err(|_| {
+                    swap_err(
+                        StatusCode::BAD_REQUEST,
+                        locale,
+                        "SWAP_INVALID_0X_JSON",
+                        "http.error.SWAP_INVALID_0X_JSON",
                     )
-                    .map_err(|_| {
+                })?;
+                let normalized_payload = normalize_raw_0x_payload(&raw_res_json).map_err(|_| {
+                    swap_err(
+                        StatusCode::BAD_REQUEST,
+                        locale,
+                        "SWAP_INVALID_0X_PAYLOAD",
+                        "http.error.SWAP_INVALID_0X_PAYLOAD",
+                    )
+                })?;
+                let compiled_bytes = match (&compiled_b64, &recent_bh) {
+                    (Some(b64), _) => base64_decode_strict(b64).map_err(|_| {
                         swap_err(
                             StatusCode::BAD_REQUEST,
-                            Json(
-                                json!({ "error": format!("erro na compilação nativa de MessageV0: {e}") }),
-                            ),
+                            locale,
+                            "SWAP_INVALID_COMPILED_MESSAGE_BASE64",
+                            "http.error.SWAP_INVALID_COMPILED_MESSAGE_BASE64",
                         )
-                    })?
-                    .compiled_message_bytes
-                }
-                (None, None) => {
-                    return Err(swap_err(
+                    })?,
+                    (None, Some(bh)) => {
+                        compile_solana_message_v0(
+                            &policy_clone.taker,
+                            bh,
+                            &normalized_payload,
+                            &alts,
+                        )
+                        .map_err(|_| {
+                            swap_err(
+                                StatusCode::BAD_REQUEST,
+                                locale,
+                                "SWAP_MESSAGE_V0_COMPILE_FAILED",
+                                "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
+                            )
+                        })?
+                        .compiled_message_bytes
+                    }
+                    (None, None) => {
+                        return Err(swap_err(
+                            StatusCode::BAD_REQUEST,
+                            locale,
+                            "SWAP_MISSING_MESSAGE_OR_BLOCKHASH",
+                            "http.error.SWAP_MISSING_MESSAGE_OR_BLOCKHASH",
+                        ));
+                    }
+                };
+
+                let ctx = EvaluationContext {
+                    policy: policy_clone,
+                    address_lookup_tables: alts,
+                    swap_instructions_payload: normalized_payload,
+                };
+
+                evaluate_message_v0(&compiled_bytes, &ctx).map_err(|_| {
+                    swap_err(
                         StatusCode::BAD_REQUEST,
-                        Json(json!({
-                            "error": "compiledMessageBase64 ou recentBlockhash deve ser fornecido"
-                        })),
-                    ));
-                }
-            };
-
-            let ctx = EvaluationContext {
-                policy: state.policy.clone(),
-                address_lookup_tables: req.address_lookup_tables,
-                swap_instructions_payload: normalized_payload,
-            };
-
-            let eval = evaluate_message_v0(&compiled_bytes, &ctx).map_err(|_| {
+                        locale,
+                        "SWAP_MESSAGE_V0_EVAL_FAILED",
+                        "http.error.SWAP_MESSAGE_V0_EVAL_FAILED",
+                    )
+                })
+            })
+            .await
+            .map_err(|_| {
                 swap_err(
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("erro ao interpretar/avaliar MessageV0: {e}") })),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    locale,
+                    "SWAP_MESSAGE_V0_EVAL_FAILED",
+                    "http.error.SWAP_MESSAGE_V0_EVAL_FAILED",
                 )
-            })?;
+            })??;
 
             if eval.verdict == VERDICT_ELIGIBLE {
                 let auth_id = format!("auth-{}", uuid::Uuid::new_v4());
                 let expires_at = now + state.auth_ttl_seconds;
-                store
-                    .record_issued_authorization(
-                        &auth_id,
-                        &eval.compiled_message.sha256,
-                        &eval.compiled_message.blake3,
+                let msg_sha256 = eval.compiled_message.sha256.clone();
+                let msg_blake3 = eval.compiled_message.blake3.clone();
+                let auth_id_for_store = auth_id.clone();
+                state
+                    .writer
+                    .call(|reply| SolanaSwapWriterCmd::RecordIssuedAuthorization {
+                        auth_id: auth_id_for_store,
+                        message_sha256: msg_sha256,
+                        message_blake3: msg_blake3,
                         expires_at,
-                    )
+                        reply,
+                    })
+                    .await
                     .map_err(|_| {
                         swap_err(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(
-                                json!({ "error": format!("falha ao persistir autorização: {e}") }),
-                            ),
+                            locale,
+                            "SWAP_AUTHORIZATION_PERSIST_FAILED",
+                            "http.error.SWAP_AUTHORIZATION_PERSIST_FAILED",
                         )
                     })?;
 
-                let auth = state.sign_authorization(SwapTestAuthorizationPayload {
+                let auth_payload = SwapTestAuthorizationPayload {
                     schema: SWAP_AUTH_SCHEMA.to_string(),
                     mode: "OFFLINE_TEST_AUTHORIZATION_ONLY".to_string(),
                     authority: RUST_SWAP_AUTHORITY.to_string(),
@@ -1020,7 +1574,20 @@ fn evaluate_swap_internal(
                     issued_at: now,
                     expires_at,
                     kid: state.auth_key_id.clone(),
-                });
+                };
+                let state_for_auth_sign = state.clone();
+                let auth = tokio::task::spawn_blocking(move || {
+                    state_for_auth_sign.sign_authorization(auth_payload)
+                })
+                .await
+                .map_err(|_| {
+                    swap_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        locale,
+                        "SWAP_RECEIPT_SIGN_FAILED",
+                        "http.error.SWAP_RECEIPT_SIGN_FAILED",
+                    )
+                })?;
 
                 let rc = eval.reason_code.clone();
                 let rd = eval.reason_detail.clone();
@@ -1066,29 +1633,64 @@ fn evaluate_swap_internal(
         broadcast_calls: state.broadcast_calls.load(Ordering::SeqCst),
     };
 
-    let (leaf_json, receipt_sig_hex) = state.sign_receipt(&receipt).map_err(|_| {
-        swap_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("falha ao assinar recibo: {e}") })),
-        )
-    })?;
+    let (leaf_json, receipt_sig_hex) = {
+        let state_for_sign = state.clone();
+        let receipt_clone = receipt.clone();
+        tokio::task::spawn_blocking(move || state_for_sign.sign_receipt(&receipt_clone))
+            .await
+            .map_err(|_| {
+                swap_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    locale,
+                    "SWAP_RECEIPT_SIGN_FAILED",
+                    "http.error.SWAP_RECEIPT_SIGN_FAILED",
+                )
+            })?
+            .map_err(|_| {
+                swap_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    locale,
+                    "SWAP_RECEIPT_SIGN_FAILED",
+                    "http.error.SWAP_RECEIPT_SIGN_FAILED",
+                )
+            })?
+    };
 
-    let appended = store
-        .append_receipt(
-            &receipt_id,
-            &leaf_json,
-            &receipt_sig_hex,
-            &policy_verdict,
-            &receipt.final_outcome,
-        )
+    let appended = state
+        .writer
+        .call(|reply| SolanaSwapWriterCmd::AppendReceipt {
+            receipt_id: receipt_id.clone(),
+            leaf_json,
+            signature_hex: receipt_sig_hex.clone(),
+            verdict: policy_verdict.clone(),
+            final_outcome: receipt.final_outcome.clone(),
+            reply,
+        })
+        .await
         .map_err(|_| {
             swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("falha ao gravar recibo: {e}") })),
+                locale,
+                "SWAP_RECEIPT_COMMIT_FAILED",
+                "http.error.SWAP_RECEIPT_COMMIT_FAILED",
             )
         })?;
 
-    let checkpoint = state.sign_checkpoint(appended.leaf_count, &appended.mmr_root, now);
+    let checkpoint = {
+        let state_for_cp = state.clone();
+        let leaf_count = appended.leaf_count;
+        let root = appended.mmr_root;
+        tokio::task::spawn_blocking(move || state_for_cp.sign_checkpoint(leaf_count, &root, now))
+            .await
+            .map_err(|_| {
+                swap_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    locale,
+                    "SWAP_RECEIPT_SIGN_FAILED",
+                    "http.error.SWAP_RECEIPT_SIGN_FAILED",
+                )
+            })?
+    };
 
     Ok((
         http_status,
@@ -1114,8 +1716,7 @@ fn evaluate_swap_internal(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reject_boundary_and_log(
-    store: &mut SqliteSolanaSwapStore,
+async fn reject_boundary_and_log(
     state: &SolanaSwapGatewayState,
     auth_id: &str,
     code: &str,
@@ -1126,19 +1727,24 @@ fn reject_boundary_and_log(
     now: i64,
     locale: Locale,
 ) -> Result<(StatusCode, Json<SigningBoundaryResponse>), HttpApiError> {
-    store
-        .record_signing_boundary_event(
-            auth_id,
-            false,
-            Some(code),
-            received_sha256,
-            received_blake3,
-            now,
-        )
+    state
+        .writer
+        .call(|reply| SolanaSwapWriterCmd::RecordSigningBoundaryEvent {
+            auth_id: auth_id.to_string(),
+            accepted: false,
+            reject_code: Some(code.to_string()),
+            received_sha256: received_sha256.to_string(),
+            received_blake3: received_blake3.to_string(),
+            recorded_at: now,
+            reply,
+        })
+        .await
         .map_err(|_| {
             swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("erro no log de auditoria da fronteira de assinatura: {e}") })),
+                locale,
+                "SWAP_BOUNDARY_AUDIT_LOG_FAILED",
+                "http.error.SWAP_BOUNDARY_AUDIT_LOG_FAILED",
             )
         })?;
     Ok((
@@ -1170,7 +1776,9 @@ async fn signing_boundary(
     let msg_bytes = base64_decode_strict(&req.compiled_message_base64).map_err(|_| {
         swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("compiledMessageBase64 inválido: {e}") })),
+            locale,
+            "SWAP_INVALID_COMPILED_MESSAGE_BASE64",
+            "http.error.SWAP_INVALID_COMPILED_MESSAGE_BASE64",
         )
     })?;
     let received_sha256 = sha256_hex(&msg_bytes);
@@ -1179,18 +1787,10 @@ async fn signing_boundary(
     let auth_id = req.authorization.payload.auth_id.clone();
     let now = (state.clock)();
 
-    let mut store = state.store.lock().map_err(|_| {
-        swap_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "bloqueio interno do armazenamento corrompido" })),
-        )
-    })?;
-
-    // 1. Verify Ed25519 signature & validity window on authorization envelope
+    // 1. Verify Ed25519 signature & validity window on authorization envelope (off writer actor)
     let auth_vk = state.auth_signer.verifying_key();
     if let Err((code, detail)) = verify_signed_authorization(&req.authorization, &auth_vk, now) {
         return reject_boundary_and_log(
-            &mut store,
             &state,
             &auth_id,
             code,
@@ -1200,7 +1800,8 @@ async fn signing_boundary(
             &authorized_sha256,
             now,
             locale,
-        );
+        )
+        .await;
     }
 
     // 2. Verify exact message digest binding BEFORE consuming authorization or touching key sink
@@ -1208,12 +1809,11 @@ async fn signing_boundary(
         || received_blake3 != req.authorization.payload.compiled_message_blake3
     {
         return reject_boundary_and_log(
-            &mut store,
             &state,
             &auth_id,
             "MESSAGE_DIGEST_MISMATCH_AFTER_AUTHORIZATION",
             format!(
-                "O digest da mensagem entregue ({received_sha256}) difere do digest autorizado ({}). A chave não foi acionada.",
+                "Delivered message digest ({received_sha256}) differs from authorized digest ({}). Key was not called.",
                 req.authorization.payload.compiled_message_sha256
             ),
             &received_sha256,
@@ -1221,112 +1821,146 @@ async fn signing_boundary(
             &authorized_sha256,
             now,
             locale,
-        );
+        )
+        .await;
     }
 
-    // 3. Atomically consume single-use authorization in SQLite WAL
-    let consume = store
-        .consume_authorization_once(&auth_id, &received_sha256, &received_blake3, now)
+    // 3. Atomically consume single-use authorization in SQLite WAL via writer actor
+    let consume = state
+        .writer
+        .call(|reply| SolanaSwapWriterCmd::ConsumeAuthorizationOnce {
+            auth_id: auth_id.clone(),
+            received_sha256: received_sha256.clone(),
+            received_blake3: received_blake3.clone(),
+            now,
+            reply,
+        })
+        .await
         .map_err(|_| {
             swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("erro no armazenamento de autorizações: {e}") })),
+                locale,
+                "SWAP_AUTHORIZATION_STORE_ERROR",
+                "http.error.SWAP_AUTHORIZATION_STORE_ERROR",
             )
         })?;
 
     match consume {
         AuthConsumeStatus::NotFound => {
             return reject_boundary_and_log(
-                &mut store,
                 &state,
                 &auth_id,
                 "AUTHORIZATION_NOT_ISSUED_BY_GATEWAY",
-                "O identificador da autorização não foi emitido por este gateway.".to_string(),
+                "Authorization id was not issued by this gateway.".to_string(),
                 &received_sha256,
                 &received_blake3,
                 &authorized_sha256,
                 now,
                 locale,
-            );
+            )
+            .await;
         }
         AuthConsumeStatus::AlreadyConsumed => {
             return reject_boundary_and_log(
-                &mut store,
                 &state,
                 &auth_id,
                 "AUTHORIZATION_ALREADY_CONSUMED",
-                "A autorização de uso único já foi consumida.".to_string(),
+                "Single-use authorization was already consumed.".to_string(),
                 &received_sha256,
                 &received_blake3,
                 &authorized_sha256,
                 now,
                 locale,
-            );
+            )
+            .await;
         }
         AuthConsumeStatus::Expired => {
             return reject_boundary_and_log(
-                &mut store,
                 &state,
                 &auth_id,
                 "AUTHORIZATION_EXPIRED",
-                "A autorização expirou antes da submissão à fronteira de assinatura.".to_string(),
+                "Authorization expired before signing boundary submission.".to_string(),
                 &received_sha256,
                 &received_blake3,
                 &authorized_sha256,
                 now,
                 locale,
-            );
+            )
+            .await;
         }
         AuthConsumeStatus::DigestMismatch { .. } => {
             return reject_boundary_and_log(
-                &mut store,
                 &state,
                 &auth_id,
                 "MESSAGE_DIGEST_MISMATCH_AFTER_AUTHORIZATION",
-                "O digest da mensagem entregue não corresponde ao registro durável da autorização."
-                    .to_string(),
+                "Delivered message digest does not match durable authorization record.".to_string(),
                 &received_sha256,
                 &received_blake3,
                 &authorized_sha256,
                 now,
                 locale,
-            );
+            )
+            .await;
         }
         AuthConsumeStatus::Consumed => {}
     }
 
-    store
-        .record_signing_boundary_event(
-            &auth_id,
-            true,
-            None,
-            &received_sha256,
-            &received_blake3,
-            now,
-        )
+    state
+        .writer
+        .call(|reply| SolanaSwapWriterCmd::RecordSigningBoundaryEvent {
+            auth_id: auth_id.clone(),
+            accepted: true,
+            reject_code: None,
+            received_sha256: received_sha256.clone(),
+            received_blake3: received_blake3.clone(),
+            recorded_at: now,
+            reply,
+        })
+        .await
         .map_err(|_| {
             swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("erro no log de auditoria da fronteira de assinatura: {e}") })),
+                locale,
+                "SWAP_BOUNDARY_AUDIT_LOG_FAILED",
+                "http.error.SWAP_BOUNDARY_AUDIT_LOG_FAILED",
             )
         })?;
 
-    // 4. Isolated signing sink (defaults to DryRunSigningSink: 0 real signatures, 0 broadcasts)
-    let sink_outcome = state
-        .signing_sink
-        .accept_authorized_message(&SigningSinkInvocation {
-            auth_id: &auth_id,
-            compiled_message_bytes: &msg_bytes,
-            compiled_message_sha256: &received_sha256,
-            compiled_message_blake3: &received_blake3,
-            authorization: &req.authorization,
+    // 4. Isolated signing sink executed off the writer actor thread (spawn_blocking)
+    let sink_outcome = {
+        let sink = state.signing_sink.clone();
+        let auth_id_owned = auth_id.clone();
+        let msg_bytes_owned = msg_bytes;
+        let sha256_owned = received_sha256.clone();
+        let blake3_owned = received_blake3.clone();
+        let authorization_owned = req.authorization;
+        tokio::task::spawn_blocking(move || {
+            sink.accept_authorized_message(&SigningSinkInvocation {
+                auth_id: &auth_id_owned,
+                compiled_message_bytes: &msg_bytes_owned,
+                compiled_message_sha256: &sha256_owned,
+                compiled_message_blake3: &blake3_owned,
+                authorization: &authorization_owned,
+            })
         })
+        .await
         .map_err(|_| {
             swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("erro no coletor de assinatura: {e}") })),
+                locale,
+                "SWAP_SIGNING_SINK_ERROR",
+                "http.error.SWAP_SIGNING_SINK_ERROR",
             )
-        })?;
+        })?
+        .map_err(|_| {
+            swap_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                locale,
+                "SWAP_SIGNING_SINK_ERROR",
+                "http.error.SWAP_SIGNING_SINK_ERROR",
+            )
+        })?
+    };
     let calls = state.test_signer_calls.fetch_add(1, Ordering::SeqCst) + 1;
     if sink_outcome.real_signature_produced {
         state
@@ -1367,26 +2001,19 @@ async fn list_receipts(
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    let store = state.store.lock().map_err(|_| {
-        swap_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "bloqueio interno do armazenamento corrompido" })),
-        )
-    })?;
     let limit = q.limit.unwrap_or(50);
     let offset = q.offset.unwrap_or(0);
-    let rows = store.list_receipts(limit, offset).map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("falha ao listar recibos: {e}") })),
-        )
-    })?;
-    let stats = store.stats().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("falha ao obter estatísticas do armazenamento: {e}") })),
-        )
-    })?;
+    let (rows, stats) = state
+        .read_receipts_consistent(limit, offset)
+        .await
+        .map_err(|_| {
+            swap_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "SWAP_STORE_UNAVAILABLE",
+                "http.error.SWAP_STORE_UNAVAILABLE",
+            )
+        })?;
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -1415,18 +2042,15 @@ async fn list_signing_boundary_events(
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    let store = state.store.lock().map_err(|_| {
-        swap_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "bloqueio interno do armazenamento corrompido" })),
-        )
-    })?;
-    let rows = store
-        .list_signing_boundary_events(q.auth_id.as_deref())
-        .map_err(|e| {
-            (
+    let rows = state
+        .read_signing_boundary_events(q.auth_id)
+        .await
+        .map_err(|_| {
+            swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("falha ao listar eventos da fronteira de assinatura: {e}") })),
+                locale,
+                "SWAP_STORE_UNAVAILABLE",
+                "http.error.SWAP_STORE_UNAVAILABLE",
             )
         })?;
     let events: Vec<Value> = rows
@@ -1493,34 +2117,46 @@ async fn get_receipt_bundle(
 ) -> Result<Json<SolanaSwapOfflineBundle>, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    let store = state.store.lock().map_err(|_| {
+    let Some(stored) = state.read_receipt_row(receipt_id).await.map_err(|_| {
         swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "bloqueio interno do armazenamento corrompido" })),
-        )
-    })?;
-    let Some(stored) = store.get_receipt_bundle(&receipt_id).map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("falha ao obter pacote de recibo: {e}") })),
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
         )
     })?
     else {
         return Err(swap_err(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "recibo não encontrado" })),
+            locale,
+            "SWAP_RECEIPT_NOT_FOUND",
+            "http.error.SWAP_RECEIPT_NOT_FOUND",
         ));
     };
+
+    let (leaf_count, mmr_root, mmr_proof) = state
+        .prove_receipt_in_snapshot(stored.seq)
+        .await
+        .map_err(|_| {
+            swap_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "SWAP_STORE_UNAVAILABLE",
+                "http.error.SWAP_STORE_UNAVAILABLE",
+            )
+        })?;
 
     let receipt: SolanaSwapDecisionReceipt =
         serde_json::from_slice(&stored.leaf_json).map_err(|_| {
             swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("JSON do recibo armazenado corrompido: {e}") })),
+                locale,
+                "SWAP_CORRUPTED_RECEIPT",
+                "http.error.SWAP_CORRUPTED_RECEIPT",
             )
         })?;
     let now = (state.clock)();
-    let checkpoint = state.sign_checkpoint(stored.leaf_count, &stored.mmr_root, now);
+    let checkpoint = state.sign_checkpoint(leaf_count, &mmr_root, now);
 
     Ok(Json(SolanaSwapOfflineBundle {
         schema: "arkhe-solana-swap-offline-bundle/v1".to_string(),
@@ -1529,7 +2165,7 @@ async fn get_receipt_bundle(
         leaf_json_base64: arkhe_verify_core::rfc9421::base64_encode(&stored.leaf_json),
         receipt,
         receipt_signature_hex: stored.signature_hex,
-        mmr_proof: stored.mmr_proof,
+        mmr_proof,
         checkpoint,
     }))
 }
@@ -1553,22 +2189,20 @@ async fn get_checkpoint(
 ) -> Result<Json<SignedSwapMmrCheckpoint>, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    let store = state.store.lock().map_err(|_| {
+    let Some((leaf_count, root)) = state.latest_mmr_state().map_err(|_| {
         swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "bloqueio interno do armazenamento corrompido" })),
-        )
-    })?;
-    let Some((leaf_count, root)) = store.latest_mmr_state().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("falha ao consultar estado mais recente do MMR: {e}") })),
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
         )
     })?
     else {
         return Err(swap_err(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "nenhum recibo gravado até o momento" })),
+            locale,
+            "SWAP_NO_RECEIPTS_YET",
+            "http.error.SWAP_NO_RECEIPTS_YET",
         ));
     };
     let now = (state.clock)();
@@ -1587,13 +2221,17 @@ async fn compile_message_http(
             let bytes = base64_decode_strict(b64).map_err(|_| {
                 swap_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("responseBodyBase64 inválido: {e}") })),
+                    locale,
+                    "SWAP_INVALID_BODY_BASE64",
+                    "http.error.SWAP_INVALID_BODY_BASE64",
                 )
             })?;
             serde_json::from_slice(&bytes).map_err(|_| {
                 swap_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("JSON de resposta da 0x inválido: {e}") })),
+                    locale,
+                    "SWAP_INVALID_0X_JSON",
+                    "http.error.SWAP_INVALID_0X_JSON",
                 )
             })?
         }
@@ -1601,16 +2239,18 @@ async fn compile_message_http(
         (None, None) => {
             return Err(swap_err(
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "responseBodyBase64 ou swapInstructionsPayload deve ser fornecido"
-                })),
+                locale,
+                "SWAP_MISSING_BODY_OR_INSTRUCTIONS",
+                "http.error.SWAP_MISSING_BODY_OR_INSTRUCTIONS",
             ));
         }
     };
     let normalized = normalize_raw_0x_payload(&raw_json).map_err(|_| {
         swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("payload de swap da 0x inválido: {e}") })),
+            locale,
+            "SWAP_INVALID_0X_PAYLOAD",
+            "http.error.SWAP_INVALID_0X_PAYLOAD",
         )
     })?;
     let payer = req.payer.as_deref().unwrap_or(&state.policy.taker);
@@ -1623,7 +2263,9 @@ async fn compile_message_http(
     .map_err(|_| {
         swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("falha na compilação de MessageV0: {e}") })),
+            locale,
+            "SWAP_MESSAGE_V0_COMPILE_FAILED",
+            "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
         )
     })?;
     Ok(Json(artifact))
@@ -1637,49 +2279,53 @@ async fn confirm_receipt_onchain(
 ) -> Result<(StatusCode, Json<SignedConfirmationReceipt>), HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    confirm_receipt_internal(&state, receipt_id, evidence, locale)
+    confirm_receipt_internal(&state, receipt_id, evidence, locale).await
 }
 
-fn confirm_receipt_internal(
+async fn confirm_receipt_internal(
     state: &SolanaSwapGatewayState,
     receipt_id: String,
     evidence: OnChainConfirmationEvidence,
     locale: Locale,
 ) -> Result<(StatusCode, Json<SignedConfirmationReceipt>), HttpApiError> {
-    let mut store = state.store.lock().map_err(|_| {
-        swap_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "bloqueio interno do armazenamento corrompido" })),
-        )
-    })?;
-    let Some(stored) = store.get_receipt_bundle(&receipt_id).map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("falha ao obter pacote de recibo: {e}") })),
-        )
-    })?
+    let Some(stored) = state
+        .read_receipt_row(receipt_id.clone())
+        .await
+        .map_err(|_| {
+            swap_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "SWAP_STORE_UNAVAILABLE",
+                "http.error.SWAP_STORE_UNAVAILABLE",
+            )
+        })?
     else {
         return Err(swap_err(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "recibo não encontrado" })),
+            locale,
+            "SWAP_RECEIPT_NOT_FOUND",
+            "http.error.SWAP_RECEIPT_NOT_FOUND",
         ));
     };
     let decision: SolanaSwapDecisionReceipt =
         serde_json::from_slice(&stored.leaf_json).map_err(|_| {
             swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("JSON do recibo armazenado corrompido: {e}") })),
+                locale,
+                "SWAP_CORRUPTED_RECEIPT",
+                "http.error.SWAP_CORRUPTED_RECEIPT",
             )
         })?;
     let Some(auth) = decision.authorization else {
         return Err(HttpApiError::with_args(
             StatusCode::CONFLICT,
-            Json(json!({
-                "error": format!(
-                    "o recibo '{}' tem veredito '{}' e nunca foi autorizado para execução",
-                    receipt_id, decision.policy_verdict
-                )
-            })),
+            locale,
+            "SWAP_RECEIPT_NOT_AUTHORIZED",
+            "http.error.SWAP_RECEIPT_NOT_AUTHORIZED",
+            &[
+                ("receipt_id", &receipt_id),
+                ("verdict", &decision.policy_verdict),
+            ],
         ));
     };
 
@@ -1692,7 +2338,9 @@ fn confirm_receipt_internal(
     .map_err(|_| {
         swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("evidência de confirmação inválida: {e}") })),
+            locale,
+            "SWAP_INVALID_CONFIRMATION_EVIDENCE",
+            "http.error.SWAP_INVALID_CONFIRMATION_EVIDENCE",
         )
     })?;
 
@@ -1709,7 +2357,9 @@ fn confirm_receipt_internal(
     let (raw_json, sig_hex) = state.sign_confirmation_receipt(&receipt).map_err(|_| {
         swap_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("falha ao assinar confirmação: {e}") })),
+            locale,
+            "SWAP_CONFIRMATION_SIGN_FAILED",
+            "http.error.SWAP_CONFIRMATION_SIGN_FAILED",
         )
     })?;
 
@@ -1724,29 +2374,35 @@ fn confirm_receipt_internal(
         ));
     }
 
-    let inserted = store
-        .record_onchain_confirmation(
-            &receipt_id,
-            &reconciliation.tx_signature,
-            reconciliation.slot,
-            &reconciliation.confirmation_status,
-            &reconciliation.status,
-            &raw_json,
-            &sig_hex,
-            now,
-        )
+    let inserted = state
+        .writer
+        .call(|reply| SolanaSwapWriterCmd::RecordOnchainConfirmation {
+            receipt_id: receipt_id.clone(),
+            tx_signature: reconciliation.tx_signature.clone(),
+            slot: reconciliation.slot,
+            confirmation_status: reconciliation.confirmation_status.clone(),
+            reconciliation_status: reconciliation.status.clone(),
+            report_json: raw_json.clone(),
+            signature_hex: sig_hex.clone(),
+            recorded_at: now,
+            reply,
+        })
+        .await
         .map_err(|_| {
             swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("erro no armazenamento de confirmações: {e}") })),
+                locale,
+                "SWAP_CONFIRMATION_STORE_ERROR",
+                "http.error.SWAP_CONFIRMATION_STORE_ERROR",
             )
         })?;
     if !inserted {
         return Err(HttpApiError::with_args(
             StatusCode::CONFLICT,
-            Json(json!({
-                "error": format!("o recibo '{receipt_id}' já possui uma confirmação on-chain registrada")
-            })),
+            locale,
+            "SWAP_CONFIRMATION_ALREADY_RECORDED",
+            "http.error.SWAP_CONFIRMATION_ALREADY_RECORDED",
+            &[("receipt_id", &receipt_id)],
         ));
     }
 
@@ -1773,29 +2429,32 @@ async fn get_receipt_confirmation(
 ) -> Result<Json<SignedConfirmationReceipt>, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    let store = state.store.lock().map_err(|_| {
-        swap_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "bloqueio interno do armazenamento corrompido" })),
-        )
-    })?;
-    let Some(row) = store.get_onchain_confirmation(&receipt_id).map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("falha ao obter confirmação on-chain: {e}") })),
-        )
-    })?
+    let Some(row) = state
+        .read_onchain_confirmation(receipt_id)
+        .await
+        .map_err(|_| {
+            swap_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "SWAP_STORE_UNAVAILABLE",
+                "http.error.SWAP_STORE_UNAVAILABLE",
+            )
+        })?
     else {
         return Err(swap_err(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "confirmação on-chain não encontrada para o recibo" })),
+            locale,
+            "SWAP_CONFIRMATION_NOT_FOUND",
+            "http.error.SWAP_CONFIRMATION_NOT_FOUND",
         ));
     };
     let receipt: SolanaSwapConfirmationReceipt =
         serde_json::from_slice(&row.report_json).map_err(|_| {
             swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("JSON de confirmação armazenada corrompido: {e}") })),
+                locale,
+                "SWAP_CORRUPTED_CONFIRMATION",
+                "http.error.SWAP_CORRUPTED_CONFIRMATION",
             )
         })?;
     Ok(Json(SignedConfirmationReceipt {
@@ -1815,9 +2474,9 @@ async fn shadow_quote_and_evaluate(
     let Some(zerox) = &state.zerox_client else {
         return Err(swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "cliente upstream 0x não está configurado neste gateway (defina ZEROX_API_KEY)"
-            })),
+            locale,
+            "SWAP_ZEROX_NOT_CONFIGURED",
+            "http.error.SWAP_ZEROX_NOT_CONFIGURED",
         ));
     };
 
@@ -1839,7 +2498,9 @@ async fn shadow_quote_and_evaluate(
         .map_err(|_| {
             swap_err(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("erro no upstream 0x: {e}") })),
+                locale,
+                "SWAP_ZEROX_UPSTREAM_FAILED",
+                "http.error.SWAP_ZEROX_UPSTREAM_FAILED",
             )
         })?;
 
@@ -1900,9 +2561,9 @@ async fn shadow_quote_and_evaluate(
                 Err(_) => {
                     return Err(swap_err(
                         StatusCode::BAD_GATEWAY,
-                        Json(json!({
-                            "error": format!("falha na tarefa de consulta de ALT no RPC da Solana: {e}")
-                        })),
+                        locale,
+                        "SWAP_SOLANA_RPC_ALT_FAILED",
+                        "http.error.SWAP_SOLANA_RPC_ALT_FAILED",
                     ));
                 }
             }
@@ -1913,18 +2574,27 @@ async fn shadow_quote_and_evaluate(
             let (_alt_key, res) = slot.ok_or_else(|| {
                 swap_err(
                     StatusCode::BAD_GATEWAY,
-                    Json(json!({
-                        "error": "a consulta de ALT no RPC da Solana retornou resultados incompletos"
-                    })),
+                    locale,
+                    "SWAP_SOLANA_RPC_ALT_FAILED",
+                    "http.error.SWAP_SOLANA_RPC_ALT_FAILED",
                 )
             })?;
-            let snap = res.map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({
-                        "error": format!("falha ao buscar ALT no RPC da Solana para {alt_key}: {e}")
-                    })),
-                )
+            let snap = res.map_err(|err| {
+                if err.contains("ALT_QUORUM_DIVERGENCE") {
+                    swap_err(
+                        StatusCode::BAD_GATEWAY,
+                        locale,
+                        "ALT_QUORUM_DIVERGENCE",
+                        "http.error.SWAP_ALT_QUORUM_DIVERGENCE",
+                    )
+                } else {
+                    swap_err(
+                        StatusCode::BAD_GATEWAY,
+                        locale,
+                        "SWAP_SOLANA_RPC_ALT_FAILED",
+                        "http.error.SWAP_SOLANA_RPC_ALT_FAILED",
+                    )
+                }
             })?;
             fetched.push(snap);
         }
@@ -1938,9 +2608,9 @@ async fn shadow_quote_and_evaluate(
                 Some(rpc) => rpc.get_latest_blockhash().await.map(Some).map_err(|_| {
                     swap_err(
                         StatusCode::BAD_GATEWAY,
-                        Json(json!({
-                            "error": format!("falha em getLatestBlockhash no RPC da Solana: {e}")
-                        })),
+                        locale,
+                        "SWAP_SOLANA_RPC_BLOCKHASH_FAILED",
+                        "http.error.SWAP_SOLANA_RPC_BLOCKHASH_FAILED",
                     )
                 }),
                 None => Ok(None),
@@ -1965,6 +2635,7 @@ async fn shadow_quote_and_evaluate(
         },
         locale,
     )
+    .await
 }
 
 async fn reconcile_rpc_http(
@@ -1978,9 +2649,9 @@ async fn reconcile_rpc_http(
     let Some(rpc) = &state.solana_rpc else {
         return Err(swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "cliente RPC somente leitura da Solana não está configurado neste gateway (--solana-rpc-url)"
-            })),
+            locale,
+            "SWAP_SOLANA_RPC_NOT_CONFIGURED",
+            "http.error.SWAP_SOLANA_RPC_NOT_CONFIGURED",
         ));
     };
 
@@ -1990,11 +2661,13 @@ async fn reconcile_rpc_http(
         .map_err(|_| {
             swap_err(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("falha em getTransaction no RPC da Solana: {e}") })),
+                locale,
+                "SWAP_SOLANA_RPC_TX_FAILED",
+                "http.error.SWAP_SOLANA_RPC_TX_FAILED",
             )
         })?;
 
-    confirm_receipt_internal(&state, receipt_id, evidence, locale)
+    confirm_receipt_internal(&state, receipt_id, evidence, locale).await
 }
 
 /// Strict structural validation of a server-pinned `SolanaSwapPolicy`, returning its BLAKE3 `policyDigest`.
@@ -2235,15 +2908,7 @@ async fn get_metrics_prometheus(
 ) -> Result<Response, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    let store = state.store.lock().map_err(|_| {
-        swap_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "SWAP_STORE_LOCK_POISONED",
-            "http.error.SWAP_STORE_LOCK_POISONED",
-        )
-    })?;
-    let stats = store.stats().map_err(|_| {
+    let stats = state.read_stats().await.map_err(|_| {
         swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
             locale,
@@ -2563,13 +3228,7 @@ pub async fn reconcile_pending_once(
         });
     };
 
-    let pending = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| "store lock poisoned".to_string())?;
-        store.list_pending_reconciliations(50)?
-    };
+    let pending = state.read_pending_reconciliations(50).await?;
 
     let mut summary = ReconciliationTickSummary {
         checked: pending.len(),
@@ -2617,63 +3276,80 @@ pub async fn reconcile_pending_once(
                     row.receipt_id.clone(),
                     evidence,
                     Locale::PtBr,
-                ) {
+                )
+                .await
+                {
                     Ok((status, _)) if status == StatusCode::UNPROCESSABLE_ENTITY => {
-                        let mut store = state
-                            .store
-                            .lock()
-                            .map_err(|_| "store lock poisoned".to_string())?;
-                        store.record_reconciliation_attempt(
-                            &row.receipt_id,
-                            Some("CONFIRMATION_NOT_FINALIZED"),
-                            false,
-                            now,
-                        )?;
+                        state
+                            .writer
+                            .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
+                                receipt_id: row.receipt_id.clone(),
+                                last_error: Some("CONFIRMATION_NOT_FINALIZED".to_string()),
+                                completed: false,
+                                now_unix_seconds: now,
+                                reply,
+                            })
+                            .await
+                            .map_err(|e| format!("record reconciliation attempt failed: {e:?}"))?;
                         summary.deferred += 1;
                     }
                     Ok(_) => {
-                        let mut store = state
-                            .store
-                            .lock()
-                            .map_err(|_| "store lock poisoned".to_string())?;
-                        store.record_reconciliation_attempt(&row.receipt_id, None, true, now)?;
+                        state
+                            .writer
+                            .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
+                                receipt_id: row.receipt_id.clone(),
+                                last_error: None,
+                                completed: true,
+                                now_unix_seconds: now,
+                                reply,
+                            })
+                            .await
+                            .map_err(|e| format!("record reconciliation attempt failed: {e:?}"))?;
                         summary.completed += 1;
                     }
                     Err(err) if err.status == StatusCode::CONFLICT => {
                         // Already confirmed or receipt not eligible -> terminal
-                        let mut store = state
-                            .store
-                            .lock()
-                            .map_err(|_| "store lock poisoned".to_string())?;
-                        store.record_reconciliation_attempt(
-                            &row.receipt_id,
-                            Some("TERMINAL_CONFLICT"),
-                            true,
-                            now,
-                        )?;
+                        state
+                            .writer
+                            .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
+                                receipt_id: row.receipt_id.clone(),
+                                last_error: Some("TERMINAL_CONFLICT".to_string()),
+                                completed: true,
+                                now_unix_seconds: now,
+                                reply,
+                            })
+                            .await
+                            .map_err(|e| format!("record reconciliation attempt failed: {e:?}"))?;
                         summary.completed += 1;
                     }
                     Err(err) => {
-                        let mut store = state
-                            .store
-                            .lock()
-                            .map_err(|_| "store lock poisoned".to_string())?;
-                        store.record_reconciliation_attempt(
-                            &row.receipt_id,
-                            Some(&err.message),
-                            false,
-                            now,
-                        )?;
+                        state
+                            .writer
+                            .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
+                                receipt_id: row.receipt_id.clone(),
+                                last_error: Some(err.message),
+                                completed: false,
+                                now_unix_seconds: now,
+                                reply,
+                            })
+                            .await
+                            .map_err(|e| format!("record reconciliation attempt failed: {e:?}"))?;
                         summary.deferred += 1;
                     }
                 }
             }
             Err(err) => {
-                let mut store = state
-                    .store
-                    .lock()
-                    .map_err(|_| "store lock poisoned".to_string())?;
-                store.record_reconciliation_attempt(&row.receipt_id, Some(&err), false, now)?;
+                state
+                    .writer
+                    .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
+                        receipt_id: row.receipt_id.clone(),
+                        last_error: Some(err),
+                        completed: false,
+                        now_unix_seconds: now,
+                        reply,
+                    })
+                    .await
+                    .map_err(|e| format!("record reconciliation attempt failed: {e:?}"))?;
                 summary.deferred += 1;
             }
         }
@@ -2715,22 +3391,17 @@ async fn track_tx_for_reconciliation(
         ));
     }
 
-    let mut store = state.store.lock().map_err(|_| {
-        swap_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "SWAP_STORE_LOCK_POISONED",
-            "http.error.SWAP_STORE_LOCK_POISONED",
-        )
-    })?;
-    let Some(stored) = store.get_receipt_bundle(&receipt_id).map_err(|_| {
-        swap_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "SWAP_STORE_UNAVAILABLE",
-            "http.error.SWAP_STORE_UNAVAILABLE",
-        )
-    })?
+    let Some(stored) = state
+        .read_receipt_row(receipt_id.clone())
+        .await
+        .map_err(|_| {
+            swap_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "SWAP_STORE_UNAVAILABLE",
+                "http.error.SWAP_STORE_UNAVAILABLE",
+            )
+        })?
     else {
         return Err(swap_err(
             StatusCode::NOT_FOUND,
@@ -2762,8 +3433,15 @@ async fn track_tx_for_reconciliation(
     }
 
     let now = (state.clock)();
-    let inserted = store
-        .enqueue_pending_reconciliation(&receipt_id, sig, now)
+    let inserted = state
+        .writer
+        .call(|reply| SolanaSwapWriterCmd::EnqueuePendingReconciliation {
+            receipt_id: receipt_id.clone(),
+            tx_signature: sig.to_string(),
+            enqueued_at: now,
+            reply,
+        })
+        .await
         .map_err(|_| {
             swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2799,15 +3477,7 @@ async fn list_pending_reconciliations_http(
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    let store = state.store.lock().map_err(|_| {
-        swap_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "SWAP_STORE_LOCK_POISONED",
-            "http.error.SWAP_STORE_LOCK_POISONED",
-        )
-    })?;
-    let rows = store.list_pending_reconciliations(200).map_err(|_| {
+    let rows = state.read_pending_reconciliations(200).await.map_err(|_| {
         swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
             locale,
