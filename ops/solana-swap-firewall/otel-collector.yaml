@@ -1,0 +1,107 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+    spike_limit_mib: 64
+
+  attributes/drop_high_cardinality:
+    actions:
+      - key: tenant_id
+        action: delete
+      - key: tenant.id
+        action: delete
+      - key: enduser.id
+        action: delete
+      - key: url.query
+        action: delete
+      - key: url.path
+        action: delete
+      - key: url.full
+        action: delete
+      - key: http.target
+        action: delete
+      - key: http.url
+        action: delete
+      - key: wallet.address
+        action: delete
+      - key: wallet_address
+        action: delete
+      - key: solana.wallet
+        action: delete
+      - key: payer
+        action: delete
+      - key: authority
+        action: delete
+      - key: user_id
+        action: delete
+      - key: session_id
+        action: delete
+      - key: request_id
+        action: delete
+      - key: correlation_id
+        action: delete
+
+  transform/normalize_metrics:
+    error_mode: ignore
+    metric_statements:
+      - context: datapoint
+        statements:
+          - delete_key(attributes, "tenant_id")
+          - delete_key(attributes, "tenant.id")
+          - delete_key(attributes, "enduser.id")
+          - delete_key(attributes, "url.query")
+          - delete_key(attributes, "url.path")
+          - delete_key(attributes, "url.full")
+          - delete_key(attributes, "http.target")
+          - delete_key(attributes, "http.url")
+          - delete_key(attributes, "wallet.address")
+          - delete_key(attributes, "wallet_address")
+          - delete_key(attributes, "solana.wallet")
+          - delete_key(attributes, "payer")
+          - delete_key(attributes, "authority")
+          - delete_key(attributes, "user_id")
+          - delete_key(attributes, "session_id")
+          - delete_key(attributes, "request_id")
+          - delete_key(attributes, "correlation_id")
+      - context: metric
+        statements:
+          - set(name, "http.server.request.duration") where name == "axum_http_requests_duration_seconds"
+          - set(name, "http.server.request.duration") where name == "arkhe_verify_duration_seconds"
+          - set(name, "rpc.server.duration") where name == "arkhe_rpc_duration_seconds"
+
+  batch:
+    send_batch_size: 1024
+    send_batch_max_size: 2048
+    timeout: 5s
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    enable_open_metrics: true
+    metric_expiration: 5m
+    resource_to_telemetry_conversion:
+      enabled: true
+  debug:
+    verbosity: basic
+
+service:
+  telemetry:
+    metrics:
+      level: basic
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/drop_high_cardinality, batch]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/normalize_metrics, batch]
+      exporters: [prometheus]

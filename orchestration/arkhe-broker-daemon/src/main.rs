@@ -126,18 +126,17 @@ fn touch_heartbeat(path: Option<&std::path::Path>) {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .json()
-        .flatten_event(true)
-        .with_current_span(true)
-        .with_span_list(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,arkhe_broker_daemon=info".into()),
-        )
-        .init();
-
-    if let Err(err) = run().await {
+    let telemetry = arkhe_broker_daemon::telemetry::init()
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("arkhe-broker-daemon telemetry init warning: {e}");
+            None
+        });
+    let res = run().await;
+    if let Some(guard) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+    }
+    if let Err(err) = res {
         tracing::error!(service = "arkhe-broker-daemon", error = %err, "arkhe-broker-daemon exited with error");
         std::process::exit(1);
     }

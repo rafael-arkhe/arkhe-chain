@@ -44,7 +44,7 @@ def prepare(output):
         "properties":{"case_id":{"type":"string"},"verdict":{"type":"object",
         "additionalProperties":False,"required":["status","error_kind","evidence_id","entity","jaccard_numerator","jaccard_denominator"],
         "properties":{"status":{"enum":["PASS_LEXICAL","FAIL_LEXICAL","UNSUPPORTED"]},
-        "error_kind":{"enum":[None,"UnknownEvidence","EntityNotInEvidence","InsufficientSupport","UnsupportedProfile"]},
+        "error_kind":{"enum":[None,"UnknownEvidence","EntityNotInEvidence","PolarityMismatch","InsufficientSupport","UnsupportedProfile"]},
         "evidence_id":{"type":"string"},"entity":{"type":["string","null"]},
         "jaccard_numerator":{"type":["integer","null"],"minimum":0},
         "jaccard_denominator":{"type":["integer","null"],"minimum":0}}}}}

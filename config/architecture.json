@@ -56,8 +56,7 @@
     "p2p/services/l4-governance-gateway",
     "p2p/services/governance-sidecar",
     "p2p/services/omninode",
-    "p2p/services/hyperspace-node",
-    "solana/crates/arkhe-provenance-mcp"
+    "p2p/services/hyperspace-node"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
@@ -362,13 +361,6 @@
       "id": "os",
       "path": "os",
       "layer": "os",
-      "status": "active",
-      "authority": false
-    },
-    {
-      "id": "solana",
-      "path": "solana",
-      "layer": "solana",
       "status": "active",
       "authority": false
     }

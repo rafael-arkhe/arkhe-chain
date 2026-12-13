@@ -94,8 +94,19 @@ class AdapterTests(unittest.TestCase):
             envelope = adapter.provider_worker(self.config, "2+2", 20, 1)
         self.assertEqual(request.call_args_list[1].args[2]["options"]["num_predict"], 20)
         self.assertEqual(request.call_args_list[1].args[2]["prompt"], "2+2")
+        self.assertFalse(request.call_args_list[1].args[2]["raw"])
+        self.assertFalse(envelope["raw_prompt"])
         self.assertEqual(request.call_count, 3)
         self.assertEqual(envelope["provider_response"], response)
+
+    def test_worker_passes_system_role_without_raw_mode(self):
+        tags = {"models": [{"name": "test:latest", "digest": "abc"}]}
+        response = {"done": True, "response": "4", "prompt_eval_count": 10, "eval_count": 2}
+        with patch.object(adapter, "request_json", side_effect=[tags, response, tags]) as request:
+            adapter.provider_worker(self.config, "2+2", 20, 1, system="You are a verifier.")
+        sent = request.call_args_list[1].args[2]
+        self.assertFalse(sent["raw"])
+        self.assertEqual(sent["system"], "You are a verifier.")
 
     def test_response_format_is_sent_to_provider(self):
         tags={"models":[{"name":"test:latest","digest":"abc"}]}
