@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import math
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 from urllib import request as urllib_request
@@ -35,7 +35,13 @@ from arkhe_runtime.attestation_bridge import (
     DEFAULT_MODEL_ADDRESS,
     GateTransitionAttestation,
 )
-from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compute_weights_hash
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.gate import (
+    AuthorityProvider,
+    MetacognitiveGate,
+    SelfImprovementProposal,
+    compute_weights_hash,
+)
 from arkhe_runtime.perception import l2_normalize
 from arkhe_runtime.stylus_gate import (
     StylusGateClient,
@@ -501,12 +507,18 @@ class LifelongProjector:
         reward_weight: float = 1.0,
         next_weight: float = 0.25,
         gate: MetacognitiveGate | None = None,
-        authority_client: object | None = None,
+        authority_client: AuthorityProvider | None = None,
+        receipt_issuer: Any | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        trusted_evaluator_pubkeys: Iterable[str] | None = None,
         enforce_gate: bool = True,
         seed: int = 42,
         attestation_client: object | None = None,
         registry_client: object | None = None,
         model_address: str = DEFAULT_MODEL_ADDRESS,
+        stylus_client: StylusGateClient | None = None,
+        stylus_signing_key: Any = None,
+        target_model_address: str = DEFAULT_MODEL_ADDRESS,
     ):
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim
@@ -519,6 +531,13 @@ class LifelongProjector:
         self.attestation_client = attestation_client
         self.registry_client = registry_client
         self.model_address = model_address
+        self.receipt_issuer = receipt_issuer
+        self.stylus_client = stylus_client
+        self.stylus_signing_key = stylus_signing_key
+        self.target_model_address = target_model_address
+        self._stylus_nonce = 0
+        self.last_stylus_payload: StylusTransitionPayload | None = None
+        self.last_stylus_result: StylusSubmissionResult | None = None
         rng = np.random.RandomState(seed)
         self.W1 = rng.normal(0.0, 0.4, (4, hidden_dim))
         self.b1 = np.zeros(hidden_dim)
@@ -528,12 +547,22 @@ class LifelongProjector:
         self.b_r = 0.0
         self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
         self.b_x = np.zeros(4)
+        resolved_trusted_pubkeys = trusted_evaluator_pubkeys
+        if (
+            evaluator_key_registry is None
+            and resolved_trusted_pubkeys is None
+            and receipt_issuer is not None
+            and hasattr(receipt_issuer, "pubkey_hex")
+        ):
+            resolved_trusted_pubkeys = (receipt_issuer.pubkey_hex,)
         self.gate = (
             gate
             if (gate is not None or not enforce_gate)
             else MetacognitiveGate(
                 initial_weights=self._encoder_weights(),
                 authority_client=authority_client,
+                evaluator_key_registry=evaluator_key_registry,
+                trusted_evaluator_pubkeys=resolved_trusted_pubkeys,
             )
         )
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
@@ -715,6 +744,20 @@ class LifelongProjector:
         forgetting = self.forgetting_of(proposed)
         budget_ratio = float(min(0.5, self.lr))
         model_hash_before = compute_weights_hash(weights_before)
+        target_scope = "lifelong_projector.encoder"
+        evaluation_receipt = (
+            self.receipt_issuer.issue_receipt(
+                proposal_id=proposal_id,
+                weights_before=weights_before,
+                weights_after=proposed,
+                delta_norm=delta_norm,
+                budget_ratio=budget_ratio,
+                forgetting_estimate=forgetting,
+                target_scope=target_scope,
+            )
+            if (self.receipt_issuer is not None and update_encoder and self.enforce_gate)
+            else None
+        )
         proposal = SelfImprovementProposal(
             proposal_id=proposal_id,
             delta_norm=delta_norm,
@@ -723,12 +766,14 @@ class LifelongProjector:
             weights_before=weights_before,
             weights_after=proposed,
             model_hash_before=model_hash_before,
-            target_scope="lifelong_projector.encoder",
+            target_scope=target_scope,
+            evaluation_receipt=evaluation_receipt,
         )
         proof_hash: str | None = None
         model_hash_after: str | None = None
         attestation: GateTransitionAttestation | None = None
         onchain_submission: dict | None = None
+        stylus_result: StylusSubmissionResult | None = None
         decision_approved = False
         if not update_encoder:
             allowed, status = False, "HEAD_ONLY"

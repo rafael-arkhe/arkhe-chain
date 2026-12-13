@@ -19,8 +19,8 @@ from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import (
     LEGAL_ACTIONS,
     PlanningCore,
-    compute_receipt_utility_adjustment,
 )
+from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
 DEFAULT_MAX_HTN_DEPTH = 4
 DEFAULT_MAX_HTN_BRANCHING = 6
@@ -56,10 +56,13 @@ class HTNMethod:
     """Método HTN que decompõe uma tarefa composta em subtarefas ordenadas sob pré-condição."""
 
     name: str
-    task: str
-    subtasks: tuple[str, ...]
-    precondition: Callable[[HTNState], bool]
+    task: str = ""
+    subtasks: tuple[str, ...] = ()
+    precondition: Callable[[HTNState], bool] = lambda _state: True
     priority: int = 0
+    goal: str = ""
+    anchor: str | None = None
+    preconditions: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -367,18 +370,6 @@ class HTNPrecondition:
         return True, "ok"
 
 
-@dataclass(frozen=True)
-class HTNMethod:
-    """Método HTN que decompõe uma tarefa composta `(goal, anchor)` em subtarefas ordenadas."""
-
-    name: str
-    goal: str
-    subtasks: tuple[str, ...]
-    anchor: str | None = None
-    priority: int = 0
-    preconditions: tuple[HTNPrecondition, ...] = ()
-
-
 def _default_htn_methods() -> tuple[HTNMethod, ...]:
     """Biblioteca padrão de métodos HTN condicionados a memória episódica ancorada."""
     return (
@@ -492,6 +483,44 @@ class HierarchicalPlanner:
             )
 
         return float(accumulated), float(sim_sat), sim_anchor, trajectory
+
+    @staticmethod
+    def _summarize_recalled(recalled_receipts: Sequence[Any] | None) -> dict[str, dict[str, Any]]:
+        if not recalled_receipts:
+            return {}
+        typed: list[AnchoredReceipt] = []
+        fallback: dict[str, dict[str, Any]] = {}
+        for item in recalled_receipts:
+            if isinstance(item, AnchoredReceipt):
+                typed.append(item)
+            elif isinstance(item, Mapping) and item.get("action"):
+                act = str(item["action"])
+                entry = fallback.setdefault(
+                    act,
+                    {
+                        "count": 0,
+                        "last_sequence": 0,
+                        "last_outcome": None,
+                        "rewards": [],
+                        "avg_reward": 0.0,
+                        "receipt_hashes": [],
+                    },
+                )
+                entry["count"] += 1
+                seq = int(item.get("sequence", entry["count"]))
+                if seq >= entry["last_sequence"]:
+                    entry["last_sequence"] = seq
+                    entry["last_outcome"] = item.get("outcome", "APPROVED")
+                if item.get("reward") is not None:
+                    entry["rewards"].append(float(item["reward"]))
+                    entry["avg_reward"] = sum(entry["rewards"]) / len(entry["rewards"])
+                if item.get("receipt_hash"):
+                    entry["receipt_hashes"].append(str(item["receipt_hash"]))
+        if typed and not fallback:
+            return EpisodicMemoryAdapter.summarize_action_outcomes(typed)
+        merged = EpisodicMemoryAdapter.summarize_action_outcomes(typed) if typed else {}
+        merged.update(fallback)
+        return merged
 
     def plan(
         self,
