@@ -16,7 +16,6 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent" }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
-arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
 arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
@@ -36,6 +35,11 @@ async-trait.workspace = true
 clap.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+metrics = "0.24"
+axum-prometheus = "0.10.1"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 
 [features]
 default = ["sqlite-dispatch", "cognition-full"]

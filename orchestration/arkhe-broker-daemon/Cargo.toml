@@ -23,4 +23,6 @@ serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time", "fs"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
