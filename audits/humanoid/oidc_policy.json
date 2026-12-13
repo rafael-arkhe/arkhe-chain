@@ -1,0 +1,71 @@
+{
+  "schema_version": "humanoid-oidc-policy/v1",
+  "description": "Política canônica de identidades OIDC Sigstore (Fulcio/Rekor) para verificação keyless das atestações de conformidade humanóide nos três repositórios Arkhe. Zero chaves privadas estáticas.",
+  "predicate_type": "https://arkhe.io/attestations/humanoid-conformance/v1",
+  "oidc_issuer": "https://token.actions.githubusercontent.com",
+  "require_tlog_entry": true,
+  "require_cert_validity_window": true,
+  "policies": {
+    "rafael-arkhe/arkhe": {
+      "repository": "rafael-arkhe/arkhe",
+      "source_repository_uri": "https://github.com/rafael-arkhe/arkhe",
+      "allowed_workflow_uri_prefixes": [
+        "https://github.com/rafael-arkhe/arkhe/.github/workflows/humanoid-proof-conformance.yml@refs/heads/main",
+        "https://github.com/rafael-arkhe/arkhe/.github/workflows/humanoid-proof-conformance.yml@refs/tags/hardware-"
+      ],
+      "allowed_refs": [
+        "refs/heads/main",
+        "refs/tags/hardware-*"
+      ],
+      "allowed_runner_environments": [
+        "github-hosted"
+      ],
+      "components": [
+        "ProofReleaseVerifier"
+      ]
+    },
+    "rafael-arkhe/arkhe-chain": {
+      "repository": "rafael-arkhe/arkhe-chain",
+      "source_repository_uri": "https://github.com/rafael-arkhe/arkhe-chain",
+      "allowed_workflow_uri_prefixes": [
+        "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/humanoid-conformance-gate.yml@refs/heads/main",
+        "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/humanoid-conformance-gate.yml@refs/tags/hardware-"
+      ],
+      "allowed_refs": [
+        "refs/heads/main",
+        "refs/tags/hardware-*"
+      ],
+      "allowed_runner_environments": [
+        "github-hosted",
+        "self-hosted"
+      ],
+      "hil_required_runner_environment": "self-hosted",
+      "components": [
+        "AuthorizedActionExecutor",
+        "MetacognitiveGate",
+        "PerceptionCore",
+        "ContainmentGate"
+      ]
+    },
+    "rafael-arkhe/quadratic-agi": {
+      "repository": "rafael-arkhe/quadratic-agi",
+      "source_repository_uri": "https://github.com/rafael-arkhe/quadratic-agi",
+      "allowed_workflow_uri_prefixes": [
+        "https://github.com/rafael-arkhe/quadratic-agi/.github/workflows/humanoid-containment-secondary.yml@refs/heads/main",
+        "https://github.com/rafael-arkhe/quadratic-agi/.github/workflows/humanoid-containment-secondary.yml@refs/heads/create-quadratic-agi-repo-10910192364603196741",
+        "https://github.com/rafael-arkhe/quadratic-agi/.github/workflows/humanoid-containment-secondary.yml@refs/tags/hardware-"
+      ],
+      "allowed_refs": [
+        "refs/heads/main",
+        "refs/heads/create-quadratic-agi-repo-10910192364603196741",
+        "refs/tags/hardware-*"
+      ],
+      "allowed_runner_environments": [
+        "github-hosted"
+      ],
+      "components": [
+        "ContainmentGateSecondary"
+      ]
+    }
+  }
+}

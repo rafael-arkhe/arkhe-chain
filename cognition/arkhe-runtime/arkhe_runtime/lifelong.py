@@ -565,7 +565,6 @@ class LifelongProjector:
                 profile=effective_profile,
                 forgetting_probe=lambda _before, after: self.forgetting_of(after),
                 authority_client=authority_client,
-                forgetting_probe=lambda _before, after: self.forgetting_of(after),
             )
         )
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
