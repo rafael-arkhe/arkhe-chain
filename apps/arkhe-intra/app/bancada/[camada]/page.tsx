@@ -1,20 +1,46 @@
 'use client';
 import Link from 'next/link';
-import { useState } from 'react';
 import { useParams } from 'next/navigation';
-import { PageTitle, Notice } from '@/components/ui';
-import { BenchModal } from '@/components/bench-modal';
+import { useQuery } from '@tanstack/react-query';
+import { api } from '@/lib/client';
+import type { User } from '@/lib/types';
+import { LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { BenchResult, boundaryTone } from '@/components/bench-result';
 import { groupOf, runScreen, screenByPath, screens } from '@/lib/bench.mjs';
 
 export default function BenchLayer() {
   const params = useParams();
   const path = typeof params.camada === 'string' ? params.camada : '';
+  const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
+  const owner = user.data?.role === 'owner';
+
+  if (user.isPending) {
+    return (
+      <>
+        <PageTitle
+          eyebrow="BANCADA · REFERÊNCIA DE GOVERNANÇA"
+          title="Limites arquiteturais das 13 camadas"
+        />
+        <LoadingCards />
+      </>
+    );
+  }
+
+  if (!owner) {
+    return (
+      <>
+        <PageTitle
+          eyebrow="BANCADA · REFERÊNCIA DE GOVERNANÇA"
+          title="Limites arquiteturais das 13 camadas"
+        />
+        <Notice>Esta bancada exige uma credencial de governança.</Notice>
+      </>
+    );
+  }
+
   const screen = screenByPath(path);
-  const [stopped, setStopped] = useState(false);
-  const [open, setOpen] = useState(false);
   if (!screen) return <Notice error>Esta camada não está na bancada.</Notice>;
-  const view = runScreen(screen.id, stopped);
+  const view = runScreen(screen.id, false);
   const group = groupOf(screen.id);
   const index = screens.findIndex(item => item.id === screen.id);
   const previous = index > 0 ? screens[index - 1] : null;
@@ -22,43 +48,31 @@ export default function BenchLayer() {
 
   return (
     <>
-      <PageTitle eyebrow="BANCADA" title={screen.title}>
+      <PageTitle eyebrow="BANCADA · REFERÊNCIA DE GOVERNANÇA" title={screen.title}>
         <Link className="button secondary" href="/bancada">
-          Voltar à proposta
+          Voltar à referência
         </Link>
       </PageTitle>
       <Notice>
-        Capacidade AGI ainda não demonstrada. Esta tela mostra o resultado local da função. Não
-        autoriza, não grava evidência e não solta efeito.
+        Referência somente leitura para governança. Esta tela mostra o limite atual da camada;
+        nenhuma ação aqui autoriza, grava evidência ou solta efeito.
       </Notice>
-      <section className="panel bench-layer" aria-label={screen.title}>
-        <div className="bench-col-head">
-          <p className="bench-pin" style={{ margin: 0 }}>
-            {group?.title} · Camada {index + 1} de {screens.length}
-          </p>
-          {view ? (
-            <span className="bench-status" data-tone={boundaryTone(view.line)} role="status">
-              {view.line}
-            </span>
-          ) : null}
-        </div>
-        <BenchResult id={screen.id} stopped={stopped} />
-        <div className="bench-compose-bar">
-          {screen.id === 'gate' ? (
-            <button
-              className={'button ' + (stopped ? '' : 'secondary')}
-              type="button"
-              aria-pressed={stopped}
-              onClick={() => setStopped(value => !value)}
-            >
-              {stopped ? 'Retomar decisão' : 'Parar decisão'}
-            </button>
-          ) : (
-            <span />
-          )}
-          <button className="button" type="button" onClick={() => setOpen(true)}>
-            Abrir função
-          </button>
+      <section className="panel bench-detail" aria-label={screen.title}>
+        <div className="bench-detail-body">
+          <div className="bench-detail-head">
+            <div className="bench-detail-title">
+              <p className="bench-pin">
+                {group?.title} · Camada {index + 1} de {screens.length}
+              </p>
+              <h2>{screen.title}</h2>
+            </div>
+            {view ? (
+              <span className="bench-status" data-tone={boundaryTone(view.line)} role="status">
+                {view.line}
+              </span>
+            ) : null}
+          </div>
+          <BenchResult id={screen.id} stopped={false} />
         </div>
       </section>
       <nav className="bench-step-nav" aria-label="Navegação entre camadas da bancada">
@@ -77,11 +91,6 @@ export default function BenchLayer() {
           <span />
         )}
       </nav>
-      {open ? (
-        <BenchModal title={screen.title} onClose={() => setOpen(false)}>
-          <BenchResult id={screen.id} stopped={stopped} />
-        </BenchModal>
-      ) : null}
     </>
   );
 }
