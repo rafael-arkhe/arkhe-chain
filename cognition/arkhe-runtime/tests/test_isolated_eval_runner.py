@@ -19,6 +19,7 @@ from arkhe_runtime.eval_runner import (
     evaluate_checkpoints_and_sign,
 )
 from arkhe_runtime.gate import (
+    GateProfile,
     MetacognitiveGate,
     SelfImprovementProposal,
     compute_weights_hash,
@@ -93,6 +94,7 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
 
         gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
+            profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=[self.eval_pub_hex],
         )
         proposal = SelfImprovementProposal(
@@ -111,6 +113,8 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         self.assertEqual(decision.status, "AUTHORIZED_FOR_INTEGRATION")
         self.assertEqual(decision.receipt_hash, receipt.receipt_hash())
         self.assertEqual(decision.benchmark_suite_digest, receipt.benchmark_suite_digest)
+        self.assertEqual(decision.profile, GateProfile.EVALUATOR_LOCAL.value)
+        self.assertEqual(gate.ledger[-1].profile, GateProfile.EVALUATOR_LOCAL.value)
 
     def test_degraded_checkpoint_blocks_gate_even_with_spoofed_zero_forgetting(self) -> None:
         # Perturbação moderada em delta_norm (<= 5.0), mas que degrada fortemente as sondas held-out.
@@ -131,6 +135,7 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
 
         gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
+            profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=[self.eval_pub_hex],
         )
         # Treino comprometido tenta enviar forgetting_estimate=0.0.
@@ -183,6 +188,7 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         )
         gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
+            profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=[self.eval_pub_hex],
         )
         forged_prop = SelfImprovementProposal(
@@ -234,6 +240,7 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         registry = EvaluatorKeyRegistry(trusted_pubkeys=[self.eval_pub_hex])
         gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
+            profile=GateProfile.EVALUATOR_LOCAL,
             evaluator_key_registry=registry,
         )
 

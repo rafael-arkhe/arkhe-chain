@@ -1,4 +1,4 @@
-"""Cliente de leitura episódica do WormGraph e ponte para o ActionGate.
+"""Cliente de leitura episódica do WormGraph e adaptador para `AnchoredReceipt`.
 
 Mantém operação fail-closed: recibos sem finalização on-chain (`evm_tx_hash` e
 `mmr_root` ausentes) ou falhas de rede/atraso do worker nunca satisfazem
@@ -7,13 +7,30 @@ pré-condições HTN estritas.
 
 from __future__ import annotations
 
-import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
+
+from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, AnchoredReceipt, keccak256_hex
+
+
+def _normalize_bytes32(value: str | None) -> str:
+    """Normaliza um hash hexadecimal para `0x` + 64 chars (ou deriva Keccak-256 canônico)."""
+    if not value:
+        return ZERO_BYTES32_HEX
+    raw = str(value).strip().lower()
+    if raw.startswith("0x"):
+        raw = raw[2:]
+    if len(raw) == 64:
+        try:
+            bytes.fromhex(raw)
+            return "0x" + raw
+        except ValueError:
+            pass
+    return keccak256_hex(str(value).encode("utf-8"))
 
 
 @dataclass(frozen=True)
@@ -73,19 +90,6 @@ class AnchoredEpisode:
         )
 
 
-@dataclass(frozen=True)
-class ActionGateExecutionResult:
-    """Resultado de encaminhamento de ação folha para o ActionGate."""
-
-    approved: bool
-    reason_code: str
-    receipt_hash: str | None = None
-    chat_seed: str | None = None
-    reply_hash: str | None = None
-    reply: str = ""
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-
 class WormGraphReceiptClient(Protocol):
     """Protocolo de leitura episódica consumido antes do planejamento HTN."""
 
@@ -98,21 +102,6 @@ class WormGraphReceiptClient(Protocol):
         require_onchain_finality: bool = True,
         limit: int = 32,
     ) -> list[AnchoredEpisode]: ...
-
-
-class ActionGateClient(Protocol):
-    """Protocolo de encaminhamento de ações primitivas aprovadas para o ActionGate."""
-
-    def execute_action(
-        self,
-        *,
-        goal: str,
-        anchor_state: str,
-        action: str,
-        telemetry: dict[str, Any],
-        step_index: int,
-        causal_parents: tuple[str, ...] = (),
-    ) -> ActionGateExecutionResult: ...
 
 
 class HttpWormGraphClient:
@@ -196,78 +185,126 @@ class InMemoryWormGraphClient:
         return matched
 
 
-class LocalActionGateClient:
-    """Adaptador local compatível com o contrato Seam S2 do ActionGate.sol.
+class WormGraphEpisodicMemoryAdapter:
+    """Adaptador fino que expõe `WormGraphReceiptClient` como fonte de `AnchoredReceipt`.
 
-    Nunca emite `receipt_hash` nem invoca o modelo quando a ação é rejeitada (`REJECTED_*`).
+    Filtra episódios não finalizados de forma fail-closed (`evm_tx_hash` e `mmr_root`
+    obrigatórios) e converte `AnchoredEpisode` para o contrato único `AnchoredReceipt`
+    consumido por `HTNRegistry` e `PlanningCore`.
     """
 
-    def __init__(self, *, vetoed_actions: set[str] | None = None) -> None:
-        self.vetoed_actions: set[str] = set(vetoed_actions or set())
-        self.history: list[dict[str, Any]] = []
+    def __init__(
+        self,
+        client: WormGraphReceiptClient,
+        *,
+        goal: str | None = None,
+        anchor_state: str | None = None,
+        causal_parent: str | None = None,
+    ) -> None:
+        self.client = client
+        self.goal = goal
+        self.anchor_state = anchor_state
+        self.causal_parent = causal_parent
+        self.last_error: str | None = None
+        self._local_metadata: dict[str, dict[str, Any]] = {}
 
-    def execute_action(
+    def record_local_metadata(
+        self,
+        receipt_hash: str,
+        *,
+        action: str,
+        goal: str | None = None,
+        outcome: str = "APPROVED",
+        reward: float | None = None,
+    ) -> None:
+        """Associa metadados cognitivos locais a um `receipt_hash` ancorado."""
+        key = _normalize_bytes32(receipt_hash)
+        self._local_metadata[key] = {
+            "action": str(action),
+            "goal": None if goal is None else str(goal),
+            "outcome": str(outcome),
+            "reward": None if reward is None else float(reward),
+        }
+
+    def _episode_to_receipt(
+        self, episode: AnchoredEpisode, fallback_sequence: int
+    ) -> AnchoredReceipt:
+        receipt_hash = _normalize_bytes32(episode.action_gate_receipt_hash or episode.record_hash)
+        parent_hash = (
+            _normalize_bytes32(episode.causal_parents[0])
+            if episode.causal_parents
+            else ZERO_BYTES32_HEX
+        )
+        sequence = (
+            int(episode.mmr_leaf_count) if episode.mmr_leaf_count is not None else fallback_sequence
+        )
+        meta = self._local_metadata.get(receipt_hash)
+        action = (
+            episode.action if episode.action is not None else (meta["action"] if meta else None)
+        )
+        goal = episode.goal if episode.goal is not None else (meta["goal"] if meta else None)
+        outcome = (
+            episode.outcome
+            if episode.outcome is not None
+            else (meta["outcome"] if meta else "APPROVED")
+        )
+        reward = meta["reward"] if meta else None
+
+        return AnchoredReceipt(
+            receipt_hash=receipt_hash,
+            parent_hash=parent_hash,
+            model_id=ZERO_BYTES32_HEX,
+            chat_seed=ZERO_BYTES32_HEX,
+            sequence=sequence,
+            mmr_root=_normalize_bytes32(episode.mmr_root),
+            block_number=episode.evm_block_number,
+            tx_hash=episode.evm_tx_hash.lower() if episode.evm_tx_hash else None,
+            action=action,
+            goal=goal,
+            outcome=outcome,
+            reward=reward,
+        )
+
+    def recall_for_planning(
         self,
         *,
-        goal: str,
-        anchor_state: str,
-        action: str,
-        telemetry: dict[str, Any],
-        step_index: int,
-        causal_parents: tuple[str, ...] = (),
-    ) -> ActionGateExecutionResult:
-        if action in self.vetoed_actions:
-            result = ActionGateExecutionResult(
-                approved=False,
-                reason_code="REJECTED_SAFETY_PLANE",
-                receipt_hash=None,
-                chat_seed=None,
-                reply_hash=None,
-                reply="",
-            )
-            self.history.append(
-                {
-                    "goal": goal,
-                    "anchor_state": anchor_state,
-                    "action": action,
-                    "step_index": step_index,
-                    "result": result,
-                }
-            )
-            return result
+        limit: int = 16,
+        goal: str | None = None,
+        anchor_state: str | None = None,
+        causal_parent: str | None = None,
+    ) -> list[AnchoredReceipt]:
+        """Consulta episódios finalizados no WormGraph e retorna `AnchoredReceipt` em ordem cronológica."""
+        if limit <= 0:
+            self.last_error = None
+            return []
 
-        payload = json.dumps(
-            {
-                "goal": goal,
-                "anchor_state": anchor_state,
-                "action": action,
-                "step_index": step_index,
-                "causal_parents": list(causal_parents),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        seed = hashlib.sha256(b"chat-seed:" + payload).hexdigest()
-        reply = f"approved:{action}:{step_index}"
-        reply_hash = hashlib.sha256(reply.encode("utf-8")).hexdigest()
-        receipt_hash = hashlib.sha256(
-            b"action-gate-receipt:" + payload + reply_hash.encode("utf-8")
-        ).hexdigest()
-        result = ActionGateExecutionResult(
-            approved=True,
-            reason_code="APPROVED",
-            receipt_hash=receipt_hash,
-            chat_seed=seed,
-            reply_hash=reply_hash,
-            reply=reply,
-        )
-        self.history.append(
-            {
-                "goal": goal,
-                "anchor_state": anchor_state,
-                "action": action,
-                "step_index": step_index,
-                "result": result,
-            }
-        )
-        return result
+        try:
+            episodes = self.client.query_anchored_receipts(
+                goal=self.goal if goal is None else goal,
+                anchor_state=self.anchor_state if anchor_state is None else anchor_state,
+                causal_parent=self.causal_parent if causal_parent is None else causal_parent,
+                require_onchain_finality=True,
+                limit=int(limit),
+            )
+        except Exception as exc:
+            # Fail-closed: erro de rede/banco/worker nunca satisfaz pré-condição HTN.
+            self.last_error = str(exc)
+            return []
+
+        self.last_error = getattr(self.client, "last_error", None)
+        # Revalidação fail-closed: descarta episódios sem evm_tx_hash ou mmr_root.
+        finalized = [
+            ep for ep in episodes if isinstance(ep, AnchoredEpisode) and ep.is_onchain_finalized
+        ]
+        if not finalized:
+            return []
+
+        # InMemoryWormGraphClient retorna mais recente primeiro; ordena cronologicamente
+        # para manter compatibilidade com `EpisodicMemoryAdapter.recall_for_planning()`.
+        ordered = list(reversed(finalized))
+        receipts = [
+            self._episode_to_receipt(ep, fallback_sequence=index)
+            for index, ep in enumerate(ordered, start=1)
+        ]
+        receipts.sort(key=lambda item: (item.sequence, item.block_number or 0))
+        return receipts[-int(limit) :]
