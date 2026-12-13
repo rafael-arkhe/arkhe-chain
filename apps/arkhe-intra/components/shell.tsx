@@ -20,6 +20,7 @@ import {
   KeyRound,
   PanelsTopLeft,
   ReceiptText,
+  PanelsTopLeft,
   Users,
 } from 'lucide-react';
 import {

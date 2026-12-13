@@ -156,3 +156,50 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   assert.ok(docDetailSrc.includes('errorStatus === 402'), 'document-detail.tsx must detect HTTP 402');
   assert.ok(docDetailSrc.includes('href="/faturamento"'), 'document-detail.tsx 402 notice must link to /faturamento');
 });
+
+test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, external links, or BenchModal', () => {
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.match(
+    shellSrc,
+    /\['\/bancada',\s*'Bancada Arkhe',\s*PanelsTopLeft,\s*true\]/,
+    'Shell must gate /bancada behind ownerOnly=true',
+  );
+
+  assert.equal(
+    existsSync(join(root, 'components/bench-modal.tsx')),
+    false,
+    'BenchModal component must be removed',
+  );
+
+  const bancadaPage = readFileSync(join(root, 'app/bancada/page.tsx'), 'utf8');
+  const camadaPage = readFileSync(join(root, 'app/bancada/[camada]/page.tsx'), 'utf8');
+
+  for (const [label, src] of [
+    ['/bancada', bancadaPage],
+    ['/bancada/[camada]', camadaPage],
+  ]) {
+    assert.match(src, /user\.data\?\.role\s*===\s*'owner'/, `${label} must enforce owner role guard`);
+    assert.ok(
+      src.includes('Esta bancada exige uma credencial de governança.'),
+      `${label} must show governance credential notice to non-owners`,
+    );
+    assert.equal(src.includes('BenchModal'), false, `${label} must not reference BenchModal`);
+    assert.equal(src.includes('Ver função'), false, `${label} must not render Ver função button`);
+    assert.equal(src.includes('Abrir função'), false, `${label} must not render Abrir função button`);
+    assert.equal(src.includes('opencode.ai'), false, `${label} must not link to opencode.ai`);
+    assert.equal(src.includes('cursor.com'), false, `${label} must not link to cursor.com`);
+    assert.equal(src.includes('learn.chatgpt.com'), false, `${label} must not link to learn.chatgpt.com`);
+  }
+
+  assert.equal(bancadaPage.includes('<form'), false, '/bancada must not render a proposal form');
+  assert.equal(bancadaPage.includes('<textarea'), false, '/bancada must not render a proposal textarea');
+  assert.equal(bancadaPage.includes('submitProposal'), false, '/bancada must not include submitProposal');
+  assert.equal(bancadaPage.includes('presets'), false, '/bancada must not include proposal presets');
+  assert.ok(
+    bancadaPage.includes('Referência somente leitura para governança'),
+    '/bancada must display a clear read-only architectural reference banner',
+  );
+
+  const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
+  assert.equal(benchResult.includes("'pass'"), false, 'BenchResult must not define a pass tone');
+});
