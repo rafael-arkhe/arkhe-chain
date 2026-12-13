@@ -12,6 +12,7 @@ pub use arkhe_agi_lean_bridge::{
     AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics, AgiTransitionMetrics,
     AgiVerdictCode, FIXED_POINT_SCALE,
 };
+#[cfg(test)]
 use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
