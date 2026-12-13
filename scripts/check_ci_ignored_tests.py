@@ -56,12 +56,17 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "arkhe-kernel",
         "formal_predicates",
         "tdx_hardware_e2e_confidential_spdx_admitted_by_kernel",
-    ): "Requires Intel TDX hardware DCAP quote and PCCS collateral",
+    ): "Requires Intel TDX hardware DCAP quote and PCCS collateral unavailable in GitHub-hosted CI",
     (
         "arkhe-runtime",
         "sqlite_actor_benchmark",
         "bench_16_writers_16_readers_solana_swap_gateway",
-    ): "Manual multi-threaded SQLite benchmark",
+    ): "Manual multi-threaded SQLite throughput benchmark, not a PostgreSQL integration test",
+    (
+        "omninode-service",
+        "lib",
+        "bench_concurrent_route_inference_and_chain_status",
+    ): "Manual concurrent latency and throughput benchmark, not a PostgreSQL integration test",
 }
 
 IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*$")
@@ -87,9 +92,21 @@ def _read_package_name(cargo_toml: Path) -> str | None:
         return match.group(1) if match else None
 
 
+WORKSPACE_MANIFESTS: tuple[Path, ...] = (
+    Path("Cargo.toml"),
+    Path("packaging/core/Cargo.toml"),
+)
+
+
 def _discover_workspace_roots(repo_root: Path) -> list[Path]:
-    """Return root workspace plus any existing Cargo workspaces in config/architecture.json."""
-    workspace_roots: list[Path] = [Path(".")]
+    """Return root workspace, standard manifests, and any Cargo workspaces in config/architecture.json."""
+    workspace_roots: list[Path] = []
+    seen: set[Path] = set()
+    for rel_manifest in WORKSPACE_MANIFESTS:
+        ws_dir = rel_manifest.parent
+        if ws_dir not in seen and (repo_root / rel_manifest).is_file():
+            seen.add(ws_dir)
+            workspace_roots.append(ws_dir)
     arch_file = repo_root / "config" / "architecture.json"
     if arch_file.is_file():
         try:
@@ -98,9 +115,10 @@ def _discover_workspace_roots(repo_root: Path) -> list[Path]:
                 rel = item.get("path", "")
                 if not rel:
                     continue
-                ws_manifest = repo_root / rel / "Cargo.toml"
-                if ws_manifest.is_file():
-                    workspace_roots.append(Path(rel))
+                ws_dir = Path(rel)
+                if ws_dir not in seen and (repo_root / ws_dir / "Cargo.toml").is_file():
+                    seen.add(ws_dir)
+                    workspace_roots.append(ws_dir)
         except (OSError, json.JSONDecodeError):
             pass
     return workspace_roots

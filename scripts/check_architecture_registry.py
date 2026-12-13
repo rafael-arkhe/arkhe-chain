@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Verificador do registro arquitetural canônico Arkhe.
+"""Verificador unificado fail-closed do registro arquitetural canônico Arkhe.
 
-Falha fechado se qualquer `Cargo.toml` no repositório declarar um crate reservado
-fora do par `(owner_repo, canonical_path)` registrado em `architecture-registry.toml`.
+Valida:
+1. Parsing estrito (fail-closed) de todos os `Cargo.toml` do repositório.
+2. Propriedade e caminho canônico de todos os crates em `[reserved_crates]` e `[domain_crates]`.
+3. Ausência de duplicatas intra-repositório e entre repositórios fora de `[deprecated_duplicates]`.
+4. Integridade do manifesto constitucional, catálogos de idioma (`quadratic-agi`) e pinos Cargo de `arkhe-core`.
+5. Fronteiras de espelhos `solana/` e `os/` (incluindo detecção de submódulo Git canônico via `.gitmodules`).
+6. Centralização do registro e do validador em `rafael-arkhe/arkhe-chain`.
 """
 
 from __future__ import annotations
@@ -15,11 +20,18 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+GIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
+ARCH_SECTION_START = "1. **INV-ARKHE-01 a INV-ARKHE-06 (TCB & Epistemic Boundaries)**:"
+ARCH_SECTION_END_MARKER = "\n---\n\n## 5."
+EXPECTED_INVARIANT_IDS = [f"INV-ARKHE-{idx:02d}" for idx in range(1, 19)]
+CANONICAL_REGISTRY_REPO = "rafael-arkhe/arkhe-chain"
+QUADRATIC_AGI_REPO = "rafael-arkhe/quadratic-agi"
 CANONICAL_ENUM_DECL_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+(ArkheInvariant|VerificationOutcome)\b"
 )
@@ -51,13 +63,55 @@ def load_registry(registry_path: Path) -> dict:
     if not registry_path.is_file():
         raise FileNotFoundError(f"Registro arquitetural ausente: {registry_path}")
     data = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+
     reserved = data.get("reserved_crates")
     if not isinstance(reserved, dict) or not reserved:
         raise ValueError("Seção [reserved_crates] ausente ou vazia em architecture-registry.toml")
     for crate_name, entry in reserved.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entrada inválida em [reserved_crates.{crate_name}]")
         for field in ("owner_repo", "canonical_path", "min_rev"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
                 raise ValueError(f"Crate reservado {crate_name!r} sem campo obrigatório {field!r}")
+
+    domain_crates = data.get("domain_crates", {})
+    if not isinstance(domain_crates, dict):
+        raise ValueError("Seção [domain_crates] inválida em architecture-registry.toml")
+    for crate_name, entry in domain_crates.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entrada inválida em [domain_crates.{crate_name}]")
+        for field in ("owner_repo", "canonical_path", "min_rev"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise ValueError(f"Crate de domínio {crate_name!r} sem campo obrigatório {field!r}")
+
+    deprecated = data.get("deprecated_duplicates", {})
+    if not isinstance(deprecated, dict):
+        raise ValueError("Seção [deprecated_duplicates] inválida em architecture-registry.toml")
+    for crate_name, entry in deprecated.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entrada inválida em [deprecated_duplicates.{crate_name}]")
+        for field in ("owner_repo", "canonical_path", "target_removal_version"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise ValueError(
+                    f"Entrada [deprecated_duplicates.{crate_name}] sem campo obrigatório {field!r}"
+                )
+        legacy_paths = entry.get("legacy_paths")
+        if not isinstance(legacy_paths, list) or not legacy_paths:
+            raise ValueError(
+                f"Entrada [deprecated_duplicates.{crate_name}] deve declarar lista não vazia 'legacy_paths'"
+            )
+        for idx, legacy in enumerate(legacy_paths):
+            if not isinstance(legacy, dict):
+                raise ValueError(
+                    f"Entrada [deprecated_duplicates.{crate_name}].legacy_paths[{idx}] inválida"
+                )
+            for lfield in ("repo", "path", "target_removal_version"):
+                if not isinstance(legacy.get(lfield), str) or not legacy[lfield].strip():
+                    raise ValueError(
+                        f"Entrada [deprecated_duplicates.{crate_name}].legacy_paths[{idx}] "
+                        f"sem campo obrigatório {lfield!r}"
+                    )
+
     return data
 
 
@@ -104,9 +158,19 @@ def is_canonical_git_submodule(repo_root: Path, rel_path: str, expected_repo: st
     return True
 
 
-def scan_cargo_manifests(repo_root: Path, skip_top_dirs: set[str] | None = None) -> list[tuple[str, str]]:
-    """Retorna lista de `(crate_name, relative_dir)` para todos os Cargo.toml."""
-    found: list[tuple[str, str]] = []
+def scan_cargo_manifests_strict(
+    repo_root: Path,
+    skip_top_dirs: set[str] | None = None,
+) -> tuple[list[tuple[str, str, dict]], list[str]]:
+    """Varre todos os `Cargo.toml` em modo fail-closed.
+
+    Retorna `(manifests, parse_errors)`, onde `manifests` contém tuplas
+    `(crate_name, relative_dir, parsed_dict)` (com `crate_name == ""` para manifestos
+    virtuais de workspace sem `[package].name`) e `parse_errors` registra qualquer
+    falha de leitura UTF-8 ou sintaxe/chave duplicada TOML.
+    """
+    found: list[tuple[str, str, dict]] = []
+    parse_errors: list[str] = []
     skip_top = skip_top_dirs or set()
     for dirpath, dirnames, filenames in os.walk(repo_root):
         is_root = Path(dirpath) == repo_root
@@ -117,33 +181,269 @@ def scan_cargo_manifests(repo_root: Path, skip_top_dirs: set[str] | None = None)
             continue
         manifest_path = Path(dirpath) / "Cargo.toml"
         rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
-        raw_text = manifest_path.read_text(encoding="utf-8", errors="replace")
+        rel_file = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
+        try:
+            raw_text = manifest_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            parse_errors.append(
+                f"Manifesto Cargo.toml com codificação UTF-8 inválida em {rel_file}: {exc}"
+            )
+            continue
         try:
             manifest = tomllib.loads(raw_text)
-        except Exception:
-            in_package = False
-            for line in raw_text.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("["):
-                    in_package = stripped == "[package]"
-                    continue
-                if in_package:
-                    name_match = re.match(r'^name\s*=\s*"([^"]+)"', stripped)
-                    if name_match:
-                        found.append((name_match.group(1), rel_dir))
-                        break
+        except tomllib.TOMLDecodeError as exc:
+            parse_errors.append(
+                f"Manifesto Cargo.toml inválido em {rel_file}: erro de parsing TOML ({exc})"
+            )
             continue
         pkg = manifest.get("package")
-        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
-            found.append((pkg["name"], rel_dir))
-    return found
+        crate_name = pkg["name"] if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) else ""
+        found.append((crate_name, rel_dir, manifest))
+    return found, parse_errors
 
 
-def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) -> list[str]:
-    """Executa a validação fail-closed do registro arquitetural."""
+def scan_cargo_manifests(
+    repo_root: Path,
+    skip_top_dirs: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Compatibilidade: retorna `(crate_name, relative_dir)` falhando fechado se houver erro TOML."""
+    records, parse_errors = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top_dirs)
+    if parse_errors:
+        raise ValueError("; ".join(parse_errors))
+    return [(name, rel_dir) for name, rel_dir, _ in records if name]
+
+
+def canonical_json_sha256(obj: object) -> str:
+    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _deprecated_legacy_set(deprecated: dict[str, dict], crate_name: str) -> set[tuple[str, str]]:
+    entry = deprecated.get(crate_name)
+    if not isinstance(entry, dict):
+        return set()
+    return {(item["repo"], item["path"]) for item in entry.get("legacy_paths", [])}
+
+
+def validate_constitutional_manifest(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    manifest_override: Path | None = None,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+) -> list[str]:
+    """Valida integridade do manifesto constitucional, locales/ARCHITECTURE.md e pinos Cargo de arkhe-core."""
+    errors: list[str] = []
+    cm = registry.get("constitutional_manifest")
+    if not isinstance(cm, dict):
+        return ["Seção [constitutional_manifest] ausente em architecture-registry.toml"]
+
+    required_fields = (
+        "version",
+        "canonical_repo",
+        "canonical_path",
+        "sha256",
+        "min_arkhe_core_rev",
+    )
+    if repo_name == QUADRATIC_AGI_REPO:
+        required_fields = (
+            *required_fields,
+            "pt_br_invariants_sha256",
+            "en_us_invariants_sha256",
+            "architecture_spec_sha256",
+        )
+
+    for field in required_fields:
+        val = cm.get(field)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"Campo obrigatório [constitutional_manifest].{field} ausente ou vazio")
+
+    sha_fields = ("sha256",)
+    if repo_name == QUADRATIC_AGI_REPO:
+        sha_fields = (
+            "sha256",
+            "pt_br_invariants_sha256",
+            "en_us_invariants_sha256",
+            "architecture_spec_sha256",
+        )
+    for sha_field in sha_fields:
+        val = cm.get(sha_field, "")
+        if isinstance(val, str) and not SHA256_RE.match(val):
+            errors.append(
+                f"[constitutional_manifest].{sha_field} inválido (esperado 64 hex minúsculos): {val!r}"
+            )
+
+    min_core_rev = cm.get("min_arkhe_core_rev", "")
+    if isinstance(min_core_rev, str) and not GIT_REV_RE.match(min_core_rev):
+        errors.append(
+            f"[constitutional_manifest].min_arkhe_core_rev inválido (esperado SHA Git de 40 hex): {min_core_rev!r}"
+        )
+
+    # 1. Validação direta do arquivo de manifesto constitucional (no repositório canônico ou via --constitutional-manifest).
+    manifest_to_check: Path | None = None
+    if manifest_override is not None:
+        manifest_to_check = manifest_override
+    elif repo_name == cm.get("canonical_repo"):
+        manifest_to_check = repo_root / cm.get("canonical_path", "")
+
+    if manifest_to_check is not None:
+        if not manifest_to_check.is_file():
+            errors.append(f"Manifesto constitucional canônico ausente: {manifest_to_check}")
+        else:
+            raw = manifest_to_check.read_bytes()
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            expected_sha = cm.get("sha256", "")
+            if actual_sha != expected_sha:
+                errors.append(
+                    f"Divergência de hash SHA-256 no manifesto constitucional ({manifest_to_check.name}): "
+                    f"esperado {expected_sha}, obtido {actual_sha}"
+                )
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                invariants = parsed.get("invariants", [])
+                if not isinstance(invariants, list) or len(invariants) != 18:
+                    errors.append(
+                        "Manifesto constitucional deve conter exatamente 18 invariantes "
+                        f"(obtido: {len(invariants) if isinstance(invariants, list) else 'inválido'})"
+                    )
+                if parsed.get("manifest_version") != cm.get("version"):
+                    errors.append(
+                        f"Versão do manifesto constitucional divergente: "
+                        f"registro={cm.get('version')!r}, arquivo={parsed.get('manifest_version')!r}"
+                    )
+            except Exception as exc:
+                errors.append(f"Manifesto constitucional JSON inválido: {exc}")
+
+    # 2 e 3. Validação dos catálogos locales/{pt-BR,en-US}.json e docs/ARCHITECTURE.md em quadratic-agi.
+    if repo_name == QUADRATIC_AGI_REPO:
+        locale_checks = (
+            ("locales/pt-BR.json", "pt_br_invariants_sha256"),
+            ("locales/en-US.json", "en_us_invariants_sha256"),
+        )
+        for rel_locale, hash_key in locale_checks:
+            locale_path = repo_root / rel_locale
+            if not locale_path.is_file():
+                errors.append(f"Catálogo de idioma obrigatório ausente: {rel_locale}")
+                continue
+            try:
+                catalog = json.loads(locale_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"JSON inválido em {rel_locale}: {exc}")
+                continue
+            extracted: dict[str, str] = {}
+            missing_keys: list[str] = []
+            for inv_id in EXPECTED_INVARIANT_IDS:
+                for suffix in ("title", "description"):
+                    k = f"invariant.{inv_id}.{suffix}"
+                    val = catalog.get(k)
+                    if not isinstance(val, str) or not val.strip():
+                        missing_keys.append(k)
+                    else:
+                        extracted[k] = val
+            if missing_keys:
+                errors.append(
+                    f"Catálogo {rel_locale} sem cobertura completa dos 18 invariantes "
+                    f"(ausentes: {', '.join(missing_keys[:6])})"
+                )
+            else:
+                actual_locale_sha = canonical_json_sha256(extracted)
+                if actual_locale_sha != cm.get(hash_key):
+                    errors.append(
+                        f"Deriva detectada em {rel_locale} (invariantes): "
+                        f"esperado {cm.get(hash_key)}, obtido {actual_locale_sha}"
+                    )
+
+        arch_path = repo_root / "docs/ARCHITECTURE.md"
+        if not arch_path.is_file():
+            errors.append("Especificação canônica ausente: docs/ARCHITECTURE.md")
+        else:
+            arch_text = arch_path.read_text(encoding="utf-8")
+            start_idx = arch_text.find(ARCH_SECTION_START)
+            end_idx = arch_text.find(ARCH_SECTION_END_MARKER, start_idx) if start_idx != -1 else -1
+            if start_idx == -1 or end_idx == -1:
+                errors.append("Seção 4 de invariantes constitucionais não encontrada em docs/ARCHITECTURE.md")
+            else:
+                section = arch_text[start_idx:end_idx]
+                missing_ids = [inv_id for inv_id in EXPECTED_INVARIANT_IDS if f"**{inv_id} (" not in section]
+                if missing_ids:
+                    errors.append(
+                        f"docs/ARCHITECTURE.md sem cobertura de 100% dos 18 invariantes: ausentes {', '.join(missing_ids)}"
+                    )
+                actual_arch_sha = hashlib.sha256(section.encode("utf-8")).hexdigest()
+                if actual_arch_sha != cm.get("architecture_spec_sha256"):
+                    errors.append(
+                        f"Deriva detectada em docs/ARCHITECTURE.md (seção 4): "
+                        f"esperado {cm.get('architecture_spec_sha256')}, obtido {actual_arch_sha}"
+                    )
+
+    # 4. Validação dos pinos Cargo de arkhe-core.
+    allowed_revs = {min_core_rev}
+    extra_allowed = cm.get("allowed_arkhe_core_revs")
+    if isinstance(extra_allowed, list):
+        allowed_revs.update(str(r) for r in extra_allowed)
+
+    if parsed_manifests is None:
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root)
+
+    for _crate_name, rel_dir, manifest in parsed_manifests:
+        rel_path = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
+        dep_tables = [
+            manifest.get("workspace", {}).get("dependencies", {}),
+            manifest.get("dependencies", {}),
+            manifest.get("dev-dependencies", {}),
+            manifest.get("build-dependencies", {}),
+        ]
+        for deps in dep_tables:
+            if not isinstance(deps, dict):
+                continue
+            core_dep = deps.get("arkhe-core")
+            if not isinstance(core_dep, dict):
+                continue
+            git_url = core_dep.get("git", "")
+            if "arkhe-chain" not in str(git_url):
+                continue
+            rev = core_dep.get("rev")
+            if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+                errors.append(
+                    f"{rel_path}: dependência arkhe-core deve fixar 'rev' Git completo de 40 hex (obtido: {rev!r})"
+                )
+            elif repo_name == QUADRATIC_AGI_REPO and rev not in allowed_revs:
+                errors.append(
+                    f"{rel_path}: pino obsoleto ou divergente de arkhe-core (rev={rev}); "
+                    f"esperado mínimo/canônico {min_core_rev}"
+                )
+
+    return errors
+
+
+def validate_repository(
+    repo_root: Path,
+    repo_name: str,
+    registry_path: Path,
+    manifest_override: Path | None = None,
+) -> list[str]:
+    """Executa a validação fail-closed do registro arquitetural para um repositório."""
     errors: list[str] = []
     registry = load_registry(registry_path)
     reserved: dict[str, dict] = registry["reserved_crates"]
+    domain_crates: dict[str, dict] = registry.get("domain_crates", {})
+    deprecated: dict[str, dict] = registry.get("deprecated_duplicates", {})
+
+    canonical_source = registry.get("registry", {}).get("canonical_source", CANONICAL_REGISTRY_REPO)
+    if repo_name != canonical_source:
+        local_reg = repo_root / "architecture-registry.toml"
+        if local_reg.exists() and local_reg.resolve() != registry_path.resolve():
+            errors.append(
+                f"Cópia local editável proibida de architecture-registry.toml em {repo_name}; "
+                f"fonte canônica única: {canonical_source}"
+            )
+        local_script = repo_root / "scripts/check_architecture_registry.py"
+        if local_script.exists():
+            errors.append(
+                f"Cópia local editável proibida de scripts/check_architecture_registry.py em {repo_name}; "
+                f"fonte canônica única: {canonical_source}"
+            )
+
     os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
     os_is_submodule = bool(
         os_repo
@@ -151,9 +451,14 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
         and is_canonical_git_submodule(repo_root, "os", os_repo)
     )
     skip_top_dirs = {"os"} if os_is_submodule else set()
-    manifests = scan_cargo_manifests(repo_root, skip_top_dirs=skip_top_dirs)
 
-    seen_canonical: set[str] = set()
+    parsed_manifests, parse_errors = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top_dirs)
+    errors.extend(parse_errors)
+
+    manifests = [(crate_name, rel_dir) for crate_name, rel_dir, _ in parsed_manifests if crate_name]
+
+    # 1. Validar todos os [reserved_crates].
+    seen_reserved: set[str] = set()
     for crate_name, rel_dir in manifests:
         if crate_name not in reserved:
             continue
@@ -171,33 +476,85 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
                 f"encontrado em {rel_dir}/Cargo.toml, esperado em {canonical_path}/Cargo.toml"
             )
         else:
-            seen_canonical.add(crate_name)
+            seen_reserved.add(crate_name)
 
     for crate_name, spec in reserved.items():
-        if spec["owner_repo"] == repo_name and crate_name not in seen_canonical:
+        if spec["owner_repo"] == repo_name and crate_name not in seen_reserved:
             errors.append(
                 f"Crate canônico {crate_name!r} ausente em {repo_name}:{spec['canonical_path']}/Cargo.toml"
             )
 
-    domain_crates: dict[str, dict] = registry.get("domain_crates", {})
+    # 2. Validar todos os [domain_crates] (respeitando transições explícitas em [deprecated_duplicates]).
+    seen_domain: set[str] = set()
     for crate_name, rel_dir in manifests:
-        if crate_name == "arkhe-solana-billing" and crate_name in domain_crates:
-            owner_repo = domain_crates[crate_name]["owner_repo"]
-            canonical_path = domain_crates[crate_name]["canonical_path"]
-            if repo_name != owner_repo:
-                errors.append(
-                    f"Crate Solana canônico {crate_name!r} proibido em {repo_name} "
-                    f"({rel_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
-                )
-        if crate_name in domain_crates and domain_crates[crate_name].get("owner_repo") == os_repo:
-            owner_repo = domain_crates[crate_name]["owner_repo"]
-            canonical_path = domain_crates[crate_name]["canonical_path"]
-            if repo_name != owner_repo:
-                errors.append(
-                    f"Crate OS canônico (AGPL-3.0-only) {crate_name!r} proibido em {repo_name} "
-                    f"({rel_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
-                )
+        if crate_name not in domain_crates:
+            continue
+        spec = domain_crates[crate_name]
+        owner_repo = spec["owner_repo"]
+        canonical_path = spec["canonical_path"]
+        allowed_legacy = _deprecated_legacy_set(deprecated, crate_name)
+        if repo_name == owner_repo and rel_dir == canonical_path:
+            seen_domain.add(crate_name)
+        elif (repo_name, rel_dir) in allowed_legacy:
+            continue
+        elif repo_name != owner_repo:
+            license_tag = f" ({spec['license']})" if spec.get("license") else ""
+            errors.append(
+                f"Crate de domínio canônico{license_tag} {crate_name!r} proibido em {repo_name} "
+                f"({rel_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
+            )
+        else:
+            errors.append(
+                f"Crate de domínio {crate_name!r} fora do caminho canônico em {repo_name}: "
+                f"encontrado em {rel_dir}/Cargo.toml, esperado em {canonical_path}/Cargo.toml"
+            )
 
+    for crate_name, spec in domain_crates.items():
+        if spec["owner_repo"] == repo_name and crate_name not in seen_domain:
+            errors.append(
+                f"Crate de domínio canônico {crate_name!r} ausente em {repo_name}:{spec['canonical_path']}/Cargo.toml"
+            )
+
+    # 3. Validar crates controlados por [deprecated_duplicates] (bloquear qualquer nova cópia fora da lista).
+    for crate_name, rel_dir in manifests:
+        if crate_name not in deprecated or crate_name in reserved or crate_name in domain_crates:
+            continue
+        entry = deprecated[crate_name]
+        owner_repo = entry["owner_repo"]
+        canonical_path = entry["canonical_path"]
+        allowed_legacy = _deprecated_legacy_set(deprecated, crate_name)
+        if (repo_name, rel_dir) == (owner_repo, canonical_path):
+            continue
+        if (repo_name, rel_dir) in allowed_legacy:
+            continue
+        errors.append(
+            f"Crate duplicado {crate_name!r} fora da lista transitória [deprecated_duplicates] em {repo_name} "
+            f"({rel_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
+        )
+
+    # 4. Validar duplicatas intra-repositório (permitidas apenas quando declaradas em [deprecated_duplicates]).
+    by_name: dict[str, list[str]] = defaultdict(list)
+    for crate_name, rel_dir in manifests:
+        by_name[crate_name].append(rel_dir)
+
+    for crate_name, dirs in sorted(by_name.items()):
+        if len(dirs) <= 1:
+            continue
+        entry = deprecated.get(crate_name)
+        allowed_legacy = _deprecated_legacy_set(deprecated, crate_name)
+        canonical_pair = (entry["owner_repo"], entry["canonical_path"]) if isinstance(entry, dict) else None
+        unallowed_dirs = [
+            d
+            for d in dirs
+            if (repo_name, d) != canonical_pair and (repo_name, d) not in allowed_legacy
+        ]
+        if unallowed_dirs or canonical_pair is None:
+            joined = ", ".join(f"{d}/Cargo.toml" for d in dirs)
+            errors.append(
+                f"Crate duplicado intra-repositório {crate_name!r} em {repo_name}: {joined}"
+            )
+
+    # 5. Validar fronteiras de espelhos solana/ e os/.
     solana_repo = registry.get("repositories", {}).get("arkhe-solana", {}).get("repo")
     if solana_repo and repo_name != solana_repo and (repo_root / "solana").exists():
         errors.append(
@@ -211,7 +568,18 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
             f"repositório OS canônico único: {os_repo}"
         )
 
-    errors.extend(validate_constitutional_manifest(repo_root, repo_name, registry))
+    # 6. Validar manifesto constitucional, locales/ARCHITECTURE.md e pinos de arkhe-core.
+    errors.extend(
+        validate_constitutional_manifest(
+            repo_root,
+            repo_name,
+            registry,
+            manifest_override=manifest_override,
+            parsed_manifests=parsed_manifests,
+        )
+    )
+
+    # 7. Validar ausência de declarações duplicadas de enums constitucionais canônicos.
     errors.extend(
         validate_canonical_invariant_enums(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
     )
@@ -277,54 +645,73 @@ def validate_canonical_invariant_enums(
     return errors
 
 
-def validate_constitutional_manifest(repo_root: Path, repo_name: str, registry: dict) -> list[str]:
-    """Valida a integridade do manifesto constitucional versionado."""
+def validate_ecosystem(
+    repo_roots: dict[str, Path],
+    registry_path: Path,
+    manifest_override: Path | None = None,
+) -> list[str]:
+    """Valida todos os repositórios do ecossistema em conjunto, incluindo unicidade global de nomes."""
     errors: list[str] = []
-    cm = registry.get("constitutional_manifest")
-    if not isinstance(cm, dict):
-        return ["Seção [constitutional_manifest] ausente em architecture-registry.toml"]
+    registry = load_registry(registry_path)
+    deprecated: dict[str, dict] = registry.get("deprecated_duplicates", {})
+    os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
 
-    for field in ("version", "canonical_repo", "canonical_path", "sha256", "min_arkhe_core_rev"):
-        val = cm.get(field)
-        if not isinstance(val, str) or not val.strip():
-            errors.append(f"Campo obrigatório [constitutional_manifest].{field} ausente ou vazio")
+    global_crates: dict[str, list[tuple[str, str]]] = defaultdict(list)
 
-    expected_sha = cm.get("sha256", "")
-    if isinstance(expected_sha, str) and not SHA256_RE.match(expected_sha):
-        errors.append(f"[constitutional_manifest].sha256 inválido (esperado 64 hex minúsculos): {expected_sha!r}")
+    for repo_name, repo_root in sorted(repo_roots.items()):
+        errors.extend(
+            validate_repository(
+                repo_root,
+                repo_name,
+                registry_path,
+                manifest_override=manifest_override,
+            )
+        )
+        os_is_submodule = bool(
+            os_repo
+            and repo_name != os_repo
+            and is_canonical_git_submodule(repo_root, "os", os_repo)
+        )
+        skip_top_dirs = {"os"} if os_is_submodule else set()
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top_dirs)
+        for crate_name, rel_dir, _ in parsed_manifests:
+            if crate_name:
+                global_crates[crate_name].append((repo_name, rel_dir))
 
-    if repo_name == cm.get("canonical_repo"):
-        manifest_path = repo_root / cm.get("canonical_path", "")
-        if not manifest_path.is_file():
-            errors.append(f"Manifesto constitucional canônico ausente: {manifest_path}")
-        else:
-            raw = manifest_path.read_bytes()
-            actual_sha = hashlib.sha256(raw).hexdigest()
-            if actual_sha != expected_sha:
+    # Verificar unicidade global entre todos os repositórios.
+    for crate_name, locations in sorted(global_crates.items()):
+        if len(locations) <= 1:
+            continue
+        entry = deprecated.get(crate_name)
+        allowed_legacy = _deprecated_legacy_set(deprecated, crate_name)
+        canonical_pair = (entry["owner_repo"], entry["canonical_path"]) if isinstance(entry, dict) else None
+        unallowed = [
+            loc for loc in locations if loc != canonical_pair and loc not in allowed_legacy
+        ]
+        if unallowed or canonical_pair is None:
+            formatted = ", ".join(f"{r}:{p}/Cargo.toml" for r, p in locations)
+            errors.append(
+                f"Colisão global de nome de crate {crate_name!r} fora de [deprecated_duplicates]: {formatted}"
+            )
+
+    # Verificar que todas as entradas canônicas em [deprecated_duplicates] realmente existem.
+    for crate_name, entry in sorted(deprecated.items()):
+        owner_repo = entry["owner_repo"]
+        canonical_path = entry["canonical_path"]
+        if owner_repo in repo_roots:
+            expected_manifest = repo_roots[owner_repo] / canonical_path / "Cargo.toml"
+            if not expected_manifest.is_file():
                 errors.append(
-                    f"Divergência de hash SHA-256 no manifesto constitucional ({cm.get('canonical_path')}): "
-                    f"esperado {expected_sha}, obtido {actual_sha}"
+                    f"Caminho canônico inexistente em [deprecated_duplicates.{crate_name}]: "
+                    f"{owner_repo}:{canonical_path}/Cargo.toml"
                 )
-            try:
-                parsed = json.loads(raw.decode("utf-8"))
-                invariants = parsed.get("invariants", [])
-                if not isinstance(invariants, list) or len(invariants) != 18:
-                    errors.append(
-                        f"Manifesto constitucional deve conter exatamente 18 invariantes (obtido: {len(invariants) if isinstance(invariants, list) else 'inválido'})"
-                    )
-                if parsed.get("manifest_version") != cm.get("version"):
-                    errors.append(
-                        f"Versão do manifesto constitucional divergente: registro={cm.get('version')!r}, arquivo={parsed.get('manifest_version')!r}"
-                    )
-            except Exception as exc:
-                errors.append(f"Manifesto constitucional JSON inválido: {exc}")
 
     return errors
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Valida que crates reservados existem apenas em seu repositório e caminho canônico."
+        description="Valida o registro arquitetural canônico, manifestos Cargo.toml e manifesto constitucional."
     )
     parser.add_argument(
         "--repo-root",
@@ -341,25 +728,57 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Caminho para architecture-registry.toml (padrão: <repo-root>/architecture-registry.toml).",
     )
+    parser.add_argument(
+        "--constitutional-manifest",
+        default=None,
+        help="Caminho opcional para arkhe-chain/formal/constitutional_invariants.json para validação cruzada direta.",
+    )
+    parser.add_argument(
+        "--ecosystem-dir",
+        default=None,
+        help="Diretório pai contendo os clones dos cinco repositórios Arkhe para validação global.",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(args.repo_root).resolve()
     repo_name = args.repo or detect_repo_name(repo_root)
     registry_path = Path(args.registry).resolve() if args.registry else repo_root / "architecture-registry.toml"
+    manifest_override = Path(args.constitutional_manifest).resolve() if args.constitutional_manifest else None
 
     try:
-        errors = validate_repository(repo_root, repo_name, registry_path)
+        if args.ecosystem_dir:
+            eco_dir = Path(args.ecosystem_dir).resolve()
+            registry = load_registry(registry_path)
+            repo_roots: dict[str, Path] = {}
+            for short_name, meta in registry.get("repositories", {}).items():
+                full_repo = meta["repo"]
+                candidate = eco_dir / short_name
+                if not candidate.is_dir():
+                    raise FileNotFoundError(
+                        f"Repositório do ecossistema ausente em {candidate} ({full_repo})"
+                    )
+                repo_roots[full_repo] = candidate
+            errors = validate_ecosystem(repo_roots, registry_path, manifest_override=manifest_override)
+            target_label = f"ecossistema Arkhe ({len(repo_roots)} repositórios)"
+        else:
+            errors = validate_repository(
+                repo_root,
+                repo_name,
+                registry_path,
+                manifest_override=manifest_override,
+            )
+            target_label = repo_name
     except Exception as exc:
         print(f"ERRO ao carregar registro arquitetural: {exc}", file=sys.stderr)
         return 1
 
     if errors:
-        print(f"FALHA no registro arquitetural canônico ({repo_name}):", file=sys.stderr)
+        print(f"FALHA no registro arquitetural canônico ({target_label}):", file=sys.stderr)
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print(f"OK: registro arquitetural canônico validado para {repo_name} (0 duplicatas reservadas).")
+    print(f"OK: registro arquitetural canônico validado para {target_label} (modo fail-closed).")
     return 0
 
 

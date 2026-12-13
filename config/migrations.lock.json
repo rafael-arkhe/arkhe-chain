@@ -117,7 +117,8 @@
         "api_keys",
         "billing_usage_rollups",
         "billing_quota_alerts",
-        "billing_quota_alert_deliveries"
+        "billing_quota_alert_deliveries",
+        "billing_meter_sync_leases"
       ],
       "append_only_roles": [],
       "migrations": {
@@ -125,7 +126,8 @@
         "20261201000002_billing_meter_sync_trigger.sql": "897ab94f1a1b7966f20d8828b7ee6ed4055b9c9c86eb6a8c58f65ce43c7b3cf5",
         "20261201000003_api_keys_rls.sql": "db9fcb9e48bb4fa494c850cc401a45c6b95d723be0851950af70019871e38059",
         "20261201000004_meter_sync_discovery.sql": "fbe49c87d61c63ad249d2b8c0348edce0f6b4ba321f17aad227fba880709dc3b",
-        "20261201000005_billing_usage_rollups_and_quota_alerts.sql": "6cc114937b2021e30de19d3d2555d74f084b71fffd624cc2f96124434db4ff2d"
+        "20261201000005_billing_usage_rollups_and_quota_alerts.sql": "6cc114937b2021e30de19d3d2555d74f084b71fffd624cc2f96124434db4ff2d",
+        "20261201000006_billing_meter_sync_leases.sql": "a20c1c9d0155417eca43cdbc286f89e8989f88cc96a1a8dfd271a18a6f807c74"
       }
     },
     "arkhe-custody": {

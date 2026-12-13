@@ -48,6 +48,7 @@ BEGIN
             (5::BIGINT, 'api keys rls'::TEXT, 20261201000003::BIGINT),
             (3::BIGINT, 'meter sync discovery'::TEXT, 20261201000004::BIGINT),
             (4::BIGINT, 'billing usage rollups and quota alerts'::TEXT, 20261201000005::BIGINT),
+            (6::BIGINT, 'billing meter sync leases'::TEXT, 20261201000006::BIGINT),
 
             -- Suíte: arkhe-custody (apps/arkhe-custody/migrations)
             (1::BIGINT, 'custody records'::TEXT, 20261201000001::BIGINT)

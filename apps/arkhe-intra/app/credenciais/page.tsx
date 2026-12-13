@@ -3,6 +3,7 @@ import { AccountManagement } from '@/components/account-management';
 import { ApiKeysTab } from '@/components/api-keys-tab';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { ArkheTabList, ArkheTabPanel } from '@arkhe/design-system';
 import { CheckCircle2, Clock3, Copy, Download, Eye, EyeOff, Fingerprint, KeyRound, Mail, ShieldCheck, UserPlus, XCircle } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
@@ -67,6 +68,6 @@ export default function Credentials() {
         {overview.data?.requests.some(row => row.status !== 'pending') ? <details className="panel credential-history"><summary>Ver decisões anteriores</summary><div className="table-wrap"><table><thead><tr><th>Identidade</th><th>Papel</th><th>Decisão</th><th>Data</th></tr></thead><tbody>{overview.data.requests.filter(row => row.status !== 'pending').map(row => <tr key={row.id}><td>{row.name}<small className="credential-table-email">{row.email}</small></td><td>{row.role === 'author' ? 'Autoria' : 'Revisão'}</td><td><span className={'credential-status ' + (row.status === 'approved' ? 'active' : 'rejected')}>{row.status === 'approved' ? 'Ativada' : 'Rejeitada'}</span></td><td>{row.reviewedAt ? new Date(row.reviewedAt).toLocaleString('pt-BR') : '—'}</td></tr>)}</tbody></table></div></details> : null}
       </section>
     </> : <section className="panel credential-help"><ShieldCheck size={28} /><h2>Seu papel acompanha sua identidade.</h2><p>Sua senha abre a sessão. Sua chave Ed25519 assina as transições permitidas pelo seu papel. Novos convites e ativações são responsabilidade da governança.</p><Notice>A chave privada não pode ser recuperada pelo Arkhe. Mantenha uma cópia segura e não compartilhe o arquivo com outras pessoas.</Notice></section>}
-    </div>}
+    </ArkheTabPanel>}
   </>;
 }
