@@ -65,6 +65,50 @@
           "internalType": "bytes",
           "name": "prompt",
           "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeMessageHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "nonce",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bytes",
+          "name": "prompt",
+          "type": "bytes"
         }
       ],
       "name": "computeMessageHash",
@@ -161,6 +205,188 @@
           "internalType": "bytes",
           "name": "prompt",
           "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
+        }
+      ],
+      "name": "executeAction",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "reasonCode",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "receiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "chatSeed",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "replyHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "reply",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct ActionGate.GateResult",
+          "name": "result",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "nonce",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bytes",
+          "name": "prompt",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "executeAction",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "reasonCode",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "receiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "chatSeed",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "replyHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "reply",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct ActionGate.GateResult",
+          "name": "result",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "nonce",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bytes",
+          "name": "prompt",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillHash",
+          "type": "bytes32"
         },
         {
           "internalType": "bytes",
@@ -344,6 +570,19 @@
     },
     {
       "inputs": [],
+      "name": "governance",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "heartbeatEnforced",
       "outputs": [
         {
@@ -506,6 +745,19 @@
     },
     {
       "inputs": [],
+      "name": "policyRegistry",
+      "outputs": [
+        {
+          "internalType": "contract AegisPolicyRegistry",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "receiptAnchor",
       "outputs": [
         {
@@ -542,6 +794,19 @@
     },
     {
       "inputs": [],
+      "name": "resolvePolicyRegistry",
+      "outputs": [
+        {
+          "internalType": "contract AegisPolicyRegistry",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "rip7212Enabled",
       "outputs": [
         {
@@ -564,6 +829,19 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "newGovernance",
+          "type": "address"
+        }
+      ],
+      "name": "setGovernance",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -619,6 +897,19 @@
         }
       ],
       "name": "setPinnedSkillRegistry",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "contract AegisPolicyRegistry",
+          "name": "policyRegistry_",
+          "type": "address"
+        }
+      ],
+      "name": "setPolicyRegistry",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -776,6 +1067,25 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousGovernance",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newGovernance",
+          "type": "address"
+        }
+      ],
+      "name": "GovernanceUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": false,
           "internalType": "bool",
           "name": "enforced",
@@ -877,6 +1187,25 @@
         }
       ],
       "name": "PinnedSkillRegistryUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousRegistry",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newRegistry",
+          "type": "address"
+        }
+      ],
+      "name": "PolicyRegistryUpdated",
       "type": "event"
     },
     {
@@ -1058,7 +1387,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "d04d41e58869d9a50a0a02199ca1ef186eb7db1ac05a9dd2c160d872f9bcac37",
+  "abi_sha256": "2d49886e0e608aa069ef3f497d83c034a2a1ccf6f3e56913f28194d44a0d449a",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

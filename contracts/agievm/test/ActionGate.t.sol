@@ -4,12 +4,20 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {ActionGate} from "../src/ActionGate.sol";
+import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SafetyPlaneStub} from "../src/SafetyPlaneStub.sol";
+
+contract RevertingAegisPolicyRegistry {
+    function verifySkill(bytes32, bytes32) external pure returns (bool, bytes32) {
+        revert("AEGIS_POLICY_REGISTRY_UNAVAILABLE");
+    }
+}
 
 contract ActionGateTest is Test {
     uint256 private constant SECP256K1_N =
@@ -548,6 +556,209 @@ contract ActionGateTest is Test {
         assertEq(logs[0].topics[1], res.receiptHash);
         assertEq(logs[0].topics[2], proposalHash);
         assertEq(logs[0].topics[3], MODEL_ID);
+    }
+
+    function _signSkillAction(
+        ActionGate targetGate,
+        uint256 pk,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes memory prompt,
+        bytes32 skillId,
+        bytes32 skillHash
+    ) internal view returns (bytes memory sig, bytes32 digest) {
+        digest = targetGate.computeMessageHash(
+            proposalHash, modelId, nonce, prompt, skillId, skillHash
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        sig = abi.encodePacked(r, s, v);
+    }
+
+    /// 6. ActionGate resolve AegisPolicyRegistry via SafetyPlane e rejeita skill não pinado, hash divergente e revogado sem chamar chat() nem consumir nonce.
+    function test_aegis_skill_verification_via_safety_plane_enforces_distinct_reason_codes() public {
+        vm.warp(1_700_000_000);
+
+        address governance = address(0x607E);
+        address relayer = address(0xAE1A);
+        bytes32 skillId = keccak256("juno-1:5145:skill.swap.v1");
+        bytes32 skillHash = sha256("juno-skill-manifest-v1");
+        bytes32 tamperedHash = sha256("juno-skill-manifest-tampered");
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        policyReg.setGovernance(governance);
+        vm.prank(governance);
+        policyReg.setRelayer(relayer);
+
+        uint256 policyVersion = policyReg.registerPolicy(
+            POLICY_ID,
+            MODEL_ID,
+            AegisPolicyRegistry.RiskLevel.MEDIUM,
+            keccak256("scope:skill:governed"),
+            uint64(block.timestamp + 7 days),
+            keccak256("policy-doc-skill-v1")
+        );
+
+        SafetyPlane prodSafetyPlane = new SafetyPlane(policyReg);
+        prodSafetyPlane.setActivePolicy(POLICY_ID, policyVersion);
+        prodSafetyPlane.setModelAllowed(MODEL_ID, true);
+
+        ActionGate skillGate =
+            new ActionGate(prodSafetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        prodSafetyPlane.setAuthorizedGate(address(skillGate));
+
+        assertEq(address(skillGate.resolvePolicyRegistry()), address(policyReg));
+
+        // Apenas os 2 caminhos aprovados (C e D antes de 48h) devem invocar IChatModel.chat().
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 2);
+
+        // A. Skill não pinado -> REJECTED_UNPINNED_SKILL, sem chat() e sem atualizar lastNonce.
+        (bytes memory sigUnpinned,) = _signSkillAction(
+            skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash
+        );
+        ActionGate.GateResult memory resUnpinned = skillGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            skillId,
+            skillHash,
+            sigUnpinned,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resUnpinned.approved);
+        assertEq(resUnpinned.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(skillGate.lastNonce(signerKey), 0);
+
+        // Governance pina o skill.
+        vm.prank(governance);
+        policyReg.pinSkill(skillId, skillHash);
+
+        // B. Hash divergente -> REJECTED_SKILL_HASH_MISMATCH, sem chat() e sem atualizar lastNonce.
+        (bytes memory sigMismatch,) = _signSkillAction(
+            skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, tamperedHash
+        );
+        ActionGate.GateResult memory resMismatch = skillGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            skillId,
+            tamperedHash,
+            sigMismatch,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resMismatch.approved);
+        assertEq(resMismatch.reasonCode, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+        assertEq(skillGate.lastNonce(signerKey), 0);
+
+        // C. Skill pinado e íntegro -> APPROVED, atualiza lastNonce e chama chat().
+        ActionGate.GateResult memory resOk = skillGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            skillId,
+            skillHash,
+            sigUnpinned,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(skillGate.lastNonce(signerKey), 1);
+
+        // D. Revogação emergencial (48h timelock): ainda ativo em 48h - 1, rejeitado em 48h.
+        uint256 t0 = block.timestamp;
+        vm.prank(relayer);
+        policyReg.emergencyRevokeSkill(skillId, keccak256("cve-2026-skill"));
+
+        vm.warp(t0 + 48 hours - 1);
+        (bytes memory sigBeforeCutoff,) = _signSkillAction(
+            skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 2, PROMPT, skillId, skillHash
+        );
+        ActionGate.GateResult memory resBeforeCutoff = skillGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            2,
+            PROMPT,
+            skillId,
+            skillHash,
+            sigBeforeCutoff,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(resBeforeCutoff.approved);
+        assertEq(skillGate.lastNonce(signerKey), 2);
+
+        vm.warp(t0 + 48 hours);
+        (bytes memory sigRevoked,) = _signSkillAction(
+            skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 3, PROMPT, skillId, skillHash
+        );
+        ActionGate.GateResult memory resRevoked = skillGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            3,
+            PROMPT,
+            skillId,
+            skillHash,
+            sigRevoked,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resRevoked.approved);
+        assertEq(resRevoked.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
+        assertEq(skillGate.lastNonce(signerKey), 2);
+    }
+
+    /// 7. ActionGate falha em modo fail-closed quando AegisPolicyRegistry está ausente ou reverte.
+    function test_aegis_skill_verification_fails_closed_when_registry_missing_or_reverting() public {
+        bytes32 skillId = keccak256("juno-1:5145:skill.failclosed.v1");
+        bytes32 skillHash = sha256("fail-closed-v1");
+        bytes memory pubkey = abi.encodePacked(signer);
+
+        // Nenhum dos caminhos fail-closed deve invocar IChatModel.chat().
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        // `gate` usa SafetyPlaneStub sem policyRegistry configurado -> fail-closed.
+        (bytes memory sig,) = _signSkillAction(
+            gate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash
+        );
+        ActionGate.GateResult memory resMissing = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            skillId,
+            skillHash,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resMissing.approved);
+        assertEq(resMissing.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+
+        // Vinculando contrato que reverte em verifySkill -> fail-closed.
+        RevertingAegisPolicyRegistry revertingReg = new RevertingAegisPolicyRegistry();
+        gate.setPolicyRegistry(AegisPolicyRegistry(address(revertingReg)));
+
+        ActionGate.GateResult memory resReverting = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            skillId,
+            skillHash,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resReverting.approved);
+        assertEq(resReverting.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
     }
 
     // -------------------------------------------------------------------------
