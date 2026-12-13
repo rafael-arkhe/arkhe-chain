@@ -1,9 +1,11 @@
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
-import {App} from './app';
+import {App, MAX_LOCAL_AUDIO_BYTES} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {generateMusicalWav} from './services/audio-synth';
+import {embedC2paManifestInWav} from './services/c2pa-wasm-parser';
 import {sha256Sync} from './services/crypto-utils';
-import {PreflightCheck, PreflightVerificationReport} from './models/arkhe.types';
+import {C2PAManifestDetail, PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
 
 const flushMicrotasks = () => new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -513,5 +515,177 @@ describe('App (Arkhe Preflight Studio)', () => {
     fixture.detectChanges();
     expect(app.activeGroup()).toBe('verification');
     expect(document.activeElement).toBe(tabs[0]);
+  });
+
+  it('auto-routes dropped JSON ledger and C2PA-signed audio pair on landing Cockpit and drives real I10vA/I10vB/I10c PASS', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const manifestA: C2PAManifestDetail = {
+      claimGenerator: 'Arkhe Local Test Signer',
+      title: 'Signed Local Track A',
+      format: 'audio/wav',
+      hardBindingSha256: '0'.repeat(64),
+      certificate: {
+        subject: 'CN=Arkhe Studio A',
+        issuer: 'CN=DigiCert Global Root CA',
+        serialNumber: 'AA:11:22',
+        validFrom: '2026-01-01T00:00:00Z',
+        validTo: '2028-12-31T00:00:00Z',
+        fingerprintSha256: '11'.repeat(32),
+        status: 'trusted',
+      },
+      assertions: [{label: 'c2pa.actions', data: {actions: [{action: 'c2pa.created'}]}}],
+    };
+    const manifestB: C2PAManifestDetail = {
+      ...manifestA,
+      title: 'Signed Local Track B',
+      certificate: {...manifestA.certificate, subject: 'CN=Arkhe Studio B', serialNumber: 'BB:33:44'},
+    };
+
+    const signedA = embedC2paManifestInWav(generateMusicalWav('vivaldi'), manifestA);
+    const signedB = embedC2paManifestInWav(generateMusicalWav('richter'), manifestB);
+    const shaA = sha256Sync(signedA);
+    const shaB = sha256Sync(signedB);
+
+    const customLedger = JSON.parse(JSON.stringify(app.currentLedger()));
+    customLedger.target_a.sha256 = shaA;
+    customLedger.target_b.sha256 = shaB;
+
+    const ledgerJson = JSON.stringify(customLedger);
+    const ledgerFile = {
+      name: 'custom_bundle_ledger.json',
+      type: 'application/json',
+      size: ledgerJson.length,
+      text: async () => ledgerJson,
+      arrayBuffer: async () => new TextEncoder().encode(ledgerJson).buffer,
+    } as unknown as File;
+    // Deliberately drop B before A to verify SHA-256 auto-routing assigns each to its matching target
+    const fileB = {
+      name: 'track_b_signed.wav',
+      type: 'audio/wav',
+      size: signedB.byteLength,
+      arrayBuffer: async () => signedB.buffer.slice(signedB.byteOffset, signedB.byteOffset + signedB.byteLength),
+    } as unknown as File;
+    const fileA = {
+      name: 'track_a_signed.wav',
+      type: 'audio/wav',
+      size: signedA.byteLength,
+      arrayBuffer: async () => signedA.buffer.slice(signedA.byteOffset, signedA.byteOffset + signedA.byteLength),
+    } as unknown as File;
+
+    await app.handleIntakeFiles([fileB, ledgerFile, fileA]);
+    fixture.detectChanges();
+
+    expect(app.activeTab()).toBe('cockpit');
+    expect(app.ledgerFileName()).toBe('custom_bundle_ledger.json');
+    expect(app.audioAName()).toBe('track_a_signed.wav');
+    expect(app.audioBName()).toBe('track_b_signed.wav');
+    expect(app.audioAComputedSha()).toBe(shaA);
+    expect(app.audioBComputedSha()).toBe(shaB);
+    expect(app.c2paAVerified().integrity).toBe('valid');
+    expect(app.c2paBVerified().integrity).toBe('valid');
+    expect(app.c2paAManifestDetail()?.claimGenerator).toBe('Arkhe Local Test Signer');
+
+    const report = app.verificationReport()!;
+    expect(report.checks.find(c => c.id === 'I1a')?.result).toBe('PASS');
+    expect(report.checks.find(c => c.id === 'I1b')?.result).toBe('PASS');
+    expect(report.checks.find(c => c.id === 'I10vA')?.result).toBe('PASS');
+    expect(report.checks.find(c => c.id === 'I10vB')?.result).toBe('PASS');
+    expect(report.checks.find(c => c.id === 'I10c')?.result).toBe('PASS');
+  });
+
+  it('reports missing C2PA manifest for unsigned local audio and locks manual C2PA toggles', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const unsignedWav = generateMusicalWav('vivaldi');
+    const unsignedFile = {
+      name: 'unsigned_recording.wav',
+      type: 'audio/wav',
+      size: unsignedWav.byteLength,
+      arrayBuffer: async () => unsignedWav.buffer.slice(unsignedWav.byteOffset, unsignedWav.byteOffset + unsignedWav.byteLength),
+    } as unknown as File;
+
+    await app.handleIntakeFiles([unsignedFile], 'A');
+    await vi.waitFor(() => {
+      expect(app.audioASource()).toBe('local');
+      expect(app.c2paAVerified().integrity).toBe('missing');
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    expect(app.c2paAVerified().trust).toBe('missing');
+    expect(app.c2paAManifestDetail()).toBeNull();
+    expect(app.verificationReport()?.checks.find(c => c.id === 'I10vA')?.result).toBe('FAIL');
+    expect(app.intakeMessages().some(m => m.severity === 'warning' && m.title.includes('Manifesto C2PA ausente'))).toBe(true);
+
+    // Manual toggles must not mutate locally parsed C2PA status
+    app.toggleC2paIntegrity('A');
+    app.toggleC2paTrust('A');
+    expect(app.c2paAVerified().integrity).toBe('missing');
+    expect(app.c2paAVerified().trust).toBe('missing');
+  });
+
+  it('shows inline validation errors and preserves previous valid ledger on duplicate-key JSON, malformed JSON, unsupported type, and oversized file', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const previousLedger = app.currentLedger();
+
+    // 1. Duplicate JSON keys (P0-4)
+    const dupJson = '{"schema_version":"1.1","trust_policy":"signer_trusted","trust_policy":"integrity_only"}';
+    const dupFile = {
+      name: 'duplicate_keys.json',
+      type: 'application/json',
+      size: dupJson.length,
+      text: async () => dupJson,
+    } as unknown as File;
+
+    await app.handleIntakeFiles([dupFile]);
+    fixture.detectChanges();
+    expect(app.currentLedger()).toBe(previousLedger);
+    expect(app.intakeMessages().some(m => m.severity === 'error' && m.detail.includes('duplicate JSON key'))).toBe(true);
+
+    // 2. Malformed JSON
+    const badJsonFile = {
+      name: 'broken.json',
+      type: 'application/json',
+      size: 12,
+      text: async () => '{broken json',
+    } as unknown as File;
+    await app.handleIntakeFiles([badJsonFile]);
+    expect(app.currentLedger()).toBe(previousLedger);
+    expect(app.intakeMessages().some(m => m.severity === 'error' && m.title.includes('broken.json'))).toBe(true);
+
+    // 3. Unsupported file type & oversized file
+    const unsupportedFile = {
+      name: 'notes.txt',
+      type: 'text/plain',
+      size: 100,
+    } as unknown as File;
+    const oversizedAudio = {
+      name: 'huge_master.wav',
+      type: 'audio/wav',
+      size: MAX_LOCAL_AUDIO_BYTES + 1,
+    } as unknown as File;
+
+    await app.handleIntakeFiles([unsupportedFile, oversizedAudio]);
+    fixture.detectChanges();
+    expect(app.currentLedger()).toBe(previousLedger);
+    expect(app.intakeMessages().some(m => m.title.includes('não suportado'))).toBe(true);
+    expect(app.intakeMessages().some(m => m.title.includes('limite de memória'))).toBe(true);
   });
 });

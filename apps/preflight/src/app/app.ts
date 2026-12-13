@@ -8,13 +8,15 @@ import {
 } from '@arkhe/preflight-a11y';
 import {
   ArkheLedger,
+  C2PAManifestDetail,
   GoldenVectorResult,
   PreflightCheck,
   PreflightVerificationReport,
   TrustPolicy,
   VerificationMode
 } from './models/arkhe.types';
-import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {ArkheVerifierService, RegisteredAudioResult} from './services/arkhe-verifier.service';
+import {C2PAVerifiedStatus} from './services/preflight-verifier-core';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
@@ -54,6 +56,29 @@ export interface MmrEdgeVisual {
   x2: number;
   y2: number;
 }
+
+export interface IntakeMessage {
+  id: string;
+  severity: 'error' | 'warning' | 'info';
+  title: string;
+  detail: string;
+}
+
+export const MAX_LOCAL_AUDIO_BYTES = 100 * 1024 * 1024; // 100 MB safe browser memory threshold
+export const MAX_LOCAL_JSON_BYTES = 10 * 1024 * 1024;   // 10 MB safe JSON ledger threshold
+
+const AUDIO_FILE_EXTENSIONS = new Set([
+  '.wav',
+  '.mp3',
+  '.flac',
+  '.ogg',
+  '.m4a',
+  '.aac',
+  '.opus',
+  '.webm',
+  '.aiff',
+  '.aif',
+]);
 
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -116,6 +141,8 @@ export class App {
   readonly currentLedger = signal<ArkheLedger>(this.scenarios()[0].ledger);
   readonly rawJsonString = signal<string>(JSON.stringify(this.scenarios()[0].ledger, null, 2));
   readonly jsonError = signal<string | null>(null);
+  readonly ledgerFileName = signal<string>(`arkhe_ledger_${PREFLIGHT_VERSION.versionTag.replace('.', '')}.json`);
+  readonly ledgerSource = signal<'demo' | 'local'>('demo');
 
   // Audio payloads
   readonly audioAName = signal<string>(this.scenarios()[0].audioAName);
@@ -124,6 +151,14 @@ export class App {
   readonly audioBBytes = signal<Uint8Array | null>(this.scenarios()[0].audioBBytes);
   readonly audioAComputedSha = signal<string>('—');
   readonly audioBComputedSha = signal<string>('—');
+  readonly audioASource = signal<'demo' | 'local'>('demo');
+  readonly audioBSource = signal<'demo' | 'local'>('demo');
+
+  // Landing intake & accessibility state
+  readonly intakeMessages = signal<IntakeMessage[]>([]);
+  readonly liveAnnouncement = signal<string>('');
+  readonly scenariosExpanded = signal<boolean>(false);
+  private intakeMessageSeq = 0;
 
   private audioAId: string | null = null;
   private audioBId: string | null = null;
@@ -147,6 +182,12 @@ export class App {
   );
   readonly c2paBVerified = signal<{integrity: string; signature: string; hard_binding: string; trust: string}>(
     this.scenarios()[0].c2paBVerified
+  );
+  readonly c2paAManifestDetail = signal<C2PAManifestDetail | null>(
+    this.scenarios()[0].c2paAVerified.manifestDetail ?? null
+  );
+  readonly c2paBManifestDetail = signal<C2PAManifestDetail | null>(
+    this.scenarios()[0].c2paBVerified.manifestDetail ?? null
   );
 
   // Verification results
@@ -415,6 +456,38 @@ export class App {
     this.activeTab.set(this.lastTabByGroup[group]);
   }
 
+  onGroupTabChange(tab: string) {
+    if (tab === 'verification' || tab === 'proofs' || tab === 'solana' || tab === 'tools') {
+      this.setGroup(tab);
+    }
+  }
+
+  toggleScenariosExpanded() {
+    this.scenariosExpanded.update(v => !v);
+  }
+
+  dismissIntakeMessage(id: string) {
+    this.intakeMessages.update(list => list.filter(item => item.id !== id));
+  }
+
+  formatShortSha(sha: string): string {
+    if (!sha || sha === '—' || sha.length <= 18) return sha || '—';
+    return `${sha.slice(0, 8)}...${sha.slice(-8)}`;
+  }
+
+  formatC2paBadge(status: C2PAVerifiedStatus): {label: string; tone: 'pass' | 'warn' | 'fail'} {
+    if (status.integrity === 'missing' || status.signature === 'missing') {
+      return {label: 'C2PA Ausente', tone: 'warn'};
+    }
+    if (status.integrity === 'valid' && status.signature === 'valid' && status.hard_binding === 'match') {
+      if (status.trust === 'trusted') {
+        return {label: 'C2PA Válido (Confiável)', tone: 'pass'};
+      }
+      return {label: 'C2PA Válido (Não Confiável)', tone: 'warn'};
+    }
+    return {label: 'C2PA Inválido', tone: 'fail'};
+  }
+
   onGroupTabKeydown(event: KeyboardEvent, currentGroup: NavGroup) {
     const currentIndex = this.navGroups.indexOf(currentGroup);
     if (currentIndex === -1) return;
@@ -560,12 +633,19 @@ export class App {
     this.currentLedger.set(found.ledger);
     this.rawJsonString.set(JSON.stringify(found.ledger, null, 2));
     this.jsonError.set(null);
+    this.ledgerFileName.set(`arkhe_ledger_${found.id}.json`);
+    this.ledgerSource.set('demo');
+    this.audioASource.set('demo');
+    this.audioBSource.set('demo');
+    this.intakeMessages.set([]);
     this.audioABytes.set(found.audioABytes);
     this.audioBBytes.set(found.audioBBytes);
     this.audioAName.set(found.audioAName);
     this.audioBName.set(found.audioBName);
     this.c2paAVerified.set(found.c2paAVerified);
     this.c2paBVerified.set(found.c2paBVerified);
+    this.c2paAManifestDetail.set(found.c2paAVerified.manifestDetail ?? null);
+    this.c2paBManifestDetail.set(found.c2paBVerified.manifestDetail ?? null);
     this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes);
     this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes);
     void this.executeVerification();
@@ -729,21 +809,206 @@ export class App {
   async handleAudioFileUpload(target: 'A' | 'B', event: Event) {
     const input = event.target as HTMLInputElement;
     if (!input.files || input.files.length === 0) return;
-    const file = input.files[0];
-    const arrayBuffer = await file.arrayBuffer();
-    const bytes = new Uint8Array(arrayBuffer);
+    await this.handleIntakeFiles([input.files[0]], target);
+  }
 
-    if (target === 'A') {
-      this.audioABytes.set(bytes);
-      this.audioAName.set(file.name);
-      this.audioARegistration = this.registerAudioBuffer('A', bytes);
-    } else {
-      this.audioBBytes.set(bytes);
-      this.audioBName.set(file.name);
-      this.audioBRegistration = this.registerAudioBuffer('B', bytes);
+  async handleIntakeFiles(files: File[], explicitSlot?: 'A' | 'B' | 'ledger'): Promise<void> {
+    if (!files || files.length === 0) return;
+
+    const messages: IntakeMessage[] = [];
+    const jsonFiles: File[] = [];
+    const audioFiles: File[] = [];
+
+    for (const file of files) {
+      const kind = this.classifyIntakeFile(file);
+      if (kind === 'unsupported') {
+        messages.push(this.createIntakeMessage(
+          'error',
+          'Tipo de arquivo não suportado',
+          `O arquivo "${file.name}" não é um áudio suportado (.wav, .mp3, .flac, .ogg, .m4a) nem um Ledger JSON (.json).`
+        ));
+        continue;
+      }
+
+      if (explicitSlot === 'ledger' && kind !== 'json') {
+        messages.push(this.createIntakeMessage(
+          'error',
+          'Formato incompatível para Ledger JSON',
+          `O arquivo "${file.name}" não é um arquivo .json válido.`
+        ));
+        continue;
+      }
+
+      if ((explicitSlot === 'A' || explicitSlot === 'B') && kind !== 'audio') {
+        messages.push(this.createIntakeMessage(
+          'error',
+          `Formato incompatível para Alvo ${explicitSlot}`,
+          `O arquivo "${file.name}" não é um arquivo de áudio suportado.`
+        ));
+        continue;
+      }
+
+      const maxBytes = kind === 'json' ? MAX_LOCAL_JSON_BYTES : MAX_LOCAL_AUDIO_BYTES;
+      if (typeof file.size === 'number' && file.size > maxBytes) {
+        const limitMb = Math.round(maxBytes / (1024 * 1024));
+        messages.push(this.createIntakeMessage(
+          'error',
+          'Arquivo excede o limite de memória local',
+          `"${file.name}" excede o limite seguro de ${limitMb} MB para processamento offline no navegador.`
+        ));
+        continue;
+      }
+
+      if (kind === 'json') {
+        jsonFiles.push(file);
+      } else {
+        audioFiles.push(file);
+      }
     }
-    void this.executeVerification();
-    this.showToast(`Áudio ${target} importado: ${file.name} (${bytes.length} bytes)`);
+
+    let stateChanged = false;
+    const summaryParts: string[] = [];
+
+    // 1. Process JSON ledger files first so SHA-256 auto-routing matches the newly imported ledger
+    for (const jsonFile of jsonFiles) {
+      const rawText = await this.readFileAsText(jsonFile);
+      const {parsed, error} = this.verifier.parseJsonRejectingDuplicates(rawText);
+      if (error || !parsed) {
+        messages.push(this.createIntakeMessage(
+          'error',
+          `Falha ao importar Ledger JSON (${jsonFile.name})`,
+          error
+            ? `Erro de validação JSON: ${error}. O estado válido anterior foi preservado.`
+            : 'O arquivo JSON não pôde ser interpretado. O estado válido anterior foi preservado.'
+        ));
+        continue;
+      }
+
+      if (!this.isValidArkheLedgerCandidate(parsed)) {
+        messages.push(this.createIntakeMessage(
+          'error',
+          `Estrutura de Ledger Arkhe inválida (${jsonFile.name})`,
+          'O JSON deve conter target_a, target_b, schema_version e trust_policy. O estado válido anterior foi preservado.'
+        ));
+        continue;
+      }
+
+      this.clearJsonVerifyTimer();
+      this.currentLedger.set(parsed);
+      this.rawJsonString.set(JSON.stringify(parsed, null, 2));
+      this.jsonError.set(null);
+      this.ledgerFileName.set(jsonFile.name);
+      this.ledgerSource.set('local');
+      stateChanged = true;
+      summaryParts.push(`Ledger ${jsonFile.name}`);
+    }
+
+    // 2. Process audio files inside the Web Worker (SHA-256 + WASM C2PA parsing)
+    if ((explicitSlot === 'A' || explicitSlot === 'B') && audioFiles.length > 0) {
+      const audioFile = audioFiles[0];
+      try {
+        const arrayBuffer = await audioFile.arrayBuffer();
+        const bytes = new Uint8Array(arrayBuffer);
+        if (explicitSlot === 'A') {
+          this.audioABytes.set(bytes);
+          this.audioAName.set(audioFile.name);
+          this.audioASource.set('local');
+          this.audioARegistration = this.registerAudioBuffer('A', bytes, 'local', audioFile.name);
+        } else {
+          this.audioBBytes.set(bytes);
+          this.audioBName.set(audioFile.name);
+          this.audioBSource.set('local');
+          this.audioBRegistration = this.registerAudioBuffer('B', bytes, 'local', audioFile.name);
+        }
+        stateChanged = true;
+        summaryParts.push(`Alvo ${explicitSlot}: ${audioFile.name}`);
+      } catch (err: unknown) {
+        const detail = err instanceof Error ? err.message : String(err);
+        messages.push(this.createIntakeMessage(
+          'error',
+          `Falha ao processar áudio (${audioFile.name})`,
+          detail
+        ));
+      }
+
+      this.intakeMessages.set(messages);
+      if (stateChanged) {
+        void this.executeVerification();
+        const summary = `Importado localmente: ${summaryParts.join(' · ')}`;
+        this.liveAnnouncement.set(summary);
+        this.showToast(summary);
+      } else if (messages.length > 0) {
+        this.liveAnnouncement.set(messages[0].title);
+      }
+      return;
+    }
+
+    interface PreparedAudio {
+      file: File;
+      bytes: Uint8Array;
+      reg: RegisteredAudioResult;
+    }
+
+    const preparedAudios: PreparedAudio[] = [];
+    for (const audioFile of audioFiles) {
+      try {
+        const arrayBuffer = await audioFile.arrayBuffer();
+        const bytes = new Uint8Array(arrayBuffer);
+        const reg = await this.verifier.registerAudio(bytes);
+        preparedAudios.push({file: audioFile, bytes, reg});
+      } catch (err: unknown) {
+        const detail = err instanceof Error ? err.message : String(err);
+        messages.push(this.createIntakeMessage(
+          'error',
+          `Falha ao processar áudio (${audioFile.name})`,
+          detail
+        ));
+      }
+    }
+
+    const assignedSlots = new Set<'A' | 'B'>();
+    const unmatchedAudios: PreparedAudio[] = [];
+    const ledger = this.currentLedger();
+
+    for (const item of preparedAudios) {
+      if (explicitSlot === 'A' || explicitSlot === 'B') {
+        this.applyRegisteredLocalAudio(explicitSlot, item.file.name, item.bytes, item.reg, messages);
+        assignedSlots.add(explicitSlot);
+        stateChanged = true;
+        summaryParts.push(`Alvo ${explicitSlot}: ${item.file.name}`);
+      } else if (item.reg.sha256 === ledger.target_a?.sha256 && !assignedSlots.has('A')) {
+        this.applyRegisteredLocalAudio('A', item.file.name, item.bytes, item.reg, messages);
+        assignedSlots.add('A');
+        stateChanged = true;
+        summaryParts.push(`Alvo A (SHA-256 match): ${item.file.name}`);
+      } else if (item.reg.sha256 === ledger.target_b?.sha256 && !assignedSlots.has('B')) {
+        this.applyRegisteredLocalAudio('B', item.file.name, item.bytes, item.reg, messages);
+        assignedSlots.add('B');
+        stateChanged = true;
+        summaryParts.push(`Alvo B (SHA-256 match): ${item.file.name}`);
+      } else {
+        unmatchedAudios.push(item);
+      }
+    }
+
+    for (const item of unmatchedAudios) {
+      const slot: 'A' | 'B' = !assignedSlots.has('A') ? 'A' : !assignedSlots.has('B') ? 'B' : 'A';
+      this.applyRegisteredLocalAudio(slot, item.file.name, item.bytes, item.reg, messages);
+      assignedSlots.add(slot);
+      stateChanged = true;
+      summaryParts.push(`Alvo ${slot}: ${item.file.name}`);
+    }
+
+    this.intakeMessages.set(messages);
+
+    if (stateChanged) {
+      await this.executeVerification();
+      const summary = `Importado localmente: ${summaryParts.join(' · ')}`;
+      this.liveAnnouncement.set(summary);
+      this.showToast(summary);
+    } else if (messages.length > 0) {
+      this.liveAnnouncement.set(messages[0].title);
+    }
   }
 
   setAudioToMatchTarget(target: 'A' | 'B') {
@@ -751,10 +1016,18 @@ export class App {
     if (scn) {
       const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
       if (target === 'A') {
+        this.audioASource.set('demo');
+        this.audioAName.set(scn.audioAName);
         this.audioABytes.set(bytes);
+        this.c2paAVerified.set(scn.c2paAVerified);
+        this.c2paAManifestDetail.set(scn.c2paAVerified.manifestDetail ?? null);
         this.audioARegistration = this.registerAudioBuffer('A', bytes);
       } else {
+        this.audioBSource.set('demo');
+        this.audioBName.set(scn.audioBName);
         this.audioBBytes.set(bytes);
+        this.c2paBVerified.set(scn.c2paBVerified);
+        this.c2paBManifestDetail.set(scn.c2paBVerified.manifestDetail ?? null);
         this.audioBRegistration = this.registerAudioBuffer('B', bytes);
       }
       void this.executeVerification();
@@ -781,9 +1054,14 @@ export class App {
     this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
   }
 
-  // --- C2PA State Manipulations ---
+  // --- C2PA State Manipulations (Demo Scenarios Only) ---
 
   toggleC2paIntegrity(target: 'A' | 'B') {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    if (source === 'local') {
+      this.showToast('Alternância manual de C2PA disponível apenas em cenários de demonstração.');
+      return;
+    }
     if (target === 'A') {
       this.c2paAVerified.update(c => ({
         ...c,
@@ -800,6 +1078,11 @@ export class App {
   }
 
   toggleC2paTrust(target: 'A' | 'B') {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    if (source === 'local') {
+      this.showToast('Alternância manual de C2PA disponível apenas em cenários de demonstração.');
+      return;
+    }
     if (target === 'A') {
       this.c2paAVerified.update(c => ({
         ...c,
@@ -1079,10 +1362,126 @@ export class App {
 
   // --- Private Helpers ---
 
-  private registerAudioBuffer(target: 'A' | 'B', bytes: Uint8Array | null): Promise<void> | null {
+  private createIntakeMessage(
+    severity: IntakeMessage['severity'],
+    title: string,
+    detail: string
+  ): IntakeMessage {
+    return {
+      id: `intake-msg-${++this.intakeMessageSeq}`,
+      severity,
+      title,
+      detail,
+    };
+  }
+
+  private classifyIntakeFile(file: File): 'json' | 'audio' | 'unsupported' {
+    const name = (file.name || '').toLowerCase();
+    const type = (file.type || '').toLowerCase();
+
+    if (name.endsWith('.json') || type === 'application/json' || type === 'text/json') {
+      return 'json';
+    }
+    if (type.startsWith('audio/')) {
+      return 'audio';
+    }
+    const dotIdx = name.lastIndexOf('.');
+    if (dotIdx !== -1 && AUDIO_FILE_EXTENSIONS.has(name.slice(dotIdx))) {
+      return 'audio';
+    }
+    return 'unsupported';
+  }
+
+  private async readFileAsText(file: File): Promise<string> {
+    if (typeof file.text === 'function') {
+      return file.text();
+    }
+    const buffer = await file.arrayBuffer();
+    return new TextDecoder('utf-8').decode(new Uint8Array(buffer));
+  }
+
+  private isValidArkheLedgerCandidate(value: unknown): value is ArkheLedger {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return false;
+    }
+    const candidate = value as Record<string, unknown>;
+    return (
+      typeof candidate['schema_version'] === 'string' &&
+      typeof candidate['trust_policy'] === 'string' &&
+      typeof candidate['target_a'] === 'object' &&
+      candidate['target_a'] !== null &&
+      typeof candidate['target_b'] === 'object' &&
+      candidate['target_b'] !== null
+    );
+  }
+
+  private applyRegisteredLocalAudio(
+    target: 'A' | 'B',
+    fileName: string,
+    bytes: Uint8Array,
+    reg: RegisteredAudioResult,
+    messages: IntakeMessage[]
+  ): void {
+    const prevId = target === 'A' ? this.audioAId : this.audioBId;
+    if (prevId && prevId !== reg.audioId) {
+      this.verifier.releaseAudio(prevId);
+    }
+
+    const normalizedStatus = {
+      integrity: reg.c2paStatus.integrity,
+      signature: reg.c2paStatus.signature,
+      hard_binding: reg.c2paStatus.hard_binding,
+      trust: reg.c2paStatus.trust ?? 'missing',
+    };
+
+    if (target === 'A') {
+      this.audioASeq++;
+      this.audioARegistration = null;
+      this.audioAId = reg.audioId;
+      this.audioARegisteredBytes = bytes;
+      this.audioABytes.set(bytes);
+      this.audioAName.set(fileName);
+      this.audioAComputedSha.set(reg.sha256);
+      this.audioASource.set('local');
+      this.c2paAVerified.set(normalizedStatus);
+      this.c2paAManifestDetail.set(reg.c2paManifestDetail);
+    } else {
+      this.audioBSeq++;
+      this.audioBRegistration = null;
+      this.audioBId = reg.audioId;
+      this.audioBRegisteredBytes = bytes;
+      this.audioBBytes.set(bytes);
+      this.audioBName.set(fileName);
+      this.audioBComputedSha.set(reg.sha256);
+      this.audioBSource.set('local');
+      this.c2paBVerified.set(normalizedStatus);
+      this.c2paBManifestDetail.set(reg.c2paManifestDetail);
+    }
+
+    if (reg.c2paError) {
+      messages.push(this.createIntakeMessage(
+        'error',
+        `Erro no Manifesto C2PA de Alvo ${target} (${fileName})`,
+        reg.c2paError
+      ));
+    } else if (!reg.hasC2paManifest) {
+      messages.push(this.createIntakeMessage(
+        'warning',
+        `Manifesto C2PA ausente em Alvo ${target} (${fileName})`,
+        `Nenhum superbox JUMBF C2PA 2.4 foi encontrado neste áudio. Os cheques I10v${target} e I10c refletem status ausente.`
+      ));
+    }
+  }
+
+  private registerAudioBuffer(
+    target: 'A' | 'B',
+    bytes: Uint8Array | null,
+    source: 'demo' | 'local' = 'demo',
+    fileName?: string
+  ): Promise<void> | null {
     const existingId = target === 'A' ? this.audioAId : this.audioBId;
     const existingBytes = target === 'A' ? this.audioARegisteredBytes : this.audioBRegisteredBytes;
-    if (bytes && existingId && existingBytes === bytes) {
+    if (bytes && existingId && existingBytes === bytes && source === 'demo') {
       return null;
     }
 
@@ -1121,6 +1520,42 @@ export class App {
         this.audioBId = result.audioId;
         this.audioBRegisteredBytes = bytes;
         this.audioBComputedSha.set(result.sha256);
+      }
+
+      if (source === 'local') {
+        const normalizedStatus = {
+          integrity: result.c2paStatus.integrity,
+          signature: result.c2paStatus.signature,
+          hard_binding: result.c2paStatus.hard_binding,
+          trust: result.c2paStatus.trust ?? 'missing',
+        };
+        if (target === 'A') {
+          this.c2paAVerified.set(normalizedStatus);
+          this.c2paAManifestDetail.set(result.c2paManifestDetail);
+        } else {
+          this.c2paBVerified.set(normalizedStatus);
+          this.c2paBManifestDetail.set(result.c2paManifestDetail);
+        }
+        const labelName = fileName || (target === 'A' ? this.audioAName() : this.audioBName());
+        if (result.c2paError) {
+          this.intakeMessages.update(list => [
+            ...list,
+            this.createIntakeMessage(
+              'error',
+              `Erro no Manifesto C2PA de Alvo ${target} (${labelName})`,
+              result.c2paError!
+            ),
+          ]);
+        } else if (!result.hasC2paManifest) {
+          this.intakeMessages.update(list => [
+            ...list,
+            this.createIntakeMessage(
+              'warning',
+              `Manifesto C2PA ausente em Alvo ${target} (${labelName})`,
+              `Nenhum superbox JUMBF C2PA 2.4 foi encontrado neste áudio. Os cheques I10v${target} e I10c refletem status ausente.`
+            ),
+          ]);
+        }
       }
     })().finally(() => {
       if (target === 'A' && this.audioARegistration === task) {

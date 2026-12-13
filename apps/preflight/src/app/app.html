@@ -337,19 +337,228 @@
     <!-- TAB 1: COCKPIT GERAL                       -->
     <!-- ========================================== -->
     @if (activeTab() === 'cockpit') {
-      <div class="space-y-6">
-        <!-- Status Banner -->
+      <div class="space-y-4">
+        <span class="sr-only" role="status" aria-live="polite">{{ liveAnnouncement() }}</span>
+
+        <!-- 1. Top Hero Verification Intake Card -->
+        <section
+          aria-label="Área de importação local de áudio e Ledger JSON"
+          data-testid="cockpit-intake-section"
+          class="rounded-2xl bg-slate-900/75 backdrop-blur-md border border-slate-800 p-5">
+          <!-- Dashed Cyan Dropzone -->
+          <app-accessible-file-upload
+            variant="dropzone"
+            inputId="cockpit-intake-upload"
+            accept="audio/*,.json,application/json"
+            [multiple]="true"
+            heading="Arraste arquivos de áudio e Ledger JSON para verificar localmente"
+            subtitle="Processamento 100% offline no navegador via Web Worker com leitura de Manifesto C2PA"
+            buttonLabel="Selecionar Arquivos"
+            ariaLabel="Arraste arquivos de áudio e Ledger JSON ou pressione Enter para selecionar arquivos locais"
+            (filesSelected)="handleIntakeFiles($event)" />
+
+          <!-- Inline Validation Errors & C2PA Warnings -->
+          @if (intakeMessages().length > 0) {
+            <div class="mt-4 space-y-2" data-testid="intake-messages">
+              @for (msg of intakeMessages(); track msg.id) {
+                <div
+                  [attr.role]="msg.severity === 'error' ? 'alert' : 'status'"
+                  [attr.data-testid]="'intake-message-' + msg.severity"
+                  class="rounded-xl px-4 py-3 border flex items-start justify-between gap-3 text-xs"
+                  [class.bg-rose-950/60]="msg.severity === 'error'"
+                  [class.border-rose-500/50]="msg.severity === 'error'"
+                  [class.text-rose-100]="msg.severity === 'error'"
+                  [class.bg-amber-950/50]="msg.severity === 'warning'"
+                  [class.border-amber-500/45]="msg.severity === 'warning'"
+                  [class.text-amber-100]="msg.severity === 'warning'"
+                  [class.bg-cyan-950/40]="msg.severity === 'info'"
+                  [class.border-cyan-500/40]="msg.severity === 'info'"
+                  [class.text-cyan-100]="msg.severity === 'info'">
+                  <div class="flex items-start gap-2.5 min-w-0">
+                    <mat-icon
+                      class="text-base shrink-0 mt-0.5"
+                      [class.text-rose-300]="msg.severity === 'error'"
+                      [class.text-amber-300]="msg.severity === 'warning'"
+                      [class.text-cyan-300]="msg.severity === 'info'"
+                      [svgIcon]="msg.severity === 'error' ? 'error' : 'warning'"></mat-icon>
+                    <div class="min-w-0">
+                      <div class="font-semibold">{{ msg.title }}</div>
+                      <p class="mt-0.5 opacity-90 break-words">{{ msg.detail }}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Dispensar aviso de importação"
+                    (click)="dismissIntakeMessage(msg.id)"
+                    class="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-white/10 transition-colors shrink-0 cursor-pointer">
+                    <mat-icon class="text-sm" svgIcon="close"></mat-icon>
+                  </button>
+                </div>
+              }
+            </div>
+          }
+
+          <!-- Loaded File Slots (3 side-by-side) -->
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 mt-4">
+            <!-- Slot 1: Alvo A (Áudio) -->
+            @let badgeA = formatC2paBadge(c2paAVerified());
+            <div
+              data-testid="intake-slot-a"
+              class="rounded-xl bg-slate-950/75 border border-slate-800/90 p-3.5 flex flex-col justify-between gap-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] font-mono text-slate-400">Alvo A (Áudio)</span>
+                <span
+                  data-testid="slot-a-c2pa-badge"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-mono"
+                  [class.bg-emerald-500/10]="badgeA.tone === 'pass'"
+                  [class.border-emerald-500/35]="badgeA.tone === 'pass'"
+                  [class.text-emerald-300]="badgeA.tone === 'pass'"
+                  [class.bg-amber-500/10]="badgeA.tone === 'warn'"
+                  [class.border-amber-500/35]="badgeA.tone === 'warn'"
+                  [class.text-amber-300]="badgeA.tone === 'warn'"
+                  [class.bg-rose-500/10]="badgeA.tone === 'fail'"
+                  [class.border-rose-500/35]="badgeA.tone === 'fail'"
+                  [class.text-rose-300]="badgeA.tone === 'fail'">
+                  <mat-icon
+                    class="text-[13px]"
+                    [svgIcon]="badgeA.tone === 'pass' ? 'check_circle' : badgeA.tone === 'warn' ? 'warning' : 'error'"></mat-icon>
+                  <span>{{ badgeA.label }}</span>
+                </span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <mat-icon class="text-[18px] text-cyan-400 shrink-0" svgIcon="audio_file"></mat-icon>
+                  <span data-testid="slot-a-filename" class="text-sm font-medium text-white truncate">{{ audioAName() }}</span>
+                </div>
+                <app-accessible-file-upload
+                  inputId="cockpit-slot-a-upload"
+                  label="Trocar"
+                  srLabelSuffix="arquivo de áudio do Alvo A"
+                  tooltip="Selecionar áudio local para Alvo A"
+                  accept="audio/*"
+                  (filesSelected)="handleIntakeFiles($event, 'A')" />
+              </div>
+              <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/85 border border-slate-800/80">
+                <span class="text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                  SHA-256: {{ formatShortSha(audioAComputedSha()) }}
+                </span>
+                <button
+                  type="button"
+                  (click)="copyText(audioAComputedSha(), 'SHA-256 Alvo A')"
+                  aria-label="Copiar hash SHA-256 do Alvo A"
+                  title="Copiar hash"
+                  class="text-slate-400 hover:text-cyan-300 transition-colors shrink-0 cursor-pointer">
+                  <mat-icon class="text-[15px]" svgIcon="content_copy"></mat-icon>
+                </button>
+              </div>
+            </div>
+
+            <!-- Slot 2: Alvo B (Áudio) -->
+            @let badgeB = formatC2paBadge(c2paBVerified());
+            <div
+              data-testid="intake-slot-b"
+              class="rounded-xl bg-slate-950/75 border border-slate-800/90 p-3.5 flex flex-col justify-between gap-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] font-mono text-slate-400">Alvo B (Áudio)</span>
+                <span
+                  data-testid="slot-b-c2pa-badge"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-mono"
+                  [class.bg-emerald-500/10]="badgeB.tone === 'pass'"
+                  [class.border-emerald-500/35]="badgeB.tone === 'pass'"
+                  [class.text-emerald-300]="badgeB.tone === 'pass'"
+                  [class.bg-amber-500/10]="badgeB.tone === 'warn'"
+                  [class.border-amber-500/35]="badgeB.tone === 'warn'"
+                  [class.text-amber-300]="badgeB.tone === 'warn'"
+                  [class.bg-rose-500/10]="badgeB.tone === 'fail'"
+                  [class.border-rose-500/35]="badgeB.tone === 'fail'"
+                  [class.text-rose-300]="badgeB.tone === 'fail'">
+                  <mat-icon
+                    class="text-[13px]"
+                    [svgIcon]="badgeB.tone === 'pass' ? 'check_circle' : badgeB.tone === 'warn' ? 'warning' : 'error'"></mat-icon>
+                  <span>{{ badgeB.label }}</span>
+                </span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <mat-icon class="text-[18px] text-cyan-400 shrink-0" svgIcon="audio_file"></mat-icon>
+                  <span data-testid="slot-b-filename" class="text-sm font-medium text-white truncate">{{ audioBName() }}</span>
+                </div>
+                <app-accessible-file-upload
+                  inputId="cockpit-slot-b-upload"
+                  label="Trocar"
+                  srLabelSuffix="arquivo de áudio do Alvo B"
+                  tooltip="Selecionar áudio local para Alvo B"
+                  accept="audio/*"
+                  (filesSelected)="handleIntakeFiles($event, 'B')" />
+              </div>
+              <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/85 border border-slate-800/80">
+                <span class="text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                  SHA-256: {{ formatShortSha(audioBComputedSha()) }}
+                </span>
+                <button
+                  type="button"
+                  (click)="copyText(audioBComputedSha(), 'SHA-256 Alvo B')"
+                  aria-label="Copiar hash SHA-256 do Alvo B"
+                  title="Copiar hash"
+                  class="text-slate-400 hover:text-cyan-300 transition-colors shrink-0 cursor-pointer">
+                  <mat-icon class="text-[15px]" svgIcon="content_copy"></mat-icon>
+                </button>
+              </div>
+            </div>
+
+            <!-- Slot 3: Ledger JSON -->
+            <div
+              data-testid="intake-slot-ledger"
+              class="rounded-xl bg-slate-950/75 border border-slate-800/90 p-3.5 flex flex-col justify-between gap-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] font-mono text-slate-400">Ledger JSON</span>
+                <span
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-mono"
+                  [class.bg-cyan-500/15]="!jsonError()"
+                  [class.border-cyan-500/35]="!jsonError()"
+                  [class.text-cyan-300]="!jsonError()"
+                  [class.bg-rose-500/15]="!!jsonError()"
+                  [class.border-rose-500/35]="!!jsonError()"
+                  [class.text-rose-300]="!!jsonError()">
+                  <mat-icon class="text-[13px]" [svgIcon]="jsonError() ? 'error' : 'verified'"></mat-icon>
+                  <span>{{ jsonError() ? 'JSON Inválido' : 'RFC 8785 Válido' }}</span>
+                </span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <mat-icon class="text-[18px] text-cyan-400 shrink-0" svgIcon="data_object"></mat-icon>
+                  <span data-testid="slot-ledger-filename" class="text-sm font-medium text-white truncate">{{ ledgerFileName() }}</span>
+                </div>
+                <app-accessible-file-upload
+                  inputId="cockpit-slot-ledger-upload"
+                  label="Trocar"
+                  srLabelSuffix="arquivo Ledger JSON"
+                  tooltip="Selecionar arquivo Ledger JSON local"
+                  accept=".json,application/json"
+                  (filesSelected)="handleIntakeFiles($event, 'ledger')" />
+              </div>
+              <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/85 border border-slate-800/80">
+                <span class="text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                  Canonicalização JCS · {{ verificationReport()?.checks?.length || 0 }} cheques
+                </span>
+                <mat-icon class="text-[15px] text-emerald-400 shrink-0" svgIcon="lock"></mat-icon>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Emerald/Rose Verification Verdict Banner -->
         @if (verificationReport(); as rep) {
           <div 
-            class="rounded-2xl p-6 border transition-all"
+            class="rounded-2xl p-5 border transition-all"
             [class.bg-emerald-950/20]="rep.overallStatus === 'PASS'"
             [class.border-emerald-500/40]="rep.overallStatus === 'PASS'"
             [class.bg-rose-950/20]="rep.overallStatus === 'FAIL'"
             [class.border-rose-500/40]="rep.overallStatus === 'FAIL'">
-            <div class="flex flex-wrap items-start justify-between gap-4">
-              <div class="flex items-start gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+              <div class="flex items-center gap-3.5">
                 <div 
-                  class="w-14 h-14 rounded-2xl flex items-center justify-center text-3xl shadow-lg"
+                  class="w-11 h-11 rounded-xl flex items-center justify-center text-2xl shrink-0"
                   [class.bg-emerald-500/20]="rep.overallStatus === 'PASS'"
                   [class.text-emerald-400]="rep.overallStatus === 'PASS'"
                   [class.border]="true"
@@ -357,25 +566,31 @@
                   [class.bg-rose-500/20]="rep.overallStatus === 'FAIL'"
                   [class.text-rose-400]="rep.overallStatus === 'FAIL'"
                   [class.border-rose-500/30]="rep.overallStatus === 'FAIL'">
-                  <mat-icon class="text-3xl" [svgIcon]="rep.overallStatus === 'PASS' ? 'verified' : 'gpp_bad'"></mat-icon>
+                  <mat-icon class="text-2xl" [svgIcon]="rep.overallStatus === 'PASS' ? 'verified_user' : 'gpp_bad'"></mat-icon>
                 </div>
                 <div>
-                  <div class="flex items-center gap-3">
-                    <h2 class="text-2xl font-bold tracking-tight text-white">
+                  <div class="flex items-center gap-2.5 flex-wrap">
+                    <h2 class="text-lg font-bold tracking-tight text-white">
                       {{ rep.overallStatus === 'PASS' ? 'Aprovado para Release' : 'Verificação Reprovada' }}
                     </h2>
                     <span 
-                      class="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full uppercase"
-                      [class.bg-emerald-500/20]="rep.overallStatus === 'PASS'"
+                      class="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-lg border uppercase"
+                      [class.bg-emerald-500/15]="rep.overallStatus === 'PASS'"
+                      [class.border-emerald-500/40]="rep.overallStatus === 'PASS'"
                       [class.text-emerald-300]="rep.overallStatus === 'PASS'"
-                      [class.bg-rose-500/20]="rep.overallStatus === 'FAIL'"
+                      [class.bg-rose-500/15]="rep.overallStatus === 'FAIL'"
+                      [class.border-rose-500/40]="rep.overallStatus === 'FAIL'"
                       [class.text-rose-300]="rep.overallStatus === 'FAIL'">
                       {{ rep.overallStatus }} ({{ rep.mode }})
                     </span>
+                    <span class="inline-flex items-center gap-1 text-xs font-mono text-slate-400 tabular-nums">
+                      <mat-icon class="text-[15px] text-emerald-400" svgIcon="timer"></mat-icon>
+                      <span>{{ rep.executionTimeMs.toFixed(1) }} ms</span>
+                    </span>
                   </div>
-                  <p class="text-sm text-slate-300 mt-1">
+                  <p class="text-xs text-slate-300 mt-0.5">
                     @if (rep.overallStatus === 'PASS') {
-                      Todos os contratos criptográficos, integridade de áudio, inclusão MMR e ancoragem foram validados com sucesso em {{ rep.executionTimeMs.toFixed(2) }} ms.
+                      Todas as asserções C2PA, integridade SHA-256 dos alvos e provas de inclusão RFC 8785 validadas sem divergências.
                     } @else {
                       {{ rep.hardFailures.length }} falha(s) impeditiva(s) encontrada(s) no ledger de proveniência em {{ rep.executionTimeMs.toFixed(2) }} ms.
                     }
@@ -384,19 +599,19 @@
               </div>
 
               <!-- Quick action in banner -->
-              <div class="flex items-center gap-2">
+              <div class="flex items-center gap-2.5">
                 <button 
                   type="button"
                   (click)="copyCliText()"
-                  class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
-                  <mat-icon class="text-sm" svgIcon="content_copy"></mat-icon>
+                  class="px-3.5 py-2 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
+                  <mat-icon class="text-sm" svgIcon="terminal"></mat-icon>
                   <span>Copiar Saída CLI</span>
                 </button>
                 <button 
                   type="button"
                   (click)="downloadLedgerJson()"
-                  class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
-                  <mat-icon class="text-sm" svgIcon="code"></mat-icon>
+                  class="px-3.5 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
+                  <mat-icon class="text-sm" svgIcon="download"></mat-icon>
                   <span>Exportar JSON</span>
                 </button>
               </div>
@@ -404,7 +619,7 @@
 
             <!-- Issues list if failed -->
             @if (rep.overallStatus === 'FAIL') {
-              <div class="mt-5 pt-4 border-t border-rose-500/20 space-y-2">
+              <div class="mt-4 pt-4 border-t border-rose-500/20 space-y-2">
                 <div class="text-xs font-semibold text-rose-300 flex items-center gap-1.5">
                   <mat-icon class="text-sm" svgIcon="error_outline"></mat-icon>
                   <span>Motivos de Reprovação (Falhas Duras):</span>
@@ -431,53 +646,67 @@
           </div>
         }
 
-        <!-- Interactive Scenario Chooser -->
-        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
-          <div class="flex items-center justify-between mb-3">
-            <div>
-              <h3 class="text-sm font-semibold text-white flex items-center gap-2">
-                <mat-icon class="text-cyan-400 text-lg" svgIcon="science"></mat-icon>
-                <span>Cenários de Teste Interativos (1-Clique)</span>
-              </h3>
-              <p class="text-xs text-slate-400">Selecione cenários canônicos de aprovação e ataques maliciosos para verificar as defesas criptográficas da v{{ appVersion() }}.</p>
+        <!-- 3. Compact Collapsible Bar: Cenários de Teste Interativos (1-Clique) -->
+        <section class="rounded-xl bg-slate-900/60 border border-slate-800 overflow-hidden">
+          <button
+            type="button"
+            data-testid="scenarios-toggle"
+            [attr.aria-expanded]="scenariosExpanded()"
+            aria-controls="cockpit-scenarios-panel"
+            (click)="toggleScenariosExpanded()"
+            class="w-full px-5 py-3 flex items-center justify-between text-left hover:bg-slate-800/50 transition-colors cursor-pointer">
+            <div class="flex items-center gap-2.5">
+              <mat-icon class="text-[18px] text-slate-400" svgIcon="science"></mat-icon>
+              <span class="text-sm font-medium text-slate-300">Cenários de Teste Interativos (1-Clique)</span>
             </div>
-          </div>
+            <mat-icon
+              class="text-[20px] text-slate-400 transition-transform duration-200"
+              [class.rotate-180]="scenariosExpanded()"
+              svgIcon="expand_more"></mat-icon>
+          </button>
 
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-            @for (scn of scenarios(); track scn.id) {
-              <button
-                type="button"
-                (click)="selectScenario(scn.id)"
-                class="text-left p-3.5 rounded-xl border transition-all cursor-pointer relative"
-                [class.bg-cyan-950/20]="selectedScenarioId() === scn.id"
-                [class.border-cyan-500/50]="selectedScenarioId() === scn.id"
-                [class.bg-slate-950/40]="selectedScenarioId() !== scn.id"
-                [class.border-slate-800]="selectedScenarioId() !== scn.id"
-                [class.hover:border-slate-700]="selectedScenarioId() !== scn.id">
-                <div class="flex items-center justify-between">
-                  <span class="font-medium text-xs text-white">{{ scn.name }}</span>
-                  <span 
-                    class="text-[10px] font-mono font-semibold px-2 py-0.5 rounded"
-                    [class.bg-emerald-950]="scn.expectedStatus === 'PASS'"
-                    [class.text-emerald-300]="scn.expectedStatus === 'PASS'"
-                    [class.border]="true"
-                    [class.border-emerald-800]="scn.expectedStatus === 'PASS'"
-                    [class.bg-rose-950]="scn.expectedStatus === 'FAIL'"
-                    [class.text-rose-300]="scn.expectedStatus === 'FAIL'"
-                    [class.border-rose-800]="scn.expectedStatus === 'FAIL'">
-                    {{ scn.expectedStatus }}
-                  </span>
-                </div>
-                <p class="text-[11px] text-slate-400 mt-1 line-clamp-2">{{ scn.description }}</p>
-                @if (scn.expectedIssue) {
-                  <span class="inline-block mt-2 text-[10px] font-mono text-amber-400 bg-amber-950/40 border border-amber-900/60 px-1.5 py-0.5 rounded">
-                    Dispara: {{ scn.expectedIssue }}
-                  </span>
+          @if (scenariosExpanded()) {
+            <div id="cockpit-scenarios-panel" class="border-t border-slate-800 p-4 bg-slate-950/40">
+              <p class="text-xs text-slate-400 mb-3">
+                Selecione cenários canônicos de aprovação e ataques maliciosos para verificar as defesas criptográficas da v{{ appVersion() }}.
+              </p>
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                @for (scn of scenarios(); track scn.id) {
+                  <button
+                    type="button"
+                    (click)="selectScenario(scn.id)"
+                    class="text-left p-3.5 rounded-xl border transition-all cursor-pointer relative"
+                    [class.bg-cyan-950/20]="selectedScenarioId() === scn.id && audioASource() === 'demo'"
+                    [class.border-cyan-500/50]="selectedScenarioId() === scn.id && audioASource() === 'demo'"
+                    [class.bg-slate-950/40]="selectedScenarioId() !== scn.id || audioASource() !== 'demo'"
+                    [class.border-slate-800]="selectedScenarioId() !== scn.id || audioASource() !== 'demo'"
+                    [class.hover:border-slate-700]="selectedScenarioId() !== scn.id || audioASource() !== 'demo'">
+                    <div class="flex items-center justify-between">
+                      <span class="font-medium text-xs text-white">{{ scn.name }}</span>
+                      <span 
+                        class="text-[10px] font-mono font-semibold px-2 py-0.5 rounded"
+                        [class.bg-emerald-950]="scn.expectedStatus === 'PASS'"
+                        [class.text-emerald-300]="scn.expectedStatus === 'PASS'"
+                        [class.border]="true"
+                        [class.border-emerald-800]="scn.expectedStatus === 'PASS'"
+                        [class.bg-rose-950]="scn.expectedStatus === 'FAIL'"
+                        [class.text-rose-300]="scn.expectedStatus === 'FAIL'"
+                        [class.border-rose-800]="scn.expectedStatus === 'FAIL'">
+                        {{ scn.expectedStatus }}
+                      </span>
+                    </div>
+                    <p class="text-[11px] text-slate-400 mt-1 line-clamp-2">{{ scn.description }}</p>
+                    @if (scn.expectedIssue) {
+                      <span class="inline-block mt-2 text-[10px] font-mono text-amber-400 bg-amber-950/40 border border-amber-900/60 px-1.5 py-0.5 rounded">
+                        Dispara: {{ scn.expectedIssue }}
+                      </span>
+                    }
+                  </button>
                 }
-              </button>
-            }
-          </div>
-        </div>
+              </div>
+            </div>
+          }
+        </section>
 
         <!-- 3-Column Metric Cards -->
         <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
@@ -1321,28 +1550,40 @@
             </div>
 
             <!-- Certificate Box -->
-            <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1">
-              <span class="text-slate-500 block text-[10px]">Cadeia de Certificação X.509</span>
-              <div class="text-slate-300">Emissor: DigiCert Global Root CA</div>
-              <div class="text-slate-300">Sujeito: Arkhe Music Provenance Vault IT</div>
-              <div class="text-slate-400 truncate">S/N: 4A:8B:12:F3:99:C2:55:01</div>
-            </div>
+            @if (c2paAManifestDetail(); as detailA) {
+              <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1">
+                <span class="text-slate-500 block text-[10px]">Cadeia de Certificação X.509 · {{ detailA.claimGenerator }}</span>
+                <div class="text-slate-300 truncate">Emissor: {{ detailA.certificate.issuer }}</div>
+                <div class="text-slate-300 truncate">Sujeito: {{ detailA.certificate.subject }}</div>
+                <div class="text-slate-400 truncate">S/N: {{ detailA.certificate.serialNumber }}</div>
+              </div>
+            } @else {
+              <div class="p-3 bg-amber-950/30 rounded-xl border border-amber-800/40 text-[11px] text-amber-200">
+                Nenhum manifesto C2PA embutido detectado neste arquivo de áudio local.
+              </div>
+            }
 
-            <!-- Action buttons -->
-            <div class="flex items-center gap-2 pt-2">
-              <button 
-                type="button"
-                (click)="toggleC2paIntegrity('A')"
-                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
-                Alternar Integridade
-              </button>
-              <button 
-                type="button"
-                (click)="toggleC2paTrust('A')"
-                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
-                Alternar Confiança (I10c)
-              </button>
-            </div>
+            <!-- Action buttons (Demo scenarios only) -->
+            @if (audioASource() === 'demo') {
+              <div class="flex items-center gap-2 pt-2">
+                <button 
+                  type="button"
+                  (click)="toggleC2paIntegrity('A')"
+                  class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
+                  Alternar Integridade
+                </button>
+                <button 
+                  type="button"
+                  (click)="toggleC2paTrust('A')"
+                  class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
+                  Alternar Confiança (I10c)
+                </button>
+              </div>
+            } @else {
+              <div class="pt-2 text-[11px] text-cyan-300/90 font-mono">
+                Extraído localmente via Web Worker WASM (alternância manual restrita a cenários demo).
+              </div>
+            }
           </div>
 
           <!-- C2PA Target B -->
@@ -1376,28 +1617,40 @@
             </div>
 
             <!-- Certificate Box -->
-            <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1">
-              <span class="text-slate-500 block text-[10px]">Cadeia de Certificação X.509</span>
-              <div class="text-slate-300">Emissor: DigiCert Global Root CA</div>
-              <div class="text-slate-300">Sujeito: Deutsche Grammophon Master CA DE</div>
-              <div class="text-slate-400 truncate">S/N: 7C:1E:44:A2:81:99:00:BF</div>
-            </div>
+            @if (c2paBManifestDetail(); as detailB) {
+              <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1">
+                <span class="text-slate-500 block text-[10px]">Cadeia de Certificação X.509 · {{ detailB.claimGenerator }}</span>
+                <div class="text-slate-300 truncate">Emissor: {{ detailB.certificate.issuer }}</div>
+                <div class="text-slate-300 truncate">Sujeito: {{ detailB.certificate.subject }}</div>
+                <div class="text-slate-400 truncate">S/N: {{ detailB.certificate.serialNumber }}</div>
+              </div>
+            } @else {
+              <div class="p-3 bg-amber-950/30 rounded-xl border border-amber-800/40 text-[11px] text-amber-200">
+                Nenhum manifesto C2PA embutido detectado neste arquivo de áudio local.
+              </div>
+            }
 
-            <!-- Action buttons -->
-            <div class="flex items-center gap-2 pt-2">
-              <button 
-                type="button"
-                (click)="toggleC2paIntegrity('B')"
-                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
-                Alternar Integridade
-              </button>
-              <button 
-                type="button"
-                (click)="toggleC2paTrust('B')"
-                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
-                Alternar Confiança (I10c)
-              </button>
-            </div>
+            <!-- Action buttons (Demo scenarios only) -->
+            @if (audioBSource() === 'demo') {
+              <div class="flex items-center gap-2 pt-2">
+                <button 
+                  type="button"
+                  (click)="toggleC2paIntegrity('B')"
+                  class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
+                  Alternar Integridade
+                </button>
+                <button 
+                  type="button"
+                  (click)="toggleC2paTrust('B')"
+                  class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
+                  Alternar Confiança (I10c)
+                </button>
+              </div>
+            } @else {
+              <div class="pt-2 text-[11px] text-cyan-300/90 font-mono">
+                Extraído localmente via Web Worker WASM (alternância manual restrita a cenários demo).
+              </div>
+            }
           </div>
         </div>
       </div>

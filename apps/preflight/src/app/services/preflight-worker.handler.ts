@@ -1,3 +1,4 @@
+import {parseC2paManifestWithWasm} from './c2pa-wasm-parser';
 import {sha256} from './crypto-utils';
 import {runPreflightVerificationCore} from './preflight-verifier-core';
 import {PreflightWorkerRequest, PreflightWorkerResponse} from './preflight-worker.protocol';
@@ -24,13 +25,19 @@ export function createPreflightWorkerHandler(
       try {
         switch (message.type) {
           case 'REGISTER_AUDIO': {
-            const digest = await sha256(new Uint8Array(message.buffer));
+            const bytes = new Uint8Array(message.buffer);
+            const digest = await sha256(bytes);
+            const c2paParsed = await parseC2paManifestWithWasm(bytes, digest);
             audioDigests.set(message.audioId, digest);
             postResponse({
               type: 'AUDIO_REGISTERED',
               requestId: message.requestId,
               audioId: message.audioId,
-              sha256: digest
+              sha256: digest,
+              c2paStatus: c2paParsed.status,
+              c2paManifestDetail: c2paParsed.manifestDetail,
+              hasC2paManifest: c2paParsed.hasManifest,
+              c2paError: c2paParsed.parseError
             });
             return;
           }

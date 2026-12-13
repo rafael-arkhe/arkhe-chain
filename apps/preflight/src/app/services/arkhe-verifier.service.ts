@@ -1,6 +1,7 @@
 import {DestroyRef, Injectable, InjectionToken, inject} from '@angular/core';
 import {
   ArkheLedger,
+  C2PAManifestDetail,
   GoldenVectorResult,
   MMRPathStep,
   MMRPeak,
@@ -9,6 +10,7 @@ import {
   TrustPolicy,
   VerificationMode
 } from '../models/arkhe.types';
+import {parseC2paManifestWithWasm} from './c2pa-wasm-parser';
 import {sha256} from './crypto-utils';
 import {
   ACCEPTED_TRUST_BASIS,
@@ -79,6 +81,10 @@ export const PREFLIGHT_WORKER_FACTORY = new InjectionToken<PreflightWorkerFactor
 export interface RegisteredAudioResult {
   audioId: string;
   sha256: string;
+  c2paStatus: C2PAVerifiedStatus;
+  c2paManifestDetail: C2PAManifestDetail | null;
+  hasC2paManifest: boolean;
+  c2paError?: string;
 }
 
 export interface RunPreflightVerificationParams {
@@ -223,8 +229,16 @@ export class ArkheVerifierService {
 
     if (!worker) {
       const digest = await sha256(bytes);
+      const c2paParsed = await parseC2paManifestWithWasm(bytes, digest);
       this.audioDigestCache.set(audioId, digest);
-      return {audioId, sha256: digest};
+      return {
+        audioId,
+        sha256: digest,
+        c2paStatus: c2paParsed.status,
+        c2paManifestDetail: c2paParsed.manifestDetail,
+        hasC2paManifest: c2paParsed.hasManifest,
+        c2paError: c2paParsed.parseError
+      };
     }
 
     const requestId = ++this.nextRequestId;
@@ -399,7 +413,14 @@ export class ArkheVerifierService {
         const pending = this.pendingRequests.get(message.requestId);
         if (pending && pending.kind === 'register') {
           this.pendingRequests.delete(message.requestId);
-          pending.resolve({audioId: message.audioId, sha256: message.sha256});
+          pending.resolve({
+            audioId: message.audioId,
+            sha256: message.sha256,
+            c2paStatus: message.c2paStatus,
+            c2paManifestDetail: message.c2paManifestDetail,
+            hasC2paManifest: message.hasC2paManifest,
+            c2paError: message.c2paError
+          });
         }
         return;
       }

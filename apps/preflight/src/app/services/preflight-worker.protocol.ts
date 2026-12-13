@@ -1,5 +1,6 @@
 import {
   ArkheLedger,
+  C2PAManifestDetail,
   PreflightVerificationReport,
   TrustPolicy,
   VerificationMode
@@ -50,6 +51,10 @@ export interface AudioRegisteredResponse {
   requestId: number;
   audioId: string;
   sha256: string;
+  c2paStatus: C2PAVerifiedStatus;
+  c2paManifestDetail: C2PAManifestDetail | null;
+  hasC2paManifest: boolean;
+  c2paError?: string;
 }
 
 export interface VerificationResultResponse {

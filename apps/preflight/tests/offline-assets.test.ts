@@ -54,6 +54,11 @@ test('Express SSR server wires strict offline Content-Security-Policy headers', 
     const directives = parseCsp(cspHeader);
     assert.deepEqual(directives.get('font-src'), ["'self'"]);
     assert.deepEqual(directives.get('style-src'), ["'self'", "'unsafe-inline'"]);
+    assert.deepEqual(directives.get('script-src'), ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"]);
+    assert.ok(
+      !directives.get('script-src')?.includes("'unsafe-eval'"),
+      'script-src must not permit unsafe-eval',
+    );
     assert.ok(
       directives.get('connect-src')?.includes('http://127.0.0.1:*'),
       'Expected connect-src to allow localhost Solana RPC calls',
@@ -62,4 +67,12 @@ test('Express SSR server wires strict offline Content-Security-Policy headers', 
     server.closeAllConnections();
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
   }
+});
+
+test('self-hosted C2PA WebAssembly binary is bundled under public/wasm with valid WASM magic', () => {
+  const wasmPath = resolve(appRoot, 'public', 'wasm', 'arkhe-c2pa-parser.wasm');
+  const bytes = readFileSync(wasmPath);
+  assert.ok(bytes.byteLength >= 32, 'Expected non-empty WASM binary');
+  assert.deepEqual(Array.from(bytes.subarray(0, 4)), [0x00, 0x61, 0x73, 0x6d]);
+  assert.equal(WebAssembly.validate(bytes), true);
 });
