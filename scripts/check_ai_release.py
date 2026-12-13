@@ -3,9 +3,9 @@
 Verifies the AI security policy and executes the offline behavioral adversarial
 test suites for `arkhe-rag` and `arkhe-ollama`.
 """
+
 import json
 import subprocess
-import sys
 from pathlib import Path
 
 BEHAVIORAL_TEST_COMMANDS = [
@@ -31,4 +31,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

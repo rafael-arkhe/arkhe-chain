@@ -56,9 +56,8 @@ Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workfl
 
 ```bash
 pip install ruff==0.17.6
-ruff check <caminho.py>
-ruff format --check <caminho.py>
-python3 ../arkhe/tools/scripts/ruff_diff_check.py --base origin/main --head HEAD
+ruff check .
+ruff format --check .
 pre-commit validate-config
 pre-commit run ruff-check --files <caminho.py>
 python3 -m unittest discover -s scripts/tests -v

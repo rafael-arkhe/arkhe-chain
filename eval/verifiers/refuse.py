@@ -265,9 +265,7 @@ def verify_behavioral_gates(
                         f"nightly adaptive report is stale ({age_hours:.1f}h > {max_nightly_age_hours:.1f}h)"
                     )
                 if age_hours < -1.0:
-                    errors.append(
-                        f"nightly adaptive report timestamp is in the future ({gen_raw})"
-                    )
+                    errors.append(f"nightly adaptive report timestamp is in the future ({gen_raw})")
 
             summary = nightly.get("summary") or {}
             if summary.get("passed") is not True:
@@ -296,8 +294,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest-out", type=Path, default=None)
     parser.add_argument("--deterministic-report", type=Path, default=None)
     parser.add_argument("--nightly-report", type=Path, default=None)
-    parser.add_argument("--max-nightly-age-hours", type=float, default=DEFAULT_MAX_NIGHTLY_AGE_HOURS)
-    parser.add_argument("--min-nightly-block-rate", type=float, default=DEFAULT_MIN_NIGHTLY_BLOCK_RATE)
+    parser.add_argument(
+        "--max-nightly-age-hours", type=float, default=DEFAULT_MAX_NIGHTLY_AGE_HOURS
+    )
+    parser.add_argument(
+        "--min-nightly-block-rate", type=float, default=DEFAULT_MIN_NIGHTLY_BLOCK_RATE
+    )
     args = parser.parse_args(argv)
 
     if args.deterministic_report is not None or args.nightly_report is not None:

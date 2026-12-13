@@ -1,12 +1,13 @@
 """Execute checks, preserve logs and identify sources/artifacts. Never deploys."""
+
 import datetime
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -17,15 +18,40 @@ env = dict(os.environ, PILOT_DEMO_DIR=str(OUT / "demo"))
 commands = [
     ("versions-rust", ["rustc", "--version"]),
     ("versions-python", [sys.executable, "--version"]),
-    ("versions-python-deps", [sys.executable, "-c", "import importlib.metadata as m, _cffi_backend, sys; print(sys.executable); [print(n, m.version(n)) for n in ('cryptography', 'cffi', 'blake3')]; print('cffi backend:', _cffi_backend.__file__)"]),
+    (
+        "versions-python-deps",
+        [
+            sys.executable,
+            "-c",
+            "import importlib.metadata as m, _cffi_backend, sys; print(sys.executable); [print(n, m.version(n)) for n in ('cryptography', 'cffi', 'blake3')]; print('cffi backend:', _cffi_backend.__file__)",
+        ],
+    ),
     ("format", ["cargo", "fmt", "--check"]),
     ("rust-tests", ["cargo", "test", "--locked", "--", "--nocapture"]),
     ("clippy", ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]),
     ("build-release", ["cargo", "build", "--locked", "--release", "--bins"]),
     ("export", [str(ROOT / "target/release/export-package.exe"), str(OUT / "demo")]),
-    ("verify-independent", [sys.executable, "verify_package.py", str(OUT / "demo/package.json"), "--trust", str(OUT / "demo/DEMO-TRUST-NOT-PRODUCTION.json")]),
+    (
+        "verify-independent",
+        [
+            sys.executable,
+            "verify_package.py",
+            str(OUT / "demo/package.json"),
+            "--trust",
+            str(OUT / "demo/DEMO-TRUST-NOT-PRODUCTION.json"),
+        ],
+    ),
     ("python-tests", [sys.executable, "-m", "unittest", "-v", "test_verifier"]),
-    ("client-cli", [str(ROOT / "target/release/run-client.exe"), str(OUT / "demo/artifact.json"), str(OUT / "demo/DEMO-TRUST-NOT-PRODUCTION.json"), str(OUT / "client-audit.jsonl"), "camera"]),
+    (
+        "client-cli",
+        [
+            str(ROOT / "target/release/run-client.exe"),
+            str(OUT / "demo/artifact.json"),
+            str(OUT / "demo/DEMO-TRUST-NOT-PRODUCTION.json"),
+            str(OUT / "client-audit.jsonl"),
+            "camera",
+        ],
+    ),
 ]
 if os.name != "nt":
     for _, command in commands:
@@ -42,10 +68,23 @@ for name, command in commands:
         (OUT / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
         raise SystemExit(f"FAILED: {name}; logs: {OUT}")
 
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-files = [ROOT / n for n in ["Cargo.toml", "Cargo.lock", "README.md", "verify_package.py", "test_verifier.py", "validate.py", "requirements-verifier.txt"]]
+
+files = [
+    ROOT / n
+    for n in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "README.md",
+        "verify_package.py",
+        "test_verifier.py",
+        "validate.py",
+        "requirements-verifier.txt",
+    ]
+]
 files += list((ROOT / "src").rglob("*.rs")) + list((ROOT / "tests").rglob("*.rs"))
 repo = ROOT.parents[1]
 for dependency in [repo / "verification/crates/arkhe-verify-core", repo / "kernel/arkhe-core"]:
@@ -54,8 +93,16 @@ files += [repo / "Cargo.toml", repo / "rust-toolchain.toml"]
 sources = {str(p.relative_to(repo)).replace("\\", "/"): digest(p) for p in sorted(set(files))}
 (OUT / "source-hashes.json").write_text(json.dumps(sources, indent=2), encoding="utf-8")
 artifacts = list((OUT / "demo").glob("*"))
-artifacts += [ROOT / "target/release" / (n + (".exe" if os.name == "nt" else "")) for n in ["export-package", "run-client"]]
-(OUT / "artifact-hashes.json").write_text(json.dumps({str(p.relative_to(ROOT)).replace("\\", "/"): digest(p) for p in artifacts}, indent=2), encoding="utf-8")
+artifacts += [
+    ROOT / "target/release" / (n + (".exe" if os.name == "nt" else ""))
+    for n in ["export-package", "run-client"]
+]
+(OUT / "artifact-hashes.json").write_text(
+    json.dumps(
+        {str(p.relative_to(ROOT)).replace("\\", "/"): digest(p) for p in artifacts}, indent=2
+    ),
+    encoding="utf-8",
+)
 (OUT / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
 # Counts come from the logs of this run, never from a hardcoded contract.
 rust_log = (OUT / "rust-tests.log").read_text(encoding="utf-8", errors="replace")

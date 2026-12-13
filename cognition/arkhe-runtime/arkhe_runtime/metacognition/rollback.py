@@ -21,13 +21,14 @@ import tempfile
 import threading
 import time
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Dict, NoReturn, Optional
+from typing import Any, NoReturn
 
 from ..registry import Registry, RestorableLayer
+
 try:
     import blake3 as _blake3  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - stdlib-only environments
@@ -191,7 +192,7 @@ class Checkpoint:
 class _SqliteWalCheckpointBackend:
     """SQLite WAL checkpoint store matching `arkhe-kernel::governed_execution` schema."""
 
-    def __init__(self, db_path: Optional[Path] = None) -> None:
+    def __init__(self, db_path: Path | None = None) -> None:
         self._owns_temp = db_path is None
         if db_path is None:
             fd, raw_path = tempfile.mkstemp(prefix="arkhe_cp_", suffix=".sqlite")
@@ -360,19 +361,19 @@ class _SqliteWalCheckpointBackend:
                 conn.execute("ROLLBACK;")
                 raise
 
-    def active_state_id(self) -> Optional[str]:
+    def active_state_id(self) -> str | None:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT active_checkpoint_id FROM cognitive_checkpoint_active WHERE id = 1"
             ).fetchone()
             return row[0] if row is not None else None
 
-    def list_handles(self) -> Dict[str, CheckpointHandle]:
+    def list_handles(self) -> dict[str, CheckpointHandle]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT checkpoint_id, handle_token, payload_digest, layer_names_json FROM cognitive_checkpoints"
             ).fetchall()
-        out: Dict[str, CheckpointHandle] = {}
+        out: dict[str, CheckpointHandle] = {}
         for cp_id, token, digest, names_json in rows:
             names = tuple(json.loads(names_json))
             out[cp_id] = CheckpointHandle(
@@ -383,9 +384,7 @@ class _SqliteWalCheckpointBackend:
             )
         return out
 
-    def save_checkpoint(
-        self, state_id: str, layer_states: Mapping[str, Any]
-    ) -> CheckpointHandle:
+    def save_checkpoint(self, state_id: str, layer_states: Mapping[str, Any]) -> CheckpointHandle:
         if not isinstance(state_id, str) or not state_id.strip():
             raise ValueError("state_id must be a non-empty string.")
         if not isinstance(layer_states, Mapping) or len(layer_states) == 0:
@@ -446,7 +445,7 @@ class _SqliteWalCheckpointBackend:
 
     def prepare_rollback(
         self, state_id: str, available_layers: set[str]
-    ) -> tuple[int, CheckpointHandle, Dict[str, Any], str]:
+    ) -> tuple[int, CheckpointHandle, dict[str, Any], str]:
         now = int(time.time())
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -564,7 +563,7 @@ class _SqliteWalCheckpointBackend:
         phase: str,
         reason: str,
         *,
-        observed_live_digest: Optional[str] = None,
+        observed_live_digest: str | None = None,
     ) -> None:
         now = int(time.time())
         with self._connect() as conn:
@@ -593,19 +592,19 @@ class RollbackManager:
 
     def __init__(
         self,
-        restore_hooks: Optional[Dict[str, Callable[[Any], None]]] = None,
-        registry: Optional[Registry] = None,
-        capture_hooks: Optional[Dict[str, Callable[[], Any]]] = None,
+        restore_hooks: dict[str, Callable[[Any], None]] | None = None,
+        registry: Registry | None = None,
+        capture_hooks: dict[str, Callable[[], Any]] | None = None,
         *,
-        db_path: Optional[str | Path] = None,
+        db_path: str | Path | None = None,
     ):
         self._backend = _SqliteWalCheckpointBackend(Path(db_path) if db_path is not None else None)
         self._lock = threading.RLock()
-        self._registry: Optional[Registry] = registry
-        self._restore_hooks: Dict[str, Callable[[Any], None]] = {}
-        self._capture_hooks: Dict[str, Callable[[], Any]] = {}
+        self._registry: Registry | None = registry
+        self._restore_hooks: dict[str, Callable[[Any], None]] = {}
+        self._capture_hooks: dict[str, Callable[[], Any]] = {}
         self._lock = threading.RLock()
-        self._active_rollback_state_id: Optional[str] = None
+        self._active_rollback_state_id: str | None = None
         if capture_hooks:
             for layer_name, callback in capture_hooks.items():
                 self.register_capture_hook(layer_name, callback)
@@ -616,12 +615,10 @@ class RollbackManager:
                     if capture_hooks and layer_name in capture_hooks
                     else None
                 )
-                self.register_restore_hook(
-                    layer_name, callback, capture_callback=paired_capture
-                )
+                self.register_restore_hook(layer_name, callback, capture_callback=paired_capture)
 
     @property
-    def current_state_id(self) -> Optional[str]:
+    def current_state_id(self) -> str | None:
         """Read-only active checkpoint identifier persisted in SQLite WAL."""
         return self._backend.active_state_id()
 
@@ -640,7 +637,7 @@ class RollbackManager:
         return self._backend.db_path
 
     @property
-    def active_rollback_state_id(self) -> Optional[str]:
+    def active_rollback_state_id(self) -> str | None:
         """Read-only checkpoint state_id currently being restored, if any."""
         return self._active_rollback_state_id
 
@@ -654,7 +651,7 @@ class RollbackManager:
         layer_name: str,
         callback: Callable[[Any], None],
         *,
-        capture_callback: Optional[Callable[[], Any]] = None,
+        capture_callback: Callable[[], Any] | None = None,
     ) -> None:
         """Registers a restore callback paired with a capture callback (or RestorableLayer)."""
         if not callable(callback):
@@ -663,9 +660,8 @@ class RollbackManager:
             if capture_callback is not None:
                 self.register_capture_hook(layer_name, capture_callback)
             else:
-                has_capture = (
-                    layer_name in self._capture_hooks
-                    or self._has_registry_restorable(layer_name)
+                has_capture = layer_name in self._capture_hooks or self._has_registry_restorable(
+                    layer_name
                 )
                 if not has_capture:
                     raise RollbackVerificationError(
@@ -681,9 +677,7 @@ class RollbackManager:
                 )
             self._restore_hooks[layer_name] = callback
 
-    def register_capture_hook(
-        self, layer_name: str, callback: Callable[[], Any]
-    ) -> None:
+    def register_capture_hook(self, layer_name: str, callback: Callable[[], Any]) -> None:
         """Registers a live-state capture callback for post-restore digest verification."""
         if not callable(callback):
             raise TypeError(f"Capture hook for layer '{layer_name}' must be callable.")
@@ -700,9 +694,7 @@ class RollbackManager:
         with self._lock:
             self.register_restore_hook(layer_name, restore, capture_callback=capture)
 
-    def save_checkpoint(
-        self, state_id: str, layer_states: Mapping[str, Any]
-    ) -> CheckpointHandle:
+    def save_checkpoint(self, state_id: str, layer_states: Mapping[str, Any]) -> CheckpointHandle:
         """Persists an immutable checkpoint in SQLite WAL and returns a read-only handle."""
         if not isinstance(state_id, str) or not state_id.strip():
             raise ValueError("state_id must be a non-empty string.")
@@ -726,7 +718,6 @@ class RollbackManager:
         for layer_name in layer_names:
             has_restorable = False
             covered = False
-            has_capture = False
             if self._registry is not None and self._registry.has_layer(layer_name):
                 plugin = self._registry.resolve(layer_name)
                 if not isinstance(plugin, RestorableLayer):
@@ -737,13 +728,10 @@ class RollbackManager:
                 registry_targets.append((layer_name, plugin))
                 has_restorable = True
                 covered = True
-                has_capture = True
             hook = self._restore_hooks.get(layer_name)
             if hook is not None:
                 hook_targets.append((layer_name, hook))
                 covered = True
-                if layer_name in self._capture_hooks:
-                    has_capture = True
             if not covered:
                 missing.append(layer_name)
             elif not has_restorable and layer_name not in self._capture_hooks:
@@ -765,9 +753,9 @@ class RollbackManager:
         self,
         layer_names: tuple[str, ...],
         registry_targets: list[tuple[str, RestorableLayer]],
-    ) -> tuple[Dict[str, Any], bool]:
+    ) -> tuple[dict[str, Any], bool]:
         """Captures live state for every layer that supports capture_state/capture_hooks."""
-        captured: Dict[str, Any] = {}
+        captured: dict[str, Any] = {}
         reg_map = dict(registry_targets)
         complete = True
         for layer_name in layer_names:
@@ -809,9 +797,9 @@ class RollbackManager:
             )
             registry_targets, hook_targets = self._resolve_layer_handlers(handle.layer_names)
 
-            pre_live: Dict[str, Any] = {}
+            pre_live: dict[str, Any] = {}
             pre_complete = False
-            pre_digest: Optional[str] = None
+            pre_digest: str | None = None
             try:
                 pre_live, pre_complete = self._capture_live_states(
                     handle.layer_names, registry_targets
