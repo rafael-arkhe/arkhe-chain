@@ -223,6 +223,7 @@ pub fn router_with(state: AppState) -> Router {
         .route("/v1/billing/plans", get(cloud::billing_plans_http))
         .route("/v1/billing/portal", get(cloud::billing_portal_http))
         .route("/v1/billing/webhooks/stripe", post(cloud::stripe_webhook_http))
+        .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
         .layer(axum::middleware::from_fn_with_state(
             metrics,
             cloud::http_metrics_middleware,

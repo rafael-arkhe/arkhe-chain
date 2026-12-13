@@ -41,6 +41,7 @@ pub mod portable_wer;
 pub mod preview;
 pub mod run_report;
 pub mod server;
+pub mod telemetry;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_gateway;
 #[cfg(feature = "sqlite-activation")]

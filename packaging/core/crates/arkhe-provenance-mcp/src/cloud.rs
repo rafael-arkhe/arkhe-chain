@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tracing::Instrument;
 
 const HTTP_DURATION_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
@@ -300,6 +301,68 @@ impl MetricsRegistry {
     }
 }
 
+/// Extrai `(trace_id, parent_span_id)` de um cabeçalho W3C `traceparent` válido.
+pub fn parse_traceparent(headers: &HeaderMap) -> Option<(String, String)> {
+    let raw = headers.get("traceparent")?.to_str().ok()?.trim();
+    let mut parts = raw.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_span_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_hex(version, 2)
+        || version.eq_ignore_ascii_case("ff")
+        || !is_hex(trace_id, 32)
+        || !is_hex(parent_span_id, 16)
+        || !is_hex(flags, 2)
+        || trace_id.bytes().all(|b| b == b'0')
+        || parent_span_id.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    Some((
+        trace_id.to_ascii_lowercase(),
+        parent_span_id.to_ascii_lowercase(),
+    ))
+}
+
+/// Middleware Axum que anexa `trace_id` e `parent_span_id` ao span raiz da requisição HTTP.
+pub async fn http_trace_middleware(request: Request, next: Next) -> Response {
+    let method = request.method().as_str().to_owned();
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| request.uri().path().to_owned());
+    let parsed = parse_traceparent(request.headers());
+    let trace_id = parsed.as_ref().map(|(t, _)| t.as_str());
+    let parent_span_id = parsed.as_ref().map(|(_, p)| p.as_str());
+
+    let span = tracing::info_span!(
+        "http_request",
+        http.method = %method,
+        http.route = %route,
+        trace_id = trace_id,
+        parent_span_id = parent_span_id,
+    );
+    let response = next.run(request).instrument(span.clone()).await;
+    let status = response.status().as_u16();
+    span.in_scope(|| {
+        tracing::info!(
+            http.method = %method,
+            http.route = %route,
+            http.status_code = status,
+            trace_id = trace_id,
+            parent_span_id = parent_span_id,
+            "http request completed"
+        );
+    });
+    response
+}
+
 /// Extract an incoming W3C `traceparent` header or generate a valid new one.
 pub fn resolve_traceparent(headers: &HeaderMap) -> String {
     if let Some(val) = headers
@@ -330,10 +393,7 @@ pub fn resolve_traceparent(headers: &HeaderMap) -> String {
 }
 
 /// `GET /readyz`: verifies PostgreSQL connectivity when configured.
-pub async fn readyz(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> axum::response::Response {
+pub async fn readyz(State(state): State<AppState>, headers: HeaderMap) -> axum::response::Response {
     let locale = crate::http_error::resolve_locale(&headers);
     if let Some(pool) = &state.pool {
         if sqlx::query("SELECT 1").execute(pool).await.is_err() {

@@ -43,6 +43,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tracing::Instrument;
 use url::Url;
 
 const HTTP_DURATION_BUCKETS: &[f64] = &[
@@ -258,6 +259,67 @@ pub struct BillingAppState {
     pub metrics: Arc<BillingMetrics>,
 }
 
+/// Extrai `(trace_id, parent_span_id)` de um cabeçalho W3C `traceparent` válido.
+pub fn parse_traceparent(headers: &HeaderMap) -> Option<(String, String)> {
+    let raw = headers.get("traceparent")?.to_str().ok()?.trim();
+    let mut parts = raw.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_span_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_hex(version, 2)
+        || version.eq_ignore_ascii_case("ff")
+        || !is_hex(trace_id, 32)
+        || !is_hex(parent_span_id, 16)
+        || !is_hex(flags, 2)
+        || trace_id.bytes().all(|b| b == b'0')
+        || parent_span_id.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    Some((
+        trace_id.to_ascii_lowercase(),
+        parent_span_id.to_ascii_lowercase(),
+    ))
+}
+
+async fn http_trace_middleware(request: Request, next: Next) -> Response {
+    let method = request.method().as_str().to_owned();
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| request.uri().path().to_owned());
+    let parsed = parse_traceparent(request.headers());
+    let trace_id = parsed.as_ref().map(|(t, _)| t.as_str());
+    let parent_span_id = parsed.as_ref().map(|(_, p)| p.as_str());
+
+    let span = tracing::info_span!(
+        "http_request",
+        http.method = %method,
+        http.route = %route,
+        trace_id = trace_id,
+        parent_span_id = parent_span_id,
+    );
+    let response = next.run(request).instrument(span.clone()).await;
+    let status = response.status().as_u16();
+    span.in_scope(|| {
+        tracing::info!(
+            http.method = %method,
+            http.route = %route,
+            http.status_code = status,
+            trace_id = trace_id,
+            parent_span_id = parent_span_id,
+            "http request completed"
+        );
+    });
+    response
+}
+
 /// Build the Axum router for `arkhe-billing-api`.
 pub fn router(state: BillingAppState) -> Router {
     let metrics = Arc::clone(&state.metrics);
@@ -276,6 +338,7 @@ pub fn router(state: BillingAppState) -> Router {
             post(create_portal_session_http),
         )
         .route("/v1/billing/webhooks/stripe", post(stripe_webhook_http))
+        .layer(middleware::from_fn(http_trace_middleware))
         .layer(middleware::from_fn_with_state(
             metrics,
             http_metrics_middleware,
@@ -329,11 +392,10 @@ pub fn authenticate_caller(
     if let Some(oidc_cfg) = &state.oidc {
         if let Some(raw) = auth_header.strip_prefix("Bearer ").map(str::trim) {
             if raw.split('.').count() == 3 {
-                let claims =
-                    arkhe_platform::verify_oidc_jwt(raw, oidc_cfg, now).map_err(|_| {
-                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                        (StatusCode::UNAUTHORIZED, "oidc jwt verification failed")
-                    })?;
+                let claims = arkhe_platform::verify_oidc_jwt(raw, oidc_cfg, now).map_err(|_| {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::UNAUTHORIZED, "oidc jwt verification failed")
+                })?;
                 if state
                     .revocations
                     .as_ref()
@@ -632,21 +694,21 @@ async fn create_checkout_session_http(
             .into_response();
     };
 
-    let success_url = match validate_redirect_url(&input.success_url, &state.allowed_redirect_origins)
-    {
-        Ok(u) => u,
-        Err(err) => {
-            state
-                .metrics
-                .redirect_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("invalid success_url: {err}")})),
-            )
-                .into_response();
-        }
-    };
+    let success_url =
+        match validate_redirect_url(&input.success_url, &state.allowed_redirect_origins) {
+            Ok(u) => u,
+            Err(err) => {
+                state
+                    .metrics
+                    .redirect_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("invalid success_url: {err}")})),
+                )
+                    .into_response();
+            }
+        };
     let cancel_url = match validate_redirect_url(&input.cancel_url, &state.allowed_redirect_origins)
     {
         Ok(u) => u,
@@ -676,14 +738,8 @@ async fn create_checkout_session_http(
             .map(|a| a.stripe_customer_id)
     };
 
-    let idempotency_key = header_text(&headers, "idempotency-key").unwrap_or_else(|| {
-        format!(
-            "chk:{}:{}:{}",
-            caller.tenant_id,
-            plan.plan_tier,
-            now_unix()
-        )
-    });
+    let idempotency_key = header_text(&headers, "idempotency-key")
+        .unwrap_or_else(|| format!("chk:{}:{}:{}", caller.tenant_id, plan.plan_tier, now_unix()));
 
     let stripe_req = CreateCheckoutRequest {
         tenant_id: caller.tenant_id.clone(),
@@ -696,7 +752,11 @@ async fn create_checkout_session_http(
         idempotency_key,
     };
 
-    match state.stripe_client.create_checkout_session(&stripe_req).await {
+    match state
+        .stripe_client
+        .create_checkout_session(&stripe_req)
+        .await
+    {
         Ok(session) => {
             state
                 .metrics
@@ -1026,7 +1086,10 @@ mod tests {
                 self.checkout_calls.lock().unwrap().push(req.clone());
                 Ok(StripeSessionResponse {
                     id: format!("cs_test_{}", req.tenant_id),
-                    url: format!("https://checkout.stripe.com/c/pay/cs_test_{}", req.tenant_id),
+                    url: format!(
+                        "https://checkout.stripe.com/c/pay/cs_test_{}",
+                        req.tenant_id
+                    ),
                 })
             })
         }
@@ -1174,9 +1237,7 @@ mod tests {
         assert!(
             validate_redirect_url("https://user:pass@verify.arkhe.cloud/ok", &allowed).is_err()
         );
-        assert!(
-            validate_redirect_url("https://verify.arkhe.cloud.evil.com/ok", &allowed).is_err()
-        );
+        assert!(validate_redirect_url("https://verify.arkhe.cloud.evil.com/ok", &allowed).is_err());
         assert!(validate_redirect_url("javascript:alert(1)", &allowed).is_err());
     }
 
@@ -1235,8 +1296,8 @@ mod tests {
             )
             .unwrap()
         );
-        let kms_tok = sign_caller_token("acme", "op-svc", now - 10, now + 600, "n-1", kms_seed)
-            .unwrap();
+        let kms_tok =
+            sign_caller_token("acme", "op-svc", now - 10, now + 600, "n-1", kms_seed).unwrap();
         let kms_bearer = format!("Bearer {}", serde_json::to_string(&kms_tok).unwrap());
 
         // 1. Health & readiness probes pass.
@@ -1261,7 +1322,9 @@ mod tests {
         )
         .await;
         assert_eq!(sp, 200, "{tp}");
-        assert!(tp.contains("\"starter\"") && tp.contains("\"pro\"") && tp.contains("\"enterprise\""));
+        assert!(
+            tp.contains("\"starter\"") && tp.contains("\"pro\"") && tp.contains("\"enterprise\"")
+        );
 
         let (sp_kms, _) = raw_http(
             addr,
@@ -1437,9 +1500,15 @@ mod tests {
         // 10. Prometheus /metrics reports checkout, portal, and webhook counters.
         let (sm, tm) = raw_http(addr, "GET", "/metrics", &[], b"").await;
         assert_eq!(sm, 200);
-        assert!(tm.contains("arkhe_billing_checkout_sessions_total 1"), "{tm}");
+        assert!(
+            tm.contains("arkhe_billing_checkout_sessions_total 1"),
+            "{tm}"
+        );
         assert!(tm.contains("arkhe_billing_portal_sessions_total 1"), "{tm}");
-        assert!(tm.contains("arkhe_billing_redirect_rejections_total 1"), "{tm}");
+        assert!(
+            tm.contains("arkhe_billing_redirect_rejections_total 1"),
+            "{tm}"
+        );
     }
 
     #[tokio::test]
