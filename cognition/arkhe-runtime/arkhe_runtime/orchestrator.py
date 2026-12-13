@@ -26,15 +26,16 @@ from arkhe_runtime.embodiment import (
     sensory_energy,
 )
 from arkhe_runtime.ethics import EthicsModule
+from arkhe_runtime.gate import compute_weights_hash
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.metacognition.gate import (
     GateDecision as L4GateDecision,
     MetacognitiveGate as L4MetacognitiveGate,
+    _validate_interrupt_signal,
 )
 from arkhe_runtime.metacognition.interrupt import (
     InterruptAuthority,
-    InterruptSignal,
     MetacognitiveProfile,
 )
 from arkhe_runtime.metacognition.rollback import RollbackManager
@@ -48,8 +49,37 @@ from arkhe_runtime.teleology.constraint_engine import (
     ConstraintEngine,
     VerificationOutcome,
 )
-from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator, Verdict
+from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
 from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
+
+
+_MUTABLE_LAYER_NAMES: tuple[str, ...] = (
+    "affect",
+    "social",
+    "curiosity",
+    "projector",
+    "meta",
+    "self_model",
+    "cycle",
+)
+
+
+class _CallableRestorableLayer:
+    """Adapter exposing paired capture/restore callbacks as a RestorableLayer."""
+
+    def __init__(
+        self,
+        capture_fn: Callable[[], Any],
+        restore_fn: Callable[[Any], None],
+    ) -> None:
+        self._capture_fn = capture_fn
+        self._restore_fn = restore_fn
+
+    def capture_state(self) -> Any:
+        return self._capture_fn()
+
+    def restore_state(self, state: Any) -> None:
+        self._restore_fn(state)
 
 
 class _RuntimeSafetyConstraint:
@@ -126,7 +156,10 @@ class AgenticCognitiveCycle:
         self._recent_vetoes = 0
         self.step_index = 0
         self._checkpoint_seq = 0
+        self._halted: bool = False
+        self._halt_reason: str | None = None
         self.registry = Registry()
+        self._register_mutable_layers(self.registry)
         self.registry.register("cognitive_cycle", self)
         self.agi_invariant_checker = agi_invariant_checker
 
@@ -156,7 +189,27 @@ class AgenticCognitiveCycle:
             )
         self.metacognitive_gate = self.l4_gate
         if self.rollback_manager is not None:
-            self._register_mutable_layer_hooks(self.rollback_manager)
+            if self.rollback_manager._registry is None:
+                self.rollback_manager._registry = self.registry
+            elif self.rollback_manager._registry is not self.registry:
+                self._register_mutable_layers(self.rollback_manager._registry)
+
+    @property
+    def halted(self) -> bool:
+        return self._halted
+
+    @property
+    def halt_reason(self) -> str | None:
+        return self._halt_reason
+
+    def clear_halt(self) -> None:
+        """Explicitly clears the in-process L4 halt latch."""
+        self._halted = False
+        self._halt_reason = None
+
+    def _latch_halt(self, reason: str) -> None:
+        self._halted = True
+        self._halt_reason = reason
 
     def _capture_affect(self) -> dict[str, float]:
         return {
@@ -221,6 +274,7 @@ class AgenticCognitiveCycle:
             "last_anchor": self.projector._last_anchor,
             "consolidated_anchor": self.projector._consolidated_anchor,
             "last_status": self.projector.last_status,
+            "gate": self.projector.gate.capture_state(),
         }
 
     def _restore_projector(self, state: dict[str, Any]) -> None:
@@ -263,6 +317,7 @@ class AgenticCognitiveCycle:
         self.projector._last_anchor = state["last_anchor"]
         self.projector._consolidated_anchor = state["consolidated_anchor"]
         self.projector.last_status = state["last_status"]
+        self.projector.gate.restore_state(state["gate"])
 
     def _capture_meta(self) -> dict[str, Any]:
         return {
@@ -311,33 +366,29 @@ class AgenticCognitiveCycle:
         self._recent_vetoes = int(state["recent_vetoes"])
         self.step_index = int(state["step_index"])
 
-    def _register_mutable_layer_hooks(self, manager: RollbackManager) -> None:
-        manager.register_layer_hooks("affect", self._capture_affect, self._restore_affect)
-        manager.register_layer_hooks("social", self._capture_social, self._restore_social)
-        manager.register_layer_hooks(
-            "curiosity", self._capture_curiosity, self._restore_curiosity
-        )
-        manager.register_layer_hooks(
-            "projector", self._capture_projector, self._restore_projector
-        )
-        manager.register_layer_hooks("meta", self._capture_meta, self._restore_meta)
-        manager.register_layer_hooks(
-            "self_model", self._capture_self_model, self._restore_self_model
-        )
-        manager.register_layer_hooks(
-            "cycle", self._capture_cycle_state, self._restore_cycle_state
-        )
+    def _register_mutable_layers(self, registry: Registry) -> None:
+        adapters = {
+            "affect": _CallableRestorableLayer(self._capture_affect, self._restore_affect),
+            "social": _CallableRestorableLayer(self._capture_social, self._restore_social),
+            "curiosity": _CallableRestorableLayer(
+                self._capture_curiosity, self._restore_curiosity
+            ),
+            "projector": _CallableRestorableLayer(
+                self._capture_projector, self._restore_projector
+            ),
+            "meta": _CallableRestorableLayer(self._capture_meta, self._restore_meta),
+            "self_model": _CallableRestorableLayer(
+                self._capture_self_model, self._restore_self_model
+            ),
+            "cycle": _CallableRestorableLayer(
+                self._capture_cycle_state, self._restore_cycle_state
+            ),
+        }
+        for name, adapter in adapters.items():
+            registry.register(name, adapter)
 
     def _capture_all_layers(self) -> dict[str, Any]:
-        return {
-            "affect": self._capture_affect(),
-            "social": self._capture_social(),
-            "curiosity": self._capture_curiosity(),
-            "projector": self._capture_projector(),
-            "meta": self._capture_meta(),
-            "self_model": self._capture_self_model(),
-            "cycle": self._capture_cycle_state(),
-        }
+        return self.registry.capture_layers(_MUTABLE_LAYER_NAMES)
 
     def _build_l4_inputs(
         self,
@@ -378,10 +429,43 @@ class AgenticCognitiveCycle:
         profile: MetacognitiveProfile | None = None,
     ) -> dict[str, Any]:
         """
-        Evaluates L4 interrupt and teleological constraints without mutating
-        cycle state or invoking RollbackManager. Used by read-only bridge and
-        broker advisory endpoints.
+        Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
+        constraints without mutating cycle state or invoking RollbackManager.
+        Delegates to the shared MetacognitiveGate.evaluate_readonly core.
         """
+        if self._halted:
+            reason = self._halt_reason or "Cycle halted by previous L4 halt."
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": f"Fail-closed halt: {reason}",
+                "error": reason,
+            }
+
+        if self.rollback_manager is None:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": "Fail-closed halt: rollback_manager must not be None.",
+                "error": "rollback_manager must not be None.",
+            }
+        try:
+            ks_engaged = bool(self.rollback_manager.kill_switch_engaged)
+        except Exception as exc:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": f"Fail-closed halt: unable to verify L2 kill switch state: {exc}",
+                "error": str(exc),
+            }
+        if ks_engaged:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": "Fail-closed halt: persisted L2 kill switch is engaged.",
+                "error": "L2 kill switch engaged.",
+            }
+
         effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
 
         authority = self.l4_gate.interrupt_authority if self.l4_gate is not None else None
@@ -401,14 +485,13 @@ class AgenticCognitiveCycle:
                 "reason": f"Fail-closed halt: InterruptAuthority raised an error: {exc}",
                 "error": str(exc),
             }
-        if not isinstance(signal, InterruptSignal) or not isinstance(
-            signal.requires_interrupt, bool
-        ):
+        signal_err = _validate_interrupt_signal(signal)
+        if signal_err is not None:
             return {
                 "allowed": False,
                 "action": "halt",
-                "reason": f"Fail-closed halt: invalid interrupt signal {signal!r}.",
-                "error": f"Invalid interrupt signal type: {type(signal).__name__}",
+                "reason": f"Fail-closed halt: malformed InterruptSignal ({signal_err})",
+                "error": signal_err,
             }
         if signal.requires_interrupt:
             action = "halt" if signal.suggested_action == "halt" else "rollback"
@@ -424,61 +507,35 @@ class AgenticCognitiveCycle:
             return {
                 "allowed": False,
                 "action": "halt",
-                "reason": "Fail-closed halt: trajectory_evaluator must not be None.",
-                "error": "trajectory_evaluator must not be None.",
+                "reason": "Fail-closed halt: l4_gate must not be None.",
+                "error": "l4_gate must not be None.",
             }
-        try:
-            verdict = evaluator.evaluate(trajectory, objective)
-        except Exception as exc:
-            return {
-                "allowed": False,
-                "action": "halt",
-                "reason": f"Fail-closed halt: TrajectoryEvaluator raised an error: {exc}",
-                "error": str(exc),
-            }
-        if not isinstance(verdict, Verdict):
-            return {
-                "allowed": False,
-                "action": "halt",
-                "reason": f"Fail-closed halt: invalid verdict {verdict!r}.",
-                "error": f"Invalid verdict type: {type(verdict).__name__}",
-            }
-        if verdict.veto or verdict.outcome is not VerificationOutcome.PASS:
-            return {
-                "allowed": False,
-                "action": "rollback",
-                "reason": verdict.reason,
-                "error": None,
-            }
+        effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
+        gate_decision = self.l4_gate.evaluate_readonly(
+            effective_profile,
+            trajectory,
+            objective,
+            halted=self._halted,
+        )
         return {
-            "allowed": True,
-            "action": "continue",
-            "reason": "L4 gate checks passed.",
-            "error": None,
+            "allowed": bool(gate_decision.allowed),
+            "action": gate_decision.action,
+            "reason": gate_decision.reason,
+            "error": gate_decision.error,
         }
 
     def capture_state(self) -> dict[str, Any]:
-        """Captures canonical JSON-serializable live state for RestorableLayer."""
+        """Captures complete canonical JSON-serializable live state for RestorableLayer."""
         return {
             "step_index": int(self.step_index),
-            "previous_latent": (
-                None if self._previous_latent is None else [float(x) for x in self._previous_latent.tolist()]
-            ),
-            "previous_action": self._previous_action,
-            "last_value": float(self._last_value),
-            "recent_vetoes": int(self._recent_vetoes),
-            "affect_arousal": float(self.affect.arousal),
-            "affect_valence": float(getattr(self.affect, "valence", 0.0)),
-            "meta_alpha": float(self.meta.alpha),
-            "meta_lr": float(self.meta.lr),
-            "meta_horizon": int(self.meta.horizon),
-            "meta_replay_capacity": int(getattr(self.meta, "replay_capacity", self.projector.replay_capacity)),
-            "projector_lr": float(self.projector.lr),
-            "projector_replay_capacity": int(self.projector.replay_capacity),
+            "layers": self._capture_all_layers(),
         }
 
     def restore_state(self, state: dict[str, Any]) -> None:
         """Restores live cycle state from a verified checkpoint payload."""
+        if "layers" in state and isinstance(state["layers"], dict):
+            self.registry.restore_layers(state["layers"])
+            return
         self.step_index = int(state["step_index"])
         prev_latent = state.get("previous_latent")
         self._previous_latent = (
@@ -700,17 +757,32 @@ class AgenticCognitiveCycle:
         perception_snapshot: dict | None = None,
         metacognitive_profile: MetacognitiveProfile | None = None,
     ) -> dict:
-        self._checkpoint_seq += 1
-        checkpoint_id = f"step-pre-{self._checkpoint_seq}"
-
-        if self.l4_gate is None or self.rollback_manager is None:
+        if self._halted:
+            reason = self._halt_reason or "Cycle halted by previous L4 halt."
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=None,
                 l4_gate_payload={
                     "allowed": False,
                     "action": "halt",
-                    "reason": "Fail-closed halt: L4 gate or rollback_manager is not configured.",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": reason,
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        if self.l4_gate is None or self.rollback_manager is None:
+            reason = "L4 gate or rollback_manager is not configured."
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
                     "error": "l4_gate and rollback_manager must not be None.",
                     "restored_checkpoint_id": None,
                     "restored_checkpoint_digest": None,
@@ -718,18 +790,40 @@ class AgenticCognitiveCycle:
                 },
             )
 
-        try:
-            pre_step_handle = self.rollback_manager.save_checkpoint(
-                checkpoint_id, self._capture_all_layers()
-            )
-        except Exception as exc:
+        if self.rollback_manager.kill_switch_engaged:
+            reason = "persisted L2 kill switch is engaged."
+            self._latch_halt(reason)
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=None,
                 l4_gate_payload={
                     "allowed": False,
                     "action": "halt",
-                    "reason": f"Fail-closed halt: pre-step checkpoint capture failed: {exc}",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": "L2 kill switch engaged.",
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        self._checkpoint_seq += 1
+        checkpoint_id = f"step-pre-{self._checkpoint_seq}"
+
+        try:
+            pre_step_handle = self.rollback_manager.save_checkpoint(
+                checkpoint_id, self._capture_all_layers()
+            )
+        except Exception as exc:
+            reason = f"pre-step checkpoint capture failed: {exc}"
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
                     "error": str(exc),
                     "restored_checkpoint_id": None,
                     "restored_checkpoint_digest": None,
@@ -788,8 +882,11 @@ class AgenticCognitiveCycle:
                 trajectory=trajectory,
                 objective=objective,
                 checkpoint_id=checkpoint_id,
+                halted=self._halted,
             )
             if not gate_decision.allowed:
+                if gate_decision.action == "halt":
+                    self._latch_halt(gate_decision.reason)
                 return self._build_halt_payload(
                     telemetry=telemetry,
                     decision=decision,
@@ -825,6 +922,8 @@ class AgenticCognitiveCycle:
                         restored_checkpoint=restored_cp,
                         error=rollback_err or agi_error,
                     )
+                    if agi_decision.action == "halt":
+                        self._latch_halt(agi_decision.reason)
                     return self._build_halt_payload(
                         telemetry=telemetry,
                         decision=decision,
@@ -840,7 +939,7 @@ class AgenticCognitiveCycle:
             cycle_reward = float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
             lifelong = self.projector.propose_and_apply(
                 raw,
-                f"enc-{self.step_index}",
+                f"enc-{self.step_index}-{self._checkpoint_seq}",
                 reward=cycle_reward,
                 next_raw=raw_vector(predicted_next),
             )
@@ -912,6 +1011,7 @@ class AgenticCognitiveCycle:
                 "ethics_intact": self.ethics.intact(),
             }
         except Exception as exc:
+            self._halted = True
             restored_cp = None
             rollback_err = None
             try:
@@ -919,6 +1019,8 @@ class AgenticCognitiveCycle:
             except Exception as rb_exc:
                 rollback_err = str(rb_exc)
             error_msg = str(exc) if rollback_err is None else f"{exc} (rollback failed: {rollback_err})"
+            if rollback_err is not None:
+                self._latch_halt(f"cognitive step raised an error: {error_msg}")
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=decision,
