@@ -1,48 +1,48 @@
-# arkhe-chain landing (GitHub Pages)
+# Página inicial arkhe-chain (GitHub Pages)
 
-Static presentation site for [arkhe-chain](https://github.com/rafael-arkhe/arkhe-chain).
+Site estático de apresentação para [arkhe-chain](https://github.com/rafael-arkhe/arkhe-chain).
 
 ## Stack
 
 - Vite + React 19 + TypeScript
 - Tailwind CSS v4 (`@tailwindcss/vite`)
-- [Motion](https://motion.dev/) micro-interactions
+- Micro-interações com [Motion](https://motion.dev/)
 
-## Amicro components
+## Componentes Amicro
 
-We intended `npx shadcn@latest add @amicro/<name>`. The Amicro registry returned **HTTP 429** during setup, so four patterns live under `src/components/amicro/` as **vendored MIT equivalents** aligned with [Amicro](https://amicro.dev/) docs (spring magnetic button, blur reveal, pulse dots, mono status bars). Replace with CLI copies when the registry is reachable:
+Pretendíamos executar `npx shadcn@latest add @amicro/<name>`. O registro Amicro retornou **HTTP 429** durante a configuração, portanto quatro padrões vivem em `src/components/amicro/` como **equivalentes MIT embutidos** alinhados à documentação do [Amicro](https://amicro.dev/) (botão magnético com mola, revelação com desfoque, pontos pulsantes, barras de status mono). Substitua por cópias via CLI quando o registro estiver acessível:
 
 ```bash
 npx shadcn@latest add @amicro/magnetic-button @amicro/blur-reveal @amicro/pulse-dots
 ```
 
-## Local development
+## Desenvolvimento local
 
 ```bash
 npm install
 npm run dev
 ```
 
-Preview with the same base path as GitHub Pages:
+Pré-visualize com o mesmo caminho base do GitHub Pages:
 
 ```bash
 npm run build
 npm run preview
 ```
 
-Open `http://localhost:4173/arkhe-chain/`.
+Abra `http://localhost:4173/arkhe-chain/`.
 
 ## GitHub Pages
 
 Workflow: [`.github/workflows/pages.yml`](../.github/workflows/pages.yml).
 
-1. Repo **Settings → Pages → Build and deployment → Source: GitHub Actions**.
-2. Push to `main` runs the workflow; artifact is the Vite `dist/` output.
+1. No repositório: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
+2. Push para `main` executa o workflow; o artefato é a saída `dist/` do Vite.
 
-**Live URL (project site):** `https://rafael-arkhe.github.io/arkhe-chain/`
+**URL publicada (site de projeto):** `https://rafael-arkhe.github.io/arkhe-chain/`
 
-`vite.config.ts` sets `base: '/arkhe-chain/'` for that layout.
+`vite.config.ts` define `base: '/arkhe-chain/'` para esse layout.
 
-## Copy and claims
+## Texto e alegações
 
-Site copy is en-US and matches the crate README / gate record. It does **not** claim homologation; A3/A4 remain PENDING.
+O texto do site está em `en-US` e acompanha o README da crate / registro de gates. Ele **não** reivindica homologação; A3/A4 permanecem PENDENTES.

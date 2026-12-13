@@ -38,6 +38,6 @@ ausência de vulnerabilidades. A cobertura de linhas/ramos não foi medida.
 
 Este diretório não é uma tag/release Git. O workspace não é um checkout Git
 e nenhuma publicação externa foi feita. Para transportar o freeze para um
-repositório, preservar os ficheiros do manifest, verificá-los e registrar então
+repositório, preservar os arquivos do manifest, verificá-los e registrar então
 commit, tag e release segundo o processo desse repositório. Não há aprovação
 implícita de mainnet, lançamento de token ou publicação do dashboard.

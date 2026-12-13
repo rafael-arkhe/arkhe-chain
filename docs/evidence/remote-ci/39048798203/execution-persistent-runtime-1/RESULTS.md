@@ -1,9 +1,9 @@
-# Execution results
+# Resultados de execução
 
-GitHub Actions execution; no protocol freeze or production attestation
+Execução via GitHub Actions; sem congelamento de protocolo ou atestação de produção
 
-Latest attempt per gate; earlier failures remain in results.json.
+Última tentativa por portão; falhas anteriores permanecem em `results.json`.
 
-| Gate | Result | Exit | Log |
+| Portão | Resultado | Saída | Log |
 |---|---|---|---|
 | live-kernel-sql | FAIL | 1 | [01-live-kernel-sql.log](01-live-kernel-sql.log) |
