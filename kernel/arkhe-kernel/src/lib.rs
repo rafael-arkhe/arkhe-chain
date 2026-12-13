@@ -1,5 +1,9 @@
 #![deny(unsafe_code)]
 
+use crate::kill_switch_model::{
+    allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
+    SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
+};
 use arkhe_core::{
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
@@ -7,10 +11,6 @@ use arkhe_core::{
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
-use crate::kill_switch_model::{
-    allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
-    SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
-};
 use std::{
     path::PathBuf,
     sync::Arc,

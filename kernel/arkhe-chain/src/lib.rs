@@ -48,6 +48,7 @@ pub use anchor::{
 pub use arkhe_verify_core::anchor_attestation::{
     AnchorAttestation, AnchorChain, AnchorTimestampProof, AnchorTrustPolicy, AnchorWitnessSignature,
 };
+pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use attest::{
     build_rotation_proof, check_rotation, sign_attestation, AttestOp, AttestPolicy, AttestRegistry,
     AttestStatus, Attestation, Claim, Grant, Receipt, Role, RotationOutcome, ATTEST_AUDIENCE,
@@ -61,7 +62,9 @@ pub use audit_bundle::{
 pub use codec::{decode_block, encode_block, proposer_message};
 pub use consensus::{
     bft_commit, commit_verdict_from_precommits, precommit_to_canonical_vote, total_validator_power,
-    CanonicalVote, CommitVerdict, VoteType, CANONICAL_CHAIN_ID,
+    CanonicalVote, CertifiedVote, CommitVerdict, ConsensusCoreError, EquivocationEvidence,
+    QuorumCertificate, SlashRecord, ValidatorRegistry, ValidatorSet, ViewChangeConfig,
+    ViewChangeDriver, VoteType, CANONICAL_CHAIN_ID,
 };
 pub use contingency::{hold_for_absent_verifier, SettlementContingency};
 pub use error::ChainError;
@@ -81,9 +84,9 @@ pub use operator::{
     OperatorHandle, OperatorRequest, PeerFile,
 };
 pub use p2p::{
-    attest_configured, import_synced, spawn_server, spawn_server_on, spawn_server_with_limits,
-    submit_precommit, submit_tx, sync_canonical, sync_configured, ConfiguredPeer, SyncServer,
-    PRECOMMIT_PROTOCOL, SYNC_PROTOCOL, TX_PROTOCOL,
+    attest_configured, attest_with_view_change, import_synced, spawn_server, spawn_server_on,
+    spawn_server_with_policy, submit_precommit, submit_tx, sync_canonical, sync_configured,
+    ConfiguredPeer, SyncServer, PRECOMMIT_PROTOCOL, SYNC_PROTOCOL, TX_PROTOCOL,
 };
 pub use proof_verification::{
     check_shape, Groth16Verifier, RejectingVerifier, UndeployedVerifier, PHASE0_SELECTOR, SEAL_LEN,
@@ -897,12 +900,23 @@ impl ArkheNode {
     /// change the tip.
     pub fn attest_own_next(&self) -> Result<u64, ChainError> {
         let height = self.committed_height()?.saturating_add(1);
+        let round = match self.next_attest_round(height) {
+            Ok(round) => round,
+            Err(ChainError::UnknownBlock) => return self.committed_height(),
+            Err(error) => return Err(error),
+        };
+        self.attest_own_round(round)
+    }
+
+    /// Sign `round` for the next uncommitted height, allowing view-change recovery
+    /// from round-0 splits via [`ViewChangeDriver`].
+    pub fn attest_own_round(&self, round: u64) -> Result<u64, ChainError> {
+        let height = self.committed_height()?.saturating_add(1);
         let hash = match self.block_hash_at(height) {
             Ok(hash) => hash,
             Err(ChainError::UnknownBlock) => return self.committed_height(),
             Err(error) => return Err(error),
         };
-        let round = self.next_attest_round(height)?;
         let mut vote = Precommit {
             validator_id: self.node_id.clone(),
             height,
@@ -930,84 +944,85 @@ impl ArkheNode {
         self.committed_height()
     }
 
+    /// Build a canonical [`ValidatorSet`] for `epoch` from this node's configured validators.
+    pub fn validator_set(&self, epoch: u64) -> Result<ValidatorSet, ConsensusCoreError> {
+        let total = self.validators.len();
+        let byzantine = total.saturating_sub(1) / 3;
+        let entries = self
+            .validators
+            .iter()
+            .map(|(id, pk)| (id.clone(), pk.to_bytes()));
+        ValidatorSet::from_raw_keys(CHAIN_ID, epoch, entries, byzantine)
+    }
+
+    /// Verify a canonical [`QuorumCertificate`] against this node's configured validator set.
+    pub fn verify_quorum_certificate(
+        &self,
+        cert: &QuorumCertificate,
+        epoch: u64,
+    ) -> Result<(), ConsensusCoreError> {
+        let vs = self.validator_set(epoch)?;
+        cert.verify(&vs)
+    }
+
     /// Highest height whose canonical hash has been accepted by `bft_commit`.
     /// Zero means no height has been committed. This does not change the tip.
     pub fn committed_height(&self) -> Result<u64, ChainError> {
         Ok(self.lock()?.committed)
     }
 
-    /// Accept the next uncommitted height when a single round on its canonical
-    /// hash exceeds two thirds of the configured validators. Live v4 precommits
-    /// are verified and tallied through [`commit_verdict_from_precommits`]. Each
-    /// validator has weight 1 and earlier rounds do not add. The tip hash does
-    /// not change. A height above the next uncommitted one is
-    /// [`ChainError::CommitGap`]. A later missing quorum does not erase a height
-    /// already stored.
+    /// Accept the next uncommitted height when a round-keyed verified verdict
+    /// (`arkhe-consensus-core::bft_commit`) exceeds two thirds of the configured
+    /// validators on the canonical hash, while preserving backward-compatible
+    /// decoding for historical pre-v4 precommit records.
     pub fn bft_commit(&self, height: u64) -> Result<(), ChainError> {
         let path = self.store_path()?;
-        let mut inner = self.lock()?;
-        let canonical = inner
-            .by_height
-            .get(&height)
-            .copied()
-            .ok_or(ChainError::UnknownBlock)?;
-        let mut v4_precommits = Vec::new();
-        let mut has_legacy_preimage = false;
-        let mut legacy_rounds = Vec::new();
-        for ((stored_height, validator_id), stored) in &inner.precommits {
-            if *stored_height != height || stored.block_hash != canonical {
-                continue;
+        let (canonical, has_legacy_preimage, legacy_quorum) = {
+            let inner = self.lock()?;
+            let canonical = inner
+                .by_height
+                .get(&height)
+                .copied()
+                .ok_or(ChainError::UnknownBlock)?;
+            let mut has_legacy = false;
+            let mut legacy_rounds = Vec::new();
+            for ((stored_height, _), stored) in &inner.precommits {
+                if *stored_height == height && stored.block_hash == canonical {
+                    if stored.preimage < 4 {
+                        has_legacy = true;
+                    }
+                    legacy_rounds.push(stored.round);
+                }
             }
-            legacy_rounds.push(stored.round);
-            if stored.preimage == 4 {
-                v4_precommits.push(Precommit {
-                    validator_id: validator_id.clone(),
-                    height,
-                    round: stored.round,
-                    block_hash: stored.block_hash,
-                    parts: 1,
-                    part_hash: stored.block_hash,
-                    chain_id: CHAIN_ID.to_string(),
-                    signature: stored.signature,
-                });
+            let legacy_ok = if has_legacy {
+                if let Some(top) = legacy_rounds.iter().copied().max() {
+                    let votes = legacy_rounds.iter().filter(|r| **r == top).count();
+                    let validators = self.validators.len();
+                    validators > 0 && votes.saturating_mul(3) > validators.saturating_mul(2)
+                } else {
+                    false
+                }
             } else {
-                has_legacy_preimage = true;
-            }
-        }
-        if has_legacy_preimage {
-            let Some(top) = legacy_rounds.iter().copied().max() else {
-                return Err(ChainError::QuorumAbsent);
+                false
             };
-            let votes = legacy_rounds.iter().filter(|round| **round == top).count();
-            let validators = self.validators.len();
-            if validators == 0 || votes.saturating_mul(3) <= validators.saturating_mul(2) {
-                return Err(ChainError::QuorumAbsent);
+            (canonical, has_legacy, legacy_ok)
+        };
+
+        let verdict = self.canonical_commit_verdict(height)?;
+        match verdict {
+            CommitVerdict::Commit { block_id, .. } if block_id == canonical => {}
+            CommitVerdict::Equivocation { .. } => return Err(ChainError::Equivocation),
+            CommitVerdict::InvalidVote { .. } if !has_legacy_preimage => {
+                return Err(ChainError::BadProposerSignature);
             }
-        } else {
-            let validator_power = self.validators.keys().map(|id| (id.clone(), 1)).collect();
-            let validator_keys: std::collections::HashMap<_, _> = self
-                .validators
-                .iter()
-                .map(|(id, key)| (id.clone(), key.clone()))
-                .collect();
-            match commit_verdict_from_precommits(
-                height,
-                canonical,
-                &v4_precommits,
-                &validator_power,
-                &validator_keys,
-            ) {
-                CommitVerdict::Commit {
-                    height: committed_height,
-                    block_id,
-                    ..
-                } if committed_height == height && block_id == canonical => {}
-                CommitVerdict::Commit { .. } => return Err(ChainError::QuorumAbsent),
-                CommitVerdict::QuorumAbsent { .. } => return Err(ChainError::QuorumAbsent),
-                CommitVerdict::Equivocation { .. } => return Err(ChainError::Equivocation),
-                CommitVerdict::InvalidVote { .. } => return Err(ChainError::BadProposerSignature),
+            _ => {
+                if !legacy_quorum {
+                    return Err(ChainError::QuorumAbsent);
+                }
             }
         }
+
+        let mut inner = self.lock()?;
         if height <= inner.committed {
             return Ok(());
         }

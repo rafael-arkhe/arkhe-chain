@@ -252,7 +252,13 @@ impl SqliteActivationStore {
             "INSERT OR IGNORE INTO governed_receipt_mirror_outbox(
                 record_hash, kind, envelope_json, payload_json, mirrored, created_at
              ) VALUES(?1, ?2, ?3, ?4, 0, ?5)",
-            params![&record_hash[..], kind, envelope_json, payload_json, created_at],
+            params![
+                &record_hash[..],
+                kind,
+                envelope_json,
+                payload_json,
+                created_at
+            ],
         )
         .map_err(|e| format_sqlite_err(&e))?;
         let seq: i64 = tx
@@ -299,9 +305,9 @@ impl SqliteActivationStore {
         for row in rows {
             let (seq, hash_bytes, kind, envelope_json, payload_json, last_error, created_at) =
                 row.map_err(|e| format_sqlite_err(&e))?;
-            let hash_arr: [u8; 32] = hash_bytes
-                .try_into()
-                .map_err(|_| "corrupted record_hash in governed_receipt_mirror_outbox".to_string())?;
+            let hash_arr: [u8; 32] = hash_bytes.try_into().map_err(|_| {
+                "corrupted record_hash in governed_receipt_mirror_outbox".to_string()
+            })?;
             out.push(PendingMirrorEnvelope {
                 seq: u64::try_from(seq).map_err(|_| "negative mirror outbox seq".to_string())?,
                 record_hash: hash_arr,
@@ -316,7 +322,11 @@ impl SqliteActivationStore {
     }
 
     /// Mark a queued mirror envelope as durably mirrored into `PgWormGraph`.
-    pub fn mark_mirror_envelope_mirrored(&mut self, seq: u64, mirrored_at: i64) -> Result<(), String> {
+    pub fn mark_mirror_envelope_mirrored(
+        &mut self,
+        seq: u64,
+        mirrored_at: i64,
+    ) -> Result<(), String> {
         let seq_i64 = i64::try_from(seq).map_err(|_| "mirror outbox seq overflow".to_string())?;
         self.conn
             .execute(
