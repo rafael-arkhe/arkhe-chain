@@ -1,0 +1,171 @@
+# Regras de gravação SLO para serviços Tier-1 do arkhe-chain.
+#
+# Serviços Tier-1 cobertos:
+#   - arkhe-runtime (http_routes, server, governed_gateway)
+#   - arkhe-billing-api
+#   - arkhe-verify (arkhe-provenance-mcp)
+#   - arkhe-ask
+#   - arkhe-solana-swap-gateway
+#   - l4-governance-gateway
+#
+# Serviços Tier-2 adiados para fase seguinte (placeholders explícitos):
+#   - arkhe-os-core
+#   - arkhe-ai-mcp
+#   - arkhe-evidence-service
+#   - omninode
+#   - hyperspace-node
+#   - arkhe-license-issuer
+#   - apps/preflight
+#   - apps/melodic-lab
+
+groups:
+  - name: arkhe_tier1_slo_recording
+    interval: 30s
+    rules:
+      # Taxa total de requisições HTTP (normalizando http_requests_total e axum_http_requests_total sem dupla contagem).
+      - record: arkhe:http_requests:rate5m
+        expr: |
+          sum by (job) (rate(http_requests_total[5m]))
+          or
+          sum by (job) (rate(axum_http_requests_total[5m]))
+
+      # Razão de erros HTTP 5xx em múltiplas janelas (5m, 30m, 1h, 6h) para burn-rate de disponibilidade (SLO 99.9%).
+      - record: arkhe:http_errors:ratio_rate5m
+        expr: |
+          (
+            sum by (job) (rate(http_requests_total{status=~"5.."}[5m]))
+            or
+            sum by (job) (rate(axum_http_requests_total{status=~"5.."}[5m]))
+          )
+          /
+          (
+            sum by (job) (rate(http_requests_total[5m]))
+            or
+            sum by (job) (rate(axum_http_requests_total[5m]))
+          )
+
+      - record: arkhe:http_errors:ratio_rate30m
+        expr: |
+          (
+            sum by (job) (rate(http_requests_total{status=~"5.."}[30m]))
+            or
+            sum by (job) (rate(axum_http_requests_total{status=~"5.."}[30m]))
+          )
+          /
+          (
+            sum by (job) (rate(http_requests_total[30m]))
+            or
+            sum by (job) (rate(axum_http_requests_total[30m]))
+          )
+
+      - record: arkhe:http_errors:ratio_rate1h
+        expr: |
+          (
+            sum by (job) (rate(http_requests_total{status=~"5.."}[1h]))
+            or
+            sum by (job) (rate(axum_http_requests_total{status=~"5.."}[1h]))
+          )
+          /
+          (
+            sum by (job) (rate(http_requests_total[1h]))
+            or
+            sum by (job) (rate(axum_http_requests_total[1h]))
+          )
+
+      - record: arkhe:http_errors:ratio_rate6h
+        expr: |
+          (
+            sum by (job) (rate(http_requests_total{status=~"5.."}[6h]))
+            or
+            sum by (job) (rate(axum_http_requests_total{status=~"5.."}[6h]))
+          )
+          /
+          (
+            sum by (job) (rate(http_requests_total[6h]))
+            or
+            sum by (job) (rate(axum_http_requests_total[6h]))
+          )
+
+      # Razão de requisições acima do limite de latência SLO (250ms) em múltiplas janelas (5m, 30m, 1h, 6h).
+      - record: arkhe:http_latency_slow:ratio_rate5m
+        expr: |
+          1 - (
+            (
+              sum by (job) (rate(http_request_duration_seconds_bucket{le="0.25"}[5m]))
+              or
+              sum by (job) (rate(axum_http_requests_duration_seconds_bucket{le="0.25"}[5m]))
+            )
+            /
+            (
+              sum by (job) (rate(http_request_duration_seconds_bucket{le="+Inf"}[5m]))
+              or
+              sum by (job) (rate(axum_http_requests_duration_seconds_bucket{le="+Inf"}[5m]))
+            )
+          )
+
+      - record: arkhe:http_latency_slow:ratio_rate30m
+        expr: |
+          1 - (
+            (
+              sum by (job) (rate(http_request_duration_seconds_bucket{le="0.25"}[30m]))
+              or
+              sum by (job) (rate(axum_http_requests_duration_seconds_bucket{le="0.25"}[30m]))
+            )
+            /
+            (
+              sum by (job) (rate(http_request_duration_seconds_bucket{le="+Inf"}[30m]))
+              or
+              sum by (job) (rate(axum_http_requests_duration_seconds_bucket{le="+Inf"}[30m]))
+            )
+          )
+
+      - record: arkhe:http_latency_slow:ratio_rate1h
+        expr: |
+          1 - (
+            (
+              sum by (job) (rate(http_request_duration_seconds_bucket{le="0.25"}[1h]))
+              or
+              sum by (job) (rate(axum_http_requests_duration_seconds_bucket{le="0.25"}[1h]))
+            )
+            /
+            (
+              sum by (job) (rate(http_request_duration_seconds_bucket{le="+Inf"}[1h]))
+              or
+              sum by (job) (rate(axum_http_requests_duration_seconds_bucket{le="+Inf"}[1h]))
+            )
+          )
+
+      - record: arkhe:http_latency_slow:ratio_rate6h
+        expr: |
+          1 - (
+            (
+              sum by (job) (rate(http_request_duration_seconds_bucket{le="0.25"}[6h]))
+              or
+              sum by (job) (rate(axum_http_requests_duration_seconds_bucket{le="0.25"}[6h]))
+            )
+            /
+            (
+              sum by (job) (rate(http_request_duration_seconds_bucket{le="+Inf"}[6h]))
+              or
+              sum by (job) (rate(axum_http_requests_duration_seconds_bucket{le="+Inf"}[6h]))
+            )
+          )
+
+      # Percentis p95 e p99 de latência HTTP em janela de 5m.
+      - record: arkhe:http_request_duration_seconds:p95_5m
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (job, le) (rate(http_request_duration_seconds_bucket[5m]))
+            or
+            sum by (job, le) (rate(axum_http_requests_duration_seconds_bucket[5m]))
+          )
+
+      - record: arkhe:http_request_duration_seconds:p99_5m
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (job, le) (rate(http_request_duration_seconds_bucket[5m]))
+            or
+            sum by (job, le) (rate(axum_http_requests_duration_seconds_bucket[5m]))
+          )

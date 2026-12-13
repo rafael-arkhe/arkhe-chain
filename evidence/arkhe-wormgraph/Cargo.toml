@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
-arkhe-mmr.workspace = true
+arkhe-mmr = { path = "../arkhe-mmr" }
 blake3.workspace = true
 async-trait.workspace = true
 tokio.workspace = true

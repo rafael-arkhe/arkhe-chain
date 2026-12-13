@@ -1,5 +1,9 @@
 #![deny(unsafe_code)]
 
+use crate::kill_switch_model::{
+    allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
+    SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
+};
 use arkhe_core::{
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
@@ -7,12 +11,9 @@ use arkhe_core::{
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
-use crate::kill_switch_model::{
-    allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
-    SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
-};
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -261,10 +262,11 @@ pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
     capability_gate: CapabilityGate,
     enforce_capability_gate: bool,
+    capability_checker: Option<Arc<dyn CapabilityChecker>>,
     safety_state: EStopState,
     emergency_stop: bool,
-    wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
     agi_gate: agi_gate::AgiGateBinding,
+    wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -280,11 +282,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 capabilities: Vec::new(),
             },
             enforce_capability_gate: false,
+            capability_checker: None,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
+            agi_gate,
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate,
         }
     }
 
@@ -302,11 +305,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 capabilities: Vec::new(),
             },
             enforce_capability_gate: false,
+            capability_checker: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
         }
     }
 
@@ -322,11 +326,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             resolver,
             capability_gate,
             enforce_capability_gate: true,
+            capability_checker: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
         }
     }
 
@@ -538,14 +543,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence: &E,
     ) -> AuthorizationDecision {
-        let now = u64::try_from(intent.claimed_created_at).unwrap_or(0);
-        if self.enforce_capability_gate {
-            if let GateDecision::Deny { reason } = self.check_work_capability(intent, now) {
-                return AuthorizationDecision::Reject {
-                    reason: format!("capability gate denied: {reason:?}"),
-                };
-            }
-        }
         if self.resolver.review_routing_required(intent, policy) {
             return AuthorizationDecision::Reject {
                 reason: "policy requires review routing".into(),
@@ -557,6 +554,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy,
             evidence,
             &agi_gate::AgiAuthorizationMetrics::default(),
+            None,
         )
         .await
     }
@@ -608,15 +606,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
         };
-        if self.enforce_capability_gate {
-            let now_u64 = match u64::try_from(now) {
-                Ok(ts) => ts,
-                Err(_) => return reject("capability gate denied: negative timestamp"),
-            };
-            if let GateDecision::Deny { reason } = self.check_work_capability(intent, now_u64) {
-                return reject(&format!("capability gate denied: {reason:?}"));
-            }
-        }
         if decision.verdict == ReviewVerdict::AutoReject {
             return reject("review router rejected proposal");
         }
@@ -685,6 +674,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy,
             evidence,
             &agi_gate::AgiAuthorizationMetrics::default(),
+            Some(now),
         )
         .await
     }
@@ -696,6 +686,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence: &E,
         _metrics: &agi_gate::AgiAuthorizationMetrics,
+        now: Option<i64>,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
@@ -703,15 +694,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if self.emergency_stop {
             return reject("emergency stop");
         }
-        if self.enforce_capability_gate {
+        if let Some(checker) = &self.capability_checker {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(u64::MAX);
             let action = format!("{:?}", intent.intent_type);
-            match self
-                .capability_gate
-                .decide(&intent.requested_by, &action, &policy.policy_id, now)
+            match checker
+                .check_capability(&intent.requested_by, &action, &policy.policy_id, now)
+                .await
             {
                 GateDecision::Allow { .. } => {}
                 GateDecision::Deny { reason } => {
@@ -879,7 +870,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy,
             proof_digest,
             formal_digest,
-            Some(intent.claimed_created_at),
+            now,
         )
     }
 
@@ -934,28 +925,26 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
         match self.resolver.resolve(intent, policy) {
             PolicyVerdict::Allow => {
-                if self.enforce_capability_gate {
-                    let effective_now = now.unwrap_or(intent.claimed_created_at);
-                    let now_u64 = match u64::try_from(effective_now) {
-                        Ok(ts) => ts,
-                        Err(_) => {
-                            return AuthorizationDecision::Reject {
-                                reason: "capability gate denied: invalid negative timestamp".into(),
-                            };
-                        }
-                    };
-                    match self.capability_gate.decide(
-                        intent.requested_by.as_str(),
-                        intent_action_name(&intent.intent_type),
-                        policy.policy_id.as_str(),
-                        now_u64,
-                    ) {
-                        GateDecision::Allow { .. } => {}
-                        GateDecision::Deny { reason } => {
-                            return AuthorizationDecision::Reject {
-                                reason: format!("capability gate denied: {reason:?}"),
-                            };
-                        }
+                let effective_now = now.unwrap_or(intent.claimed_created_at);
+                let now_u64 = match u64::try_from(effective_now) {
+                    Ok(ts) => ts,
+                    Err(_) => {
+                        return AuthorizationDecision::Reject {
+                            reason: "capability gate denied: invalid negative timestamp".into(),
+                        };
+                    }
+                };
+                match self.capability_gate.decide(
+                    intent.requested_by.as_str(),
+                    intent_action_name(&intent.intent_type),
+                    policy.policy_id.as_str(),
+                    now_u64,
+                ) {
+                    GateDecision::Allow { .. } => {}
+                    GateDecision::Deny { reason } => {
+                        return AuthorizationDecision::Reject {
+                            reason: format!("capability gate denied: {reason:?}"),
+                        };
                     }
                 }
                 let mut bytes = intent.digest().0.to_vec();

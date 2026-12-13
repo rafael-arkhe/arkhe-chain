@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-exclude = ["evidence/arkhe-mmr"]
 members = [
+  "integration/arkhe-federation-proto",
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
   "kernel/arkhe-agi-lean-bridge",
@@ -15,6 +15,7 @@ members = [
   "probes/arkhe-probes",
 
   # Evidence & Provenance (AKG-MMR-v2 + WormGraph + Memory)
+  "evidence/arkhe-mmr",
   "evidence/arkhe-wormgraph",
   "evidence/arkhe-memory",
 
@@ -39,13 +40,13 @@ members = [
 
   # Orchestration & Runtime
   "orchestration/arkhe-runtime",
+  "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
 
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
-  "verification/crates/arkhe-mmr",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
@@ -63,10 +64,10 @@ members = [
   "integration/arkhe-bugbounty",
   "integration/arkhe-exec-adapter",
   "integration/arkhe-ethercat-bus",
-  "integration/arkhe-federation-proto",
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
   "formal/arkhe-tla-trace",
+  "p2p/services/hyperspace-node",
 ]
 
 [workspace.package]
@@ -76,7 +77,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
-arkhe-mmr = { path = "verification/crates/arkhe-mmr" }
+arkhe-mmr = { path = "evidence/arkhe-mmr" }
 arkhe-crypto = { path = "p2p/crates/common/arkhe-crypto" }
 arkhe-test-utils = { path = "p2p/crates/common/arkhe-test-utils" }
 arkhe-omninode-client = { path = "p2p/crates/l1-distribution/arkhe-omninode-client" }
@@ -119,6 +120,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "net", "signal", "io-util"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"

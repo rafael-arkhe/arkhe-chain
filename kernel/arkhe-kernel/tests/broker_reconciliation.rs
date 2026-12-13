@@ -3,9 +3,7 @@
 use arkhe_core::Digest32;
 use arkhe_kernel::{
     broker::{DispatchJournal, Reservation},
-    broker_sqlite::{
-        AuthenticatedOperator, ReconciliationVerdictKind, SqliteDispatchJournal,
-    },
+    broker_sqlite::{AuthenticatedOperator, ReconciliationVerdictKind, SqliteDispatchJournal},
 };
 
 #[test]
