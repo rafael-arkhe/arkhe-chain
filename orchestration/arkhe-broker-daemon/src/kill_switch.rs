@@ -180,6 +180,7 @@ pub async fn serve_unix_socket(
     allowed_operator_uids: Vec<u32>,
     controller: Arc<KillSwitchController>,
     driver: Arc<dyn PreemptionDriver>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let supervisor = arkhe_supervisor::WorkerSupervisor::default();
     let shutdown = supervisor.shutdown_token();
@@ -245,37 +246,36 @@ fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
             .map_err(|e| format!("failed to restrict kill-switch socket permissions: {e}"))?;
     }
 
-    Ok(listener)
-}
-
-async fn run_unix_socket_loop(
-    listener: UnixListener,
-    allowed_operator_uids: Vec<u32>,
-    controller: Arc<KillSwitchController>,
-    driver: Arc<dyn PreemptionDriver>,
-    shutdown: arkhe_supervisor::ShutdownToken,
-) {
-    let mut peer_tasks = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => {
+    let handle = tokio::spawn(async move {
+        let mut peer_tasks = tokio::task::JoinSet::new();
+        loop {
+            if *shutdown.borrow() {
                 break;
             }
-            accept_res = listener.accept() => {
-                let Ok((stream, _addr)) = accept_res else {
-                    break;
-                };
-                let allowed = allowed_operator_uids.clone();
-                let ctrl = controller.clone();
-                let drv = driver.clone();
-                peer_tasks.spawn(async move {
-                    let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
-                });
+            while peer_tasks.try_join_next().is_some() {}
+            tokio::select! {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _addr)) = accepted else {
+                        break;
+                    };
+                    let allowed = allowed_operator_uids.clone();
+                    let ctrl = controller.clone();
+                    let drv = driver.clone();
+                    peer_tasks.spawn(async move {
+                        let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
+                    });
+                }
             }
         }
-        while peer_tasks.try_join_next().is_some() {}
-    }
-    while peer_tasks.join_next().await.is_some() {}
+        drop(listener);
+        while peer_tasks.join_next().await.is_some() {}
+    });
+    Ok(handle)
 }
 
 async fn handle_peer(

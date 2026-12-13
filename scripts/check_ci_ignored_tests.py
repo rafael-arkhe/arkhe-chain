@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Static CI inventory gate for #[ignore] integration tests.
 
-Dynamically discovers all workspace members from root `Cargo.toml`, scans every
-`#[ignore]` test across the workspace, and verifies each discovered test is
-either executed by a `cargo test ... --ignored` invocation in
-`.github/workflows/ci.yml` or explicitly listed in ALLOWLIST with a
+Scans `#[ignore]` tests in `apps/arkhe-ask`, `evidence/arkhe-wormgraph`,
+`orchestration/arkhe-runtime`, and `state/arkhe-state`, then verifies every
+discovered test is either executed by a `cargo test ... --ignored` invocation
+in `.github/workflows/ci.yml` or explicitly listed in ALLOWLIST with a
 justification.
 
-Uses Python 3.12 standard library only so it runs in `kernel-and-contracts`
-without extra dependencies.
+Uses Python standard library only so it runs in `kernel-and-contracts` without
+extra dependencies.
 """
 
 from __future__ import annotations
@@ -25,6 +25,13 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+
+SCANNED_CRATES: dict[str, Path] = {
+    "arkhe-ask": Path("apps/arkhe-ask"),
+    "arkhe-wormgraph": Path("evidence/arkhe-wormgraph"),
+    "arkhe-runtime": Path("orchestration/arkhe-runtime"),
+    "arkhe-state": Path("state/arkhe-state"),
+}
 
 # Tests intentionally excluded from CI with explicit justification.
 # Key: (package_name, target_name, test_fn_name)

@@ -462,7 +462,7 @@ mod tests {
     pub async fn run(&self) -> std::io::Result<()> {
         let listener = self.bind().await?;
         let local_addr = listener.local_addr()?;
-        println!("Servidor OmniNode escutando em {local_addr}");
+        tracing::info!(service = "omninode", listen = %local_addr, "Servidor OmniNode escutando");
         loop {
             let (stream, _addr) = listener.accept().await?;
             let server = self.clone();
