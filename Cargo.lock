@@ -1617,6 +1617,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-lean-bridge",
  "arkhe-core",
+ "arkhe-ethercat-bus",
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-safety-core",

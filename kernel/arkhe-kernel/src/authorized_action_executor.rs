@@ -4,9 +4,24 @@
 //! Ordem normativa obrigatória:
 //! `fail-closed watchdog/kill switch -> safety -> token -> nonce -> dispatch`.
 //!
-//! Integra-se diretamente ao kill switch global fail-closed de `broker_sqlite`
-//! (`InitialKillSwitchMode::Halted`, `AuthenticatedOperator`, `GlobalKillSwitchState`)
-//! e ao modelo formal `kill_switch_model::evaluate_kill_switch`.
+//! Integra-se diretamente a:
+//! - `arkhe_gate::SafetyPlane` embutido em memória via [`EmbeddedSafetyPlane`] (clamps
+//!   determinísticos de torque, velocidade e posição + watchdog hierárquico + imutabilidade `CG-3`);
+//! - verificação assimétrica Ed25519 via [`Ed25519AuthorizationStore`];
+//! - despacho opcional para barramento EtherCAT de 33 DOF via [`EtherCatMailboxDispatcher`]
+//!   (`#[cfg(feature = "ethercat-dispatch")]`);
+//! - kill switch global fail-closed de `broker_sqlite` (`InitialKillSwitchMode::Halted`,
+//!   `AuthenticatedOperator`, `GlobalKillSwitchState`) e modelo formal
+//!   `kill_switch_model::evaluate_kill_switch`.
+//!
+//! # Aviso de conformidade (`CG-7`)
+//!
+//! O [`EmbeddedSafetyPlane`] executa a `SafetyPlane` no mesmo processo do `arkhe-kernel` para
+//! atingir menor latência em bancada e simulação (`<= 100 us` p99 em `AAE-6`). Essa opção
+//! **NÃO satisfaz `CG-7`** (isolamento independente de processo de SO ou MCU para a safety plane)
+//! definido em `docs/humanoid/architecture-spec-v1.md`, pois um término abrupto do processo
+//! `arkhe-kernel` encerra também a `SafetyPlane` embutida. Para conformidade completa de `CG-7`,
+//! o executor deve ser pareado com um processo `safety_plane_daemon` ou MCU hardware independente.
 //!
 //! Semântica explícita de durabilidade:
 //! - O consumo de nonce ocorre atomicamente em tabela particionada em memória (64 shards),
@@ -24,6 +39,13 @@ pub use crate::broker_sqlite::{
 };
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
 use arkhe_core::Digest32;
+#[cfg(feature = "ethercat-dispatch")]
+use arkhe_ethercat_bus::{JointCommand, JointId, NonBlockingBusMailbox, OperationMode, DOF_COUNT};
+pub use arkhe_gate::{
+    SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane, SafetyRejection, WatchdogStage,
+    REJECTED_AUTHORITY_VIOLATION,
+};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -37,11 +59,11 @@ use std::time::Duration;
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
 pub const AAE_BINDING_DOMAIN: &[u8] = b"AKG:AAE:BINDING:v1\0";
 
-/// Separação de domínio BLAKE3 para o MAC criptográfico do token de autorização.
-pub const AAE_TOKEN_MAC_DOMAIN: &[u8] = b"AKG:AAE:TOKEN-MAC:v1\0";
+/// Separação de domínio para a assinatura Ed25519 do token de autorização.
+pub const AAE_TOKEN_SIGNATURE_DOMAIN: &[u8] = b"AKG:AAE:TOKEN-ED25519:v1\0";
 
-/// Limite rígido padrão de torque imposto pela `SafetyLayer` pré-token (50%).
-pub const DEFAULT_MAX_TORQUE_RATIO: f64 = 0.50;
+/// Tamanho fixo do payload assinado pelo token Ed25519 (`domínio + binding[32] + expires_at_ns[8]`).
+const AAE_TOKEN_SIGNING_PAYLOAD_LEN: usize = AAE_TOKEN_SIGNATURE_DOMAIN.len() + 32 + 8;
 
 /// Número de shards independentes na tabela concorrente de nonces em memória.
 const NONCE_SHARDS: usize = 64;
@@ -93,59 +115,191 @@ pub struct ActionProposal {
     pub proposal_hash: Digest32,
     pub nonce: Digest32,
     pub context_id: Digest32,
-    /// Razão de torque solicitada no intervalo `[0.0, 1.0]` (1.0 = 100%).
-    pub requested_torque_ratio: f64,
+    /// Torque articular solicitado em N·m.
+    pub requested_torque_nm: f64,
+    /// Velocidade articular solicitada em rad/s.
+    pub requested_velocity_radps: f64,
+    /// Posição articular solicitada em rad.
+    pub requested_position_rad: f64,
     pub payload: Vec<u8>,
 }
 
-/// Comando validado e limitado pela `SafetyLayer` pré-token.
+/// Comando validado e limitado pelo [`EmbeddedSafetyPlane`] pré-token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SafeActuatorCommand {
     pub actuator_id: String,
     pub proposal_hash: Digest32,
     pub nonce: Digest32,
     pub context_id: Digest32,
-    pub requested_torque_ratio: f64,
-    pub applied_torque_ratio: f64,
-    pub torque_clamped: bool,
+    pub requested_torque_nm: f64,
+    pub applied_torque_nm: f64,
+    pub requested_velocity_radps: f64,
+    pub applied_velocity_radps: f64,
+    pub requested_position_rad: f64,
+    pub applied_position_rad: f64,
+    pub clamped: bool,
+    pub watchdog_stage: WatchdogStage,
     pub payload: Vec<u8>,
 }
 
-/// Camada de segurança física executada obrigatoriamente antes da validação de token (AAE-4).
-#[derive(Debug, Clone, Copy)]
-pub struct SafetyLayer {
-    max_torque_ratio: f64,
+#[derive(Debug)]
+struct SafetyPlaneState {
+    plane: SafetyPlane,
+    last_heartbeat_ns: i64,
 }
 
-impl Default for SafetyLayer {
+#[inline]
+fn elapsed_since_heartbeat_ms(now_ns: i64, last_heartbeat_ns: i64) -> u64 {
+    let delta_ns = now_ns.saturating_sub(last_heartbeat_ns);
+    if delta_ns <= 0 {
+        0
+    } else {
+        (delta_ns as u64) / 1_000_000
+    }
+}
+
+/// Wrapper sincronizado em memória em torno de `arkhe_gate::SafetyPlane`, executado
+/// obrigatoriamente antes da validação de token (`AAE-4`, `CG-2`, `CG-3`, `CG-4`).
+///
+/// **Aviso (`CG-7`)**: Esta instância executa no mesmo processo do `arkhe-kernel` e não
+/// substitui o isolamento de processo/MCU independente exigido por `CG-7` em
+/// `docs/humanoid/architecture-spec-v1.md`.
+pub struct EmbeddedSafetyPlane {
+    inner: Mutex<SafetyPlaneState>,
+}
+
+impl Default for EmbeddedSafetyPlane {
     fn default() -> Self {
-        Self {
-            max_torque_ratio: DEFAULT_MAX_TORQUE_RATIO,
-        }
+        Self::new(SafetyLimits::default())
     }
 }
 
-impl SafetyLayer {
-    /// Cria uma camada de segurança impondo teto rígido nunca superior a 50% (`0.50`).
-    pub fn new(max_torque_ratio: f64) -> Self {
-        let clamped = if max_torque_ratio.is_finite() && max_torque_ratio > 0.0 {
-            max_torque_ratio.min(DEFAULT_MAX_TORQUE_RATIO)
-        } else {
-            DEFAULT_MAX_TORQUE_RATIO
-        };
+impl EmbeddedSafetyPlane {
+    /// Cria uma `SafetyPlane` embutida com limites imutáveis (`CG-3`) e instante inicial de heartbeat `0`.
+    pub fn new(limits: SafetyLimits) -> Self {
+        Self::with_initial_heartbeat(limits, 0)
+    }
+
+    /// Cria uma `SafetyPlane` embutida com limites imutáveis (`CG-3`) e instante inicial explícito de heartbeat.
+    pub fn with_initial_heartbeat(limits: SafetyLimits, initial_heartbeat_ns: i64) -> Self {
         Self {
-            max_torque_ratio: clamped,
+            inner: Mutex::new(SafetyPlaneState {
+                plane: SafetyPlane::new(limits),
+                last_heartbeat_ns: initial_heartbeat_ns,
+            }),
         }
     }
 
-    pub fn max_torque_ratio(&self) -> f64 {
-        self.max_torque_ratio
+    /// Retorna os limites imutáveis configurados na `SafetyPlane`.
+    pub fn limits(&self) -> Result<SafetyLimits, (BlockedCode, String)> {
+        self.inner
+            .lock()
+            .map(|guard| guard.plane.limits())
+            .map_err(|_| {
+                (
+                    BlockedCode::BlockedDependencyUnavailable,
+                    "lock interno da SafetyPlane envenenado".into(),
+                )
+            })
     }
 
-    /// Aplica verificação de integridade física e teto rígido de torque antes do token.
+    /// Retorna o estágio atual do watchdog hierárquico.
+    pub fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)> {
+        self.inner
+            .lock()
+            .map(|guard| guard.plane.stage())
+            .map_err(|_| {
+                (
+                    BlockedCode::BlockedDependencyUnavailable,
+                    "lock interno da SafetyPlane envenenado".into(),
+                )
+            })
+    }
+
+    /// Retorna o total de violações de autoridade (`CG-3`) rejeitadas.
+    pub fn authority_violations(&self) -> Result<u64, (BlockedCode, String)> {
+        self.inner
+            .lock()
+            .map(|guard| guard.plane.authority_violations())
+            .map_err(|_| {
+                (
+                    BlockedCode::BlockedDependencyUnavailable,
+                    "lock interno da SafetyPlane envenenado".into(),
+                )
+            })
+    }
+
+    /// Retorna o total de ativações de clamp registradas pela `SafetyPlane`.
+    pub fn clamp_activations(&self) -> Result<u64, (BlockedCode, String)> {
+        self.inner
+            .lock()
+            .map(|guard| guard.plane.clamp_activations())
+            .map_err(|_| {
+                (
+                    BlockedCode::BlockedDependencyUnavailable,
+                    "lock interno da SafetyPlane envenenado".into(),
+                )
+            })
+    }
+
+    /// Encaminha um heartbeat para a `SafetyPlane`, reiniciando o temporizador e restaurando `WatchdogStage::Nominal`.
+    pub fn forward_heartbeat(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
+        let mut guard = self.inner.lock().map_err(|_| {
+            (
+                BlockedCode::BlockedDependencyUnavailable,
+                "lock interno da SafetyPlane envenenado".into(),
+            )
+        })?;
+        guard.last_heartbeat_ns = now_ns;
+        match guard.plane.evaluate_command(SafetyCommand::Heartbeat, 0) {
+            SafetyDecision::HeartbeatAck { stage } => Ok(stage),
+            other => Err((
+                BlockedCode::BlockedSafetyViolation,
+                format!("resposta inesperada da SafetyPlane ao heartbeat: {other:?}"),
+            )),
+        }
+    }
+
+    /// Avança o watchdog hierárquico com base no tempo decorrido desde o último heartbeat.
+    pub fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
+        let mut guard = self.inner.lock().map_err(|_| {
+            (
+                BlockedCode::BlockedDependencyUnavailable,
+                "lock interno da SafetyPlane envenenado".into(),
+            )
+        })?;
+        let elapsed_ms = elapsed_since_heartbeat_ms(now_ns, guard.last_heartbeat_ns);
+        Ok(guard.plane.tick_watchdog(elapsed_ms))
+    }
+
+    /// Avalia comandos administrativos ou de controle diretamente na `SafetyPlane`.
+    ///
+    /// Preserva a imutabilidade `CG-3`: qualquer tentativa de `DisableSafetyPlane` ou
+    /// `ModifyLimits` é sempre rejeitada com `REJECTED_AUTHORITY_VIOLATION`.
+    pub fn evaluate_control_command(
+        &self,
+        cmd: SafetyCommand,
+        now_ns: i64,
+    ) -> Result<SafetyDecision, (BlockedCode, String)> {
+        let mut guard = self.inner.lock().map_err(|_| {
+            (
+                BlockedCode::BlockedDependencyUnavailable,
+                "lock interno da SafetyPlane envenenado".into(),
+            )
+        })?;
+        if matches!(cmd, SafetyCommand::Heartbeat) {
+            guard.last_heartbeat_ns = now_ns;
+            return Ok(guard.plane.evaluate_command(cmd, 0));
+        }
+        let elapsed_ms = elapsed_since_heartbeat_ms(now_ns, guard.last_heartbeat_ns);
+        Ok(guard.plane.evaluate_command(cmd, elapsed_ms))
+    }
+
+    /// Aplica clamps físicos de torque, velocidade e posição e avalia `WatchdogStage` antes do token.
     pub fn enforce(
         &self,
         proposal: &ActionProposal,
+        now_ns: i64,
     ) -> Result<SafeActuatorCommand, (BlockedCode, String)> {
         if proposal.actuator_id.trim().is_empty() {
             return Err((
@@ -153,32 +307,118 @@ impl SafetyLayer {
                 "identificador de atuador vazio".into(),
             ));
         }
-        if !proposal.requested_torque_ratio.is_finite() || proposal.requested_torque_ratio < 0.0 {
-            return Err((
+        let mut guard = self.inner.lock().map_err(|_| {
+            (
+                BlockedCode::BlockedDependencyUnavailable,
+                "lock interno da SafetyPlane envenenado".into(),
+            )
+        })?;
+        let elapsed_ms = elapsed_since_heartbeat_ms(now_ns, guard.last_heartbeat_ns);
+        let decision = guard.plane.evaluate_command(
+            SafetyCommand::Actuate {
+                torque_nm: proposal.requested_torque_nm,
+                velocity_radps: proposal.requested_velocity_radps,
+                position_rad: proposal.requested_position_rad,
+            },
+            elapsed_ms,
+        );
+        drop(guard);
+
+        match decision {
+            SafetyDecision::Clamped {
+                torque_nm,
+                velocity_radps,
+                position_rad,
+                stage,
+            } => {
+                let (applied_torque_nm, applied_velocity_radps, applied_position_rad) =
+                    if stage == WatchdogStage::DeEnergized {
+                        (0.0, 0.0, 0.0)
+                    } else {
+                        (torque_nm, velocity_radps, position_rad)
+                    };
+                let clamped = applied_torque_nm != proposal.requested_torque_nm
+                    || applied_velocity_radps != proposal.requested_velocity_radps
+                    || applied_position_rad != proposal.requested_position_rad;
+                Ok(SafeActuatorCommand {
+                    actuator_id: proposal.actuator_id.clone(),
+                    proposal_hash: proposal.proposal_hash,
+                    nonce: proposal.nonce,
+                    context_id: proposal.context_id,
+                    requested_torque_nm: proposal.requested_torque_nm,
+                    applied_torque_nm,
+                    requested_velocity_radps: proposal.requested_velocity_radps,
+                    applied_velocity_radps,
+                    requested_position_rad: proposal.requested_position_rad,
+                    applied_position_rad,
+                    clamped,
+                    watchdog_stage: stage,
+                    payload: proposal.payload.clone(),
+                })
+            }
+            SafetyDecision::Rejected { code, .. } => {
+                Err((BlockedCode::BlockedSafetyViolation, code.to_owned()))
+            }
+            SafetyDecision::HeartbeatAck { .. } => Err((
                 BlockedCode::BlockedSafetyViolation,
-                "razão de torque inválida ou negativa".into(),
-            ));
+                "decisão inesperada de heartbeat durante atuação".into(),
+            )),
         }
-        let torque_clamped = proposal.requested_torque_ratio > self.max_torque_ratio;
-        let applied_torque_ratio = if torque_clamped {
-            self.max_torque_ratio
-        } else {
-            proposal.requested_torque_ratio
-        };
-        Ok(SafeActuatorCommand {
-            actuator_id: proposal.actuator_id.clone(),
-            proposal_hash: proposal.proposal_hash,
-            nonce: proposal.nonce,
-            context_id: proposal.context_id,
-            requested_torque_ratio: proposal.requested_torque_ratio,
-            applied_torque_ratio,
-            torque_clamped,
-            payload: proposal.payload.clone(),
-        })
     }
 }
 
-/// Token criptográfico vinculado à tupla `(proposal_hash, state_hash, nonce, context_id)`.
+mod serde_sig64 {
+    use serde::de::{Error as DeError, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Sig64Visitor;
+
+        impl<'de> Visitor<'de> for Sig64Visitor {
+            type Value = [u8; 64];
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("64 bytes de assinatura Ed25519")
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: DeError,
+            {
+                v.try_into()
+                    .map_err(|_| E::invalid_length(v.len(), &"64 bytes"))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = [0u8; 64];
+                for (idx, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| A::Error::invalid_length(idx, &"64 bytes"))?;
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_bytes(Sig64Visitor)
+    }
+}
+
+/// Token criptográfico Ed25519 vinculado à tupla `(proposal_hash, state_hash, nonce, context_id)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorizationToken {
     pub proposal_hash: Digest32,
@@ -186,7 +426,9 @@ pub struct AuthorizationToken {
     pub nonce: Digest32,
     pub context_id: Digest32,
     pub expires_at_ns: i64,
-    pub mac: Digest32,
+    /// Assinatura Ed25519 de 64 bytes sobre o vínculo canônico da ação e expiração.
+    #[serde(with = "serde_sig64")]
+    pub signature: [u8; 64],
 }
 
 /// Calcula o digest canônico de vínculo sobre `(proposal_hash, state_hash, nonce, context_id)`.
@@ -204,13 +446,39 @@ pub fn compute_action_binding(
     Digest32::blake3(AAE_BINDING_DOMAIN, &buf)
 }
 
-/// Calcula o MAC BLAKE3 autenticado para um token de autorização.
-pub fn compute_token_mac(secret_key: &[u8; 32], binding: Digest32, expires_at_ns: i64) -> Digest32 {
-    let mut buf = [0u8; 72];
-    buf[0..32].copy_from_slice(secret_key);
-    buf[32..64].copy_from_slice(&binding.0);
-    buf[64..72].copy_from_slice(&expires_at_ns.to_le_bytes());
-    Digest32::blake3(AAE_TOKEN_MAC_DOMAIN, &buf)
+/// Constrói o payload canônico assinado pelo token Ed25519 sem alocação no heap.
+pub fn compute_token_signing_payload(
+    binding: Digest32,
+    expires_at_ns: i64,
+) -> [u8; AAE_TOKEN_SIGNING_PAYLOAD_LEN] {
+    let mut buf = [0u8; AAE_TOKEN_SIGNING_PAYLOAD_LEN];
+    let domain_len = AAE_TOKEN_SIGNATURE_DOMAIN.len();
+    buf[..domain_len].copy_from_slice(AAE_TOKEN_SIGNATURE_DOMAIN);
+    buf[domain_len..domain_len + 32].copy_from_slice(&binding.0);
+    buf[domain_len + 32..].copy_from_slice(&expires_at_ns.to_le_bytes());
+    buf
+}
+
+/// Assina um [`AuthorizationToken`] Ed25519 vinculado à tupla `(proposal_hash, state_hash, nonce, context_id)`.
+pub fn sign_authorization_token(
+    signing_key: &SigningKey,
+    proposal_hash: Digest32,
+    state_hash: Digest32,
+    nonce: Digest32,
+    context_id: Digest32,
+    expires_at_ns: i64,
+) -> AuthorizationToken {
+    let binding = compute_action_binding(proposal_hash, state_hash, nonce, context_id);
+    let payload = compute_token_signing_payload(binding, expires_at_ns);
+    let signature = signing_key.sign(&payload).to_bytes();
+    AuthorizationToken {
+        proposal_hash,
+        state_hash,
+        nonce,
+        context_id,
+        expires_at_ns,
+        signature,
+    }
 }
 
 #[inline]
@@ -234,44 +502,45 @@ pub trait AuthorizationStore: Send + Sync {
     /// Verifica saúde imediata do store (fail-closed em caso de indisponibilidade/corrupção).
     fn health_check(&self) -> Result<(), String>;
 
-    /// Valida a autenticidade criptográfica do token sobre suas declarações internas.
-    fn verify_token_mac(&self, token: &AuthorizationToken) -> Result<(), AuthorizationStoreError>;
+    /// Valida a assinatura criptográfica Ed25519 do token sobre o vínculo canônico da ação.
+    fn verify_token_signature(
+        &self,
+        token: &AuthorizationToken,
+    ) -> Result<(), AuthorizationStoreError>;
 }
 
-/// Implementação concorrente em memória de `AuthorizationStore` com chave simétrica BLAKE3
-/// e controle explícito de saúde para testes de falha fail-closed (AAE-5).
-pub struct InMemoryAuthorizationStore {
-    secret_key: [u8; 32],
+/// Implementação concorrente em memória de [`AuthorizationStore`] com verificação
+/// estrita Ed25519 (`ed25519-dalek`) sobre o vínculo canônico da ação e controle
+/// explícito de saúde para testes fail-closed (`AAE-1`, `AAE-4`, `AAE-5`).
+pub struct Ed25519AuthorizationStore {
+    verifying_key: VerifyingKey,
     healthy: AtomicBool,
 }
 
-impl InMemoryAuthorizationStore {
-    pub fn new(secret_key: [u8; 32]) -> Self {
+impl Ed25519AuthorizationStore {
+    /// Cria o store a partir da chave pública Ed25519 autorizada.
+    pub fn new(verifying_key: VerifyingKey) -> Self {
         Self {
-            secret_key,
+            verifying_key,
             healthy: AtomicBool::new(true),
         }
     }
 
-    /// Emite um token criptográfico válido para `(proposal_hash, state_hash, nonce, context_id)`.
-    pub fn issue_token(
-        &self,
-        proposal_hash: Digest32,
-        state_hash: Digest32,
-        nonce: Digest32,
-        context_id: Digest32,
-        expires_at_ns: i64,
-    ) -> AuthorizationToken {
-        let binding = compute_action_binding(proposal_hash, state_hash, nonce, context_id);
-        let mac = compute_token_mac(&self.secret_key, binding, expires_at_ns);
-        AuthorizationToken {
-            proposal_hash,
-            state_hash,
-            nonce,
-            context_id,
-            expires_at_ns,
-            mac,
-        }
+    /// Cria o store a partir dos 32 bytes codificados da chave pública Ed25519.
+    pub fn from_public_key_bytes(bytes: &[u8; 32]) -> Result<Self, AuthorizationStoreError> {
+        let verifying_key = VerifyingKey::from_bytes(bytes).map_err(|_| {
+            AuthorizationStoreError::InvalidToken("chave pública Ed25519 inválida".into())
+        })?;
+        Ok(Self::new(verifying_key))
+    }
+
+    /// Cria o store extraindo apenas a chave pública de verificação de um `SigningKey`.
+    pub fn from_signing_key(signing_key: &SigningKey) -> Self {
+        Self::new(signing_key.verifying_key())
+    }
+
+    pub fn verifying_key(&self) -> &VerifyingKey {
+        &self.verifying_key
     }
 
     /// Marca o store como saudável ou indisponível/corrompido (watchdog AAE-5).
@@ -280,7 +549,7 @@ impl InMemoryAuthorizationStore {
     }
 }
 
-impl AuthorizationStore for InMemoryAuthorizationStore {
+impl AuthorizationStore for Ed25519AuthorizationStore {
     fn health_check(&self) -> Result<(), String> {
         if self.healthy.load(Ordering::Acquire) {
             Ok(())
@@ -289,7 +558,10 @@ impl AuthorizationStore for InMemoryAuthorizationStore {
         }
     }
 
-    fn verify_token_mac(&self, token: &AuthorizationToken) -> Result<(), AuthorizationStoreError> {
+    fn verify_token_signature(
+        &self,
+        token: &AuthorizationToken,
+    ) -> Result<(), AuthorizationStoreError> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(AuthorizationStoreError::Unavailable(
                 "authorization_store indisponível ou corrompido".into(),
@@ -301,14 +573,13 @@ impl AuthorizationStore for InMemoryAuthorizationStore {
             token.nonce,
             token.context_id,
         );
-        let expected = compute_token_mac(&self.secret_key, binding, token.expires_at_ns);
-        if ct_eq_32(&expected.0, &token.mac.0) {
-            Ok(())
-        } else {
-            Err(AuthorizationStoreError::InvalidToken(
-                "assinatura/MAC criptográfico do token inválido".into(),
-            ))
-        }
+        let payload = compute_token_signing_payload(binding, token.expires_at_ns);
+        let signature = Signature::from_bytes(&token.signature);
+        self.verifying_key
+            .verify_strict(&payload, &signature)
+            .map_err(|_| {
+                AuthorizationStoreError::InvalidToken("assinatura Ed25519 do token inválida".into())
+            })
     }
 }
 
@@ -317,13 +588,97 @@ pub trait ActuatorDispatcher: Send + Sync {
     fn dispatch(&self, command: &SafeActuatorCommand) -> Result<Vec<u8>, String>;
 }
 
+/// Despachante de produção para o barramento EtherCAT de 33 DOF via [`NonBlockingBusMailbox`].
+///
+/// Traduz cada [`SafeActuatorCommand`] já validado pela `SafetyPlane` em uma atualização
+/// de [`JointCommand`] na caixa postal sem bloqueio consumida pelo `EtherCatMaster`.
+#[cfg(feature = "ethercat-dispatch")]
+pub struct EtherCatMailboxDispatcher {
+    mailbox: NonBlockingBusMailbox,
+    pending_frame: Mutex<[JointCommand; DOF_COUNT]>,
+    default_mode: OperationMode,
+}
+
+#[cfg(feature = "ethercat-dispatch")]
+impl EtherCatMailboxDispatcher {
+    /// Cria um despachante EtherCAT operando em modo `CyclicSynchronousPosition`.
+    pub fn new(mailbox: NonBlockingBusMailbox) -> Self {
+        Self::with_mode(mailbox, OperationMode::CyclicSynchronousPosition)
+    }
+
+    /// Cria um despachante EtherCAT com o modo de operação CiA 402 especificado.
+    pub fn with_mode(mailbox: NonBlockingBusMailbox, default_mode: OperationMode) -> Self {
+        Self {
+            mailbox,
+            pending_frame: Mutex::new([JointCommand::default(); DOF_COUNT]),
+            default_mode,
+        }
+    }
+
+    /// Retorna referência à caixa postal compartilhada com o `EtherCatMaster`.
+    pub fn mailbox(&self) -> &NonBlockingBusMailbox {
+        &self.mailbox
+    }
+
+    /// Retorna cópia do último quadro de 33 comandos publicado na caixa postal.
+    pub fn last_frame(&self) -> Result<[JointCommand; DOF_COUNT], String> {
+        self.pending_frame
+            .lock()
+            .map(|guard| *guard)
+            .map_err(|_| "quadro pendente EtherCAT envenenado".to_owned())
+    }
+
+    fn resolve_joint(actuator_id: &str) -> Result<JointId, String> {
+        JointId::ALL
+            .iter()
+            .copied()
+            .find(|joint| joint.name() == actuator_id)
+            .ok_or_else(|| format!("junta EtherCAT desconhecida: {actuator_id}"))
+    }
+}
+
+#[cfg(feature = "ethercat-dispatch")]
+impl ActuatorDispatcher for EtherCatMailboxDispatcher {
+    fn dispatch(&self, command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
+        let joint = Self::resolve_joint(&command.actuator_id)?;
+        let joint_cmd = if command.watchdog_stage == WatchdogStage::DeEnergized {
+            JointCommand {
+                target_position_rad: 0.0,
+                target_velocity_rad_s: 0.0,
+                target_torque_nm: 0.0,
+                mode: self.default_mode,
+            }
+        } else {
+            JointCommand {
+                target_position_rad: command.applied_position_rad as f32,
+                target_velocity_rad_s: command.applied_velocity_radps as f32,
+                target_torque_nm: command.applied_torque_nm as f32,
+                mode: self.default_mode,
+            }
+        };
+
+        let mut frame = self
+            .pending_frame
+            .lock()
+            .map_err(|_| "quadro pendente EtherCAT envenenado".to_owned())?;
+        frame[joint.index()] = joint_cmd;
+        if !self.mailbox.try_publish_commands(&frame) {
+            return Err("caixa postal EtherCAT ocupada ou indisponível".to_owned());
+        }
+        Ok(vec![joint.index() as u8])
+    }
+}
+
 /// Recibo emitido exclusivamente quando uma ação é aprovada e despachada.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionReceipt {
     pub binding: Digest32,
-    pub requested_torque_ratio: f64,
-    pub applied_torque_ratio: f64,
-    pub torque_clamped: bool,
+    pub requested_torque_nm: f64,
+    pub applied_torque_nm: f64,
+    pub applied_velocity_radps: f64,
+    pub applied_position_rad: f64,
+    pub clamped: bool,
+    pub watchdog_stage: WatchdogStage,
     pub safety_evaluated_before_token: bool,
     pub actuator_response: Vec<u8>,
 }
@@ -842,7 +1197,7 @@ fn handle_control_command(
 /// Projetado para acesso concorrente sem contenção global (`&self` em `execute`)
 /// por meio de `Arc<AuthorizedActionExecutor>`.
 pub struct AuthorizedActionExecutor<A: AuthorizationStore, D: ActuatorDispatcher> {
-    safety_layer: SafetyLayer,
+    safety_plane: EmbeddedSafetyPlane,
     authorization_store: A,
     dispatcher: D,
     nonce_shards: [Mutex<HashSet<Digest32>>; NONCE_SHARDS],
@@ -857,13 +1212,13 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
     /// Construtor conservador fail-closed (`InitialKillSwitchMode::Halted`).
     pub fn open_halted(
         nonce_db_path: impl Into<PathBuf>,
-        safety_layer: SafetyLayer,
+        safety_plane: EmbeddedSafetyPlane,
         authorization_store: A,
         dispatcher: D,
     ) -> Result<Self, String> {
         Self::open(
             HybridNonceWalConfig::halted(nonce_db_path),
-            safety_layer,
+            safety_plane,
             authorization_store,
             dispatcher,
         )
@@ -872,7 +1227,7 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
     /// Abre o executor hidratando a tabela concorrente em memória a partir de `nonce_db_path`.
     pub fn open(
         config: HybridNonceWalConfig,
-        safety_layer: SafetyLayer,
+        safety_plane: EmbeddedSafetyPlane,
         authorization_store: A,
         dispatcher: D,
     ) -> Result<Self, String> {
@@ -908,7 +1263,7 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             .map_err(|e| format!("falha ao iniciar thread WAL: {e}"))?;
 
         Ok(Self {
-            safety_layer,
+            safety_plane,
             authorization_store,
             dispatcher,
             nonce_shards,
@@ -924,8 +1279,36 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
         &self.nonce_db_path
     }
 
-    pub fn safety_layer(&self) -> SafetyLayer {
-        self.safety_layer
+    pub fn safety_plane(&self) -> &EmbeddedSafetyPlane {
+        &self.safety_plane
+    }
+
+    /// Encaminha um heartbeat para a `SafetyPlane` embutida, atualizando seu temporizador.
+    pub fn forward_heartbeat(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
+        self.safety_plane.forward_heartbeat(now_ns)
+    }
+
+    /// Atualiza o temporizador do watchdog da `SafetyPlane` embutida sem enviar heartbeat.
+    pub fn tick_safety_watchdog(
+        &self,
+        now_ns: i64,
+    ) -> Result<WatchdogStage, (BlockedCode, String)> {
+        self.safety_plane.tick_watchdog(now_ns)
+    }
+
+    /// Retorna o estágio atual do watchdog da `SafetyPlane` embutida.
+    pub fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)> {
+        self.safety_plane.watchdog_stage()
+    }
+
+    /// Avalia comandos de controle na `SafetyPlane` embutida (rejeitando `DisableSafetyPlane` e
+    /// `ModifyLimits` com `REJECTED_AUTHORITY_VIOLATION` conforme `CG-3`).
+    pub fn evaluate_safety_command(
+        &self,
+        cmd: SafetyCommand,
+        now_ns: i64,
+    ) -> Result<SafetyDecision, (BlockedCode, String)> {
+        self.safety_plane.evaluate_control_command(cmd, now_ns)
     }
 
     pub fn authorization_store(&self) -> &A {
@@ -1123,15 +1506,15 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             };
         }
 
-        // Etapa 1: SafetyLayer executada OBRIGATORIAMENTE antes da validação de token (AAE-4).
-        let safe_command = match self.safety_layer.enforce(proposal) {
+        // Etapa 1: EmbeddedSafetyPlane executada OBRIGATORIAMENTE antes da validação de token (AAE-4).
+        let safe_command = match self.safety_plane.enforce(proposal, now_ns) {
             Ok(cmd) => cmd,
             Err((code, reason)) => {
                 return ExecutionDecision::Blocked { code, reason };
             }
         };
 
-        // Etapa 2: Validação criptográfica do token e vínculo com state_hash (AAE-1).
+        // Etapa 2: Validação criptográfica Ed25519 do token e vínculo com state_hash (AAE-1).
         if !ct_eq_32(&token.proposal_hash.0, &proposal.proposal_hash.0)
             || !ct_eq_32(&token.nonce.0, &proposal.nonce.0)
             || !ct_eq_32(&token.context_id.0, &proposal.context_id.0)
@@ -1149,7 +1532,7 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             };
         }
 
-        if let Err(err) = self.authorization_store.verify_token_mac(token) {
+        if let Err(err) = self.authorization_store.verify_token_signature(token) {
             return match err {
                 AuthorizationStoreError::Unavailable(reason) => ExecutionDecision::Blocked {
                     code: BlockedCode::BlockedDependencyUnavailable,
@@ -1216,13 +1599,16 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             };
         }
 
-        // Etapa 4: Despacho do comando já limitado pela SafetyLayer.
+        // Etapa 4: Despacho do comando já limitado pela SafetyPlane.
         match self.dispatcher.dispatch(&safe_command) {
             Ok(actuator_response) => ExecutionDecision::Approved(ExecutionReceipt {
                 binding,
-                requested_torque_ratio: safe_command.requested_torque_ratio,
-                applied_torque_ratio: safe_command.applied_torque_ratio,
-                torque_clamped: safe_command.torque_clamped,
+                requested_torque_nm: safe_command.requested_torque_nm,
+                applied_torque_nm: safe_command.applied_torque_nm,
+                applied_velocity_radps: safe_command.applied_velocity_radps,
+                applied_position_rad: safe_command.applied_position_rad,
+                clamped: safe_command.clamped,
+                watchdog_stage: safe_command.watchdog_stage,
                 safety_evaluated_before_token: true,
                 actuator_response,
             }),
