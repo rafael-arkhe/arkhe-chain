@@ -81,7 +81,9 @@ def export_salesforce_bundle(
     assessment = raw.get("assessment", {}) if isinstance(raw.get("assessment"), dict) else {}
 
     sandbox_org_id = str(raw.get("sandbox_org_id") or "")
-    is_sandbox = raw.get("is_sandbox") if "is_sandbox" in raw else assessment.get("is_sandbox", True)
+    is_sandbox = (
+        raw.get("is_sandbox") if "is_sandbox" in raw else assessment.get("is_sandbox", True)
+    )
     compilation_verified = (
         raw.get("salesforce_compilation_verified")
         if "salesforce_compilation_verified" in raw
@@ -188,7 +190,9 @@ def export_podman_bundle(
     vectors = raw.get("vectors", [])
     if isinstance(vectors, list) and vectors:
         vectors_total = len(vectors)
-        vectors_passed = sum(1 for v in vectors if isinstance(v, dict) and v.get("status") == "PASS")
+        vectors_passed = sum(
+            1 for v in vectors if isinstance(v, dict) and v.get("status") == "PASS"
+        )
     else:
         vectors_total = raw.get("vectors_total")
         vectors_passed = raw.get("vectors_passed")
@@ -241,25 +245,36 @@ def _add_common_signing_args(p: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Export real CI/runtime outputs into signed release-ledger JSON bundles.")
+    parser = argparse.ArgumentParser(
+        description="Export real CI/runtime outputs into signed release-ledger JSON bundles."
+    )
     sub = parser.add_subparsers(dest="kind", required=True)
 
-    p_sf = sub.add_parser("salesforce", help="Export Salesforce validation.json into arkhe-evidence-salesforce-sandbox/v1")
+    p_sf = sub.add_parser(
+        "salesforce",
+        help="Export Salesforce validation.json into arkhe-evidence-salesforce-sandbox/v1",
+    )
     p_sf.add_argument("--validation-json", type=Path, required=True)
     p_sf.add_argument("--ci-run-id", required=True)
     _add_common_signing_args(p_sf)
 
-    p_win = sub.add_parser("windows", help="Export Windows signed release into arkhe-evidence-windows-release/v1")
+    p_win = sub.add_parser(
+        "windows", help="Export Windows signed release into arkhe-evidence-windows-release/v1"
+    )
     p_win.add_argument("--sha256sums", type=Path, required=True)
     p_win.add_argument("--msi", type=Path, default=None)
     p_win.add_argument("--release-tag", required=True)
     p_win.add_argument("--version", required=True)
     p_win.add_argument("--channel", choices=["stable", "beta"], default="stable")
-    p_win.add_argument("--signing-provider", choices=["azure-trusted-signing", "digicert-keylocker"], required=True)
+    p_win.add_argument(
+        "--signing-provider", choices=["azure-trusted-signing", "digicert-keylocker"], required=True
+    )
     p_win.add_argument("--ci-run-id", required=True)
     _add_common_signing_args(p_win)
 
-    p_pod = sub.add_parser("podman", help="Export Podman 22-vector report into arkhe-evidence-podman-runtime/v1")
+    p_pod = sub.add_parser(
+        "podman", help="Export Podman 22-vector report into arkhe-evidence-podman-runtime/v1"
+    )
     p_pod.add_argument("--report-json", type=Path, required=True)
     p_pod.add_argument("--host-os-arch", required=True)
     _add_common_signing_args(p_pod)
@@ -316,7 +331,9 @@ def main(argv: list[str] | None = None) -> int:
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"PASS: exported verified {args.kind} ledger bundle to {args.out} (payload_sha256={verify_res['payload_sha256']})")
+    print(
+        f"PASS: exported verified {args.kind} ledger bundle to {args.out} (payload_sha256={verify_res['payload_sha256']})"
+    )
     return 0
 
 

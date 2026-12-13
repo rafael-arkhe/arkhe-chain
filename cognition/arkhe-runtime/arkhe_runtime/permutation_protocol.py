@@ -12,7 +12,9 @@ from collections.abc import Sequence
 import numpy as np
 
 
-def _propose_derangement(rng: np.random.RandomState, size: int, inner: int = 64) -> np.ndarray | None:
+def _propose_derangement(
+    rng: np.random.RandomState, size: int, inner: int = 64
+) -> np.ndarray | None:
     if size < 2:
         return None
     for _ in range(inner):
