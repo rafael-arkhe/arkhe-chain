@@ -7,8 +7,8 @@ use arkhe_pix_bcb_native::certificates::{
 };
 use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
 use arkhe_pix_bcb_native::psp::{
-    CobCalendario, CobRequest, CobStatus, CobValor, OAuth2TokenConfig, PspHttpRequest,
-    PspTransport, TransportError,
+    CobCalendario, CobRequest, CobStatus, CobValor, OAuth2Config, PspHttpRequest, PspTransport,
+    TransportError,
 };
 use arkhe_pix_bcb_native::x509::{certificate_sha256, IcpBrasilPolicy, TrustAnchorStore};
 use arkhe_pix_bcb_native::NativeBcbClient as BcbClient;
@@ -246,8 +246,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
     client_roots
         .add(CertificateDer::from(ca_der.clone()))
         .unwrap();
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
             .build()
@@ -501,8 +500,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
     client_roots
         .add(CertificateDer::from(ca_der.clone()))
         .unwrap();
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
             .build()
@@ -633,27 +631,23 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
         .unwrap(),
     );
 
-    let client =
-        BcbClient::new(format!("https://localhost:{port}/pix/v2")).with_transport(transport);
+    let client = BcbClient::new(format!("https://localhost:{port}/pix/v2"))
+        .with_transport(transport)
+        .with_oauth2(OAuth2Config {
+            token_url: format!("https://localhost:{port}/oauth/token"),
+            client_id: "pix-client".into(),
+            client_secret: "pix-secret".into(),
+            scope: Some("cob.write cob.read pix.read".into()),
+            refresh_margin_secs: 30,
+        });
 
     let token = client
-        .authenticate_oauth2(
-            &registry,
-            &client_fp,
-            Environment::Pix,
-            now,
-            &OAuth2TokenConfig {
-                token_url: format!("https://localhost:{port}/oauth/token"),
-                client_id: "pix-client".into(),
-                client_secret: "pix-secret".into(),
-                scope: Some("cob.write cob.read pix.read".into()),
-            },
-        )
+        .acquire_oauth_token(&registry, &client_fp, Environment::Pix, now)
         .unwrap();
-    assert_eq!(token.access_token, "live-mtls-bearer-token");
+    assert_eq!(token, "live-mtls-bearer-token");
 
     let put_resp = client
-        .create_cob_with_txid(
+        .put_cob(
             &registry,
             &client_fp,
             Environment::Pix,
@@ -679,7 +673,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
     assert_eq!(get_resp.status, CobStatus::Concluida);
 
     let pix = client
-        .get_pix(&registry, &client_fp, Environment::Pix, now, e2eid)
+        .get_pix_settlement(&registry, &client_fp, Environment::Pix, now, e2eid)
         .unwrap();
     assert_eq!(pix.end_to_end_id, e2eid);
     assert_eq!(pix.valor, "150.00");
