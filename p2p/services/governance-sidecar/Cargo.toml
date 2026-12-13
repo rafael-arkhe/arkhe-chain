@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 arkhe-ann-spec.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
+arkhe-governance-journal.workspace = true
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-openclaw.workspace = true
 arkhe-telemetry.workspace = true
@@ -19,3 +20,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["process"] }

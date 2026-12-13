@@ -1,10 +1,11 @@
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
 use crate::lease::GateDecisionLease;
 use crate::ledger::AuditLedgerEntry;
-use crate::quorum::{GovernanceEngine, ProposalEvaluationResult};
+use crate::quorum::{current_unix_timestamp, GovernanceEngine, ProposalEvaluationResult};
 use arkhe_ann_spec::RsiEvidenceBundle;
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
+    SignedGovernanceEnvelope,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -58,6 +59,17 @@ pub enum IpcRequest {
         proposal_id: String,
         attestations: Vec<HumanQuorumAttestation>,
     },
+    SubmitHumanQuorumAttestations {
+        runtime_id: String,
+        proposal_id: String,
+        attestations: Vec<HumanQuorumAttestation>,
+    },
+    VerifyGovernanceEnvelope {
+        runtime_id: String,
+        envelope: SignedGovernanceEnvelope,
+        #[serde(default)]
+        now: Option<u64>,
+    },
     GetAuditLedger,
 }
 
@@ -107,11 +119,27 @@ pub async fn dispatch_request(
     let mut guard = engine.lock().await;
     match request {
         IpcRequest::Health => {
-            if let Err(err) = guard.ledger().verify_chain() {
+            let ledger_ok = guard.ledger().verify_chain();
+            if let Err(err) = ledger_ok {
                 return IpcResponse::Error {
                     message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
                 };
             }
+            let journal_ok = guard.replay_journal().health_check();
+            if let Err(err) = journal_ok {
+                return IpcResponse::Error {
+                    message: format!("diário SQLite WAL indisponível: {err}"),
+                };
+            }
+            let mut components = BTreeMap::new();
+            components.insert(
+                "audit_ledger".to_string(),
+                arkhe_health::ComponentStatus::Ready,
+            );
+            components.insert(
+                "replay_journal".to_string(),
+                arkhe_health::ComponentStatus::Ready,
+            );
             IpcResponse::Health {
                 sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
                 validator_count: guard.validator_count(),
@@ -119,6 +147,8 @@ pub async fn dispatch_request(
                 human_quorum_threshold: guard.human_quorum_threshold(),
                 ledger_len: guard.ledger().len(),
                 ledger_head_hash: guard.ledger().head_hash().to_hex(),
+                ready: true,
+                components,
             }
         }
         IpcRequest::EvaluateGate {
@@ -175,12 +205,32 @@ pub async fn dispatch_request(
             runtime_id,
             proposal_id,
             attestations,
-        } => match guard.submit_human_quorum_signatures(&runtime_id, &proposal_id, attestations) {
-            Ok(result) => IpcResponse::ProposalEvaluated { result },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
+        }
+        | IpcRequest::SubmitHumanQuorumAttestations {
+            runtime_id,
+            proposal_id,
+            attestations,
+        } => {
+            match guard.submit_human_quorum_attestations(&runtime_id, &proposal_id, attestations) {
+                Ok(result) => IpcResponse::ProposalEvaluated { result },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::VerifyGovernanceEnvelope {
+            runtime_id: _,
+            envelope,
+            now,
+        } => {
+            let verify_now = now.unwrap_or_else(current_unix_timestamp);
+            match guard.verify_governance_envelope(&envelope, verify_now) {
+                Ok(permit) => IpcResponse::EnvelopeVerified { permit },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
         IpcRequest::GetAuditLedger => {
             let chain_valid = guard.ledger().verify_chain().is_ok();
             IpcResponse::AuditLedger {

@@ -1,8 +1,10 @@
 use arkhe_ann_spec::rsi_evidence::RsiEvidenceBundle;
-use arkhe_core::hash_blake3;
+use arkhe_core::Digest32;
+use arkhe_governance_journal::ReplayJournalError;
 use arkhe_openclaw::{
-    BftVote, GovernanceGateError, HumanQuorumAttestation, ProposalScope, ProposalVerdict,
-    SelfImprovementProposal,
+    BftVote, GovernanceExecutionGate, GovernanceGateError, HumanQuorumAttestation, ProposalScope,
+    ProposalVerdict, SelfImprovementProposal, DEFAULT_MAX_ATTESTATION_AGE_SECS,
+    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS, SIGNED_GOVERNANCE_ENVELOPE_VERSION,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance_sidecar::{
@@ -11,6 +13,7 @@ use governance_sidecar::{
     VerificationOutcome,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 const REAL_RSI_FIXTURE: &str =
     include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
@@ -31,7 +34,9 @@ fn make_valid_evidence_bundle() -> RsiEvidenceBundle {
 
 type KeyList = Vec<(String, SigningKey)>;
 
-fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
+fn build_test_engine_with_journal(
+    replay_journal_path: Option<PathBuf>,
+) -> (GovernanceEngine, KeyList, KeyList) {
     let sidecar_key = deterministic_key(1000);
     let mut validators = HashMap::new();
     let mut val_keys = Vec::new();
@@ -59,11 +64,16 @@ fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: None,
+        replay_journal_path,
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
     })
     .unwrap();
 
     (engine, val_keys, op_keys)
+}
+
+fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
+    build_test_engine_with_journal(None)
 }
 
 #[test]
@@ -88,6 +98,7 @@ fn test_governance_engine_rejects_duplicate_human_verifying_key() {
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: None,
+        replay_journal_path: None,
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
     }) {
         Ok(_) => panic!("Chave pública duplicada entre operadores humanos deve ser rejeitada"),
@@ -105,6 +116,8 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     let (engine, val_keys, op_keys) = build_test_engine();
     let verifier = engine.verifier();
     let validator_set = engine.validator_set().clone();
+    let human_registry = engine.human_registry().clone();
+    let snapshot = engine.reputation_state_snapshot().unwrap();
     let sock_path = std::env::temp_dir().join(format!(
         "arkhe_sidecar_integ_{}_{}.sock",
         std::process::id(),
@@ -193,6 +206,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     }
 
     // 4. Protected SelfImprovementProposal: scope downgrade attempt fails closed via verify_id()
+    let acc_hash = Digest32::from_hex(&valid_bundle.final_accumulator_hash).unwrap();
     let proposal = SelfImprovementProposal::new(
         "quadratic-agi".to_string(),
         "Update LoRA policy weights".to_string(),
@@ -237,12 +251,13 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         "quadratic-agi".to_string(),
         "Update LoRA policy weights without BFT quorum".to_string(),
         "bafk2-weights-no-qc".to_string(),
-        hash_blake3(b"eval-verdict-no-qc"),
+        acc_hash,
         current_unix_timestamp(),
         ProposalScope::ProtectedWeights,
     );
     let no_qc_resp = client
         .send(&IpcRequest::SubmitProposal {
+            protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
             proposal: no_qc_proposal.clone(),
             round: 1,
@@ -399,18 +414,37 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
                 )
                 .unwrap();
 
-            // Verify offline against pinned ValidatorSet and HumanQuorumRegistry
-            let permit = GovernanceExecutionGate::verify_envelope(
+            let env = result
+                .governance_envelope
+                .expect("SignedGovernanceEnvelope v2 issued");
+            assert_eq!(env.version, SIGNED_GOVERNANCE_ENVELOPE_VERSION);
+            assert_eq!(env.reputation_state_root, snapshot.reputation_state_root());
+            assert_eq!(env.jailed_set_root, snapshot.jailed_set_root());
+            assert_ne!(env.human_registry_hash, Digest32::ZERO);
+            assert_ne!(env.envelope_hash, Digest32::ZERO);
+
+            // Verify offline against pinned ValidatorSet, HumanQuorumRegistry, and ReputationStateSnapshot
+            let verified_permit = GovernanceExecutionGate::verify_envelope(
                 &env,
                 &validator_set,
                 &human_registry,
+                &snapshot,
+                DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
                 now,
                 DEFAULT_MAX_ATTESTATION_AGE_SECS,
             )
-            .expect("offline SignedGovernanceEnvelope verification must pass");
-            assert_eq!(permit.proposal_id, proposal.proposal_id);
-            assert_eq!(permit.verdict, ProposalVerdict::RequiresHumanQuorum);
-            assert_eq!(permit.verified_human_signers.len(), 2);
+            .expect("offline SignedGovernanceEnvelope v2 verification must pass");
+            assert_eq!(verified_permit.proposal_id, proposal.proposal_id);
+            assert_eq!(
+                verified_permit.verdict,
+                ProposalVerdict::RequiresHumanQuorum
+            );
+            assert_eq!(verified_permit.verified_human_signers.len(), 2);
+            assert_eq!(
+                verified_permit.reputation_state_root,
+                snapshot.reputation_state_root()
+            );
+            assert_eq!(verified_permit.jailed_set_root, snapshot.jailed_set_root());
             env
         }
         other => panic!("Expected certified ProposalEvaluated, got {other:?}"),
@@ -449,4 +483,107 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
 
     server_handle.abort();
     let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn test_sidecar_replay_journal_blocks_replayed_proposal_across_restarts() {
+    let journal_path = std::env::temp_dir().join(format!(
+        "arkhe_sidecar_replay_{}_{}.sqlite",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+    let _ = std::fs::remove_file(&journal_path);
+
+    let bundle = make_valid_evidence_bundle();
+    let acc_hash = Digest32::from_hex(&bundle.final_accumulator_hash).unwrap();
+    let now = current_unix_timestamp();
+
+    let proposal = SelfImprovementProposal::new(
+        "quadratic-agi".to_string(),
+        "Persistent replay test proposal".to_string(),
+        "bafk2-weights-replay".to_string(),
+        acc_hash,
+        now,
+        ProposalScope::ProtectedWeights,
+    );
+
+    // Instância 1: aprova e consome a proposta no diário SQLite WAL
+    let (bft_votes, atts) = {
+        let (mut engine1, val_keys, op_keys) =
+            build_test_engine_with_journal(Some(journal_path.clone()));
+        let vs = engine1.validator_set().clone();
+        let votes: Vec<BftVote> = val_keys[0..3]
+            .iter()
+            .map(|(vid, sk)| {
+                BftVote::new_signed(&vs, vid.clone(), proposal.proposal_id, true, 1, sk).unwrap()
+            })
+            .collect();
+        let eval = engine1
+            .submit_proposal(
+                "quadratic-agi",
+                proposal.clone(),
+                1,
+                Some(&bundle),
+                votes.clone(),
+            )
+            .unwrap();
+        assert_eq!(eval.verdict, ProposalVerdict::RequiresHumanQuorum);
+
+        let atts: Vec<HumanQuorumAttestation> = op_keys[0..2]
+            .iter()
+            .map(|(oid, sk)| {
+                HumanQuorumAttestation::new_signed(
+                    vs.chain_id(),
+                    vs.epoch(),
+                    oid.clone(),
+                    &proposal,
+                    true,
+                    now,
+                    sk,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let certified = engine1
+            .submit_human_quorum_attestations(
+                "quadratic-agi",
+                &proposal.proposal_id.to_hex(),
+                atts.clone(),
+            )
+            .expect("primeira certificação deve ter sucesso");
+        assert!(certified.execution_permit.is_some());
+        assert!(certified.lease.is_some());
+        assert!(certified.governance_envelope.is_some());
+        (votes, atts)
+    };
+
+    // Instância 2 (após reinício): reenvio da mesma proposta deve falhar no diário WAL
+    {
+        let (mut engine2, _, _) = build_test_engine_with_journal(Some(journal_path.clone()));
+        engine2
+            .submit_proposal(
+                "quadratic-agi",
+                proposal.clone(),
+                1,
+                Some(&bundle),
+                bft_votes,
+            )
+            .unwrap();
+        let replay_err = engine2.submit_human_quorum_attestations(
+            "quadratic-agi",
+            &proposal.proposal_id.to_hex(),
+            atts,
+        );
+        assert!(matches!(
+            replay_err,
+            Err(GovernanceError::Replay(
+                ReplayJournalError::DuplicateProposal { .. }
+            ))
+        ));
+    }
+
+    let _ = std::fs::remove_file(&journal_path);
+    let _ = std::fs::remove_file(journal_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(journal_path.with_extension("sqlite-shm"));
 }
