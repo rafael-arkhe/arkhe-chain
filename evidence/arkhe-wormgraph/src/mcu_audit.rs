@@ -132,7 +132,10 @@ impl McuAuditStore {
     }
 
     /// Generate a fresh inclusion proof against the latest MMR root for any previously anchored leaf.
-    pub fn generate_latest_proof(&self, leaf_index: usize) -> Result<(InclusionProof, [u8; 32]), String> {
+    pub fn generate_latest_proof(
+        &self,
+        leaf_index: usize,
+    ) -> Result<(InclusionProof, [u8; 32]), String> {
         let proof = self
             .graph
             .generate_proof(leaf_index)

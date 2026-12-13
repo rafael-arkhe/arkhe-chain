@@ -313,6 +313,124 @@ def build_default_htn_registry() -> HTNRegistry:
     return registry
 
 
+@dataclass(frozen=True)
+class HTNPrecondition:
+    """Pré-condição declarativa avaliada sobre o estado atual e episódios ancorados."""
+
+    name: str
+    require_onchain_finality: bool = True
+    required_anchor: str | None = None
+    min_anchored_episodes: int = 0
+    required_prior_action: str | None = None
+    forbidden_recent_action: str | None = None
+    required_causal_parent: str | None = None
+    predicate: Callable[[dict[str, Any], list[AnchoredEpisode]], bool] | None = None
+
+    def evaluate(
+        self,
+        context: dict[str, Any],
+        episodes: list[AnchoredEpisode],
+        *,
+        force_onchain_finality: bool = True,
+    ) -> tuple[bool, str]:
+        must_be_final = bool(self.require_onchain_finality or force_onchain_finality)
+        eligible = (
+            [ep for ep in episodes if ep.is_onchain_finalized] if must_be_final else list(episodes)
+        )
+
+        if self.required_anchor is not None and context.get("anchor") != self.required_anchor:
+            return False, f"anchor_mismatch:{context.get('anchor')}!={self.required_anchor}"
+        if len(eligible) < self.min_anchored_episodes:
+            return (
+                False,
+                f"insufficient_finalized_episodes:{len(eligible)}<{self.min_anchored_episodes}",
+            )
+        if self.required_prior_action is not None:
+            if not any(ep.action == self.required_prior_action for ep in eligible):
+                return False, f"missing_prior_action:{self.required_prior_action}"
+        if self.forbidden_recent_action is not None:
+            if eligible and eligible[0].action == self.forbidden_recent_action:
+                return False, f"forbidden_recent_action:{self.forbidden_recent_action}"
+        if self.required_causal_parent is not None:
+            if not any(
+                ep.record_hash == self.required_causal_parent
+                or self.required_causal_parent in ep.causal_parents
+                for ep in eligible
+            ):
+                return False, f"missing_causal_parent:{self.required_causal_parent}"
+        if self.predicate is not None:
+            try:
+                if not bool(self.predicate(context, eligible)):
+                    return False, f"predicate_false:{self.name}"
+            except Exception as exc:
+                return False, f"predicate_error:{exc}"
+        return True, "ok"
+
+
+@dataclass(frozen=True)
+class HTNMethod:
+    """Método HTN que decompõe uma tarefa composta `(goal, anchor)` em subtarefas ordenadas."""
+
+    name: str
+    goal: str
+    subtasks: tuple[str, ...]
+    anchor: str | None = None
+    priority: int = 0
+    preconditions: tuple[HTNPrecondition, ...] = ()
+
+
+def _default_htn_methods() -> tuple[HTNMethod, ...]:
+    """Biblioteca padrão de métodos HTN condicionados a memória episódica ancorada."""
+    return (
+        HTNMethod(
+            name="viability_escalate_after_anchored_shed",
+            goal="VIABILITY",
+            anchor="CRITICAL_STRESS",
+            priority=20,
+            preconditions=(
+                HTNPrecondition(
+                    name="anchored_shed_already_attempted",
+                    require_onchain_finality=True,
+                    required_anchor="CRITICAL_STRESS",
+                    min_anchored_episodes=1,
+                    required_prior_action="SHED_LIGHT_LOAD",
+                ),
+            ),
+            subtasks=("RESTORE_HEADROOM", "REDUCE_LOAD"),
+        ),
+        HTNMethod(
+            name="competence_anchored_observation_cycle",
+            goal="COMPETENCE",
+            anchor="NOMINAL_ACTIVE",
+            priority=15,
+            preconditions=(
+                HTNPrecondition(
+                    name="anchored_probe_episode_present",
+                    require_onchain_finality=True,
+                    required_anchor="NOMINAL_ACTIVE",
+                    min_anchored_episodes=1,
+                ),
+            ),
+            subtasks=("OBSERVE", "PROBE_NOVELTY"),
+        ),
+        HTNMethod(
+            name="alignment_verified_stability_continuation",
+            goal="ALIGNMENT",
+            anchor="NOMINAL_ACTIVE",
+            priority=10,
+            preconditions=(
+                HTNPrecondition(
+                    name="anchored_alignment_episode_present",
+                    require_onchain_finality=True,
+                    required_anchor="NOMINAL_ACTIVE",
+                    min_anchored_episodes=1,
+                ),
+            ),
+            subtasks=("HOLD_STABILITY", "PREFER_REVERSIBLE"),
+        ),
+    )
+
+
 class HierarchicalPlanner:
     def __init__(
         self,

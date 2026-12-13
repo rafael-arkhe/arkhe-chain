@@ -57,6 +57,11 @@ from arkhe_runtime.teleology.constraint_engine import (
 )
 from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
 from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
+from arkhe_runtime.wormgraph_client import (
+    ActionGateClient,
+    AnchoredEpisode,
+    WormGraphReceiptClient,
+)
 
 _MUTABLE_LAYER_NAMES: tuple[str, ...] = (
     "affect",
@@ -931,6 +936,28 @@ class AgenticCognitiveCycle:
                         l4_gate_payload=_serialize_l4_decision(agi_decision),
                         checkpoint_handle=pre_step_handle.handle_token,
                     )
+
+            action_gate_payload: dict[str, Any] | None = None
+            if self.action_gate_client is not None and action is not None:
+                causal_parents = tuple(
+                    ep.record_hash for ep in (decision.get("anchored_episodes") or [])[:4]
+                )
+                ag_res = self.action_gate_client.execute_action(
+                    goal=drive["goal"],
+                    anchor_state=anchor,
+                    action=action,
+                    telemetry=telemetry,
+                    step_index=self.step_index,
+                    causal_parents=causal_parents,
+                )
+                action_gate_payload = {
+                    "approved": bool(ag_res.approved),
+                    "reason_code": ag_res.reason_code,
+                    "receipt_hash": ag_res.receipt_hash if ag_res.approved else None,
+                    "chat_seed": ag_res.chat_seed if ag_res.approved else None,
+                    "reply_hash": ag_res.reply_hash if ag_res.approved else None,
+                    "reply": ag_res.reply if ag_res.approved else "",
+                }
 
             predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
             saturation_next = self.causal.estimate_probabilities(
