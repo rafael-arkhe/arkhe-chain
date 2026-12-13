@@ -96,6 +96,7 @@ jobs:
             exit 1
           }
           echo "version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          echo "channel=$env:ARKHE_RELEASE_CHANNEL" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Cache compiled WASM verifier artifacts
         id: cache-wasm
