@@ -13,7 +13,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <mat-icon class="text-rose-500 text-lg">play_circle_filled</mat-icon>
+            <mat-icon class="text-rose-500 text-lg" svgIcon="play_circle_filled"></mat-icon>
             Gravações Oficiais no YouTube Music &bull; Prova Auditiva Forense
           </h2>
           <p class="text-xs text-slate-400">
@@ -23,7 +23,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
 
         <div class="flex items-center space-x-2">
           <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-rose-500/10 text-rose-300 border border-rose-500/20">
-            <mat-icon class="text-xs mr-1 text-rose-400">headphones</mat-icon>
+            <mat-icon class="text-xs mr-1 text-rose-400" svgIcon="headphones"></mat-icon>
             Prova Auditiva YouTube Music
           </span>
         </div>
@@ -50,7 +50,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
           (click)="openCustomSearch()"
           class="w-full sm:w-auto px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-mono text-xs font-bold transition flex items-center justify-center gap-1.5 shrink-0 shadow-lg shadow-rose-600/20"
         >
-          <mat-icon class="text-sm">open_in_new</mat-icon>
+          <mat-icon class="text-sm" svgIcon="open_in_new"></mat-icon>
           <span>Buscar no YT Music</span>
         </button>
       </div>
@@ -74,7 +74,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
             <div class="mt-3 p-3 rounded-lg bg-slate-900 border border-amber-500/20 space-y-1">
               <div class="flex items-center justify-between text-amber-300 font-bold text-[11px]">
                 <span class="flex items-center gap-1">
-                  <mat-icon class="text-sm">schedule</mat-icon> Ponto de Referência do Gancho:
+                  <mat-icon class="text-sm" svgIcon="schedule"></mat-icon> Ponto de Referência do Gancho:
                 </span>
                 <span class="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200">{{ targetA().hookTimestamp || 'Entrada Melódica' }}</span>
               </div>
@@ -95,9 +95,9 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
               rel="noopener noreferrer"
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 font-bold transition"
             >
-              <mat-icon class="text-sm text-rose-500">music_note</mat-icon>
+              <mat-icon class="text-sm text-rose-500" svgIcon="music_note"></mat-icon>
               <span>Abrir no YouTube Music</span>
-              <mat-icon class="text-xs text-slate-400">open_in_new</mat-icon>
+              <mat-icon class="text-xs text-slate-400" svgIcon="open_in_new"></mat-icon>
             </a>
 
             <a
@@ -128,7 +128,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
             <div class="mt-3 p-3 rounded-lg bg-slate-900 border border-rose-500/20 space-y-1">
               <div class="flex items-center justify-between text-rose-300 font-bold text-[11px]">
                 <span class="flex items-center gap-1">
-                  <mat-icon class="text-sm">schedule</mat-icon> Ponto de Referência do Gancho:
+                  <mat-icon class="text-sm" svgIcon="schedule"></mat-icon> Ponto de Referência do Gancho:
                 </span>
                 <span class="px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-200">{{ targetB().hookTimestamp || 'Trecho disputado' }}</span>
               </div>
@@ -149,9 +149,9 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
               rel="noopener noreferrer"
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-300 font-bold transition"
             >
-              <mat-icon class="text-sm text-rose-500">music_note</mat-icon>
+              <mat-icon class="text-sm text-rose-500" svgIcon="music_note"></mat-icon>
               <span>Abrir no YouTube Music</span>
-              <mat-icon class="text-xs text-slate-400">open_in_new</mat-icon>
+              <mat-icon class="text-xs text-slate-400" svgIcon="open_in_new"></mat-icon>
             </a>
 
             <a
@@ -168,7 +168,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
 
       <!-- Musicological Forensic Listening Guide -->
       <div class="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 text-xs text-slate-300 flex items-start space-x-3">
-        <mat-icon class="text-rose-400 shrink-0 mt-0.5 text-base">hearing</mat-icon>
+        <mat-icon class="text-rose-400 shrink-0 mt-0.5 text-base" svgIcon="hearing"></mat-icon>
         <div class="space-y-1">
           <p class="font-bold text-white">Guia Auditivo de Musicologia Forense:</p>
           <p class="text-slate-400 text-[11px] leading-relaxed">

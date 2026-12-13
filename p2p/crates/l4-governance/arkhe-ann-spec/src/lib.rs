@@ -210,7 +210,7 @@ pub fn f64_to_fixed_u64(value: f64) -> Result<u64, AnnSpecError> {
     if value < 0.0 {
         return Err(AnnSpecError::ConvergenceViolation);
     }
-    let scaled = (value * FIXED_POINT_SCALE as f64).round();
+    let scaled = (value * FIXED_POINT_SCALE as f64).round_ties_even();
     if !scaled.is_finite() || scaled >= U64_UPPER_BOUND_F64 {
         return Err(AnnSpecError::Overflow);
     }
@@ -222,7 +222,7 @@ pub fn f64_to_fixed_i64(value: f64) -> Result<i64, AnnSpecError> {
     if !value.is_finite() {
         return Err(AnnSpecError::NonFiniteMetric);
     }
-    let scaled = (value * FIXED_POINT_SCALE as f64).round();
+    let scaled = (value * FIXED_POINT_SCALE as f64).round_ties_even();
     if !scaled.is_finite() || scaled < i64::MIN as f64 || scaled >= I64_UPPER_BOUND_F64 {
         return Err(AnnSpecError::Overflow);
     }
@@ -801,6 +801,28 @@ mod tests {
         assert_eq!(metrics.weight_norm_fp, 1_250_000);
         assert_eq!(metrics.loss_delta_fp, -500_000);
         assert_eq!(metrics.entropy_fp, 2_750_000);
+    }
+
+    #[test]
+    fn test_fixed_point_conversion_uses_round_ties_even() {
+        assert_eq!(f64_to_fixed_u64(5e-7).unwrap(), 0);
+        assert_eq!(f64_to_fixed_u64(1.5e-6).unwrap(), 2);
+        assert_eq!(f64_to_fixed_u64(2.5e-6).unwrap(), 2);
+        assert_eq!(f64_to_fixed_u64(3.5e-6).unwrap(), 4);
+        assert_eq!(f64_to_fixed_u64(0.9999985).unwrap(), 999_998);
+        assert_eq!(f64_to_fixed_u64(1.0000015).unwrap(), 1_000_002);
+
+        assert_eq!(f64_to_fixed_i64(5e-7).unwrap(), 0);
+        assert_eq!(f64_to_fixed_i64(1.5e-6).unwrap(), 2);
+        assert_eq!(f64_to_fixed_i64(2.5e-6).unwrap(), 2);
+        assert_eq!(f64_to_fixed_i64(-5e-7).unwrap(), 0);
+        assert_eq!(f64_to_fixed_i64(-1.5e-6).unwrap(), -2);
+        assert_eq!(f64_to_fixed_i64(-2.5e-6).unwrap(), -2);
+
+        let tie_metrics = StepMetrics::try_from_f64(2.5e-6, -2.5e-6, 1.5e-6).unwrap();
+        assert_eq!(tie_metrics.weight_norm_fp, 2);
+        assert_eq!(tie_metrics.loss_delta_fp, -2);
+        assert_eq!(tie_metrics.entropy_fp, 2);
     }
 
     #[test]
