@@ -106,6 +106,7 @@ members = [
 exclude = [
   "p2p/mobile/native",
   "p2p/crates/common/arkhe-zkvm-guest",
+  "verification/spdx-zk-guest",
 ]
 
 [workspace.package]
@@ -115,9 +116,9 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
-arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
