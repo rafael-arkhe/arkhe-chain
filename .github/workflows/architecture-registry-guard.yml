@@ -68,6 +68,17 @@ jobs:
             formal/constitutional_invariants.json
           persist-credentials: false
 
+      - name: Verificar paridade SHA-256 do registro e do validador canônico
+        if: steps.gov.outputs.use_local != 'true'
+        run: |
+          set -euo pipefail
+          for rel in architecture-registry.toml scripts/check_architecture_registry.py; do
+            if [[ -f "${rel}" ]]; then
+              expected_sha="$(sha256sum ".architecture-registry-guard/${rel}" | awk '{print $1}')"
+              echo "${expected_sha}  ${rel}" | sha256sum -c -
+            fi
+          done
+
       - name: Verificar registro arquitetural canônico (fail-closed)
         env:
           USE_LOCAL: ${{ steps.gov.outputs.use_local }}
@@ -85,6 +96,10 @@ jobs:
             --repo "${TARGET_REPO}" \
             --registry "${TOOL_ROOT}/architecture-registry.toml" \
             --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json"
+
+      - name: Executar testes unitários do guarda do registro arquitetural
+        if: steps.gov.outputs.use_local == 'true'
+        run: python3 -m unittest scripts/tests/test_architecture_registry.py -v
 
       - name: Verificar paridade do manifesto constitucional (18 invariantes)
         if: steps.gov.outputs.use_local == 'true'
