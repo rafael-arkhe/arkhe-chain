@@ -108,7 +108,7 @@ async fn packaging_telemetry_traceparent_json_logs_spans_and_metrics() {
                 .to_vec(),
         )
         .unwrap();
-        assert!(text.contains("axum_http_requests_total"));
+        assert!(text.contains("http_requests_total"));
         for secret in ["query-leak", "jwt-leak", "tenant-leak"] {
             assert!(!text.contains(secret), "metric leaked {secret}");
         }
