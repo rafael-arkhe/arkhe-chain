@@ -187,6 +187,8 @@ impl PaymentChannel {
             return Err(ChannelError::ChannelAlreadyActive);
         }
         self.channel_id = Digest32::new(evm_binding.channel_id);
+        self.chain_id = evm_binding.chain_id;
+        self.verifying_contract = evm_binding.verifying_contract;
         self.evm_binding = Some(evm_binding);
         Ok(())
     }

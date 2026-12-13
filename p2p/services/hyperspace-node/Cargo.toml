@@ -9,7 +9,7 @@ arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p
 arkhe-crypto.workspace = true
 arkhe-afir.workspace = true
 arkhe-hyperspace-sdk.workspace = true
-arkhe-p2p-guard.workspace = true
+arkhe-openclaw.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 rand.workspace = true

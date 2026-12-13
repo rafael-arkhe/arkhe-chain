@@ -3,12 +3,10 @@ use crate::p2p::{
     P2pError, SignedP2pFrame,
 };
 use arkhe_core::Digest32;
-use arkhe_crypto::{CryptoError, GatewayTrustPolicy, MlDsa65PublicKey, RsiAdmissionCertificate};
-use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
-use arkhe_p2p_guard::{
-    AfirReplayGuard, AfirReplayPolicy, BoundedWorkerPool, P2pGuardPolicy, ReplayError,
-    SubmitterAcl, TokenBucketRateLimiter,
+use arkhe_crypto::{
+    CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, RsiAdmissionCertificate,
 };
+use arkhe_hyperspace_sdk::{ConsensusError, DagConsensusReader, MysticetiDagState};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -143,7 +141,11 @@ impl MysticetiConsensusEngine {
         signing_key: SigningKey,
         replay_policy: AfirReplayPolicy,
     ) -> Self {
-        let guard_policy = P2pGuardPolicy::default();
+        let block_keypair = MlDsa65KeyPair::generate();
+        let mut committee = BTreeMap::new();
+        committee.insert(node_id.clone(), block_keypair.public.clone());
+        let dag = MysticetiDagState::from_committee(committee)
+            .unwrap_or_else(|_| MysticetiDagState::new());
         Self {
             node_id,
             signing_key: Arc::new(signing_key),
@@ -152,7 +154,7 @@ impl MysticetiConsensusEngine {
             rate_limiter: TokenBucketRateLimiter::from_policy(&guard_policy),
             worker_pool: BoundedWorkerPool::from_policy(&guard_policy),
             trusted_afir_keys: Arc::new(Mutex::new(Vec::new())),
-            dag: Arc::new(Mutex::new(MysticetiDagState::new())),
+            dag: Arc::new(Mutex::new(dag)),
             replay_guard: Arc::new(Mutex::new(AfirReplayGuard::new(replay_policy))),
             anchored_afir_roots: Arc::new(Mutex::new(HashMap::new())),
             anchored_mmr_roots: Arc::new(Mutex::new(HashMap::new())),
@@ -430,11 +432,14 @@ impl MysticetiConsensusEngine {
         Ok(proposal_id)
     }
 
+    /// Starts the authenticated TCP listener for the Hyperspace node at `bind_addr`.
     pub async fn start(&self, bind_addr: SocketAddr) -> Result<(), P2pError> {
-        let (addr, handle) = self.bind_and_serve(bind_addr).await?;
-        println!(
-            "Node {} advancing DAG consensus rounds on {addr}...",
-            self.node_id
+        let (local_addr, handle) = self.bind_and_serve(bind_addr).await?;
+        tracing::info!(
+            service = "hyperspace-node",
+            node_id = %self.node_id,
+            local_addr = %local_addr,
+            "Advancing DAG consensus rounds"
         );
         let _ = handle.await;
         Ok(())
@@ -444,7 +449,8 @@ impl MysticetiConsensusEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p2p::MmrAnchorCommitment;
+    use crate::p2p::send_authenticated_request;
+    use arkhe_afir::AfirSigner;
     use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
 
     fn make_gateway() -> (MlDsa65KeyPair, SigningKey, GatewayTrustRoot) {
@@ -566,5 +572,39 @@ mod tests {
             Ok(id) if id == proposal.proposal_id
         ));
         assert!(engine.is_proposal_admitted(&proposal.proposal_id));
+    }
+
+    #[tokio::test]
+    async fn test_hyperspace_bind_and_serve_query_status() {
+        let engine = MysticetiConsensusEngine::new("node-loopback".into());
+        let (addr, handle) = engine
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind loopback");
+
+        let client_key = SigningKey::generate(&mut OsRng);
+        let resp: HyperspaceResponse = send_authenticated_request(
+            addr,
+            Some(engine.public_key_bytes()),
+            "client-1",
+            &client_key,
+            &HyperspaceMessage::QueryStatus,
+        )
+        .await
+        .expect("query status");
+
+        match resp {
+            HyperspaceResponse::Status {
+                node_id,
+                current_round,
+                ..
+            } => {
+                assert_eq!(node_id, "node-loopback");
+                assert_eq!(current_round, 0);
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+
+        handle.abort();
     }
 }

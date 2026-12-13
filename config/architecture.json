@@ -40,6 +40,7 @@
     "verification/crates/arkhe-verify-wasm",
     "verification/crates/arkhe-license-issuer",
     "verification/arkhe-native-control-lab",
+    "integration/arkhe-anchor-gateway",
     "integration/arkhe-crm-bridge",
     "integration/arkhe-depin",
     "integration/arkhe-p2p",
@@ -543,10 +544,10 @@
     "authority": false
   },
   "eval_task": {
-    "path": "eval/tasks/none.json",
-    "id": "none",
-    "frozen": false,
-    "human_hours": null,
+    "path": "eval/tasks/adversarial_suite_v1.json",
+    "id": "adversarial-suite-v1",
+    "frozen": true,
+    "human_hours": 4.0,
     "write_set_excludes": [
       "eval/tasks",
       "eval/verifiers"
@@ -700,10 +701,11 @@
     {
       "path": "eval/verifiers/refuse.py",
       "requires": [
-        "not scored"
+        "score_frozen_suite",
+        "adversarial_suite_v1.json"
       ],
       "forbids": [
-        "score ="
+        "not scored"
       ]
     }
   ],

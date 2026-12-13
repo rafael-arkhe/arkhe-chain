@@ -122,7 +122,13 @@ impl GovernanceEngine {
             config.trusted_telemetry_pubkeys
         };
         let convergence_bounds = ConvergenceBounds::default();
-        let bft = BftConsensusSimulator::new(config.validators, config.byzantine_nodes)?;
+        let validator_set = arkhe_openclaw::ValidatorSet::new(
+            "arkhe-governance-sidecar",
+            1,
+            config.validators,
+            config.byzantine_nodes,
+        )?;
+        let bft = BftConsensusSimulator::new(validator_set)?;
         let ledger = match config.ledger_path {
             Some(path) => AuditLedger::open(path)?,
             None => AuditLedger::in_memory(),
@@ -278,13 +284,22 @@ impl GovernanceEngine {
         let now = current_unix_timestamp();
 
         let evidence_hash = if let Some(bundle) = evidence_bundle {
+            let trusted_hex: Vec<String> = self
+                .trusted_telemetry_pubkeys
+                .iter()
+                .map(|pk| pk.iter().map(|b| format!("{b:02x}")).collect())
+                .collect();
+            let max_grad_norm_fp =
+                arkhe_ann_spec::RsiVerificationPolicy::new(Vec::new(), self.convergence_bounds)
+                    .max_grad_norm_fp;
             let acc = verify_rsi_evidence_bundle_with_policy(
                 bundle,
                 self.convergence_bounds,
-                &self.trusted_telemetry_pubkeys,
+                max_grad_norm_fp,
+                Some(&trusted_hex),
             )
             .map_err(|e| GovernanceError::InvalidEvidence(e.to_string()))?;
-            acc.accumulator_hash.to_hex()
+            acc.accumulator_hash().to_hex()
         } else {
             proposal.eval_verdict_hash.to_hex()
         };
