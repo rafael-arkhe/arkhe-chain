@@ -248,10 +248,15 @@ contract Stage3IntegrationTest {
             bytes memory pubkey = abi.encodePacked(bytes32(p256PubX), bytes32(p256PubY));
             vm.recordLogs();
             ActionGate.GateResult memory res = gate.executeAction(
-                PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256
+                PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1
             );
             _assertValidS3Receipt(
-                res, PROPOSAL_HASH, MODEL_ID, 1, ReasonCodes.SCHEME_P256, vm.getRecordedLogs()
+                res,
+                PROPOSAL_HASH,
+                MODEL_ID,
+                1,
+                ReasonCodes.SCHEME_P256_SECP256R1,
+                vm.getRecordedLogs()
             );
         }
     }
