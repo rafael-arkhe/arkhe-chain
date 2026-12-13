@@ -132,6 +132,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape' && menuOpen && !isMobileDrawerOpen) {
+        event.preventDefault();
         closeMobileDrawer(true);
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
@@ -281,7 +282,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         </span>
       </div>
       <div className="workspace">
-        <aside ref={sidebarRef} id="primary-sidebar" className="sidebar" data-open={menuOpen}>
+        <aside ref={sidebarRef} id="primary-sidebar" className="sidebar" data-open={menuOpen} tabIndex={-1}>
           <p className="eyebrow">WORKPLACE FIDUCIÁRIO</p>
           <nav aria-label="Navegação principal">
             {sections.map(section => (

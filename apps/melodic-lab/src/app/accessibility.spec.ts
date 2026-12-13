@@ -319,4 +319,86 @@ describe('Melodic Lab Accessibility', () => {
       expect(document.activeElement).toBe(tabs[0]);
     });
   });
+
+  describe('AccessibleSelect focus visibility', () => {
+    it('renders a high-contrast focus-visible outline without removing focus outline or using weak amber ring', async () => {
+      await TestBed.configureTestingModule({ imports: [Header] }).compileComponents();
+      const fixture = TestBed.createComponent(Header);
+      fixture.detectChanges();
+
+      const select = (fixture.nativeElement as HTMLElement).querySelector<HTMLSelectElement>(
+        'select#header-preset-select',
+      );
+      expect(select).toBeTruthy();
+      expect(select?.classList.contains('focus:outline-none')).toBe(false);
+      expect(select?.classList.contains('focus:ring-amber-500/40')).toBe(false);
+      expect(select?.classList.contains('focus-visible:outline-2')).toBe(true);
+      expect(select?.classList.contains('focus-visible:outline-offset-2')).toBe(true);
+      expect(select?.classList.contains('focus-visible:outline-amber-400')).toBe(true);
+    });
+  });
+
+  describe('SmithWatermanView keyboard and non-color traceback accessibility', () => {
+    it('wraps every matrix cell in a focusable button that opens the inspector on focus, click, and mouseenter', async () => {
+      await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
+      const fixture = TestBed.createComponent(SmithWatermanView);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const cells = Array.from(el.querySelectorAll<HTMLTableCellElement>('tbody td'));
+      const buttons = Array.from(el.querySelectorAll<HTMLButtonElement>('tbody td > button[type="button"]'));
+      expect(cells.length).toBeGreaterThan(0);
+      expect(buttons.length).toBe(cells.length);
+
+      // Focus opens inspector
+      buttons[0].dispatchEvent(new FocusEvent('focus'));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.hoveredCell()).not.toBeNull();
+      expect(el.textContent).toContain('Célula [0, 0]');
+
+      // Click updates inspector
+      const secondButton = buttons[1];
+      secondButton.click();
+      fixture.detectChanges();
+      expect(fixture.componentInstance.hoveredCell()?.r).toBe(0);
+      expect(fixture.componentInstance.hoveredCell()?.c).toBe(1);
+      expect(el.textContent).toContain('Célula [0, 1]');
+
+      // Mouseenter updates inspector
+      const lastButton = buttons[buttons.length - 1];
+      lastButton.dispatchEvent(new MouseEvent('mouseenter'));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.hoveredCell()).not.toBeNull();
+      expect(fixture.componentInstance.hoveredCell()?.c).toBeGreaterThan(0);
+    });
+
+    it('renders a visible non-color marker, border style, and descriptive aria-label on optimal traceback cells', async () => {
+      await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
+      const fixture = TestBed.createComponent(SmithWatermanView);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const buttons = Array.from(el.querySelectorAll<HTMLButtonElement>('tbody td > button[type="button"]'));
+      const traceButtons = buttons.filter((btn) =>
+        btn.getAttribute('aria-label')?.includes('no caminho ótimo de traceback'),
+      );
+      const nonTraceButtons = buttons.filter((btn) =>
+        btn.getAttribute('aria-label')?.includes('fora do caminho ótimo de traceback'),
+      );
+
+      expect(traceButtons.length).toBeGreaterThan(0);
+      expect(nonTraceButtons.length).toBeGreaterThan(0);
+      expect(traceButtons.length + nonTraceButtons.length).toBe(buttons.length);
+
+      for (const btn of traceButtons) {
+        expect(btn.textContent).toContain('★');
+        expect(btn.classList.contains('border-2')).toBe(true);
+        expect(btn.classList.contains('border-emerald-400')).toBe(true);
+      }
+
+      for (const btn of nonTraceButtons) {
+        expect(btn.textContent).not.toContain('★');
+      }
+    });
+  });
 });
