@@ -83,6 +83,7 @@ members = [
   "p2p/crates/common/arkhe-sp1-prover",
   "p2p/crates/common/arkhe-tee",
   "p2p/crates/common/arkhe-test-utils",
+  "p2p/crates/common/arkhe-zkvm-prover",
   "p2p/crates/l1-distribution/arkhe-omninode-client",
   "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
   "p2p/crates/l1-distribution/arkhe-petals-adapter",
@@ -144,6 +145,7 @@ arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
 arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-journal" }
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
+arkhe-zkvm-prover = { path = "p2p/crates/common/arkhe-zkvm-prover", default-features = false }
 
 # Unified shared external dependencies
 anyhow = "1"

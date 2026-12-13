@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+zkvm-prover = ["dep:arkhe-zkvm-prover"]
+zkvm-local-prover = ["zkvm-prover", "arkhe-zkvm-prover/local-prover"]
+zkvm-bonsai = ["zkvm-prover", "arkhe-zkvm-prover/bonsai"]
+
 [dependencies]
 arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
 arkhe-telemetry.workspace = true

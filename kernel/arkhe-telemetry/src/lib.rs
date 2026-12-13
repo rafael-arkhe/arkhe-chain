@@ -512,11 +512,6 @@ pub mod http {
     }
 }
 
-/// Convenience free function equivalent to [`TelemetryGuard::shutdown`].
-pub async fn shutdown(guard: TelemetryGuard) {
-    guard.shutdown().await;
-}
-
 #[cfg(feature = "axum")]
 pub use http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
 
