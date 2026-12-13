@@ -369,13 +369,6 @@
       "layer": "os",
       "status": "active",
       "authority": false
-    },
-    {
-      "id": "solana",
-      "path": "solana",
-      "layer": "solana",
-      "status": "active",
-      "authority": false
     }
   ],
   "services": {
