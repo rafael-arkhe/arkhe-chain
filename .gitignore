@@ -103,3 +103,6 @@ integrations/afir-anchor-evm/cache/
 integrations/afir-anchor-evm/out/
 integrations/quasar-anchor/cache/
 integrations/quasar-anchor/out/
+contracts/agievm/cache/
+contracts/agievm/out/
+contracts/agievm/broadcast/

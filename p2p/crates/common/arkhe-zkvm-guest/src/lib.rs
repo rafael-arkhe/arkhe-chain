@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v2";
+pub const SETTLEMENT_FIPS204_CONTEXT: &[u8] = b"arkhe-hybrid-pqc-v1";
 pub const VALIDATOR_SET_DOMAIN: &str = "ARKHE:OPENCLAW:VALIDATOR_SET:v1";
 pub const BFT_VOTE_DOMAIN: &str = "ARKHE:OPENCLAW:BFT_VOTE:v2";
 pub const QUORUM_CERTIFICATE_DOMAIN: &str = "ARKHE:OPENCLAW:QUORUM_CERTIFICATE:v1";
@@ -315,7 +316,7 @@ pub fn verify_mldsa65_settlement_batch(
                 }
             })?;
 
-        if !ml_dsa_pk.verify(&canonical, &sig_bytes, &[]) {
+        if !ml_dsa_pk.verify(&canonical, &sig_bytes, SETTLEMENT_FIPS204_CONTEXT) {
             return Err(GuestError::InvalidMlDsa65Signature {
                 nonce: voucher.nonce,
             });

@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::health::OmniNodeHealthMonitor;
+use crate::prover::InferenceProofDispatcher;
 use crate::storage::ChunkStorage;
 
 /// Limite máximo de bytes por requisição JSON-line recebida via TCP.

@@ -18,6 +18,7 @@ import {
   X,
   KeyRound,
   ReceiptText,
+  Users,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls } from '@arkhe/ui';
 import { api } from '@/lib/client';
@@ -32,6 +33,7 @@ const sections = [
       ['/', 'Governança', LayoutDashboard, false],
       ['/juridico', 'Jurídico & Compliance', Scale, false],
       ['/documentos', 'Documentos', FileText, false],
+      ['/equipe', 'Equipe & acesso', Users, true],
       ['/verificar', 'Verificação offline', ScanLine, false],
       ['/faturamento', 'Faturamento', ReceiptText, true],
       ['/auditoria', 'Trilha de auditoria', Fingerprint, false],

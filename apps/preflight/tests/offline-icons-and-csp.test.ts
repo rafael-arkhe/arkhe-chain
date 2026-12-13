@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readdirSync, readFileSync, statSync} from 'node:fs';
 import {join, resolve} from 'node:path';
+import {OFFLINE_CSP} from '../src/security-headers.ts';
 
 const appRoot = resolve(import.meta.dirname, '..');
 const srcRoot = join(appRoot, 'src');
@@ -47,12 +48,13 @@ test('styles.css imports @arkhe/ui and maps offline typography variables', () =>
   assert.match(stylesCss, /--font-mono:\s*var\(--arkhe-font-mono\)/);
 });
 
-test('server.ts enforces Content-Security-Policy with font-src self', () => {
+test('server.ts enforces Content-Security-Policy with font-src self', async () => {
   const serverTs = readFileSync(join(srcRoot, 'server.ts'), 'utf-8');
   const securityHeadersTs = readFileSync(join(srcRoot, 'security-headers.ts'), 'utf-8');
+  const {OFFLINE_CSP} = await import('../src/security-headers.ts');
   assert.match(serverTs, /securityHeadersMiddleware/);
   assert.match(securityHeadersTs, /Content-Security-Policy/);
-  assert.match(securityHeadersTs, /font-src\s+'self'/);
+  assert.match(OFFLINE_CSP, /font-src\s+'self'/);
 });
 
 test('all <mat-icon> usages in Preflight use registered svgIcon names with zero ligatures', () => {
@@ -105,5 +107,5 @@ test('all <mat-icon> usages in Preflight use registered svgIcon names with zero 
     }
   }
 
-  assert.equal(matIconCount, 80, `Expected 80 <mat-icon> usages in Preflight, found ${matIconCount}`);
+  assert.equal(matIconCount, 87, `Expected 87 <mat-icon> usages in Preflight, found ${matIconCount}`);
 });

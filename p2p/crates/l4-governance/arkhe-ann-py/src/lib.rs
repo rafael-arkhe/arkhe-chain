@@ -6,6 +6,7 @@ use arkhe_ann_spec::{
     DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_core::Digest32;
+use ed25519_dalek::{Signature, VerifyingKey};
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -389,6 +390,14 @@ fn verify_rsi_evidence_bundle_json(
     max_grad_norm_fp: u64,
     trusted_pubkeys: Option<Vec<String>>,
 ) -> PyResult<String> {
+    let trusted = match trusted_pubkeys {
+        Some(keys) if !keys.is_empty() => keys,
+        _ => {
+            return Err(AnnVerificationError::new_err(
+                "[UnsignedOrUnboundTelemetry] missing_trusted_pubkeys: trusted_pubkeys é obrigatório e não pode ser vazio",
+            ));
+        }
+    };
     let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
@@ -396,10 +405,132 @@ fn verify_rsi_evidence_bundle_json(
         &bundle,
         ceiling,
         max_grad_norm_fp,
-        trusted_pubkeys.as_deref(),
+        Some(trusted.as_slice()),
     )
     .map_err(rsi_evidence_error_to_py)?;
     Ok(acc.accumulator_hash().to_hex())
+}
+
+/// Verify an Ed25519-signed `GateDecisionLease` JSON object issued by the Rust `governance-sidecar`.
+#[pyfunction]
+#[pyo3(signature = (
+    lease_json,
+    pinned_sidecar_pubkey_hex,
+    *,
+    expected_checkpoint_digest = None,
+    now_unix = None,
+))]
+fn verify_gate_decision_lease(
+    lease_json: &str,
+    pinned_sidecar_pubkey_hex: &str,
+    expected_checkpoint_digest: Option<&str>,
+    now_unix: Option<u64>,
+) -> PyResult<bool> {
+    const GATE_LEASE_DOMAIN: &[u8] = b"ARKHE:GOVERNANCE:GATE_LEASE:v1:";
+
+    let pk_bytes = hex::decode(pinned_sidecar_pubkey_hex.trim())
+        .map_err(|e| AnnVerificationError::new_err(format!("[InvalidDigest] sidecar_pubkey: {e}")))?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .try_into()
+        .map_err(|_| AnnVerificationError::new_err("[InvalidDigest] sidecar_pubkey must be 32 bytes"))?;
+    let vk = VerifyingKey::from_bytes(&pk_arr)
+        .map_err(|e| AnnVerificationError::new_err(format!("[InvalidDigest] invalid Ed25519 key: {e}")))?;
+
+    let val: serde_json::Value = serde_json::from_str(lease_json)
+        .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+
+    let lease_id = val.get("lease_id").and_then(|v| v.as_str()).ok_or_else(|| {
+        AnnVerificationError::new_err("[Serialization] missing lease_id")
+    })?;
+    let runtime_id = val.get("runtime_id").and_then(|v| v.as_str()).ok_or_else(|| {
+        AnnVerificationError::new_err("[Serialization] missing runtime_id")
+    })?;
+    let checkpoint_digest = val
+        .get("checkpoint_digest")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing checkpoint_digest"))?;
+    let evidence_hash = val
+        .get("evidence_hash")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing evidence_hash"))?;
+    let issued_at = val.get("issued_at").and_then(|v| v.as_u64()).ok_or_else(|| {
+        AnnVerificationError::new_err("[Serialization] missing issued_at")
+    })?;
+    let expires_at = val.get("expires_at").and_then(|v| v.as_u64()).ok_or_else(|| {
+        AnnVerificationError::new_err("[Serialization] missing expires_at")
+    })?;
+    let ledger_entry_hash = val
+        .get("ledger_entry_hash")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing ledger_entry_hash"))?;
+    let sig_hex = val
+        .get("signature_hex")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            AnnVerificationError::new_err("[Serialization] missing signature_hex")
+        })?;
+    let decision = val.get("decision").ok_or_else(|| {
+        AnnVerificationError::new_err("[Serialization] missing decision")
+    })?;
+    let allowed = decision
+        .get("allowed")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing decision.allowed"))?;
+    let action = decision.get("action").ok_or_else(|| {
+        AnnVerificationError::new_err("[Serialization] missing decision.action")
+    })?;
+
+    if !allowed {
+        return Err(AnnVerificationError::new_err(
+            "[GateDenied] lease decision.allowed is false",
+        ));
+    }
+    if let Some(expected_cp) = expected_checkpoint_digest {
+        if checkpoint_digest != expected_cp {
+            return Err(AnnVerificationError::new_err(
+                "[CheckpointMismatch] lease checkpoint_digest mismatch",
+            ));
+        }
+    }
+    let now = now_unix.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+    if now > expires_at {
+        return Err(AnnVerificationError::new_err(
+            "[LeaseExpired] GateDecisionLease has expired",
+        ));
+    }
+
+    let payload = serde_json::json!({
+        "action": action,
+        "allowed": allowed,
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": evidence_hash,
+        "expires_at": expires_at,
+        "issued_at": issued_at,
+        "lease_id": lease_id,
+        "ledger_entry_hash": ledger_entry_hash,
+        "runtime_id": runtime_id,
+    });
+    let canonical = serde_json::to_vec(&payload)
+        .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(GATE_LEASE_DOMAIN);
+    hasher.update(&canonical);
+    let digest = hasher.finalize();
+
+    let sig_bytes = hex::decode(sig_hex.trim())
+        .map_err(|e| AnnVerificationError::new_err(format!("[InvalidSignature] {e}")))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| AnnVerificationError::new_err("[InvalidSignature] signature must be 64 bytes"))?;
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify_strict(digest.as_bytes(), &sig)
+        .map_err(|_| AnnVerificationError::new_err("[InvalidSignature] Ed25519 signature verification failed"))?;
+    Ok(true)
 }
 
 #[pyfunction]
@@ -442,6 +573,7 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStepMetrics>()?;
     m.add_class::<PyWindingAccumulatorState>()?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_json, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_gate_decision_lease, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_bounds, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle, m)?)?;
     Ok(())
