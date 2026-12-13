@@ -1,0 +1,28 @@
+# Manifesto declarativo de sondas para o daemon isolado arkhe-broker-daemon (Unix-IPC + PostgreSQL).
+service = "arkhe-broker-daemon"
+listen = "127.0.0.1:9091"
+probe_interval_ms = 5000
+shutdown_grace_ms = 1000
+
+[[probes]]
+name = "kill-switch-ipc"
+type = "unix"
+scope = "both"
+path = "/run/arkhe/broker-kill-switch.sock"
+timeout_ms = 1000
+
+[[probes]]
+name = "dispatch-heartbeat"
+type = "heartbeat"
+scope = "readiness"
+path = "/run/arkhe/broker.heartbeat"
+max_age_secs = 15
+timeout_ms = 500
+
+[[probes]]
+name = "postgres-ro"
+type = "postgres"
+scope = "readiness"
+dsn_env = "ARKHE_HEALTH_DATABASE_URL"
+query = "SELECT 1"
+timeout_ms = 1500
