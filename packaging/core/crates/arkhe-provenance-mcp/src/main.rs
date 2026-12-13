@@ -433,6 +433,8 @@ async fn main() -> anyhow::Result<()> {
                     )),
                     None => None,
                 };
+            let enforce_billing_status = std::env::var("ARKHE_ENFORCE_BILLING_STATUS")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let billing_ledger = if stripe_billing.is_some()
                 || stripe_checkout.is_some()
                 || broker.is_some()

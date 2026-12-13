@@ -277,11 +277,42 @@ pub struct StripeBillingWebhookEvent {
 impl StripeBillingWebhookEvent {
     pub fn tenant_id(&self) -> Option<&str> {
         match &self.kind {
-            StripeWebhookKind::Invoice(d) => Some(&d.tenant_id),
+            StripeWebhookKind::Invoice(d) => {
+                let t = d.tenant_id.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            }
             StripeWebhookKind::CheckoutSessionCompleted(d) => Some(&d.tenant_id),
             StripeWebhookKind::SubscriptionChanged(d)
             | StripeWebhookKind::SubscriptionDeleted(d) => d.tenant_id.as_deref(),
         }
+    }
+
+    /// Inject a `tenant_id` resolved from PostgreSQL or the billing ledger when
+    /// the webhook payload only carried `stripe_customer_id`.
+    pub fn with_resolved_tenant(mut self, tenant_id: String) -> Self {
+        match &mut self.kind {
+            StripeWebhookKind::Invoice(d) => {
+                if d.tenant_id.trim().is_empty() {
+                    d.tenant_id = tenant_id;
+                }
+            }
+            StripeWebhookKind::CheckoutSessionCompleted(d) => {
+                if d.tenant_id.trim().is_empty() {
+                    d.tenant_id = tenant_id;
+                }
+            }
+            StripeWebhookKind::SubscriptionChanged(d)
+            | StripeWebhookKind::SubscriptionDeleted(d) => {
+                if d.tenant_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    d.tenant_id = Some(tenant_id);
+                }
+            }
+        }
+        self
     }
 
     pub fn stripe_customer_id(&self) -> &str {
@@ -399,9 +430,12 @@ fn json_datetime(val: &serde_json::Value) -> Option<DateTime<Utc>> {
     if let Some(ts) = val.as_i64() {
         return DateTime::<Utc>::from_timestamp(ts, 0);
     }
-    if let Some(raw) = val.as_str() {
-        if let Ok(dt) = DateTime::parse_from_rfc3339(raw.trim()) {
+    if let Some(s) = val.as_str() {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
             return Some(dt.with_timezone(&Utc));
+        }
+        if let Ok(secs) = s.trim().parse::<i64>() {
+            return DateTime::<Utc>::from_timestamp(secs, 0);
         }
     }
     None
@@ -452,14 +486,15 @@ fn parse_invoice_webhook_data(
         .get("amount_paid_minor")
         .and_then(serde_json::Value::as_i64)
         .or_else(|| obj.get("amount_paid").and_then(serde_json::Value::as_i64))
+        .or_else(|| obj.get("amount_due").and_then(serde_json::Value::as_i64))
         .unwrap_or(0);
     let paid_at = obj
         .get("paid_at")
-        .and_then(json_datetime)
+        .and_then(parse_timestamp_value)
         .or_else(|| {
             obj.get("status_transitions")
                 .and_then(|st| st.get("paid_at"))
-                .and_then(json_datetime)
+                .and_then(parse_timestamp_value)
         });
     let hosted_invoice_url = json_str(obj, "hosted_invoice_url");
     let invoice_pdf_url = json_str(obj, "invoice_pdf_url").or_else(|| json_str(obj, "invoice_pdf"));
@@ -491,7 +526,8 @@ fn parse_subscription_webhook_data(
         .or_else(|| json_str(obj, "id"))
         .ok_or_else(|| anyhow::anyhow!("subscription webhook missing stripe_subscription_id"))?;
     let plan_tier = json_str(obj, "plan_tier").or_else(|| json_metadata_str(obj, "plan_tier"));
-    let status = json_str(obj, "status")
+    let status = json_str(obj, "subscription_status")
+        .or_else(|| json_str(obj, "status"))
         .or_else(|| default_status.map(str::to_string))
         .ok_or_else(|| anyhow::anyhow!("subscription webhook missing status"))?;
     Ok(StripeSubscriptionWebhookData {
@@ -1354,9 +1390,10 @@ impl BillingLedger {
                             })?
                     }
                 };
-                let existing_tier = self
-                    .get_account(&tenant_id)
-                    .map(|a| a.plan_tier)
+                let existing = self.get_account(&tenant_id);
+                let existing_tier = existing
+                    .as_ref()
+                    .map(|a| a.plan_tier.clone())
                     .unwrap_or_else(|| "starter".to_string());
                 let account = TenantBillingAccount {
                     tenant_id,
@@ -1429,7 +1466,9 @@ impl BillingLedger {
                 invoice.invoice_pdf_url = event.data.invoice_pdf_url.clone();
                 match event.event_type.as_str() {
                     "invoice.paid" => {
-                        if event.data.amount_paid_minor != invoice.total_minor {
+                        if invoice.lines.is_empty() && event.data.amount_paid_minor >= 0 {
+                            invoice.total_minor = event.data.amount_paid_minor;
+                        } else if event.data.amount_paid_minor != invoice.total_minor {
                             anyhow::bail!(
                                 "stripe paid amount {} does not match ledger total {}",
                                 event.data.amount_paid_minor,
@@ -1442,6 +1481,9 @@ impl BillingLedger {
                         invoice.settled_at = event.data.paid_at;
                     }
                     "invoice.payment_failed" => {
+                        if invoice.lines.is_empty() && event.data.amount_paid_minor >= 0 {
+                            invoice.total_minor = event.data.amount_paid_minor;
+                        }
                         invoice.status = "past_due".to_string();
                     }
                     "invoice.voided" => {
@@ -1452,6 +1494,19 @@ impl BillingLedger {
                 let mut guard = self.inner.lock().expect("billing ledger lock");
                 if !guard.processed_webhooks.insert(event.id.clone()) {
                     return Ok(guard.invoices.get(&event.data.stripe_invoice_id).cloned());
+                }
+                if event.event_type == "invoice.payment_failed" {
+                    if let Some(acc) = guard.accounts.get_mut(&event.data.tenant_id) {
+                        acc.status = "past_due".to_string();
+                        acc.updated_at = Utc::now();
+                    }
+                } else if event.event_type == "invoice.paid" {
+                    if let Some(acc) = guard.accounts.get_mut(&event.data.tenant_id) {
+                        if matches!(acc.status.as_str(), "incomplete" | "past_due" | "unpaid") {
+                            acc.status = "active".to_string();
+                            acc.updated_at = Utc::now();
+                        }
+                    }
                 }
                 guard
                     .invoices

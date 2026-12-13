@@ -1066,6 +1066,64 @@ pub async fn pg_discover_unsent_meter_tenants(
         .collect())
 }
 
+/// Resolve a `tenant_id` from a `stripe_customer_id` using the minimal `SECURITY DEFINER`
+/// function `arkhe_resolve_tenant_by_stripe_customer`, used when Stripe invoice or subscription
+/// webhooks omit `tenant_id` metadata after a pod restart.
+pub async fn pg_resolve_tenant_by_stripe_customer(
+    pool: &PgPool,
+    stripe_customer_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let tenant_id: Option<String> =
+        sqlx::query_scalar("SELECT arkhe_resolve_tenant_by_stripe_customer($1)")
+            .bind(stripe_customer_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(tenant_id.filter(|t| !t.trim().is_empty()))
+}
+
+/// Deterministic 64-bit PostgreSQL advisory lock key scoped to a tenant's meter sync.
+pub fn advisory_lock_key_for_tenant(tenant_id: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"arkhe-billing-meter-sync-v1:");
+    hasher.update(tenant_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(bytes)
+}
+
+/// Try to acquire a non-blocking per-tenant PostgreSQL advisory lock on a dedicated pooled
+/// connection so multiple replicas never concurrently flush the same tenant's meter events.
+pub async fn pg_try_acquire_tenant_sync_lock(
+    pool: &PgPool,
+    tenant_id: &str,
+) -> Result<Option<sqlx::pool::PoolConnection<sqlx::Postgres>>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let key = advisory_lock_key_for_tenant(tenant_id);
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(key)
+        .fetch_one(&mut *conn)
+        .await?;
+    if acquired {
+        Ok(Some(conn))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Release a previously acquired per-tenant PostgreSQL advisory lock.
+pub async fn pg_release_tenant_sync_lock(
+    mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    tenant_id: &str,
+) {
+    let key = advisory_lock_key_for_tenant(tenant_id);
+    let _ = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
+        .bind(key)
+        .fetch_one(&mut *conn)
+        .await;
+}
+
 /// Fetch unsent `billing_meter_events` rows for a single tenant under `SET LOCAL app.tenant_id`.
 pub async fn pg_fetch_unsent_meter_events_for_tenant(
     pool: &PgPool,

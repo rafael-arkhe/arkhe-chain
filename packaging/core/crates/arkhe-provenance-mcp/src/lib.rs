@@ -1031,11 +1031,15 @@ async fn verify_http(
                             "error": format!("tenant billing account is '{}'; active subscription required", acc.status),
                             "tenant_id": acc.tenant_id,
                             "status": acc.status,
+                            "portal_endpoint": "/v1/billing/portal-sessions",
+                            "checkout_endpoint": "/v1/billing/checkout-sessions",
                         })),
                     )
                         .into_response();
                 }
-                None if state.cloud.stripe_checkout.is_some() => {
+                None if state.cloud.stripe_checkout.is_some()
+                    || state.cloud.enforce_billing_status =>
+                {
                     state
                         .cloud
                         .metrics
@@ -1047,6 +1051,8 @@ async fn verify_http(
                             "code": "BILLING_ACCOUNT_REQUIRED",
                             "error": "no active billing account found for tenant; complete checkout at POST /v1/billing/checkout-sessions",
                             "tenant_id": tid,
+                            "portal_endpoint": "/v1/billing/portal-sessions",
+                            "checkout_endpoint": "/v1/billing/checkout-sessions",
                         })),
                     )
                         .into_response();
@@ -3070,5 +3076,107 @@ mod tests {
             tpo.contains("https://billing.stripe.com/p/session/cus_acme"),
             "{tpo}"
         );
+    }
+
+    #[test]
+    fn advisory_lock_key_is_deterministic_and_distinct_per_tenant() {
+        let k1 = billing_api::advisory_lock_key_for_tenant("acme");
+        let k2 = billing_api::advisory_lock_key_for_tenant("acme");
+        let k3 = billing_api::advisory_lock_key_for_tenant("beta");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+    }
+
+    #[tokio::test]
+    async fn enforce_billing_status_permits_active_and_trialing_and_returns_402_otherwise() {
+        let ledger = Arc::new(arkhe_platform::BillingLedger::new());
+        for (tenant, status) in [
+            ("tenant-active", "active"),
+            ("tenant-trial", "trialing"),
+            ("tenant-pastdue", "past_due"),
+            ("tenant-unpaid", "unpaid"),
+            ("tenant-canceled", "canceled"),
+        ] {
+            ledger
+                .upsert_account(arkhe_platform::TenantBillingAccount {
+                    tenant_id: tenant.to_string(),
+                    stripe_customer_id: format!("cus_{tenant}"),
+                    stripe_subscription_id: Some(format!("sub_{tenant}")),
+                    plan_tier: "pro".to_string(),
+                    status: status.to_string(),
+                    updated_at: chrono::Utc::now(),
+                })
+                .unwrap();
+        }
+
+        let state = AppState {
+            cloud: CloudState {
+                billing_ledger: Some(ledger.clone()),
+                enforce_billing_status: true,
+                ..CloudState::default()
+            },
+            ..AppState::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router_with(state)).await;
+        });
+
+        let payload = serde_json::to_vec(&json!({
+            "receipt": serde_json::from_str::<Value>(include_str!("../../../fixtures/gate0/admission.json")).unwrap(),
+            "trust": serde_json::from_str::<Value>(include_str!("../../../fixtures/gate0/trust.json")).unwrap(),
+            "expect_purpose": "gate0-lab"
+        }))
+        .unwrap();
+
+        let (st_active, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[
+                ("X-Arkhe-Seat", "tenant-active"),
+                ("Idempotency-Key", "idem-active-1"),
+            ],
+            &payload,
+        )
+        .await;
+        assert_eq!(st_active, 200);
+
+        let (st_trial, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[
+                ("X-Arkhe-Seat", "tenant-trial"),
+                ("Idempotency-Key", "idem-trial-1"),
+            ],
+            &payload,
+        )
+        .await;
+        assert_eq!(st_trial, 200);
+
+        for (tenant, expected_code) in [
+            ("tenant-pastdue", "BILLING_ACCOUNT_INACTIVE"),
+            ("tenant-unpaid", "BILLING_ACCOUNT_INACTIVE"),
+            ("tenant-canceled", "BILLING_ACCOUNT_INACTIVE"),
+            ("tenant-missing", "BILLING_ACCOUNT_REQUIRED"),
+        ] {
+            let idem = format!("idem-{tenant}");
+            let (st, body) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/verify",
+                &[("X-Arkhe-Seat", tenant), ("Idempotency-Key", &idem)],
+                &payload,
+            )
+            .await;
+            assert_eq!(st, 402, "tenant={tenant} body={body}");
+            assert!(body.contains(expected_code), "tenant={tenant} body={body}");
+            assert!(
+                body.contains("/v1/billing/portal-sessions"),
+                "tenant={tenant} body={body}"
+            );
+        }
     }
 }

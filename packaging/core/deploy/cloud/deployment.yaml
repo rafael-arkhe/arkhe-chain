@@ -81,6 +81,8 @@ spec:
               value: "60"
             - name: ARKHE_BILLING_LEDGER
               value: "true"
+            - name: ARKHE_ENFORCE_BILLING_STATUS
+              value: "true"
             - name: ARKHE_BILLING_CURRENCY
               value: "USD"
             - name: ARKHE_BILLING_UNIT_PRICE_MINOR

@@ -80,6 +80,9 @@ pub struct CloudState {
     pub summary_cache: Arc<crate::billing_api::StripeSummaryCache>,
     pub quota_alerts: Arc<crate::meter_worker::QuotaAlertStore>,
     pub billing_ledger: Option<Arc<arkhe_platform::BillingLedger>>,
+    /// When `true`, `/v1/verify` enforces `tenant_billing_accounts.status` (`active` or `trialing`)
+    /// even when Stripe keys are not mounted locally (e.g., via `ARKHE_ENFORCE_BILLING_STATUS`).
+    pub enforce_billing_status: bool,
     pub api_keys: Arc<crate::api_keys::ApiKeyStore>,
     pub metrics: Arc<MetricsRegistry>,
 }
@@ -996,7 +999,7 @@ pub async fn stripe_webhook_http(
                 .into_response();
         }
     };
-    let event = match arkhe_platform::StripeBillingWebhookEvent::parse(&raw_json) {
+    let mut event = match arkhe_platform::StripeBillingWebhookEvent::parse(&raw_json) {
         Ok(ev) => ev,
         Err(err) => {
             state
@@ -1011,8 +1014,53 @@ pub async fn stripe_webhook_http(
                 .into_response();
         }
     };
+    let resolved_tenant = match event.tenant_id() {
+        Some(tid) => Some(tid.to_string()),
+        None => {
+            let cus = event.stripe_customer_id();
+            match ledger.tenant_for_customer(cus) {
+                Some(tid) => Some(tid),
+                None => {
+                    if let Some(pool) = &state.pool {
+                        match crate::billing_api::pg_resolve_tenant_by_stripe_customer(pool, cus)
+                            .await
+                        {
+                            Ok(tid) => tid,
+                            Err(err) => {
+                                state
+                                    .cloud
+                                    .metrics
+                                    .webhook_rejected
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({"error": format!("failed to resolve stripe customer: {err}")})),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    };
+    if let Some(tid) = resolved_tenant {
+        event = event.with_resolved_tenant(tid.clone());
+        if ledger.get_account(&tid).is_none() {
+            if let Some(pool) = &state.pool {
+                if let Ok(Some(acc)) =
+                    crate::billing_api::pg_get_billing_account(pool, &tid).await
+                {
+                    let _ = ledger.upsert_account(acc);
+                }
+            }
+        }
+    }
     match ledger.apply_billing_webhook(&event, cfg) {
         Ok(arkhe_platform::WebhookApplyOutcome::Invoice(invoice)) => {
+            let updated_account = ledger.get_account(&invoice.tenant_id);
             if let Some(pool) = &state.pool {
                 match crate::billing_api::pg_record_webhook_atomically(
                     pool,
@@ -1020,7 +1068,7 @@ pub async fn stripe_webhook_http(
                     &invoice.tenant_id,
                     &event.event_type,
                     &payload_sha256,
-                    None,
+                    updated_account.as_ref(),
                     Some(&invoice),
                 )
                 .await
