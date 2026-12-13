@@ -13,4 +13,14 @@ interface ISafetyPlane {
     function isActionAllowed(bytes32 proposalHash, bytes32 modelId)
         external
         returns (bool allowed, bytes32 reasonCode);
+
+    /// @notice Avalia se a ação proposta é permitida para o modelo e signatário informados.
+    /// @param proposalHash Hash canônico da proposta de ação.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @param signerKey Chave/identificador canônico do signatário da ação.
+    /// @return allowed Verdadeiro se a ação estiver autorizada pelo plano de segurança.
+    /// @return reasonCode Código canônico APPROVED ou REJECTED_*.
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey)
+        external
+        returns (bool allowed, bytes32 reasonCode);
 }

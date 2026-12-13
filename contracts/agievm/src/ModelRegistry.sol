@@ -4,8 +4,8 @@ pragma solidity 0.8.28;
 /// @title ModelRegistry
 /// @notice Registro append-only e imutável (sem proxy) de modelId para endereço de contrato IChatModel.
 /// @dev Preserva todos os mapeamentos históricos modelId -> address para que replay(bytes,bytes32)
-///      permaneça verificável após rotações de activeModelId. Após vincular o MetacognitiveGateAdapter
-///      via setGateAdapter(), somente o adaptador autorizado pode registrar novas versões.
+///      permaneça verificável após rotações de activeModelId. Após vincular o MetacognitiveGate
+///      via setGateAdapter(), somente o portão autorizado pode registrar novas versões.
 contract ModelRegistry {
     error Unauthorized();
     error InvalidModelId();
@@ -55,8 +55,8 @@ contract ModelRegistry {
         return _modelHistory[index];
     }
 
-    /// @notice Vincula permanentemente o MetacognitiveGateAdapter autorizado (operação única).
-    /// @dev Após a vinculação, setModel() é desabilitado e somente registerModel() pelo adaptador é aceito.
+    /// @notice Vincula permanentemente o MetacognitiveGate autorizado (operação única).
+    /// @dev Após a vinculação, setModel() é desabilitado e somente registerModel() pelo portão é aceito.
     function setGateAdapter(address adapter) external {
         if (msg.sender != deployer) revert Unauthorized();
         if (adapter == address(0)) revert ZeroGateAdapter();
@@ -74,7 +74,7 @@ contract ModelRegistry {
     }
 
     /// @notice Registra uma nova versão de modelo de forma append-only e avança activeModelId.
-    /// @dev Restrito exclusivamente ao MetacognitiveGateAdapter vinculado.
+    /// @dev Restrito exclusivamente ao MetacognitiveGate vinculado.
     function registerModel(bytes32 modelId, address model) external {
         if (gateAdapter == address(0) || msg.sender != gateAdapter) revert Unauthorized();
         _registerAppendOnly(modelId, model);
