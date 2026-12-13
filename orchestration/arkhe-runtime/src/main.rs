@@ -296,8 +296,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
-        .await?;
+        .await;
+    shutdown_mounted_gateways(
+        #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+        mirror_worker,
+        #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+        mounted_gov_state,
+        #[cfg(feature = "sqlite-activation")]
+        mounted_swap_state,
+        std::time::Duration::from_secs(5),
+    )
+    .await;
     telemetry.shutdown().await;
+    serve_res?;
     Ok(())
 }
 
