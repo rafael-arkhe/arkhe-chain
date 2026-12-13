@@ -1052,8 +1052,7 @@ pub async fn stripe_webhook_http(
         event = event.with_resolved_tenant(tid.clone());
         if ledger.get_account(&tid).is_none() {
             if let Some(pool) = &state.pool {
-                if let Ok(Some(acc)) =
-                    crate::billing_api::pg_get_billing_account(pool, &tid).await
+                if let Ok(Some(acc)) = crate::billing_api::pg_get_billing_account(pool, &tid).await
                 {
                     let _ = ledger.upsert_account(acc);
                 }
@@ -1094,7 +1093,10 @@ pub async fn stripe_webhook_http(
                             .metrics
                             .webhook_rejected
                             .fetch_add(1, Ordering::Relaxed);
-                        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": msg})))
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({"error": msg})),
+                        )
                             .into_response();
                     }
                     Err(crate::billing_api::PersistWebhookError::Database(db_err)) => {
@@ -1150,7 +1152,10 @@ pub async fn stripe_webhook_http(
                             .metrics
                             .webhook_rejected
                             .fetch_add(1, Ordering::Relaxed);
-                        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": msg})))
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({"error": msg})),
+                        )
                             .into_response();
                     }
                     Err(crate::billing_api::PersistWebhookError::Database(db_err)) => {
@@ -1167,10 +1172,8 @@ pub async fn stripe_webhook_http(
                     }
                 }
             }
-            let entitlement_ev = arkhe_platform::EntitlementUpdateEvent::from_account(
-                event.id.clone(),
-                &account,
-            );
+            let entitlement_ev =
+                arkhe_platform::EntitlementUpdateEvent::from_account(event.id.clone(), &account);
             if let Some(cache) = &state.cloud.entitlement_cache {
                 cache.apply_update(&entitlement_ev);
             }

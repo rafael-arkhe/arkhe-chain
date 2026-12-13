@@ -289,7 +289,7 @@ export class SmithWatermanView {
 
   getCellClass(cell: MatrixCell, isPinned: boolean): string {
     const base =
-      'min-w-6 min-h-6 p-1.5 text-center transition-all cursor-pointer font-mono focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]';
+      'min-w-6 min-h-6 w-6 h-6 p-1.5 text-center transition-all cursor-pointer font-mono focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]';
     const pinnedClass = isPinned ? ' ring-2 ring-cyan-400' : '';
 
     if (cell.inTrace) {

@@ -9,6 +9,7 @@ import {
   viewChild,
 } from '@angular/core';
 import { NativeDialogRef } from '../shared/accessible-dialog';
+import { FocusableScrollRegion } from '../shared/focusable-scroll-region';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 
@@ -22,7 +23,7 @@ interface KeyFunctionChip {
 @Component({
   selector: 'app-script-viewer-modal',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, FocusableScrollRegion],
   template: `
     <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden mx-auto">
       <!-- Header -->
@@ -74,10 +75,9 @@ interface KeyFunctionChip {
             type="button"
             (click)="jumpToFunction(fn.name)"
             [disabled]="!scriptLoaded()"
-            [attr.aria-pressed]="activeFunction() === fn.name"
-            [class]="'px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700/80 shrink-0 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)] ' + fn.colorClass"
-            [class.ring-1]="activeFunction() === fn.name"
-            [class.ring-amber-400]="activeFunction() === fn.name"
+            [attr.aria-pressed]="activeFunction() === fn.name ? 'true' : 'false'"
+            class="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700/80 shrink-0 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            [class]="fn.colorClass + (activeFunction() === fn.name ? ' ring-1 ring-amber-400/70 bg-slate-800' : '')"
           >
             {{ fn.name }}()
           </button>
@@ -87,10 +87,8 @@ interface KeyFunctionChip {
       <!-- Code Block -->
       <div
         #codeContainer
-        tabindex="0"
-        role="region"
-        aria-label="Código-fonte Python do pipeline arkhe_melodic_pipeline.py"
-        class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
+        appFocusableScrollRegion="Código-fonte Python do pipeline Arkhe"
+        class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed"
       >
         @for (line of codeLines(); track $index) {
           <div

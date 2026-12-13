@@ -1,47 +1,47 @@
 # arkhe-sql
 
-`arkhe-sql` is the PostgreSQL persistence/query boundary for Arkhe evidence.
+`arkhe-sql` é a fronteira de persistência/consulta PostgreSQL para evidências do Arkhe.
 
-Phase-1 invariants:
+Invariantes da Fase 1:
 
-1. evidence tables are append-only;
-2. runtime roles never receive UPDATE/DELETE/TRUNCATE;
-3. tenant-scoped tables use ENABLE + FORCE RLS;
-4. runtime roles are NOSUPERUSER/NOBYPASSRLS;
-5. missing tenant context fails loudly;
-6. idempotency is operation-scoped and immutable;
-7. MMR checkpoints bind the frozen `arkhe-mmr@1` ProfileRef;
-8. SQLx migrations are immutable after publication;
-9. CQRS projections are read-only derivations, not authority.
+1. tabelas de evidência são append-only;
+2. roles de runtime nunca recebem `UPDATE`/`DELETE`/`TRUNCATE`;
+3. tabelas com escopo por tenant usam `ENABLE` + `FORCE RLS`;
+4. roles de runtime são `NOSUPERUSER`/`NOBYPASSRLS`;
+5. contexto de tenant ausente falha ruidosamente;
+6. idempotência tem escopo de operação e é imutável;
+7. checkpoints MMR vinculam o `ProfileRef` congelado `arkhe-mmr@1`;
+8. migrações SQLx são imutáveis após publicação;
+9. projeções CQRS são derivações somente leitura, não autoridade.
 
-## P0 scope
+## Escopo P0
 
-This bundle intentionally does **not** introduce time partitioning yet. PostgreSQL
-requires partition-key columns to participate in unique constraints on a
-partitioned table. That conflicts with the Phase-1 requirement for a global
-`(tenant_id, operation_type, idempotency_key)` uniqueness boundary.
+Este pacote intencionalmente ainda **não** introduz particionamento temporal. O PostgreSQL
+exige que colunas de chave de partição participem de restrições de unicidade em uma
+tabela particionada. Isso conflita com o requisito da Fase 1 de uma fronteira global de
+unicidade `(tenant_id, operation_type, idempotency_key)`.
 
-Partitioning is therefore deferred until a compatible idempotency design is
-benchmarked and frozen. Correctness precedes scale.
+O particionamento fica portanto adiado até que um desenho compatível de idempotência seja
+avaliado em benchmark e congelado. Corretude precede escala.
 
-## Workspace integration
+## Integração ao workspace
 
-This module belongs to the single Cargo workspace at the repository root.
-Published migrations live only in `storage/sql/migrations`; their source hashes
-are locked by `config/migrations.lock.json`. SQL imports the MMR profile from
-`arkhe-verify-core` rather than redefining it.
+Este módulo pertence ao workspace Cargo único na raiz do repositório.
+Migrações publicadas vivem apenas em `storage/sql/migrations`; seus hashes de código-fonte
+são travados por `config/migrations.lock.json`. O SQL importa o perfil MMR de
+`arkhe-verify-core` em vez de redefini-lo.
 
-From the repository root:
+A partir da raiz do repositório:
 
 ```powershell
 python scripts/live_runtime.py up
 ```
 
-This provisions PostgreSQL with a restricted LOGIN member of `arkhe_append` and
-`arkhe_read`, applies migrations with separate administrative credentials and
-runs the real security gates. The NOLOGIN migration roles are not login users.
-See [live runtime](../../docs/LIVE-RUNTIME.md) and [architecture](../../docs/ARCHITECTURE.md).
+Isso provisiona o PostgreSQL com um membro `LOGIN` restrito de `arkhe_append` e
+`arkhe_read`, aplica migrações com credenciais administrativas separadas e
+executa os gates reais de segurança. As roles `NOLOGIN` de migração não são usuários de login.
+Veja [runtime ao vivo](../../docs/LIVE-RUNTIME.md) e [arquitetura](../../docs/ARCHITECTURE.md).
 
-For standalone administrative audits, set DATABASE_URL privately and run the
-`arkhe-sql-migrate` binary from this directory so checksum file lookup uses
-`migrations/`. All binaries and tests resolve through the root Cargo workspace.
+Para auditorias administrativas autônomas, defina `DATABASE_URL` privadamente e execute o
+binário `arkhe-sql-migrate` a partir deste diretório para que a busca de arquivos de checksum use
+`migrations/`. Todos os binários e testes resolvem pelo workspace Cargo da raiz.

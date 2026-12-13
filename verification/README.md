@@ -1,40 +1,40 @@
-# arkhe-verify — Phase 1
+# arkhe-verify — Fase 1
 
-`arkhe-verify` is the portable verification surface for Arkhe.
+`arkhe-verify` é a superfície portátil de verificação do Arkhe.
 
-It does not replace IDEs, GitHub, Cosign, Docker or Kubernetes. It provides one
-verification core and exposes it through thin adapters:
+Ele não substitui IDEs, GitHub, Cosign, Docker ou Kubernetes. Ele fornece um
+núcleo único de verificação e o expõe por meio de adaptadores finos:
 
-- Rust native core
+- Núcleo nativo Rust
 - CLI
 - WASM
-- MCP server
+- Servidor MCP
 - GitHub Action
-- Cosign/Sigstore bridge
+- Ponte Cosign/Sigstore
 
-## Trust boundary
+## Fronteira de confiança
 
-The Rust core is pure and deterministic: no network, no filesystem, no ambient
-clock, no mutable policy resolution.
+O núcleo Rust é puro e determinístico: sem rede, sem sistema de arquivos, sem
+relógio ambiente, sem resolução mutável de política.
 
-Adapters provide bytes; the core verifies them.
+Adaptadores fornecem bytes; o núcleo os verifica.
 
 `SameCanonicalInputs => SameVerificationResult`
 
-## Phase-1 gates
+## Gates da Fase 1
 
-1. static golden vectors are consumed, never regenerated in CI;
-2. native and WASM must agree on every golden vector;
-3. unknown/invalid inputs fail closed;
-4. MCP is a thin adapter, not semantic authority;
-5. Cosign/Sigstore are integration bridges, not Arkhe semantic sources;
-6. WormGraph is evidence substrate, not an IDE/user surface.
+1. vetores golden estáticos são consumidos, nunca regenerados na CI;
+2. nativo e WASM devem concordar em cada vetor golden;
+3. entradas desconhecidas/inválidas falham em modo fechado;
+4. MCP é um adaptador fino, não autoridade semântica;
+5. Cosign/Sigstore são pontes de integração, não fontes semânticas do Arkhe;
+6. WormGraph é substrato de evidências, não superfície de IDE/usuário.
 
-## Unified workspace
+## Workspace unificado
 
-Native crates belong to the root Cargo workspace. The MCP adapter is at
-`integrations/verify-mcp`, Cosign at `integrations/cosign`, and Kubernetes examples
-at `ops/verification`. Build from the repository root:
+Crates nativas pertencem ao workspace Cargo raiz. O adaptador MCP fica em
+`integrations/verify-mcp`, Cosign em `integrations/cosign` e exemplos Kubernetes
+em `ops/verification`. Compile a partir da raiz do repositório:
 
 ```powershell
 cargo test -p arkhe-verify-core --locked
@@ -43,22 +43,22 @@ pnpm build:adapters
 pnpm test:adapters
 ```
 
-The static contract remains `verification/tests/golden_vectors.json`. CANDIDATE
-vectors keep their original status; integration does not silently freeze them.
-Current executed results are recorded in [root status](../docs/STATUS.md).
+O contrato estático permanece `verification/tests/golden_vectors.json`. Vetores `CANDIDATE`
+mantêm seu status original; integração não os congela silenciosamente.
+Resultados executados atuais estão registrados em [status raiz](../docs/STATUS.md).
 
-The [Gravit interoperability golden set v1](interop/gravit-golden-v1/README.md)
-provides eight pinned accept/reject cases for RFC 6962 inclusion, Ed25519 and
-the proposed witness-quorum profile, with an independent reader specification.
-Run `python verification/interop/gravit-golden-v1/verify.py` from the workspace root.
+O [conjunto golden v1 de interoperabilidade Gravit](interop/gravit-golden-v1/README.md)
+fornece oito casos fixados de aceitação/rejeição para inclusão RFC 6962, Ed25519 e
+o perfil proposto de quórum de testemunhas, com uma especificação independente de leitor.
+Execute `python verification/interop/gravit-golden-v1/verify.py` a partir da raiz do workspace.
 
-## Stage 10 laboratory profile
+## Perfil de laboratório Stage 10
 
-The [GGUF supply-chain PoC](../docs/STAGE10-GGUF.md) adds binary subset validation,
-dual artifact digests, pinned builder signatures and RFC 6962 inclusion against a
-signed local checkpoint. Run `arkhe-verify verify-gguf-artifact` with artifact,
-bundle and independently trusted policy files. This profile does not implement
-Sigstore/Fulcio verification; the existing `verify-gguf` only canonicalizes JSON.
-For real Sigstore message-signature bundles, the [Sigstore adapter](../integrations/cosign/README.md)
-combines Rust GGUF inspection with the official verifier for Fulcio chains, exact
-identity/issuer, CT SCTs, authenticated timestamps and Rekor inclusion/checkpoints.
+A [PoC de cadeia de suprimentos GGUF](../docs/STAGE10-GGUF.md) adiciona validação de subconjunto binário,
+digests duplos de artefato, assinaturas fixadas de builder e inclusão RFC 6962 contra um
+checkpoint local assinado. Execute `arkhe-verify verify-gguf-artifact` com arquivos de artefato,
+pacote e política confiável separadamente. Este perfil não implementa
+verificação Sigstore/Fulcio; o `verify-gguf` existente apenas canoniza JSON.
+Para pacotes reais de assinatura de mensagem Sigstore, o [adaptador Sigstore](../integrations/cosign/README.md)
+combina inspeção GGUF em Rust com o verificador oficial para cadeias Fulcio,
+identidade/emissor exatos, CT SCTs, carimbos de tempo autenticados e inclusão/checkpoints Rekor.

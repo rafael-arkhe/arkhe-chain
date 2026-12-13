@@ -46,5 +46,15 @@ describe('EditorTabComponent', () => {
     expect(recalcSpy).toHaveBeenCalledTimes(1);
     expect(formatSpy).toHaveBeenCalledTimes(1);
     expect(copySpy).toHaveBeenCalledTimes(1);
+
+    expect(textarea.className).toContain('border-slate-500');
+    expect(textarea.getAttribute('aria-invalid')).toBe('true');
+    expect(textarea.getAttribute('aria-describedby')).toBe('ledger-json-error');
+    expect(el.querySelector('#ledger-json-error[role="alert"]')?.textContent).toContain('JSON inválido');
+
+    fixture.componentRef.setInput('jsonError', null);
+    fixture.detectChanges();
+    expect(textarea.getAttribute('aria-invalid')).toBeNull();
+    expect(textarea.getAttribute('aria-describedby')).toBeNull();
   });
 });
