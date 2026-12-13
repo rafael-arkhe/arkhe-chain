@@ -9,7 +9,7 @@ use crate::{
     http_routes,
     lean_bridge::{
         AgiStateMetrics, CommittedFormalState, FormalKernelVerifier, FormalVerdictRecord,
-        SignedHostTelemetryBundle,
+        HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle,
     },
     pg_broker::{PgDispatchJournal, PgDispatchSlot},
     policy::RuntimePolicyResolver,
@@ -570,6 +570,102 @@ pub struct ProposedWork {
     pub authenticated_nonce_hex: Option<String>,
 }
 
+fn to_bridge_telemetry(input: arkhe_runtime_client::TelemetryInput) -> TelemetryInput {
+    TelemetryInput {
+        cpu_usage: input.cpu_usage,
+        network_latency: input.network_latency,
+        active_connections: input.active_connections,
+        memory_usage: input.memory_usage,
+        external_goal: input.external_goal,
+        scenario_id: None,
+        scenario_metadata: None,
+    }
+}
+
+fn to_lean_telemetry_bundle(
+    bundle: arkhe_runtime_client::SignedHostTelemetryBundle,
+) -> SignedHostTelemetryBundle {
+    SignedHostTelemetryBundle {
+        payload: HostTelemetryPayload {
+            intent_digest: bundle.payload.intent_digest,
+            prev_safety_e6: bundle.payload.prev_safety_e6,
+            prev_utility_e6: bundle.payload.prev_utility_e6,
+            prev_capability_e6: bundle.payload.prev_capability_e6,
+            prev_violations: bundle.payload.prev_violations,
+            next_safety_e6: bundle.payload.next_safety_e6,
+            next_utility_e6: bundle.payload.next_utility_e6,
+            next_capability_e6: bundle.payload.next_capability_e6,
+            next_violations: bundle.payload.next_violations,
+            perturbation_radius_e6: bundle.payload.perturbation_radius_e6,
+            rsi_step_delta: bundle
+                .payload
+                .rsi_step_delta
+                .map(|r| HostRsiStepDeltaPayload {
+                    weight_norm_e6: r.weight_norm_e6,
+                    loss_before_e6: r.loss_before_e6,
+                    loss_after_e6: r.loss_after_e6,
+                    entropy_e6: r.entropy_e6,
+                    min_entropy_e6: r.min_entropy_e6,
+                    max_entropy_e6: r.max_entropy_e6,
+                    max_loss_delta_e6: r.max_loss_delta_e6,
+                }),
+            issued_at: bundle.payload.issued_at,
+        },
+        signature_hex: bundle.signature_hex,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_protected_via_canonical_pipeline(
+    s: &LiveState,
+    locale: Locale,
+    intent: &WorkIntent,
+    admitted_analysis: &WorkerExecutionRecord,
+    telemetry: TelemetryInput,
+    attestation: &SignedHostTelemetryBundle,
+    review_decision: Option<&arkhe_core::review::ReviewDecision>,
+    human_review: Option<&arkhe_core::review::HumanReviewEvidence>,
+) -> Result<Json<Value>, ApiError> {
+    let now = current_unix_secs(locale)?;
+    let legacy_dispatch = s
+        .dispatch
+        .as_ref()
+        .and_then(|dispatch| match &dispatch.mode {
+            LiveDispatchMode::LegacySync { journal, executor }
+            | LiveDispatchMode::DualRollout {
+                journal, executor, ..
+            } => Some((journal.as_ref(), executor.as_ref())),
+            LiveDispatchMode::AsyncDaemon { .. } => None,
+        });
+    let work = ProposedWork {
+        intent: intent.clone(),
+        worker_record: Some(admitted_analysis.clone()),
+        telemetry: Some(telemetry),
+        telemetry_attestation: Some(attestation.clone()),
+        review_decision: review_decision.cloned(),
+        human_review: human_review.cloned(),
+        required_channels: Vec::new(),
+        payload: None,
+        closed_mandate_hex: None,
+        authenticated_nonce_hex: None,
+    };
+    let response = commit_protected_via_canonical_pipeline(
+        &s.runtime,
+        s.store.as_ref(),
+        legacy_dispatch,
+        s.cognition_bridge.clone(),
+        s.formal_verifier.as_deref(),
+        s.telemetry_verifying_key.as_ref(),
+        s.latest_formal_state.as_ref(),
+        &s.policy,
+        work,
+        now,
+        locale,
+    )
+    .await?;
+    Ok(Json(response))
+}
+
 fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
     match err {
         GovernedPipelineError::MissingWorkerOrTelemetry => HttpApiError::new(
@@ -749,25 +845,30 @@ async fn commit_proposed_work_inner(
 
     if classify(&work.intent.intent_type) == Classification::Protected {
         let now = current_unix_secs(locale)?;
-        let async_target = s.dispatch.as_ref().and_then(|dispatch| match &dispatch.mode {
-            LiveDispatchMode::AsyncDaemon { tenant_id, queue } => {
-                Some((tenant_id.as_str(), queue))
-            }
-            LiveDispatchMode::DualRollout {
-                tenant_id, queue, ..
-            } if wants_async_dispatch(headers) => Some((tenant_id.as_str(), queue)),
-            _ => None,
-        });
+        let async_target = s
+            .dispatch
+            .as_ref()
+            .and_then(|dispatch| match &dispatch.mode {
+                LiveDispatchMode::AsyncDaemon { tenant_id, queue } => {
+                    Some((tenant_id.as_str(), queue))
+                }
+                LiveDispatchMode::DualRollout {
+                    tenant_id, queue, ..
+                } if wants_async_dispatch(headers) => Some((tenant_id.as_str(), queue)),
+                _ => None,
+            });
         let legacy_dispatch = if async_target.is_some() {
             None
         } else {
-            s.dispatch.as_ref().and_then(|dispatch| match &dispatch.mode {
-                LiveDispatchMode::LegacySync { journal, executor }
-                | LiveDispatchMode::DualRollout {
-                    journal, executor, ..
-                } => Some((journal.as_ref(), executor.as_ref())),
-                LiveDispatchMode::AsyncDaemon { .. } => None,
-            })
+            s.dispatch
+                .as_ref()
+                .and_then(|dispatch| match &dispatch.mode {
+                    LiveDispatchMode::LegacySync { journal, executor }
+                    | LiveDispatchMode::DualRollout {
+                        journal, executor, ..
+                    } => Some((journal.as_ref(), executor.as_ref())),
+                    LiveDispatchMode::AsyncDaemon { .. } => None,
+                })
         };
 
         let async_meta = async_target.map(|_| {
@@ -1363,10 +1464,10 @@ async fn cognition_handoff(
             .await
             .map_err(|_| {
                 HttpApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
+                    StatusCode::BAD_REQUEST,
                     locale,
-                    "EVIDENCE_COMMIT_FAILED",
-                    "http.error.EVIDENCE_COMMIT_FAILED",
+                    "MISSING_WORKER_OR_TELEMETRY",
+                    "http.error.MISSING_WORKER_OR_TELEMETRY",
                 )
             })?;
         causal_envelopes.push(f_hash.to_hex());
@@ -1654,6 +1755,12 @@ pub struct FederatedWorkPayload {
     pub canonical_digest_hex: String,
     pub signer_public_key_hex: String,
     pub signature_hex: String,
+    #[serde(default)]
+    pub worker_record: Option<WorkerExecutionRecord>,
+    #[serde(default)]
+    pub telemetry: Option<arkhe_runtime_client::TelemetryInput>,
+    #[serde(default)]
+    pub telemetry_attestation: Option<arkhe_runtime_client::SignedHostTelemetryBundle>,
 }
 
 struct NoopCapabilityExecutor;
@@ -1681,12 +1788,67 @@ async fn federated_work(
         ));
     }
     let Some(coordinator) = &s.federation else {
-        return Err(HttpApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
+        // Quando a federação gRPC remota não está configurada, encaminha a intenção
+        // federada pelo mesmo pipeline canônico local `Runtime::execute_governed_agi_pipeline`.
+        let Some(attestation) = payload.telemetry_attestation.map(to_lean_telemetry_bundle) else {
+            return Err(HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "FEDERATION_NOT_CONFIGURED",
+                "http.error.EVIDENCE_STORE_UNAVAILABLE",
+            ));
+        };
+        let target = digest(&payload.target_digest_hex, locale)?;
+        let parameters_digest = digest(&payload.parameters_digest_hex, locale)?;
+        let request_identity = RequestIdentity(digest(&payload.request_identity_hex, locale)?);
+        let mut context_refs = Vec::with_capacity(payload.context_refs_hex.len());
+        for h in &payload.context_refs_hex {
+            context_refs.push(digest(h, locale)?);
+        }
+        let intent_type = arkhe_runtime_client::map_capability_to_intent_type(&payload.intent_type);
+        let intent = WorkIntent {
+            requested_by: payload.requested_by,
+            intent_type,
+            target,
+            parameters_digest,
+            context: Vec::new(),
+            context_refs,
+            request_identity,
+            claimed_created_at: payload.claimed_created_at,
+        };
+        let admitted_analysis = payload.worker_record.unwrap_or_else(|| {
+            let output_digest =
+                Digest32::blake3(b"AKG:FEDERATED:PROPOSAL:v1\0", payload.prompt.as_bytes());
+            WorkerExecutionRecord {
+                classification: None,
+                operation: Some(CognitiveOperation::Analyze),
+                module_id: "arkhe-federated-canonical".into(),
+                module_version: env!("CARGO_PKG_VERSION").into(),
+                input_digest: intent.digest(),
+                output_digest,
+                evidence_refs: Vec::new(),
+                confidence_bps: None,
+                uncertainty_note: Some("proposta federada roteada pelo pipeline canônico".into()),
+                execution_id: format!("federated:{}", output_digest.to_hex()),
+            }
+        });
+        let telemetry = payload
+            .telemetry
+            .map(to_bridge_telemetry)
+            .unwrap_or_else(
+                || to_bridge_telemetry(arkhe_runtime_client::TelemetryInput::default()),
+            );
+        return execute_protected_via_canonical_pipeline(
+            &s,
             locale,
-            "FEDERATION_NOT_CONFIGURED",
-            "http.error.EVIDENCE_STORE_UNAVAILABLE",
-        ));
+            &intent,
+            &admitted_analysis,
+            telemetry,
+            &attestation,
+            None,
+            None,
+        )
+        .await;
     };
     let decode_hex = |v: &str| {
         hex::decode(v).map_err(|_| {

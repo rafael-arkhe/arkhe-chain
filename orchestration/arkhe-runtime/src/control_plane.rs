@@ -696,13 +696,16 @@ pub enum ControlPlaneError {
 }
 
 /// Control-plane admission coordinator. Holds only public verifying keys in
-/// `trust_store` and never holds provider credentials or broker signing keys.
+/// `trust_store` and `telemetry_verifying_key`, and never holds provider credentials
+/// or broker signing keys.
 pub struct ControlPlaneAdmission<E: EvidenceReader, Q: BrokerDispatchEnqueue> {
     pub tenant_id: String,
     pub trust_store: TrustStore,
     pub min_policy_version: u64,
     pub evidence: Arc<E>,
     pub queue: Arc<Q>,
+    /// Chave pública Ed25519 imutável para verificar `SignedHostTelemetryBundle`.
+    pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
 }
 
 impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
@@ -739,16 +742,16 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             }
         }
 
-        // 3. Run ContainmentGate::authorize_routed_admitted against admitted evidence
-        //    and verified Lean 4 AGI metrics (fail-closed when telemetry attestation is absent).
+        // 3. Run ContainmentGate::authorize_routed_admitted_with_attestation against
+        //    admitted evidence and cryptographically verified host telemetry (fail-closed
+        //    when telemetry attestation or verifying key is absent/invalid).
         let attestation = req.telemetry_attestation.as_ref().ok_or_else(|| {
             ControlPlaneError::AuthorizationRejected(
                 "missing host-signed telemetry attestation for Lean 4 formal gate".into(),
             )
         })?;
-        let agi_metrics = attestation.payload.to_authorization_metrics();
         let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
-        let gate = ContainmentGate::with_capability_gate(
+        let mut gate = ContainmentGate::with_capability_gate(
             resolver,
             arkhe_gate::Gate {
                 capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -759,8 +762,11 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         );
+        if let Some(vk) = self.telemetry_verifying_key {
+            gate = gate.with_telemetry_verifying_key(vk);
+        }
         let authorization_ref = match gate
-            .authorize_routed_admitted(
+            .authorize_routed_admitted_with_host_telemetry(
                 &req.intent,
                 &req.worker_record,
                 &binding,
@@ -768,7 +774,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
                 &req.review_decision,
                 req.human_review.as_ref(),
                 now,
-                &agi_metrics,
+                attestation,
             )
             .await
         {

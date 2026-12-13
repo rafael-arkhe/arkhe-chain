@@ -422,11 +422,12 @@ impl SafetyPlaneEngine {
 
         let eval = inner.watchdog.evaluate(now_ns);
         let _prev_stage = inner.watchdog_stage;
-        let _next_stage = if eval.level == WatchdogLevel::ClockFault {
+        let next_stage = if eval.level == WatchdogLevel::ClockFault {
             WatchdogStage::ActiveStop
         } else {
             WatchdogStage::from_elapsed_ms(eval.elapsed_ns / 1_000_000)
         };
+        inner.watchdog_stage = next_stage;
 
         inner.watchdog_level = eval.level;
         if let Some(event) = eval.recommended_event {
@@ -1052,12 +1053,11 @@ impl SafetyPlaneEngine {
                 }
             }
             SafetyIpcCommand::Status => {
-                let healthy = inner.watchdog_level == WatchdogLevel::Healthy
-                    && inner.safety_state == EStopState::Nominal;
                 let telemetry = inner.last_active_stop.clone();
                 self.build_response(
                     &inner,
-                    healthy,
+                    inner.watchdog_level == WatchdogLevel::Healthy
+                        && inner.safety_state == EStopState::Nominal,
                     "OK".into(),
                     Some(peer_uid),
                     None,

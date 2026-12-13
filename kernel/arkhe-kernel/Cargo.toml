@@ -12,6 +12,7 @@ ed25519-dalek.workspace = true
 hex.workspace = true
 arkhe-core = { path = "../arkhe-core" }
 arkhe-agi-lean-bridge = { version = "0.1.0", path = "../arkhe-agi-lean-bridge" }
+arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", optional = true }
 arkhe-gate = { path = "../arkhe-gate" }
 arkhe-safety-core = { path = "../arkhe-safety-core" }
 arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
@@ -32,6 +33,7 @@ std = []
 baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite"]
+ethercat-dispatch = ["dep:arkhe-ethercat-bus"]
 test-unbound-agi = []
 
 [dev-dependencies]

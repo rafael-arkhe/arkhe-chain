@@ -1,7 +1,3 @@
-[workspace]
-resolver = "2"
-members = ["."]
-
 [package]
 name = "arkhe-c2pa-sidecar"
 version = "0.1.0"

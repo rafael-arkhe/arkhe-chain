@@ -24,6 +24,7 @@ pub mod attestation_client;
 pub mod authenticated_dispatch;
 #[cfg(feature = "cognition-full")]
 pub mod calibration;
+pub mod canonical_submission;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;
 pub mod cognition_bridge;
@@ -460,7 +461,7 @@ impl<R: PolicyResolver> Runtime<R> {
             });
         }
 
-        // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
+        // Layer 3: Containment (`Gate::decide` + `ContainmentGate` with verified Ed25519 telemetry metrics).
         let authorization_ref = match self
             .authorize_protected_work(
                 store,

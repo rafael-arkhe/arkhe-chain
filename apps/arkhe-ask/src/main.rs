@@ -307,7 +307,6 @@ async fn main() {
 
     let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
     let mut outbox_worker = None;
     let legacy_custody = if custody_client.is_some() {
@@ -318,21 +317,40 @@ async fn main() {
             .map(Arc::new)
     };
     let app = if !database_url.trim().is_empty() {
-        use arkhe_ask::events::{
-            spawn_outbox_worker, DbPoolConfig, PgKafkaOutboxBackend, PgProofJournal,
+        use arkhe_ask::custody::{
+            run_batch_sealer_worker, BatchSealer, BatchSealerConfig, HttpOtsCalendarClient,
+            OtsCalendarClient,
         };
+        use arkhe_ask::events::{
+            external_client_timeout, run_outbox_worker, DbPoolConfig, PgKafkaOutboxDriver,
+            PgProofJournal,
+        };
+        use arkhe_supervisor::BackoffPolicy;
         use std::sync::atomic::AtomicBool;
+
         let http_pool_cfg = DbPoolConfig::http_from_env();
         let http_pool = http_pool_cfg
             .options()
             .connect(&database_url)
             .await
             .expect("HTTP proof journal database connection");
+        let worker_pool_cfg = DbPoolConfig::worker_from_env();
+        let worker_pool = worker_pool_cfg
+            .options()
+            .connect(&database_url)
+            .await
+            .expect("background worker proof journal database connection");
+
         let readiness_pool = http_pool.clone();
         let journal = PgProofJournal::connect_with_custody(http_pool, legacy_custody)
             .await
             .expect("outbox migrations and anchor replay verification");
-        if let Ok(rekor_url) = std::env::var("ARKHE_ASK_REKOR_URL") {
+        let worker_journal = Arc::new(http_journal.with_pool(worker_pool));
+        let http_journal = Arc::new(http_journal);
+
+        let rekor_submitter: Option<Arc<dyn arkhe_chain::RekorSubmitter>> = if let Ok(rekor_url) =
+            std::env::var("ARKHE_ASK_REKOR_URL")
+        {
             if !rekor_url.trim().is_empty() {
                 let kms_endpoint =
                     require_non_empty_env("ARKHE_ASK_REKOR_KMS_URL", Some("ARKHE_ASK_KMS_URL"));
@@ -404,28 +422,27 @@ async fn main() {
                 .map(str::to_string)
                 .collect();
             let flag = Arc::new(AtomicBool::new(false));
-            let worker_pool_cfg = DbPoolConfig::worker_from_env();
-            let worker_pool = worker_pool_cfg
-                .options()
-                .connect(&database_url)
-                .await
-                .expect("outbox worker database connection");
-            let worker_journal = Arc::new(journal.with_pool(worker_pool));
-            let backend = Arc::new(
-                PgKafkaOutboxBackend::new(worker_journal, broker_list, topic)
-                    .with_readiness_flag(Arc::clone(&flag)),
-            );
-            outbox_worker = Some(spawn_outbox_worker(backend, worker_config, shutdown_rx));
+            let driver = PgKafkaOutboxDriver::new(worker_journal.clone(), broker_list, topic)
+                .with_readiness_flag(Arc::clone(&flag));
+            let poll_interval = worker_config.idle_poll;
+            let backoff =
+                BackoffPolicy::new(worker_config.initial_backoff, worker_config.max_backoff);
+            supervisor.spawn("proof_outbox_relay", move |shutdown| async move {
+                run_outbox_worker(driver, poll_interval, backoff, shutdown).await;
+            });
             tracing::info!(
                 service = "arkhe-ask",
                 proof_journal = "postgres-outbox-kafka",
-                "proof journal enabled with multi-partition Kafka relay and DLQ routing"
+                http_pool_max = http_pool_cfg.max_connections,
+                worker_pool_max = worker_pool_cfg.max_connections,
+                "proof journal enabled with isolated pools, multi-partition Kafka relay, and poison-pill protection"
             );
             Some(flag)
         } else {
             tracing::info!(
                 service = "arkhe-ask",
                 proof_journal = "postgres-direct",
+                http_pool_max = http_pool_cfg.max_connections,
                 "durable PostgreSQL proof journal enabled (KAFKA_BROKERS absent; Kafka relay disabled)"
             );
             None

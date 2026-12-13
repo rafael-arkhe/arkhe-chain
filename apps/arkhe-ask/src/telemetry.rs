@@ -58,6 +58,11 @@ fn describe_ask_metrics() {
             "arkhe_kafka_quarantine_rows",
             "Current number of quarantined Kafka records in ask_kafka_quarantine"
         );
+        metrics::describe_gauge!(
+            "arkhe_kafka_consumer_halted",
+            "1 when the Kafka proof consumer is latched halted due to a permanent poison-pill error, 0 otherwise"
+        );
+        metrics::gauge!("arkhe_kafka_consumer_halted").set(0.0);
     });
 }
 
