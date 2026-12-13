@@ -12,12 +12,13 @@ use arkhe_core::{
 use arkhe_verify_core::{
     hash::sha256,
     mmr::{
-        inclusion::{build_root_and_proof, verify_proof_at, ProofStep},
+        inclusion::{
+            build_append_root_and_proof_from_peaks, build_root_and_proof, verify_proof_at,
+            ProofStep,
+        },
         profile::PROFILE_DIGEST_HEX,
     },
-    rfc3161::{
-        build_timestamp_req_der, extract_rfc3161_cms_tst_info, parse_timestamp_resp_der,
-    },
+    rfc3161::{build_timestamp_req_der, extract_rfc3161_cms_tst_info, parse_timestamp_resp_der},
     tee_attestation::{
         generate_tee_attestation, verify_tee_attestation, TeeAttestationReport, TeePlatform,
         TeeTrustPolicy,
@@ -25,7 +26,7 @@ use arkhe_verify_core::{
 };
 use arkhe_wormgraph::{
     anchor::{CheckpointTrust, SignedCheckpoint, TimestampProof, TrustedKey, WitnessCosignature},
-    regenerate::{rebuild, CheckpointBinding},
+    regenerate::{advance_peaks, rebuild, CheckpointBinding},
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -645,13 +646,15 @@ impl PortableWer {
                 );
             }
             if trust.checkpoint.witness_quorum.is_none() {
-                return Err(
-                    "production custody requires pinned witness quorum".into(),
-                );
+                return Err("production custody requires pinned witness quorum".into());
             }
-            let tsa = trust.checkpoint.timestamp_authority.as_ref().ok_or_else(|| {
-                "production custody requires RFC 3161 CMS timestamp_authority trust".to_string()
-            })?;
+            let tsa = trust
+                .checkpoint
+                .timestamp_authority
+                .as_ref()
+                .ok_or_else(|| {
+                    "production custody requires RFC 3161 CMS timestamp_authority trust".to_string()
+                })?;
             if !tsa.require_rfc3161_cms || tsa.pinned_tsa_root_certs_der_hex.is_empty() {
                 return Err(
                     "production custody requires RFC 3161 CMS timestamp verification against pinned TSA X.509 roots"
@@ -906,6 +909,8 @@ pub struct PortableWerIndexEntry {
     pub worm_object_sha256: [u8; 32],
     pub checkpoint_root: [u8; 32],
     pub checkpoint_leaf_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_peaks: Option<Vec<[u8; 32]>>,
     pub issued_at: u64,
     pub tee_measurement_pcr: Option<[u8; 32]>,
     pub witness_count: usize,
@@ -919,6 +924,17 @@ pub trait PortableWerIndex: Send + Sync {
         tenant_id: &str,
         stream_id: &str,
     ) -> Result<Vec<PortableWerIndexEntry>>;
+    async fn latest_entry(
+        &self,
+        tenant_id: &str,
+        stream_id: &str,
+    ) -> Result<Option<PortableWerIndexEntry>>;
+    async fn has_execution_id(
+        &self,
+        tenant_id: &str,
+        stream_id: &str,
+        execution_id: &str,
+    ) -> Result<bool>;
     async fn insert_entry(&self, entry: &PortableWerIndexEntry) -> Result<()>;
 }
 
@@ -944,6 +960,37 @@ impl PortableWerIndex for InMemoryPortableWerIndex {
             .filter(|e| e.tenant_id == tenant_id && e.stream_id == stream_id)
             .cloned()
             .collect())
+    }
+
+    async fn latest_entry(
+        &self,
+        tenant_id: &str,
+        stream_id: &str,
+    ) -> Result<Option<PortableWerIndexEntry>> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| "index lock poisoned".to_string())?;
+        Ok(guard
+            .iter()
+            .filter(|e| e.tenant_id == tenant_id && e.stream_id == stream_id)
+            .max_by_key(|e| e.leaf_index)
+            .cloned())
+    }
+
+    async fn has_execution_id(
+        &self,
+        tenant_id: &str,
+        stream_id: &str,
+        execution_id: &str,
+    ) -> Result<bool> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| "index lock poisoned".to_string())?;
+        Ok(guard.iter().any(|e| {
+            e.tenant_id == tenant_id && e.stream_id == stream_id && e.execution_id == execution_id
+        }))
     }
 
     async fn insert_entry(&self, entry: &PortableWerIndexEntry) -> Result<()> {
@@ -987,6 +1034,56 @@ impl PgPortableWerIndex {
         }
         Ok(Self { pool })
     }
+
+    fn entry_from_row(row: &sqlx::postgres::PgRow) -> Result<PortableWerIndexEntry> {
+        let record_hash_bytes: Vec<u8> = row.get("record_hash");
+        let sha_bytes: Vec<u8> = row.get("worm_object_sha256");
+        let root_bytes: Vec<u8> = row.get("checkpoint_root");
+        let peaks_raw: Option<Vec<Vec<u8>>> = row.get("checkpoint_peaks");
+        let pcr_bytes: Option<Vec<u8>> = row.get("tee_measurement_pcr");
+        let ext_ts: Option<i64> = row.get("external_timestamp_secs");
+        let checkpoint_peaks = match peaks_raw {
+            Some(list) => Some(
+                list.into_iter()
+                    .map(|p| {
+                        p.try_into()
+                            .map_err(|_| "invalid checkpoint_peaks element length".to_string())
+                    })
+                    .collect::<Result<Vec<[u8; 32]>>>()?,
+            ),
+            None => None,
+        };
+        Ok(PortableWerIndexEntry {
+            tenant_id: row.get("tenant_id"),
+            stream_id: row.get("stream_id"),
+            leaf_index: usize::try_from(row.get::<i64, _>("leaf_index"))
+                .map_err(|e| e.to_string())?,
+            execution_id: row.get("execution_id"),
+            record_hash: Digest32(
+                record_hash_bytes
+                    .try_into()
+                    .map_err(|_| "invalid record_hash length")?,
+            ),
+            worm_object_uri: row.get("worm_object_uri"),
+            worm_object_sha256: sha_bytes
+                .try_into()
+                .map_err(|_| "invalid worm_object_sha256 length")?,
+            checkpoint_root: root_bytes
+                .try_into()
+                .map_err(|_| "invalid checkpoint_root length")?,
+            checkpoint_leaf_count: u64::try_from(row.get::<i64, _>("checkpoint_leaf_count"))
+                .map_err(|e| e.to_string())?,
+            checkpoint_peaks,
+            issued_at: ext_ts.and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
+            tee_measurement_pcr: match pcr_bytes {
+                Some(b) => Some(b.try_into().map_err(|_| "invalid pcr length")?),
+                None => None,
+            },
+            witness_count: usize::try_from(row.get::<i32, _>("witness_count"))
+                .map_err(|e| e.to_string())?,
+            external_timestamp_secs: ext_ts.and_then(|v| u64::try_from(v).ok()),
+        })
+    }
 }
 
 #[async_trait]
@@ -1007,7 +1104,7 @@ impl PortableWerIndex for PgPortableWerIndex {
         let rows = sqlx::query(
             "SELECT tenant_id, stream_id, leaf_index, execution_id, record_hash, \
              worm_object_uri, worm_object_sha256, checkpoint_root, checkpoint_leaf_count, \
-             tee_measurement_pcr, witness_count, external_timestamp_secs \
+             checkpoint_peaks, tee_measurement_pcr, witness_count, external_timestamp_secs \
              FROM portable_wer_objects \
              WHERE tenant_id = $1 AND stream_id = $2 \
              ORDER BY leaf_index ASC",
@@ -1019,44 +1116,69 @@ impl PortableWerIndex for PgPortableWerIndex {
         .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
 
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let record_hash_bytes: Vec<u8> = row.get("record_hash");
-            let sha_bytes: Vec<u8> = row.get("worm_object_sha256");
-            let root_bytes: Vec<u8> = row.get("checkpoint_root");
-            let pcr_bytes: Option<Vec<u8>> = row.get("tee_measurement_pcr");
-            let ext_ts: Option<i64> = row.get("external_timestamp_secs");
-            out.push(PortableWerIndexEntry {
-                tenant_id: row.get("tenant_id"),
-                stream_id: row.get("stream_id"),
-                leaf_index: usize::try_from(row.get::<i64, _>("leaf_index"))
-                    .map_err(|e| e.to_string())?,
-                execution_id: row.get("execution_id"),
-                record_hash: Digest32(
-                    record_hash_bytes
-                        .try_into()
-                        .map_err(|_| "invalid record_hash length")?,
-                ),
-                worm_object_uri: row.get("worm_object_uri"),
-                worm_object_sha256: sha_bytes
-                    .try_into()
-                    .map_err(|_| "invalid worm_object_sha256 length")?,
-                checkpoint_root: root_bytes
-                    .try_into()
-                    .map_err(|_| "invalid checkpoint_root length")?,
-                checkpoint_leaf_count: u64::try_from(row.get::<i64, _>("checkpoint_leaf_count"))
-                    .map_err(|e| e.to_string())?,
-                issued_at: ext_ts.and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
-                tee_measurement_pcr: match pcr_bytes {
-                    Some(b) => Some(b.try_into().map_err(|_| "invalid pcr length")?),
-                    None => None,
-                },
-                witness_count: usize::try_from(row.get::<i32, _>("witness_count"))
-                    .map_err(|e| e.to_string())?,
-                external_timestamp_secs: ext_ts.and_then(|v| u64::try_from(v).ok()),
-            });
-        }
-        Ok(out)
+        rows.iter().map(Self::entry_from_row).collect()
+    }
+
+    async fn latest_entry(
+        &self,
+        tenant_id: &str,
+        stream_id: &str,
+    ) -> Result<Option<PortableWerIndexEntry>> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_read")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        arkhe_sql::tenant::set_tenant(&mut tx, tenant_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let row = sqlx::query(
+            "SELECT tenant_id, stream_id, leaf_index, execution_id, record_hash, \
+             worm_object_uri, worm_object_sha256, checkpoint_root, checkpoint_leaf_count, \
+             checkpoint_peaks, tee_measurement_pcr, witness_count, external_timestamp_secs \
+             FROM portable_wer_objects \
+             WHERE tenant_id = $1 AND stream_id = $2 \
+             ORDER BY leaf_index DESC \
+             LIMIT 1",
+        )
+        .bind(tenant_id)
+        .bind(stream_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        row.as_ref().map(Self::entry_from_row).transpose()
+    }
+
+    async fn has_execution_id(
+        &self,
+        tenant_id: &str,
+        stream_id: &str,
+        execution_id: &str,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_read")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        arkhe_sql::tenant::set_tenant(&mut tx, tenant_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(\
+                SELECT 1 FROM portable_wer_objects \
+                WHERE tenant_id = $1 AND stream_id = $2 AND execution_id = $3\
+             )",
+        )
+        .bind(tenant_id)
+        .bind(stream_id)
+        .bind(execution_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(exists)
     }
 
     async fn insert_entry(&self, entry: &PortableWerIndexEntry) -> Result<()> {
@@ -1068,12 +1190,16 @@ impl PortableWerIndex for PgPortableWerIndex {
         arkhe_sql::tenant::set_tenant(&mut tx, &entry.tenant_id)
             .await
             .map_err(|e| e.to_string())?;
+        let peaks_param: Option<Vec<Vec<u8>>> = entry
+            .checkpoint_peaks
+            .as_ref()
+            .map(|peaks| peaks.iter().map(|p| p.to_vec()).collect());
         sqlx::query(
             "INSERT INTO portable_wer_objects (\
                 tenant_id, stream_id, leaf_index, execution_id, record_hash, \
                 worm_object_uri, worm_object_sha256, checkpoint_root, checkpoint_leaf_count, \
-                tee_measurement_pcr, witness_count, external_timestamp_secs\
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                checkpoint_peaks, tee_measurement_pcr, witness_count, external_timestamp_secs\
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
         )
         .bind(&entry.tenant_id)
         .bind(&entry.stream_id)
@@ -1084,6 +1210,7 @@ impl PortableWerIndex for PgPortableWerIndex {
         .bind(entry.worm_object_sha256.as_slice())
         .bind(entry.checkpoint_root.as_slice())
         .bind(i64::try_from(entry.checkpoint_leaf_count).map_err(|e| e.to_string())?)
+        .bind(&peaks_param)
         .bind(entry.tee_measurement_pcr.as_ref().map(|p| p.as_slice()))
         .bind(i32::try_from(entry.witness_count).map_err(|e| e.to_string())?)
         .bind(
@@ -1114,6 +1241,54 @@ pub struct WormSealContext<'a> {
     pub tsa_timestamp_secs: u64,
 }
 
+async fn resolve_worm_index_tail(
+    index: &dyn PortableWerIndex,
+    tenant_id: &str,
+    stream_id: &str,
+    execution_id: &str,
+    issued_at: u64,
+    minimum_leaf_count: u64,
+) -> Result<(usize, Vec<[u8; 32]>)> {
+    if index
+        .has_execution_id(tenant_id, stream_id, execution_id)
+        .await?
+    {
+        return Err("duplicate execution ID or full WORM stream".into());
+    }
+    let Some(latest) = index.latest_entry(tenant_id, stream_id).await? else {
+        if minimum_leaf_count > 1 {
+            return Err("WORM index below retained floor".into());
+        }
+        return Ok((0, Vec::new()));
+    };
+    let prev_leaf_count = usize::try_from(latest.checkpoint_leaf_count)
+        .map_err(|_| "invalid checkpoint_leaf_count".to_string())?;
+    if prev_leaf_count >= MAX_LEAVES {
+        return Err("duplicate execution ID or full WORM stream".into());
+    }
+    if latest.leaf_index + 1 != prev_leaf_count {
+        return Err("WORM index sequence gap detected".into());
+    }
+    if issued_at < latest.issued_at {
+        return Err("checkpoint time regression".into());
+    }
+    if let Some(peaks) = latest.checkpoint_peaks {
+        if peaks.len() != prev_leaf_count.count_ones() as usize {
+            return Err("invalid persisted WORM checkpoint peaks".into());
+        }
+        return Ok((prev_leaf_count, peaks));
+    }
+    // Bounded legacy fallback only for pre-migration rows without persisted checkpoint_peaks.
+    let existing = index.list_entries(tenant_id, stream_id).await?;
+    if existing.len() >= MAX_LEAVES {
+        return Err("duplicate execution ID or full WORM stream".into());
+    }
+    let hashes: Vec<Digest32> = existing.iter().map(|e| e.record_hash).collect();
+    let prev_mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
+    let peaks = prev_mmr.peaks.into_iter().map(|p| p.0).collect();
+    Ok((existing.len(), peaks))
+}
+
 /// Append a TEE-attested `PortableWer` to replicated WORM object storage and
 /// index it in an append-only `PortableWerIndex` (PostgreSQL with FORCE RLS).
 pub async fn append_worm(
@@ -1127,28 +1302,21 @@ pub async fn append_worm(
     if ctx.log_key.verifying_key().to_bytes() != trust.checkpoint.public_key {
         return Err("log signer is not pinned in supplied trust policy".into());
     }
-    let existing = index
-        .list_entries(&trust.checkpoint.tenant_id, &trust.checkpoint.stream_id)
-        .await?;
-    if existing.len() >= MAX_LEAVES
-        || existing
-            .iter()
-            .any(|e| e.execution_id == worker.execution_id)
-    {
-        return Err("duplicate execution ID or full WORM stream".into());
-    }
-    if existing.is_empty() && trust.checkpoint.minimum_leaf_count > 1 {
-        return Err("WORM index below retained floor".into());
-    }
-    if existing.last().is_some_and(|e| ctx.issued_at < e.issued_at) {
-        return Err("checkpoint time regression".into());
-    }
+    let (prev_leaf_count, prev_peaks) = resolve_worm_index_tail(
+        index,
+        &trust.checkpoint.tenant_id,
+        &trust.checkpoint.stream_id,
+        &worker.execution_id,
+        ctx.issued_at,
+        trust.checkpoint.minimum_leaf_count,
+    )
+    .await?;
 
     let signed_wer = ctx.enclave_signer.sign_wer(intent, worker);
     let record_hash = signed_wer.record_hash();
-    let mut hashes: Vec<Digest32> = existing.iter().map(|e| e.record_hash).collect();
-    hashes.push(record_hash);
-    let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
+    let prev_peaks_digest: Vec<Digest32> = prev_peaks.iter().copied().map(Digest32).collect();
+    let mmr = advance_peaks(prev_leaf_count as u64, &prev_peaks_digest, record_hash)
+        .map_err(|e| format!("{e:?}"))?;
     let binding = CheckpointBinding {
         tenant_id: trust.checkpoint.tenant_id.clone(),
         stream_id: trust.checkpoint.stream_id.clone(),
@@ -1180,8 +1348,9 @@ pub async fn append_worm(
         ctx.tsa_key,
     ));
 
-    let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
-    let (root, proof) = build_root_and_proof(&leaves, existing.len()).map_err(|e| e.to_string())?;
+    let (root, proof) =
+        build_append_root_and_proof_from_peaks(prev_leaf_count, &prev_peaks, &record_hash.0)
+            .map_err(|e| e.to_string())?;
     if root != checkpoint.root {
         return Err("MMR implementations disagree".into());
     }
@@ -1189,7 +1358,7 @@ pub async fn append_worm(
     let bundle = PortableWer {
         signed_wer,
         record_hash,
-        leaf_index: existing.len(),
+        leaf_index: prev_leaf_count,
         proof,
         checkpoint,
         tee_attestation: Some(ctx.enclave_signer.attestation().clone()),
@@ -1220,6 +1389,7 @@ pub async fn append_worm(
         worm_object_sha256: receipt.sha256,
         checkpoint_root: bundle.checkpoint.root,
         checkpoint_leaf_count: bundle.checkpoint.leaf_count,
+        checkpoint_peaks: Some(bundle.checkpoint.peaks.clone()),
         issued_at: bundle.checkpoint.issued_at,
         tee_measurement_pcr: bundle.tee_attestation.as_ref().map(|a| a.measurement_pcr),
         witness_count: bundle.checkpoint.witness_signatures.len(),
@@ -1254,29 +1424,21 @@ pub async fn append_worm_production(
     trust: &WerTrust,
 ) -> Result<(PortableWer, WormObjectReceipt)> {
     trust.verify_log_signer_pinned(ctx.log_signer, ctx.issued_at)?;
-    let existing = index
-        .list_entries(&trust.checkpoint.tenant_id, &trust.checkpoint.stream_id)
-        .await?;
-    if existing.len() >= MAX_LEAVES
-        || existing.iter().any(|e| e.execution_id == worker.execution_id)
-    {
-        return Err("duplicate execution ID or full WORM stream".into());
-    }
-    if existing.is_empty() && trust.checkpoint.minimum_leaf_count > 1 {
-        return Err("WORM index below retained floor".into());
-    }
-    if existing
-        .last()
-        .is_some_and(|e| ctx.issued_at < e.issued_at)
-    {
-        return Err("checkpoint time regression".into());
-    }
+    let (prev_leaf_count, prev_peaks) = resolve_worm_index_tail(
+        index,
+        &trust.checkpoint.tenant_id,
+        &trust.checkpoint.stream_id,
+        &worker.execution_id,
+        ctx.issued_at,
+        trust.checkpoint.minimum_leaf_count,
+    )
+    .await?;
 
     let signed_wer = ctx.enclave_signer.sign_wer(intent, worker);
     let record_hash = signed_wer.record_hash();
-    let mut hashes: Vec<Digest32> = existing.iter().map(|e| e.record_hash).collect();
-    hashes.push(record_hash);
-    let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
+    let prev_peaks_digest: Vec<Digest32> = prev_peaks.iter().copied().map(Digest32).collect();
+    let mmr = advance_peaks(prev_leaf_count as u64, &prev_peaks_digest, record_hash)
+        .map_err(|e| format!("{e:?}"))?;
     let binding = CheckpointBinding {
         tenant_id: trust.checkpoint.tenant_id.clone(),
         stream_id: trust.checkpoint.stream_id.clone(),
@@ -1314,8 +1476,9 @@ pub async fn append_worm_production(
     };
     checkpoint.timestamp_proof = Some(ts_proof);
 
-    let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
-    let (root, proof) = build_root_and_proof(&leaves, existing.len()).map_err(|e| e.to_string())?;
+    let (root, proof) =
+        build_append_root_and_proof_from_peaks(prev_leaf_count, &prev_peaks, &record_hash.0)
+            .map_err(|e| e.to_string())?;
     if root != checkpoint.root {
         return Err("MMR implementations disagree".into());
     }
@@ -1323,7 +1486,7 @@ pub async fn append_worm_production(
     let bundle = PortableWer {
         signed_wer,
         record_hash,
-        leaf_index: existing.len(),
+        leaf_index: prev_leaf_count,
         proof,
         checkpoint,
         tee_attestation: Some(ctx.enclave_signer.attestation().clone()),
@@ -1353,6 +1516,7 @@ pub async fn append_worm_production(
         worm_object_sha256: receipt.sha256,
         checkpoint_root: bundle.checkpoint.root,
         checkpoint_leaf_count: bundle.checkpoint.leaf_count,
+        checkpoint_peaks: Some(bundle.checkpoint.peaks.clone()),
         issued_at: bundle.checkpoint.issued_at,
         tee_measurement_pcr: bundle.tee_attestation.as_ref().map(|a| a.measurement_pcr),
         witness_count: bundle.checkpoint.witness_signatures.len(),
@@ -1424,6 +1588,70 @@ pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
     }
     verify_sequence(&rows, trust)?;
     Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_signed_bundle_from_peaks(
+    prev_leaf_count: usize,
+    prev_peaks: &[[u8; 32]],
+    intent: WorkIntent,
+    worker: WorkerExecutionRecord,
+    worker_signer: &dyn WerSigner,
+    log_signer: &dyn WerSigner,
+    trust: &WerTrust,
+    issued_at: u64,
+    timestamp_provider: Option<&dyn TimestampProvider>,
+) -> Result<PortableWer> {
+    trust.verify_worker_signer_pinned(worker_signer, issued_at)?;
+    trust.verify_log_signer_pinned(log_signer, issued_at)?;
+
+    let mut signed_wer = SignedWer {
+        intent,
+        worker,
+        signature_hex: String::new(),
+        key_id: worker_signer.key_id().map(ToOwned::to_owned),
+    };
+    signed_wer.signature_hex = hex::encode(worker_signer.sign(&signed_wer.signing_bytes())?);
+    signed_wer.verify_with_trust(trust, issued_at)?;
+
+    let record_hash = signed_wer.record_hash();
+    let prev_peaks_digest: Vec<Digest32> = prev_peaks.iter().copied().map(Digest32).collect();
+    let mmr = advance_peaks(prev_leaf_count as u64, &prev_peaks_digest, record_hash)
+        .map_err(|e| format!("{e:?}"))?;
+    let binding = CheckpointBinding {
+        tenant_id: trust.checkpoint.tenant_id.clone(),
+        stream_id: trust.checkpoint.stream_id.clone(),
+        leaf_count: mmr.leaf_count,
+        mmr_size: mmr.mmr_size,
+        root: mmr.root,
+        peaks: mmr.peaks,
+        profile_digest: Digest32(hex::decode(PROFILE_DIGEST_HEX).unwrap().try_into().unwrap()),
+        covered_up_to: record_hash,
+    };
+    let mut checkpoint =
+        SignedCheckpoint::from_binding(&binding, trust.checkpoint.log_id, issued_at, String::new());
+    checkpoint.key_id = log_signer.key_id().map(ToOwned::to_owned);
+    checkpoint.signature_hex = hex::encode(log_signer.sign(&checkpoint.signing_bytes())?);
+    if let Some(tsa) = timestamp_provider {
+        checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint)?);
+    }
+
+    let (root, proof) =
+        build_append_root_and_proof_from_peaks(prev_leaf_count, prev_peaks, &record_hash.0)
+            .map_err(|e| e.to_string())?;
+    if root != checkpoint.root {
+        return Err("MMR implementations disagree".into());
+    }
+    let bundle = PortableWer {
+        signed_wer,
+        record_hash,
+        leaf_index: prev_leaf_count,
+        proof,
+        checkpoint,
+        tee_attestation: None,
+    };
+    bundle.verify(trust)?;
+    Ok(bundle)
 }
 
 /// Legacy local JSONL append for local development fixtures only.
@@ -1637,53 +1865,113 @@ impl PgPortableWerStore {
             .await
             .map_err(|e| e.to_string())?;
 
-        let existing_rows = sqlx::query(
-            "SELECT leaf_index, execution_id, record_hash, issued_at \
+        // O(1) indexed point queries under the stream advisory lock.
+        let duplicate_exec: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 \
              FROM portable_wer_records \
-             WHERE tenant_id = $1 AND stream_id = $2 \
-             ORDER BY leaf_index ASC",
+             WHERE tenant_id = $1 AND stream_id = $2 AND execution_id = $3 \
+             LIMIT 1",
         )
         .bind(&trust.checkpoint.tenant_id)
         .bind(&trust.checkpoint.stream_id)
-        .fetch_all(&mut *tx)
+        .bind(&worker.execution_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if duplicate_exec.is_some() {
+            return Err("duplicate execution ID".into());
+        }
+
+        let latest_record = sqlx::query(
+            "SELECT leaf_index, record_hash, issued_at \
+             FROM portable_wer_records \
+             WHERE tenant_id = $1 AND stream_id = $2 \
+             ORDER BY leaf_index DESC \
+             LIMIT 1",
+        )
+        .bind(&trust.checkpoint.tenant_id)
+        .bind(&trust.checkpoint.stream_id)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
 
-        if existing_rows.len() >= MAX_LEAVES {
+        let latest_checkpoint = sqlx::query(
+            "SELECT leaf_count, root, covered_up_to, issued_at, checkpoint \
+             FROM portable_wer_checkpoints \
+             WHERE tenant_id = $1 AND stream_id = $2 \
+             ORDER BY leaf_count DESC \
+             LIMIT 1",
+        )
+        .bind(&trust.checkpoint.tenant_id)
+        .bind(&trust.checkpoint.stream_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let (prev_leaf_count, prev_peaks, last_issued_at) = match (latest_record, latest_checkpoint)
+        {
+            (None, None) => (0usize, Vec::new(), None),
+            (Some(rec_row), Some(cp_row)) => {
+                let rec_leaf_index: i64 =
+                    rec_row.try_get("leaf_index").map_err(|e| e.to_string())?;
+                let rec_leaf_u64 = u64::try_from(rec_leaf_index).map_err(|e| e.to_string())?;
+                let rec_hash_bytes: Vec<u8> =
+                    rec_row.try_get("record_hash").map_err(|e| e.to_string())?;
+                let rec_hash: [u8; 32] = rec_hash_bytes
+                    .try_into()
+                    .map_err(|_| "invalid record_hash length in SQL".to_string())?;
+                let rec_issued: i64 = rec_row.try_get("issued_at").map_err(|e| e.to_string())?;
+                let rec_issued_u64 = u64::try_from(rec_issued).map_err(|e| e.to_string())?;
+
+                let cp_leaf_count: i64 = cp_row.try_get("leaf_count").map_err(|e| e.to_string())?;
+                let cp_leaf_u64 = u64::try_from(cp_leaf_count).map_err(|e| e.to_string())?;
+                let cp_root_bytes: Vec<u8> = cp_row.try_get("root").map_err(|e| e.to_string())?;
+                let cp_root: [u8; 32] = cp_root_bytes
+                    .try_into()
+                    .map_err(|_| "invalid checkpoint root length in SQL".to_string())?;
+                let cp_covered_bytes: Vec<u8> =
+                    cp_row.try_get("covered_up_to").map_err(|e| e.to_string())?;
+                let cp_covered: [u8; 32] = cp_covered_bytes
+                    .try_into()
+                    .map_err(|_| "invalid covered_up_to length in SQL".to_string())?;
+                let cp_issued: i64 = cp_row.try_get("issued_at").map_err(|e| e.to_string())?;
+                let cp_issued_u64 = u64::try_from(cp_issued).map_err(|e| e.to_string())?;
+                let cp_json: serde_json::Value =
+                    cp_row.try_get("checkpoint").map_err(|e| e.to_string())?;
+                let cp_decoded: SignedCheckpoint =
+                    serde_json::from_value(cp_json).map_err(|e| e.to_string())?;
+
+                if rec_leaf_u64 + 1 != cp_leaf_u64
+                    || cp_covered != rec_hash
+                    || cp_decoded.leaf_count != cp_leaf_u64
+                    || cp_decoded.root != cp_root
+                    || cp_decoded.peaks.len() != cp_leaf_u64.count_ones() as usize
+                {
+                    return Err("SQL stream sequence gap detected".into());
+                }
+                let prev_lc = usize::try_from(cp_leaf_u64).map_err(|e| e.to_string())?;
+                (
+                    prev_lc,
+                    cp_decoded.peaks,
+                    Some(rec_issued_u64.max(cp_issued_u64)),
+                )
+            }
+            _ => return Err("SQL stream sequence gap detected".into()),
+        };
+
+        if prev_leaf_count >= MAX_LEAVES {
             return Err("journal leaf limit exceeded".into());
-        }
-        let mut existing_hashes = Vec::with_capacity(existing_rows.len());
-        let mut last_issued_at: Option<u64> = None;
-        for (expected_idx, row) in existing_rows.iter().enumerate() {
-            let leaf_index: i64 = row.try_get("leaf_index").map_err(|e| e.to_string())?;
-            if leaf_index != expected_idx as i64 {
-                return Err("SQL stream sequence gap detected".into());
-            }
-            let exec_id: String = row.try_get("execution_id").map_err(|e| e.to_string())?;
-            if exec_id == worker.execution_id {
-                return Err("duplicate execution ID".into());
-            }
-            let raw_hash: Vec<u8> = row.try_get("record_hash").map_err(|e| e.to_string())?;
-            let hash_arr: [u8; 32] = raw_hash
-                .try_into()
-                .map_err(|_| "invalid record_hash length in SQL".to_string())?;
-            existing_hashes.push(Digest32(hash_arr));
-            let row_issued: i64 = row.try_get("issued_at").map_err(|e| e.to_string())?;
-            let row_issued_u64 = u64::try_from(row_issued).map_err(|e| e.to_string())?;
-            if last_issued_at.is_some_and(|prev| prev > row_issued_u64) {
-                return Err("SQL checkpoint time regression".into());
-            }
-            last_issued_at = Some(row_issued_u64);
         }
         if last_issued_at.is_some_and(|prev| issued_at < prev) {
             return Err("checkpoint time regression".into());
         }
-        if (existing_hashes.len() as u64 + 1) < trust.checkpoint.minimum_leaf_count {
+        if (prev_leaf_count as u64 + 1) < trust.checkpoint.minimum_leaf_count {
             return Err("SQL stream below retained floor".into());
         }
 
-        let bundle = build_signed_bundle(
-            &existing_hashes,
+        let bundle = build_signed_bundle_from_peaks(
+            prev_leaf_count,
+            &prev_peaks,
             intent,
             worker,
             worker_signer,

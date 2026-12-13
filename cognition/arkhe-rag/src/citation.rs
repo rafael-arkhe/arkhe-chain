@@ -466,7 +466,7 @@ fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
     } else {
         h_words.difference(&p_words).count() as f32 / h_words.len() as f32
     };
-    let neg_mismatch = if has_negation_mismatch(hypothesis, premise) {
+    let neg_mismatch = if (negation_count(hypothesis) % 2) != (negation_count(premise) % 2) {
         1.0
     } else {
         0.0

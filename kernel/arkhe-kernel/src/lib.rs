@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub mod constitutional;
+
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -17,6 +18,10 @@ use arkhe_core::{
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+pub use constitutional::{
+    default_constitutional_enforcer, AntiExpansionVerifier, ConfinementVerifier,
+    EpistemicEconomicVerifier, GovernanceGateVerifier, TcbEpistemicVerifier,
+};
 pub use constitutional_matrix::{
     ConstitutionalAuthorizationReceipt, ConstitutionalEnforcementMatrix, InvariantBinding,
     InvariantEvaluationRecord, MatrixCompletenessError, VerifierEngine,
@@ -269,6 +274,15 @@ pub enum AuthorizationDecision {
     Reject { reason: String },
 }
 
+impl AuthorizationDecision {
+    fn into_authorization_ref(self) -> Result<Digest32, Self> {
+        match self {
+            Self::Allow { authorization_ref } => Ok(authorization_ref),
+            reject => Err(reject),
+        }
+    }
+}
+
 pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
     capability_gate: CapabilityGate,
@@ -281,6 +295,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     constitutional_enforcer: ConstitutionalEnforcer,
     constitutional_matrix: ConstitutionalEnforcementMatrix,
     matrix_completeness: Result<(), MatrixCompletenessError>,
+    constitutional_enforcer: ConstitutionalEnforcer,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -335,6 +350,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
+            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -404,6 +420,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
+            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -430,6 +447,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
+            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -708,8 +726,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         override_outcomes: &[(arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome)],
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let authorization_ref = match decision {
-            AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             reject @ AuthorizationDecision::Reject { .. } => return Err(reject),
+            allow => allow.into_authorization_ref()?,
         };
         let mut outcomes: BTreeMap<arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome> =
             arkhe_core::ArkheInvariant::ALL
@@ -1261,6 +1279,7 @@ pub mod authorized_action_executor;
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
+pub mod constitutional;
 pub mod constitutional_matrix;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;

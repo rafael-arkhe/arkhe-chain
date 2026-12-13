@@ -10,16 +10,21 @@
 //!    Stripe 429/5xx failures and Prometheus metrics accounting.
 
 use arkhe_platform::{
-    sign_oidc_jwt, sign_stripe_webhook_payload, BillingLedger, JwkEd25519, LedgerMeterEvent,
-    OidcClaims, OidcConfig, StripeBillingConfig, StripeCheckoutConfig, StripeUsagePayload,
-    StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount, OIDC_CONFIG_SCHEMA,
+    commercial_plans, sign_oidc_jwt, sign_stripe_webhook_payload, BillingLedger, JwkEd25519,
+    LedgerMeterEvent, OidcClaims, OidcConfig, StripeBillingConfig, StripeCheckoutConfig,
+    StripeUsagePayload, StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount,
+    OIDC_CONFIG_SCHEMA,
 };
 use arkhe_provenance_mcp::billing_api::{
-    CreateCheckoutParams, StripeApiClient, StripeApiError, StripeCheckoutSession, StripeCustomer,
-    StripePortalSession,
+    CreateCheckoutParams, MeterEventSummaryBucket, MeterEventSummaryRequest,
+    MeterEventSummaryResponse, StripeApiClient, StripeApiError, StripeCheckoutSession,
+    StripeCustomer, StripeInvoiceRecord, StripePortalSession, StripeSummaryCache,
 };
-use arkhe_provenance_mcp::meter_worker::{MeterSyncWorker, RetryPolicy};
-use arkhe_provenance_mcp::{router_with, AppState, CloudState};
+use arkhe_provenance_mcp::meter_worker::{
+    AlertNotifier, MeterSyncWorker, QuotaAlertEvaluator, QuotaAlertNotification, QuotaAlertRule,
+    QuotaAlertStore, RetryPolicy,
+};
+use arkhe_provenance_mcp::{router_with, AppState, CloudState, MetricsRegistry};
 use chrono::{TimeZone, Utc};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
@@ -793,4 +798,353 @@ async fn usage_and_invoices_endpoints_enforce_cycle_window_pagination_and_tenant
     assert_eq!(st_inv_beta, 200, "{raw_inv_beta}");
     let inv_beta: Value = serde_json::from_str(&raw_inv_beta).unwrap();
     assert_eq!(inv_beta["invoices"].as_array().unwrap().len(), 0);
+}
+
+struct DelayedMultiTenantStripeClient {
+    call_delay: Duration,
+    fail_once_customer: String,
+    failed_once_identifiers: Mutex<std::collections::HashSet<String>>,
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak_in_flight: std::sync::atomic::AtomicUsize,
+    total_calls: AtomicU32,
+}
+
+impl DelayedMultiTenantStripeClient {
+    fn new(call_delay: Duration, fail_once_customer: impl Into<String>) -> Self {
+        Self {
+            call_delay,
+            fail_once_customer: fail_once_customer.into(),
+            failed_once_identifiers: Mutex::new(std::collections::HashSet::new()),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            total_calls: AtomicU32::new(0),
+        }
+    }
+}
+
+impl StripeApiClient for DelayedMultiTenantStripeClient {
+    fn create_customer<'a>(
+        &'a self,
+        tenant_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripeCustomer>> + Send + 'a>> {
+        let id = format!("cus_mock_{tenant_id}");
+        Box::pin(async move { Ok(StripeCustomer { id }) })
+    }
+
+    fn create_checkout_session<'a>(
+        &'a self,
+        params: CreateCheckoutParams,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripeCheckoutSession>> + Send + 'a>> {
+        let id = format!("cs_mock_{}", params.tenant_id);
+        let url = format!("https://checkout.stripe.com/c/pay/{id}");
+        Box::pin(async move { Ok(StripeCheckoutSession { id, url }) })
+    }
+
+    fn create_portal_session<'a>(
+        &'a self,
+        customer_id: &'a str,
+        _return_url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripePortalSession>> + Send + 'a>> {
+        let id = format!("bps_mock_{customer_id}");
+        let url = format!("https://billing.stripe.com/p/session/{id}");
+        Box::pin(async move { Ok(StripePortalSession { id, url }) })
+    }
+
+    fn send_meter_event<'a>(
+        &'a self,
+        payload: &'a StripeUsagePayload,
+    ) -> Pin<Box<dyn Future<Output = Result<String, StripeApiError>> + Send + 'a>> {
+        let delay = self.call_delay;
+        let customer_id = payload.payload.stripe_customer_id.clone();
+        let identifier = payload.identifier.clone();
+        Box::pin(async move {
+            self.total_calls.fetch_add(1, Ordering::SeqCst);
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(current, Ordering::SeqCst);
+
+            tokio::time::sleep(delay).await;
+
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            if customer_id == self.fail_once_customer {
+                let mut seen = self.failed_once_identifiers.lock().unwrap();
+                if seen.insert(identifier.clone()) {
+                    return Err(StripeApiError::transient(
+                        Some(429),
+                        "rate limit exceeded (simulated tenant-0 transient 429)",
+                    ));
+                }
+            }
+            Ok(format!("mtr_ev_{identifier}"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn meter_sync_worker_flushes_multi_tenant_events_with_bounded_concurrency_and_retries() {
+    let (stripe_billing, _) = make_commercial_configs("whsec_concurrency_test_secret");
+    let ledger = Arc::new(BillingLedger::new());
+    let metrics = Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
+
+    let tenant_count = 4usize;
+    let events_per_tenant = 8usize;
+    let total_events = (tenant_count * events_per_tenant) as u64;
+    let recorded_at = Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 0).unwrap();
+
+    for t in 0..tenant_count {
+        let tenant_id = format!("tenant-{t}");
+        let customer_id = format!("cus_mock_{tenant_id}");
+        ledger
+            .upsert_account(TenantBillingAccount {
+                tenant_id: tenant_id.clone(),
+                stripe_customer_id: customer_id,
+                stripe_subscription_id: Some(format!("sub_{tenant_id}")),
+                plan_tier: "pro".into(),
+                status: "active".into(),
+                updated_at: recorded_at,
+            })
+            .unwrap();
+
+        for e in 0..events_per_tenant {
+            ledger
+                .record_event(LedgerMeterEvent {
+                    tenant_id: tenant_id.clone(),
+                    seat: format!("seat-{t}"),
+                    idempotency_key: format!("idem-{tenant_id}-{e}"),
+                    receipt_id: format!("{:064x}", t * 100 + e + 1),
+                    overall: "PASS".into(),
+                    units: 1,
+                    recorded_at,
+                    stripe_usage_record_id: None,
+                })
+                .unwrap();
+        }
+    }
+
+    let max_concurrency = 16usize;
+    let mock_stripe = Arc::new(DelayedMultiTenantStripeClient::new(
+        Duration::from_millis(20),
+        "cus_mock_tenant-0",
+    ));
+    let worker = MeterSyncWorker::new(
+        None,
+        ledger.clone(),
+        stripe_billing.clone(),
+        mock_stripe.clone(),
+        metrics.clone(),
+    )
+    .with_max_concurrency(max_concurrency)
+    .with_retry_policy(RetryPolicy {
+        max_attempts: 3,
+        base_delay: Duration::from_millis(10),
+        max_delay: Duration::from_millis(40),
+    });
+
+    let started = std::time::Instant::now();
+    let report = worker.flush_once().await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(report.flushed, total_events, "report={report:?}");
+    assert_eq!(report.failed, 0, "report={report:?}");
+    assert_eq!(
+        report.retries, events_per_tenant as u64,
+        "expected exactly 1 retry per tenant-0 event, report={report:?}"
+    );
+    assert_eq!(report.skipped_no_account, 0, "report={report:?}");
+
+    assert_eq!(
+        metrics.meter_sync_flushed.load(Ordering::Relaxed),
+        total_events
+    );
+    assert_eq!(metrics.meter_sync_failed.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        metrics.meter_sync_retries.load(Ordering::Relaxed),
+        events_per_tenant as u64
+    );
+    assert!(ledger.unsent_meter_events(100).is_empty());
+
+    let peak = mock_stripe.peak_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak > 1 && peak <= max_concurrency,
+        "expected bounded concurrency in (1, {max_concurrency}], got peak={peak}"
+    );
+    assert_eq!(
+        mock_stripe.total_calls.load(Ordering::SeqCst),
+        (total_events + events_per_tenant as u64) as u32
+    );
+
+    // Sequential sum would be 40 * 20ms = 800ms (plus 8 * 10ms = 80ms retry sleeps = 880ms).
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected concurrent flush well below 800ms sequential sum, took {elapsed:?}"
+    );
+
+    // Clamping max_concurrency(0) to 1 must not deadlock.
+    ledger
+        .record_event(LedgerMeterEvent {
+            tenant_id: "tenant-1".into(),
+            seat: "seat-1".into(),
+            idempotency_key: "idem-clamp-zero".into(),
+            receipt_id: format!("{:064x}", 9999),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at,
+            stripe_usage_record_id: None,
+        })
+        .unwrap();
+    let clamp_worker =
+        MeterSyncWorker::new(None, ledger.clone(), stripe_billing, mock_stripe, metrics)
+            .with_max_concurrency(0);
+    assert_eq!(clamp_worker.max_concurrency, 1);
+    let clamp_report = clamp_worker.flush_once().await;
+    assert_eq!(clamp_report.flushed, 1);
+    assert_eq!(clamp_report.failed, 0);
+    assert!(ledger.unsent_meter_events(10).is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL with cloud billing RLS migrations applied"]
+async fn meter_sync_worker_postgres_batches_updates_per_tenant_under_rls() {
+    let url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must be set to run PostgreSQL meter sync test");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+
+    let (stripe_billing, _) = make_commercial_configs("whsec_pg_batch_test_secret");
+    let ledger = Arc::new(BillingLedger::new());
+    let metrics = Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
+    let recorded_at = Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 0).unwrap();
+
+    let tenant_count = 4usize;
+    let events_per_tenant = 8usize;
+    let total_events = (tenant_count * events_per_tenant) as u64;
+
+    for t in 0..tenant_count {
+        let tenant_id = format!("pg-tenant-{t}");
+        let account = TenantBillingAccount {
+            tenant_id: tenant_id.clone(),
+            stripe_customer_id: format!("cus_mock_{tenant_id}"),
+            stripe_subscription_id: Some(format!("sub_{tenant_id}")),
+            plan_tier: "pro".into(),
+            status: "active".into(),
+            updated_at: recorded_at,
+        };
+        arkhe_provenance_mcp::billing_api::pg_upsert_billing_account(&pool, &account)
+            .await
+            .expect("upsert tenant account");
+        ledger.upsert_account(account).unwrap();
+
+        for e in 0..events_per_tenant {
+            let ev = LedgerMeterEvent {
+                tenant_id: tenant_id.clone(),
+                seat: format!("seat-{t}"),
+                idempotency_key: format!("pg-idem-{tenant_id}-{e}"),
+                receipt_id: format!("{:064x}", 10_000 + t * 100 + e + 1),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at,
+                stripe_usage_record_id: None,
+            };
+            arkhe_provenance_mcp::billing_api::pg_record_meter_event(&pool, &ev)
+                .await
+                .expect("record meter event");
+            ledger.record_event(ev).unwrap();
+        }
+    }
+
+    let xact_before: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read xact_commit before");
+
+    let mock_stripe = Arc::new(DelayedMultiTenantStripeClient::new(
+        Duration::from_millis(20),
+        "cus_mock_pg-tenant-0",
+    ));
+    let worker = MeterSyncWorker::new(
+        Some(pool.clone()),
+        ledger.clone(),
+        stripe_billing,
+        mock_stripe.clone(),
+        metrics.clone(),
+    )
+    .with_max_concurrency(16)
+    .with_retry_policy(RetryPolicy {
+        max_attempts: 3,
+        base_delay: Duration::from_millis(10),
+        max_delay: Duration::from_millis(40),
+    });
+
+    let started = std::time::Instant::now();
+    let report = worker.flush_once().await;
+    let elapsed = started.elapsed();
+
+    let xact_after: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read xact_commit after");
+
+    assert_eq!(report.flushed, total_events, "report={report:?}");
+    assert_eq!(report.failed, 0, "report={report:?}");
+    assert_eq!(
+        report.retries, events_per_tenant as u64,
+        "report={report:?}"
+    );
+    assert_eq!(
+        metrics.meter_sync_flushed.load(Ordering::Relaxed),
+        total_events
+    );
+    assert_eq!(metrics.meter_sync_failed.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        metrics.meter_sync_retries.load(Ordering::Relaxed),
+        events_per_tenant as u64
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected concurrent Postgres flush well below 800ms sequential sum, took {elapsed:?}"
+    );
+
+    // 1 discovery query + 4 tenant fetch txns + 4 tenant batch-update txns = ~9 txns
+    // (vs 1 + 4 + 32 = 37 txns sequentially).
+    let xact_delta = xact_after - xact_before;
+    eprintln!(
+        "postgres batched sync: elapsed={elapsed:?}, peak_in_flight={}, xact_delta={xact_delta}",
+        mock_stripe.peak_in_flight.load(Ordering::SeqCst)
+    );
+    assert!(
+        xact_delta <= 15,
+        "expected batched transactions (<= 15 for 4 tenants x 8 events), got xact_delta={xact_delta}"
+    );
+
+    // Verify overlapping pod replay skips already-synced rows without firing the write-once trigger.
+    let replay_updates = vec![
+        (
+            "pg-idem-pg-tenant-0-0".to_string(),
+            "mtr_ev_replay".to_string(),
+        ),
+        (
+            "pg-idem-pg-tenant-0-1".to_string(),
+            "mtr_ev_replay".to_string(),
+        ),
+    ];
+    let updated = arkhe_provenance_mcp::billing_api::pg_mark_meter_events_synced_batch(
+        &pool,
+        "pg-tenant-0",
+        &replay_updates,
+    )
+    .await
+    .expect("overlapping batch sync must not trigger write-once error");
+    assert_eq!(updated, 0, "already-synced rows must be skipped");
+
+    // Subsequent flush discovers 0 unsent tenants.
+    let report2 = worker.flush_once().await;
+    assert_eq!(report2.flushed, 0);
+    assert_eq!(report2.failed, 0);
 }

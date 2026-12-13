@@ -1,5 +1,4 @@
 //! Versioned aliases reuse the exact MethodRouter, including handlers/auth.
-use crate::http_telemetry;
 use axum::{routing::MethodRouter, Router};
 
 pub(crate) fn versioned_routes_raw<S: Clone + Send + Sync + 'static>(
@@ -28,9 +27,10 @@ pub fn versioned_routes<S: Clone + Send + Sync + 'static>(
     objects: MethodRouter<S>,
     retention: MethodRouter<S>,
 ) -> Router<S> {
-    http_telemetry::instrument(versioned_routes_raw(
-        health, work, evidence, objects, retention,
-    ))
+    arkhe_observability::instrument_router(
+        versioned_routes_raw(health, work, evidence, objects, retention),
+        "arkhe-runtime",
+    )
 }
 
 pub fn calibration_routes<S: Clone + Send + Sync + 'static>(
@@ -40,12 +40,20 @@ pub fn calibration_routes<S: Clone + Send + Sync + 'static>(
     snapshot: MethodRouter<S>,
     assess: MethodRouter<S>,
 ) -> Router<S> {
-    http_telemetry::instrument(
+    arkhe_observability::instrument_router(
         Router::new()
             .route("/v1/calibration/predictions", predictions)
             .route("/v1/calibration/outcomes", outcomes)
             .route("/v1/calibration/pairs", pairs)
             .route("/v1/calibration/cohorts/{cohort}/snapshot", snapshot)
             .route("/v1/calibration/assess", assess),
+        "arkhe-runtime",
     )
+}
+
+/// Instruments a finalized Axum router with the shared Prometheus `/metrics`
+/// endpoint and low-cardinality `http_requests_total` / `http_request_duration_seconds`
+/// middleware from `arkhe-observability`.
+pub fn instrument_with_metrics(router: Router, service: &'static str) -> Router {
+    arkhe_observability::instrument_router(router, service)
 }
