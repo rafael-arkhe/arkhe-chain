@@ -15,6 +15,8 @@ pub struct PspHttpRequest {
     pub url: String,
     pub channel_certificate_sha256: [u8; 32],
     pub bearer_token: Option<String>,
+    pub content_type: Option<String>,
+    pub extra_headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
@@ -49,6 +51,7 @@ pub mod rustls_http {
     use super::{PspHttpRequest, PspHttpResponse, PspTransport, TransportError};
     use rustls::crypto::ring;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    use sha2::{Digest, Sha256};
     use std::io::Cursor;
     use std::sync::Arc;
     use std::time::Duration;
@@ -97,6 +100,11 @@ pub mod rustls_http {
                 return Err(TransportError::InvalidConfig(
                     "client_cert_chain_pem contains no certificates".into(),
                 ));
+            }
+
+            let leaf_sha256: [u8; 32] = Sha256::digest(client_certs[0].as_ref()).into();
+            if leaf_sha256 != config.channel_certificate_sha256 {
+                return Err(TransportError::ChannelCredentialMismatch);
             }
 
             let private_key: PrivateKeyDer<'static> =
@@ -170,15 +178,67 @@ pub mod rustls_http {
                 return Err(TransportError::ChannelCredentialMismatch);
             }
 
+            let content_type = request
+                .content_type
+                .as_deref()
+                .unwrap_or("application/json");
+
             let mut response = match request.method.as_str() {
+                "GET" => {
+                    let mut req = self
+                        .agent
+                        .get(&request.url)
+                        .header("Accept", "application/json");
+                    if let Some(token) = &request.bearer_token {
+                        req = req.header("Authorization", &format!("Bearer {token}"));
+                    }
+                    for (name, value) in &request.extra_headers {
+                        req = req.header(name, value);
+                    }
+                    req.call()
+                        .map_err(|err| TransportError::RequestFailed(err.to_string()))?
+                }
                 "POST" => {
                     let mut req = self
                         .agent
                         .post(&request.url)
-                        .header("Content-Type", "application/json")
+                        .header("Content-Type", content_type)
                         .header("Accept", "application/json");
                     if let Some(token) = &request.bearer_token {
                         req = req.header("Authorization", &format!("Bearer {token}"));
+                    }
+                    for (name, value) in &request.extra_headers {
+                        req = req.header(name, value);
+                    }
+                    req.send(request.body.as_slice())
+                        .map_err(|err| TransportError::RequestFailed(err.to_string()))?
+                }
+                "PUT" => {
+                    let mut req = self
+                        .agent
+                        .put(&request.url)
+                        .header("Content-Type", content_type)
+                        .header("Accept", "application/json");
+                    if let Some(token) = &request.bearer_token {
+                        req = req.header("Authorization", &format!("Bearer {token}"));
+                    }
+                    for (name, value) in &request.extra_headers {
+                        req = req.header(name, value);
+                    }
+                    req.send(request.body.as_slice())
+                        .map_err(|err| TransportError::RequestFailed(err.to_string()))?
+                }
+                "PATCH" => {
+                    let mut req = self
+                        .agent
+                        .patch(&request.url)
+                        .header("Content-Type", content_type)
+                        .header("Accept", "application/json");
+                    if let Some(token) = &request.bearer_token {
+                        req = req.header("Authorization", &format!("Bearer {token}"));
+                    }
+                    for (name, value) in &request.extra_headers {
+                        req = req.header(name, value);
                     }
                     req.send(request.body.as_slice())
                         .map_err(|err| TransportError::RequestFailed(err.to_string()))?

@@ -9,6 +9,12 @@ use arkhe_pix_bcb_native::x509::{
     certificate_sha256, public_key_sha256, CrlOcspRevocationChecker, IcpBrasilPolicy,
     InMemoryRevocationSource, RevocationEvidence, TrustAnchorStore,
 };
+#[cfg(feature = "psp-http")]
+use arkhe_pix_bcb_native::x509::{extract_crl_distribution_points, extract_ocsp_responders};
+#[cfg(feature = "psp-http")]
+use const_oid::db::rfc5280::{
+    ID_AD_OCSP, ID_CE_CRL_DISTRIBUTION_POINTS, ID_PE_AUTHORITY_INFO_ACCESS,
+};
 use const_oid::db::rfc5280::{
     ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
     ID_KP_CLIENT_AUTH,
@@ -16,7 +22,7 @@ use const_oid::db::rfc5280::{
 use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
 use const_oid::ObjectIdentifier;
 use der::asn1::{BitString, GeneralizedTime, Null, OctetString, UtcTime};
-use der::{Encode, EncodePem};
+use der::{Decode, Encode, EncodePem};
 use p256::ecdsa::{DerSignature, SigningKey};
 use p256::pkcs8::EncodePublicKey;
 use rand_core::OsRng;
@@ -218,6 +224,8 @@ fn build_ocsp_response(
 
 struct SyntheticIcpBrasilCa {
     root_der: Vec<u8>,
+    root_key: SigningKey,
+    root_dn: String,
     inter_cert: Certificate,
     inter_der: Vec<u8>,
     inter_key: SigningKey,
@@ -284,12 +292,14 @@ impl SyntheticIcpBrasilCa {
 
         let root_der = root_cert.to_der().unwrap();
         let inter_der = inter_cert.to_der().unwrap();
-        let mut anchors = TrustAnchorStore::new();
+        let mut anchors = TrustAnchorStore::empty();
         anchors.add_root_ca(&root_der).unwrap();
         anchors.add_intermediate_ca(&inter_der).unwrap();
 
         Self {
             root_der,
+            root_key,
+            root_dn: root_dn.to_string(),
             inter_cert,
             inter_der,
             inter_key,
@@ -402,8 +412,12 @@ fn parses_der_and_pem_validates_icp_brasil_chain_and_enforces_purpose_segregatio
     let certpia_der = certpia.to_der().unwrap();
 
     let crl = build_crl(&ca.inter_dn, &ca.inter_key, NOW - 60, Some(GOOD_UNTIL), &[]);
+    let root_crl = build_crl(&ca.root_dn, &ca.root_key, NOW - 60, Some(GOOD_UNTIL), &[]);
+    let inter_fp = certificate_sha256(&ca.inter_der);
     let checker = CrlOcspRevocationChecker::new(Arc::new(
-        InMemoryRevocationSource::new().with_default_crl(crl),
+        InMemoryRevocationSource::new()
+            .with_default_crl(crl)
+            .with_cert_evidence(inter_fp, RevocationEvidence::CrlDer(root_crl)),
     ));
 
     let mut registry = CertificateRegistry::empty();
@@ -784,9 +798,12 @@ fn crl_and_ocsp_revocation_failure_modes_fail_closed() {
         NOW - 60,
         Some(GOOD_UNTIL),
     );
+    let root_crl = build_crl(&ca.root_dn, &ca.root_key, NOW - 60, Some(GOOD_UNTIL), &[]);
+    let inter_fp = certificate_sha256(&ca.inter_der);
     let ocsp_checker = CrlOcspRevocationChecker::new(Arc::new(
         InMemoryRevocationSource::new()
-            .with_cert_evidence(leaf_fp, RevocationEvidence::OcspDer(good_ocsp)),
+            .with_cert_evidence(leaf_fp, RevocationEvidence::OcspDer(good_ocsp))
+            .with_cert_evidence(inter_fp, RevocationEvidence::CrlDer(root_crl)),
     ));
     let registered_fp = reg
         .register_x509(
@@ -859,4 +876,363 @@ fn crl_and_ocsp_revocation_failure_modes_fail_closed() {
         ),
         Err(CertificateError::TrustNotChecked)
     );
+}
+
+#[test]
+fn bundled_icp_brasil_roots_load_by_default_and_override_path_replaces_them() {
+    let default_store = TrustAnchorStore::new();
+    assert!(!default_store.is_empty());
+    assert_eq!(default_store.root_count(), 4);
+
+    let ca = SyntheticIcpBrasilCa::new();
+    let root_pem = x509_cert::Certificate::from_der(&ca.root_der)
+        .unwrap()
+        .to_pem(der::pem::LineEnding::LF)
+        .unwrap();
+    let tmp_path = std::env::temp_dir().join(format!(
+        "arkhe-pix-root-override-{}.pem",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, root_pem.as_bytes()).unwrap();
+
+    let override_store = TrustAnchorStore::from_override_path(&tmp_path).unwrap();
+    assert_eq!(override_store.root_count(), 1);
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn revoked_intermediate_ca_fails_registration_and_earliest_good_until_is_used() {
+    let ca = SyntheticIcpBrasilCa::new();
+    let policy = IcpBrasilPolicy::default();
+    let key = SigningKey::random(&mut OsRng);
+    let leaf = ca.issue_certpic(600, &key);
+    let leaf_der = leaf.to_der().unwrap();
+    let leaf_fp = certificate_sha256(&leaf_der);
+    let inter_fp = certificate_sha256(&ca.inter_der);
+
+    // Leaf is valid and unrevoked, but intermediate CA (serial 2) is revoked by root.
+    let leaf_crl = build_crl(
+        &ca.inter_dn,
+        &ca.inter_key,
+        NOW - 60,
+        Some(NOW + 10_000),
+        &[],
+    );
+    let revoked_inter_crl = build_crl(
+        &ca.root_dn,
+        &ca.root_key,
+        NOW - 60,
+        Some(NOW + 10_000),
+        &[2],
+    );
+    let checker = CrlOcspRevocationChecker::new(Arc::new(
+        InMemoryRevocationSource::new()
+            .with_cert_evidence(leaf_fp, RevocationEvidence::CrlDer(leaf_crl.clone()))
+            .with_cert_evidence(inter_fp, RevocationEvidence::CrlDer(revoked_inter_crl)),
+    ));
+    let mut reg = CertificateRegistry::empty();
+    assert_eq!(
+        reg.register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &checker,
+            NOW,
+        ),
+        Err(CertificateError::InactiveCertificate)
+    );
+
+    // When both leaf and intermediate are valid, revocation_good_until is min(leaf, inter).
+    let shorter_inter_good_until = NOW + 1_200;
+    let valid_inter_crl = build_crl(
+        &ca.root_dn,
+        &ca.root_key,
+        NOW - 60,
+        Some(shorter_inter_good_until),
+        &[],
+    );
+    let min_checker = CrlOcspRevocationChecker::new(Arc::new(
+        InMemoryRevocationSource::new()
+            .with_cert_evidence(leaf_fp, RevocationEvidence::CrlDer(leaf_crl))
+            .with_cert_evidence(inter_fp, RevocationEvidence::CrlDer(valid_inter_crl)),
+    ));
+    let fp = reg
+        .register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &min_checker,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(
+        reg.get(&fp).unwrap().revocation_good_until,
+        Some(shorter_inter_good_until)
+    );
+}
+
+#[cfg(feature = "psp-http")]
+#[test]
+fn live_http_ocsp_and_crl_fallback_driven_by_aia_and_cdp_extensions() {
+    use arkhe_pix_bcb_native::x509::HttpOcspCrlRevocationChecker;
+    use der::asn1::Ia5String;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use x509_cert::ext::pkix::crl::dp::DistributionPoint;
+    use x509_cert::ext::pkix::name::{DistributionPointName, GeneralName};
+    use x509_cert::ext::pkix::{
+        AccessDescription, AuthorityInfoAccessSyntax, CrlDistributionPoints,
+    };
+
+    let root_dn = "CN=AC Raiz Live OCSP Test,O=ICP-Brasil,C=BR";
+    let root_key = SigningKey::random(&mut OsRng);
+    let root_cert = build_cert(
+        1,
+        root_dn,
+        root_dn,
+        &root_key,
+        &root_key,
+        NOT_BEFORE,
+        NOT_AFTER,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: true,
+                    path_len_constraint: Some(0),
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+            ),
+        ],
+    );
+    let root_der = root_cert.to_der().unwrap();
+    let mut anchors = TrustAnchorStore::empty();
+    anchors.add_root_ca(&root_der).unwrap();
+
+    let ocsp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ocsp_addr = ocsp_listener.local_addr().unwrap();
+    let crl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let crl_addr = crl_listener.local_addr().unwrap();
+
+    let ocsp_url = format!("http://{ocsp_addr}/ocsp");
+    let crl_url = format!("http://{crl_addr}/ca.crl");
+
+    let leaf_key = SigningKey::random(&mut OsRng);
+    let leaf = build_cert(
+        700,
+        "CN=live-ocsp.pix.example.br,O=Teste,C=BR",
+        root_dn,
+        &leaf_key,
+        &root_key,
+        NOT_BEFORE,
+        NOT_AFTER,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
+            ),
+            ext(
+                ID_CE_EXT_KEY_USAGE,
+                false,
+                &ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH]),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+            ext(
+                ID_PE_AUTHORITY_INFO_ACCESS,
+                false,
+                &AuthorityInfoAccessSyntax(vec![AccessDescription {
+                    access_method: ID_AD_OCSP,
+                    access_location: GeneralName::UniformResourceIdentifier(
+                        Ia5String::new(&ocsp_url).unwrap(),
+                    ),
+                }]),
+            ),
+            ext(
+                ID_CE_CRL_DISTRIBUTION_POINTS,
+                false,
+                &CrlDistributionPoints(vec![DistributionPoint {
+                    distribution_point: Some(DistributionPointName::FullName(vec![
+                        GeneralName::UniformResourceIdentifier(Ia5String::new(&crl_url).unwrap()),
+                    ])),
+                    reasons: None,
+                    crl_issuer: None,
+                }]),
+            ),
+        ],
+    );
+    let leaf_der = leaf.to_der().unwrap();
+
+    assert_eq!(extract_ocsp_responders(&leaf).unwrap(), vec![ocsp_url]);
+    assert_eq!(
+        extract_crl_distribution_points(&leaf).unwrap(),
+        vec![crl_url]
+    );
+
+    let good_ocsp = build_ocsp_response(
+        &leaf,
+        &root_cert,
+        &root_key,
+        CertStatus::Good(Null),
+        NOW - 60,
+        Some(GOOD_UNTIL),
+    );
+    let unknown_ocsp = build_ocsp_response(
+        &leaf,
+        &root_cert,
+        &root_key,
+        CertStatus::Unknown(Null),
+        NOW - 60,
+        Some(GOOD_UNTIL),
+    );
+    let expired_ocsp = build_ocsp_response(
+        &leaf,
+        &root_cert,
+        &root_key,
+        CertStatus::Good(Null),
+        NOW - 120,
+        Some(NOW - 1),
+    );
+    let good_crl = build_crl(root_dn, &root_key, NOW - 60, Some(GOOD_UNTIL + 600), &[]);
+
+    let ocsp_thread = thread::spawn(move || {
+        let responses: [(u16, Vec<u8>); 4] = [
+            (200, good_ocsp),
+            (503, b"service unavailable".to_vec()),
+            (200, unknown_ocsp),
+            (200, expired_ocsp),
+        ];
+        for (status, body) in responses {
+            let (mut stream, _) = ocsp_listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("POST /ocsp HTTP/1.1"));
+            let head = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/ocsp-response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let crl_thread = thread::spawn(move || {
+        let (mut stream, _) = crl_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("GET /ca.crl HTTP/1.1"));
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/pkix-crl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            good_crl.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&good_crl).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let checker = HttpOcspCrlRevocationChecker::new(Duration::from_secs(5)).unwrap();
+    let policy = IcpBrasilPolicy::default();
+
+    // Case 1: Live OCSP Good succeeds.
+    let mut reg1 = CertificateRegistry::empty();
+    let fp1 = reg1
+        .register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &anchors,
+            &policy,
+            &checker,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(
+        reg1.get(&fp1).unwrap().revocation_good_until,
+        Some(GOOD_UNTIL)
+    );
+
+    // Case 2: OCSP HTTP 503 -> falls back to CDP CRL and succeeds.
+    let mut reg2 = CertificateRegistry::empty();
+    let fp2 = reg2
+        .register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &anchors,
+            &policy,
+            &checker,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(
+        reg2.get(&fp2).unwrap().revocation_good_until,
+        Some(GOOD_UNTIL + 600)
+    );
+
+    // Case 3: OCSP Unknown -> fails closed with TrustNotChecked.
+    let mut reg3 = CertificateRegistry::empty();
+    assert_eq!(
+        reg3.register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &anchors,
+            &policy,
+            &checker,
+            NOW,
+        ),
+        Err(CertificateError::TrustNotChecked)
+    );
+
+    // Case 4: OCSP expired nextUpdate -> fails closed with TrustNotChecked.
+    let mut reg4 = CertificateRegistry::empty();
+    assert_eq!(
+        reg4.register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &anchors,
+            &policy,
+            &checker,
+            NOW,
+        ),
+        Err(CertificateError::TrustNotChecked)
+    );
+
+    ocsp_thread.join().unwrap();
+    crl_thread.join().unwrap();
 }
