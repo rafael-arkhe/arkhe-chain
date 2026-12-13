@@ -481,6 +481,15 @@ evm_version = "cancun"
 isolated_from_rust_workspace = true
 description = "Subárvore Foundry isolada Stage 0 da AGIEVM (ActionGate, ECDSAVerifier, ModelRegistry, SafetyPlaneStub, IChatModel)"
 
+[reserved_solidity_subtrees.agi-n1]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/agi-n1"
+ci_workflow = ".github/workflows/agi-n1-stage0.yml"
+solc_version = "0.8.28"
+evm_version = "cancun"
+isolated_from_rust_workspace = true
+description = "Subárvore Foundry isolada Stage 0 da AGI-N1 (ActionGate, SafetyPlane, ModelVersionRegistry, AgiN1Types)"
+
 [reserved_solidity_subtrees.p2p-contracts]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "p2p/contracts"
@@ -523,6 +532,14 @@ kind = "interface"
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
 canonical_path = "contracts/agievm/src/ActionGate.sol"
+allowed_subtrees = ["contracts/agi-n1"]
+kind = "contract"
+
+[reserved_solidity_contracts.SafetyPlane]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agievm"
+canonical_path = "contracts/agievm/src/SafetyPlane.sol"
+allowed_subtrees = ["contracts/agi-n1"]
 kind = "contract"
 
 [reserved_solidity_contracts.ECDSAVerifier]

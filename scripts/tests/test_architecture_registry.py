@@ -482,6 +482,240 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             )
             self.assertEqual(errors, [])
 
+    def test_load_registry_validates_allowed_subtrees_fail_closed(self) -> None:
+        base_toml = self.registry_path.read_text(encoding="utf-8")
+        invalid_cases = [
+            (
+                "invalid_type",
+                'allowed_subtrees = "contracts/agi-n1"',
+                "allowed_subtrees",
+            ),
+            (
+                "empty_entry",
+                'allowed_subtrees = [""]',
+                "allowed_subtrees[0]",
+            ),
+            (
+                "unregistered_subtree",
+                'allowed_subtrees = ["contracts/unregistered-subtree"]',
+                "não registrada em [reserved_solidity_subtrees]",
+            ),
+            (
+                "cross_repo_syntax",
+                'allowed_subtrees = ["rafael-arkhe/quadratic-agi:contracts/agi-n1"]',
+                "apenas caminhos relativos",
+            ),
+            (
+                "parent_traversal",
+                'allowed_subtrees = ["../quadratic-agi/contracts/agi-n1"]',
+                "apenas caminhos relativos",
+            ),
+        ]
+        for label, replacement, expected_msg in invalid_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                reg_file = Path(tmp) / "architecture-registry.toml"
+                mutated = base_toml.replace(
+                    'allowed_subtrees = ["contracts/agi-n1"]',
+                    replacement,
+                    1,
+                )
+                reg_file.write_text(mutated, encoding="utf-8")
+                with self.assertRaises(ValueError) as ctx:
+                    guard.load_registry(reg_file)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+        # Subárvore pertencente a outro owner_repo não pode ser usada em allowed_subtrees.
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_file = Path(tmp) / "architecture-registry.toml"
+            extra_subtree = (
+                "\n[reserved_solidity_subtrees.foreign-subtree]\n"
+                'owner_repo = "rafael-arkhe/quadratic-agi"\n'
+                'canonical_path = "contracts/foreign"\n'
+                'solc_version = "0.8.28"\n'
+                'evm_version = "cancun"\n'
+            )
+            mutated = (
+                base_toml.replace(
+                    'allowed_subtrees = ["contracts/agi-n1"]',
+                    'allowed_subtrees = ["contracts/foreign"]',
+                    1,
+                )
+                + extra_subtree
+            )
+            reg_file.write_text(mutated, encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                guard.load_registry(reg_file)
+            self.assertIn("não registrada em [reserved_solidity_subtrees]", str(ctx.exception))
+
+    def test_allows_action_gate_and_safety_plane_in_agi_n1_subtree(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agi_n1 = root / "contracts/agi-n1"
+            agi_n1.mkdir(parents=True)
+            (agi_n1 / "ActionGate.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
+                encoding="utf-8",
+            )
+            (agi_n1 / "SafetyPlane.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract SafetyPlane {}\n",
+                encoding="utf-8",
+            )
+            errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
+            self.assertEqual(errors, [])
+
+    def test_blocks_action_gate_and_safety_plane_in_unregistered_arkhe_chain_path(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rogue = root / "contracts/unregistered"
+            rogue.mkdir(parents=True)
+            (rogue / "ActionGate.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
+                encoding="utf-8",
+            )
+            (rogue / "SafetyPlane.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract SafetyPlane {}\n",
+                encoding="utf-8",
+            )
+            errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
+            self.assertTrue(
+                any(
+                    "ActionGate" in e and "contracts/unregistered/ActionGate.sol" in e
+                    for e in errors
+                ),
+                errors,
+            )
+            self.assertTrue(
+                any(
+                    "SafetyPlane" in e and "contracts/unregistered/SafetyPlane.sol" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_blocks_agi_n1_contracts_in_sibling_repos(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        sibling_repos = (
+            "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+            "rafael-arkhe/arkhe",
+        )
+        for repo_name in sibling_repos:
+            with self.subTest(repo=repo_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                agi_n1 = root / "contracts/agi-n1"
+                agi_n1.mkdir(parents=True)
+                (agi_n1 / "ActionGate.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
+                    encoding="utf-8",
+                )
+                (agi_n1 / "SafetyPlane.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract SafetyPlane {}\n",
+                    encoding="utf-8",
+                )
+                errors = guard.validate_solidity_boundaries(root, repo_name, registry)
+                self.assertTrue(
+                    any("ActionGate" in e for e in errors),
+                    (repo_name, errors),
+                )
+                self.assertTrue(
+                    any("SafetyPlane" in e for e in errors),
+                    (repo_name, errors),
+                )
+
+    def test_validate_foundry_subtrees_accepts_agi_n1_and_rejects_divergent_pins(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, solc_ver in (
+                ("contracts/agievm", "0.8.28"),
+                ("contracts/agi-n1", "0.8.28"),
+                ("p2p/contracts", "0.8.28"),
+                ("integrations/afir-anchor-evm", "0.8.28"),
+                ("integrations/quasar-anchor", "0.8.28"),
+                ("integration/arkhe-rbb/contracts", "0.8.30"),
+            ):
+                d = root / rel
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "foundry.toml").write_text(
+                    f'[profile.default]\nsolc = "{solc_ver}"\nevm_version = "cancun"\n',
+                    encoding="utf-8",
+                )
+            ok_errors = guard.validate_foundry_subtrees(root, "rafael-arkhe/arkhe-chain", registry)
+            self.assertEqual(ok_errors, [])
+
+            # Divergent solc and evm_version in contracts/agi-n1/foundry.toml must fail.
+            (root / "contracts/agi-n1/foundry.toml").write_text(
+                '[profile.default]\nsolc = "0.8.24"\nevm_version = "paris"\n',
+                encoding="utf-8",
+            )
+            bad_errors = guard.validate_foundry_subtrees(root, "rafael-arkhe/arkhe-chain", registry)
+            self.assertTrue(
+                any(
+                    "Pino solc divergente" in e and "contracts/agi-n1/foundry.toml" in e
+                    for e in bad_errors
+                ),
+                bad_errors,
+            )
+            self.assertTrue(
+                any(
+                    "Pino evm_version divergente" in e and "contracts/agi-n1/foundry.toml" in e
+                    for e in bad_errors
+                ),
+                bad_errors,
+            )
+
+    def test_validate_foundry_subtrees_supports_shared_foundry_subtree(self) -> None:
+        base_toml = self.registry_path.read_text(encoding="utf-8")
+        shared_toml = base_toml.replace(
+            '[reserved_solidity_subtrees.agi-n1]\nowner_repo = "rafael-arkhe/arkhe-chain"\n'
+            'canonical_path = "contracts/agi-n1"\n',
+            '[reserved_solidity_subtrees.agi-n1]\nowner_repo = "rafael-arkhe/arkhe-chain"\n'
+            'canonical_path = "contracts/agi-n1"\n'
+            "has_foundry_toml = false\n"
+            'shared_foundry_subtree = "contracts/agievm"\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_file = root / "architecture-registry.toml"
+            reg_file.write_text(shared_toml, encoding="utf-8")
+            registry = guard.load_registry(reg_file)
+
+            for rel, solc_ver in (
+                ("contracts/agievm", "0.8.28"),
+                ("p2p/contracts", "0.8.28"),
+                ("integrations/afir-anchor-evm", "0.8.28"),
+                ("integrations/quasar-anchor", "0.8.28"),
+                ("integration/arkhe-rbb/contracts", "0.8.30"),
+            ):
+                d = root / rel
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "foundry.toml").write_text(
+                    f'[profile.default]\nsolc = "{solc_ver}"\nevm_version = "cancun"\n',
+                    encoding="utf-8",
+                )
+            errors = guard.validate_foundry_subtrees(root, "rafael-arkhe/arkhe-chain", registry)
+            self.assertEqual(errors, [])
+
+        # Missing shared_foundry_subtree when has_foundry_toml = false must fail in load_registry.
+        bad_toml = base_toml.replace(
+            '[reserved_solidity_subtrees.agi-n1]\nowner_repo = "rafael-arkhe/arkhe-chain"\n'
+            'canonical_path = "contracts/agi-n1"\n',
+            '[reserved_solidity_subtrees.agi-n1]\nowner_repo = "rafael-arkhe/arkhe-chain"\n'
+            'canonical_path = "contracts/agi-n1"\n'
+            "has_foundry_toml = false\n",
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_file = Path(tmp) / "architecture-registry.toml"
+            reg_file.write_text(bad_toml, encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                guard.load_registry(reg_file)
+            self.assertIn("shared_foundry_subtree", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
