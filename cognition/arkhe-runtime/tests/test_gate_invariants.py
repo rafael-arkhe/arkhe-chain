@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 import unittest
 
 import numpy as np
@@ -352,6 +354,89 @@ class GateInvariantsTests(unittest.TestCase):
                 approved_increases += 1
         self.assertGreaterEqual(approved_increases, 2)
         self.assertGreater(controller.replay_capacity, 32)
+
+        # Limiar configurável em __init__ permite exigir erros ainda maiores.
+        strict_controller = MetaController(high_error_threshold=0.90)
+        for _ in range(10):
+            out = strict_controller.reflect(prediction_error=0.35, action_regret=1.0)
+            self.assertFalse(out["structural"]["proposed"])
+        self.assertEqual(strict_controller.replay_capacity, 32)
+
+    def test_shared_json_conformance_vectors(self):
+        vectors_path = (
+            Path(__file__).resolve().parents[2]
+            / "conformance"
+            / "metacognitive_gate_vectors.v1.json"
+        )
+        suite = json.loads(vectors_path.read_text(encoding="utf-8"))
+        self.assertEqual(suite["schema_version"], "arkhe.metacognitive_gate.conformance.v1")
+        self.assertGreaterEqual(len(suite["scenarios"]), 7)
+
+        def decode_float(val):
+            if isinstance(val, str):
+                if val == "NaN":
+                    return float("nan")
+                if val == "Infinity":
+                    return float("inf")
+                if val == "-Infinity":
+                    return float("-inf")
+            return val
+
+        def decode_weights(raw):
+            if raw is None:
+                return None
+            if isinstance(raw, list):
+                return [decode_float(x) for x in raw]
+            if isinstance(raw, dict):
+                return {k: [decode_float(x) for x in vals] for k, vals in raw.items()}
+            return raw
+
+        for scenario in suite["scenarios"]:
+            policy = scenario["policy"]
+            initial_weights = decode_weights(scenario["initial_weights"])
+            gate = MetacognitiveGate(
+                max_delta_norm=policy["max_delta_norm"],
+                max_budget_ratio=policy["max_budget_ratio"],
+                max_forgetting_tolerance=policy["max_forgetting_tolerance"],
+                max_cumulative_delta_norm=policy["max_cumulative_delta_norm"],
+                delta_tolerance=policy["delta_tolerance"],
+                allowed_scopes=policy["allowed_scopes"],
+                initial_weights=initial_weights,
+            )
+            self.assertEqual(
+                gate.active_model_hash,
+                scenario["expected_initial_model_hash"],
+                f"initial hash mismatch in {scenario['id']}",
+            )
+            for idx, step in enumerate(scenario["steps"]):
+                raw = step["proposal"]
+                expected = step["expected"]
+                prop = SelfImprovementProposal(
+                    proposal_id=raw["proposal_id"],
+                    delta_norm=decode_float(raw["delta_norm"]),
+                    budget_ratio=decode_float(raw["budget_ratio"]),
+                    forgetting_estimate=decode_float(raw["forgetting_estimate"]),
+                    weights_before=decode_weights(raw["weights_before"]),
+                    weights_after=decode_weights(raw["weights_after"]),
+                    model_hash_before=raw["model_hash_before"],
+                    target_scope=raw["target_scope"],
+                )
+                decision = gate.evaluate_proposal(prop)
+                ctx = f"{scenario['id']}[{idx}] ({raw['proposal_id']})"
+                self.assertEqual(decision.approved, expected["approved"], ctx)
+                self.assertEqual(decision.status, expected["status"], ctx)
+                self.assertEqual(decision.model_hash_after, expected["model_hash_after"], ctx)
+                self.assertEqual(decision.proof_hash, expected["proof_hash"], ctx)
+                if expected["recomputed_delta_norm"] is None:
+                    self.assertIsNone(decision.recomputed_delta_norm, ctx)
+                else:
+                    self.assertAlmostEqual(
+                        decision.recomputed_delta_norm,
+                        expected["recomputed_delta_norm"],
+                        places=12,
+                        msg=ctx,
+                    )
+            self.assertEqual(len(gate.ledger), len(scenario["steps"]), scenario["id"])
 
 
 if __name__ == "__main__":
