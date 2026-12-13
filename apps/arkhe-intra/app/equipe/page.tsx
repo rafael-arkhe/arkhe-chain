@@ -29,6 +29,7 @@ import {
   Notice,
   PageTitle,
 } from '@/components/ui';
+import { useAnnounce } from '@/components/providers';
 
 type RoleHistoryEntry = {
   role: 'owner' | 'author' | 'reviewer';
@@ -173,11 +174,17 @@ function formatDateShort(iso: string | null): string {
 
 export default function EquipePage() {
   const queryClient = useQueryClient();
+  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const isOwner = user.data?.role === 'owner';
 
   const [activeTab, setActiveTab] = useState<EquipeTab>('members');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const lastMemberTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const memberTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const lastBatchTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const batchCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const drawerCloseBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Members filters & pagination
   const [memberSearch, setMemberSearch] = useState('');
@@ -185,14 +192,8 @@ export default function EquipePage() {
   const [memberStatus, setMemberStatus] = useState('all');
   const [memberPage, setMemberPage] = useState(1);
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
-  const [drawerDismissed, setDrawerDismissed] = useState(false);
   const [memberDrawerShouldFocus, setMemberDrawerShouldFocus] = useState(false);
   const [drawerFocusNonce, setDrawerFocusNonce] = useState(0);
-  const drawerCloseBtnRef = useRef<HTMLButtonElement | null>(null);
-  const lastMemberTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const memberTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const batchToggleBtnRef = useRef<HTMLButtonElement | null>(null);
-  const batchCloseBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Invitations filters & pagination
   const [inviteSearch, setInviteSearch] = useState('');
@@ -271,16 +272,7 @@ export default function EquipePage() {
     enabled: isOwner && activeTab === 'activations',
   });
 
-  // Auto-select first non-owner member (or first member) on initial load so drawer matches approved mockup
   const membersList = membersQuery.data?.members || [];
-  useEffect(() => {
-    if (drawerDismissed || selectedMemberId || membersList.length === 0) return;
-    const initial = membersList.find(m => m.role !== 'owner') || membersList[0];
-    if (initial) {
-      setSelectedMemberId(initial.id);
-      setTargetRole(initial.role === 'author' ? 'reviewer' : 'author');
-    }
-  }, [membersList, selectedMemberId, drawerDismissed]);
 
   const selectedMember = membersList.find(m => m.id === selectedMemberId) || null;
   const memberRecoveries =
@@ -320,7 +312,6 @@ export default function EquipePage() {
   function selectMember(member: TeamMember, triggerEl?: HTMLButtonElement | null) {
     lastMemberTriggerRef.current = triggerEl ?? memberTriggerRefs.current[member.id] ?? null;
     setSelectedMemberId(member.id);
-    setDrawerDismissed(false);
     setMemberDrawerShouldFocus(true);
     setDrawerFocusNonce(n => n + 1);
     setTargetRole(member.role === 'author' ? 'reviewer' : 'author');
@@ -332,7 +323,6 @@ export default function EquipePage() {
 
   function closeMemberDrawer() {
     setSelectedMemberId(null);
-    setDrawerDismissed(true);
     setMemberDrawerShouldFocus(false);
   }
 
@@ -373,12 +363,14 @@ export default function EquipePage() {
             Exportar confiança v2
           </a>
           <button
-            ref={batchToggleBtnRef}
+            ref={lastBatchTriggerRef}
             type="button"
             className="button"
             aria-expanded={showBatchForm}
             aria-controls="equipe-batch-panel"
-            onClick={() => {
+            aria-haspopup="dialog"
+            onClick={event => {
+              lastBatchTriggerRef.current = event.currentTarget;
               setShowBatchForm(open => !open);
               setError('');
               setSuccess('');
@@ -406,7 +398,7 @@ export default function EquipePage() {
         className="panel equipe-batch-panel"
         aria-label="Convite em lote"
         initialFocusRef={batchCloseBtnRef}
-        returnFocusRef={batchToggleBtnRef}
+        returnFocusRef={lastBatchTriggerRef}
       >
         <div className="equipe-batch-header">
           <div>
@@ -572,6 +564,9 @@ export default function EquipePage() {
                       copiedAnnouncement={`Código de convite para ${item.email} copiado.`}
                       failedAnnouncement="Não foi possível copiar o código de convite."
                       className="button secondary"
+                      onCopySuccess={() =>
+                        announce(`Código de convite para ${item.email} copiado.`)
+                      }
                       onCopyError={() =>
                         setError('Não foi possível copiar para a área de transferência.')
                       }
@@ -712,14 +707,7 @@ export default function EquipePage() {
                       {membersList.map(member => {
                         const isSelected = selectedMember?.id === member.id;
                         return (
-                          <tr
-                            key={member.id}
-                            className={'clickable' + (isSelected ? ' selected' : '')}
-                            onClick={event => {
-                              if ((event.target as HTMLElement).closest('button, a')) return;
-                              selectMember(member, memberTriggerRefs.current[member.id]);
-                            }}
-                          >
+                          <tr key={member.id} className={isSelected ? 'selected' : undefined}>
                             <td>
                               <button
                                 ref={el => {
@@ -727,13 +715,14 @@ export default function EquipePage() {
                                 }}
                                 type="button"
                                 className="equipe-member-trigger"
+                                aria-haspopup="dialog"
                                 aria-expanded={isSelected}
                                 aria-controls={isSelected ? 'equipe-member-drawer' : undefined}
                                 onClick={event => selectMember(member, event.currentTarget)}
                               >
                                 <span className="equipe-member-name">{member.name}</span>
+                                <span className="equipe-member-email">{member.email}</span>
                               </button>
-                              <div className="equipe-member-email">{member.email}</div>
                             </td>
                             <td>
                               <span className={`equipe-role-badge role-${member.role}`}>
@@ -756,6 +745,9 @@ export default function EquipePage() {
                                   copiedAnnouncement={`Fingerprint de ${member.name} copiado.`}
                                   failedAnnouncement="Não foi possível copiar o fingerprint."
                                   stopPropagation
+                                  onCopySuccess={() =>
+                                    announce(`Fingerprint de ${member.name} copiado.`)
+                                  }
                                   onCopyError={() =>
                                     setError('Não foi possível copiar para a área de transferência.')
                                   }
@@ -851,6 +843,9 @@ export default function EquipePage() {
                       iconSize={13}
                       copiedAnnouncement={`Fingerprint de ${selectedMember.name} copiado.`}
                       failedAnnouncement="Não foi possível copiar o fingerprint."
+                      onCopySuccess={() =>
+                        announce(`Fingerprint de ${selectedMember.name} copiado.`)
+                      }
                       onCopyError={() =>
                         setError('Não foi possível copiar para a área de transferência.')
                       }
@@ -1096,6 +1091,7 @@ export default function EquipePage() {
                           copiedAnnouncement="Código de recuperação copiado."
                           failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
+                          onCopySuccess={() => announce('Código de recuperação copiado.')}
                           onCopyError={() =>
                             setError('Não foi possível copiar para a área de transferência.')
                           }
@@ -1246,7 +1242,8 @@ export default function EquipePage() {
                                   type="button"
                                   className="equipe-action-btn"
                                   disabled={busy}
-                                  onClick={() =>
+                                  onClick={event => {
+                                    lastBatchTriggerRef.current = event.currentTarget;
                                     void runOperation(async () => {
                                       const res = await api<BatchInviteResponse>(
                                         'team/invitations/batch',
@@ -1256,8 +1253,8 @@ export default function EquipePage() {
                                       setBatchErrors(res.errors || []);
                                       setShowBatchForm(true);
                                       setSuccess(`Novo convite emitido para ${inv.email}.`);
-                                    })
-                                  }
+                                    });
+                                  }}
                                 >
                                   <RefreshCw size={12} style={{ marginRight: 4 }} />
                                   Reemitir

@@ -26,6 +26,7 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
         (unsupportedFilesDropped)="unsupportedIntakeFiles.emit($event)" />
 
       <!-- JUMBF Structural Notice Bar(s) for Locally Uploaded Audio -->
+      <div role="status" aria-live="polite" [class]="localJumbfNotices().length > 0 ? 'space-y-4' : '!mt-0'">
       @for (notice of localJumbfNotices(); track notice.target) {
         @if (notice.scan.detected) {
           <section
@@ -108,8 +109,10 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
           </section>
         }
       }
+      </div>
 
       <!-- Status Banner -->
+      <div role="status" aria-live="polite" [class.!mt-0]="!verificationReport()">
       @if (verificationReport(); as rep) {
         <div
           class="rounded-2xl p-6 border transition-all"
@@ -200,6 +203,7 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
           }
         </div>
       }
+      </div>
 
       <!-- Interactive Scenario Chooser -->
       <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
@@ -217,6 +221,7 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
           @for (scn of scenarios(); track scn.id) {
             <button
               type="button"
+              [attr.aria-pressed]="selectedScenarioId() === scn.id"
               (click)="selectScenario.emit(scn.id)"
               class="text-left p-3.5 rounded-xl border transition-all cursor-pointer relative"
               [class.bg-cyan-950/20]="selectedScenarioId() === scn.id"
@@ -361,10 +366,11 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
               </button>
               <button
                 type="button"
+                aria-label="Restaurar áudio original do Alvo A"
                 (click)="restoreAudio.emit('A')"
                 class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
                 title="Restaura áudio original">
-                <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
               </button>
             </div>
           </div>
@@ -400,10 +406,11 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
               </button>
               <button
                 type="button"
+                aria-label="Restaurar áudio original do Alvo B"
                 (click)="restoreAudio.emit('B')"
                 class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
                 title="Restaura áudio original">
-                <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
               </button>
             </div>
           </div>

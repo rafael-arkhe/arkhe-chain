@@ -5,8 +5,15 @@ on:
       - 'ops/multicloud/**'
       - 'ops/verification/kubernetes/admission-policy/**'
       - 'evidence/arkhe-wormgraph/**'
+      - 'firmware/arkhe-safety-mcu/**'
       - 'governance/arkhe-governance/**'
+      - 'kernel/arkhe-core/**'
+      - 'kernel/arkhe-safety-core/**'
+      - 'p2p/crates/common/arkhe-tee/**'
+      - 'storage/sql/crates/arkhe-sql/**'
       - 'storage/sql/migrations/**'
+      - 'verification/crates/arkhe-spdx-eval/**'
+      - 'verification/crates/arkhe-verify-core/**'
       - '.github/workflows/multicloud-validate.yml'
   workflow_dispatch:
     inputs:

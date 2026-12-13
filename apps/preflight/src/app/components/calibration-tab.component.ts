@@ -26,7 +26,7 @@ import {ClopperPearsonResult} from '../models/tab-views.types';
               min="1"
               [value]="cpTrials()"
               (input)="onTrialsInput($event)"
-              class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-white font-bold mt-1">
+              class="w-full bg-slate-950 border border-slate-500 rounded-xl p-2.5 text-white font-bold mt-1">
           </div>
           <div>
             <label for="cp-failures-input" class="text-slate-400 text-[11px] block">Falhas / Falsos Positivos (k):</label>
@@ -36,11 +36,13 @@ import {ClopperPearsonResult} from '../models/tab-views.types';
               min="0"
               [value]="cpFailures()"
               (input)="onFailuresInput($event)"
-              class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-white font-bold mt-1">
+              class="w-full bg-slate-950 border border-slate-500 rounded-xl p-2.5 text-white font-bold mt-1">
           </div>
           <div>
             <span class="text-slate-400 text-[11px] block">Limite Superior (Upper Bound):</span>
             <div
+              role="status"
+              aria-live="polite"
               class="p-2.5 rounded-xl border mt-1 font-bold text-sm"
               [class.bg-emerald-950]="cpUpperComputed().passesGate"
               [class.border-emerald-600]="cpUpperComputed().passesGate"

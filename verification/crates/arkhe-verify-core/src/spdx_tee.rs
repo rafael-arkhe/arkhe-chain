@@ -281,24 +281,90 @@ where
     Ok(())
 }
 
-/// Verify a `TeeSpdxReceipt` in production using `arkhe_tee::TdxVerifier`
-/// (`dcap_qvl::verify::verify`), `parse_tdx_quote`, `derive_report_data`, and
-/// `enforce_strict_collateral` without requiring `dev-simulated-zk`.
+#[cfg(feature = "tee-tdx")]
+fn verify_quote_with_collateral(
+    raw_quote: &[u8],
+    collateral: CachedCollateral,
+    now_unix_us: u64,
+    collateral_ttl: Duration,
+    collateral_policy: TeeCollateralPolicy,
+) -> Result<QuoteVerification, &'static str> {
+    let metadata = parse_tdx_quote(raw_quote).map_err(|_| "TDX quote parsing failed")?;
+    let (network, cache) = if collateral.source.is_pccs() {
+        (Ok(collateral), None)
+    } else {
+        (
+            Err("offline caller-supplied local cache collateral".to_string()),
+            Some(collateral),
+        )
+    };
+    let decision = select_collateral_with_policy(
+        network,
+        cache,
+        collateral_ttl,
+        now_unix_us,
+        CollateralPolicy::FailClosedOnStale,
+    )
+    .map_err(|_| "TEE collateral expired or unavailable")?;
+    let now_secs = now_unix_us / 1_000_000;
+    let report = dcap_qvl::verify::verify(raw_quote, decision.collateral(), now_secs)
+        .map_err(|_| "TDX DCAP quote verification failed")?;
+    let td = report
+        .report
+        .as_td10()
+        .ok_or("TDX quote is not a TD10 report")?;
+    let report_data = arkhe_tee::ReportData64::from(td.report_data);
+    if report_data != metadata.report_data {
+        return Err("verified TDX report_data diverged from parsed quote");
+    }
+    let verification = QuoteVerification {
+        valid: true,
+        report_data,
+        tcb_status: report.status,
+        advisory_ids: report.advisory_ids,
+        qe_status: report.qe_status.status.to_string(),
+        platform_status: report.platform_status.status.to_string(),
+        quote_version: metadata.quote_version,
+        report_kind: metadata.report_kind,
+        collateral_source: decision.cached.source.clone(),
+        collateral_age: decision.age,
+        collateral_validity: decision.validity,
+        degraded: decision.degraded,
+        verified_at_unix_us: now_unix_us,
+    };
+    match collateral_policy {
+        TeeCollateralPolicy::StrictLivePccs => enforce_strict_collateral(verification)
+            .map_err(|_| "TDX DCAP quote verification failed under strict collateral policy"),
+        TeeCollateralPolicy::FreshLocalCacheAllowed => Ok(verification),
+    }
+}
+
+/// Verify a `TeeSpdxReceipt` in production using `arkhe_tee` primitives
+/// (`dcap_qvl::verify::verify`, `parse_tdx_quote`, `derive_report_data`, and
+/// `enforce_strict_collateral`) without requiring `dev-simulated-zk`.
 #[cfg(feature = "tee-tdx")]
 pub fn verify_spdx_tee_receipt(
     receipt: &TeeSpdxReceipt,
     policy: &LicensePolicy,
 ) -> Result<(), &'static str> {
+    let collateral_ttl = Duration::from_secs(
+        policy
+            .tee_config
+            .as_ref()
+            .map(|c| c.max_collateral_ttl_secs)
+            .unwrap_or(0),
+    );
     verify_spdx_tee_receipt_with(
         receipt,
         policy,
-        |verifier, raw_quote, collateral, now_unix_us, collateral_policy| match collateral_policy {
-            TeeCollateralPolicy::StrictLivePccs => verifier
-                .verify_strict_with_collateral(raw_quote, collateral, now_unix_us)
-                .map_err(|_| "TDX DCAP quote verification failed under strict collateral policy"),
-            TeeCollateralPolicy::FreshLocalCacheAllowed => verifier
-                .verify_with_collateral(raw_quote, collateral, now_unix_us)
-                .map_err(|_| "TDX DCAP quote verification failed"),
+        |_verifier, raw_quote, collateral, now_unix_us, collateral_policy| {
+            verify_quote_with_collateral(
+                raw_quote,
+                collateral,
+                now_unix_us,
+                collateral_ttl,
+                collateral_policy,
+            )
         },
     )
 }
