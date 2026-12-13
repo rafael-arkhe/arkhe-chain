@@ -23,3 +23,6 @@ pub mod invariants;
 pub use invariants::{
     ArkheInvariant, EnforcementLayer, InvariantDomain, InvariantMetadata, VerificationOutcome,
 };
+
+#[cfg(feature = "rfc0002-attestation")]
+pub mod rfc0002;
