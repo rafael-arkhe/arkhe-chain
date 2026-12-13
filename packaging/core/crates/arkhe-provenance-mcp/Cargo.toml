@@ -11,6 +11,7 @@ arkhe-core = { path = "../../../../kernel/arkhe-core" }
 arkhe-l10n = { path = "../../../../kernel/arkhe-l10n" }
 arkhe-platform = { path = "../arkhe-platform" }
 arkhe-flow = { path = "../arkhe-flow" }
+arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", features = ["full"] }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392", features = ["ml-dsa-65", "ed25519-legacy"] }
 arkhe-wormgraph = { path = "../../../../evidence/arkhe-wormgraph" }
 axum.workspace = true

@@ -35,7 +35,7 @@ let nextDialogTitleId = 0;
           (click)="requestClose()"
           [attr.aria-label]="closeLabel()"
           class="absolute right-4 top-4 text-slate-400 hover:text-white cursor-pointer rounded-lg p-1">
-          <mat-icon aria-hidden="true">close</mat-icon>
+          <mat-icon aria-hidden="true" svgIcon="close"></mat-icon>
         </button>
         <div class="flex items-center gap-2 pr-8">
           @if (badge()) {

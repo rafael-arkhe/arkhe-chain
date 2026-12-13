@@ -1,14 +1,35 @@
 @import "tailwindcss";
+@import "@arkhe/ui-tokens/tokens.css";
 @import "@angular/cdk/overlay-prebuilt.css";
 
 @layer base {
+  :root {
+    --font-sans: var(--arkhe-font-sans);
+    --font-mono: var(--arkhe-font-mono);
+  }
+
   body {
-    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    font-family: var(--font-sans);
   }
-  
+
   code, pre, .font-mono {
-    font-family: 'JetBrains Mono', monospace;
+    font-family: var(--font-mono);
   }
+}
+
+mat-icon.mat-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1em;
+  height: 1em;
+  line-height: 1;
+}
+
+mat-icon.mat-icon svg {
+  width: 100%;
+  height: 100%;
+  fill: currentColor;
 }
 
 .melodic-dialog-backdrop {
@@ -18,13 +39,24 @@
 
 .melodic-dialog-panel {
   padding: 1rem;
+  border: 0;
+  background: transparent;
+  color: inherit;
   box-sizing: border-box;
+  max-width: min(100vw, 44rem);
+  max-height: 90vh;
+  overflow: visible;
+  outline: none;
 }
 
-.melodic-dialog-panel cdk-dialog-container {
+dialog.melodic-dialog::backdrop {
+  background: rgba(2, 6, 23, 0.8);
+  backdrop-filter: blur(4px);
+}
+
+.melodic-dialog-content {
   display: block;
   width: 100%;
-  outline: none;
 }
 
 /* Custom styling for audio waveforms, matrices, and piano rolls */

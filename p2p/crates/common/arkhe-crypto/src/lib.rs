@@ -64,8 +64,16 @@ pub const BIP340_PUBLIC_KEY_LEN: usize = 32;
 /// Byte length of a BIP-340 Schnorr signature.
 pub const BIP340_SIGNATURE_LEN: usize = 64;
 
-/// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
-const ML_DSA_CONTEXT: &[u8] = &[];
+/// Contexto canônico não vazio de separação de domínio FIPS 204 para
+/// assinaturas PQC híbridas (`b"arkhe-hybrid-pqc-v1"`).
+pub const FIPS204_CTX_HYBRID_PQC_V1: &[u8] = b"arkhe-hybrid-pqc-v1";
+
+/// Contexto canônico não vazio de separação de domínio FIPS 204 para
+/// recibos AFiR v2 (`b"arkhe-afir-v2"`).
+pub const FIPS204_CTX_AFIR_V2: &[u8] = b"arkhe-afir-v2";
+
+/// Contexto padrão não vazio para assinatura e verificação ML-DSA-65.
+const ML_DSA_CONTEXT: &[u8] = FIPS204_CTX_HYBRID_PQC_V1;
 
 /// ML-DSA-65 (FIPS 204) post-quantum digital signature (3309 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,7 +300,7 @@ pub fn verify_bip340_schnorr(
     message: &[u8],
     signature_bytes: &[u8; BIP340_SIGNATURE_LEN],
 ) -> Result<(), CryptoError> {
-    let verifying_key = SchnorrVerifyingKey::from_bytes(xonly_pubkey)
+    let verifying_key = SchnorrVerifyingKey::from_bytes(xonly_pubkey.into())
         .map_err(|e| CryptoError::InvalidSecp256k1Key(e.to_string()))?;
     let signature = SchnorrSignature::try_from(signature_bytes.as_slice())
         .map_err(|e| CryptoError::InvalidSchnorrSignature(e.to_string()))?;
@@ -343,7 +351,7 @@ impl TrustRootRegistry {
         &mut self,
         key: [u8; BIP340_PUBLIC_KEY_LEN],
     ) -> Result<(), CryptoError> {
-        SchnorrVerifyingKey::from_bytes(&key)
+        SchnorrVerifyingKey::from_bytes((&key).into())
             .map_err(|e| CryptoError::InvalidSecp256k1Key(e.to_string()))?;
         if !self.secp256k1_xonly_keys.contains(&key) {
             self.secp256k1_xonly_keys.push(key);
