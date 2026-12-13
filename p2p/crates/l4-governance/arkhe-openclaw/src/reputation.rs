@@ -1,24 +1,98 @@
+use arkhe_core::Digest32;
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use thiserror::Error;
 
 pub const MAX_REPUTATION_BPS: u32 = 10_000;
 /// Limiar mínimo padrão de reputação (em bps) para elegibilidade de voto BFT.
 pub const DEFAULT_MIN_VALIDATOR_REPUTATION_BPS: u32 = 5_000;
+/// Garantia mínima padrão (bond) exigida para inscrição de validador em época.
+pub const DEFAULT_MIN_VALIDATOR_BOND: u64 = 100_000;
+/// Atraso probatório padrão (em épocas) antes de um novo validador poder votar em BFT.
+pub const DEFAULT_PROBATION_EPOCHS: u64 = 1;
+/// Tag de separação de domínio para o resumo canônico de snapshots de reputação.
+pub const REPUTATION_SNAPSHOT_DOMAIN: &str = "ARKHE:OPENCLAW:REPUTATION_SNAPSHOT:v1";
+
 const DISPUTE_WEIGHT: u128 = 5;
+
+/// Identificador criptográfico canônico de um validador (chave pública Ed25519 de 32 bytes).
+pub type ValidatorPubkey = [u8; 32];
+
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum ReputationError {
+    #[error("Chave pública Ed25519 inválida para registro de reputação do validador")]
+    InvalidValidatorPubkey,
+    #[error(
+        "Garantia (bond) insuficiente para o validador: fornecido {provided}, mínimo exigido {required}"
+    )]
+    InsufficientBond { provided: u64, required: u64 },
+    #[error("Validador já inscrito no rastreador de reputação")]
+    AlreadyEnrolled,
+    #[error("Validador não inscrito no rastreador de reputação")]
+    ValidatorNotEnrolled,
+    #[error(
+        "Resumo canônico do snapshot de reputação divergente: esperado {expected}, obtido {actual}"
+    )]
+    SnapshotDigestMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error(
+        "Chave pública do mapa diverge do registro de reputação para o validador no snapshot"
+    )]
+    SnapshotKeyMismatch,
+    #[error("Erro de serialização CBOR canônica do snapshot de reputação: {0}")]
+    SerializationError(String),
+}
+
+/// Recalcula deterministicamente `reputation_bps` a partir dos contadores e cortes de equivocação.
+///
+/// Validadores novos sem inferências bem-sucedidas iniciam estritamente em `0` bps (fail-closed).
+pub fn compute_reputation_bps(
+    successful_inferences: u64,
+    disputed_inferences: u64,
+    equivocation_slashes: u64,
+) -> u32 {
+    if successful_inferences == 0 {
+        return 0;
+    }
+    let successes = u128::from(successful_inferences);
+    let weighted_disputes = u128::from(disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
+    let total = successes.saturating_add(weighted_disputes);
+    let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
+    let base_bps = scaled
+        .checked_div(total)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0)
+        .min(MAX_REPUTATION_BPS);
+    let shift = u32::try_from(equivocation_slashes).unwrap_or(u32::MAX);
+    if shift >= 32 {
+        0
+    } else {
+        base_bps >> shift
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AgentReputation {
-    agent_id: String,
+    validator_pubkey: ValidatorPubkey,
+    bonded_stake: u64,
+    enrolled_epoch: u64,
+    probation_epochs: u64,
     successful_inferences: u64,
     disputed_inferences: u64,
     #[serde(default)]
     equivocation_slashes: u64,
-    reputation_bps: u32, // bounded [0, 10_000]
+    reputation_bps: u32, // bounded [0, 10_000], always recomputed from counters
 }
 
 #[derive(Deserialize)]
 struct AgentReputationRaw {
-    agent_id: String,
+    validator_pubkey: ValidatorPubkey,
+    bonded_stake: u64,
+    enrolled_epoch: u64,
+    probation_epochs: u64,
     successful_inferences: u64,
     disputed_inferences: u64,
     #[serde(default)]
@@ -32,35 +106,87 @@ impl<'de> Deserialize<'de> for AgentReputation {
         D: Deserializer<'de>,
     {
         let raw = AgentReputationRaw::deserialize(deserializer)?;
+        if VerifyingKey::from_bytes(&raw.validator_pubkey).is_err() {
+            return Err(serde::de::Error::custom(
+                "validator_pubkey não é uma chave pública Ed25519 válida",
+            ));
+        }
         if raw.reputation_bps > MAX_REPUTATION_BPS {
             return Err(serde::de::Error::custom(format!(
                 "reputation_bps ({}) excede o limite máximo permitido ({})",
                 raw.reputation_bps, MAX_REPUTATION_BPS
             )));
         }
+        let recomputed = compute_reputation_bps(
+            raw.successful_inferences,
+            raw.disputed_inferences,
+            raw.equivocation_slashes,
+        );
+        if raw.reputation_bps != recomputed {
+            return Err(serde::de::Error::custom(format!(
+                "reputation_bps adulterado na desserialização: declarado {}, recalculado {}",
+                raw.reputation_bps, recomputed
+            )));
+        }
         Ok(Self {
-            agent_id: raw.agent_id,
+            validator_pubkey: raw.validator_pubkey,
+            bonded_stake: raw.bonded_stake,
+            enrolled_epoch: raw.enrolled_epoch,
+            probation_epochs: raw.probation_epochs,
             successful_inferences: raw.successful_inferences,
             disputed_inferences: raw.disputed_inferences,
             equivocation_slashes: raw.equivocation_slashes,
-            reputation_bps: raw.reputation_bps,
+            reputation_bps: recomputed,
         })
     }
 }
 
 impl AgentReputation {
-    pub fn new(agent_id: String) -> Self {
-        Self {
-            agent_id,
+    /// Cria um registro de reputação vinculado a uma chave pública Ed25519 com bond e época de
+    /// inscrição explícitos. Todo novo validador inicia estritamente em `0` bps.
+    pub fn new_bonded(
+        validator_pubkey: ValidatorPubkey,
+        bonded_stake: u64,
+        enrolled_epoch: u64,
+        probation_epochs: u64,
+    ) -> Result<Self, ReputationError> {
+        VerifyingKey::from_bytes(&validator_pubkey)
+            .map_err(|_| ReputationError::InvalidValidatorPubkey)?;
+        Ok(Self {
+            validator_pubkey,
+            bonded_stake,
+            enrolled_epoch,
+            probation_epochs,
             successful_inferences: 0,
             disputed_inferences: 0,
             equivocation_slashes: 0,
-            reputation_bps: MAX_REPUTATION_BPS,
-        }
+            reputation_bps: 0,
+        })
     }
 
-    pub fn agent_id(&self) -> &str {
-        &self.agent_id
+    pub fn validator_pubkey(&self) -> &ValidatorPubkey {
+        &self.validator_pubkey
+    }
+
+    pub fn bonded_stake(&self) -> u64 {
+        self.bonded_stake
+    }
+
+    pub fn enrolled_epoch(&self) -> u64 {
+        self.enrolled_epoch
+    }
+
+    pub fn probation_epochs(&self) -> u64 {
+        self.probation_epochs
+    }
+
+    /// Retorna a primeira época em que este validador conclui o período probatório.
+    pub fn eligible_from_epoch(&self) -> u64 {
+        self.enrolled_epoch.saturating_add(self.probation_epochs)
+    }
+
+    pub fn is_past_probation(&self, current_epoch: u64) -> bool {
+        current_epoch >= self.eligible_from_epoch()
     }
 
     pub fn successful_inferences(&self) -> u64 {
@@ -101,55 +227,227 @@ impl AgentReputation {
         self.update_score();
     }
 
-    /// Aplica penalidade severa de equivocação BFT: registra uma disputa e aplica corte
-    /// cumulativo de pelo menos 50% sobre a reputação do validador.
+    /// Aplica penalidade severa de equivocação BFT: registra uma disputa, aplica corte
+    /// cumulativo de pelo menos 50% sobre a reputação e reduz o bond em 50%.
     pub fn slash_equivocation(&mut self) {
         self.disputed_inferences = self.disputed_inferences.saturating_add(1);
         self.equivocation_slashes = self.equivocation_slashes.saturating_add(1);
+        self.bonded_stake /= 2;
         self.update_score();
     }
 
     fn update_score(&mut self) {
-        let successes = u128::from(self.successful_inferences);
-        let weighted_disputes = u128::from(self.disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
-        let total = successes.saturating_add(weighted_disputes);
-        let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
-        let base_bps = scaled
-            .checked_div(total)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(MAX_REPUTATION_BPS)
-            .min(MAX_REPUTATION_BPS);
-        let shift = u32::try_from(self.equivocation_slashes).unwrap_or(u32::MAX);
-        self.reputation_bps = if shift >= 32 { 0 } else { base_bps >> shift };
+        self.reputation_bps = compute_reputation_bps(
+            self.successful_inferences,
+            self.disputed_inferences,
+            self.equivocation_slashes,
+        );
     }
 }
 
+#[derive(Serialize)]
+struct ReputationSnapshotDigestPayload<'a> {
+    epoch: u64,
+    min_bond: u64,
+    probation_epochs: u64,
+    records: &'a BTreeMap<ValidatorPubkey, AgentReputation>,
+}
+
+/// Snapshot serializável e autenticado por resumo CBOR canônico do estado de reputação de uma época.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReputationSnapshot {
+    pub epoch: u64,
+    pub min_bond: u64,
+    pub probation_epochs: u64,
+    pub records: BTreeMap<ValidatorPubkey, AgentReputation>,
+    pub state_digest: Digest32,
+}
+
+impl ReputationSnapshot {
+    /// Recalcula o resumo CBOR canônico com separação de domínio sobre o estado do snapshot.
+    pub fn compute_digest(&self) -> Result<Digest32, ReputationError> {
+        let payload = ReputationSnapshotDigestPayload {
+            epoch: self.epoch,
+            min_bond: self.min_bond,
+            probation_epochs: self.probation_epochs,
+            records: &self.records,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
+            .map_err(|e| ReputationError::SerializationError(e.to_string()))?;
+        Ok(arkhe_core::hash_domain(
+            REPUTATION_SNAPSHOT_DOMAIN,
+            &encoded,
+        ))
+    }
+
+    /// Verifica o resumo canônico, a correspondência de chaves Ed25519 e os scores recalculados,
+    /// restaurando o `AgentReputationTracker` em caso de sucesso.
+    pub fn verify_and_restore(&self) -> Result<AgentReputationTracker, ReputationError> {
+        for (pubkey, record) in &self.records {
+            if record.validator_pubkey() != pubkey {
+                return Err(ReputationError::SnapshotKeyMismatch);
+            }
+            let expected_bps = compute_reputation_bps(
+                record.successful_inferences(),
+                record.disputed_inferences(),
+                record.equivocation_slashes(),
+            );
+            if record.reputation_bps() != expected_bps {
+                return Err(ReputationError::SerializationError(format!(
+                    "reputation_bps inconsistente no snapshot: declarado {}, recalculado {}",
+                    record.reputation_bps(),
+                    expected_bps
+                )));
+            }
+        }
+        let expected_digest = self.compute_digest()?;
+        if self.state_digest != expected_digest {
+            return Err(ReputationError::SnapshotDigestMismatch {
+                expected: expected_digest,
+                actual: self.state_digest,
+            });
+        }
+        Ok(AgentReputationTracker {
+            reputations: self.records.clone(),
+            min_bond: self.min_bond,
+            probation_epochs: self.probation_epochs,
+        })
+    }
+
+    /// Serializa o snapshot em CBOR canônico determinístico.
+    pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, ReputationError> {
+        arkhe_core::to_canonical_cbor(self)
+            .map_err(|e| ReputationError::SerializationError(e.to_string()))
+    }
+
+    /// Desserializa e verifica integralmente um snapshot a partir de CBOR canônico.
+    pub fn from_canonical_cbor_verified(bytes: &[u8]) -> Result<Self, ReputationError> {
+        let snapshot: Self = arkhe_core::from_canonical_cbor(bytes)
+            .map_err(|e| ReputationError::SerializationError(e.to_string()))?;
+        snapshot.verify_and_restore()?;
+        Ok(snapshot)
+    }
+}
+
+/// Rastreador de reputação de validadores indexado por chave pública Ed25519 (`[u8; 32]`).
+///
+/// Falha fechado para chaves desconhecidas, não caucionadas ou em período probatório:
+/// não existe auto-registro em caminhos de votação.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentReputationTracker {
-    reputations: HashMap<String, AgentReputation>,
+    reputations: BTreeMap<ValidatorPubkey, AgentReputation>,
+    min_bond: u64,
+    probation_epochs: u64,
 }
 
 impl AgentReputationTracker {
     pub fn new() -> Self {
+        Self::with_policy(DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_PROBATION_EPOCHS)
+    }
+
+    pub fn with_policy(min_bond: u64, probation_epochs: u64) -> Self {
         Self {
-            reputations: HashMap::new(),
+            reputations: BTreeMap::new(),
+            min_bond,
+            probation_epochs,
         }
     }
 
-    pub fn get(&self, agent_id: &str) -> Option<&AgentReputation> {
-        self.reputations.get(agent_id)
+    pub fn min_bond(&self) -> u64 {
+        self.min_bond
     }
 
-    /// Retorna a reputação atual em bps (padrão `MAX_REPUTATION_BPS` para agentes sem histórico negativo).
-    pub fn reputation_bps_or_default(&self, agent_id: &str) -> u32 {
-        self.reputations
-            .get(agent_id)
-            .map_or(MAX_REPUTATION_BPS, AgentReputation::reputation_bps)
+    pub fn probation_epochs(&self) -> u64 {
+        self.probation_epochs
     }
 
-    pub fn get_or_register(&mut self, agent_id: &str) -> &mut AgentReputation {
+    /// Inscreve explicitamente um validador caucionado para uma época específica.
+    ///
+    /// Rejeita chaves Ed25519 inválidas, garantias abaixo de `min_bond` e duplicatas.
+    /// O validador inicia com `0` bps e só se torna elegível após `probation_epochs` épocas.
+    pub fn enroll_validator(
+        &mut self,
+        validator_pubkey: ValidatorPubkey,
+        bonded_stake: u64,
+        enrolled_epoch: u64,
+    ) -> Result<&mut AgentReputation, ReputationError> {
+        if bonded_stake < self.min_bond {
+            return Err(ReputationError::InsufficientBond {
+                provided: bonded_stake,
+                required: self.min_bond,
+            });
+        }
+        if self.reputations.contains_key(&validator_pubkey) {
+            return Err(ReputationError::AlreadyEnrolled);
+        }
+        let record = AgentReputation::new_bonded(
+            validator_pubkey,
+            bonded_stake,
+            enrolled_epoch,
+            self.probation_epochs,
+        )?;
+        Ok(self.reputations.entry(validator_pubkey).or_insert(record))
+    }
+
+    pub fn get(&self, validator_pubkey: &ValidatorPubkey) -> Option<&AgentReputation> {
+        self.reputations.get(validator_pubkey)
+    }
+
+    pub fn get_mut(&mut self, validator_pubkey: &ValidatorPubkey) -> Option<&mut AgentReputation> {
+        self.reputations.get_mut(validator_pubkey)
+    }
+
+    /// Retorna a reputação armazenada em bps ou `0` bps para chaves desconhecidas (fail-closed).
+    pub fn reputation_bps_or_default(&self, validator_pubkey: &ValidatorPubkey) -> u32 {
         self.reputations
-            .entry(agent_id.to_string())
-            .or_insert_with(|| AgentReputation::new(agent_id.to_string()))
+            .get(validator_pubkey)
+            .map_or(0, AgentReputation::reputation_bps)
+    }
+
+    /// Retorna a reputação efetiva em bps para votação BFT na época `current_epoch`.
+    ///
+    /// Retorna `0` bps se a chave não estiver inscrita, se o `bonded_stake` estiver abaixo de
+    /// `min_bond` ou se o validador ainda estiver em período probatório.
+    pub fn effective_reputation_bps(
+        &self,
+        validator_pubkey: &ValidatorPubkey,
+        current_epoch: u64,
+    ) -> u32 {
+        let Some(record) = self.reputations.get(validator_pubkey) else {
+            return 0;
+        };
+        if record.bonded_stake() < self.min_bond || !record.is_past_probation(current_epoch) {
+            return 0;
+        }
+        record.reputation_bps()
+    }
+
+    /// Verifica se o validador é elegível para votar em BFT na época `current_epoch`.
+    pub fn is_eligible_at_epoch(
+        &self,
+        validator_pubkey: &ValidatorPubkey,
+        current_epoch: u64,
+        min_reputation_bps: u32,
+    ) -> bool {
+        let Some(record) = self.reputations.get(validator_pubkey) else {
+            return false;
+        };
+        record.bonded_stake() >= self.min_bond
+            && record.is_past_probation(current_epoch)
+            && record.reputation_bps() >= min_reputation_bps
+    }
+
+    /// Produz um [`ReputationSnapshot`] canônico com resumo criptográfico do estado atual.
+    pub fn snapshot(&self, epoch: u64) -> Result<ReputationSnapshot, ReputationError> {
+        let mut snap = ReputationSnapshot {
+            epoch,
+            min_bond: self.min_bond,
+            probation_epochs: self.probation_epochs,
+            records: self.reputations.clone(),
+            state_digest: Digest32::ZERO,
+        };
+        snap.state_digest = snap.compute_digest()?;
+        Ok(snap)
     }
 }
 
@@ -162,13 +460,38 @@ impl Default for AgentReputationTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
+    use rand::rngs::OsRng;
+
+    fn gen_pubkey() -> ValidatorPubkey {
+        SigningKey::generate(&mut OsRng).verifying_key().to_bytes()
+    }
 
     #[test]
-    fn test_reputation() {
+    fn test_bonded_enrollment_starts_at_zero_and_unknown_returns_zero() {
         let mut tracker = AgentReputationTracker::new();
-        let rep = tracker.get_or_register("agent-007");
-        assert_eq!(rep.agent_id(), "agent-007");
-        assert_eq!(rep.reputation_bps(), MAX_REPUTATION_BPS);
+        let unknown_pk = gen_pubkey();
+        assert_eq!(tracker.reputation_bps_or_default(&unknown_pk), 0);
+        assert_eq!(tracker.effective_reputation_bps(&unknown_pk, 10), 0);
+        assert!(!tracker.is_eligible_at_epoch(&unknown_pk, 10, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS));
+
+        // Under-bonded enrollment fails closed
+        let pk = gen_pubkey();
+        assert_eq!(
+            tracker.enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND - 1, 1),
+            Err(ReputationError::InsufficientBond {
+                provided: DEFAULT_MIN_VALIDATOR_BOND - 1,
+                required: DEFAULT_MIN_VALIDATOR_BOND,
+            })
+        );
+
+        // Newly bonded validator starts at 0 bps and is in probation during epoch 1
+        let rep = tracker
+            .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 1)
+            .unwrap();
+        assert_eq!(rep.validator_pubkey(), &pk);
+        assert_eq!(rep.reputation_bps(), 0);
+        assert_eq!(rep.reputation_score(), 0.0);
 
         rep.record_success();
         assert_eq!(rep.successful_inferences(), 1);
@@ -176,29 +499,56 @@ mod tests {
         assert_eq!(rep.reputation_bps(), MAX_REPUTATION_BPS);
         assert_eq!(rep.reputation_score(), 1.0);
 
-        rep.record_dispute();
+        // Still in probation at epoch 1 -> effective reputation is 0
+        assert_eq!(tracker.effective_reputation_bps(&pk, 1), 0);
+        assert!(!tracker.is_eligible_at_epoch(&pk, 1, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS));
+        // Eligible at epoch 2 after probation delay
+        assert_eq!(tracker.effective_reputation_bps(&pk, 2), MAX_REPUTATION_BPS);
+        assert!(tracker.is_eligible_at_epoch(&pk, 2, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS));
+
+        tracker.get_mut(&pk).unwrap().record_dispute();
+        let rep = tracker.get(&pk).unwrap();
         assert_eq!(rep.disputed_inferences(), 1);
         assert_eq!(rep.reputation_bps(), 1_666);
         assert!(rep.reputation_bps() < MAX_REPUTATION_BPS);
-        assert!(rep.reputation_score() < 1.0);
     }
 
     #[test]
-    fn test_reputation_canonical_cbor_roundtrip() {
-        let mut rep = AgentReputation::new("agent-cbor".into());
+    fn test_reputation_canonical_cbor_roundtrip_and_snapshot_digest() {
+        let mut tracker = AgentReputationTracker::new();
+        let pk = gen_pubkey();
+        let rep = tracker
+            .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .unwrap();
         rep.record_success();
         rep.record_success();
         rep.record_dispute();
+        let expected_rep = rep.clone();
 
-        let encoded = arkhe_core::to_canonical_cbor(&rep).unwrap();
+        let encoded = arkhe_core::to_canonical_cbor(&expected_rep).unwrap();
         let decoded: AgentReputation = arkhe_core::from_canonical_cbor(&encoded).unwrap();
-        assert_eq!(rep, decoded);
+        assert_eq!(expected_rep, decoded);
         assert_eq!(decoded.reputation_bps(), 2_857);
+
+        let snap = tracker.snapshot(1).unwrap();
+        let snap_bytes = snap.to_canonical_cbor().unwrap();
+        let verified_snap = ReputationSnapshot::from_canonical_cbor_verified(&snap_bytes).unwrap();
+        let restored = verified_snap.verify_and_restore().unwrap();
+        assert_eq!(restored, tracker);
+
+        // Tampering with snapshot state_digest must fail verification
+        let mut tampered_snap = snap.clone();
+        tampered_snap.epoch += 1;
+        assert!(matches!(
+            tampered_snap.verify_and_restore(),
+            Err(ReputationError::SnapshotDigestMismatch { .. })
+        ));
     }
 
     #[test]
     fn test_reputation_survives_u64_max_without_overflow_and_roundtrips_canonical_cbor() {
-        let mut rep = AgentReputation::new("agent-extreme".to_string());
+        let pk = gen_pubkey();
+        let mut rep = AgentReputation::new_bonded(pk, DEFAULT_MIN_VALIDATOR_BOND, 0, 1).unwrap();
         rep.record_disputes(u64::MAX);
         rep.record_dispute();
         assert_eq!(rep.disputed_inferences(), u64::MAX);
@@ -226,34 +576,55 @@ mod tests {
     }
 
     #[test]
-    fn test_reputation_deserialization_rejects_out_of_bounds_bps() {
+    fn test_reputation_deserialization_rejects_out_of_bounds_and_forged_bps() {
         #[derive(Serialize)]
         struct ForgedReputation {
-            agent_id: String,
+            validator_pubkey: ValidatorPubkey,
+            bonded_stake: u64,
+            enrolled_epoch: u64,
+            probation_epochs: u64,
             successful_inferences: u64,
             disputed_inferences: u64,
             equivocation_slashes: u64,
             reputation_bps: u32,
         }
 
-        let forged = ForgedReputation {
-            agent_id: "agent-forged".into(),
+        let pk = gen_pubkey();
+        let out_of_bounds = ForgedReputation {
+            validator_pubkey: pk,
+            bonded_stake: DEFAULT_MIN_VALIDATOR_BOND,
+            enrolled_epoch: 0,
+            probation_epochs: 1,
             successful_inferences: 100,
             disputed_inferences: 0,
             equivocation_slashes: 0,
             reputation_bps: MAX_REPUTATION_BPS + 1,
         };
-        let encoded = arkhe_core::to_canonical_cbor(&forged).unwrap();
-        let decoded: Result<AgentReputation, _> = arkhe_core::from_canonical_cbor(&encoded);
+        let encoded = arkhe_core::to_canonical_cbor(&out_of_bounds).unwrap();
+        assert!(arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded).is_err());
+
+        // Forged 10,000 bps on a slashed or zero-success validator must fail deserialization
+        let forged_score = ForgedReputation {
+            validator_pubkey: pk,
+            bonded_stake: DEFAULT_MIN_VALIDATOR_BOND,
+            enrolled_epoch: 0,
+            probation_epochs: 1,
+            successful_inferences: 100,
+            disputed_inferences: 1,
+            equivocation_slashes: 1,
+            reputation_bps: MAX_REPUTATION_BPS,
+        };
+        let encoded_forged = arkhe_core::to_canonical_cbor(&forged_score).unwrap();
         assert!(
-            decoded.is_err(),
-            "Desserialização de AgentReputation com reputation_bps > MAX_REPUTATION_BPS deve falhar"
+            arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded_forged).is_err(),
+            "Desserialização de AgentReputation com reputation_bps forjado deve falhar"
         );
     }
 
     #[test]
-    fn test_equivocation_slash_drops_veteran_reputation_by_at_least_50_percent() {
-        let mut rep = AgentReputation::new("veteran-validator".into());
+    fn test_equivocation_slash_drops_veteran_reputation_and_bond_by_at_least_50_percent() {
+        let pk = gen_pubkey();
+        let mut rep = AgentReputation::new_bonded(pk, DEFAULT_MIN_VALIDATOR_BOND, 0, 1).unwrap();
         rep.record_successes(10_000);
         let before = rep.reputation_bps();
         assert_eq!(before, MAX_REPUTATION_BPS);
@@ -261,6 +632,7 @@ mod tests {
         rep.slash_equivocation();
         assert_eq!(rep.disputed_inferences(), 1);
         assert_eq!(rep.equivocation_slashes(), 1);
+        assert_eq!(rep.bonded_stake(), DEFAULT_MIN_VALIDATOR_BOND / 2);
         assert!(
             rep.reputation_bps() <= before / 2,
             "Corte de equivocação deve reduzir reputação em pelo menos 50% (antes={}, depois={})",

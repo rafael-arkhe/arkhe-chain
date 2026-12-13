@@ -3,6 +3,7 @@ use crate::lease::GateDecisionLease;
 use crate::ledger::AuditLedgerEntry;
 use crate::quorum::{GovernanceEngine, ProposalEvaluationResult};
 use arkhe_ann_spec::RsiEvidenceBundle;
+use arkhe_crypto::RsiAdmissionCertificate;
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
 };
@@ -47,6 +48,8 @@ pub enum IpcRequest {
         protocol_version: u16,
         runtime_id: String,
         proposal: SelfImprovementProposal,
+        #[serde(default)]
+        admission_certificates: Vec<RsiAdmissionCertificate>,
         round: u64,
         #[serde(default)]
         evidence_bundle: Option<RsiEvidenceBundle>,
@@ -112,6 +115,11 @@ pub async fn dispatch_request(
                     message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
                 };
             }
+            let mut components = BTreeMap::new();
+            components.insert(
+                "audit_ledger".to_string(),
+                arkhe_health::ComponentStatus::Ready,
+            );
             IpcResponse::Health {
                 sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
                 validator_count: guard.validator_count(),
@@ -119,6 +127,8 @@ pub async fn dispatch_request(
                 human_quorum_threshold: guard.human_quorum_threshold(),
                 ledger_len: guard.ledger().len(),
                 ledger_head_hash: guard.ledger().head_hash().to_hex(),
+                ready: true,
+                components,
             }
         }
         IpcRequest::EvaluateGate {
@@ -156,12 +166,14 @@ pub async fn dispatch_request(
             protocol_version: _,
             runtime_id,
             proposal,
+            admission_certificates,
             round,
             evidence_bundle,
             bft_votes,
         } => match guard.submit_proposal(
             &runtime_id,
             proposal,
+            admission_certificates,
             round,
             evidence_bundle.as_ref(),
             bft_votes,

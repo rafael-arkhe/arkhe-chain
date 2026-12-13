@@ -228,7 +228,7 @@ impl MetacognitiveGate {
                 bundle,
                 self.convergence_bounds,
                 max_grad_norm_fp,
-                Some(&trusted_hex),
+                &trusted_hex,
             ) {
                 Ok(acc) => Some(acc.accumulator_hash().to_hex()),
                 Err(err) => {

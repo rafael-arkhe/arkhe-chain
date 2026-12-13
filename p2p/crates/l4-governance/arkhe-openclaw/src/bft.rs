@@ -340,7 +340,13 @@ impl ValidatorSet {
         &self.validators
     }
 
-    /// Conta quantos validadores deste conjunto não estão bloqueados e atingem `min_reputation_bps`.
+    /// Retorna os 32 bytes da chave pública Ed25519 registrada para `voter_id`, se existir.
+    pub fn pubkey_bytes(&self, voter_id: &str) -> Option<[u8; 32]> {
+        self.validators.get(voter_id).copied()
+    }
+
+    /// Conta quantos validadores deste conjunto não estão bloqueados, possuem garantia mínima,
+    /// concluíram o período probatório da época atual e atingem `min_reputation_bps`.
     pub fn eligible_validator_count(
         &self,
         reputation: &AgentReputationTracker,
@@ -348,10 +354,10 @@ impl ValidatorSet {
         min_reputation_bps: u32,
     ) -> usize {
         self.validators
-            .keys()
-            .filter(|voter_id| {
+            .iter()
+            .filter(|(voter_id, pubkey)| {
                 !jailed_validators.contains(*voter_id)
-                    && reputation.reputation_bps_or_default(voter_id) >= min_reputation_bps
+                    && reputation.is_eligible_at_epoch(pubkey, self.epoch, min_reputation_bps)
             })
             .count()
     }
@@ -730,8 +736,13 @@ impl QuorumCertificate {
         validator_set.check_active_byzantine_safety(active_validators)?;
 
         for vote in &self.votes {
-            let reputation_bps = reputation.reputation_bps_or_default(&vote.voter_id);
-            if reputation_bps < min_reputation_bps {
+            let pubkey = validator_set
+                .pubkey_bytes(&vote.voter_id)
+                .ok_or_else(|| BftError::UnregisteredVoter(vote.voter_id.clone()))?;
+            let reputation_bps =
+                reputation.effective_reputation_bps(&pubkey, validator_set.epoch());
+            if !reputation.is_eligible_at_epoch(&pubkey, validator_set.epoch(), min_reputation_bps)
+            {
                 return Err(BftError::InsufficientReputation {
                     voter_id: vote.voter_id.clone(),
                     reputation_bps,
@@ -935,8 +946,25 @@ impl BftConsensusSimulator {
     }
 
     /// Initializes a fail-closed BFT consensus simulator with a custom minimum `reputation_bps`.
+    ///
+    /// Starts with an empty `AgentReputationTracker`: unbonded or unenrolled validator keys are
+    /// rejected until explicitly enrolled with bond and past probation.
     pub fn with_min_reputation(
         validator_set: ValidatorSet,
+        min_reputation_bps: u32,
+    ) -> Result<Self, BftError> {
+        Self::with_reputation_tracker(
+            validator_set,
+            AgentReputationTracker::new(),
+            min_reputation_bps,
+        )
+    }
+
+    /// Initializes a fail-closed BFT consensus simulator with an explicit bonded
+    /// `AgentReputationTracker` and minimum `reputation_bps`.
+    pub fn with_reputation_tracker(
+        validator_set: ValidatorSet,
+        reputation: AgentReputationTracker,
         min_reputation_bps: u32,
     ) -> Result<Self, BftError> {
         validator_set.validate()?;
@@ -946,7 +974,7 @@ impl BftConsensusSimulator {
             certificates: HashMap::new(),
             jailed_validators: HashSet::new(),
             equivocation_proofs: HashMap::new(),
-            reputation: AgentReputationTracker::new(),
+            reputation,
             min_reputation_bps,
             rsi_policy: None,
             require_rsi_admission: false,
@@ -992,7 +1020,7 @@ impl BftConsensusSimulator {
             evidence_bundle,
             policy.policy_ceiling,
             policy.max_grad_norm_fp,
-            Some(&policy.trusted_pubkeys),
+            &policy.trusted_pubkeys,
         )?;
 
         let final_accumulator_hash = acc.accumulator_hash();
@@ -1072,8 +1100,17 @@ impl BftConsensusSimulator {
     }
 
     fn is_voter_eligible(&self, voter_id: &str) -> bool {
-        !self.jailed_validators.contains(voter_id)
-            && self.reputation.reputation_bps_or_default(voter_id) >= self.min_reputation_bps
+        if self.jailed_validators.contains(voter_id) {
+            return false;
+        }
+        let Some(pubkey) = self.validator_set.pubkey_bytes(voter_id) else {
+            return false;
+        };
+        self.reputation.is_eligible_at_epoch(
+            &pubkey,
+            self.validator_set.epoch(),
+            self.min_reputation_bps,
+        )
     }
 
     pub fn total_nodes(&self) -> usize {
@@ -1123,8 +1160,12 @@ impl BftConsensusSimulator {
         byzantine_nodes: usize,
     ) -> Result<ValidatorSet, BftError> {
         let mut excluded = self.jailed_validators.clone();
-        for voter_id in self.validator_set.validators().keys() {
-            if self.reputation.reputation_bps_or_default(voter_id) < self.min_reputation_bps {
+        for (voter_id, pubkey) in self.validator_set.validators() {
+            if !self.reputation.is_eligible_at_epoch(
+                pubkey,
+                self.validator_set.epoch(),
+                self.min_reputation_bps,
+            ) {
                 excluded.insert(voter_id.clone());
             }
         }
@@ -1145,9 +1186,11 @@ impl BftConsensusSimulator {
         let voter_id = proof.voter_id.clone();
         if self.jailed_validators.insert(voter_id.clone()) {
             self.votes.retain(|(_, _, vid), _| vid != &voter_id);
-            self.reputation
-                .get_or_register(&voter_id)
-                .slash_equivocation();
+            if let Some(pubkey) = self.validator_set.pubkey_bytes(&voter_id) {
+                if let Some(rep) = self.reputation.get_mut(&pubkey) {
+                    rep.slash_equivocation();
+                }
+            }
             self.equivocation_proofs.insert(voter_id, proof);
         }
     }
@@ -1169,8 +1212,18 @@ impl BftConsensusSimulator {
             });
         }
 
-        let reputation_bps = self.reputation.reputation_bps_or_default(&vote.voter_id);
-        if reputation_bps < self.min_reputation_bps {
+        let pubkey = self
+            .validator_set
+            .pubkey_bytes(&vote.voter_id)
+            .ok_or_else(|| BftError::UnregisteredVoter(vote.voter_id.clone()))?;
+        let reputation_bps = self
+            .reputation
+            .effective_reputation_bps(&pubkey, self.validator_set.epoch());
+        if !self.reputation.is_eligible_at_epoch(
+            &pubkey,
+            self.validator_set.epoch(),
+            self.min_reputation_bps,
+        ) {
             return Err(BftError::InsufficientReputation {
                 voter_id: vote.voter_id,
                 reputation_bps,
@@ -1321,10 +1374,39 @@ mod tests {
         (validator_set, keys)
     }
 
+    fn make_enrolled_tracker(vset: &ValidatorSet) -> AgentReputationTracker {
+        let mut tracker = AgentReputationTracker::new();
+        let enroll_epoch = vset.epoch().saturating_sub(1);
+        for (_, pubkey) in vset.validators() {
+            tracker
+                .enroll_validator(
+                    *pubkey,
+                    crate::reputation::DEFAULT_MIN_VALIDATOR_BOND,
+                    enroll_epoch,
+                )
+                .expect("bonded validator enrollment must succeed");
+            tracker
+                .get_mut(pubkey)
+                .expect("enrolled validator exists")
+                .record_success();
+        }
+        tracker
+    }
+
+    fn make_enrolled_sim(vset: &ValidatorSet) -> BftConsensusSimulator {
+        let tracker = make_enrolled_tracker(vset);
+        BftConsensusSimulator::with_reputation_tracker(
+            vset.clone(),
+            tracker,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn test_bft_20_nodes_20_percent_byzantine() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = make_enrolled_sim(&vset);
         let prop = arkhe_core::hash_blake3(b"proposal_weights_update");
 
         assert_eq!(sim.quorum(), 14);
@@ -1357,7 +1439,7 @@ mod tests {
     #[test]
     fn test_ballot_stuffing_deduplicated() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = make_enrolled_sim(&vset);
         let prop = arkhe_core::hash_blake3(b"proposal_ballot_stuffing");
 
         let (voter_id, signing_key) = &keys[0];
@@ -1376,7 +1458,7 @@ mod tests {
     #[test]
     fn test_rejects_unsigned_malformed_corrupted_and_unregistered_votes() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = make_enrolled_sim(&vset);
         let prop = arkhe_core::hash_blake3(b"proposal_forgery");
 
         let (voter_id, signing_key) = &keys[0];
@@ -1449,7 +1531,7 @@ mod tests {
     #[test]
     fn test_cross_round_isolation() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = make_enrolled_sim(&vset);
         let prop = arkhe_core::hash_blake3(b"proposal_rounds");
 
         for (voter_id, signing_key) in &keys[0..14] {
@@ -1468,7 +1550,7 @@ mod tests {
     #[test]
     fn test_quorum_certificate_immutable_after_late_equivocation() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = make_enrolled_sim(&vset);
         let prop = arkhe_core::hash_blake3(b"proposal_immutable_qc");
 
         // 14 validators approve -> seals QuorumCertificate
@@ -1518,9 +1600,10 @@ mod tests {
             .expect("equivocation proof must be recorded");
         proof.verify(&vset).unwrap();
 
+        let equivocator_pk = vset.pubkey_bytes(equivocator_id).unwrap();
         let rep = sim
             .reputation_tracker()
-            .get(equivocator_id)
+            .get(&equivocator_pk)
             .expect("equivocator must be recorded in reputation tracker");
         assert_eq!(rep.disputed_inferences(), 1);
         assert!(rep.reputation_bps() < MAX_REPUTATION_BPS);
@@ -1549,7 +1632,7 @@ mod tests {
         );
         assert_eq!(
             sim.reputation_tracker()
-                .get(equivocator_id)
+                .get(&equivocator_pk)
                 .unwrap()
                 .disputed_inferences(),
             1
@@ -1559,8 +1642,8 @@ mod tests {
     #[test]
     fn test_portable_equivocation_proof_jails_across_peers_and_rotates_epoch() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 7, 2);
-        let mut node_a = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let mut node_b = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut node_a = make_enrolled_sim(&vset);
+        let mut node_b = make_enrolled_sim(&vset);
         let prop_1 = arkhe_core::hash_blake3(b"proposal_1");
         let prop_2 = arkhe_core::hash_blake3(b"proposal_2");
 
@@ -1586,10 +1669,11 @@ mod tests {
 
         node_b.apply_equivocation_proof(received_proof).unwrap();
         assert!(node_b.is_jailed(bad_id));
+        let bad_pk = vset.pubkey_bytes(bad_id).unwrap();
         assert_eq!(
             node_b
                 .reputation_tracker()
-                .get(bad_id)
+                .get(&bad_pk)
                 .unwrap()
                 .disputed_inferences(),
             1
@@ -1669,7 +1753,7 @@ mod tests {
     fn test_timeout_when_quorum_becomes_mathematically_unreachable() {
         // n = 4, f = 1, quorum = 3
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = make_enrolled_sim(&vset);
         let prop = arkhe_core::hash_blake3(b"proposal_timeout");
 
         // 1 approve, 1 reject -> remaining = 2 -> still reachable (1+2=3)
@@ -1756,7 +1840,7 @@ mod tests {
     #[test]
     fn test_quorum_certificate_verify_rejects_tampering() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = make_enrolled_sim(&vset);
         let prop = arkhe_core::hash_blake3(b"proposal_qc_tamper");
 
         for (voter_id, signing_key) in &keys[0..3] {
@@ -1812,7 +1896,7 @@ mod tests {
     #[test]
     fn test_canonical_cbor_roundtrip_all_bft_artifacts() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = make_enrolled_sim(&vset);
         let prop = arkhe_core::hash_blake3(b"proposal_cbor");
 
         // ValidatorSet round-trip
@@ -1970,6 +2054,7 @@ mod tests {
             .pubkey
             .clone()]);
         let mut sim = BftConsensusSimulator::new_with_rsi_governance(vset.clone(), policy).unwrap();
+        *sim.reputation_tracker_mut() = make_enrolled_tracker(&vset);
 
         // 2. Untrusted RSI telemetry publisher is rejected.
         let rogue_prop = SelfImprovementProposal::new(
@@ -2101,5 +2186,113 @@ mod tests {
         assert!(tampered_receipt
             .verify_against(&[pqc_key.public], &[ed_key.verifying_key().to_bytes()])
             .is_err());
+    }
+
+    /// Adversarial Probe 9 (`openclaw_reputation_sybil_whitewashing`):
+    /// - Chaves Ed25519 desconhecidas ou não vinculadas começam com `0` bps e falham fechado no `cast_vote`.
+    /// - Validadores recém-inscritos exigem caução mínima e período probatório antes de votar.
+    /// - Um validador penalizado por equivocação não consegue branquear sua reputação gerando
+    ///   uma nova identidade na mesma época.
+    /// - Tentativa de desserializar `AgentReputation` com `reputation_bps` adulterado é rejeitada.
+    #[test]
+    fn test_adversarial_probe9_openclaw_reputation_sybil_whitewashing() {
+        use crate::reputation::{
+            AgentReputation, ReputationError, DEFAULT_MIN_VALIDATOR_BOND,
+        };
+
+        let (vset, keys) = make_validator_swarm("arkhe-mainnet", 5, 4, 1);
+        let prop = arkhe_core::hash_blake3(b"probe9-proposal");
+
+        // 1. Sem inscrição com caução, nenhum validador consegue votar (reputação 0 bps).
+        let mut unbonded_sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let pk0 = vset.pubkey_bytes(&keys[0].0).unwrap();
+        assert_eq!(unbonded_sim.reputation_tracker().reputation_bps_or_default(&pk0), 0);
+        let vote0 = BftVote::new_signed(&vset, keys[0].0.clone(), prop, true, 1, &keys[0].1).unwrap();
+        assert_eq!(
+            unbonded_sim.cast_vote(vote0.clone()),
+            Err(BftError::InsufficientReputation {
+                voter_id: keys[0].0.clone(),
+                reputation_bps: 0,
+                min_required_bps: DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            })
+        );
+
+        // 2. Caução insuficiente é rejeitada na inscrição.
+        assert_eq!(
+            unbonded_sim
+                .reputation_tracker_mut()
+                .enroll_validator(pk0, DEFAULT_MIN_VALIDATOR_BOND - 1, 5)
+                .unwrap_err(),
+            ReputationError::InsufficientBond {
+                provided: DEFAULT_MIN_VALIDATOR_BOND - 1,
+                required: DEFAULT_MIN_VALIDATOR_BOND,
+            }
+        );
+
+        // 3. Inscrição na época atual (época 5 com probation_epochs = 1) inicia em 0 bps e
+        // permanece inelegível durante a carência probatória mesmo após inferência verificada.
+        unbonded_sim
+            .reputation_tracker_mut()
+            .enroll_validator(pk0, DEFAULT_MIN_VALIDATOR_BOND, 5)
+            .unwrap();
+        assert_eq!(unbonded_sim.reputation_tracker().reputation_bps_or_default(&pk0), 0);
+        unbonded_sim
+            .reputation_tracker_mut()
+            .get_mut(&pk0)
+            .unwrap()
+            .record_success();
+        assert_eq!(
+            unbonded_sim
+                .reputation_tracker()
+                .effective_reputation_bps(&pk0, 5),
+            0
+        );
+        assert_eq!(
+            unbonded_sim.cast_vote(vote0),
+            Err(BftError::InsufficientReputation {
+                voter_id: keys[0].0.clone(),
+                reputation_bps: 0,
+                min_required_bps: DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            })
+        );
+
+        // 4. Whitewashing Sybil após slashing: nova chave inserida na mesma época começa em 0 bps.
+        let mut sim = make_enrolled_sim(&vset);
+        let yes_vote =
+            BftVote::new_signed(&vset, keys[0].0.clone(), prop, true, 1, &keys[0].1).unwrap();
+        let no_vote =
+            BftVote::new_signed(&vset, keys[0].0.clone(), prop, false, 1, &keys[0].1).unwrap();
+        sim.cast_vote(yes_vote).unwrap();
+        assert!(matches!(
+            sim.cast_vote(no_vote),
+            Err(BftError::EquivocationDetected { .. })
+        ));
+        assert!(sim.is_jailed(&keys[0].0));
+
+        // Atacante tenta criar uma nova identidade Sybil e inscrevê-la na época 5:
+        // fica bloqueada em 0 bps durante a época 5 (sem whitewashing instantâneo).
+        let sybil_sk = SigningKey::from_bytes(&[0xEEu8; 32]);
+        let sybil_pk = sybil_sk.verifying_key().to_bytes();
+        sim.reputation_tracker_mut()
+            .enroll_validator(sybil_pk, DEFAULT_MIN_VALIDATOR_BOND, 5)
+            .unwrap();
+        assert!(!sim.reputation_tracker().is_eligible_at_epoch(
+            &sybil_pk,
+            5,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS
+        ));
+
+        // 5. Desserialização de AgentReputation rejeita `reputation_bps` forjado.
+        let slashed_rep = sim.reputation_tracker().get(&pk0).unwrap();
+        let mut val = serde_json::to_value(slashed_rep).unwrap();
+        val["reputation_bps"] = serde_json::json!(10_000);
+        assert!(serde_json::from_value::<AgentReputation>(val).is_err());
+
+        // 6. Snapshot canônico CBOR rejeita adulteração de estado.
+        let snapshot = sim.reputation_tracker().snapshot(5).unwrap();
+        assert!(snapshot.verify_and_restore().is_ok());
+        let mut tampered_snapshot = snapshot;
+        tampered_snapshot.epoch = 6;
+        assert!(tampered_snapshot.verify_and_restore().is_err());
     }
 }

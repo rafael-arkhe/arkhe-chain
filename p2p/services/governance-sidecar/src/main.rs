@@ -1,3 +1,4 @@
+use arkhe_crypto::GatewayTrustPolicy;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance_sidecar::{
     verifying_key_from_hex, GovernanceConfig, GovernanceEngine, IpcRequest, IpcResponse,
@@ -22,6 +23,8 @@ struct SidecarFileConfig {
     lease_ttl_secs: u64,
     #[serde(default)]
     trusted_telemetry_pubkeys: Vec<String>,
+    #[serde(default)]
+    gateway_policy: GatewayTrustPolicy,
 }
 
 fn default_lease_ttl() -> u64 {
@@ -71,6 +74,7 @@ fn build_default_config(ledger_path: Option<PathBuf>) -> GovernanceConfig {
         lease_ttl_secs: 60,
         ledger_path,
         trusted_telemetry_pubkeys: Vec::new(),
+        gateway_policy: GatewayTrustPolicy::default(),
     }
 }
 
@@ -278,6 +282,7 @@ async fn main() {
                 lease_ttl_secs: file_cfg.lease_ttl_secs,
                 ledger_path: ledger,
                 trusted_telemetry_pubkeys,
+                gateway_policy: file_cfg.gateway_policy,
             },
         )
     } else {

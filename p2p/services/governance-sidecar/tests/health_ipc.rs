@@ -36,6 +36,7 @@ async fn governance_sidecar_ipc_health_and_check_health_cli() {
         lease_ttl_secs: 60,
         ledger_path: None,
         trusted_telemetry_pubkeys: Vec::new(),
+        gateway_policy: arkhe_openclaw::GatewayTrustPolicy::default(),
     })
     .unwrap();
 

@@ -7,11 +7,13 @@ use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
 };
 use arkhe_core::Digest32;
+use arkhe_crypto::{GatewayTrustPolicy, RsiAdmissionCertificate};
 use arkhe_openclaw::{
-    BftConsensusSimulator, BftError, BftRoundState, BftVote, GovernanceExecutionGate,
-    GovernanceExecutionPermit, GovernanceGateError, HumanQuorumAttestation, HumanQuorumRegistry,
-    ProposalVerdict, SelfImprovementProposal, SignedGovernanceEnvelope, ValidatorSet,
-    DEFAULT_MAX_ATTESTATION_AGE_SECS,
+    AgentReputationTracker, BftConsensusSimulator, BftError, BftRoundState, BftVote,
+    GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
+    HumanQuorumAttestation, HumanQuorumRegistry, ProposalVerdict, SelfImprovementProposal,
+    SignedGovernanceEnvelope, ValidatorSet, DEFAULT_MAX_ATTESTATION_AGE_SECS,
+    DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -54,11 +56,14 @@ pub struct GovernanceConfig {
     pub lease_ttl_secs: u64,
     pub ledger_path: Option<PathBuf>,
     pub trusted_telemetry_pubkeys: Vec<[u8; 32]>,
+    pub gateway_policy: GatewayTrustPolicy,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProposalRecord {
     pub proposal: SelfImprovementProposal,
+    #[serde(default)]
+    pub admission_certificates: Vec<RsiAdmissionCertificate>,
     pub evidence_hash: String,
     pub round: u64,
     pub verdict: ProposalVerdict,
@@ -107,6 +112,7 @@ pub struct GovernanceEngine {
     lease_counter: u64,
     convergence_bounds: ConvergenceBounds,
     trusted_telemetry_pubkeys: Vec<[u8; 32]>,
+    gateway_policy: GatewayTrustPolicy,
 }
 
 impl GovernanceEngine {
@@ -114,7 +120,8 @@ impl GovernanceEngine {
         let execution_gate = GovernanceExecutionGate::new(
             config.human_operators.clone(),
             config.human_quorum_threshold,
-        )?;
+        )?
+        .with_gateway_policy(config.gateway_policy.clone());
         let human_registry = HumanQuorumRegistry::new(
             SIDECAR_CHAIN_ID,
             SIDECAR_INITIAL_EPOCH,
@@ -139,7 +146,20 @@ impl GovernanceEngine {
             config.validators,
             config.byzantine_nodes,
         )?;
-        let bft = BftConsensusSimulator::new(validator_set.clone())?;
+        let mut reputation_tracker = AgentReputationTracker::new();
+        for (_, pubkey) in validator_set.validators() {
+            reputation_tracker
+                .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
+                .map_err(|e| GovernanceError::InvalidProposal(e.to_string()))?;
+            if let Some(rep) = reputation_tracker.get_mut(pubkey) {
+                rep.record_success();
+            }
+        }
+        let bft = BftConsensusSimulator::with_reputation_tracker(
+            validator_set.clone(),
+            reputation_tracker,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        )?;
         let ledger = match config.ledger_path {
             Some(path) => AuditLedger::open(path)?,
             None => AuditLedger::in_memory(),
@@ -164,6 +184,7 @@ impl GovernanceEngine {
             lease_counter: 0,
             convergence_bounds,
             trusted_telemetry_pubkeys,
+            gateway_policy: config.gateway_policy,
         })
     }
 
@@ -306,6 +327,7 @@ impl GovernanceEngine {
         &mut self,
         runtime_id: &str,
         proposal: SelfImprovementProposal,
+        admission_certificates: Vec<RsiAdmissionCertificate>,
         round: u64,
         evidence_bundle: Option<&RsiEvidenceBundle>,
         bft_votes: Vec<BftVote>,
@@ -359,7 +381,7 @@ impl GovernanceEngine {
                 bundle,
                 self.convergence_bounds,
                 max_grad_norm_fp,
-                Some(&trusted_hex),
+                &trusted_hex,
             )
             .map_err(|e| GovernanceError::InvalidEvidence(e.to_string()))?;
             if acc.accumulator_hash() != proposal.eval_verdict_hash {
@@ -416,6 +438,7 @@ impl GovernanceEngine {
                 if qc.approve {
                     let permit = self.execution_gate.authorize_execution(
                         &proposal,
+                        &admission_certificates,
                         qc,
                         &self.validator_set,
                         &[],
@@ -451,6 +474,7 @@ impl GovernanceEngine {
 
         let record = ProposalRecord {
             proposal: proposal.clone(),
+            admission_certificates,
             evidence_hash,
             round,
             verdict: verdict.clone(),
@@ -623,7 +647,9 @@ impl GovernanceEngine {
                 let sealed = SignedGovernanceEnvelope::seal(
                     self.bft.validator_set(),
                     &self.human_registry,
+                    &self.gateway_policy,
                     record.proposal.clone(),
+                    record.admission_certificates.clone(),
                     qc,
                     updated_attestations.clone(),
                     now,
@@ -633,6 +659,7 @@ impl GovernanceEngine {
                     &sealed,
                     self.bft.validator_set(),
                     &self.human_registry,
+                    &self.gateway_policy,
                     self.bft.reputation_tracker(),
                     self.bft.min_reputation_bps(),
                     now,
@@ -783,6 +810,7 @@ impl GovernanceEngine {
             {
                 let permit = match self.execution_gate.authorize_execution(
                     &record.proposal,
+                    &record.admission_certificates,
                     qc,
                     &self.validator_set,
                     &updated_attestations,

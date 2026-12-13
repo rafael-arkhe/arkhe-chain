@@ -720,10 +720,11 @@ fn test_committed_policy_files_enforced() {
 /// `HumanQuorumRegistry`, `SignedGovernanceEnvelope`, and `BftConsensusSimulator`.
 #[test]
 fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum() {
+    use arkhe_crypto::{GatewayTrustPolicy, GatewayTrustRoot, MlDsa65KeyPair, RsiAdmissionCertificate};
     use arkhe_openclaw::{
-        BftConsensusSimulator, BftRoundState, BftVote, GovernanceExecutionGate,
-        GovernanceGateError, HumanQuorumAttestation, HumanQuorumRegistry, ProposalScope,
-        SignedGovernanceEnvelope, DEFAULT_MAX_ATTESTATION_AGE_SECS,
+        AgentReputationTracker, BftConsensusSimulator, BftRoundState, BftVote,
+        GovernanceExecutionGate, GovernanceGateError, HumanQuorumAttestation, HumanQuorumRegistry,
+        ProposalScope, DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
     };
     use ed25519_dalek::{SigningKey, VerifyingKey};
     use std::collections::HashMap;
@@ -740,7 +741,19 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     }
     let validator_set = arkhe_openclaw::ValidatorSet::new("arkhe-invariants", 1, validators, 1)
         .expect("valid 4-node validator set");
-    let mut bft = BftConsensusSimulator::new(validator_set.clone()).expect("valid 4-node BFT");
+    let mut tracker = AgentReputationTracker::new();
+    for (_, pubkey) in validator_set.validators() {
+        tracker
+            .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .expect("enroll bonded validator");
+        tracker.get_mut(pubkey).unwrap().record_success();
+    }
+    let mut bft = BftConsensusSimulator::with_reputation_tracker(
+        validator_set.clone(),
+        tracker,
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+    )
+    .expect("valid 4-node BFT");
 
     let mut humans: HashMap<String, VerifyingKey> = HashMap::new();
     let mut human_keys = Vec::new();
@@ -752,7 +765,17 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         humans.insert(id.clone(), sk.verifying_key());
         human_keys.push((id, sk));
     }
-    let human_registry = HumanQuorumRegistry::new("arkhe-invariants", 1, humans, 2)
+    let gw_pqc = MlDsa65KeyPair::generate();
+    let gw_ed = SigningKey::from_bytes(&[0x55u8; 32]);
+    let gw_policy = GatewayTrustPolicy::single(GatewayTrustRoot {
+        gateway_id: "gw-invariants".to_string(),
+        pqc_pubkey: gw_pqc.public.clone(),
+        ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
+    });
+    let gate = GovernanceExecutionGate::new(humans.clone(), 2)
+        .expect("valid 2-of-3 governance gate")
+        .with_gateway_policy(gw_policy);
+    let _human_registry = HumanQuorumRegistry::new("arkhe-invariants", 1, humans, 2)
         .expect("valid 2-of-3 human quorum registry");
 
     let now = 1_770_000_100;
@@ -764,6 +787,19 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         1770000000,
         ProposalScope::ConstitutionalAmendment,
     );
+    let cert = RsiAdmissionCertificate::issue(
+        proposal.proposal_id,
+        proposal.eval_verdict_hash,
+        arkhe_core::hash_blake3(b"delta-bundle"),
+        arkhe_core::hash_blake3(b"nostr-event"),
+        ProposalScope::ConstitutionalAmendment,
+        arkhe_core::hash_blake3(b"weight-manifest"),
+        1770000010,
+        "gw-invariants".to_string(),
+        &gw_pqc,
+        &gw_ed,
+    )
+    .expect("valid gateway admission certificate");
 
     // 3 of 4 validators commit in BFT and seal a QuorumCertificate
     for (vid, sk) in &val_keys[0..3] {
@@ -797,14 +833,28 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     let mut downgraded = proposal.clone();
     downgraded.scope = ProposalScope::Standard;
     assert!(matches!(
-        gate.authorize_execution(&downgraded, &quorum_cert, &validator_set, &[], now_unix),
+        gate.authorize_execution(
+            &downgraded,
+            std::slice::from_ref(&cert),
+            &quorum_cert,
+            &validator_set,
+            &[],
+            now_unix
+        ),
         Err(GovernanceGateError::InvalidProposalId { .. })
     ));
 
     // Without human quorum signatures -> blocked
     assert_eq!(
-        gate.authorize_execution(&proposal, &quorum_cert, &validator_set, &[], now_unix)
-            .unwrap_err(),
+        gate.authorize_execution(
+            &proposal,
+            std::slice::from_ref(&cert),
+            &quorum_cert,
+            &validator_set,
+            &[],
+            now_unix
+        )
+        .unwrap_err(),
         GovernanceGateError::HumanQuorumRequired {
             verdict: ProposalVerdict::RequiresHumanQuorum,
             verified: 0,
@@ -812,7 +862,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         }
     );
 
-    // With 2 valid Ed25519 human attestations -> SignedGovernanceEnvelope verifies offline
+    // With 2 valid Ed25519 human attestations -> execution authorized
     let att0 = HumanQuorumAttestation::new_signed(
         validator_set.chain_id(),
         validator_set.epoch(),
@@ -837,6 +887,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     let permit = gate
         .authorize_execution(
             &proposal,
+            &[cert],
             &quorum_cert,
             &validator_set,
             &[att0, att1],
@@ -854,10 +905,10 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 /// `arkhe_ann_spec::verify_rsi_evidence_bundle_with_policy` and binds its digest to a governance proposal.
 #[test]
 fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
-    use arkhe_ann_spec::rsi_evidence::verify_rsi_evidence_bundle_with_policy;
-    use arkhe_ann_spec::{
-        verify_rsi_evidence_bundle, RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy,
+    use arkhe_ann_spec::rsi_evidence::{
+        verify_rsi_evidence_bundle_against_policy, verify_rsi_evidence_bundle_with_policy,
     };
+    use arkhe_ann_spec::{RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy};
 
     const REAL_RSI_FIXTURE: &str =
         include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
@@ -867,22 +918,23 @@ fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
     let bundle: RsiEvidenceBundle =
         serde_json::from_str(REAL_RSI_FIXTURE).expect("valid Python RsiEvidenceBundle JSON");
 
-    // Unsigned/tampered telemetry must fail closed on the canonical entrypoint.
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+
+    // Unsigned/tampered telemetry must fail closed on the canonical policy-mandatory entrypoint.
     let mut unsigned_bundle = bundle.clone();
     unsigned_bundle.nostr_event.sig = "00".repeat(64);
     assert!(matches!(
-        verify_rsi_evidence_bundle(&unsigned_bundle),
+        verify_rsi_evidence_bundle_against_policy(&unsigned_bundle, &policy),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
             | Err(RsiEvidenceError::StateTransitionVerificationFailed { .. })
     ));
 
-    let policy =
-        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
     let acc = verify_rsi_evidence_bundle_with_policy(
         &bundle,
         policy.policy_ceiling,
         policy.max_grad_norm_fp,
-        Some(&policy.trusted_pubkeys),
+        &policy.trusted_pubkeys,
     )
     .expect("Python-generated RsiEvidenceBundle must pass signed policy verification");
 

@@ -27,20 +27,129 @@ pub enum GatewayError {
     LockPoisoned,
 }
 
+pub const WEIGHT_MANIFEST_DOMAIN: &str = "ARKHE:L4_GATEWAY:WEIGHT_ARTIFACT_MANIFEST:v1";
+
+const STANDARD_ALLOWED_LAYERS: &[&str] = &[
+    "runtime_heuristic",
+    "runtime_heuristics",
+    "cache_tuning",
+    "scheduler_hint",
+    "telemetry_sampling",
+];
+
+const CONSTITUTIONAL_KEYWORDS: &[&str] = &[
+    "constitution",
+    "governance",
+    "policy",
+    "quorum",
+    "validator_set",
+    "trust_root",
+    "invariant",
+];
+
+/// Manifesto estruturado do artefato de pesos/parâmetros inspecionado pelo L4 Governance Gateway
+/// para derivar deterministicamente o `ProposalScope` sem confiar em declarações do chamador.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightArtifactManifest {
+    pub weights_cid: String,
+    pub target_layers: Vec<String>,
+    #[serde(default)]
+    pub modifies_protected_weights: bool,
+    #[serde(default)]
+    pub modifies_constitution: bool,
+    #[serde(default)]
+    pub parameter_delta_count: u64,
+    #[serde(default)]
+    pub artifact_payload_digest: Option<String>,
+}
+
+impl WeightArtifactManifest {
+    /// Deriva deterministicamente o [`ProposalScope`] a partir do conteúdo do manifesto
+    /// em modo fail-closed.
+    pub fn derive_scope(&self) -> ProposalScope {
+        if self.modifies_constitution {
+            return ProposalScope::ConstitutionalAmendment;
+        }
+        for layer in &self.target_layers {
+            let normalized = layer.trim().to_ascii_lowercase();
+            if CONSTITUTIONAL_KEYWORDS
+                .iter()
+                .any(|kw| normalized.contains(kw))
+            {
+                return ProposalScope::ConstitutionalAmendment;
+            }
+        }
+        if self.modifies_protected_weights
+            || self.parameter_delta_count > 0
+            || self.target_layers.is_empty()
+        {
+            return ProposalScope::ProtectedWeights;
+        }
+        let all_standard = self.target_layers.iter().all(|layer| {
+            let normalized = layer.trim().to_ascii_lowercase();
+            STANDARD_ALLOWED_LAYERS.contains(&normalized.as_str())
+        });
+        if all_standard {
+            ProposalScope::Standard
+        } else {
+            ProposalScope::ProtectedWeights
+        }
+    }
+
+    /// Calcula o resumo CBOR canônico com separação de domínio do manifesto normalizado.
+    pub fn canonical_digest(&self) -> Result<Digest32, GatewayError> {
+        let mut sorted_layers: Vec<String> = self
+            .target_layers
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .collect();
+        sorted_layers.sort();
+        sorted_layers.dedup();
+
+        #[derive(Serialize)]
+        struct CanonicalManifestPayload<'a> {
+            weights_cid: &'a str,
+            target_layers: &'a [String],
+            modifies_protected_weights: bool,
+            modifies_constitution: bool,
+            parameter_delta_count: u64,
+            artifact_payload_digest: Option<&'a str>,
+        }
+
+        let payload = CanonicalManifestPayload {
+            weights_cid: self.weights_cid.trim(),
+            target_layers: &sorted_layers,
+            modifies_protected_weights: self.modifies_protected_weights,
+            modifies_constitution: self.modifies_constitution,
+            parameter_delta_count: self.parameter_delta_count,
+            artifact_payload_digest: self.artifact_payload_digest.as_deref(),
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
+            .map_err(|e| GatewayError::InvalidRequest(format!("erro CBOR do manifesto: {e}")))?;
+        Ok(arkhe_core::hash_domain(WEIGHT_MANIFEST_DOMAIN, &encoded))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IngestRsiRequest {
     pub bundle: RsiEvidenceBundle,
     pub proposer_id: String,
     pub description: String,
     pub new_weights_cid: String,
+    /// Campo legado ignorado pelo gateway: o escopo é derivado exclusivamente do manifesto.
     #[serde(default)]
     pub scope: ProposalScope,
+    /// Manifesto do artefato inspecionado pelo gateway para derivação determinística do escopo.
+    #[serde(default)]
+    pub artifact_manifest: Option<WeightArtifactManifest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IngestRsiResponse {
     pub proposal: SelfImprovementProposal,
     pub certificate: RsiAdmissionCertificate,
+    pub certified_scope: ProposalScope,
+    pub manifest_digest: String,
     pub final_accumulator_hash: String,
     pub delta_bundle_digest: String,
     pub bundle_header_digest: String,
@@ -124,7 +233,7 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             &req.bundle,
             self.policy.policy_ceiling,
             self.policy.max_grad_norm_fp,
-            Some(&self.policy.trusted_pubkeys),
+            &self.policy.trusted_pubkeys,
         )?;
 
         let final_accumulator_hash = acc.accumulator_hash();
@@ -164,17 +273,40 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             store.check_and_record(&event_id_hex, &final_acc_hex, &publisher_pubkey, created_at)?;
         }
 
-        // 3. Construct canonical scope-bound SelfImprovementProposal bound to final_accumulator_hash
+        // 3. Inspect weight artifact manifest and deterministically derive ProposalScope.
+        //    Caller-supplied `req.scope` is strictly ignored; absent manifests fail closed
+        //    to `ProposalScope::ProtectedWeights`.
+        let (derived_scope, manifest_digest) = if let Some(manifest) = &req.artifact_manifest {
+            if manifest.weights_cid.trim() != req.new_weights_cid.trim() {
+                return Err(GatewayError::InvalidRequest(
+                    "artifact_manifest.weights_cid diverge de new_weights_cid".to_string(),
+                ));
+            }
+            (manifest.derive_scope(), manifest.canonical_digest()?)
+        } else {
+            let synthetic = WeightArtifactManifest {
+                weights_cid: req.new_weights_cid.clone(),
+                target_layers: vec!["protected_weights".to_string()],
+                modifies_protected_weights: true,
+                modifies_constitution: false,
+                parameter_delta_count: req.bundle.steps.len() as u64,
+                artifact_payload_digest: Some(delta_bundle_digest.to_hex()),
+            };
+            (ProposalScope::ProtectedWeights, synthetic.canonical_digest()?)
+        };
+
+        // 4. Construct canonical scope-bound SelfImprovementProposal bound to final_accumulator_hash
         let proposal = SelfImprovementProposal::new_with_scope(
             req.proposer_id,
             req.description,
             req.new_weights_cid,
             final_accumulator_hash,
             created_at,
-            ProposalScope::ProtectedWeights,
+            derived_scope,
         );
 
-        // 4. Issue domain-separated DistributedHybridSignature admission certificate
+        // 5. Issue domain-separated DistributedHybridSignature admission certificate binding
+        //    derived_scope and manifest_digest
         let issued_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -184,12 +316,16 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             final_accumulator_hash,
             delta_bundle_digest,
             nostr_event_id,
+            derived_scope,
+            manifest_digest,
             issued_at,
         )?;
 
         Ok(IngestRsiResponse {
             proposal,
             certificate,
+            certified_scope: derived_scope,
+            manifest_digest: manifest_digest.to_hex(),
             final_accumulator_hash: final_acc_hex,
             delta_bundle_digest: delta_bundle_digest.to_hex(),
             bundle_header_digest: bundle_header_digest.to_hex(),
