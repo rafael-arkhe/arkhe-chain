@@ -174,7 +174,7 @@ async fn otlp_http_exporter_delivers_spans_to_in_memory_collector() {
     );
 }
 
-#[cfg(feature = "axum")]
+#[cfg(feature = "http")]
 #[tokio::test]
 async fn axum_instrument_propagates_traceparent_and_preserves_privacy() {
     use axum::{
