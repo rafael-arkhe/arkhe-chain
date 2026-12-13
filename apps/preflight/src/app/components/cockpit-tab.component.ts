@@ -1,0 +1,341 @@
+import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
+import {MatIconModule} from '@angular/material/icon';
+import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
+import {C2paVerifiedStatus} from '../models/tab-views.types';
+import {SampleScenario} from '../services/sample-ledgers';
+
+@Component({
+  selector: 'app-cockpit-tab',
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  imports: [MatIconModule],
+  template: `
+    <div class="space-y-6">
+      <!-- Status Banner -->
+      @if (verificationReport(); as rep) {
+        <div
+          class="rounded-2xl p-6 border transition-all"
+          [class.bg-emerald-950/20]="rep.overallStatus === 'PASS'"
+          [class.border-emerald-500/40]="rep.overallStatus === 'PASS'"
+          [class.bg-rose-950/20]="rep.overallStatus === 'FAIL'"
+          [class.border-rose-500/40]="rep.overallStatus === 'FAIL'">
+          <div class="flex flex-wrap items-start justify-between gap-4">
+            <div class="flex items-start gap-4">
+              <div
+                class="w-14 h-14 rounded-2xl flex items-center justify-center text-3xl shadow-lg border"
+                [class.bg-emerald-500/20]="rep.overallStatus === 'PASS'"
+                [class.text-emerald-400]="rep.overallStatus === 'PASS'"
+                [class.border-emerald-500/30]="rep.overallStatus === 'PASS'"
+                [class.bg-rose-500/20]="rep.overallStatus === 'FAIL'"
+                [class.text-rose-400]="rep.overallStatus === 'FAIL'"
+                [class.border-rose-500/30]="rep.overallStatus === 'FAIL'">
+                <mat-icon class="text-3xl" [svgIcon]="rep.overallStatus === 'PASS' ? 'verified' : 'gpp_bad'"></mat-icon>
+              </div>
+              <div>
+                <div class="flex items-center gap-3">
+                  <h2 class="text-2xl font-bold tracking-tight text-white">
+                    {{ rep.overallStatus === 'PASS' ? 'Aprovado para Release' : 'Verificação Reprovada' }}
+                  </h2>
+                  <span
+                    class="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full uppercase"
+                    [class.bg-emerald-500/20]="rep.overallStatus === 'PASS'"
+                    [class.text-emerald-300]="rep.overallStatus === 'PASS'"
+                    [class.bg-rose-500/20]="rep.overallStatus === 'FAIL'"
+                    [class.text-rose-300]="rep.overallStatus === 'FAIL'">
+                    {{ rep.overallStatus }} ({{ rep.mode }})
+                  </span>
+                </div>
+                <p class="text-sm text-slate-300 mt-1">
+                  @if (rep.overallStatus === 'PASS') {
+                    Todos os contratos criptográficos, integridade de áudio, inclusão MMR e ancoragem foram validados com sucesso em {{ rep.executionTimeMs.toFixed(2) }} ms.
+                  } @else {
+                    {{ rep.hardFailures.length }} falha(s) impeditiva(s) encontrada(s) no ledger de proveniência em {{ rep.executionTimeMs.toFixed(2) }} ms.
+                  }
+                </p>
+              </div>
+            </div>
+
+            <!-- Quick action in banner -->
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                (click)="copyCli.emit()"
+                class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
+                <mat-icon class="text-sm" svgIcon="content_copy"></mat-icon>
+                <span>Copiar Saída CLI</span>
+              </button>
+              <button
+                type="button"
+                (click)="downloadLedger.emit()"
+                class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
+                <mat-icon class="text-sm" svgIcon="code"></mat-icon>
+                <span>Exportar JSON</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Issues list if failed -->
+          @if (rep.overallStatus === 'FAIL') {
+            <div class="mt-5 pt-4 border-t border-rose-500/20 space-y-2">
+              <div class="text-xs font-semibold text-rose-300 flex items-center gap-1.5">
+                <mat-icon class="text-sm" svgIcon="error_outline"></mat-icon>
+                <span>Motivos de Reprovação (Falhas Duras):</span>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+                @for (hf of rep.hardFailures; track hf.id) {
+                  <div class="bg-rose-950/40 border border-rose-800/40 rounded-xl p-3 text-xs">
+                    <div class="flex items-center justify-between text-rose-200 font-mono font-medium">
+                      <span>{{ hf.id }} · {{ hf.name }}</span>
+                      <span class="text-[10px] uppercase bg-rose-900/60 px-1.5 py-0.5 rounded text-rose-300">Falha</span>
+                    </div>
+                    <p class="text-slate-300 mt-1 text-[11px] font-mono break-all">{{ hf.detail }}</p>
+                  </div>
+                }
+              </div>
+              @if (rep.releaseIssues.length > 0) {
+                <div class="mt-3 text-xs text-amber-300 flex items-center gap-1 font-mono">
+                  <mat-icon class="text-sm" svgIcon="lock"></mat-icon>
+                  <span>Portões de Release: {{ rep.releaseIssues.join('; ') }}</span>
+                </div>
+              }
+            </div>
+          }
+        </div>
+      }
+
+      <!-- Interactive Scenario Chooser -->
+      <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
+        <div class="flex items-center justify-between mb-3">
+          <div>
+            <h3 class="text-sm font-semibold text-white flex items-center gap-2">
+              <mat-icon class="text-cyan-400 text-lg" svgIcon="science"></mat-icon>
+              <span>Cenários de Teste Interativos (1-Clique)</span>
+            </h3>
+            <p class="text-xs text-slate-400">Selecione cenários canônicos de aprovação e ataques maliciosos para verificar as defesas criptográficas da v{{ appVersion() }}.</p>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+          @for (scn of scenarios(); track scn.id) {
+            <button
+              type="button"
+              (click)="selectScenario.emit(scn.id)"
+              class="text-left p-3.5 rounded-xl border transition-all cursor-pointer relative"
+              [class.bg-cyan-950/20]="selectedScenarioId() === scn.id"
+              [class.border-cyan-500/50]="selectedScenarioId() === scn.id"
+              [class.bg-slate-950/40]="selectedScenarioId() !== scn.id"
+              [class.border-slate-800]="selectedScenarioId() !== scn.id"
+              [class.hover:border-slate-700]="selectedScenarioId() !== scn.id">
+              <div class="flex items-center justify-between">
+                <span class="font-medium text-xs text-white">{{ scn.name }}</span>
+                <span
+                  class="text-[10px] font-mono font-semibold px-2 py-0.5 rounded border"
+                  [class.bg-emerald-950]="scn.expectedStatus === 'PASS'"
+                  [class.text-emerald-300]="scn.expectedStatus === 'PASS'"
+                  [class.border-emerald-800]="scn.expectedStatus === 'PASS'"
+                  [class.bg-rose-950]="scn.expectedStatus === 'FAIL'"
+                  [class.text-rose-300]="scn.expectedStatus === 'FAIL'"
+                  [class.border-rose-800]="scn.expectedStatus === 'FAIL'">
+                  {{ scn.expectedStatus }}
+                </span>
+              </div>
+              <p class="text-[11px] text-slate-400 mt-1 line-clamp-2">{{ scn.description }}</p>
+              @if (scn.expectedIssue) {
+                <span class="inline-block mt-2 text-[10px] font-mono text-amber-400 bg-amber-950/40 border border-amber-900/60 px-1.5 py-0.5 rounded">
+                  Dispara: {{ scn.expectedIssue }}
+                </span>
+              }
+            </button>
+          }
+        </div>
+      </div>
+
+      <!-- 4-Column Metric Cards -->
+      <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <!-- Card 1: Check Matrix -->
+        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
+          <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
+            <span>Total de Verificações</span>
+            <mat-icon class="text-cyan-400 text-sm" svgIcon="fact_check"></mat-icon>
+          </div>
+          <div class="text-2xl font-bold text-white">{{ filteredChecksCount() }}</div>
+          <div class="flex items-center gap-2 mt-2 text-[11px] text-slate-400 font-mono">
+            <span class="text-emerald-400">✓ {{ passCount() }} pass</span>
+            <span class="text-rose-400">✗ {{ failCount() }} fail</span>
+            <span class="text-amber-400">⚠ {{ warnCount() }} warn</span>
+          </div>
+        </div>
+
+        <!-- Card 2: Merkle Mountain Range -->
+        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
+          <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
+            <span>Merkle Mountain Range</span>
+            <mat-icon class="text-indigo-400 text-sm" svgIcon="terrain"></mat-icon>
+          </div>
+          <div class="text-2xl font-bold text-white">
+            {{ currentLedger().anchor?.leaf_count || 0 }} <span class="text-xs text-slate-400 font-normal">folhas</span>
+          </div>
+          <div class="text-[11px] text-slate-400 mt-2 font-mono truncate">
+            Raiz: {{ (currentLedger().anchor?.mmr_root || '—').slice(0, 16) }}…
+          </div>
+        </div>
+
+        <!-- Card 3: Trust Policy & C2PA -->
+        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
+          <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
+            <span>Política de Confiança</span>
+            <mat-icon class="text-purple-400 text-sm" svgIcon="policy"></mat-icon>
+          </div>
+          <div class="text-lg font-bold text-white truncate font-mono">
+            {{ currentLedger().trust_policy }}
+          </div>
+          <div class="text-[11px] text-slate-400 mt-2 flex items-center justify-between">
+            <span>Alvo A: {{ c2paAVerified().trust }}</span>
+            <button
+              type="button"
+              (click)="toggleArtifactTrustPolicy.emit()"
+              class="text-[10px] text-cyan-400 hover:underline cursor-pointer">
+              Alternar
+            </button>
+          </div>
+        </div>
+
+        <!-- Card 4: Solana Ancoragem -->
+        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
+          <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
+            <span>Ancoragem Blockchain</span>
+            <mat-icon class="text-emerald-400 text-sm" svgIcon="link"></mat-icon>
+          </div>
+          <div class="text-lg font-bold text-white truncate font-mono">
+            {{ currentLedger().anchor?.tx_signature ? (currentLedger().anchor?.tx_signature || '').slice(0, 10) + '…' : 'Sem Ancoragem' }}
+          </div>
+          <div class="text-[11px] text-slate-400 mt-2">
+            Drift: &lt; 48h (Tolerância I6)
+          </div>
+        </div>
+      </div>
+
+      <!-- Quick Audio Previews in Cockpit -->
+      <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
+        <div class="flex items-center justify-between mb-4">
+          <h3 class="text-sm font-semibold text-white flex items-center gap-2">
+            <mat-icon class="text-cyan-400 text-lg" svgIcon="audiotrack"></mat-icon>
+            <span>Faixas de Áudio do Artefato</span>
+          </h3>
+          <button
+            type="button"
+            (click)="openAudioTab.emit()"
+            class="text-xs text-cyan-400 hover:text-cyan-300 flex items-center gap-1 cursor-pointer">
+            <span>Abrir Laboratório Completo</span>
+            <mat-icon class="text-xs" svgIcon="arrow_forward"></mat-icon>
+          </button>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <!-- Audio A Mini -->
+          <div class="bg-slate-950/40 border border-slate-800/80 rounded-xl p-4 flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-semibold text-cyan-400">Alvo A (Obra Original)</span>
+                <span class="text-[10px] font-mono text-slate-400">{{ audioASizeKb() }} KB · 44.1kHz</span>
+              </div>
+              <div class="text-sm font-medium text-white mt-1">{{ currentLedger().target_a.title }}</div>
+              <div class="text-xs text-slate-400">{{ currentLedger().target_a.artist }} ({{ currentLedger().target_a.year }})</div>
+              <div class="mt-2 text-[10px] font-mono text-slate-500 truncate">
+                SHA-256: {{ audioAComputedSha() }}
+              </div>
+            </div>
+            <div class="flex items-center gap-2 mt-4 pt-3 border-t border-slate-800/60">
+              <button
+                type="button"
+                (click)="playAudio.emit('A')"
+                class="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-1 cursor-pointer">
+                <mat-icon class="text-sm" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
+                <span>{{ currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir Vivaldi' }}</span>
+              </button>
+              <button
+                type="button"
+                (click)="tamperAudio.emit('A')"
+                class="px-3 py-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/50 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                title="Injeta 4 bytes de ruído no áudio para disparar I1a">
+                <mat-icon class="text-sm" svgIcon="pest_control"></mat-icon>
+                <span>Corromper</span>
+              </button>
+              <button
+                type="button"
+                (click)="restoreAudio.emit('A')"
+                class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+                title="Restaura áudio original">
+                <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
+              </button>
+            </div>
+          </div>
+
+          <!-- Audio B Mini -->
+          <div class="bg-slate-950/40 border border-slate-800/80 rounded-xl p-4 flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-semibold text-amber-400">Alvo B (Recomposição/Derivação)</span>
+                <span class="text-[10px] font-mono text-slate-400">{{ audioBSizeKb() }} KB · 44.1kHz</span>
+              </div>
+              <div class="text-sm font-medium text-white mt-1">{{ currentLedger().target_b.title }}</div>
+              <div class="text-xs text-slate-400">{{ currentLedger().target_b.artist }} ({{ currentLedger().target_b.year }})</div>
+              <div class="mt-2 text-[10px] font-mono text-slate-500 truncate">
+                SHA-256: {{ audioBComputedSha() }}
+              </div>
+            </div>
+            <div class="flex items-center gap-2 mt-4 pt-3 border-t border-slate-800/60">
+              <button
+                type="button"
+                (click)="playAudio.emit('B')"
+                class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1 cursor-pointer">
+                <mat-icon class="text-sm" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
+                <span>{{ currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir Richter' }}</span>
+              </button>
+              <button
+                type="button"
+                (click)="tamperAudio.emit('B')"
+                class="px-3 py-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/50 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                title="Injeta 4 bytes de ruído no áudio para disparar I1b">
+                <mat-icon class="text-sm" svgIcon="pest_control"></mat-icon>
+                <span>Corromper</span>
+              </button>
+              <button
+                type="button"
+                (click)="restoreAudio.emit('B')"
+                class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+                title="Restaura áudio original">
+                <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `,
+})
+export class CockpitTabComponent {
+  readonly verificationReport = input<PreflightVerificationReport | null>(null);
+  readonly scenarios = input.required<readonly SampleScenario[]>();
+  readonly selectedScenarioId = input.required<string>();
+  readonly appVersion = input.required<string>();
+  readonly filteredChecksCount = input.required<number>();
+  readonly passCount = input.required<number>();
+  readonly failCount = input.required<number>();
+  readonly warnCount = input.required<number>();
+  readonly currentLedger = input.required<ArkheLedger>();
+  readonly c2paAVerified = input.required<C2paVerifiedStatus>();
+  readonly audioASizeKb = input.required<string>();
+  readonly audioBSizeKb = input.required<string>();
+  readonly audioAComputedSha = input.required<string>();
+  readonly audioBComputedSha = input.required<string>();
+  readonly currentlyPlaying = input<'A' | 'B' | null>(null);
+
+  readonly copyCli = output<void>();
+  readonly downloadLedger = output<void>();
+  readonly selectScenario = output<string>();
+  readonly toggleArtifactTrustPolicy = output<void>();
+  readonly openAudioTab = output<void>();
+  readonly playAudio = output<'A' | 'B'>();
+  readonly tamperAudio = output<'A' | 'B'>();
+  readonly restoreAudio = output<'A' | 'B'>();
+}
