@@ -8,15 +8,22 @@
 pub mod billing_api;
 pub mod cloud;
 pub mod http_error;
+pub mod meter_worker;
 pub mod telemetry;
-pub use billing_api::{HttpStripeClient, StripeApiClient};
+pub use billing_api::{HttpStripeClient, StripeApiClient, StripeApiError};
 pub use cloud::{CloudState, MetricsRegistry};
+pub use meter_worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
 use arkhe_core::Digest32;
 use arkhe_flow::{
     verify, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict, VerifyInput,
 };
+use arkhe_verify_core::cbor::canonical::encode_json as encode_canonical_cbor;
+use arkhe_verify_core::mmr::{
+    verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
+};
+use arkhe_verify_core::rbb::trust::verify_mldsa65;
 pub use arkhe_verify_primitives::{
     decode_and_verify_receipt_envelope, verify_receipt_envelope, EnvelopeError, Fips204Context,
     MmrProofRef, ReceiptEnvelope, SuiteId, SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
@@ -225,7 +232,16 @@ pub fn router_with(state: AppState) -> Router {
         .route("/metrics", get(cloud::metrics_http))
         .route("/v1/verify", post(verify_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
-        .route("/v1/billing/plans", get(cloud::billing_plans_http))
+        .route("/v1/billing/plans", get(billing_api::billing_plans_http))
+        .route("/v1/billing/account", get(billing_api::billing_account_http))
+        .route(
+            "/v1/billing/checkout-sessions",
+            post(billing_api::create_checkout_session_http),
+        )
+        .route(
+            "/v1/billing/portal-sessions",
+            post(billing_api::create_portal_session_http),
+        )
         .route("/v1/billing/portal", get(cloud::billing_portal_http))
         .route(
             "/v1/billing/webhooks/stripe",
@@ -457,7 +473,6 @@ pub fn judge_with_rosters_localized(
     rosters: Option<&TenantRosters>,
     locale: arkhe_l10n::Locale,
 ) -> Verdict {
-    let _ = locale;
     let mut verdict = verify(VerifyInput {
         receipt: &request.receipt,
         trust: &request.trust,
@@ -487,8 +502,10 @@ pub fn judge_with_rosters_localized(
         if req_t != rec_t {
             verdict.components.insert("signer".into(), "FAIL".into());
             verdict.overall = "FAIL".into();
-            verdict.notes.push(format!(
-                "o tenant '{rec_t}' do recibo de admissão não corresponde ao tenant solicitado '{req_t}'"
+            verdict.notes.push(arkhe_l10n::t_fmt_for(
+                locale,
+                "verify.note.TENANT_MISMATCH",
+                &[("receipt_tenant", rec_t), ("request_tenant", req_t)],
             ));
             return verdict;
         }
@@ -501,16 +518,17 @@ pub fn judge_with_rosters_localized(
             Some(t) => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
-                verdict.notes.push(format!(
-                    "a lista de confiança fornecida não está registrada para o tenant '{t}'"
+                verdict.notes.push(arkhe_l10n::t_fmt_for(
+                    locale,
+                    "verify.note.TRUST_NOT_REGISTERED",
+                    &[("tenant", t)],
                 ));
             }
             None => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
                 verdict.notes.push(
-                    "o modo de listas de confiança multi-tenant exige um tenant na requisição ou no recibo de admissão"
-                        .into(),
+                    arkhe_l10n::t_for(locale, "verify.note.TENANT_REQUIRED").to_string(),
                 );
             }
         }
@@ -614,8 +632,8 @@ pub(crate) fn authenticate_request(
                         http_error::HttpApiError::new(
                             StatusCode::UNAUTHORIZED,
                             locale,
-                            "OIDC_JWT_INVALID",
-                            "verify.error.OIDC_JWT_INVALID",
+                            "OIDC_JWT_FAILED",
+                            "verify.error.OIDC_JWT_FAILED",
                         )
                     })?;
                 if state
@@ -654,8 +672,8 @@ pub(crate) fn authenticate_request(
         return Err(http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,
-            "CALLER_CREDENTIAL_FORMAT",
-            "verify.error.CALLER_CREDENTIAL_FORMAT",
+            "INVALID_CREDENTIAL_FORMAT",
+            "verify.error.INVALID_CREDENTIAL_FORMAT",
         ));
     }
     let token = arkhe_platform::parse_bearer_caller_token(&auth_header).map_err(|_| {
@@ -667,8 +685,8 @@ pub(crate) fn authenticate_request(
         http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,
-            "CALLER_CREDENTIAL_FORMAT",
-            "verify.error.CALLER_CREDENTIAL_FORMAT",
+            "INVALID_CREDENTIAL_FORMAT",
+            "verify.error.INVALID_CREDENTIAL_FORMAT",
         )
     })?;
     if state
@@ -705,8 +723,8 @@ pub(crate) fn authenticate_request(
         return Err(http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,
-            "CALLER_CREDENTIAL_INVALID",
-            "verify.error.CALLER_CREDENTIAL_INVALID",
+            "CREDENTIAL_VERIFICATION_FAILED",
+            "verify.error.CREDENTIAL_VERIFICATION_FAILED",
         ));
     }
     Ok(Some(AuthenticatedCaller {
@@ -829,6 +847,78 @@ async fn verify_http(
                 .into_response();
         }
     }
+
+    // Commercial cloud mode: enforce tenant_billing_accounts.status before verification/metering.
+    // Offline and on-premise deployments without Stripe configuration bypass this completely.
+    let commercial_billing_active =
+        state.cloud.stripe_checkout.is_some() || state.cloud.stripe_billing.is_some();
+    if commercial_billing_active {
+        let billing_tenant_id = caller
+            .as_ref()
+            .and_then(|c| c.tenant.clone())
+            .or_else(|| request.tenant.clone())
+            .or_else(|| authenticated_seat.clone())
+            .or_else(|| header_text(&headers, "x-arkhe-seat"));
+        if let Some(tid) = billing_tenant_id {
+            let account = if let Some(pool) = &state.pool {
+                match billing_api::pg_get_billing_account(pool, &tid).await {
+                    Ok(acc) => acc,
+                    Err(err) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "error": format!("billing account lookup failed: {err}")
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            } else {
+                state
+                    .cloud
+                    .billing_ledger
+                    .as_ref()
+                    .and_then(|ledger| ledger.get_account(&tid))
+            };
+            match account {
+                Some(acc) if matches!(acc.status.as_str(), "active" | "trialing") => {}
+                Some(acc) => {
+                    state
+                        .cloud
+                        .metrics
+                        .billing_rejected_inactive
+                        .fetch_add(1, Ordering::Relaxed);
+                    return (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({
+                            "code": "BILLING_ACCOUNT_INACTIVE",
+                            "error": format!("tenant billing account is '{}'; active subscription required", acc.status),
+                            "tenant_id": acc.tenant_id,
+                            "status": acc.status,
+                        })),
+                    )
+                        .into_response();
+                }
+                None if state.cloud.stripe_checkout.is_some() => {
+                    state
+                        .cloud
+                        .metrics
+                        .billing_rejected_inactive
+                        .fetch_add(1, Ordering::Relaxed);
+                    return (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({
+                            "code": "BILLING_ACCOUNT_REQUIRED",
+                            "error": "no active billing account found for tenant; complete checkout at POST /v1/billing/checkout-sessions",
+                            "tenant_id": tid,
+                        })),
+                    )
+                        .into_response();
+                }
+                None => {}
+            }
+        }
+    }
     let mut verdict = judge_with_rosters_localized(&request, state.tenant_rosters.as_ref(), locale);
     let receipt_bytes = serde_json::to_vec(&request.receipt).unwrap_or_default();
     let digest = hex::encode(Sha256::digest(&receipt_bytes));
@@ -881,7 +971,9 @@ async fn verify_http(
             }
         },
     };
-    if let Some(ledger) = &state.cloud.billing_ledger {
+    if state.cloud.billing_ledger.is_some()
+        || (state.pool.is_some() && commercial_billing_active)
+    {
         let seat = header_text(&headers, "x-arkhe-seat")
             .or_else(|| authenticated_seat.clone())
             .unwrap_or_else(|| "default".to_string());
@@ -898,7 +990,18 @@ async fn verify_http(
                 verdict.receipt_id.clone(),
                 verdict.overall.clone(),
             );
-            match ledger.record_event(ev) {
+            let outcome = if let Some(pool) = &state.pool {
+                let pg_res = billing_api::pg_record_meter_event(pool, &ev).await;
+                if let (Ok(_), Some(ledger)) = (&pg_res, &state.cloud.billing_ledger) {
+                    let _ = ledger.record_event(ev);
+                }
+                pg_res
+            } else if let Some(ledger) = &state.cloud.billing_ledger {
+                ledger.record_event(ev)
+            } else {
+                Ok(arkhe_platform::MeterOutcome::Appended)
+            };
+            match outcome {
                 Ok(arkhe_platform::MeterOutcome::Appended) => {
                     state
                         .cloud
@@ -1439,6 +1542,7 @@ mod tests {
         let rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
             tenants,
+            ed25519_legacy_tenants: BTreeSet::new(),
         };
 
         let subj = sha256_hex(b"doc-a");
@@ -1997,6 +2101,7 @@ mod tests {
         let empty_rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
             tenants: BTreeMap::new(),
+            ed25519_legacy_tenants: BTreeSet::new(),
         };
         let req_obj: VerifyRequest = serde_json::from_slice(&payload).unwrap();
         let v_pt =

@@ -2,8 +2,8 @@
 //! with PostgreSQL `FORCE ROW LEVEL SECURITY` (`SET LOCAL app.tenant_id`) persistence.
 
 use arkhe_platform::{
-    default_plan_catalog, is_valid_plan_tier, StripeCheckoutConfig, TenantBillingAccount,
-    BILLING_ACCOUNT_SCHEMA,
+    default_plan_catalog, is_valid_plan_tier, LedgerMeterEvent, MeterOutcome, SettledInvoice,
+    StripeCheckoutConfig, StripeUsagePayload, TenantBillingAccount, BILLING_ACCOUNT_SCHEMA,
 };
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -46,6 +46,95 @@ INSERT INTO stripe_webhook_events (stripe_event_id, tenant_id, event_type, paylo
 VALUES ($1, $2, $3, $4) \
 ON CONFLICT (stripe_event_id) DO NOTHING \
 RETURNING stripe_event_id";
+
+pub const SQL_UPSERT_BILLING_ACCOUNT_STRICT: &str = "\
+INSERT INTO tenant_billing_accounts \
+  (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, updated_at) \
+VALUES ($1, $2, $3, $4, $5, $6) \
+ON CONFLICT (tenant_id) DO UPDATE SET \
+  stripe_subscription_id = COALESCE(EXCLUDED.stripe_subscription_id, tenant_billing_accounts.stripe_subscription_id), \
+  plan_tier = EXCLUDED.plan_tier, \
+  status = EXCLUDED.status, \
+  updated_at = EXCLUDED.updated_at \
+WHERE tenant_billing_accounts.stripe_customer_id = EXCLUDED.stripe_customer_id";
+
+pub const SQL_UPSERT_STRIPE_INVOICE: &str = "\
+INSERT INTO stripe_invoices ( \
+  stripe_invoice_id, tenant_id, stripe_customer_id, stripe_payment_intent_id, \
+  status, collects_payment, currency, total_minor, settled_at, updated_at \
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp()) \
+ON CONFLICT (stripe_invoice_id) DO UPDATE SET \
+  stripe_payment_intent_id = COALESCE(EXCLUDED.stripe_payment_intent_id, stripe_invoices.stripe_payment_intent_id), \
+  status = EXCLUDED.status, \
+  total_minor = EXCLUDED.total_minor, \
+  settled_at = COALESCE(EXCLUDED.settled_at, stripe_invoices.settled_at), \
+  updated_at = clock_timestamp()";
+
+pub const SQL_INSERT_METER_EVENT: &str = "\
+INSERT INTO billing_meter_events \
+  (tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at) \
+VALUES ($1, $2, $3, $4, $5, $6, $7) \
+ON CONFLICT (tenant_id, idempotency_key) DO NOTHING \
+RETURNING id";
+
+pub const SQL_SELECT_METER_EVENT_BY_KEY: &str = "\
+SELECT seat, receipt_id \
+FROM billing_meter_events \
+WHERE tenant_id = $1 AND idempotency_key = $2";
+
+pub const SQL_DISCOVER_UNSENT_METER_TENANTS: &str = "\
+SELECT tenant_id, stripe_customer_id \
+FROM arkhe_discover_unsent_meter_tenants($1)";
+
+pub const SQL_SELECT_UNSENT_METER_EVENTS: &str = "\
+SELECT tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at, stripe_usage_record_id \
+FROM billing_meter_events \
+WHERE tenant_id = $1 AND stripe_usage_record_id IS NULL \
+ORDER BY id ASC \
+LIMIT $2";
+
+pub const SQL_MARK_METER_EVENT_SYNCED: &str = "\
+UPDATE billing_meter_events \
+SET stripe_usage_record_id = $1 \
+WHERE tenant_id = $2 AND idempotency_key = $3 AND stripe_usage_record_id IS NULL";
+
+/// Error returned by Stripe API calls, distinguishing retryable transient failures
+/// (429 rate-limit, 5xx server error, transport timeout) from permanent 4xx errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StripeApiError {
+    pub message: String,
+    pub status_code: Option<u16>,
+    pub retryable: bool,
+}
+
+impl StripeApiError {
+    pub fn transient(status_code: Option<u16>, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            status_code,
+            retryable: true,
+        }
+    }
+
+    pub fn permanent(status_code: Option<u16>, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            status_code,
+            retryable: false,
+        }
+    }
+}
+
+impl std::fmt::Display for StripeApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status_code {
+            Some(code) => write!(f, "stripe api error ({code}): {}", self.message),
+            None => write!(f, "stripe api error: {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for StripeApiError {}
 
 /// Created Stripe Customer reference.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,6 +186,11 @@ pub trait StripeApiClient: Send + Sync {
         customer_id: &'a str,
         return_url: &'a str,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripePortalSession>> + Send + 'a>>;
+
+    fn send_meter_event<'a>(
+        &'a self,
+        payload: &'a StripeUsagePayload,
+    ) -> Pin<Box<dyn Future<Output = Result<String, StripeApiError>> + Send + 'a>>;
 }
 
 /// Live Stripe REST API client over HTTPS (rustls). Never logs secret keys or card data.
@@ -243,6 +337,55 @@ impl StripeApiClient for HttpStripeClient {
             })
         })
     }
+
+    fn send_meter_event<'a>(
+        &'a self,
+        payload: &'a StripeUsagePayload,
+    ) -> Pin<Box<dyn Future<Output = Result<String, StripeApiError>> + Send + 'a>> {
+        Box::pin(async move {
+            let url = format!("{}/v1/billing/meter_events", self.api_base_url);
+            let form = [
+                ("event_name", payload.event_name.as_str()),
+                ("identifier", payload.identifier.as_str()),
+                ("timestamp", &payload.timestamp.to_string()),
+                (
+                    "payload[stripe_customer_id]",
+                    payload.payload.stripe_customer_id.as_str(),
+                ),
+                ("payload[value]", payload.payload.value.as_str()),
+            ];
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.secret_key)
+                .header("Idempotency-Key", &payload.identifier)
+                .form(&form)
+                .send()
+                .await
+                .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
+            let status = resp.status().as_u16();
+            let text = resp
+                .text()
+                .await
+                .map_err(|err| StripeApiError::transient(Some(status), err.to_string()))?;
+            if (200..300).contains(&status) {
+                let json: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
+                    StripeApiError::permanent(Some(status), format!("invalid json: {err}"))
+                })?;
+                let record_id = json
+                    .get("identifier")
+                    .or_else(|| json.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&payload.identifier)
+                    .to_string();
+                Ok(record_id)
+            } else if status == 429 || status >= 500 {
+                Err(StripeApiError::transient(Some(status), text))
+            } else {
+                Err(StripeApiError::permanent(Some(status), text))
+            }
+        })
+    }
 }
 
 /// Read a tenant's billing account from PostgreSQL under `SET LOCAL app.tenant_id`.
@@ -340,6 +483,207 @@ pub async fn pg_record_webhook_and_account(
     }
     tx.commit().await?;
     Ok(true)
+}
+
+#[derive(Debug)]
+pub enum PersistWebhookError {
+    Conflict(String),
+    Database(sqlx::Error),
+}
+
+/// Atomically persist a verified Stripe webhook audit record (`stripe_webhook_events`)
+/// along with any updated `tenant_billing_accounts` and/or `stripe_invoices` rows inside
+/// a single PostgreSQL transaction scoped by `SET LOCAL app.tenant_id`.
+///
+/// Returns `Ok(true)` if newly inserted, or `Ok(false)` on duplicate replay.
+pub async fn pg_record_webhook_atomically(
+    pool: &PgPool,
+    stripe_event_id: &str,
+    tenant_id: &str,
+    event_type: &str,
+    payload_sha256: &str,
+    account: Option<&TenantBillingAccount>,
+    invoice: Option<&SettledInvoice>,
+) -> Result<bool, PersistWebhookError> {
+    let mut tx = pool.begin().await.map_err(PersistWebhookError::Database)?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PersistWebhookError::Database)?;
+    let inserted = sqlx::query(SQL_INSERT_WEBHOOK_EVENT)
+        .bind(stripe_event_id)
+        .bind(tenant_id)
+        .bind(event_type)
+        .bind(payload_sha256)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistWebhookError::Database)?;
+    if inserted.is_none() {
+        tx.commit().await.map_err(PersistWebhookError::Database)?;
+        return Ok(false);
+    }
+
+    if let Some(acc) = account {
+        let res = sqlx::query(SQL_UPSERT_BILLING_ACCOUNT_STRICT)
+            .bind(&acc.tenant_id)
+            .bind(&acc.stripe_customer_id)
+            .bind(&acc.stripe_subscription_id)
+            .bind(&acc.plan_tier)
+            .bind(&acc.status)
+            .bind(acc.updated_at)
+            .execute(&mut *tx)
+            .await;
+        match res {
+            Ok(done) if done.rows_affected() == 0 => {
+                return Err(PersistWebhookError::Conflict(format!(
+                    "conflicting stripe_customer_id for tenant '{}' in tenant_billing_accounts",
+                    acc.tenant_id
+                )));
+            }
+            Ok(_) => {}
+            Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+                return Err(PersistWebhookError::Conflict(format!(
+                    "stripe_customer_id '{}' is already bound to another tenant",
+                    acc.stripe_customer_id
+                )));
+            }
+            Err(err) => return Err(PersistWebhookError::Database(err)),
+        }
+    }
+
+    if let Some(inv) = invoice {
+        sqlx::query(SQL_UPSERT_STRIPE_INVOICE)
+            .bind(&inv.stripe_invoice_id)
+            .bind(&inv.tenant_id)
+            .bind(&inv.stripe_customer_id)
+            .bind(&inv.stripe_payment_intent_id)
+            .bind(&inv.status)
+            .bind(inv.collects_payment)
+            .bind(&inv.currency)
+            .bind(inv.total_minor)
+            .bind(inv.settled_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(PersistWebhookError::Database)?;
+    }
+
+    tx.commit().await.map_err(PersistWebhookError::Database)?;
+    Ok(true)
+}
+
+/// Persist one verification meter event into `billing_meter_events` under `SET LOCAL app.tenant_id`.
+/// Enforces idempotency per `(tenant_id, idempotency_key)` and rejects conflicting receipt/seat reuse.
+pub async fn pg_record_meter_event(
+    pool: &PgPool,
+    event: &LedgerMeterEvent,
+) -> anyhow::Result<MeterOutcome> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(&event.tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let inserted = sqlx::query(SQL_INSERT_METER_EVENT)
+        .bind(&event.tenant_id)
+        .bind(&event.seat)
+        .bind(&event.idempotency_key)
+        .bind(&event.receipt_id)
+        .bind(&event.overall)
+        .bind(i64::try_from(event.units).unwrap_or(1))
+        .bind(event.recorded_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if inserted.is_some() {
+        tx.commit().await?;
+        return Ok(MeterOutcome::Appended);
+    }
+    let existing = sqlx::query(SQL_SELECT_METER_EVENT_BY_KEY)
+        .bind(&event.tenant_id)
+        .bind(&event.idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    if let Some(row) = existing {
+        let existing_seat: String = row.get("seat");
+        let existing_receipt_id: String = row.get("receipt_id");
+        if existing_seat != event.seat || existing_receipt_id != event.receipt_id {
+            anyhow::bail!("idempotency key already recorded for another receipt");
+        }
+    }
+    Ok(MeterOutcome::Replay)
+}
+
+/// Discover `(tenant_id, stripe_customer_id)` pairs that have unsent `billing_meter_events` rows
+/// using the controlled `arkhe_discover_unsent_meter_tenants` SQL function.
+pub async fn pg_discover_unsent_meter_tenants(
+    pool: &PgPool,
+    limit: i32,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let rows = sqlx::query(SQL_DISCOVER_UNSENT_METER_TENANTS)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get("tenant_id"), r.get("stripe_customer_id")))
+        .collect())
+}
+
+/// Fetch unsent `billing_meter_events` rows for a single tenant under `SET LOCAL app.tenant_id`.
+pub async fn pg_fetch_unsent_meter_events_for_tenant(
+    pool: &PgPool,
+    tenant_id: &str,
+    limit: i64,
+) -> Result<Vec<LedgerMeterEvent>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query(SQL_SELECT_UNSENT_METER_EVENTS)
+        .bind(tenant_id)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let units_i64: i64 = r.get("units");
+            LedgerMeterEvent {
+                tenant_id: r.get("tenant_id"),
+                seat: r.get("seat"),
+                idempotency_key: r.get("idempotency_key"),
+                receipt_id: r.get("receipt_id"),
+                overall: r.get("overall"),
+                units: u64::try_from(units_i64).unwrap_or(1),
+                recorded_at: r.get::<DateTime<Utc>, _>("recorded_at"),
+                stripe_usage_record_id: r.get("stripe_usage_record_id"),
+            }
+        })
+        .collect())
+}
+
+/// Mark a flushed `billing_meter_events` row with `stripe_usage_record_id` under `SET LOCAL app.tenant_id`.
+pub async fn pg_mark_meter_event_synced(
+    pool: &PgPool,
+    tenant_id: &str,
+    idempotency_key: &str,
+    stripe_usage_record_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let res = sqlx::query(SQL_MARK_METER_EVENT_SYNCED)
+        .bind(stripe_usage_record_id)
+        .bind(tenant_id)
+        .bind(idempotency_key)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected() > 0)
 }
 
 /// Require an authenticated caller via `crate::authenticate_request` and derive `tenant_id`
