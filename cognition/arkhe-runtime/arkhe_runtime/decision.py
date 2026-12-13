@@ -6,10 +6,10 @@ in the hierarchical planner.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 import json
 import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -56,29 +56,35 @@ class CausalDecisionEngine:
         config: Mapping[str, Any] | None = None,
         *,
         config_path: str | Path | None = None,
+        calibration: SaturationCalibration | None = None,
     ):
         self.purge_policies = ("SUAVE", "MODERADA", "AGRESSIVA")
+        base = calibration if calibration is not None else SaturationCalibration()
         resolved = self._load_config(config=config, config_path=config_path)
-        self.cpu_weight = float(resolved.get("cpu_weight", DEFAULT_SATURATION_WEIGHTS["cpu_weight"]))
-        self.latency_weight = float(
-            resolved.get("latency_weight", DEFAULT_SATURATION_WEIGHTS["latency_weight"])
-        )
-        self.bias = float(resolved.get("bias", DEFAULT_SATURATION_WEIGHTS["bias"]))
+        self.cpu_weight = float(resolved.get("cpu_weight", base.cpu_weight))
+        self.latency_weight = float(resolved.get("latency_weight", base.latency_weight))
+        self.bias = float(resolved.get("bias", base.bias))
+        self.temperature = float(resolved.get("temperature", base.temperature))
+        if self.temperature <= 0.0 or not np.isfinite(self.temperature):
+            raise ValueError("temperature must be finite and strictly positive")
+        for name in ("cpu_weight", "latency_weight", "bias"):
+            if not np.isfinite(getattr(self, name)):
+                raise ValueError(f"{name} must be finite")
 
         raw_utilities = resolved.get("utilities", {})
         self.utility_table = {
             "saturated": {
                 k: float(raw_utilities.get("saturated", {}).get(k, v))
-                for k, v in DEFAULT_UTILITY_TABLE["saturated"].items()
+                for k, v in base.utility_saturated.items()
             },
             "stable": {
                 k: float(raw_utilities.get("stable", {}).get(k, v))
-                for k, v in DEFAULT_UTILITY_TABLE["stable"].items()
+                for k, v in base.utility_stable.items()
             },
         }
 
     @classmethod
-    def from_config(cls, path: str | Path) -> "CausalDecisionEngine":
+    def from_config(cls, path: str | Path) -> CausalDecisionEngine:
         return cls(config_path=path)
 
     @staticmethod
@@ -108,20 +114,47 @@ class CausalDecisionEngine:
 
     def calibrate(
         self,
-        samples: Sequence[Mapping[str, Any]],
+        samples: Sequence[Mapping[str, Any] | tuple[float, float, float | bool | int]],
         *,
         lr: float = 0.05,
         epochs: int = 300,
     ) -> dict[str, float]:
         """Calibrate logistic saturation weights from labeled telemetry samples.
 
-        Each sample provides `cpu_usage`, `network_latency`, and `saturated` (bool/0/1).
+        Each sample may be a mapping providing `cpu_usage`, `network_latency`,
+        and `saturated` (bool/0/1), or a 3-tuple `(cpu_usage, network_latency, label)`.
         """
-        if not samples:
+        rows = list(samples)
+        if not rows:
             raise ValueError("calibration requires at least one telemetry sample")
-        cpu = np.array([float(item["cpu_usage"]) for item in samples], dtype=float)
-        latency = np.array([float(item["network_latency"]) for item in samples], dtype=float)
-        targets = np.array([1.0 if item["saturated"] else 0.0 for item in samples], dtype=float)
+        cpus: list[float] = []
+        latencies: list[float] = []
+        target_vals: list[float] = []
+        for item in rows:
+            if isinstance(item, Mapping):
+                cpus.append(float(item["cpu_usage"]))
+                latencies.append(float(item["network_latency"]))
+                raw_label = item["saturated"]
+                if isinstance(raw_label, bool):
+                    target_vals.append(1.0 if raw_label else 0.0)
+                else:
+                    target_vals.append(float(np.clip(float(raw_label), 0.0, 1.0)))
+            elif isinstance(item, (tuple, list)) and len(item) == 3:
+                c, lat, label = item
+                cpus.append(float(c))
+                latencies.append(float(lat))
+                if isinstance(label, bool):
+                    target_vals.append(1.0 if label else 0.0)
+                else:
+                    target_vals.append(float(np.clip(float(label), 0.0, 1.0)))
+            else:
+                raise ValueError(
+                    "each calibration sample must be a mapping or a 3-tuple (cpu, latency, label)"
+                )
+
+        cpu = np.array(cpus, dtype=float)
+        latency = np.array(latencies, dtype=float)
+        targets = np.array(target_vals, dtype=float)
 
         # Normalize features during gradient descent for numerical stability.
         cpu_scaled = cpu / 100.0
@@ -130,7 +163,7 @@ class CausalDecisionEngine:
         w_lat = self.latency_weight * 500.0
         b = self.bias
 
-        n = float(len(samples))
+        n = float(len(rows))
         for _ in range(max(1, int(epochs))):
             logits = np.clip(w_cpu * cpu_scaled + w_lat * latency_scaled + b, -40.0, 40.0)
             preds = 1.0 / (1.0 + np.exp(-logits))
@@ -145,15 +178,14 @@ class CausalDecisionEngine:
         return self.weights
 
     def estimate_probabilities(self, cpu_load: float, network_latency: float) -> dict:
-        logit = float(
-            np.clip(
-                self.cpu_weight * float(cpu_load)
-                + self.latency_weight * float(network_latency)
-                + self.bias,
-                -40.0,
-                40.0,
-            )
-        )
+        if self.temperature <= 0.0 or not np.isfinite(self.temperature):
+            raise ValueError("temperature must be finite and strictly positive")
+        raw_logit = (
+            self.cpu_weight * float(cpu_load)
+            + self.latency_weight * float(network_latency)
+            + self.bias
+        ) / self.temperature
+        logit = float(np.clip(raw_logit, -40.0, 40.0))
         prob_saturation = float(1.0 / (1.0 + np.exp(-logit)))
         return {"Saturação": prob_saturation, "Estabilidade": 1.0 - prob_saturation}
 
@@ -167,8 +199,8 @@ class CausalDecisionEngine:
         p_est = probs["Estabilidade"]
         meu = {}
         for policy in self.purge_policies:
-            meu[policy] = p_sat * self.calculate_utility(policy, True) + p_est * self.calculate_utility(
-                policy, False
-            )
+            meu[policy] = p_sat * self.calculate_utility(
+                policy, True
+            ) + p_est * self.calculate_utility(policy, False)
         best = max(meu, key=meu.get)
         return meu, best, probs

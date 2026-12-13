@@ -1,4 +1,4 @@
-import { ArkheLoadingSkeleton } from '@arkhe/design-system';
+import { ArkheLoadingSkeleton } from '@arkhe/ui';
 
 export default function GovtechLoading() {
   return (

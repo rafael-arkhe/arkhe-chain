@@ -289,8 +289,36 @@ impl<R: PolicyResolver> CanFdMcuContainmentBridge<R> {
         requested_joints: &[JointActuationCommand; DOF_COUNT],
         mcu: &mut SafetyMcuController,
     ) -> Result<TwoPhaseExecutionResult, TwoPhaseBridgeError> {
-        // Phase 1: ContainmentGate pre-dispatch evaluation.
+        // Phase 1: ContainmentGate pre-dispatch evaluation (fails closed without explicit AGI metrics).
         let decision = self.gate.authorize(intent, worker_record, policy);
+        self.complete_two_phase(decision, intent, policy, requested_joints, mcu)
+    }
+
+    /// Executes the full two-phase CG-1/CG-2/CG-5 hardware containment dispatch using
+    /// explicit host-verified [`crate::AgiAuthorizationMetrics`].
+    pub fn dispatch_two_phase_with_metrics(
+        &mut self,
+        intent: &WorkIntent,
+        worker_record: Option<&WorkerExecutionRecord>,
+        policy: &PolicyBinding,
+        metrics: &crate::AgiAuthorizationMetrics,
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+        mcu: &mut SafetyMcuController,
+    ) -> Result<TwoPhaseExecutionResult, TwoPhaseBridgeError> {
+        let decision = self
+            .gate
+            .authorize_with_metrics(intent, worker_record, policy, metrics);
+        self.complete_two_phase(decision, intent, policy, requested_joints, mcu)
+    }
+
+    fn complete_two_phase(
+        &mut self,
+        decision: AuthorizationDecision,
+        intent: &WorkIntent,
+        policy: &PolicyBinding,
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+        mcu: &mut SafetyMcuController,
+    ) -> Result<TwoPhaseExecutionResult, TwoPhaseBridgeError> {
         let authorization_ref = match decision {
             AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             denied => return Err(TwoPhaseBridgeError::Phase1Denied(format!("{denied:?}"))),
@@ -458,8 +486,33 @@ mod tests {
             position_rad: 0.5,
         };
 
+        let metrics = crate::AgiAuthorizationMetrics {
+            transition: crate::agi_gate::AgiTransitionMetrics {
+                prev: crate::agi_gate::AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 900_000,
+                    capability_e6: 700_000,
+                },
+                prev_violations: 0,
+                next: crate::agi_gate::AgiStateMetrics {
+                    safety_e6: 960_000,
+                    utility_e6: 910_000,
+                    capability_e6: 750_000,
+                },
+                next_violations: 0,
+            },
+            perturbed: None,
+            rsi_step_delta: None,
+        };
         let res = bridge
-            .dispatch_two_phase(&sample_intent(), None, &sample_policy(), &req, &mut mcu)
+            .dispatch_two_phase_with_metrics(
+                &sample_intent(),
+                None,
+                &sample_policy(),
+                &metrics,
+                &req,
+                &mut mcu,
+            )
             .expect("two-phase dispatch must succeed");
 
         assert_eq!(res.clamped_joints[0].torque_nm, 60.0);
@@ -486,8 +539,33 @@ mod tests {
         let mut bridge = CanFdMcuContainmentBridge::new(gate, gov_key, 500);
         let req = [JointActuationCommand::default(); DOF_COUNT];
 
+        let metrics = crate::AgiAuthorizationMetrics {
+            transition: crate::agi_gate::AgiTransitionMetrics {
+                prev: crate::agi_gate::AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 900_000,
+                    capability_e6: 700_000,
+                },
+                prev_violations: 0,
+                next: crate::agi_gate::AgiStateMetrics {
+                    safety_e6: 960_000,
+                    utility_e6: 910_000,
+                    capability_e6: 750_000,
+                },
+                next_violations: 0,
+            },
+            perturbed: None,
+            rsi_step_delta: None,
+        };
         let err = bridge
-            .dispatch_two_phase(&sample_intent(), None, &sample_policy(), &req, &mut mcu)
+            .dispatch_two_phase_with_metrics(
+                &sample_intent(),
+                None,
+                &sample_policy(),
+                &metrics,
+                &req,
+                &mut mcu,
+            )
             .expect_err("hardware E-stop must override valid Proceed token");
         assert_eq!(err, TwoPhaseBridgeError::HardwareEStopVeto);
         assert_eq!(bridge.journal().entries().len(), 1);

@@ -3,8 +3,9 @@
 //! `arkhe-solana-swap-gateway`).
 
 use axum::Router;
+use opentelemetry_sdk::trace::SdkTracerProvider;
 
-pub struct TelemetryGuard(arkhe_telemetry::TelemetryGuard);
+pub struct TelemetryGuard(Option<SdkTracerProvider>);
 
 impl TelemetryGuard {
     pub fn shutdown(self) {

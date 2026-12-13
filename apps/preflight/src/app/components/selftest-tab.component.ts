@@ -37,7 +37,7 @@ import {GoldenVectorResult} from '../models/arkhe.types';
             <div class="text-[11px] text-slate-400 mt-2 truncate">
               Obtido: {{ gv.actual || gv.detail }}
             </div>
-            <div class="text-[10px] text-slate-500 mt-1 flex items-center justify-between">
+            <div class="text-[10px] text-[color:var(--arkhe-dark-text-muted)] mt-1 flex items-center justify-between">
               <span>{{ gv.detail }}</span>
               <span class="text-emerald-400">Determinístico</span>
             </div>

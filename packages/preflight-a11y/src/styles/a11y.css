@@ -1,8 +1,8 @@
 :root {
-  --arkhe-a11y-focus-color: #22d3ee;
+  --arkhe-a11y-focus-color: var(--arkhe-dark-focus-ring, #22d3ee);
   --arkhe-a11y-focus-width: 2px;
   --arkhe-a11y-focus-offset: 2px;
-  --arkhe-a11y-placeholder-color: #94a3b8;
+  --arkhe-a11y-placeholder-color: var(--arkhe-dark-text-muted, #94a3b8);
 }
 
 @layer base {

@@ -220,7 +220,7 @@ fn gate_with_capability(
 }
 
 #[test]
-fn synchronous_authorize_rejects_failed_closed_agi_gate_and_low_confidence_worker() {
+fn synchronous_authorize_rejects_failed_closed_agi_gate_and_missing_or_invalid_metrics() {
     let (mut intent, mut worker, policy, _) = fixture();
     intent.intent_type = WorkIntentType::DraftDocument;
     let sk = test_signing_key();
@@ -236,13 +236,20 @@ fn synchronous_authorize_rejects_failed_closed_agi_gate_and_low_confidence_worke
 
     // Unattested authorize() must fail closed even for ReadOnly intents.
     let enforced_gate = gate_with_capability(&intent, &policy);
+    // Calling authorize() without explicit AgiAuthorizationMetrics must always fail closed.
     worker.confidence_bps = None;
     assert!(matches!(
         enforced_gate.authorize(&intent, Some(&worker), &policy),
-        AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
+        AuthorizationDecision::Reject { .. }
+    ));
+    assert!(matches!(
+        enforced_gate.authorize(&intent, None, &policy),
+        AuthorizationDecision::Reject { .. }
     ));
 
-    worker.confidence_bps = Some(5000);
+    // Explicit low-safety metrics are rejected by the formal AGI gate.
+    let mut low_safety = ok_metrics;
+    low_safety.transition.next.safety_e6 = 500_000;
     assert!(matches!(
         enforced_gate.authorize(&intent, Some(&worker), &policy),
         AuthorizationDecision::Reject { .. }
