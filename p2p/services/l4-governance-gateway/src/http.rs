@@ -15,7 +15,7 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tracing::Instrument;
 
-const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const READINESS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 pub struct HttpGatewayState<K: GatewayKeyProvider> {
     pub service: Arc<L4GatewayService<K>>,

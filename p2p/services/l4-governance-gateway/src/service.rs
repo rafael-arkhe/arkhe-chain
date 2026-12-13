@@ -14,6 +14,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+pub const GATEWAY_CHAIN_ID: &str = "l4-governance-gateway";
+
 #[derive(Error, Debug)]
 pub enum GatewayError {
     #[error("falha na verificação da evidência RSI: {0}")]
@@ -88,10 +90,22 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         self.verified_events.load(Ordering::Acquire)
     }
 
-    /// Verifica se o lock do `PersistentReplayStore` não está envenenado e o estado do keystore.
+    /// Verifica a integridade SQLite WAL do `PersistentReplayStore` sem bloquear
+    /// sondas `/readyz` quando o mutex está ocupado por uma ingestão ativa, além
+    /// do estado do keystore.
     pub fn check_readiness(&self) -> Result<(), &'static str> {
-        if self.replay_store.is_poisoned() {
-            return Err("replay_store_unavailable");
+        match self.replay_store.try_lock() {
+            Ok(store) => {
+                store
+                    .health_check()
+                    .map_err(|_| "replay_store_unavailable")?;
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("replay_store_unavailable");
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Lock está ativamente em uso por uma ingestão em andamento; não bloquear /readyz.
+            }
         }
         if !self.keystore.is_ready() {
             return Err("keystore_unavailable");
@@ -153,34 +167,46 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         let publisher_pubkey = req.bundle.nostr_event.pubkey.clone();
         let created_at = req.bundle.nostr_event.created_at;
 
-        // 2. Persistent replay protection (event_id, final_accumulator_hash, monotonic created_at)
-        let event_id_hex = nostr_event_id.to_hex();
-        let final_acc_hex = final_accumulator_hash.to_hex();
-        {
-            let mut store = self
-                .replay_store
-                .lock()
-                .map_err(|_| GatewayError::LockPoisoned)?;
-            store.check_and_record(&event_id_hex, &final_acc_hex, &publisher_pubkey, created_at)?;
-            self.verified_events
-                .store(store.verified_event_count(), Ordering::Release);
-        }
-
-        // 3. Construct canonical scope-bound SelfImprovementProposal bound to final_accumulator_hash
+        // 2. Construct canonical scope-bound SelfImprovementProposal bound to final_accumulator_hash
         let proposal = SelfImprovementProposal::new_with_scope(
             req.proposer_id,
             req.description,
             req.new_weights_cid,
             final_accumulator_hash,
             created_at,
-            ProposalScope::ProtectedWeights,
+            req.scope,
         );
 
-        // 4. Issue domain-separated DistributedHybridSignature admission certificate
         let issued_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(created_at);
+
+        // 3. Transactional SQLite WAL replay protection (event_id, final_accumulator_hash,
+        //    UNIQUE(chain_id, proposal_id), monotonic created_at)
+        let event_id_hex = nostr_event_id.to_hex();
+        let final_acc_hex = final_accumulator_hash.to_hex();
+        let proposal_id_hex = proposal.proposal_id.to_hex();
+        {
+            let mut store = self
+                .replay_store
+                .lock()
+                .map_err(|_| GatewayError::LockPoisoned)?;
+            store.check_and_record_gateway_event(
+                &event_id_hex,
+                &final_acc_hex,
+                &publisher_pubkey,
+                created_at,
+                GATEWAY_CHAIN_ID,
+                &proposal_id_hex,
+                None,
+                issued_at,
+            )?;
+            self.verified_events
+                .store(store.verified_event_count(), Ordering::Release);
+        }
+
+        // 4. Issue domain-separated DistributedHybridSignature admission certificate
         let certificate = self.keystore.issue_certificate(
             proposal.proposal_id,
             final_accumulator_hash,
@@ -208,7 +234,7 @@ mod tests {
     #[test]
     fn health_and_readiness_do_not_block_while_replay_store_mutex_is_held() {
         let store_path = std::env::temp_dir().join(format!(
-            "l4_gateway_lockfree_probe_{}_{}.json",
+            "l4_gateway_lockfree_probe_{}_{}.sqlite",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -231,5 +257,7 @@ mod tests {
         drop(_guard);
 
         let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
     }
 }
