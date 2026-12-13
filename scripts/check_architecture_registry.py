@@ -39,6 +39,14 @@ ARCH_SECTION_END_MARKER = "\n---\n\n## 5."
 EXPECTED_INVARIANT_IDS = [f"INV-ARKHE-{idx:02d}" for idx in range(1, 19)]
 CANONICAL_REGISTRY_REPO = "rafael-arkhe/arkhe-chain"
 QUADRATIC_AGI_REPO = "rafael-arkhe/quadratic-agi"
+CANONICAL_ENUM_DECL_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+(ArkheInvariant|VerificationOutcome)\b"
+)
+# Wire-format lowercase serde DTO in p2p/services/governance-sidecar inside arkhe-chain
+# (not an external crate; preserved for Python agi_core IPC compatibility).
+LEGACY_WIRE_VERIFICATION_OUTCOME_PATHS = {
+    ("rafael-arkhe/arkhe-chain", "p2p/services/governance-sidecar"),
+}
 
 
 def detect_repo_name(repo_root: Path) -> str:
@@ -577,6 +585,69 @@ def validate_repository(
             parsed_manifests=parsed_manifests,
         )
     )
+
+    # 7. Validar ausência de declarações duplicadas de enums constitucionais canônicos.
+    errors.extend(
+        validate_canonical_invariant_enums(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
+    )
+
+    return errors
+
+
+def validate_canonical_invariant_enums(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Falha fechado se qualquer crate não canônico declarar `enum ArkheInvariant` ou `enum VerificationOutcome`."""
+    errors: list[str] = []
+    arkhe_core_spec = registry.get("reserved_crates", {}).get("arkhe-core", {})
+    canonical_repo = arkhe_core_spec.get("owner_repo", "rafael-arkhe/arkhe-chain")
+    canonical_path = arkhe_core_spec.get("canonical_path", "kernel/arkhe-core")
+    skip_top = skip_top_dirs or set()
+
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        is_root = Path(dirpath) == repo_root
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in IGNORED_DIRS and not (is_root and d in skip_top)
+        )
+        for filename in sorted(filenames):
+            if not filename.endswith(".rs"):
+                continue
+            file_path = Path(dirpath) / filename
+            rel_file = file_path.relative_to(repo_root).as_posix()
+            # Resolve enclosing crate directory (nearest parent with Cargo.toml).
+            crate_dir = file_path.parent
+            while crate_dir != repo_root and not (crate_dir / "Cargo.toml").is_file():
+                crate_dir = crate_dir.parent
+            rel_crate_dir = crate_dir.relative_to(repo_root).as_posix()
+
+            is_canonical_crate = (
+                repo_name == canonical_repo and rel_crate_dir == canonical_path
+            )
+            if is_canonical_crate:
+                continue
+
+            try:
+                lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except Exception:
+                continue
+            for lineno, line in enumerate(lines, start=1):
+                match = CANONICAL_ENUM_DECL_RE.match(line)
+                if not match:
+                    continue
+                enum_name = match.group(1)
+                if (
+                    enum_name == "VerificationOutcome"
+                    and (repo_name, rel_crate_dir) in LEGACY_WIRE_VERIFICATION_OUTCOME_PATHS
+                ):
+                    continue
+                errors.append(
+                    f"Declaração duplicada proibida `enum {enum_name}` em crate não canônico "
+                    f"{repo_name}:{rel_file}:{lineno}; fonte canônica única: "
+                    f"{canonical_repo}:{canonical_path}"
+                )
 
     return errors
 
