@@ -22,8 +22,6 @@ pub mod error;
 pub mod eth_sig_pilot;
 pub mod federation;
 #[cfg(feature = "full")]
-pub mod federation;
-#[cfg(feature = "full")]
 pub mod gguf;
 #[cfg(feature = "full")]
 pub mod gov;
@@ -61,6 +59,8 @@ pub mod rfc3161;
 pub mod rfc9421;
 #[cfg(feature = "full")]
 pub mod solana_swap;
+#[cfg(feature = "full")]
+pub mod spdx_tee;
 #[cfg(feature = "full")]
 pub mod spdx_zk;
 #[cfg(feature = "full")]
