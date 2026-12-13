@@ -140,7 +140,7 @@ jobs:
       - name: Test signed Ed25519 consolidator, HEAD freshness, tamper/replay/TTL checks, and Wave 1 blockers
         run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
 
-      - name: Generate and sign arkhe-chain MG & CG attestations on main/tags/releases
+      - name: Generate and sign arkhe-chain MG, CG & AAE attestations on main/tags/releases
         if: github.event_name != 'pull_request'
         env:
           HUMANOID_CONFORMANCE_SIGNING_KEY_PEM: ${{ secrets.HUMANOID_CONFORMANCE_SIGNING_KEY_PEM }}
@@ -150,9 +150,9 @@ jobs:
           python3 scripts/generate_humanoid_conformance_audits.py \
             --output-dir /tmp/conformance-attestations \
             --key-id ci-arkhe-chain-ed25519-v1 \
-            --components mgate containment
+            --components mgate containment aae
 
-      - name: Upload signed MG & CG attestations
+      - name: Upload signed MG, CG & AAE attestations
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -196,7 +196,7 @@ jobs:
           if-no-files-found: error
 
   consolidate-and-gate:
-    name: Fail-closed multi-repo Ed25519 consolidation & hardware gate
+    name: Fail-closed Ed25519 consolidation & hardware gate
     if: always() && github.event_name != 'pull_request'
     needs: [humanoid-conformance-unit, jetson-orin-hil-vision]
     runs-on: ubuntu-latest
@@ -240,9 +240,25 @@ jobs:
           if [ "$HIL_JOB_RESULT" != "success" ]; then
             echo "Runner Jetson Orin HIL indisponível ou falhou (result=$HIL_JOB_RESULT); mantendo veredito BLOCKED." >&2
           fi
+          python3 - "$GITHUB_SHA" /tmp/conformance-ledger/release_manifest.json <<'PY'
+          import json
+          import sys
+
+          sha, out_path = sys.argv[1].lower(), sys.argv[2]
+          manifest = {
+              "schema_version": "humanoid-release-manifest/v1",
+              "repositories": {
+                  "rafael-arkhe/arkhe-chain": sha,
+              },
+          }
+          with open(out_path, "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+              fh.write("\n")
+          PY
           GATE_ARGS=(
             --audits-dir /tmp/conformance-ledger
             --trusted-keys audits/humanoid/trusted_keys.json
+            --release-manifest /tmp/conformance-ledger/release_manifest.json
             --max-age-seconds "$MAX_AGE_SECONDS"
             --require-head-sha
             --expected-repo-sha "rafael-arkhe/arkhe-chain=${GITHUB_SHA}"

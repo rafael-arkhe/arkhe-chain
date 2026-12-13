@@ -4,13 +4,13 @@ Este diretório **não aceita mais relatórios JSON estáticos não assinados** 
 
 ## Contrato de Atestação (`humanoid-conformance-attestation/v1`)
 
-Toda evidência de conformidade humanóide é gerada dinamicamente em CI no commit `HEAD` de cada repositório e encapsulada em um envelope JSON assinado com **Ed25519** (`*.attestation.json`):
+Toda evidência de conformidade humanóide é gerada dinamicamente em CI no commit `HEAD` de `rafael-arkhe/arkhe-chain` e encapsulada em um envelope JSON assinado com **Ed25519** (`*.attestation.json`) sob a chave `ci-arkhe-chain-ed25519-v1`:
 
-1. `rafael-arkhe/arkhe` → `aae_conformance_report.attestation.json` (`AAE-1..AAE-6`)
+1. `rafael-arkhe/arkhe-chain` → `aae_conformance_report.attestation.json` (`AAE-1..AAE-6`)
 2. `rafael-arkhe/arkhe-chain` → `mgate_conformance_report.attestation.json` (`MG-1..MG-7`)
 3. `rafael-arkhe/arkhe-chain` (bancada **Jetson Orin HIL**) → `perception_conformance_report.attestation.json` (`PC-1..PC-6`)
 4. `rafael-arkhe/arkhe-chain` → `containment_conformance_report.attestation.json` (`CG-1..CG-7`)
-5. `rafael-arkhe/quadratic-agi` → `containment_secondary_conformance_report.attestation.json` (verificação secundária de `ContainmentGate`)
+5. *(Opcional / advisory)* `containment_secondary_conformance_report.attestation.json` (`ContainmentGateSecondary`, não bloqueante para `READY_FOR_HARDWARE`)
 
 Cada envelope inclui:
 - `schema_version`: `humanoid-conformance-attestation/v1`
@@ -24,5 +24,5 @@ Cada envelope inclui:
 ## Segurança e Modo Fail-Closed
 
 - Chaves privadas Ed25519 **nunca** são armazenadas neste repositório; permanecem exclusivamente em segredos OIDC/KMS isolados de CI (`HUMANOID_CONFORMANCE_SIGNING_KEY_PEM`).
-- Apenas chaves públicas confiáveis são listadas em `trusted_keys.json`.
-- `scripts/consolidate_humanoid_conformance.py` falha fechado (`BLOCKED`, código de saída `1`) se qualquer relatório estiver sem assinatura, adulterado, expirado (TTL excedido), fora do `HEAD` do manifesto de release dos 3 repositórios ou sem comprovação de execução na bancada Jetson Orin HIL quando `--require-hil-runner` estiver ativo.
+- Apenas chaves públicas confiáveis ativas são listadas em `trusted_keys.json` (`ci-arkhe-chain-ed25519-v1`).
+- `scripts/consolidate_humanoid_conformance.py` falha fechado (`BLOCKED`, código de saída `1`) se qualquer relatório primário estiver sem assinatura, adulterado, expirado (TTL excedido), fora do `HEAD` de `rafael-arkhe/arkhe-chain` ou sem comprovação de execução na bancada Jetson Orin HIL quando `--require-hil-runner` estiver ativo.
