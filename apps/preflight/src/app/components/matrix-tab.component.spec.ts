@@ -72,7 +72,8 @@ describe('MatrixTabComponent', () => {
     expect(dialog?.textContent).toContain('arkhe_preflight_v24.py');
 
     const searchInput = el.querySelector('#matrix-search-input') as HTMLInputElement;
-    expect(searchInput.classList.contains('preflight-input-border')).toBe(true);
+    expect(searchInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(searchInput.classList.contains('arkhe-form-control')).toBe(true);
     searchInput.value = 'I5';
     searchInput.dispatchEvent(new Event('input'));
     expect(searchSpy).toHaveBeenCalledWith('I5');
@@ -84,6 +85,7 @@ describe('MatrixTabComponent', () => {
     const warnFilterBtn = allButtons.find(b => b.textContent?.includes('Avisos (0)'));
 
     expect(allFilterBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(allFilterBtn?.classList.contains('arkhe-chip-active-brand')).toBe(true);
     expect(failFilterBtn?.getAttribute('aria-pressed')).toBe('false');
     expect(passFilterBtn?.getAttribute('aria-pressed')).toBe('false');
     expect(warnFilterBtn?.getAttribute('aria-pressed')).toBe('false');
@@ -92,20 +94,21 @@ describe('MatrixTabComponent', () => {
     fixture.componentRef.setInput('matrixFilter', 'pass');
     fixture.detectChanges();
     expect(passFilterBtn?.getAttribute('aria-pressed')).toBe('true');
-    expect(passFilterBtn?.classList.contains('bg-emerald-500')).toBe(true);
-    expect(passFilterBtn?.classList.contains('text-slate-950')).toBe(true);
+    expect(passFilterBtn?.classList.contains('arkhe-chip-active-pass')).toBe(true);
 
     fixture.componentRef.setInput('matrixFilter', 'warn');
     fixture.detectChanges();
     expect(warnFilterBtn?.getAttribute('aria-pressed')).toBe('true');
-    expect(warnFilterBtn?.classList.contains('bg-amber-500')).toBe(true);
-    expect(warnFilterBtn?.classList.contains('text-slate-950')).toBe(true);
+    expect(warnFilterBtn?.classList.contains('arkhe-chip-active-warn')).toBe(true);
 
-    // Persistent status live region
-    const liveStatus = el.querySelector('[data-testid="matrix-filter-status"]');
-    expect(liveStatus?.getAttribute('role')).toBe('status');
-    expect(liveStatus?.getAttribute('aria-live')).toBe('polite');
-    expect(liveStatus?.textContent).toContain('Exibindo 1 de 1 verificações');
+    fixture.componentRef.setInput('matrixFilter', 'fail');
+    fixture.detectChanges();
+    expect(failFilterBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(failFilterBtn?.classList.contains('arkhe-chip-active-fail')).toBe(true);
+
+    const countStatus = el.querySelector('arkhe-status-region [role="status"]');
+    expect(countStatus?.getAttribute('aria-live')).toBe('polite');
+    expect(countStatus?.textContent).toContain('Exibindo 1 de 1 verificações');
 
     failFilterBtn!.click();
     expect(filterSpy).toHaveBeenCalledWith('fail');
@@ -115,8 +118,7 @@ describe('MatrixTabComponent', () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('announces filtered check count updates with 300ms debounce via LiveAnnouncer', () => {
-    vi.useFakeTimers();
+  it('announces filtered check count updates via LiveAnnouncer', () => {
     const fixture = TestBed.createComponent(MatrixTabComponent);
     fixture.componentRef.setInput('verificationReport', sampleReport);
     fixture.componentRef.setInput('filteredChecks', [sampleCheck]);
@@ -130,14 +132,10 @@ describe('MatrixTabComponent', () => {
     fixture.componentRef.setInput('releaseDate', '1 nov 2026');
     fixture.detectChanges();
 
-    fixture.componentRef.setInput('matrixSearchQuery', 'I5');
+    fixture.componentRef.setInput('filteredChecks', []);
     fixture.detectChanges();
-    vi.advanceTimersByTime(299);
-    expect(announceSpy).not.toHaveBeenCalled();
-
-    vi.advanceTimersByTime(1);
     expect(announceSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Exibindo 1 de 1 verificações'),
+      expect.stringContaining('Exibindo 0 de 1 verificações'),
       'polite'
     );
   });

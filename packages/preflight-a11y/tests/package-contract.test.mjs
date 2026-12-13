@@ -19,7 +19,7 @@ test('dist APF package manifest exports JS entrypoints and a11y.css for GitHub P
   assert.ok(distPkg.peerDependencies?.['@angular/cdk'], '@angular/cdk peerDependency required');
 });
 
-test('dist/a11y.css includes focus-visible, sr-only, focus-within, and placeholder-slate-400 rules', () => {
+test('dist/a11y.css includes focus-visible, sr-only, focus-within, placeholder, border, button, and chip contrast rules', () => {
   const cssPath = resolve(distDir, 'a11y.css');
   assert.ok(existsSync(cssPath), 'dist/a11y.css must exist');
 
@@ -29,6 +29,15 @@ test('dist/a11y.css includes focus-visible, sr-only, focus-within, and placehold
   assert.match(css, /box-shadow:\s*0 0 0 2px var\(--arkhe-a11y-focus-halo/);
   assert.match(css, /\.arkhe-focus-ring:focus-visible/);
   assert.match(css, /\.arkhe-file-upload:focus-within/);
+  assert.match(css, /\.arkhe-file-upload-dropzone/);
+  assert.match(css, /\.arkhe-form-control/);
+  assert.match(css, /--arkhe-input-border/);
+  assert.match(css, /\.arkhe-btn-primary/);
+  assert.match(css, /\.arkhe-btn-success/);
+  assert.match(css, /\.arkhe-chip-active-brand/);
+  assert.match(css, /\.arkhe-chip-active-pass/);
+  assert.match(css, /\.arkhe-chip-active-warn/);
+  assert.match(css, /\.arkhe-chip-active-fail/);
   assert.match(css, /\.sr-only/);
   assert.match(css, /\.placeholder-slate-400::placeholder/);
   assert.match(css, /#94a3b8/);
@@ -43,10 +52,19 @@ test('built FESM bundle exports all accessibility components, services, and dire
   assert.match(bundle, /ArkheFileUploadComponent/);
   assert.match(bundle, /ArkheModalDialogComponent/);
   assert.match(bundle, /ArkheFormFieldComponent/);
+  assert.match(bundle, /ArkheIconButtonComponent/);
+  assert.match(bundle, /ArkheToggleButtonDirective/);
+  assert.match(bundle, /ArkheCurrentPageDirective/);
+  assert.match(bundle, /ArkheStatusRegionComponent/);
   assert.match(bundle, /ArkheLiveAnnouncerService/);
   assert.match(bundle, /ArkheScrollRegionDirective/);
+  assert.match(bundle, /matchesArkheFileAccept/);
   assert.match(bundle, /LiveAnnouncer/);
   assert.match(bundle, /arkheScrollRegion/);
+  assert.match(bundle, /aria-pressed/);
+  assert.match(bundle, /aria-current/);
+  assert.match(bundle, /aria-invalid/);
+  assert.match(bundle, /aria-describedby/);
   assert.match(bundle, /cdkTrapFocus/);
   assert.match(bundle, /aria-modal/);
   assert.match(bundle, /role="dialog"/);

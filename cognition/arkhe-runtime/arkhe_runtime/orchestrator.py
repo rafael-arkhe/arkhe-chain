@@ -33,7 +33,7 @@ from arkhe_runtime.embodiment import (
 )
 from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
 from arkhe_runtime.ethics import EthicsModule
-from arkhe_runtime.hierarchy import HierarchicalPlanner
+from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.metacognition.gate import (
     GateDecision as L4GateDecision,
@@ -62,10 +62,6 @@ from arkhe_runtime.teleology.constraint_engine import (
 from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
 from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
 from arkhe_runtime.wormgraph_client import (
-    ActionGateClient as WormGraphActionGateClient,
-)
-from arkhe_runtime.wormgraph_client import (
-    ActionGateExecutionResult,
     AnchoredEpisode,
     WormGraphReceiptClient,
 )
@@ -74,11 +70,11 @@ from arkhe_runtime.wormgraph_client import (
 class ActionGateProtocol(Protocol):
     """Protocolo canônico de encaminhamento de ações aprovadas ao ActionGate."""
 
-    def execute_action(self, **kwargs: Any) -> ActionGateReceipt | ActionGateExecutionResult: ...
+    def execute_action(self, **kwargs: Any) -> ActionGateReceipt | Any: ...
 
 
 def _dispatch_action_gate(
-    client: ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient,
+    client: ActionGateProtocol | EvmActionGateClient,
     *,
     action: str,
     goal: str,
@@ -86,7 +82,7 @@ def _dispatch_action_gate(
     telemetry: dict[str, Any],
     step_index: int,
     causal_parents: tuple[str, ...] = (),
-) -> tuple[bool, dict[str, Any], dict[str, Any], ActionGateReceipt | ActionGateExecutionResult]:
+) -> tuple[bool, dict[str, Any], dict[str, Any], ActionGateReceipt | Any]:
     """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph."""
     sig = inspect.signature(client.execute_action)
     params = sig.parameters
@@ -214,11 +210,10 @@ class AgenticCognitiveCycle:
         rollback_manager: RollbackManager | None = None,
         agi_invariant_checker: Callable[[dict], bool] | None = None,
         checkpoint_db_path: str | Path | None = None,
-        episodic_memory: EpisodicMemoryAdapter | None = None,
+        episodic_memory: EpisodicMemoryAdapter | Any | None = None,
         wormgraph_client: WormGraphReceiptClient | None = None,
-        action_gate_client: (
-            ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient | None
-        ) = None,
+        action_gate_client: ActionGateProtocol | EvmActionGateClient | None = None,
+        htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
     ):
         self.encoder_seed = encoder_seed
@@ -226,7 +221,7 @@ class AgenticCognitiveCycle:
         self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
         self.affect = AffectiveController()
         self.driver = IntrinsicDriver()
-        self.planner = HierarchicalPlanner()
+        self.planner = HierarchicalPlanner(htn_registry=htn_registry)
         self.ethics = EthicsModule()
         self.social = TheoryOfMind()
         self.meta = MetaController()

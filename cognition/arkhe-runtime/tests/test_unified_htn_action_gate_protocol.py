@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 
 import numpy as np
 from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
@@ -23,8 +24,53 @@ from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.wormgraph_client import (
     AnchoredEpisode,
     InMemoryWormGraphClient,
-    LocalActionGateClient,
 )
+
+
+@dataclass(frozen=True)
+class _StubActionGateResult:
+    approved: bool
+    reason_code: str
+    receipt_hash: str | None
+    chat_seed: str | None
+    reply_hash: str | None
+    reply: str
+
+
+class _StubWormGraphActionGateClient:
+    """Stub local compatível com a assinatura `anchor_state` + `causal_parents`."""
+
+    def __init__(self) -> None:
+        self.history: list[dict[str, object]] = []
+
+    def execute_action(
+        self,
+        *,
+        goal: str,
+        anchor_state: str,
+        action: str,
+        telemetry: dict[str, float],
+        step_index: int,
+        causal_parents: tuple[str, ...] = (),
+    ) -> _StubActionGateResult:
+        self.history.append(
+            {
+                "goal": goal,
+                "anchor_state": anchor_state,
+                "action": action,
+                "step_index": step_index,
+                "causal_parents": causal_parents,
+            }
+        )
+        return _StubActionGateResult(
+            approved=True,
+            reason_code="APPROVED",
+            receipt_hash="0x" + hashlib.sha256(f"{action}:{step_index}".encode()).hexdigest(),
+            chat_seed="0x" + hashlib.sha256(b"seed").hexdigest(),
+            reply_hash="0x" + hashlib.sha256(b"reply").hexdigest(),
+            reply="ok",
+        )
+
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -177,8 +223,8 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
     assert r_evm["action_gate"]["approved"] is True
     assert r_evm["action_gate_receipt"]["approved"] is True
 
-    # 2. Cliente WormGraph LocalActionGateClient deve ser invocado exatamente 1 vez por passo.
-    wg_client = LocalActionGateClient()
+    # 2. Cliente compatível com assinatura WormGraph (`anchor_state`/`causal_parents`) deve ser invocado 1 vez.
+    wg_client = _StubWormGraphActionGateClient()
     cycle_wg = AgenticCognitiveCycle(
         body=SimulatedBody(),
         wormgraph_client=InMemoryWormGraphClient(),

@@ -221,7 +221,7 @@ class HTNMethod:
     """
 
     name: str
-    subtasks: tuple[str, ...]
+    subtasks: tuple[str, ...] = ()
     task: str | None = None
     goal: str | None = None
     anchor: str | None = None
@@ -730,6 +730,44 @@ class HierarchicalPlanner:
             )
 
         return float(accumulated), float(sim_sat), sim_anchor, trajectory
+
+    @staticmethod
+    def _summarize_recalled(recalled_receipts: Sequence[Any] | None) -> dict[str, dict[str, Any]]:
+        if not recalled_receipts:
+            return {}
+        typed: list[AnchoredReceipt] = []
+        fallback: dict[str, dict[str, Any]] = {}
+        for item in recalled_receipts:
+            if isinstance(item, AnchoredReceipt):
+                typed.append(item)
+            elif isinstance(item, Mapping) and item.get("action"):
+                act = str(item["action"])
+                entry = fallback.setdefault(
+                    act,
+                    {
+                        "count": 0,
+                        "last_sequence": 0,
+                        "last_outcome": None,
+                        "rewards": [],
+                        "avg_reward": 0.0,
+                        "receipt_hashes": [],
+                    },
+                )
+                entry["count"] += 1
+                seq = int(item.get("sequence", entry["count"]))
+                if seq >= entry["last_sequence"]:
+                    entry["last_sequence"] = seq
+                    entry["last_outcome"] = item.get("outcome", "APPROVED")
+                if item.get("reward") is not None:
+                    entry["rewards"].append(float(item["reward"]))
+                    entry["avg_reward"] = sum(entry["rewards"]) / len(entry["rewards"])
+                if item.get("receipt_hash"):
+                    entry["receipt_hashes"].append(str(item["receipt_hash"]))
+        if typed and not fallback:
+            return EpisodicMemoryAdapter.summarize_action_outcomes(typed)
+        merged = EpisodicMemoryAdapter.summarize_action_outcomes(typed) if typed else {}
+        merged.update(fallback)
+        return merged
 
     def plan(
         self,
