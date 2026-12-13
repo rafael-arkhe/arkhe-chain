@@ -767,7 +767,7 @@ class MetacognitiveGate:
         revoked_evaluator_pubkeys: Iterable[str] | None = None,
         evaluator_key_registry: EvaluatorKeyRegistry | None = None,
         require_evaluator_receipt: bool = True,
-        forgetting_probe: Any = None,
+        forgetting_probe: Callable[[Any, Any], float] | None = None,
         forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
         allow_unverified_forgetting_for_lab: bool = False,
         authority_client: RustAuthorityClient | None = None,
