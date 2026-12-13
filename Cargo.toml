@@ -43,6 +43,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
+  "orchestration/arkhe-attestation-daemon",
   "orchestration/arkhe-health",
   "orchestration/arkhe-telemetry",
   "orchestration/arkhe-runtime",
