@@ -12,7 +12,27 @@ use std::collections::HashSet;
 use subtle::ConstantTimeEq;
 
 /// Domain separation tag for L4 Governance Gateway RSI admission certificates.
-pub const RSI_ADMISSION_CERT_DOMAIN: &str = "ARKHE:L4_GATEWAY:RSI_ADMISSION_CERTIFICATE:v1";
+pub const RSI_ADMISSION_CERT_DOMAIN: &str = "ARKHE:L4_GATEWAY:RSI_ADMISSION_CERTIFICATE:v2";
+
+/// Escopo de impacto de governança de uma proposta de autoaperfeiçoamento,
+/// derivado e atestado pelo L4 Governance Gateway no `RsiAdmissionCertificate`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProposalScope {
+    /// Atualização rotineira não protegida de heurística ou parâmetro de runtime.
+    Standard,
+    /// Atualização de pesos protegidos do modelo exigindo canonificação por quórum humano (I-07).
+    #[default]
+    ProtectedWeights,
+    /// Emenda constitucional ou de regra de governança exigindo quórum humano (I-07).
+    ConstitutionalAmendment,
+}
+
+impl ProposalScope {
+    /// Retorna `true` quando este escopo não pode executar apenas com aprovação BFT.
+    pub const fn requires_human_quorum(self) -> bool {
+        matches!(self, Self::ProtectedWeights | Self::ConstitutionalAmendment)
+    }
+}
 
 /// Byte length of an Ed25519 public key.
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
@@ -434,7 +454,7 @@ impl TrustRootRegistry {
     }
 }
 
-#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum CryptoError {
     #[error("Assinatura PQC ML-DSA-65 inválida")]
     InvalidPqcSignature,
@@ -504,13 +524,51 @@ impl GatewayTrustPolicy {
     }
 
     /// Verifies that `certs` contain at least `required_quorum` valid certificates from distinct
-    /// pinned gateways binding the exact `(proposal_id, final_accumulator_hash, delta_bundle_digest)`.
+    /// pinned gateways binding the exact `(proposal_id, final_accumulator_hash, delta_bundle_digest, certified_scope)`
+    /// and a non-zero `manifest_digest`.
     pub fn verify_certificates(
         &self,
         certs: &[RsiAdmissionCertificate],
         expected_proposal_id: &Digest32,
         expected_final_accumulator_hash: &Digest32,
         expected_delta_bundle_digest: &Digest32,
+        expected_scope: ProposalScope,
+    ) -> Result<(), CryptoError> {
+        self.verify_certificates_inner(
+            certs,
+            expected_proposal_id,
+            expected_final_accumulator_hash,
+            Some(expected_delta_bundle_digest),
+            expected_scope,
+        )
+    }
+
+    /// Verifies that `certs` contain at least `required_quorum` valid certificates from distinct
+    /// pinned gateways binding `(proposal_id, final_accumulator_hash, certified_scope)` with
+    /// non-zero `delta_bundle_digest` and `manifest_digest`.
+    pub fn verify_proposal_certificates(
+        &self,
+        certs: &[RsiAdmissionCertificate],
+        expected_proposal_id: &Digest32,
+        expected_final_accumulator_hash: &Digest32,
+        expected_scope: ProposalScope,
+    ) -> Result<(), CryptoError> {
+        self.verify_certificates_inner(
+            certs,
+            expected_proposal_id,
+            expected_final_accumulator_hash,
+            None,
+            expected_scope,
+        )
+    }
+
+    fn verify_certificates_inner(
+        &self,
+        certs: &[RsiAdmissionCertificate],
+        expected_proposal_id: &Digest32,
+        expected_final_accumulator_hash: &Digest32,
+        expected_delta_bundle_digest: Option<&Digest32>,
+        expected_scope: ProposalScope,
     ) -> Result<(), CryptoError> {
         if self.trusted_gateways.is_empty()
             || self.required_quorum == 0
@@ -529,10 +587,22 @@ impl GatewayTrustPolicy {
                     "final_accumulator_hash",
                 ));
             }
-            if cert.delta_bundle_digest != *expected_delta_bundle_digest {
+            if let Some(expected_delta) = expected_delta_bundle_digest {
+                if cert.delta_bundle_digest != *expected_delta {
+                    return Err(CryptoError::CertificateBindingMismatch(
+                        "delta_bundle_digest",
+                    ));
+                }
+            } else if cert.delta_bundle_digest == Digest32::ZERO {
                 return Err(CryptoError::CertificateBindingMismatch(
                     "delta_bundle_digest",
                 ));
+            }
+            if cert.certified_scope != expected_scope {
+                return Err(CryptoError::CertificateBindingMismatch("certified_scope"));
+            }
+            if cert.manifest_digest == Digest32::ZERO {
+                return Err(CryptoError::CertificateBindingMismatch("manifest_digest"));
             }
 
             let Some(root) = self
@@ -564,20 +634,25 @@ struct RsiAdmissionCertSigningPayload<'a> {
     final_accumulator_hash: &'a Digest32,
     delta_bundle_digest: &'a Digest32,
     nostr_event_id: &'a Digest32,
+    certified_scope: ProposalScope,
+    manifest_digest: &'a Digest32,
     issued_at: u64,
     gateway_id: &'a str,
 }
 
 /// Domain-separated hybrid-signed admission certificate issued by the L4 Governance Gateway.
 ///
-/// Binds `proposal_id`, `final_accumulator_hash`, and `delta_bundle_digest` so P2P nodes
-/// (`hyperspace-node`, `omninode`) can verify RSI safety in constant time without Nostr or secp256k1.
+/// Binds `proposal_id`, `final_accumulator_hash`, `delta_bundle_digest`, gateway-derived
+/// `certified_scope`, and `manifest_digest` so P2P nodes (`hyperspace-node`, `arkhe-openclaw`)
+/// can verify RSI safety and scope provenance in constant time without Nostr or secp256k1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RsiAdmissionCertificate {
     pub proposal_id: Digest32,
     pub final_accumulator_hash: Digest32,
     pub delta_bundle_digest: Digest32,
     pub nostr_event_id: Digest32,
+    pub certified_scope: ProposalScope,
+    pub manifest_digest: Digest32,
     pub issued_at: u64,
     pub gateway_id: String,
     pub signature: DistributedHybridSignature,
@@ -591,6 +666,8 @@ impl RsiAdmissionCertificate {
             final_accumulator_hash: &self.final_accumulator_hash,
             delta_bundle_digest: &self.delta_bundle_digest,
             nostr_event_id: &self.nostr_event_id,
+            certified_scope: self.certified_scope,
+            manifest_digest: &self.manifest_digest,
             issued_at: self.issued_at,
             gateway_id: &self.gateway_id,
         };
@@ -606,16 +683,23 @@ impl RsiAdmissionCertificate {
         final_accumulator_hash: Digest32,
         delta_bundle_digest: Digest32,
         nostr_event_id: Digest32,
+        certified_scope: ProposalScope,
+        manifest_digest: Digest32,
         issued_at: u64,
         gateway_id: String,
         pqc_key: &MlDsa65KeyPair,
         ed_key: &SigningKey,
     ) -> Result<Self, CryptoError> {
+        if manifest_digest == Digest32::ZERO {
+            return Err(CryptoError::CertificateBindingMismatch("manifest_digest"));
+        }
         let payload = RsiAdmissionCertSigningPayload {
             proposal_id: &proposal_id,
             final_accumulator_hash: &final_accumulator_hash,
             delta_bundle_digest: &delta_bundle_digest,
             nostr_event_id: &nostr_event_id,
+            certified_scope,
+            manifest_digest: &manifest_digest,
             issued_at,
             gateway_id: &gateway_id,
         };
@@ -628,6 +712,8 @@ impl RsiAdmissionCertificate {
             final_accumulator_hash,
             delta_bundle_digest,
             nostr_event_id,
+            certified_scope,
+            manifest_digest,
             issued_at,
             gateway_id,
             signature,
@@ -943,5 +1029,119 @@ mod tests {
         let mut bad_sig = sig;
         bad_sig[0] ^= 0xFF;
         assert!(verify_ed25519_against(&pk, msg, &bad_sig, &[pk]).is_err());
+    }
+
+    #[test]
+    fn test_rsi_admission_certificate_binds_certified_scope_and_manifest_digest() {
+        let pqc_key = MlDsa65KeyPair::generate();
+        let ed_key = SigningKey::from_bytes(&[0x44u8; 32]);
+        let root = GatewayTrustRoot {
+            gateway_id: "gw-test-1".to_string(),
+            pqc_pubkey: pqc_key.public.clone(),
+            ed25519_pubkey: ed_key.verifying_key().to_bytes(),
+        };
+        let policy = GatewayTrustPolicy::single(root);
+
+        let proposal_id = arkhe_core::hash_blake3(b"proposal-1");
+        let acc_hash = arkhe_core::hash_blake3(b"acc-1");
+        let delta_digest = arkhe_core::hash_blake3(b"delta-1");
+        let nostr_id = arkhe_core::hash_blake3(b"nostr-1");
+        let manifest_digest = arkhe_core::hash_blake3(b"manifest-1");
+
+        // Manifesto com digest nulo deve falhar fechado na emissão.
+        assert_eq!(
+            RsiAdmissionCertificate::issue(
+                proposal_id,
+                acc_hash,
+                delta_digest,
+                nostr_id,
+                ProposalScope::ProtectedWeights,
+                Digest32::ZERO,
+                1_770_000_000,
+                "gw-test-1".to_string(),
+                &pqc_key,
+                &ed_key,
+            )
+            .unwrap_err(),
+            CryptoError::CertificateBindingMismatch("manifest_digest")
+        );
+
+        let cert = RsiAdmissionCertificate::issue(
+            proposal_id,
+            acc_hash,
+            delta_digest,
+            nostr_id,
+            ProposalScope::ProtectedWeights,
+            manifest_digest,
+            1_770_000_000,
+            "gw-test-1".to_string(),
+            &pqc_key,
+            &ed_key,
+        )
+        .unwrap();
+
+        // Verificação válida com escopo esperado coincidente.
+        assert!(policy
+            .verify_certificates(
+                std::slice::from_ref(&cert),
+                &proposal_id,
+                &acc_hash,
+                &delta_digest,
+                ProposalScope::ProtectedWeights,
+            )
+            .is_ok());
+
+        // Tentativa de rebaixamento de escopo esperada falha fechado.
+        assert_eq!(
+            policy
+                .verify_certificates(
+                    std::slice::from_ref(&cert),
+                    &proposal_id,
+                    &acc_hash,
+                    &delta_digest,
+                    ProposalScope::Standard,
+                )
+                .unwrap_err(),
+            CryptoError::CertificateBindingMismatch("certified_scope")
+        );
+
+        // Adulteração do certified_scope dentro do certificado invalida a assinatura híbrida.
+        let mut tampered_scope = cert.clone();
+        tampered_scope.certified_scope = ProposalScope::Standard;
+        assert!(policy
+            .verify_proposal_certificates(
+                &[tampered_scope],
+                &proposal_id,
+                &acc_hash,
+                ProposalScope::Standard,
+            )
+            .is_err());
+
+        // Adulteração do manifest_digest invalida a assinatura híbrida.
+        let mut tampered_manifest = cert.clone();
+        tampered_manifest.manifest_digest = arkhe_core::hash_blake3(b"forged-manifest");
+        assert!(policy
+            .verify_proposal_certificates(
+                &[tampered_manifest],
+                &proposal_id,
+                &acc_hash,
+                ProposalScope::ProtectedWeights,
+            )
+            .is_err());
+
+        // manifest_digest zerado é rejeitado antes da verificação de assinatura.
+        let mut zero_manifest = cert;
+        zero_manifest.manifest_digest = Digest32::ZERO;
+        assert_eq!(
+            policy
+                .verify_proposal_certificates(
+                    &[zero_manifest],
+                    &proposal_id,
+                    &acc_hash,
+                    ProposalScope::ProtectedWeights,
+                )
+                .unwrap_err(),
+            CryptoError::CertificateBindingMismatch("manifest_digest")
+        );
     }
 }
