@@ -13,17 +13,18 @@
 //!   arkhe-capability-broker admin --socket /run/arkhe-broker/admin.sock engage --reason "incident-halt"
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
-use arkhe_runtime::capability_broker_daemon::{
-    enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
-    HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+use arkhe_runtime::{
+    capability_broker_daemon::{
+        enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
+        HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+    },
+    portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
-use arkhe_runtime::key_custody::load_signing_key_file;
 use clap::{Parser, Subcommand, ValueEnum};
-use ed25519_dalek::SigningKey;
 use serde_json::json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -43,6 +44,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Start the host capability broker daemon (always starts fail-closed with global kill switch engaged).
     Serve {
@@ -70,12 +72,18 @@ enum Commands {
         /// Path to host-pinned AP2 PaymentPolicy JSON.
         #[arg(long)]
         payment_policy: PathBuf,
-        /// Path to 32-byte hex Ed25519 broker receipt signing key file (owner-only 0600; or ARKHE_BROKER_RECEIPT_KEY_PATH).
+        /// KMS/HSM HTTP endpoint URL for broker receipt signing (or ARKHE_BROKER_KMS_URL).
         #[arg(long)]
-        signing_key: Option<PathBuf>,
-        /// Optional directory containing `broker-receipt.key.hex` (owner-only 0600; never auto-generates keys).
+        kms_url: Option<String>,
+        /// KMS/HSM key identifier for broker receipt signing (or ARKHE_BROKER_KMS_KEY_ID).
         #[arg(long)]
-        keys_dir: Option<PathBuf>,
+        kms_key_id: Option<String>,
+        /// Pinned Ed25519 public key (64 hex chars) of the KMS/HSM receipt key (or ARKHE_BROKER_KMS_PUBLIC_KEY_HEX).
+        #[arg(long)]
+        kms_public_key_hex: Option<String>,
+        /// Optional environment variable holding the bearer token for KMS authentication (or ARKHE_BROKER_KMS_TOKEN_ENV).
+        #[arg(long)]
+        kms_token_env: Option<String>,
         /// Sandboxed agent OS UID that the broker must refuse to run as (L1 UID isolation).
         #[arg(long, default_value_t = DEFAULT_SANDBOX_AGENT_UID)]
         agent_uid: u32,
@@ -114,34 +122,45 @@ enum AdminAction {
     Audit,
 }
 
-fn resolve_receipt_key_path(
-    signing_key: Option<&Path>,
-    keys_dir: Option<&Path>,
-) -> Result<PathBuf, String> {
-    if let Some(path) = signing_key {
-        return Ok(path.to_path_buf());
-    }
-    if let Ok(path) = std::env::var("ARKHE_BROKER_RECEIPT_KEY_PATH") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-    if let Some(dir) = keys_dir {
-        return Ok(dir.join("broker-receipt.key.hex"));
-    }
-    Err(
-        "broker receipt signing key file is required (--signing-key, ARKHE_BROKER_RECEIPT_KEY_PATH, or --keys-dir containing 0600 broker-receipt.key.hex)"
-            .into(),
-    )
+fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
+    let raw = hex::decode(hex_str.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
+    raw.try_into()
+        .map_err(|_| format!("{label} must be exactly 32 bytes (64 hex chars)"))
 }
 
-fn load_receipt_key(
-    signing_key: Option<&Path>,
-    keys_dir: Option<&Path>,
-) -> Result<SigningKey, String> {
-    let path = resolve_receipt_key_path(signing_key, keys_dir)?;
-    load_signing_key_file(&path, "broker-receipt.key.hex")
+fn load_kms_receipt_signer(
+    kms_url: Option<String>,
+    kms_key_id: Option<String>,
+    kms_public_key_hex: Option<String>,
+    kms_token_env: Option<String>,
+) -> Result<Arc<dyn WerSigner>, String> {
+    let endpoint = kms_url
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_URL").ok())
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            "FAIL_CLOSED: --kms-url ou ARKHE_BROKER_KMS_URL é obrigatório (geração efêmera de chaves não é permitida)"
+                .to_string()
+        })?;
+    let key_id = kms_key_id
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_KEY_ID").ok())
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            "FAIL_CLOSED: --kms-key-id ou ARKHE_BROKER_KMS_KEY_ID é obrigatório".to_string()
+        })?;
+    let pub_hex = kms_public_key_hex
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_PUBLIC_KEY_HEX").ok())
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            "FAIL_CLOSED: --kms-public-key-hex ou ARKHE_BROKER_KMS_PUBLIC_KEY_HEX é obrigatório"
+                .to_string()
+        })?;
+    let token_env = kms_token_env
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_TOKEN_ENV").ok())
+        .filter(|v| !v.trim().is_empty());
+    let public_key = decode_hex_32(&pub_hex, "ARKHE_BROKER_KMS_PUBLIC_KEY_HEX")?;
+    let backend = Arc::new(HttpKmsBackend::new(endpoint, token_env)?);
+    let signer = KmsHsmSigner::new(key_id, public_key, backend)?;
+    Ok(Arc::new(signer))
 }
 
 async fn shutdown_signal() {
@@ -214,8 +233,9 @@ async fn run_serve(
     let policy: PaymentPolicy = serde_json::from_str(&policy_raw)
         .map_err(|e| format!("invalid PaymentPolicy JSON: {e}"))?;
 
-    let receipt_signer = load_receipt_key(signing_key.as_deref(), keys_dir.as_deref())?;
-    let executor = HostPaymentExecutor::new(channels, receipt_signer)?;
+    let receipt_signer =
+        load_kms_receipt_signer(kms_url, kms_key_id, kms_public_key_hex, kms_token_env)?;
+    let executor = HostPaymentExecutor::new_with_signer(channels, receipt_signer)?;
     let receipt_vk_hex = hex::encode(executor.receipt_verifying_key_bytes());
     let resolver = HostPaymentPolicyResolver {
         payment_policy: policy,
