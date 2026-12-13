@@ -27,7 +27,7 @@ groups:
           (
             sum(rate(http_requests_total{job="arkhe-verify",status=~"5.."}[5m]))
             /
-            clamp_min(sum(rate(http_requests_total{job="arkhe-verify"}[5m])), 1)
+            sum(rate(http_requests_total{job="arkhe-verify"}[5m]))
           ) > 0.01
         for: 5m
         labels:
@@ -36,6 +36,43 @@ groups:
         annotations:
           summary: "Arkhe Verify 5xx error rate exceeds 1%"
           description: "More than 1% of verification requests returned HTTP 5xx over the last 5 minutes."
+
+      - alert: ArkheVerifyAvailabilityFastBurn
+        expr: |
+          (
+            sum(rate(http_requests_total{job="arkhe-verify",status=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total{job="arkhe-verify"}[5m]))
+          ) > (14.4 * 0.001)
+          and
+          (
+            sum(rate(http_requests_total{job="arkhe-verify",status=~"5.."}[1h]))
+            /
+            sum(rate(http_requests_total{job="arkhe-verify"}[1h]))
+          ) > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+          profile: single-host-onprem
+          slo: availability
+        annotations:
+          summary: "Arkhe Verify fast availability error-budget burn (14.4x)"
+          description: "HTTP 5xx ratio on arkhe-provenance-mcp exceeds 14.4x the 99.9% SLO error budget across 5m and 1h windows."
+
+      - alert: ArkheVerifyHttpLatencyP99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le) (rate(http_request_duration_seconds_bucket{job="arkhe-verify"}[5m]))
+          ) > 0.25
+        for: 5m
+        labels:
+          severity: warning
+          profile: single-host-onprem
+          slo: latency
+        annotations:
+          summary: "Arkhe Verify HTTP p99 latency exceeds 250ms SLO"
+          description: "HTTP request p99 latency on arkhe-provenance-mcp remained above 250ms for 5 minutes."
 
       - alert: ArkhePostgresDown
         expr: pg_up{job="arkhe-postgres"} == 0

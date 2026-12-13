@@ -1,10 +1,60 @@
 global:
   scrape_interval: 5s
+  evaluation_interval: 15s
+
+rule_files:
+  - ../../prometheus/rules/slo-recording.yml
+  - ../../prometheus/rules/slo-alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
 scrape_configs:
+  # --- Serviços Tier-1 instrumentados ---
   - job_name: arkhe-ask
     static_configs:
       - targets: [ask:3000]
+        labels:
+          tier: tier1
     metrics_path: /metrics
+
+  - job_name: arkhe-runtime
+    static_configs:
+      - targets: [runtime:8080]
+        labels:
+          tier: tier1
+    metrics_path: /metrics
+
+  - job_name: arkhe-billing-api
+    static_configs:
+      - targets: [billing-api:8081]
+        labels:
+          tier: tier1
+    metrics_path: /metrics
+
+  - job_name: arkhe-verify
+    static_configs:
+      - targets: [verify:8080]
+        labels:
+          tier: tier1
+    metrics_path: /metrics
+
+  - job_name: l4-governance-gateway
+    static_configs:
+      - targets: [l4-governance-gateway:8082]
+        labels:
+          tier: tier1
+    metrics_path: /metrics
+
   - job_name: arkhe-postgres
     static_configs:
       - targets: [postgres-exporter:9187]
+
+  # --- Placeholders Tier-2 (adiados para sprint seguinte) ---
+  # - job_name: arkhe-os-core
+  # - job_name: arkhe-ai-mcp
+  # - job_name: arkhe-evidence-service
+  # - job_name: apps-preflight
+  # - job_name: apps-melodic-lab
