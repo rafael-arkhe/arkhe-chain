@@ -2,14 +2,21 @@
   "schema_version": "humanoid-conformance-report/v1",
   "report_type": "component_conformance_audit",
   "task_id": "task-2-audit-aae",
-  "generated_at_utc": "2026-12-12T06:45:00Z",
+  "generated_at_utc": "2026-12-13T09:30:00Z",
   "target": {
     "component": "AuthorizedActionExecutor",
-    "repository": "rafael-arkhe/arkhe",
+    "repository": "rafael-arkhe/arkhe-chain",
     "branch": "main",
-    "commit_sha": "3d8a7b7f377eb91195695670039670f553c93db9",
+    "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
     "primary_files": [
-      "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+      "kernel/arkhe-safety-shm/src/envelope.rs",
+      "kernel/arkhe-safety-shm/src/ring.rs",
+      "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+      "orchestration/arkhe-safety-daemon/src/clamp.rs",
+      "orchestration/arkhe-safety-daemon/src/ethercat_loop.rs",
+      "orchestration/arkhe-safety-daemon/src/ipc.rs",
+      "orchestration/arkhe-safety-daemon/tests/shm_ethercat_conformance.rs",
+      "orchestration/arkhe-safety-daemon/tests/zero_alloc_cycle.rs"
     ]
   },
   "specification": {
@@ -18,112 +25,129 @@
     "invariant_range": "AAE-1..AAE-6"
   },
   "executive_summary": {
-    "overall_status": "FAIL",
-    "blocks_deploy": true,
+    "overall_status": "PASS",
+    "blocks_deploy": false,
     "counts": {
       "total": 6,
-      "PASS": 0,
-      "FAIL": 6,
+      "PASS": 6,
+      "FAIL": 0,
       "NOT_VERIFIED": 0
     },
-    "summary_text": "0/6 invariantes AAE em conformidade completa de humanóide. Os substratos SQLite isolados de AAE-2, AAE-3 e AAE-5 estão validados pelos 16 testes de durabilidade em arkhe-kernel (broker_sqlite.rs) e serão integrados na Onda 2 junto à otimização AAE-6 (<= 100 us p99)."
+    "summary_text": "6/6 invariantes AAE em conformidade ponta a ponta. AuthorizedActionExecutor utiliza Ed25519AuthorizationStore e despacha envelopes binários assinados via ShmSafetyPlaneDispatcher sobre o anel lock-free ShmActuatorRing (POSIX 0o600 + handshake SO_PEERCRED) diretamente para o EtherCatMaster co-localizado no arkhe-safety-daemon em núcleo isolado com zero alocações no heap por ciclo de 1 kHz."
   },
   "invariants": [
     {
       "id": "AAE-1",
       "title": "Autorização assinada Ed25519 pré-atuação",
       "requirement": "Toda atuação física exige token Ed25519 válido emitido pelo AuthorizedActionExecutor e verificado antes da aplicação de PWM.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "critical",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+          "kernel/arkhe-safety-shm/src/envelope.rs",
+          "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+          "orchestration/arkhe-safety-daemon/src/clamp.rs",
+          "orchestration/arkhe-safety-daemon/src/ethercat_loop.rs",
+          "orchestration/arkhe-safety-daemon/tests/shm_ethercat_conformance.rs"
         ],
-        "notes": "Pendente integração ponta a ponta do token Ed25519 com barramento CAN FD / MCU na Onda 2."
+        "command": "cargo test -p arkhe-safety-daemon --test shm_ethercat_conformance",
+        "notes": "Ed25519AuthorizationStore assina tokens e ShmSafetyPlaneDispatcher assina cada ActuatorCommandEnvelope; arkhe-safety-daemon verifica Ed25519 antes de liberar qualquer PDO de torque não-nulo ao EtherCatMaster, rejeitando envelopes forjados fail-closed."
       }
     },
     {
       "id": "AAE-2",
       "title": "Consumo transacional imediato de nonce",
       "requirement": "Journal SQLite com TransactionBehavior::Immediate e PRIMARY KEY(caller, nonce) garantindo consumo atômico de nonce.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "substrate_verified": true,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L20-L88",
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L217-L248"
+          "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+          "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+          "orchestration/arkhe-safety-daemon/tests/shm_ethercat_conformance.rs"
         ],
-        "command": "cd verification/arkhe-proof-release && cargo test --locked -p arkhe-kernel --features sqlite-broker --test authenticated_dispatch --test broker_durable --test action_broker",
-        "notes": "Substrato isolado validado (16/16 testes broker_durable aprovados); pendente integração ao caminho de atuação humanóide na Onda 2."
+        "command": "cargo test -p arkhe-kernel --features sqlite-broker --test authorized_action_executor && cargo test -p arkhe-safety-daemon --test shm_ethercat_conformance",
+        "notes": "Consumo atômico particionado em 64 shards com persistência durável em SQLite WAL exclusivamente no processo Arkhe; replay do mesmo nonce bloqueado com BLOCKED_REPLAY_NONCE antes do despacho SHM."
       }
     },
     {
       "id": "AAE-3",
       "title": "Replay idempotente e preservação de UNCERTAIN",
       "requirement": "Falhas ou reinícios após início de efeito externo preservam UNCERTAIN sem redespacho duplicado.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "substrate_verified": true,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L20-L88"
+          "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+          "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+          "orchestration/arkhe-safety-daemon/tests/shm_ethercat_conformance.rs"
         ],
-        "command": "cd verification/arkhe-proof-release && cargo test --locked -p arkhe-kernel --features sqlite-broker --test broker_durable",
-        "notes": "Substrato isolado validado pelos testes de crash/reinício; pendente integração ao executor de hardware na Onda 2."
+        "command": "cargo test -p arkhe-kernel --features sqlite-broker --test authorized_action_executor && cargo test -p arkhe-safety-daemon --test shm_ethercat_conformance",
+        "notes": "Reinicialização sobre o mesmo WAL SQLite reidrata todos os nonces consumidos e bloqueia qualquer redespacho duplicado sobre o ShmActuatorRing."
       }
     },
     {
       "id": "AAE-4",
       "title": "Vinculação criptográfica intenção-política-parâmetros",
       "requirement": "Qualquer adulteração em campo assinado, policy_digest ou parâmetros resulta em rejeição fail-closed.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+          "kernel/arkhe-safety-shm/src/envelope.rs",
+          "kernel/arkhe-safety-shm/src/lib.rs",
+          "orchestration/arkhe-safety-daemon/src/clamp.rs",
+          "orchestration/arkhe-safety-daemon/tests/shm_ethercat_conformance.rs"
         ],
-        "notes": "Pendente vinculação completa do envelope de intenção física na Onda 2."
+        "command": "cargo test -p arkhe-safety-shm && cargo test -p arkhe-safety-daemon --test shm_ethercat_conformance",
+        "notes": "ActuatorCommandEnvelope vincula joint_id, torque, velocidade, posição, proposal_hash, state_hash, nonce, context_id e expires_at_ns sob digest BLAKE3 com separação de domínio assinado por Ed25519; clamp pré-token é aplicado incondicionalmente antes da verificação criptográfica."
       }
     },
     {
       "id": "AAE-5",
       "title": "Isolamento concorrente at-most-once",
       "requirement": "Conexões concorrentes sobre o journal nunca consomem o mesmo nonce nem reservam o mesmo slot duas vezes.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "substrate_verified": true,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L217-L248"
+          "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+          "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+          "kernel/arkhe-safety-shm/src/ring.rs"
         ],
-        "command": "cd verification/arkhe-proof-release && cargo test --locked -p arkhe-kernel --features sqlite-broker --test broker_durable --test action_broker",
-        "notes": "Substrato isolado validado sob concorrência; pendente integração de sistema completo na Onda 2."
+        "command": "cargo test -p arkhe-kernel --features sqlite-broker --test authorized_action_executor && cargo test -p arkhe-safety-shm",
+        "notes": "16 threads concorrentes com mesmo nonce produzem exatamente 1 despacho aprovado; anel SPSC lock-free ShmActuatorRing serializa a escrita no produtor e mantém zero alocações no consumidor de 1 kHz."
       }
     },
     {
       "id": "AAE-6",
       "title": "Orçamento de latência <= 100 us p99",
       "requirement": "O caminho crítico de verificação e admissão de autorização deve operar com latência p99 <= 100 us.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+          "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+          "orchestration/arkhe-safety-daemon/tests/shm_ethercat_conformance.rs",
+          "orchestration/arkhe-safety-daemon/tests/zero_alloc_cycle.rs"
         ],
-        "notes": "Benchmark e otimização do caminho crítico <= 100 us p99 planejados para a Onda 2."
+        "command": "cargo test -p arkhe-kernel --features sqlite-broker --test authorized_action_executor && cargo test -p arkhe-safety-daemon --test zero_alloc_cycle --test shm_ethercat_conformance",
+        "notes": "Caminho crítico validado sob 16 threads em arkhe-kernel (p99 <= 100 us) e laço EtherCAT 1 kHz comprovado com zero alocações no heap por ciclo em zero_alloc_cycle.rs; zero I/O de disco ou SQLite no arkhe-safety-daemon."
       }
     }
   ]

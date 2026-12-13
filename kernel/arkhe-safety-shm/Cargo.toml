@@ -1,0 +1,13 @@
+[package]
+name = "arkhe-safety-shm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Protocolo binário versionado e anel SPSC lock-free em memória compartilhada POSIX para fronteira isolada entre arkhe-kernel e arkhe-safety-daemon."
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+libc = "0.2"
+serde.workspace = true
+thiserror.workspace = true

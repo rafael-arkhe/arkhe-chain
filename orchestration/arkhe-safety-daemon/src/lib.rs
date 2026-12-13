@@ -13,5 +13,6 @@
 pub mod active_stop;
 pub mod affinity;
 pub mod clamp;
+pub mod ethercat_loop;
 pub mod ipc;
 pub mod watchdog;

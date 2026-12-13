@@ -1,18 +1,30 @@
+use arkhe_ethercat_bus::{EtherCatMaster, InMemoryRedundantRing};
 use arkhe_safety_daemon::{
     active_stop::{ActiveStopConfig, JointMotionState},
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
     clamp::JointLimits,
+    ethercat_loop::{
+        authorize_and_energize_in_memory_master, spawn_pinned_ethercat_thread, EtherCatSafetyLoop,
+        EtherCatSafetyMetrics,
+    },
     ipc::{
         send_ipc_command, serve_unix_socket, CapabilitySpec, SafetyIpcCommand, SafetyPlaneConfig,
         SafetyPlaneEngine,
     },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
+use arkhe_safety_shm::{
+    ShmHandshakeResponse, ShmRingConsumer, DEFAULT_RING_CAPACITY, ENVELOPE_SIZE, PROTOCOL_VERSION,
+};
 use clap::Parser;
+use ed25519_dalek::VerifyingKey;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -53,6 +65,14 @@ struct Args {
     /// Caminho opcional do arquivo de heartbeat atualizado pelo loop de supervisao para o arkhe-health-agent.
     #[arg(long)]
     heartbeat_file: Option<PathBuf>,
+
+    /// Caminho opcional do arquivo POSIX SHM (`0o600`) para o anel SPSC `ShmActuatorRing` + mestre EtherCAT 1 kHz.
+    #[arg(long)]
+    shm_path: Option<PathBuf>,
+
+    /// Chave pública Ed25519 em hexadecimal (64 chars / 32 bytes) para autenticar envelopes SHM e comandos.
+    #[arg(long)]
+    verifying_key_hex: Option<String>,
 }
 
 fn touch_heartbeat(path: &Path) {
@@ -201,11 +221,23 @@ fn main() -> Result<(), String> {
         .build()
         .map_err(|e| format!("failed to build safety daemon runtime: {e}"))?;
 
+    let verifying_key = match args.verifying_key_hex.as_deref() {
+        Some(raw) => {
+            let bytes =
+                hex::decode(raw.trim()).map_err(|e| format!("verifying_key_hex inválido: {e}"))?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "verifying_key_hex deve conter exatamente 32 bytes".to_owned())?;
+            let vk = VerifyingKey::from_bytes(&arr)
+                .map_err(|e| format!("chave pública Ed25519 inválida: {e}"))?;
+            Some(vk)
+        }
+        None => None,
+    };
+
     let capabilities = load_capabilities(args.capabilities.as_ref())?;
 
     rt.block_on(async move {
-        let telemetry =
-            arkhe_telemetry::init("arkhe-safety-daemon", "info,arkhe_safety_daemon=info").await?;
         let clock = Arc::new(SystemMonotonicClock::new());
         let engine = Arc::new(SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -213,14 +245,52 @@ fn main() -> Result<(), String> {
                 operator_uids: args.operator_uids,
                 limits: default_joint_limits(),
                 initial_joints: default_joints(),
-                verifying_key: None,
+                verifying_key,
                 watchdog_thresholds: WatchdogThresholds::default(),
                 active_stop_config: ActiveStopConfig::default(),
                 pinned_cpu: Some(pinned_cpu),
                 capabilities,
             },
-            clock,
+            clock.clone(),
         ));
+
+        let ethercat_shutdown = Arc::new(AtomicBool::new(false));
+        let ethercat_handle = if let Some(ref shm_path) = args.shm_path {
+            let consumer = ShmRingConsumer::create(shm_path, DEFAULT_RING_CAPACITY)
+                .map_err(|e| format!("falha ao criar ShmActuatorRing: {e}"))?;
+            let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
+            authorize_and_energize_in_memory_master(&mut master)?;
+            let metrics = Arc::new(EtherCatSafetyMetrics::new(pinned_cpu));
+            let vk_fp = verifying_key.map(|vk| hex::encode(blake3::hash(vk.as_bytes()).as_bytes()));
+            engine.attach_shm_and_ethercat(
+                ShmHandshakeResponse {
+                    shm_path: shm_path.display().to_string(),
+                    protocol_version: PROTOCOL_VERSION,
+                    ring_capacity: DEFAULT_RING_CAPACITY,
+                    envelope_size: ENVELOPE_SIZE as u32,
+                    verifying_key_fingerprint: vk_fp,
+                },
+                Arc::clone(&metrics),
+            );
+            let loop_runner = EtherCatSafetyLoop::new(
+                master,
+                consumer,
+                verifying_key,
+                WatchdogThresholds::default(),
+                clock,
+                metrics,
+            );
+            let state_engine = Arc::clone(&engine);
+            let provider = Arc::new(move || state_engine.state_and_watchdog());
+            Some(spawn_pinned_ethercat_thread(
+                pinned_cpu,
+                loop_runner,
+                provider,
+                Arc::clone(&ethercat_shutdown),
+            ))
+        } else {
+            None
+        };
 
         let _server = serve_unix_socket(&args.socket, engine.clone()).await?;
 
@@ -257,7 +327,10 @@ fn main() -> Result<(), String> {
         );
 
         arkhe_telemetry::shutdown_signal().await;
-        arkhe_telemetry::shutdown(telemetry).await;
+        ethercat_shutdown.store(true, Ordering::Release);
+        if let Some(handle) = ethercat_handle {
+            let _ = handle.join();
+        }
         Ok(())
     })
 }

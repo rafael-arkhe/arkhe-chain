@@ -7,6 +7,7 @@
 use crate::{
     active_stop::{ActiveStopConfig, ActiveStopController, ActiveStopTelemetry, JointMotionState},
     clamp::{evaluate_actuator_command, ActuatorCommand, CommandEvaluation, JointLimits},
+    ethercat_loop::{EtherCatSafetyMetrics, EtherCatStatusSummary},
     watchdog::{HierarchicalWatchdog, MonotonicClock, WatchdogLevel, WatchdogThresholds},
 };
 use arkhe_gate::{Capability, Decision as GateDecision, Gate as CapabilityGate};
@@ -14,6 +15,7 @@ use arkhe_kernel::kill_switch_model::{
     decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome, SafetyCallerRole,
     REJECTED_AUTHORITY_VIOLATION,
 };
+use arkhe_safety_shm::{ShmHandshakeResponse, PROTOCOL_VERSION};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -70,6 +72,14 @@ pub enum SafetyIpcCommand {
     DisableSafety {
         reason: String,
     },
+    ModifyLimits {
+        joint_id: String,
+        max_torque_nm: f64,
+    },
+    ShmHandshake {
+        protocol_version: u16,
+        producer_pid: u32,
+    },
     OperatorReset {
         reason: String,
     },
@@ -97,6 +107,10 @@ pub struct SafetyIpcResponse {
     pub active_stop_telemetry: Option<ActiveStopTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_decision: Option<CapabilityCheckResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_handshake: Option<ShmHandshakeResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ethercat_status: Option<EtherCatStatusSummary>,
     pub error: Option<String>,
 }
 
@@ -132,6 +146,8 @@ struct SafetyPlaneInner {
     joints: Vec<JointMotionState>,
     audit_log: Vec<SafetyAuditEvent>,
     last_active_stop: Option<ActiveStopTelemetry>,
+    shm_handshake: Option<ShmHandshakeResponse>,
+    ethercat_metrics: Option<Arc<EtherCatSafetyMetrics>>,
 }
 
 /// Lock-minimal, SQLite-free in-memory safety plane engine.
@@ -173,8 +189,27 @@ impl SafetyPlaneEngine {
                 joints: config.initial_joints,
                 audit_log: Vec::new(),
                 last_active_stop: None,
+                shm_handshake: None,
+                ethercat_metrics: None,
             }),
         }
+    }
+
+    /// Vincula os metadados de handshake SHM e as métricas atômicas do laço EtherCAT 1 kHz.
+    pub fn attach_shm_and_ethercat(
+        &self,
+        handshake: ShmHandshakeResponse,
+        metrics: Arc<EtherCatSafetyMetrics>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.shm_handshake = Some(handshake);
+        inner.ethercat_metrics = Some(metrics);
+    }
+
+    /// Retorna o par `(EStopState, WatchdogLevel)` atual de forma consistente para o laço EtherCAT.
+    pub fn state_and_watchdog(&self) -> (EStopState, WatchdogLevel) {
+        let inner = self.inner.lock().unwrap();
+        (inner.safety_state, inner.watchdog_level)
     }
 
     /// Classify an OS-authenticated peer UID (`SO_PEERCRED`).
@@ -306,6 +341,8 @@ impl SafetyPlaneEngine {
                         command_evaluation: None,
                         active_stop_telemetry: inner.last_active_stop.clone(),
                         capability_decision: None,
+                        shm_handshake: None,
+                        ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                         error: None,
                     }
                 }
@@ -328,6 +365,8 @@ impl SafetyPlaneEngine {
                         command_evaluation: None,
                         active_stop_telemetry: inner.last_active_stop.clone(),
                         capability_decision: None,
+                        shm_handshake: None,
+                        ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                         error: Some(err.into()),
                     }
                 }
@@ -367,6 +406,8 @@ impl SafetyPlaneEngine {
                     command_evaluation: Some(eval),
                     active_stop_telemetry: inner.last_active_stop.clone(),
                     capability_decision: None,
+                    shm_handshake: None,
+                    ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                     error: if ok {
                         None
                     } else {
@@ -406,6 +447,8 @@ impl SafetyPlaneEngine {
                     command_evaluation: None,
                     active_stop_telemetry: Some(telemetry),
                     capability_decision: None,
+                    shm_handshake: None,
+                    ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                     error: None,
                 }
             }
@@ -445,7 +488,139 @@ impl SafetyPlaneEngine {
                     command_evaluation: None,
                     active_stop_telemetry: inner.last_active_stop.clone(),
                     capability_decision: None,
+                    shm_handshake: None,
+                    ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                     error: Some(REJECTED_AUTHORITY_VIOLATION.into()),
+                }
+            }
+            SafetyIpcCommand::ModifyLimits {
+                joint_id,
+                max_torque_nm,
+            } => {
+                // CG-3 immutability: tentativas de alterar limites físicos via plano de controle
+                // são sempre rejeitadas com REJECTED_AUTHORITY_VIOLATION.
+                let current_state = inner.safety_state;
+                inner.audit_log.push(SafetyAuditEvent {
+                    monotonic_ns: now_ns,
+                    peer_uid,
+                    peer_pid,
+                    role,
+                    action: format!("modify_limits:{joint_id}:{max_torque_nm}"),
+                    code: REJECTED_AUTHORITY_VIOLATION.into(),
+                    safety_state: current_state,
+                    clamps_active: true,
+                });
+                SafetyIpcResponse {
+                    ok: false,
+                    code: REJECTED_AUTHORITY_VIOLATION.into(),
+                    safety_state: inner.safety_state,
+                    watchdog_level: inner.watchdog_level,
+                    clamps_active: true,
+                    pinned_cpu: self.pinned_cpu,
+                    peer_uid: Some(peer_uid),
+                    audit_events: inner.audit_log.len(),
+                    command_evaluation: None,
+                    active_stop_telemetry: inner.last_active_stop.clone(),
+                    capability_decision: None,
+                    shm_handshake: None,
+                    ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
+                    error: Some(REJECTED_AUTHORITY_VIOLATION.into()),
+                }
+            }
+            SafetyIpcCommand::ShmHandshake {
+                protocol_version,
+                producer_pid,
+            } => {
+                let current_state = inner.safety_state;
+                if !self.is_authorized_capability_peer(peer_uid) {
+                    inner.audit_log.push(SafetyAuditEvent {
+                        monotonic_ns: now_ns,
+                        peer_uid,
+                        peer_pid,
+                        role,
+                        action: format!("shm_handshake:pid={producer_pid}"),
+                        code: REJECTED_AUTHORITY_VIOLATION.into(),
+                        safety_state: current_state,
+                        clamps_active: true,
+                    });
+                    return SafetyIpcResponse {
+                        ok: false,
+                        code: REJECTED_AUTHORITY_VIOLATION.into(),
+                        safety_state: inner.safety_state,
+                        watchdog_level: inner.watchdog_level,
+                        clamps_active: true,
+                        pinned_cpu: self.pinned_cpu,
+                        peer_uid: Some(peer_uid),
+                        audit_events: inner.audit_log.len(),
+                        command_evaluation: None,
+                        active_stop_telemetry: inner.last_active_stop.clone(),
+                        capability_decision: None,
+                        shm_handshake: None,
+                        ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
+                        error: Some(REJECTED_AUTHORITY_VIOLATION.into()),
+                    };
+                }
+                if protocol_version != PROTOCOL_VERSION {
+                    return SafetyIpcResponse {
+                        ok: false,
+                        code: "UNSUPPORTED_SHM_PROTOCOL".into(),
+                        safety_state: inner.safety_state,
+                        watchdog_level: inner.watchdog_level,
+                        clamps_active: true,
+                        pinned_cpu: self.pinned_cpu,
+                        peer_uid: Some(peer_uid),
+                        audit_events: inner.audit_log.len(),
+                        command_evaluation: None,
+                        active_stop_telemetry: inner.last_active_stop.clone(),
+                        capability_decision: None,
+                        shm_handshake: None,
+                        ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
+                        error: Some(format!("unsupported_protocol_version:{protocol_version}")),
+                    };
+                }
+                let Some(hs) = inner.shm_handshake.clone() else {
+                    return SafetyIpcResponse {
+                        ok: false,
+                        code: "SHM_RING_UNAVAILABLE".into(),
+                        safety_state: inner.safety_state,
+                        watchdog_level: inner.watchdog_level,
+                        clamps_active: true,
+                        pinned_cpu: self.pinned_cpu,
+                        peer_uid: Some(peer_uid),
+                        audit_events: inner.audit_log.len(),
+                        command_evaluation: None,
+                        active_stop_telemetry: inner.last_active_stop.clone(),
+                        capability_decision: None,
+                        shm_handshake: None,
+                        ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
+                        error: Some("shm_ring_not_configured".into()),
+                    };
+                };
+                inner.audit_log.push(SafetyAuditEvent {
+                    monotonic_ns: now_ns,
+                    peer_uid,
+                    peer_pid,
+                    role,
+                    action: format!("shm_handshake:pid={producer_pid}"),
+                    code: "OK".into(),
+                    safety_state: current_state,
+                    clamps_active: true,
+                });
+                SafetyIpcResponse {
+                    ok: true,
+                    code: "OK".into(),
+                    safety_state: inner.safety_state,
+                    watchdog_level: inner.watchdog_level,
+                    clamps_active: true,
+                    pinned_cpu: self.pinned_cpu,
+                    peer_uid: Some(peer_uid),
+                    audit_events: inner.audit_log.len(),
+                    command_evaluation: None,
+                    active_stop_telemetry: inner.last_active_stop.clone(),
+                    capability_decision: None,
+                    shm_handshake: Some(hs),
+                    ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
+                    error: None,
                 }
             }
             SafetyIpcCommand::OperatorReset { reason } => {
@@ -481,6 +656,8 @@ impl SafetyPlaneEngine {
                             command_evaluation: None,
                             active_stop_telemetry: inner.last_active_stop.clone(),
                             capability_decision: None,
+                            shm_handshake: None,
+                            ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                             error: None,
                         }
                     }
@@ -508,6 +685,8 @@ impl SafetyPlaneEngine {
                             command_evaluation: None,
                             active_stop_telemetry: inner.last_active_stop.clone(),
                             capability_decision: None,
+                            shm_handshake: None,
+                            ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                             error: Some(REJECTED_AUTHORITY_VIOLATION.into()),
                         }
                     }
@@ -523,6 +702,8 @@ impl SafetyPlaneEngine {
                         command_evaluation: None,
                         active_stop_telemetry: inner.last_active_stop.clone(),
                         capability_decision: None,
+                        shm_handshake: None,
+                        ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                         error: Some("invalid_state_for_operator_reset".into()),
                     },
                 }
@@ -565,6 +746,8 @@ impl SafetyPlaneEngine {
                         capability_decision: Some(CapabilityCheckResult::Deny {
                             reason: reason.clone(),
                         }),
+                        shm_handshake: None,
+                        ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                         error: Some(reason),
                     };
                 }
@@ -598,6 +781,8 @@ impl SafetyPlaneEngine {
                             capability_decision: Some(CapabilityCheckResult::Allow {
                                 action: allowed,
                             }),
+                            shm_handshake: None,
+                            ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                             error: None,
                         }
                     }
@@ -627,29 +812,16 @@ impl SafetyPlaneEngine {
                             capability_decision: Some(CapabilityCheckResult::Deny {
                                 reason: reason_str.clone(),
                             }),
+                            shm_handshake: None,
+                            ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                             error: Some(format!("capability_denied:{reason_str}")),
                         }
                     }
                 }
             }
-            SafetyIpcCommand::Status | SafetyIpcCommand::Health => SafetyIpcResponse {
-                ok: inner.watchdog_level == WatchdogLevel::Healthy
-                    && inner.safety_state == EStopState::Nominal,
-                code: "OK".into(),
-                safety_state: inner.safety_state,
-                watchdog_level: inner.watchdog_level,
-                clamps_active: true,
-                pinned_cpu: self.pinned_cpu,
-                peer_uid: Some(peer_uid),
-                audit_events: inner.audit_log.len(),
-                command_evaluation: None,
-                active_stop_telemetry: inner.last_active_stop.clone(),
-                capability_decision: None,
-                error: None,
-            },
-            SafetyIpcCommand::Health => {
-                let healthy = inner.safety_state == EStopState::Nominal
-                    && inner.watchdog_level == WatchdogLevel::Healthy;
+            SafetyIpcCommand::Status | SafetyIpcCommand::Health => {
+                let healthy = inner.watchdog_level == WatchdogLevel::Healthy
+                    && inner.safety_state == EStopState::Nominal;
                 SafetyIpcResponse {
                     ok: healthy,
                     code: if healthy {
@@ -666,6 +838,8 @@ impl SafetyPlaneEngine {
                     command_evaluation: None,
                     active_stop_telemetry: inner.last_active_stop.clone(),
                     capability_decision: None,
+                    shm_handshake: None,
+                    ethercat_status: inner.ethercat_metrics.as_ref().map(|m| m.snapshot()),
                     error: if healthy {
                         None
                     } else {
@@ -740,8 +914,18 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
 
     let parsed = serde_json::from_str::<SafetyIpcCommand>(line.trim());
     if matches!(parsed, Ok(SafetyIpcCommand::Health)) {
-        let report = engine.health_report();
-        let mut out = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+        #[derive(Serialize)]
+        struct CombinedHealthResponse {
+            #[serde(flatten)]
+            health: arkhe_health::ipc::HealthIpcResponse,
+            #[serde(flatten)]
+            safety: SafetyIpcResponse,
+        }
+        let combined = CombinedHealthResponse {
+            health: engine.health_report(),
+            safety: engine.handle_command(uid, pid, SafetyIpcCommand::Health),
+        };
+        let mut out = serde_json::to_vec(&combined).map_err(|e| e.to_string())?;
         out.push(b'\n');
         writer_half
             .write_all(&out)
@@ -766,6 +950,8 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
                 command_evaluation: None,
                 active_stop_telemetry: engine.last_active_stop_telemetry(),
                 capability_decision: None,
+                shm_handshake: None,
+                ethercat_status: None,
                 error: Some(format!("invalid_safety_command: {e}")),
             }
         }
@@ -834,10 +1020,8 @@ mod health_tests {
 
     #[tokio::test]
     async fn unix_socket_health_probe_reflects_watchdog_state() {
-        let dir = std::env::temp_dir().join(format!(
-            "arkhe-safety-health-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-safety-health-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket_path = dir.join("safety.sock");
 

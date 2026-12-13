@@ -6,9 +6,12 @@ license.workspace = true
 description = "Dedicated out-of-process Rust safety plane daemon with CPU core isolation, OS UID boundary authentication, pre-token deterministic clamps, monotonic hierarchical watchdog, and qualitative active-stop controller."
 
 [dependencies]
+arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
+arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
+arkhe-safety-shm.workspace = true
 arkhe-telemetry.workspace = true
 blake3.workspace = true
 clap.workspace = true
@@ -20,3 +23,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-kernel = { path = "../../kernel/arkhe-kernel", features = ["sqlite-broker"] }
+uuid.workspace = true

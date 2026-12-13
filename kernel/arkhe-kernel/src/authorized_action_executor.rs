@@ -24,12 +24,17 @@ pub use crate::broker_sqlite::{
 };
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
 use arkhe_core::Digest32;
+use arkhe_safety_shm::{
+    joint_id_from_name, ActuatorCommandEnvelope, ShmRingProducer, PROTOCOL_VERSION,
+};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -39,6 +44,15 @@ pub const AAE_BINDING_DOMAIN: &[u8] = b"AKG:AAE:BINDING:v1\0";
 
 /// Separação de domínio BLAKE3 para o MAC criptográfico do token de autorização.
 pub const AAE_TOKEN_MAC_DOMAIN: &[u8] = b"AKG:AAE:TOKEN-MAC:v1\0";
+
+/// Separação de domínio BLAKE3 para o digest assinado por Ed25519 do token de autorização.
+pub const AAE_TOKEN_ED25519_DOMAIN: &[u8] = b"AKG:AAE:TOKEN-ED25519:v1\0";
+
+/// Prefixo mágico para payloads explícitos de alvo cinemático (`encode_motion_payload`).
+const MOTION_PAYLOAD_MAGIC: &[u8; 4] = b"AMOT";
+
+/// Tamanho fixo do payload cinemático (`magic[4] + torque(f64) + velocity(f64) + position(f64) + mode(i8)`).
+const MOTION_PAYLOAD_LEN: usize = 29;
 
 /// Limite rígido padrão de torque imposto pela `SafetyLayer` pré-token (50%).
 pub const DEFAULT_MAX_TORQUE_RATIO: f64 = 0.50;
@@ -103,8 +117,11 @@ pub struct ActionProposal {
 pub struct SafeActuatorCommand {
     pub actuator_id: String,
     pub proposal_hash: Digest32,
+    pub state_hash: Digest32,
     pub nonce: Digest32,
     pub context_id: Digest32,
+    pub expires_at_ns: i64,
+    pub ed25519_signature: Option<[u8; 64]>,
     pub requested_torque_ratio: f64,
     pub applied_torque_ratio: f64,
     pub torque_clamped: bool,
@@ -168,13 +185,46 @@ impl SafetyLayer {
         Ok(SafeActuatorCommand {
             actuator_id: proposal.actuator_id.clone(),
             proposal_hash: proposal.proposal_hash,
+            state_hash: Digest32([0u8; 32]),
             nonce: proposal.nonce,
             context_id: proposal.context_id,
+            expires_at_ns: 0,
+            ed25519_signature: None,
             requested_torque_ratio: proposal.requested_torque_ratio,
             applied_torque_ratio,
             torque_clamped,
             payload: proposal.payload.clone(),
         })
+    }
+}
+
+mod opt_sig64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<[u8; 64]>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(bytes) => serializer.serialize_some(bytes.as_slice()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<[u8; 64]>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<Vec<u8>>::deserialize(deserializer)?;
+        match opt {
+            None => Ok(None),
+            Some(v) => {
+                let arr: [u8; 64] = v.try_into().map_err(|_| {
+                    serde::de::Error::custom("assinatura Ed25519 deve ter 64 bytes")
+                })?;
+                Ok(Some(arr))
+            }
+        }
     }
 }
 
@@ -187,6 +237,8 @@ pub struct AuthorizationToken {
     pub context_id: Digest32,
     pub expires_at_ns: i64,
     pub mac: Digest32,
+    #[serde(default, with = "opt_sig64")]
+    pub ed25519_signature: Option<[u8; 64]>,
 }
 
 /// Calcula o digest canônico de vínculo sobre `(proposal_hash, state_hash, nonce, context_id)`.
@@ -202,6 +254,14 @@ pub fn compute_action_binding(
     buf[64..96].copy_from_slice(&nonce.0);
     buf[96..128].copy_from_slice(&context_id.0);
     Digest32::blake3(AAE_BINDING_DOMAIN, &buf)
+}
+
+/// Calcula o digest canônico assinado por Ed25519 sobre `(binding, expires_at_ns)`.
+pub fn compute_ed25519_token_digest(binding: Digest32, expires_at_ns: i64) -> Digest32 {
+    let mut buf = [0u8; 40];
+    buf[0..32].copy_from_slice(&binding.0);
+    buf[32..40].copy_from_slice(&expires_at_ns.to_le_bytes());
+    Digest32::blake3(AAE_TOKEN_ED25519_DOMAIN, &buf)
 }
 
 /// Calcula o MAC BLAKE3 autenticado para um token de autorização.
@@ -271,6 +331,7 @@ impl InMemoryAuthorizationStore {
             context_id,
             expires_at_ns,
             mac,
+            ed25519_signature: None,
         }
     }
 
@@ -309,6 +370,281 @@ impl AuthorizationStore for InMemoryAuthorizationStore {
                 "assinatura/MAC criptográfico do token inválido".into(),
             ))
         }
+    }
+}
+
+/// Implementação assimétrica Ed25519 de `AuthorizationStore` conforme a especificação
+/// canônica de humanóide (`AAE-1`, `AAE-4`), com controle explícito de saúde (`AAE-5`).
+pub struct Ed25519AuthorizationStore {
+    signing_key: SigningKey,
+    verifying_key: VerifyingKey,
+    healthy: AtomicBool,
+}
+
+impl Ed25519AuthorizationStore {
+    pub fn new(signing_key: SigningKey) -> Self {
+        let verifying_key = signing_key.verifying_key();
+        Self {
+            signing_key,
+            verifying_key,
+            healthy: AtomicBool::new(true),
+        }
+    }
+
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.verifying_key
+    }
+
+    pub fn signing_key(&self) -> &SigningKey {
+        &self.signing_key
+    }
+
+    /// Emite um token assinado com Ed25519 vinculado a `(proposal_hash, state_hash, nonce, context_id, expires_at_ns)`.
+    pub fn issue_token(
+        &self,
+        proposal_hash: Digest32,
+        state_hash: Digest32,
+        nonce: Digest32,
+        context_id: Digest32,
+        expires_at_ns: i64,
+    ) -> AuthorizationToken {
+        let binding = compute_action_binding(proposal_hash, state_hash, nonce, context_id);
+        let digest = compute_ed25519_token_digest(binding, expires_at_ns);
+        let sig = self.signing_key.sign(&digest.0);
+        AuthorizationToken {
+            proposal_hash,
+            state_hash,
+            nonce,
+            context_id,
+            expires_at_ns,
+            mac: digest,
+            ed25519_signature: Some(sig.to_bytes()),
+        }
+    }
+
+    /// Marca o store como saudável ou indisponível/corrompido (watchdog AAE-5).
+    pub fn set_healthy(&self, healthy: bool) {
+        self.healthy.store(healthy, Ordering::Release);
+    }
+}
+
+impl AuthorizationStore for Ed25519AuthorizationStore {
+    fn health_check(&self) -> Result<(), String> {
+        if self.healthy.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("ed25519_authorization_store indisponível ou corrompido".into())
+        }
+    }
+
+    fn verify_token_mac(&self, token: &AuthorizationToken) -> Result<(), AuthorizationStoreError> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(AuthorizationStoreError::Unavailable(
+                "ed25519_authorization_store indisponível ou corrompido".into(),
+            ));
+        }
+        let Some(sig_bytes) = token.ed25519_signature else {
+            return Err(AuthorizationStoreError::InvalidToken(
+                "assinatura Ed25519 ausente no token de autorização".into(),
+            ));
+        };
+        let binding = compute_action_binding(
+            token.proposal_hash,
+            token.state_hash,
+            token.nonce,
+            token.context_id,
+        );
+        let digest = compute_ed25519_token_digest(binding, token.expires_at_ns);
+        let sig = Signature::from_bytes(&sig_bytes);
+        self.verifying_key.verify(&digest.0, &sig).map_err(|_| {
+            AuthorizationStoreError::InvalidToken("assinatura Ed25519 do token inválida".into())
+        })
+    }
+}
+
+/// Codifica alvos explícitos `(torque_nm, velocity_rad_s, position_rad, operation_mode)`
+/// no payload de um `ActionProposal` para transporte pelo `ShmSafetyPlaneDispatcher`.
+pub fn encode_motion_payload(
+    target_torque_nm: f64,
+    target_velocity_rad_s: f64,
+    target_position_rad: f64,
+    operation_mode: i8,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MOTION_PAYLOAD_LEN);
+    out.extend_from_slice(MOTION_PAYLOAD_MAGIC);
+    out.extend_from_slice(&target_torque_nm.to_bits().to_le_bytes());
+    out.extend_from_slice(&target_velocity_rad_s.to_bits().to_le_bytes());
+    out.extend_from_slice(&target_position_rad.to_bits().to_le_bytes());
+    out.push(operation_mode as u8);
+    out
+}
+
+fn decode_motion_payload(payload: &[u8]) -> Option<(f64, f64, f64, i8)> {
+    if payload.len() != MOTION_PAYLOAD_LEN || &payload[0..4] != MOTION_PAYLOAD_MAGIC {
+        return None;
+    }
+    let torque = f64::from_bits(u64::from_le_bytes(payload[4..12].try_into().ok()?));
+    let velocity = f64::from_bits(u64::from_le_bytes(payload[12..20].try_into().ok()?));
+    let position = f64::from_bits(u64::from_le_bytes(payload[20..28].try_into().ok()?));
+    let mode = payload[28] as i8;
+    Some((torque, velocity, position, mode))
+}
+
+/// Despachante de produção para `AuthorizedActionExecutor` que escreve envelopes binários
+/// assinados com Ed25519 no anel lock-free `ShmActuatorRing` consumido pelo `arkhe-safety-daemon`.
+///
+/// Mantém o processo cognitivo Arkhe sem qualquer acesso direto a sockets EtherCAT
+/// ou ao `NonBlockingBusMailbox`, e preserva `#![deny(unsafe_code)]` em `arkhe-kernel`.
+pub struct ShmSafetyPlaneDispatcher {
+    producer: Mutex<ShmRingProducer>,
+    signing_key: SigningKey,
+    nominal_torque_scale_nm: f64,
+    dispatched_count: AtomicUsize,
+}
+
+impl ShmSafetyPlaneDispatcher {
+    /// Cria um despachante sobre um `ShmRingProducer` já aberto.
+    pub fn new(producer: ShmRingProducer, signing_key: SigningKey) -> Self {
+        Self {
+            producer: Mutex::new(producer),
+            signing_key,
+            nominal_torque_scale_nm: 60.0,
+            dispatched_count: AtomicUsize::new(0),
+        }
+    }
+
+    /// Define a escala nominal de torque (N·m) aplicada sobre `applied_torque_ratio` quando o
+    /// payload não declara alvos cinemáticos explícitos via `encode_motion_payload`.
+    pub fn with_torque_scale_nm(mut self, scale_nm: f64) -> Self {
+        if scale_nm.is_finite() && scale_nm > 0.0 {
+            self.nominal_torque_scale_nm = scale_nm;
+        }
+        self
+    }
+
+    /// Executa o handshake autenticado por `SO_PEERCRED` sobre o socket Unix do
+    /// `arkhe-safety-daemon` e mapeia a região `ShmActuatorRing` retornada.
+    #[cfg(unix)]
+    pub fn connect_with_handshake(
+        socket_path: &Path,
+        signing_key: SigningKey,
+    ) -> Result<Self, String> {
+        use std::os::unix::net::UnixStream;
+
+        #[derive(serde::Serialize)]
+        struct HandshakeCmd {
+            command: &'static str,
+            protocol_version: u16,
+            producer_pid: u32,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct HandshakeRespEnvelope {
+            ok: bool,
+            code: String,
+            #[serde(default)]
+            shm_handshake: Option<arkhe_safety_shm::ShmHandshakeResponse>,
+            #[serde(default)]
+            error: Option<String>,
+        }
+
+        let mut stream = UnixStream::connect(socket_path)
+            .map_err(|e| format!("falha ao conectar ao socket do safety daemon: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+        let cmd = HandshakeCmd {
+            command: "shm_handshake",
+            protocol_version: PROTOCOL_VERSION,
+            producer_pid: std::process::id(),
+        };
+        let mut req = serde_json::to_vec(&cmd).map_err(|e| e.to_string())?;
+        req.push(b'\n');
+        stream
+            .write_all(&req)
+            .map_err(|e| format!("falha ao enviar handshake SHM: {e}"))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let read_bytes = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("falha ao ler resposta do handshake SHM: {e}"))?;
+        if read_bytes == 0 {
+            return Err("safety daemon encerrou conexão durante handshake SHM".into());
+        }
+
+        let resp: HandshakeRespEnvelope = serde_json::from_str(line.trim())
+            .map_err(|e| format!("resposta de handshake SHM inválida: {e}"))?;
+        if !resp.ok {
+            return Err(format!(
+                "handshake SHM rejeitado ({}): {}",
+                resp.code,
+                resp.error.unwrap_or_default()
+            ));
+        }
+        let hs = resp
+            .shm_handshake
+            .ok_or_else(|| "safety daemon não retornou metadados shm_handshake".to_owned())?;
+        if hs.protocol_version != PROTOCOL_VERSION {
+            return Err(format!(
+                "versão de protocolo SHM incompatível: {} != {}",
+                hs.protocol_version, PROTOCOL_VERSION
+            ));
+        }
+        let producer = ShmRingProducer::open(&hs.shm_path)
+            .map_err(|e| format!("falha ao abrir anel SHM {}: {e}", hs.shm_path))?;
+        Ok(Self::new(producer, signing_key))
+    }
+
+    pub fn dispatched_count(&self) -> usize {
+        self.dispatched_count.load(Ordering::Acquire)
+    }
+
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.signing_key.verifying_key()
+    }
+}
+
+impl ActuatorDispatcher for ShmSafetyPlaneDispatcher {
+    fn dispatch(&self, command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
+        let joint_id = joint_id_from_name(&command.actuator_id).ok_or_else(|| {
+            format!(
+                "identificador de junta desconhecido para envelope SHM: {}",
+                command.actuator_id
+            )
+        })?;
+
+        let (torque_nm, velocity_rad_s, position_rad, mode) =
+            decode_motion_payload(&command.payload).unwrap_or((
+                command.applied_torque_ratio * self.nominal_torque_scale_nm,
+                0.0,
+                0.0,
+                8,
+            ));
+
+        let mut envelope = ActuatorCommandEnvelope::new_unsigned(
+            joint_id,
+            mode,
+            torque_nm,
+            velocity_rad_s,
+            position_rad,
+            command.proposal_hash.0,
+            command.state_hash.0,
+            command.nonce.0,
+            command.context_id.0,
+            command.expires_at_ns,
+        );
+        envelope.sign(&self.signing_key);
+
+        let guard = self
+            .producer
+            .lock()
+            .map_err(|_| "lock do produtor SHM envenenado".to_owned())?;
+        guard
+            .try_push(&envelope)
+            .map_err(|e| format!("falha ao enfileirar envelope no ShmActuatorRing: {e}"))?;
+        self.dispatched_count.fetch_add(1, Ordering::Release);
+        Ok(Vec::new())
     }
 }
 
@@ -1124,7 +1460,7 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
         }
 
         // Etapa 1: SafetyLayer executada OBRIGATORIAMENTE antes da validação de token (AAE-4).
-        let safe_command = match self.safety_layer.enforce(proposal) {
+        let mut safe_command = match self.safety_layer.enforce(proposal) {
             Ok(cmd) => cmd,
             Err((code, reason)) => {
                 return ExecutionDecision::Blocked { code, reason };
@@ -1216,7 +1552,10 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             };
         }
 
-        // Etapa 4: Despacho do comando já limitado pela SafetyLayer.
+        // Etapa 4: Despacho do comando já limitado pela SafetyLayer com vínculo criptográfico.
+        safe_command.state_hash = observed_state_hash;
+        safe_command.expires_at_ns = token.expires_at_ns;
+        safe_command.ed25519_signature = token.ed25519_signature;
         match self.dispatcher.dispatch(&safe_command) {
             Ok(actuator_response) => ExecutionDecision::Approved(ExecutionReceipt {
                 binding,

@@ -3,7 +3,9 @@
 //! Clamping is ALWAYS executed unconditionally BEFORE any cryptographic
 //! authorization token validation. Non-finite inputs (NaN/Inf) fail closed.
 
+use arkhe_ethercat_bus::{ActuatorMap, DOF_COUNT};
 use arkhe_kernel::kill_switch_model::{allows_actuation, EStopState};
+use arkhe_safety_shm::ActuatorCommandEnvelope;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -208,6 +210,148 @@ pub fn evaluate_actuator_command(
         pre_token_clamp_applied: true,
         token_verdict,
         released_to_wbc,
+        applied_torque_nm,
+        safety_state,
+        fail_closed_triggered,
+    }
+}
+
+/// Limites físicos de junta sem alocação (indexados por `JointId::index()` no laço RT 1 kHz).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JointLimitsFixed {
+    pub max_torque_nm: f64,
+    pub max_velocity_rad_s: f64,
+    pub min_position_rad: f64,
+    pub max_position_rad: f64,
+}
+
+impl JointLimitsFixed {
+    pub fn is_valid(&self) -> bool {
+        self.max_torque_nm.is_finite()
+            && self.max_torque_nm > 0.0
+            && self.max_velocity_rad_s.is_finite()
+            && self.max_velocity_rad_s > 0.0
+            && self.min_position_rad.is_finite()
+            && self.max_position_rad.is_finite()
+            && self.min_position_rad <= self.max_position_rad
+    }
+
+    /// Constrói a tabela estática de 33 limites a partir do `ActuatorMap::humanoid_33dof()`.
+    pub fn from_humanoid_33dof() -> [Self; DOF_COUNT] {
+        let map = ActuatorMap::humanoid_33dof();
+        core::array::from_fn(|i| {
+            let l = map.specs()[i].limits;
+            Self {
+                max_torque_nm: f64::from(l.max_torque_nm),
+                max_velocity_rad_s: f64::from(l.max_velocity_rad_s),
+                min_position_rad: f64::from(l.min_position_rad),
+                max_position_rad: f64::from(l.max_position_rad),
+            }
+        })
+    }
+}
+
+/// Resultado zero-alocação da avaliação de um `ActuatorCommandEnvelope` no laço 1 kHz.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnvelopeEvaluation {
+    pub joint_id: u8,
+    pub clamped_torque_nm: f64,
+    pub clamped_velocity_rad_s: f64,
+    pub clamped_position_rad: f64,
+    pub any_clamped: bool,
+    pub pre_token_clamp_applied: bool,
+    pub token_verdict: TokenVerdict,
+    pub released_to_ethercat: bool,
+    pub applied_torque_nm: f64,
+    pub safety_state: EStopState,
+    pub fail_closed_triggered: bool,
+}
+
+/// Pipeline determinístico zero-alocação para envelopes SHM (`CG-2`, `AAE-1`, `AAE-4`):
+/// 1. Aplica clamp de torque/velocidade/posição INCONDICIONALMENTE antes da verificação Ed25519.
+/// 2. Rejeita valores não finitos (`NaN`/`Inf`) ou `joint_id >= 33` em modo fail-closed.
+/// 3. Verifica assinatura Ed25519 e expiração diretamente no daemon (nunca confia em flags do Arkhe).
+/// 4. Libera para o `EtherCatMaster` somente se `EStopState::Nominal` e `TokenVerdict::Valid`.
+pub fn evaluate_shm_envelope(
+    envelope: &ActuatorCommandEnvelope,
+    limits_table: &[JointLimitsFixed; DOF_COUNT],
+    verifying_key: Option<&VerifyingKey>,
+    safety_state: EStopState,
+    now_ns: i64,
+) -> EnvelopeEvaluation {
+    // ETAPA 1: Clamp pré-token incondicional (zero alocação).
+    let (
+        clamped_torque_nm,
+        clamped_velocity_rad_s,
+        clamped_position_rad,
+        any_clamped,
+        telemetry_corrupted,
+    ) = if (envelope.joint_id as usize) >= DOF_COUNT {
+        (0.0, 0.0, 0.0, true, true)
+    } else {
+        let limits = limits_table[envelope.joint_id as usize];
+        if !limits.is_valid()
+            || !envelope.target_torque_nm.is_finite()
+            || !envelope.target_velocity_rad_s.is_finite()
+            || !envelope.target_position_rad.is_finite()
+        {
+            let safe_pos = if limits.is_valid() {
+                0.0_f64.clamp(limits.min_position_rad, limits.max_position_rad)
+            } else {
+                0.0
+            };
+            (0.0, 0.0, safe_pos, true, true)
+        } else {
+            let ct = envelope
+                .target_torque_nm
+                .clamp(-limits.max_torque_nm, limits.max_torque_nm);
+            let cv = envelope
+                .target_velocity_rad_s
+                .clamp(-limits.max_velocity_rad_s, limits.max_velocity_rad_s);
+            let cp = envelope
+                .target_position_rad
+                .clamp(limits.min_position_rad, limits.max_position_rad);
+            let clamped = (ct - envelope.target_torque_nm).abs() > f64::EPSILON
+                || (cv - envelope.target_velocity_rad_s).abs() > f64::EPSILON
+                || (cp - envelope.target_position_rad).abs() > f64::EPSILON;
+            (ct, cv, cp, clamped, false)
+        }
+    };
+
+    // ETAPA 2: Verificação criptográfica Ed25519 (estritamente APÓS o clamp).
+    let token_verdict = match verifying_key {
+        None => TokenVerdict::VerifierUnavailable,
+        Some(vk) => {
+            if envelope.expires_at_ns > 0 && now_ns > envelope.expires_at_ns {
+                TokenVerdict::InvalidSignature
+            } else if envelope.verify(vk).is_ok() {
+                TokenVerdict::Valid
+            } else {
+                TokenVerdict::InvalidSignature
+            }
+        }
+    };
+
+    // ETAPA 3: Portão de liberação fail-closed.
+    let fail_closed_triggered = telemetry_corrupted;
+    let released_to_ethercat = !fail_closed_triggered
+        && allows_actuation(safety_state)
+        && token_verdict == TokenVerdict::Valid;
+    let applied_torque_nm = if released_to_ethercat {
+        clamped_torque_nm
+    } else {
+        0.0
+    };
+
+    EnvelopeEvaluation {
+        joint_id: envelope.joint_id,
+        clamped_torque_nm,
+        clamped_velocity_rad_s,
+        clamped_position_rad,
+        any_clamped,
+        pre_token_clamp_applied: true,
+        token_verdict,
+        released_to_ethercat,
         applied_torque_nm,
         safety_state,
         fail_closed_triggered,

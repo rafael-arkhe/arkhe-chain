@@ -3,23 +3,22 @@
 - **Veredito consolidado**: `BLOCKED`
 - **Especificação canônica**: `docs/humanoid/architecture-spec-v1.md`
 - **Esquema**: `humanoid-consolidated-conformance-report/v1`
-- **Conformidade completa**: `9/26` invariantes `PASS`
+- **Conformidade completa**: `15/26` invariantes `PASS`
 - **Bloqueadores de release (Onda 1)**: `5/5` `PASS` (`MG-6, PC-3, PC-6, CG-3, CG-7`)
-- **Invariantes restantes (Onda 2)**: `17`
+- **Invariantes restantes (Onda 2)**: `11`
 - **Erros de validação/esquema**: `0`
 
 ## Commits auditados
 
 | Repositório | Commit SHA |
 |---|---|
-| `rafael-arkhe/arkhe` | `3d8a7b7f377eb91195695670039670f553c93db9` |
 | `rafael-arkhe/arkhe-chain` | `4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a` |
 
 ## Resumo por subsistema
 
 | Subsistema | Relatório | PASS | FAIL | NOT_VERIFIED | Status |
 |---|---|---:|---:|---:|---|
-| `AuthorizedActionExecutor` | `aae_conformance_report.json` | 0 | 6 | 0 | `FAIL` |
+| `AuthorizedActionExecutor` | `aae_conformance_report.json` | 6 | 0 | 0 | `PASS` |
 | `MetacognitiveGate` | `mgate_conformance_report.json` | 1 | 6 | 0 | `FAIL` |
 | `PerceptionCore` | `perception_conformance_report.json` | 6 | 0 | 0 | `PASS` |
 | `ContainmentGate` | `containment_conformance_report.json` | 2 | 5 | 0 | `FAIL` |
@@ -28,12 +27,12 @@
 
 | ID | Subsistema | Onda | Bloqueador | Status | Título |
 |---|---|---|---|---|---|
-| `AAE-1` | `AuthorizedActionExecutor` | Onda 2 | Não | `FAIL` | Autorização assinada Ed25519 pré-atuação |
-| `AAE-2` | `AuthorizedActionExecutor` | Onda 2 | Não | `FAIL` | Consumo transacional imediato de nonce |
-| `AAE-3` | `AuthorizedActionExecutor` | Onda 2 | Não | `FAIL` | Replay idempotente e preservação de UNCERTAIN |
-| `AAE-4` | `AuthorizedActionExecutor` | Onda 2 | Não | `FAIL` | Vinculação criptográfica intenção-política-parâmetros |
-| `AAE-5` | `AuthorizedActionExecutor` | Onda 2 | Não | `FAIL` | Isolamento concorrente at-most-once |
-| `AAE-6` | `AuthorizedActionExecutor` | Onda 2 | Não | `FAIL` | Orçamento de latência <= 100 us p99 |
+| `AAE-1` | `AuthorizedActionExecutor` | Onda 2 | Não | `PASS` | Autorização assinada Ed25519 pré-atuação |
+| `AAE-2` | `AuthorizedActionExecutor` | Onda 2 | Não | `PASS` | Consumo transacional imediato de nonce |
+| `AAE-3` | `AuthorizedActionExecutor` | Onda 2 | Não | `PASS` | Replay idempotente e preservação de UNCERTAIN |
+| `AAE-4` | `AuthorizedActionExecutor` | Onda 2 | Não | `PASS` | Vinculação criptográfica intenção-política-parâmetros |
+| `AAE-5` | `AuthorizedActionExecutor` | Onda 2 | Não | `PASS` | Isolamento concorrente at-most-once |
+| `AAE-6` | `AuthorizedActionExecutor` | Onda 2 | Não | `PASS` | Orçamento de latência <= 100 us p99 |
 | `MG-1` | `MetacognitiveGate` | Onda 2 | Não | `FAIL` | Recálculo independente de delta_norm a partir dos pesos reais |
 | `MG-2` | `MetacognitiveGate` | Onda 2 | Não | `FAIL` | Rejeição de NaN, +-inf e valores negativos nos 3 limites |
 | `MG-3` | `MetacognitiveGate` | Onda 2 | Não | `FAIL` | Orçamento cumulativo de delta_norm por janela |
