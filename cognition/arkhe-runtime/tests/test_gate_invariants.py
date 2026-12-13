@@ -2,25 +2,91 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 import unittest
 
+import blake3
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import numpy as np
-
 from arkhe_runtime.gate import (
+    ForgettingAttestation,
     GateDecision,
     GatePolicy,
     MetacognitiveGate,
     REJECTED_PAYLOAD_TOO_LARGE,
     REJECTED_SIDECAR_UNAVAILABLE,
+    RustAuthorityClient,
     SIDECAR_SOCKET_ENV,
     SelfImprovementProposal,
     SidecarGateClient,
     compute_weights_hash,
+    sign_forgetting_attestation,
 )
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.metalearning import MetaController
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+)
+
+_TEST_EVAL_PRIV = Ed25519PrivateKey.generate()
+_TEST_EVAL_PRIV_HEX = _TEST_EVAL_PRIV.private_bytes(
+    Encoding.Raw, PrivateFormat.Raw, NoEncryption()
+).hex()
+_TEST_EVAL_PUB_HEX = _TEST_EVAL_PRIV.public_key().public_bytes_raw().hex()
+_TEST_SUITE_DIGEST = "a" * 64
+
+
+def _make_signed_receipt(
+    proposal_id: str,
+    weights_before: np.ndarray,
+    weights_after: np.ndarray,
+    *,
+    delta_norm: float,
+    budget_ratio: float,
+    forgetting_estimate: float,
+    priv_key_hex: str = _TEST_EVAL_PRIV_HEX,
+) -> EvaluationReceipt:
+    return sign_evaluation_receipt(
+        receipt_id=f"rcpt-{proposal_id}",
+        checkpoint_digest=compute_weights_hash(weights_after),
+        parent_digest=compute_weights_hash(weights_before),
+        delta_norm_e6=quantize_e6(delta_norm),
+        budget_ratio_e6=quantize_e6(budget_ratio),
+        forgetting_estimate_e6=quantize_e6(forgetting_estimate),
+        step_metrics=StepMetricsSummary(
+            weight_norm_e6=quantize_e6(float(np.linalg.norm(weights_after))),
+            loss_before_e6=1_000_000,
+            loss_after_e6=950_000,
+            loss_delta_e6=-50_000,
+            entropy_e6=500_000,
+        ),
+        metacognitive_profile={
+            "metacognitive_accuracy": "pass",
+            "error_recovery": "pass",
+        },
+        constraint_outcomes={"constitutional_safety": "pass"},
+        guardrail_policy_delta=GuardrailPolicyDeltaSummary(
+            previous_required_invariants=("constitutional_safety",),
+            proposed_required_invariants=("constitutional_safety",),
+            previous_min_quorum=2,
+            proposed_min_quorum=2,
+            weakens_rejecting_guardrail=False,
+        ),
+        constitutional_envelope=ConstitutionalEnvelopeSummary(
+            max_weight_delta_bps=500,
+            observed_weight_delta_bps=100,
+            allowed_capability_scope=("lifelong_projector.encoder",),
+            requested_capability_scope=("lifelong_projector.encoder",),
+            within_constitutional_bounds=True,
+        ),
+        benchmark_suite_digest=_TEST_SUITE_DIGEST,
+        evaluator_key_id="eval-test-key",
+        private_key_hex=priv_key_hex,
+        issued_at=1_765_000_000,
+    )
 
 
 def _make_valid_proposal(
@@ -33,9 +99,23 @@ def _make_valid_proposal(
     target_scope: str = "lifelong_projector.encoder",
     delta_norm: float | None = None,
     model_hash_before: str | None = None,
+    attach_receipt: bool = True,
 ) -> SelfImprovementProposal:
     weights_after = weights_before + step
     real_delta = float(np.linalg.norm(step))
+    receipt = None
+    if attach_receipt:
+        try:
+            receipt = _make_signed_receipt(
+                proposal_id,
+                weights_before,
+                weights_after,
+                delta_norm=real_delta,
+                budget_ratio=float(budget_ratio),
+                forgetting_estimate=float(forgetting_estimate),
+            )
+        except Exception:
+            receipt = None
     return SelfImprovementProposal(
         proposal_id=proposal_id,
         delta_norm=real_delta if delta_norm is None else delta_norm,
@@ -49,11 +129,65 @@ def _make_valid_proposal(
             else model_hash_before
         ),
         target_scope=target_scope,
+        evaluation_receipt=receipt,
     )
 
 
 def _is_sha256_hex(value: str) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+class _SignedTestAuthorityClient(RustAuthorityClient):
+    """Autoridade de teste com assinatura Ed25519 real para validar verificação de lease no cliente."""
+
+    def __init__(self, *, forge_signature: bool = False, expired: bool = False) -> None:
+        self._sk = Ed25519PrivateKey.generate()
+        self._signer_sk = Ed25519PrivateKey.generate() if forge_signature else self._sk
+        self._expired = expired
+        self._seq = 0
+        pk_hex = self._sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        super().__init__("/tmp/test-authority.sock", pk_hex)
+
+    def evaluate_promotion(self, proposal: SelfImprovementProposal):
+        self._seq += 1
+        now = int(time.time())
+        expires_at = now - 10 if self._expired else now + 300
+        hash_after = compute_weights_hash(proposal.weights_after)
+        delta_norm = float(proposal.delta_norm)
+        payload = {
+            "action": "continue",
+            "allowed": True,
+            "checkpoint_digest": hash_after,
+            "evidence_hash": "a" * 64,
+            "expires_at": expires_at,
+            "issued_at": now,
+            "lease_id": f"test-lease-{self._seq}",
+            "ledger_entry_hash": "b" * 64,
+            "runtime_id": self.runtime_id,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical).digest()
+        lease = {
+            "lease_id": payload["lease_id"],
+            "runtime_id": self.runtime_id,
+            "checkpoint_digest": hash_after,
+            "evidence_hash": payload["evidence_hash"],
+            "decision": {"allowed": True, "action": "continue", "reason": "ok"},
+            "issued_at": now,
+            "expires_at": expires_at,
+            "ledger_entry_hash": payload["ledger_entry_hash"],
+            "signature_hex": self._signer_sk.sign(digest).hex(),
+        }
+        metrics = {
+            "status": "AUTHORIZED_FOR_INTEGRATION",
+            "recomputed_delta_norm": delta_norm,
+            "computed_budget_ratio": float(proposal.budget_ratio),
+            "computed_forgetting_estimate": float(proposal.forgetting_estimate),
+            "model_hash_before": proposal.model_hash_before,
+            "model_hash_after": hash_after,
+            "cumulative_delta_norm_after": delta_norm,
+        }
+        return lease, metrics
 
 
 class GateInvariantsTests(unittest.TestCase):
@@ -163,8 +297,10 @@ class GateInvariantsTests(unittest.TestCase):
         current = np.zeros(4, dtype=float)
         gate = MetacognitiveGate(
             max_delta_norm=5.0,
+            max_budget_ratio=1.0,
             max_cumulative_delta_norm=10.0,
             initial_weights=current,
+            forgetting_probe=lambda _before, _after: 0.01,
         )
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
         approved_count = 0
@@ -188,7 +324,10 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg4_enforces_active_model_hash_predecessor_binding(self):
         w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
         step = np.array([0.2, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate(
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
         h0 = compute_weights_hash(w0)
         self.assertEqual(gate.active_model_hash, h0)
 
@@ -224,7 +363,10 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg5_prevents_replay_of_proposal_id_and_superseded_predecessor(self):
         w0 = np.array([0.0, 1.0, 0.0, 0.0], dtype=float)
         step = np.array([0.25, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate(
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
 
         first = _make_valid_proposal("mg5-p1", w0, step)
         d1 = gate.evaluate_proposal(first)
@@ -301,7 +443,11 @@ class GateInvariantsTests(unittest.TestCase):
             max_delta_norm: float = 5.0,
             step_vec: np.ndarray = step,
         ) -> GateDecision:
-            g = MetacognitiveGate(max_delta_norm=max_delta_norm, initial_weights=w0)
+            g = MetacognitiveGate(
+                max_delta_norm=max_delta_norm,
+                initial_weights=w0,
+                forgetting_probe=lambda _before, _after: 0.01,
+            )
             p = _make_valid_proposal(
                 proposal_id,
                 w0,
@@ -335,8 +481,116 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertEqual(decision.status, "REJECTED_INVALID_METRICS")
         self.assertTrue(_is_sha256_hex(decision.proof_hash))
 
+    def test_falsified_zero_budget_ratio_is_rejected_from_cumulative_budget(self):
+        current = np.zeros(4, dtype=float)
+        gate = MetacognitiveGate(
+            max_delta_norm=5.0,
+            max_budget_ratio=0.8,
+            max_cumulative_delta_norm=10.0,
+            initial_weights=current,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
+        step = np.array([4.0, 0.0, 0.0, 0.0], dtype=float)
+        # 2 passos de 4.0 consomem 8.0 / 10.0 = 0.8 (no limite)
+        for idx in range(2):
+            p = _make_valid_proposal(f"budget-ok-{idx}", current, step, budget_ratio=0.0)
+            d = gate.evaluate_proposal(p)
+            self.assertTrue(d.approved)
+            current = current + step
+
+        # 3o passo eleva razão real para 9.0 / 10.0 = 0.9 > 0.8 mesmo com budget_ratio=0.0 falsificado
+        overflow_step = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        p_spoofed = _make_valid_proposal("budget-spoof", current, overflow_step, budget_ratio=0.0)
+        d_spoofed = gate.evaluate_proposal(p_spoofed)
+        self.assertFalse(d_spoofed.approved)
+        self.assertEqual(d_spoofed.status, "REJECTED_BUDGET_EXHAUSTED")
+
+    def test_unverified_forgetting_fails_closed_by_default(self):
+        w0 = np.zeros(4, dtype=float)
+        step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate(initial_weights=w0)
+        proposal = _make_valid_proposal("unverified-forgetting", w0, step, forgetting_estimate=0.0)
+        decision = gate.evaluate_proposal(proposal)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.status, "REJECTED_UNVERIFIED_FORGETTING")
+
+    def test_falsified_zero_forgetting_rejected_by_gate_probe(self):
+        w0 = np.zeros(4, dtype=float)
+        step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate(
+            max_forgetting_tolerance=0.15,
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.42,
+        )
+        proposal = _make_valid_proposal("spoofed-forgetting", w0, step, forgetting_estimate=0.0)
+        decision = gate.evaluate_proposal(proposal)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.status, "REJECTED_CATASTROPHIC_FORGETTING_RISK")
+
+    def test_forgetting_attestation_hmac_verification(self):
+        w0 = np.zeros(4, dtype=float)
+        step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
+        w1 = w0 + step
+        secret = b"arkhe-test-forgetting-hmac-key"
+        gate = MetacognitiveGate(
+            max_forgetting_tolerance=0.15,
+            initial_weights=w0,
+            forgetting_attestation_key=secret,
+        )
+
+        # Sem atestado -> falha fechada
+        p_missing = _make_valid_proposal("att-missing", w0, step, forgetting_estimate=0.0)
+        self.assertEqual(
+            gate.evaluate_proposal(p_missing).status,
+            "REJECTED_UNVERIFIED_FORGETTING",
+        )
+
+        # Atestado adulterado -> falha fechada
+        bad_att = ForgettingAttestation(
+            proposal_id="att-bad",
+            model_hash_before=compute_weights_hash(w0),
+            model_hash_after=compute_weights_hash(w1),
+            forgetting_estimate=0.01,
+            signature_hex="0" * 64,
+        )
+        p_bad = _make_valid_proposal("att-bad", w0, step, forgetting_estimate=0.0)
+        p_bad.forgetting_attestation = bad_att
+        self.assertEqual(
+            gate.evaluate_proposal(p_bad).status,
+            "REJECTED_UNVERIFIED_FORGETTING",
+        )
+
+        # Atestado válido acima do limiar -> REJECTED_CATASTROPHIC_FORGETTING_RISK mesmo com 0.0 declarado
+        high_att = sign_forgetting_attestation(
+            secret,
+            proposal_id="att-high",
+            model_hash_before=compute_weights_hash(w0),
+            model_hash_after=compute_weights_hash(w1),
+            forgetting_estimate=0.30,
+        )
+        p_high = _make_valid_proposal("att-high", w0, step, forgetting_estimate=0.0)
+        p_high.forgetting_attestation = high_att
+        self.assertEqual(
+            gate.evaluate_proposal(p_high).status,
+            "REJECTED_CATASTROPHIC_FORGETTING_RISK",
+        )
+
+        # Atestado válido dentro do limiar -> AUTHORIZED_FOR_INTEGRATION
+        ok_att = sign_forgetting_attestation(
+            secret,
+            proposal_id="att-ok",
+            model_hash_before=compute_weights_hash(w0),
+            model_hash_after=compute_weights_hash(w1),
+            forgetting_estimate=0.05,
+        )
+        p_ok = _make_valid_proposal("att-ok", w0, step, forgetting_estimate=0.0)
+        p_ok.forgetting_attestation = ok_att
+        d_ok = gate.evaluate_proposal(p_ok)
+        self.assertTrue(d_ok.approved)
+        self.assertEqual(d_ok.status, "AUTHORIZED_FOR_INTEGRATION")
+
     def test_lifelong_projector_and_metacontroller_integration(self):
-        projector = LifelongProjector(seed=7)
+        projector = LifelongProjector(seed=7, authority_client=_SignedTestAuthorityClient())
         result = projector.propose_and_apply(
             np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
             "enc-int-1",
@@ -347,7 +601,7 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertTrue(_is_sha256_hex(result["proof_hash"]))
         self.assertEqual(projector.gate.active_model_hash, result["model_hash_after"])
 
-        controller = MetaController()
+        controller = MetaController(authority_client=_SignedTestAuthorityClient())
         approved_increases = 0
         for _ in range(15):
             out = controller.reflect(prediction_error=0.35, action_regret=1.0)
@@ -378,6 +632,7 @@ class GateInvariantsTests(unittest.TestCase):
             max_delta_norm=2.5,
             max_cumulative_delta_norm=5.0,
             initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
         )
 
         # Apply first update and capture snapshot
