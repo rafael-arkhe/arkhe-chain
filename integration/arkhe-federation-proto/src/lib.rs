@@ -496,12 +496,11 @@ pub struct MtlsMaterials {
     pub key_pem: Vec<u8>,
 }
 
-/// Garante que o `CryptoProvider` `ring` do `rustls` esteja instalado no processo.
+/// Garante que o `CryptoProvider` `aws_lc_rs` do `rustls` esteja instalado no processo.
 pub fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
