@@ -32,6 +32,17 @@ pub struct SpdxZkGuestInput {
     pub policy: LicensePolicy,
 }
 
+/// Encode `SpdxZkGuestInput` using self-describing JSON so `skip_serializing_if`
+/// optional fields on `LicensePolicy` round-trip reliably across host and guest.
+pub fn encode_guest_input(input: &SpdxZkGuestInput) -> Result<Vec<u8>, &'static str> {
+    serde_json::to_vec(input).map_err(|_| "failed to encode ZK guest input")
+}
+
+/// Decode `SpdxZkGuestInput` inside the zkVM guest.
+pub fn decode_guest_input(bytes: &[u8]) -> Result<SpdxZkGuestInput, &'static str> {
+    serde_json::from_slice(bytes).map_err(|_| "failed to decode SpdxZkGuestInput")
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Document {

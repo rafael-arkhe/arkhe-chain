@@ -222,7 +222,22 @@ async fn ask_commits_to_arkhe_custody_without_kafka_and_verifies_proof_offline()
         .expect("custody_receipt must be populated when arkhe-custody is configured");
     assert!(receipt.tsa_sealed);
 
-    // 2. GET /v1/proofs/{receipt_id} -> fetches full custody bundle through arkhe-ask.
+    // 2. GET /v1/proofs/{receipt_id} -> cross-tenant request must be rejected with 404.
+    let cross_tenant_resp = ask_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/proofs/{}", receipt.receipt_id))
+                .header("x-tenant-id", "tenant-beta")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_tenant_resp.status(), StatusCode::NOT_FOUND);
+
+    // 3. GET /v1/proofs/{receipt_id} -> fetches full custody bundle through arkhe-ask.
     let proof_resp = ask_app
         .oneshot(
             Request::builder()
@@ -238,7 +253,7 @@ async fn ask_commits_to_arkhe_custody_without_kafka_and_verifies_proof_offline()
     let proof_bytes = proof_resp.into_body().collect().await.unwrap().to_bytes();
     let bundle: MultiRailCustodyBundle = serde_json::from_slice(&proof_bytes).unwrap();
 
-    // 3. Shut down arkhe-custody and verify bundle completely offline.
+    // 4. Shut down arkhe-custody and verify bundle completely offline.
     custody_handle.abort();
     let trust = OfflineCustodyTrust {
         snapshot_trust,
@@ -297,4 +312,25 @@ async fn ask_fails_closed_503_when_custody_service_is_unreachable() {
         .await
         .unwrap();
     assert_eq!(ask_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[test]
+fn arkhe_ask_binary_rejects_raw_rekor_signing_key_env_var() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-ask");
+    let out = std::process::Command::new(bin)
+        .env(
+            "ARKHE_ASK_REKOR_SIGNING_KEY_HEX",
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        )
+        .output()
+        .expect("spawn arkhe-ask");
+    assert!(
+        !out.status.success(),
+        "arkhe-ask must exit non-zero when ARKHE_ASK_REKOR_SIGNING_KEY_HEX is set"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ARKHE_ASK_REKOR_SIGNING_KEY_HEX"),
+        "expected ARKHE_ASK_REKOR_SIGNING_KEY_HEX diagnostic on stderr, got: {stderr}"
+    );
 }

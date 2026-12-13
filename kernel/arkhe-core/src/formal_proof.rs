@@ -16,6 +16,15 @@ pub const CHECKER_SPDX_V1: &str = "arkhe/spdx23-obligations/v1";
 pub const CHECKER_SPDX_V2_ZK: &str = "arkhe/spdx23-obligations/v2-zk";
 pub const CHECKER_SPDX_V2_TEE: &str = "arkhe/spdx23-obligations/v2-tee";
 
+/// Pinned RISC Zero zkVM guest ELF image ID for `arkhe/spdx23-obligations/v2-zk`.
+///
+/// Updated deterministically by `scripts/build-spdx-zk-guest.sh` and verified in CI
+/// against `risc0_binfmt::compute_image_id(SPDX_ZK_GUEST_ELF)`.
+pub const PINNED_SPDX_ZK_IMAGE_ID: [u8; 32] = [
+    0x2e, 0x9a, 0xf1, 0x02, 0xed, 0xb7, 0x7a, 0x1f, 0x66, 0xf3, 0xdc, 0xfe, 0x2b, 0xa1, 0x4d, 0xa0,
+    0xeb, 0xbd, 0x65, 0x7f, 0xbd, 0xc9, 0x00, 0x03, 0x2b, 0xc7, 0x34, 0x36, 0x56, 0xf9, 0x2b, 0x45,
+];
+
 fn default_sbom_issuer_threshold() -> u16 {
     1
 }
@@ -33,6 +42,18 @@ fn default_allowed_tcb_statuses() -> Vec<String> {
 pub struct SbomIssuerSignature {
     pub key_id: String,
     pub signature_hex: String,
+}
+
+/// Pinned keyless Sigstore OIDC identity policy for offline SBOM provenance verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SigstoreOidcPolicy {
+    /// Exact Fulcio SAN certificate identity (e.g. GitHub Actions workflow ref URI).
+    pub certificate_identity: String,
+    /// Exact OIDC token issuer URL (e.g. `https://token.actions.githubusercontent.com`).
+    pub certificate_oidc_issuer: String,
+    /// Pinned lowercase 64-char SHA-256 hex digest of `trusted_root.json`.
+    pub trusted_root_sha256: String,
 }
 
 /// Collateral freshness posture for TEE-attested SPDX verification.
@@ -135,16 +156,8 @@ pub struct TeeSpdxReceipt {
     pub verified_at_unix_secs: u64,
 }
 
-/// Pinned RISC Zero zkVM guest ELF image ID for `arkhe/spdx23-obligations/v2-zk`.
-///
-/// Updated deterministically by `scripts/build-spdx-zk-guest.sh` and verified in CI
-/// against `risc0_binfmt::compute_image_id(SPDX_ZK_GUEST_ELF)`.
-pub const PINNED_SPDX_ZK_IMAGE_ID: [u8; 32] = [
-    0x7f, 0x58, 0x02, 0x07, 0xf9, 0xb6, 0x97, 0x03, 0xa6, 0x42, 0xfc, 0xf4, 0xb8, 0x66, 0x63, 0x5f,
-    0x17, 0xad, 0x19, 0xce, 0xd1, 0x44, 0x78, 0xd4, 0x44, 0x49, 0xb8, 0x0d, 0xae, 0xe2, 0xb3, 0x02,
-];
-
 /// Pinned ZK verifier configuration inside an operator's `LicensePolicy`.
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZkLicenseConfig {
@@ -267,6 +280,9 @@ pub struct LicensePolicy {
     /// Minimum distinct issuer signatures required from `trusted_sbom_issuers`.
     #[serde(default = "default_sbom_issuer_threshold")]
     pub sbom_issuer_threshold: u16,
+    /// Optional pinned keyless Sigstore OIDC identity policy for offline SBOM provenance verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigstore_oidc_policy: Option<SigstoreOidcPolicy>,
 }
 impl LicensePolicy {
     pub fn digest(&self) -> Digest32 {
@@ -334,6 +350,7 @@ pub struct LicenseProof {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "spec", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum FormalPredicate {
     License(LicensePolicy),
     PaymentMandate(PaymentPolicy),
