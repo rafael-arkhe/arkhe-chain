@@ -119,6 +119,11 @@ pub async fn dispatch_request(
                 human_quorum_threshold: guard.human_quorum_threshold(),
                 ledger_len: guard.ledger().len(),
                 ledger_head_hash: guard.ledger().head_hash().to_hex(),
+                ready: true,
+                components: BTreeMap::from([(
+                    "audit_ledger".to_string(),
+                    arkhe_health::ComponentStatus::Ready,
+                )]),
             }
         }
         IpcRequest::EvaluateGate {

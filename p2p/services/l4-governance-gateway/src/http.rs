@@ -9,9 +9,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tracing::Instrument;
+
+const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct HttpGatewayState<K: GatewayKeyProvider> {
     pub service: Arc<L4GatewayService<K>>,
@@ -329,7 +333,12 @@ mod probe_tests {
             ready: Arc::clone(&ready_flag),
         };
         let service = Arc::new(
-            L4GatewayService::new(keystore, RsiVerificationPolicy::default(), &store_path).unwrap(),
+            L4GatewayService::new(
+                keystore,
+                RsiVerificationPolicy::with_training_defaults(vec![]),
+                &store_path,
+            )
+            .unwrap(),
         );
         let state = HttpGatewayState {
             service: Arc::clone(&service),

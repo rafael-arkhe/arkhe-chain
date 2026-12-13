@@ -162,6 +162,8 @@ fn license_pco_and_affine_eval_learner_behave_deterministically() {
         permitted_obligations: BTreeSet::new(),
         require_zk: false,
         zk_config: None,
+        require_tee: false,
+        tee_config: None,
         trusted_sbom_issuers: BTreeMap::new(),
         sbom_issuer_threshold: 0,
     };

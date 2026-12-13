@@ -119,7 +119,10 @@ def main() -> int:
     args = parser.parse_args()
 
     ext = ".exe" if platform.system().lower() == "windows" else ""
-    bin_src = CORE_ROOT / "target" / args.profile / f"arkhe-provenance-mcp{ext}"
+    repo_root = CORE_ROOT.parents[1]
+    bin_src = repo_root / "target" / args.profile / f"arkhe-provenance-mcp{ext}"
+    if not bin_src.is_file():
+        bin_src = CORE_ROOT / "target" / args.profile / f"arkhe-provenance-mcp{ext}"
     if not bin_src.is_file():
         print(
             f"ERRO: binário compilado não encontrado em {bin_src}. Execute cargo build primeiro.",

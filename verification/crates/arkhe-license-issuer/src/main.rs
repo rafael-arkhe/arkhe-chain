@@ -16,6 +16,7 @@ use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
+use tracing::Instrument;
 
 #[derive(Parser)]
 #[command(name = "arkhe-license-issuer")]
@@ -317,6 +318,8 @@ async fn http_trace_middleware(request: Request, next: Next) -> Response {
 
 pub fn router(cfg: Arc<Config>) -> Router {
     let app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/v1/activate", post(activate))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(http_trace_middleware))

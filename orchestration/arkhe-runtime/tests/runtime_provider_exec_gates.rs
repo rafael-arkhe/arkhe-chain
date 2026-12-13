@@ -19,7 +19,8 @@ use arkhe_runtime::{
     Runtime,
     ap2_role_connector::{
         Ap2AttestRequest, Ap2NonceStore, Ap2RoleVerifier, Ap2RoleVerifierConfig,
-        build_required_ap2_role_router, build_signed_sd_jwt, make_sd_disclosure, sign_eddsa_jws,
+        build_ap2_role_router_with_policy, build_signed_sd_jwt, make_sd_disclosure, sign_eddsa_jws,
+        Ap2MountPolicy,
     },
     exec_dispatch::{
         ExecAdapterCapabilityExecutor, HttpExternalProviderClient, HttpExternalProviderConfig,
@@ -570,27 +571,36 @@ async fn ap2_role_verifier_persists_nonces_and_rejects_replays_across_restart() 
 
 #[test]
 fn required_ap2_router_fails_closed_when_url_absent() {
-    let err = build_required_ap2_role_router(None, "token-12345678901234567890123456789012", true)
-        .err()
-        .expect("required AP2 router must fail when URL is absent");
+    let err = build_ap2_role_router_with_policy(
+        None,
+        Ap2MountPolicy::Required,
+        "token-12345678901234567890123456789012",
+    )
+    .err()
+    .expect("required AP2 router must fail when URL is absent");
     assert!(err.contains("ARKHE_AP2_ROLE_URL"));
 
-    let empty_err =
-        build_required_ap2_role_router(Some("   "), "token-12345678901234567890123456789012", true)
-            .err()
-            .expect("required AP2 router must fail when URL is blank");
+    let empty_err = build_ap2_role_router_with_policy(
+        Some("   "),
+        Ap2MountPolicy::Required,
+        "token-12345678901234567890123456789012",
+    )
+    .err()
+    .expect("required AP2 router must fail when URL is blank");
     assert!(empty_err.contains("ARKHE_AP2_ROLE_URL"));
 
-    assert!(
-        build_required_ap2_role_router(None, "token-12345678901234567890123456789012", false)
-            .unwrap()
-            .is_none()
-    );
-
-    let mounted = build_required_ap2_role_router(
-        Some("http://127.0.0.1:8791"),
+    assert!(build_ap2_role_router_with_policy(
+        None,
+        Ap2MountPolicy::Disabled,
         "token-12345678901234567890123456789012",
-        true,
+    )
+    .unwrap()
+    .is_none());
+
+    let mounted = build_ap2_role_router_with_policy(
+        Some("http://127.0.0.1:8791"),
+        Ap2MountPolicy::Required,
+        "token-12345678901234567890123456789012",
     )
     .expect("valid URL must mount");
     assert!(mounted.is_some());

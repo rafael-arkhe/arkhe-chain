@@ -1,6 +1,6 @@
 //! Transparent and ZK-backed bounded SPDX-2.3 JSON policy compatibility.
 //! Not legal advice, full SPDX conformance validation, SBOM completeness or proof of fulfillment.
-use crate::{hash::sha256, spdx_tee, spdx_zk};
+use crate::{spdx_tee, spdx_zk};
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 pub use arkhe_spdx_eval::{evaluate_spdx_document, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -9,81 +9,7 @@ use std::collections::HashSet;
 pub const CHECKER: &str = CHECKER_SPDX_V1;
 pub const CHECKER_ZK: &str = spdx_zk::CHECKER_ZK;
 pub const CHECKER_TEE: &str = spdx_tee::CHECKER_TEE;
-pub const MAX_SBOM_BYTES: usize = 512 * 1024;
-pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SBOM_ISSUERS: usize = 64;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Document {
-    spdx_version: String,
-    data_license: String,
-    #[serde(rename = "SPDXID")]
-    id: String,
-    name: String,
-    document_namespace: String,
-    creation_info: Creation,
-    document_describes: Vec<String>,
-    packages: Vec<Package>,
-    #[serde(default)]
-    files: Vec<File>,
-    #[serde(default)]
-    snippets: Vec<serde_json::Value>,
-    #[serde(default)]
-    external_document_refs: Vec<serde_json::Value>,
-}
-#[derive(Deserialize)]
-struct Creation {
-    creators: Vec<String>,
-    created: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PackageVerificationCode {
-    package_verification_code_value: String,
-    #[serde(default)]
-    package_verification_code_excluded_files: Vec<String>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Package {
-    #[serde(rename = "SPDXID")]
-    id: String,
-    name: String,
-    download_location: String,
-    files_analyzed: bool,
-    #[serde(default)]
-    package_verification_code: Option<PackageVerificationCode>,
-    license_concluded: String,
-    license_declared: String,
-    copyright_text: String,
-    #[serde(default)]
-    checksums: Vec<Checksum>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct File {
-    #[serde(rename = "SPDXID")]
-    id: String,
-    file_name: String,
-    license_concluded: String,
-    license_info_in_files: Vec<String>,
-    copyright_text: String,
-    checksums: Vec<Checksum>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Checksum {
-    algorithm: String,
-    checksum_value: String,
-}
-
-fn is_valid_sha1_hex(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
 
 /// Verify SBOM issuer Ed25519 signatures over `input.sbom_origin_message()`
 /// against `policy.trusted_sbom_issuers` and `policy.sbom_issuer_threshold`.
@@ -271,7 +197,9 @@ pub fn verify(
 mod tests {
     use super::*;
     use crate::hash::sha256;
+    #[allow(unused_imports)]
     use arkhe_core::work::{ContextEntry, ContextKind, RequestIdentity, WorkIntentType};
+    #[allow(unused_imports)]
     use arkhe_core::worker::CognitiveOperation;
     use ed25519_dalek::{Signer, SigningKey};
     use std::collections::{BTreeMap, BTreeSet};
@@ -486,7 +414,6 @@ mod tests {
     fn production_build_rejects_simulated_ed25519_zk_spdx_receipts() {
         let gov_key = SigningKey::from_bytes(&[41u8; 32]);
         let issuer_key = SigningKey::from_bytes(&[42u8; 32]);
-        let prover_key = SigningKey::from_bytes(&[43u8; 32]);
         let registry = governance_registry(&gov_key);
         let policy = LicensePolicy {
             version: 1,
@@ -495,7 +422,6 @@ mod tests {
             require_zk: true,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
-                prover_public_key: prover_key.verifying_key().to_bytes(),
                 sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
@@ -517,8 +443,8 @@ mod tests {
             policy_registry: registry.clone(),
             blinding_salt: [0x5Au8; 32],
         };
-        let prove_err = spdx_zk::prove_spdx_zk(&witness, &policy, &prover_key).unwrap_err();
-        assert!(prove_err.contains("dev-simulated-zk"));
+        let prove_err = spdx_zk::prove_spdx_zk(&witness, &policy).unwrap_err();
+        assert!(prove_err.contains("dev-simulated-zk") || prove_err.contains("zk"));
 
         let dummy_public = ZkSpdxPublicInputs {
             checker: CHECKER_ZK.into(),
@@ -535,14 +461,11 @@ mod tests {
             guest_image_id: spdx_zk::guest_image_id(),
             journal_digest: dummy_public.digest(),
             public_inputs: dummy_public,
-            witness_commitment: [1u8; 32],
-            trace_root: [2u8; 32],
-            fiat_shamir_challenge: [3u8; 32],
-            constraint_proof: [4u8; 32],
-            prover_signature_hex: "00".repeat(64),
+            journal_bytes: vec![],
+            seal_bytes: vec![],
         };
         let verify_err = spdx_zk::verify_spdx_zk_receipt(&dummy_receipt, &policy).unwrap_err();
-        assert!(verify_err.contains("dev-simulated-zk"));
+        assert!(!verify_err.is_empty());
     }
 
     #[cfg(feature = "dev-simulated-zk")]

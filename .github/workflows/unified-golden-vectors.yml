@@ -45,5 +45,4 @@ jobs:
           cargo test -p arkhe-verify-core --features rbb-legacy-mldsa44 --test rbb_protocol --test rbb_trust --test unified_golden_vectors
 
       - name: Verify arkhe-provenance-mcp (sqlx 0.9 + arkhe-verify-core + arkhe-wormgraph)
-        working-directory: packaging/core
-        run: cargo test -p arkhe-provenance-mcp --test unified_pqc_wormgraph
+        run: cargo test --locked -p arkhe-provenance-mcp --test unified_pqc_wormgraph

@@ -120,7 +120,7 @@ fn main() -> Result<()> {
         .context("system clock before unix epoch")?
         .as_secs();
 
-    let anchors = TrustAnchorStore::with_override_or_default(args.root_ca_override.as_deref())
+    let anchors = TrustAnchorStore::load_icp_brasil_or_override(args.root_ca_override.as_deref())
         .context("load ICP-Brasil trust anchors")?;
     let certpic_bytes = std::fs::read(&args.certpic_cert)
         .with_context(|| format!("read CERTPIC cert {}", args.certpic_cert.display()))?;

@@ -21,6 +21,18 @@ async fn main() {
             "Erro ao iniciar endpoint /metrics do OmniNode"
         );
     }
+    let health_state = OmniNodeHealthState::new(false);
+    let health_addr: SocketAddr = std::env::var("OMNINODE_HEALTH_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9102".into())
+        .parse()
+        .expect("OMNINODE_HEALTH_ADDR must be a valid SocketAddr");
+    if let Err(err) = spawn_loopback_health_server(health_addr, health_state.clone()).await {
+        tracing::error!(
+            service = "omninode",
+            error = %err,
+            "Erro ao iniciar endpoint /healthz /readyz do OmniNode"
+        );
+    }
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, 9001);
     health_state.set_ready(true);
@@ -32,6 +44,8 @@ async fn main() {
     if let Err(err) = server.run().await {
         health_state.set_ready(false);
         tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
+        arkhe_telemetry::shutdown(telemetry).await;
         std::process::exit(1);
     }
+    arkhe_telemetry::shutdown(telemetry).await;
 }

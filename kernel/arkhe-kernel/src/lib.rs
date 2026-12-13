@@ -295,7 +295,6 @@ pub struct ContainmentGate<R: PolicyResolver> {
     constitutional_enforcer: ConstitutionalEnforcer,
     constitutional_matrix: ConstitutionalEnforcementMatrix,
     matrix_completeness: Result<(), MatrixCompletenessError>,
-    constitutional_enforcer: ConstitutionalEnforcer,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -350,7 +349,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
-            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -416,11 +414,10 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
+            agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
-            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -443,11 +440,10 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
+            agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
-            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -1279,7 +1275,6 @@ pub mod authorized_action_executor;
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
-pub mod constitutional;
 pub mod constitutional_matrix;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;

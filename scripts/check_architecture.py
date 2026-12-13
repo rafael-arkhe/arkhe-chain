@@ -176,7 +176,7 @@ def main():
     try: vendors|=independent_paths(ROOT, architecture, workspace['members'])
     except ValueError as error: errors.append(str(error))
     excluded_paths={(ROOT/p).resolve() for p in workspace.get('exclude', [])}
-    discovered_crates=discover_crates(ROOT, ['apps','kernel','cognition','governance','work','evidence','orchestration','storage','verification','integration','integrations','barrier','state','probes','models','formal','eval','p2p'], vendors | excluded_paths)
+    discovered_crates=discover_crates(ROOT, ['apps','kernel','cognition','governance','work','evidence','orchestration','storage','verification','integration','integrations','barrier','state','probes','models','formal','eval','p2p','packaging'], vendors | excluded_paths)
     check(discovered_crates==set(workspace['members']),'active Rust crate missing from the unified workspace')
     for component in architecture['components']:
         # Separate repositories are absent from a clean checkout; an absent path hides nothing.

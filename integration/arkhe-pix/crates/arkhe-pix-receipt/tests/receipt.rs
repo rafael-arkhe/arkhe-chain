@@ -196,30 +196,16 @@ fn metadata_duplicate_is_rejected_before_verification() {
 
 #[test]
 fn pinned_golden_receipt_digest_signature_and_canonical_bytes() {
-    let raw = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/receipt-clear.json"
-    ));
-    let expected = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/golden-outcome.json"
-    ));
-    let key = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/keys/test-signer.pub.hex"
-    ))
-    .trim();
+    let raw = include_str!("../../../tests/fixtures/receipt-clear.json");
+    let expected = include_str!("../../../tests/fixtures/golden-outcome.json");
+    let key = include_str!("../../../tests/fixtures/keys/test-signer.pub.hex").trim();
     let outcome = verify_receipt_json(raw, key);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&outcome).unwrap(),
         serde_json::from_str::<serde_json::Value>(expected).unwrap()
     );
     let signed: SignedReceipt = serde_json::from_str(raw).unwrap();
-    let canonical = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/golden-canonical.hex"
-    ))
-    .trim();
+    let canonical = include_str!("../../../tests/fixtures/golden-canonical.hex").trim();
     assert_eq!(
         hex::encode(serde_jcs::to_vec(&signed.receipt).unwrap()),
         canonical

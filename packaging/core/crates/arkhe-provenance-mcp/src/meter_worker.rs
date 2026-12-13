@@ -7,12 +7,13 @@
 use crate::billing_api::{self, StripeApiClient, StripeApiError};
 use crate::cloud::MetricsRegistry;
 use arkhe_platform::{
-    build_stripe_usage_payload, BillingLedger, StripeBillingConfig, StripeUsagePayload,
+    build_stripe_usage_payload, BillingLedger, CommercialPlan, StripeBillingConfig,
+    StripeUsagePayload,
 };
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -177,6 +178,10 @@ impl MeterSyncWorker {
         self.max_concurrency = max_concurrency.max(1);
         self
     }
+
+    /// Retained for consumer call-site compatibility; unsent tenants are
+    /// discovered directly from PostgreSQL via `arkhe_discover_unsent_meter_tenants`.
+    pub fn register_tenant(&self, _tenant_id: &str) {}
 
     /// Execute one flush pass across all unsent meter events.
     pub async fn flush_once(&self) -> SyncPassReport {
@@ -365,7 +370,6 @@ impl MeterSyncWorker {
                                     .fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        billing_api::pg_release_tenant_sync_lock(lock_conn, &tenant_id).await;
                     }
                 }
                 Err(err) => {

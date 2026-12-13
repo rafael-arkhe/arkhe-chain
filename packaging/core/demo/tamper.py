@@ -47,11 +47,13 @@ PATHS = (
 
 
 def binary():
-    for name in ("arkhe-provenance-mcp.exe", "arkhe-provenance-mcp"):
-        path = ROOT / "target" / "debug" / name
-        if path.is_file():
-            return path
-    raise SystemExit("build packaging/core first: cargo build -p arkhe-provenance-mcp")
+    repo_root = ROOT.parents[1]
+    for base in (repo_root, ROOT):
+        for name in ("arkhe-provenance-mcp.exe", "arkhe-provenance-mcp"):
+            path = base / "target" / "debug" / name
+            if path.is_file():
+                return path
+    raise SystemExit("build arkhe-provenance-mcp first: cargo build -p arkhe-provenance-mcp")
 
 
 def run(args):

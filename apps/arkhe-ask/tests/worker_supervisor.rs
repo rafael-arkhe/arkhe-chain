@@ -63,7 +63,7 @@ impl OutboxWorkerDriver for SharedMockDriver {
         if self
             .0
             .connect_failures_remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .is_ok()
         {
             return Err("mock kafka broker unreachable".into());
@@ -75,7 +75,7 @@ impl OutboxWorkerDriver for SharedMockDriver {
         if self
             .0
             .relay_failures_remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .is_ok()
         {
             return Err("mock kafka publish timeout".into());

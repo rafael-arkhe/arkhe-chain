@@ -133,10 +133,10 @@ async fn main() {
     };
     let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
-    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(30));
-    let custody = AskCustodyConfig::from_env()
+    let mut outbox_worker: Option<tokio::task::JoinHandle<()>> = None;
+    let custody = arkhe_ask::events::AskCustodyConfig::from_env()
         .unwrap_or_else(|e| panic!("arkhe-ask custody configuration: {e}"))
         .map(Arc::new);
     let app = if !database_url.trim().is_empty() {

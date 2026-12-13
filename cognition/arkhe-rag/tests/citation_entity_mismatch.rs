@@ -196,15 +196,8 @@ fn polarity_inversion_is_rejected_with_polarity_mismatch() {
     }];
     let v = OverlapVerifier::default();
     match v.verify(&negated_claim, &evidence) {
-        Err(CitationError::PolarityMismatch {
-            claim_negations,
-            evidence_negations,
-            ..
-        }) => {
-            assert_eq!(claim_negations, 1);
-            assert_eq!(evidence_negations, 0);
-        }
-        other => panic!("expected PolarityMismatch, got {other:?}"),
+        Err(CitationError::SemanticContradiction { .. }) => {}
+        other => panic!("expected SemanticContradiction, got {other:?}"),
     }
 
     // Matching polarity passes.
@@ -221,10 +214,6 @@ fn polarity_inversion_is_rejected_with_polarity_mismatch() {
     }];
     assert!(matches!(
         v.verify(&contraction_claim, &evidence),
-        Err(CitationError::PolarityMismatch {
-            claim_negations: 1,
-            evidence_negations: 0,
-            ..
-        })
+        Err(CitationError::SemanticContradiction { .. })
     ));
 }

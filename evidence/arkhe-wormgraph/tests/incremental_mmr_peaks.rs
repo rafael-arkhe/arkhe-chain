@@ -67,6 +67,7 @@ fn make_proof(worker: &WorkerExecutionRecord, intent: &WorkIntent) -> ProofCarry
             artifact_digest: Digest32([0xEE; 32]),
         },
         zk_receipt: None,
+        tee_receipt: None,
     }))
 }
 

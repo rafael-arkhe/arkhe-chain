@@ -462,6 +462,7 @@ fn bounded_release_read(path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrustStoreFile {
@@ -469,6 +470,7 @@ struct TrustStoreFile {
     anchors: Vec<TrustStoreAnchorEntry>,
 }
 
+#[cfg(test)]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrustStoreAnchorEntry {
@@ -476,6 +478,7 @@ struct TrustStoreAnchorEntry {
     public_key_hex: String,
 }
 
+#[cfg(test)]
 fn load_trust_store_file(
     path: &str,
 ) -> anyhow::Result<arkhe_governance::policy_bundle::TrustStore> {
@@ -500,6 +503,7 @@ fn load_trust_store_file(
     Ok(store)
 }
 
+#[cfg(test)]
 fn load_signing_key(
     signing_key_env: Option<&str>,
     signing_key_file: Option<&str>,
@@ -526,6 +530,7 @@ fn load_signing_key(
     Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_verify_spdx(
     policy_bundle_path: &str,
@@ -604,6 +609,7 @@ fn run_verify_spdx(
     }))
 }
 
+#[cfg(test)]
 fn run_sign_sbom(
     spdx_path: &str,
     artifact_path: &str,
@@ -640,6 +646,7 @@ fn run_sign_sbom(
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_sign_license_policy(
     key_id: &str,
@@ -671,6 +678,8 @@ fn run_sign_license_policy(
         permitted_obligations,
         require_zk: false,
         zk_config: None,
+        require_tee: false,
+        tee_config: None,
         trusted_sbom_issuers: BTreeMap::from([(sbom_issuer_key_id.to_string(), sbom_pubkey)]),
         sbom_issuer_threshold: 1,
     };

@@ -4,6 +4,7 @@ use arkhe_core::{
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
+use arkhe_learning::dream_rsi::{ShadowTracePayload, SHADOW_TRACE_PAYLOAD_DOMAIN};
 fn intent() -> WorkIntent {
     WorkIntent {
         requested_by: "test".into(),

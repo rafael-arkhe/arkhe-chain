@@ -15,7 +15,6 @@
     "state/arkhe-state",
     "probes/arkhe-probes",
     "probes/arkhe-observability",
-    "evidence/arkhe-mmr",
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-memory",
     "governance/arkhe-governance",
@@ -66,10 +65,34 @@
     "p2p/crates/common/arkhe-test-utils",
     "p2p/crates/l1-distribution/arkhe-omninode-client",
     "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
-    "p2p/services/l4-governance-gateway",
-    "p2p/services/governance-sidecar",
+    "p2p/crates/l1-distribution/arkhe-petals-adapter",
+    "p2p/crates/l2-provenance/arkhe-spice",
+    "p2p/crates/l2-provenance/arkhe-afir",
+    "p2p/crates/l2-provenance/arkhe-inference-router",
+    "p2p/crates/l3-evidence/arkhe-mobile-wer",
+    "p2p/crates/l3-evidence/arkhe-mobile-mmr",
+    "p2p/crates/l3-evidence/arkhe-mobile-verify",
+    "p2p/crates/l4-governance/arkhe-openclaw",
+    "p2p/crates/l4-governance/arkhe-ann-spec",
+    "p2p/crates/l4-governance/arkhe-ann-py",
+    "p2p/services/hyperspace-node",
     "p2p/services/omninode",
-    "p2p/services/hyperspace-node"
+    "p2p/services/governance-sidecar",
+    "p2p/services/l4-governance-gateway",
+    "p2p/arkhe-p2p-test",
+    "p2p/tests",
+    "packaging/core/crates/arkhe-flow",
+    "packaging/core/crates/arkhe-storage",
+    "packaging/core/crates/arkhe-provenance-mcp",
+    "packaging/core/crates/arkhe-platform",
+    "packaging/core/crates/arkhe-anonymize",
+    "integration/arkhe-ritual",
+    "integration/arkhe-pix/crates/arkhe-pix-receipt",
+    "integration/arkhe-pix/crates/arkhe-pix-bcb",
+    "integration/arkhe-pix/crates/arkhe-pix-bcb-native",
+    "integration/arkhe-pix/crates/arkhe-pix-gateway",
+    "integration/arkhe-pix/crates/arkhe-pix-cli",
+    "integration/arkhe-pix/crates/arkhe-pix-wasm"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
@@ -808,14 +831,6 @@
       "reason": "Experimento KYA com crates pr\u00f3prias e lockfile independente."
     },
     {
-      "path": "integration/arkhe-pix",
-      "reason": "Prot\u00f3tipo Pix com crates pr\u00f3prias e lockfile independente."
-    },
-    {
-      "path": "integration/arkhe-ritual",
-      "reason": "Experimento isolado com workspace pr\u00f3prio."
-    },
-    {
       "path": "integrations/superapp-pilot",
       "reason": "Piloto SuperApp com workspace pr\u00f3prio."
     },
@@ -840,12 +855,12 @@
       "reason": "Pacote isolado de devnet com c\u00f3pias locais dos crates e lock pr\u00f3prio. N\u00e3o substitui kernel/arkhe-chain."
     },
     {
-      "path": "packaging/core",
-      "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diret\u00f3rio e endpoint de verifica\u00e7\u00e3o. Workspace e lock pr\u00f3prios. N\u00e3o substitui o runtime nem o verify-core."
-    },
-    {
       "path": "verification/c2pa-sidecar",
       "reason": "Sidecar nativo isolado baseado em c2pa-rs para valida\u00e7\u00e3o padr\u00e3o COSE_Sign1, X.509 e JUMBF offline; mant\u00e9m arkhe-verify-core e o bundle WASM livres de depend\u00eancias X.509."
+    },
+    {
+      "path": "verification/spdx-zk-guest",
+      "reason": "Programa guest determin\u00edstico RISC Zero zkVM (spdx-zk-guest) com workspace e lockfile pr\u00f3prios para isolamento do perfil de compila\u00e7\u00e3o zkVM."
     },
     {
       "path": "orchestration/arkhe-health-agent",

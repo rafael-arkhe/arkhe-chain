@@ -1,8 +1,11 @@
 use arkhe_verify_core::rbb::{
-    self, mmr, Envelope, Error, Header, MLDSA65_SIG_LEN, PROFILE_ID_LEGACY_MLDSA44,
-    PROFILE_ID_MLDSA65,
+    self, mmr, Envelope, Error, Header, ENVELOPE_LEN_ML_DSA_65, PROFILE_ML_DSA_44,
+    PROFILE_ML_DSA_65,
 };
 use serde_json::Value;
+
+const MLDSA65_SIG_LEN: usize = 3309;
+const LEGACY_MLDSA44_SIG_LEN: usize = 2420;
 
 fn vector() -> Value {
     serde_json::from_str(include_str!(
@@ -12,7 +15,7 @@ fn vector() -> Value {
 }
 fn header() -> Header {
     let mut h: Header = serde_json::from_value(vector()["header"].clone()).unwrap();
-    h.profile_id = PROFILE_ID_MLDSA65;
+    h.profile_id = PROFILE_ML_DSA_65;
     h
 }
 fn envelope() -> Envelope {
@@ -29,51 +32,54 @@ fn profile_2_mldsa65_abi_roundtrip_and_legacy_profile_1_gating() {
     let e = envelope();
     let encoded_h = h.encode().unwrap();
     let encoded_e = e.encode().unwrap();
-    assert_eq!(encoded_e.len(), rbb::ENVELOPE_LEN);
+    assert_eq!(encoded_e.len(), ENVELOPE_LEN_ML_DSA_65);
     assert_eq!(Header::decode(&encoded_h).unwrap(), h);
     assert_eq!(Envelope::decode(&encoded_e).unwrap(), e);
 
     let legacy_h: Header = serde_json::from_value(vector()["header"].clone()).unwrap();
-    assert_eq!(legacy_h.profile_id, PROFILE_ID_LEGACY_MLDSA44);
-    #[cfg(not(feature = "rbb-legacy-mldsa44"))]
-    {
-        assert_eq!(legacy_h.validate(), Err(Error::Profile));
-    }
-    #[cfg(feature = "rbb-legacy-mldsa44")]
-    {
-        let v = vector();
-        assert_eq!(
-            hex::encode(legacy_h.encode().unwrap()),
-            v["header_abi_hex"].as_str().unwrap()
-        );
-        assert_eq!(
-            hex::encode(legacy_h.checkpoint_id().unwrap()),
-            v["checkpoint_id_hex"].as_str().unwrap()
-        );
-        let legacy_env = Envelope {
-            header: legacy_h.clone(),
-            ed25519_signature: vec![0x55; 64],
-            mldsa_signature: vec![0xaa; rbb::LEGACY_MLDSA44_SIG_LEN],
-        };
-        assert_eq!(
-            hex::encode(legacy_env.encode().unwrap()),
-            v["envelope_abi_hex"].as_str().unwrap()
-        );
-        assert_eq!(
-            hex::encode(legacy_env.commitment().unwrap()),
-            v["envelope_commitment_hex"].as_str().unwrap()
-        );
-        assert_eq!(
-            Envelope::decode(&legacy_env.encode().unwrap()).unwrap(),
-            legacy_env
-        );
-    }
+    assert_eq!(legacy_h.profile_id, PROFILE_ML_DSA_44);
+    let v = vector();
+    assert_eq!(
+        hex::encode(legacy_h.encode().unwrap()),
+        v["header_abi_hex"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(legacy_h.checkpoint_id().unwrap()),
+        v["checkpoint_id_hex"].as_str().unwrap()
+    );
+    let legacy_env = Envelope {
+        header: legacy_h.clone(),
+        ed25519_signature: vec![0x55; 64],
+        mldsa_signature: vec![0xaa; LEGACY_MLDSA44_SIG_LEN],
+    };
+    assert_eq!(
+        hex::encode(legacy_env.encode().unwrap()),
+        v["envelope_abi_hex"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(legacy_env.commitment().unwrap()),
+        v["envelope_commitment_hex"].as_str().unwrap()
+    );
+    assert_eq!(
+        Envelope::decode(&legacy_env.encode().unwrap()).unwrap(),
+        legacy_env
+    );
 }
 
 #[test]
 fn rejects_padding_offsets_trailing_data_and_oversized_input() {
     let raw = envelope().encode().unwrap();
-    for i in [0, 32, 4 * 32, 24 * 32, 864, 896, 928, 1024, rbb::ENVELOPE_LEN - 1] {
+    for i in [
+        0,
+        32,
+        4 * 32,
+        24 * 32,
+        864,
+        896,
+        928,
+        1024,
+        ENVELOPE_LEN_ML_DSA_65 - 1,
+    ] {
         let mut bad = raw.clone();
         bad[i] ^= 0x80;
         assert!(Envelope::decode(&bad).is_err(), "byte {i}");

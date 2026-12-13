@@ -40,7 +40,42 @@ async fn question_through_http_hybrid_reranking_citations_and_inclusion() {
     let snapshot = corpus();
     let retriever = store(Ok(vec![snapshot[1].clone(), snapshot[0].clone()]));
     let root = retriever.snapshot_root("a").unwrap();
-    let trust = retriever.snapshot_trust("a").unwrap();
+    let root_b = retriever.snapshot_root("b").unwrap();
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x5Au8; 32]);
+    let trust = arkhe_ask::providers::invariant::SnapshotCheckpointTrust::single_key(
+        "snap-key-1",
+        signing_key.verifying_key().to_bytes(),
+    );
+    let mut checkpoints = std::collections::BTreeMap::new();
+    checkpoints.insert(
+        "a".to_string(),
+        arkhe_ask::providers::invariant::SignedSnapshotCheckpoint::sign(
+            "a",
+            "snap-a-1",
+            root,
+            2,
+            1_700_000_000,
+            "snap-key-1",
+            &signing_key,
+        )
+        .unwrap(),
+    );
+    checkpoints.insert(
+        "b".to_string(),
+        arkhe_ask::providers::invariant::SignedSnapshotCheckpoint::sign(
+            "b",
+            "snap-b-1",
+            root_b,
+            1,
+            1_700_000_000,
+            "snap-key-1",
+            &signing_key,
+        )
+        .unwrap(),
+    );
+    let retriever = retriever
+        .with_signed_checkpoints(checkpoints, &trust)
+        .unwrap();
     let app = arkhe_ask::router(Box::new(retriever), Box::new(EchoProvider));
     let response = app
         .oneshot(
@@ -62,16 +97,20 @@ async fn question_through_http_hybrid_reranking_citations_and_inclusion() {
     assert_eq!(answer.chunk_evidence.len(), 1);
     let proof = &answer.chunk_evidence[0];
     assert!(proof.verify("a", &root));
-    assert!(proof.verify_authenticated("a", &trust));
+    assert!(proof.verify_with_checkpoint("a", &trust).is_ok());
     assert!(!proof.verify("b", &root));
-    assert!(!proof.verify_authenticated("b", &trust));
+    assert!(proof.verify_with_checkpoint("b", &trust).is_err());
     assert!(!proof.verify("a", &[0; 32]));
-    let mut forged_trust = trust.clone();
-    forged_trust.public_key[0] ^= 1;
-    assert!(!proof.verify_authenticated("a", &forged_trust));
+    let mut forged_key = signing_key.verifying_key().to_bytes();
+    forged_key[0] ^= 1;
+    let forged_trust = arkhe_ask::providers::invariant::SnapshotCheckpointTrust::single_key(
+        "snap-key-1",
+        forged_key,
+    );
+    assert!(proof.verify_with_checkpoint("a", &forged_trust).is_err());
     let mut unsigned = proof.clone();
     unsigned.snapshot_checkpoint = None;
-    assert!(!unsigned.verify_authenticated("a", &trust));
+    assert!(unsigned.verify_with_checkpoint("a", &trust).is_err());
     let mut tampered = proof.clone();
     tampered.text.push('!');
     assert!(!tampered.verify("a", &root));

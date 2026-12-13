@@ -294,6 +294,11 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
     })
 }
 
+/// Flush pending spans and shut down a [`TelemetryGuard`] with a bounded timeout.
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
 /// Shared graceful shutdown signal future listening for `SIGINT` and (on Unix) `SIGTERM`.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
@@ -516,3 +521,8 @@ mod http_axum {
 
 #[cfg(feature = "axum")]
 pub use http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+
+#[cfg(feature = "axum")]
+pub mod http {
+    pub use super::http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+}

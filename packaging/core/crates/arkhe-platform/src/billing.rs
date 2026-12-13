@@ -426,21 +426,6 @@ fn json_nested_metadata_str(obj: &serde_json::Value, path: &[&str], key: &str) -
     json_metadata_str(cur, key)
 }
 
-fn json_datetime(val: &serde_json::Value) -> Option<DateTime<Utc>> {
-    if let Some(ts) = val.as_i64() {
-        return DateTime::<Utc>::from_timestamp(ts, 0);
-    }
-    if let Some(s) = val.as_str() {
-        if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
-            return Some(dt.with_timezone(&Utc));
-        }
-        if let Ok(secs) = s.trim().parse::<i64>() {
-            return DateTime::<Utc>::from_timestamp(secs, 0);
-        }
-    }
-    None
-}
-
 fn parse_invoice_webhook_data(
     obj: &serde_json::Value,
 ) -> anyhow::Result<StripeWebhookInvoiceData> {
@@ -512,6 +497,21 @@ fn parse_invoice_webhook_data(
         hosted_invoice_url,
         invoice_pdf_url,
     })
+}
+
+fn parse_timestamp_value(val: &serde_json::Value) -> Option<DateTime<Utc>> {
+    if let Some(secs) = val.as_i64() {
+        return DateTime::from_timestamp(secs, 0);
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+            return Some(dt.with_timezone(&Utc));
+        }
+        if let Ok(secs) = s.trim().parse::<i64>() {
+            return DateTime::from_timestamp(secs, 0);
+        }
+    }
+    None
 }
 
 fn parse_subscription_webhook_data(

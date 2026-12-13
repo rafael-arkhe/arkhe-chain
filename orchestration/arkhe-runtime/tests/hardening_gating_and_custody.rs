@@ -191,7 +191,7 @@ async fn broker_routed_executor_enqueues_external_effects_and_restricts_local_ex
     let (_, binding) = signed_policy_resolver(false, now);
     let store = Arc::new(WormGraph::new());
     let local_exec =
-        Arc::new(ExecAdapterCapabilityExecutor::local_evidence_only_with_store(store.clone()));
+        Arc::new(ExecAdapterCapabilityExecutor::default_with_store(store.clone()));
     let queue = Arc::new(InMemoryBrokerDispatchEnqueue::default());
     let routed = BrokerRoutedCapabilityExecutor::new(
         "tenant-alpha",

@@ -45,13 +45,7 @@ struct Cli {
     keys_dir: Option<PathBuf>,
     /// PostgreSQL connection URL for durable AP2 challenge nonces (or ARKHE_AP2_DATABASE_URL / DATABASE_URL).
     #[arg(long)]
-    kms_key_id: Option<String>,
-    /// Pinned Ed25519 public key (64 hex chars) of the KMS/HSM role key (or ARKHE_AP2_ROLE_KMS_PUBLIC_KEY_HEX).
-    #[arg(long)]
-    kms_public_key_hex: Option<String>,
-    /// Optional environment variable holding the bearer token for KMS authentication (or ARKHE_AP2_ROLE_KMS_TOKEN_ENV).
-    #[arg(long)]
-    kms_token_env: Option<String>,
+    database_url: Option<String>,
     /// Challenge nonce TTL in seconds (1..=3600; or ARKHE_AP2_CHALLENGE_TTL_SECS).
     #[arg(long)]
     challenge_ttl_secs: Option<i64>,
@@ -64,13 +58,6 @@ struct Ap2RoleConfigFile {
     trusted_issuer_keys: BTreeMap<String, String>,
     /// Map of trusted Shopping Agent / Merchant `iss` -> 64-char hex Ed25519 public key.
     trusted_checkout_keys: BTreeMap<String, String>,
-}
-
-fn decode_hex_32(raw: &str, label: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("{label} must decode to exactly 32 bytes"))
 }
 
 fn decode_key_map(

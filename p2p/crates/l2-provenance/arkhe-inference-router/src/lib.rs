@@ -681,10 +681,8 @@ mod tests {
         assert_eq!(router.chain_len(), 1);
     }
 
-    #[cfg(any(feature = "zkml-halo2", feature = "zkml-risc0"))]
     struct TestVerifiedTdxBackend;
 
-    #[cfg(any(feature = "zkml-halo2", feature = "zkml-risc0"))]
     #[async_trait::async_trait]
     impl TeeVerifierBackend for TestVerifiedTdxBackend {
         fn verify_quote(

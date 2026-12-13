@@ -41,7 +41,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
-  "orchestration/arkhe-telemetry",
+  "orchestration/arkhe-health",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
@@ -99,6 +99,22 @@ members = [
   "p2p/services/l4-governance-gateway",
   "p2p/arkhe-p2p-test",
   "p2p/tests",
+
+  # Packaging Core (Gate 0 & Platform)
+  "packaging/core/crates/arkhe-flow",
+  "packaging/core/crates/arkhe-storage",
+  "packaging/core/crates/arkhe-provenance-mcp",
+  "packaging/core/crates/arkhe-platform",
+  "packaging/core/crates/arkhe-anonymize",
+
+  # Ritual & Pix Integrations
+  "integration/arkhe-ritual",
+  "integration/arkhe-pix/crates/arkhe-pix-receipt",
+  "integration/arkhe-pix/crates/arkhe-pix-bcb",
+  "integration/arkhe-pix/crates/arkhe-pix-bcb-native",
+  "integration/arkhe-pix/crates/arkhe-pix-gateway",
+  "integration/arkhe-pix/crates/arkhe-pix-cli",
+  "integration/arkhe-pix/crates/arkhe-pix-wasm",
 ]
 
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
@@ -113,6 +129,8 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
+arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
@@ -133,11 +151,16 @@ arkhe-mobile-verify = { path = "p2p/crates/l3-evidence/arkhe-mobile-verify" }
 arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
+arkhe-pix-bcb = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb" }
+arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-native" }
+arkhe-pix-receipt = { path = "integration/arkhe-pix/crates/arkhe-pix-receipt" }
 
 # Unified shared external dependencies
 anyhow = "1"
+async-nats = "0.40"
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
 blake3 = "1.5"
 chrono = { version = "0.4", features = ["serde"] }
 ciborium = "0.2"
@@ -145,6 +168,7 @@ cid = { version = "0.11", default-features = false, features = ["alloc", "serde-
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 fips204 = "0.4"
+futures-util = "0.3"
 getrandom = { version = "0.2", features = ["js"] }
 hex = "0.4"
 k256 = { version = "0.14", features = ["schnorr"] }
@@ -153,6 +177,7 @@ postcard = { version = "1.0", features = ["alloc"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
+serde_jcs = "=0.2.0"
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
@@ -169,6 +194,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 metrics = "0.24"
 axum-prometheus = "0.10.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"

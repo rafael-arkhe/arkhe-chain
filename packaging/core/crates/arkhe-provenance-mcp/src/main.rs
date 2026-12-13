@@ -534,6 +534,9 @@ async fn main() -> anyhow::Result<()> {
                         caller_token_signing_seed,
                         revocations,
                         rate_limiter,
+                        entitlement_cache,
+                        meter_publisher,
+                        broker,
                         stripe_billing,
                         stripe_checkout,
                         stripe_client,
@@ -541,6 +544,7 @@ async fn main() -> anyhow::Result<()> {
                         summary_cache,
                         quota_alerts,
                         billing_ledger,
+                        enforce_billing_status,
                         api_keys: std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new()),
                         metrics: std::sync::Arc::clone(&metrics),
                     },
@@ -548,11 +552,8 @@ async fn main() -> anyhow::Result<()> {
             )
             .with_graceful_shutdown(arkhe_platform::telemetry::shutdown_signal())
             .await?;
-            let _ = worker_shutdown_tx.send(true);
-            if let Some(handle) = worker_handle {
-                let _ = handle.await;
-            }
-            if let Some(handle) = alert_eval_handle {
+            let _ = shutdown_tx.send(true);
+            for handle in bg_handles {
                 let _ = handle.await;
             }
             arkhe_platform::telemetry::shutdown(telemetry).await;

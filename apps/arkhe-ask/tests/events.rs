@@ -26,12 +26,12 @@ struct Spy {
 }
 #[async_trait]
 impl ProofJournal for Spy {
-    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
+    async fn record(&self, _proof: &CitationProof) -> Result<(), String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail {
             Err("unavailable".into())
         } else {
-            Ok(VerifiedEvent::deterministic(proof.clone()).event_id)
+            Ok(())
         }
     }
 }

@@ -46,6 +46,8 @@ fn main() {
         zk_config: None,
         trusted_sbom_issuers: BTreeMap::from([("arkhe-release-sbom-issuer-v1".into(), issuer_pk)]),
         sbom_issuer_threshold: 1,
+        require_tee: false,
+        tee_config: None,
     };
 
     // Valid 2026-01-01T00:00:00Z .. 2036-01-01T00:00:00Z

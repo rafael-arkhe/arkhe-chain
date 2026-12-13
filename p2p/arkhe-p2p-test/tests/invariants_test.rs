@@ -722,8 +722,7 @@ fn test_committed_policy_files_enforced() {
 fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum() {
     use arkhe_openclaw::{
         BftConsensusSimulator, BftRoundState, BftVote, GovernanceExecutionGate,
-        GovernanceGateError, HumanQuorumAttestation, HumanQuorumRegistry, ProposalScope,
-        SignedGovernanceEnvelope, DEFAULT_MAX_ATTESTATION_AGE_SECS,
+        GovernanceGateError, HumanQuorumAttestation, ProposalScope,
     };
     use ed25519_dalek::{SigningKey, VerifyingKey};
     use std::collections::HashMap;
@@ -752,8 +751,8 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         humans.insert(id.clone(), sk.verifying_key());
         human_keys.push((id, sk));
     }
-    let human_registry = HumanQuorumRegistry::new("arkhe-invariants", 1, humans, 2)
-        .expect("valid 2-of-3 human quorum registry");
+    let gate = GovernanceExecutionGate::new(humans, 2)
+        .expect("valid 2-of-3 human quorum governance execution gate");
 
     let now = 1_770_000_100;
     let proposal = SelfImprovementProposal::new_with_scope(
