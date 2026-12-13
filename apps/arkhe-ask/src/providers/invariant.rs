@@ -1,9 +1,10 @@
 //! Hybrid search over an explicit immutable invariant-text snapshot.
-//! Dense hits must match that snapshot exactly. Roots are local commitments,
-//! not authenticated ontology versions or externally anchored checkpoints.
+//! Dense hits must match that snapshot exactly. Snapshot roots are authenticated
+//! via Ed25519 signed snapshot checkpoints.
 use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
 use arkhe_rag::retrieval::{Bm25Index, Document, HybridRetriever, OverlapReranker, Reranker};
+use arkhe_rag::{PinnedSnapshotKey, SignedSnapshotCheckpoint as RagSignedSnapshotCheckpoint};
 use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof_at, ProofStep};
 pub use arkhe_verify_core::snapshot_checkpoint::{
     SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
@@ -30,6 +31,9 @@ pub struct ChunkEvidence {
     /// Optional signed corpus snapshot checkpoint authenticating `inclusion_proof.root`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_checkpoint: Option<SignedSnapshotCheckpoint>,
+    /// Optional `arkhe-rag` signed snapshot checkpoint verified against `PinnedSnapshotKey`s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rag_snapshot_checkpoint: Option<RagSignedSnapshotCheckpoint>,
 }
 
 fn leaf(tenant: &str, id: &str, text: &str) -> Vec<u8> {
@@ -43,6 +47,9 @@ fn leaf(tenant: &str, id: &str, text: &str) -> Vec<u8> {
 impl ChunkEvidence {
     /// Caller must obtain the expected root through an independently trusted channel.
     pub fn verify(&self, tenant: &str, expected_root: &[u8; 32]) -> bool {
+        if *expected_root == [0u8; 32] {
+            return false;
+        }
         let bytes = leaf(&self.tenant_id, &self.id, &self.text);
         self.tenant_id == tenant
             && &self.inclusion_proof.root == expected_root
@@ -78,6 +85,25 @@ impl ChunkEvidence {
         }
         Ok(())
     }
+
+    /// Verifies both the Ed25519-signed `arkhe-rag` snapshot checkpoint against `pinned_keys`
+    /// and the MMR inclusion proof against that authenticated root.
+    pub fn verify_authenticated(
+        &self,
+        tenant: &str,
+        pinned_keys: &[PinnedSnapshotKey],
+    ) -> bool {
+        let Some(checkpoint) = self.rag_snapshot_checkpoint.as_ref() else {
+            return false;
+        };
+        if checkpoint
+            .verify(tenant, self.inclusion_proof.leaf_count, pinned_keys)
+            .is_err()
+        {
+            return false;
+        }
+        self.verify(tenant, &checkpoint.root)
+    }
 }
 
 struct TenantSnapshot {
@@ -86,6 +112,7 @@ struct TenantSnapshot {
     positions: BTreeMap<String, usize>,
     root: [u8; 32],
     checkpoint: Option<SignedSnapshotCheckpoint>,
+    rag_checkpoint: Option<RagSignedSnapshotCheckpoint>,
 }
 
 pub struct InvariantRetriever<S> {
@@ -139,6 +166,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                     positions,
                     root,
                     checkpoint: None,
+                    rag_checkpoint: None,
                 },
             );
         }
@@ -162,6 +190,31 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         Ok(self)
     }
 
+    /// Binds a signed `arkhe-rag` snapshot checkpoint to every tenant snapshot after verifying
+    /// each signature against `pinned_keys`. Fails closed if any tenant is missing
+    /// a valid checkpoint or if any checkpoint fails verification.
+    pub fn with_snapshot_checkpoints(
+        mut self,
+        mut checkpoints: BTreeMap<String, RagSignedSnapshotCheckpoint>,
+        pinned_keys: &[PinnedSnapshotKey],
+    ) -> Result<Self, String> {
+        for (tenant, snapshot) in &mut self.snapshots {
+            let checkpoint = checkpoints
+                .remove(tenant)
+                .ok_or_else(|| format!("missing signed snapshot checkpoint for tenant {tenant}"))?;
+            checkpoint
+                .verify(tenant, snapshot.leaves.len(), pinned_keys)
+                .map_err(|e| format!("invalid snapshot checkpoint for tenant {tenant}: {e}"))?;
+            if checkpoint.root != snapshot.root {
+                return Err(format!(
+                    "snapshot checkpoint root mismatch for tenant {tenant}"
+                ));
+            }
+            snapshot.rag_checkpoint = Some(checkpoint);
+        }
+        Ok(self)
+    }
+
     pub fn snapshot_root(&self, tenant: &str) -> Option<[u8; 32]> {
         self.snapshots.get(tenant).map(|s| s.root)
     }
@@ -170,6 +223,10 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         self.snapshots
             .get(tenant)
             .and_then(|s| s.checkpoint.as_ref())
+    }
+
+    pub fn snapshot_leaf_count(&self, tenant: &str) -> Option<usize> {
+        self.snapshots.get(tenant).map(|s| s.leaves.len())
     }
 
     async fn search(&self, tenant: &str, query: &str, k: usize) -> Result<RetrievalBatch, String> {
@@ -247,6 +304,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                     steps,
                 },
                 snapshot_checkpoint: snapshot.checkpoint.clone(),
+                rag_snapshot_checkpoint: snapshot.rag_checkpoint.clone(),
             });
         }
         Ok(batch)

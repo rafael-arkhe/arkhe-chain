@@ -1,7 +1,7 @@
 use arkhe_ask::custody_client::HttpCustodyClient;
 use arkhe_ask::pipeline::{AskResponse, ChunkStore, StoredChunk};
 use arkhe_ask::providers::{invariant::InvariantRetriever, EchoProvider};
-use arkhe_ask::router_with_custody;
+use arkhe_ask::router_with_custody_client;
 use arkhe_custody::bundle::{
     verify_custody_bundle_offline, MultiRailCustodyBundle, OfflineCustodyTrust,
 };
@@ -189,7 +189,7 @@ async fn ask_commits_to_arkhe_custody_without_kafka_and_verifies_proof_offline()
     )
     .unwrap();
     let retriever = build_signed_retriever(&snapshot_sk, snapshot_trust.clone());
-    let ask_app = router_with_custody(
+    let ask_app = router_with_custody_client(
         Box::new(retriever),
         Box::new(EchoProvider),
         None,
@@ -274,7 +274,7 @@ async fn ask_fails_closed_503_when_custody_service_is_unreachable() {
         Duration::from_secs(2),
     )
     .unwrap();
-    let ask_app = router_with_custody(
+    let ask_app = router_with_custody_client(
         Box::new(retriever),
         Box::new(EchoProvider),
         None,

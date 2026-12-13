@@ -405,16 +405,15 @@ impl<R: PolicyResolver> Runtime<R> {
 
         // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
         let authorization_ref = match self
-            .authorize_protected_work_with_formal(
+            .authorize_protected_work(
                 store,
                 intent,
                 admitted_analysis,
                 policy,
-                Some(verifier),
-                &verified_metrics,
                 review_decision,
                 human_review,
                 now,
+                &verified_metrics,
             )
             .await
         {
@@ -422,8 +421,13 @@ impl<R: PolicyResolver> Runtime<R> {
             AuthorizationDecision::Reject { reason } => {
                 let denial_hash = Digest32::blake3(
                     b"AKG:RUNTIME:CONTAINMENT_DENIAL:v1\0",
-                    format!("{}:{}:{}", intent.digest().to_hex(), formal_hash.to_hex(), reason)
-                        .as_bytes(),
+                    format!(
+                        "{}:{}:{}",
+                        intent.digest().to_hex(),
+                        formal_hash.to_hex(),
+                        reason
+                    )
+                    .as_bytes(),
                 );
                 let _ = store
                     .append_verified(EvidenceEnvelope {

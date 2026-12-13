@@ -80,7 +80,9 @@ pub enum AgiGateError {
 impl fmt::Display for AgiGateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable(reason) => write!(f, "AGI kernel unavailable (fail-closed): {reason}"),
+            Self::Unavailable(reason) => {
+                write!(f, "AGI kernel unavailable (fail-closed): {reason}")
+            }
             Self::Rejected(verdict) => {
                 write!(f, "AGI invariant rejected by formal verifier: {verdict}")
             }
@@ -407,6 +409,14 @@ impl AgiGateBinding {
         )
     }
 
+    /// Verifies the gate binding is not in `FailedClosed` state.
+    pub fn ensure_available(&self) -> Result<(), AgiGateError> {
+        match self {
+            Self::Enforced(_) | Self::Disabled => Ok(()),
+            Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+        }
+    }
+
     /// Evaluates the gate against a single constitutional state via Lean 4 FFI.
     pub fn check_state(&self, state: &AgiStateMetrics) -> Result<(), AgiGateError> {
         match self {
@@ -598,4 +608,3 @@ mod tests {
         }
     }
 }
-

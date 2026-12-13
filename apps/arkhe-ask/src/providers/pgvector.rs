@@ -16,6 +16,45 @@ pub struct PgVectorStore {
     embedder: Arc<dyn Embedder>,
 }
 
+/// Run embedded SQLx migrations when connected as a privileged role.
+///
+/// When running under a restricted application role (such as `arkhe_ask_app`
+/// with `NOSUPERUSER NOBYPASSRLS`), DDL migrations must be applied beforehand
+/// by an administrative role. In that case we verify the migrated schema and
+/// `ask_assert_tenant()` RLS helper are already present in the search path.
+pub(crate) async fn run_migrations_if_privileged(pool: &PgPool) -> Result<(), String> {
+    let (can_migrate, schema_ready): (bool, bool) = sqlx::query_as(
+        "SELECT (rolsuper OR rolcreaterole), \
+                (to_regclass('chunks') IS NOT NULL \
+                 AND to_regclass('ask_verified_outbox') IS NOT NULL \
+                 AND to_regclass('ask_proof_anchors') IS NOT NULL \
+                 AND to_regclass('ask_kafka_cursors') IS NOT NULL \
+                 AND to_regprocedure('ask_assert_tenant()') IS NOT NULL) \
+         FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("migration capability check: {e}"))?;
+
+    if can_migrate {
+        sqlx::migrate!("./migrations")
+            .run(pool)
+            .await
+            .map_err(|e| format!("tenant migration: {e}"))?;
+        return Ok(());
+    }
+
+    if !schema_ready {
+        return Err(
+            "arkhe-ask schema is not migrated and current role lacks privileges to run migrations; \
+             apply apps/arkhe-ask/migrations/*.sql as an admin role"
+                .into(),
+        );
+    }
+
+    Ok(())
+}
+
 impl PgVectorStore {
     /// Store that connects (and migrates) on first use, so the synchronous
     /// startup wiring can be built before an async pool exists. Connection
@@ -34,11 +73,7 @@ impl PgVectorStore {
 
     /// Idempotent: safe on every boot, with or without the initdb script.
     pub async fn migrate(&self) -> Result<(), String> {
-        sqlx::migrate!("./migrations")
-            .run(&self.pool)
-            .await
-            .map_err(|e| format!("tenant migration: {e}"))?;
-        Ok(())
+        run_migrations_if_privileged(&self.pool).await
     }
 
     /// Upsert one chunk; embedding comes from the injected embedder.
@@ -48,6 +83,16 @@ impl PgVectorStore {
         }
         let embedding = self.embedder.embed(text).await?;
         let vector = Vector::from(embedding);
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("insert begin: {e}"))?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("tenant context: {e}"))?;
         sqlx::query(
             "INSERT INTO chunks (tenant_id, id, text, embedding) VALUES ($1, $2, $3, $4)
              ON CONFLICT (tenant_id, id) DO UPDATE SET text = EXCLUDED.text, embedding = EXCLUDED.embedding",
@@ -56,9 +101,12 @@ impl PgVectorStore {
         .bind(id)
         .bind(text)
         .bind(vector)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("insert: {e}"))?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("insert commit: {e}"))?;
         Ok(())
     }
 
@@ -85,6 +133,11 @@ impl ChunkStore for PgVectorStore {
             .begin()
             .await
             .map_err(|e| format!("query begin: {e}"))?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("tenant context: {e}"))?;
         sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
             .execute(&mut *tx)
             .await

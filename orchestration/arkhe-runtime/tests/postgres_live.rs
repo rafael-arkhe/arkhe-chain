@@ -425,7 +425,8 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         })),
         cognition_bridge: None,
         formal_verifier: None,
-        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+        telemetry_verifying_key: None,
+        federation: None,
     }));
 
     // Admit analysis record & human review attestation in PgWormGraph.

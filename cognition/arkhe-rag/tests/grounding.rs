@@ -2,9 +2,10 @@ use arkhe_cognition_sdk::Digest32;
 use arkhe_rag::retrieval::{Bm25Index, Document, Hit, HybridRetriever};
 use arkhe_rag::{
     authorized_retrieval, bind_citations, build_response, ground_included, ground_retrieved,
-    Citation, RetrievalChunk,
+    Citation, PinnedSnapshotKey, RetrievalChunk, SignedSnapshotCheckpoint,
 };
 use arkhe_verify_core::mmr::build_root_and_proof;
+use ed25519_dalek::SigningKey;
 
 fn chunk(tenant: &str, reader: &str, content: &str, source: &str) -> RetrievalChunk {
     RetrievalChunk {
@@ -162,8 +163,16 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         documents[0].text.as_bytes().to_vec(),
         documents[1].text.as_bytes().to_vec(),
     ];
+    let sk = SigningKey::from_bytes(&[0x44u8; 32]);
+    let pinned = vec![PinnedSnapshotKey {
+        key_id: "snap-key-1".into(),
+        public_key: sk.verifying_key().to_bytes(),
+    }];
     let (root, proof) = build_root_and_proof(&leaves, 0).unwrap();
     assert!(!proof.is_empty());
+    let checkpoint =
+        SignedSnapshotCheckpoint::sign("local", "snap-1", hits.len(), root, 1_750_000_000, "snap-key-1", &sk)
+            .unwrap();
     let (included, _) = ground_included(
         b"q",
         b"a",
@@ -174,11 +183,22 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         0,
         &proof,
-        &root,
+        &checkpoint,
+        &pinned,
     )
     .unwrap();
     assert!(included.grounded);
     let (other_root, other_proof) = build_root_and_proof(&leaves, 1).unwrap();
+    let other_checkpoint = SignedSnapshotCheckpoint::sign(
+        "local",
+        "snap-1",
+        hits.len(),
+        other_root,
+        1_750_000_000,
+        "snap-key-1",
+        &sk,
+    )
+    .unwrap();
     let (not_this_leaf, _) = ground_included(
         b"q",
         b"a",
@@ -189,7 +209,8 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         1,
         &other_proof,
-        &other_root,
+        &other_checkpoint,
+        &pinned,
     )
     .unwrap();
     assert!(!not_this_leaf.grounded);
@@ -205,17 +226,55 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         0,
         &flipped,
-        &root,
+        &checkpoint,
+        &pinned,
     )
     .unwrap();
     assert!(!rejected.grounded);
+
+    // Reject unauthenticated (no pinned keys) and forged checkpoint signatures.
+    assert_eq!(
+        ground_included(
+            b"q",
+            b"a",
+            vec![cite_document(&documents[0])],
+            &index,
+            &hits,
+            "local",
+            "alice",
+            0,
+            &proof,
+            &checkpoint,
+            &[],
+        )
+        .unwrap_err(),
+        "unauthenticated MMR root"
+    );
+    let mut forged_cp = checkpoint.clone();
+    forged_cp.signature_hex = "00".repeat(64);
+    assert_eq!(
+        ground_included(
+            b"q",
+            b"a",
+            vec![cite_document(&documents[0])],
+            &index,
+            &hits,
+            "local",
+            "alice",
+            0,
+            &proof,
+            &forged_cp,
+            &pinned,
+        )
+        .unwrap_err(),
+        "invalid snapshot checkpoint signature"
+    );
 }
 
 #[test]
 fn ground_included_with_checkpoint_rejects_unauthenticated_roots_and_accepts_signed() {
-    use arkhe_rag::{
-        ground_included_with_checkpoint, SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
-    };
+    use arkhe_rag::{ground_included_with_checkpoint, SnapshotCheckpointTrust};
+    use arkhe_verify_core::snapshot_checkpoint::SignedSnapshotCheckpoint;
     use ed25519_dalek::SigningKey;
 
     let documents = vec![
@@ -362,7 +421,7 @@ fn empty_hit_and_blank_identity_fail_closed() {
 }
 
 #[test]
-fn zero_mmr_root_is_not_a_checkpoint() {
+fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
     let documents = vec![Document {
         id: "pay".into(),
         text: "pagamento exige aprovacao humana".into(),
@@ -372,8 +431,22 @@ fn zero_mmr_root_is_not_a_checkpoint() {
         id: "pay".into(),
         score: 1.0,
     }];
+    let sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    let pinned = vec![PinnedSnapshotKey {
+        key_id: "snap-key-1".into(),
+        public_key: sk.verifying_key().to_bytes(),
+    }];
     let (root, proof) = build_root_and_proof(&[documents[0].text.as_bytes().to_vec()], 0).unwrap();
     assert_ne!(root, [0u8; 32]);
+    let zero_cp = SignedSnapshotCheckpoint {
+        tenant_id: "local".into(),
+        snapshot_id: "snap-zero".into(),
+        leaf_count: 1,
+        root: [0u8; 32],
+        issued_at: 1_750_000_000,
+        key_id: "snap-key-1".into(),
+        signature_hex: "00".repeat(64),
+    };
     assert_eq!(
         ground_included(
             b"q",
@@ -385,7 +458,8 @@ fn zero_mmr_root_is_not_a_checkpoint() {
             "alice",
             0,
             &proof,
-            &[0u8; 32],
+            &zero_cp,
+            &pinned,
         )
         .unwrap_err(),
         "unauthenticated MMR root"

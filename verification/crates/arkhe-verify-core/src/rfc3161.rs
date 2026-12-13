@@ -12,9 +12,7 @@ use num_bigint::BigUint;
 use p256::ecdsa::{
     signature::Verifier as _, Signature as P256Signature, VerifyingKey as P256VerifyingKey,
 };
-use p384::ecdsa::{
-    signature::Verifier as _, Signature as P384Signature, VerifyingKey as P384VerifyingKey,
-};
+use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use spki::SubjectPublicKeyInfoRef;
 use x509_cert::{
@@ -1633,7 +1631,7 @@ fn build_p256_tsa_leaf_cert_der(
     };
 
     let curve_any = Any::encode_from(&OID_SECP256R1).map_err(|e| e.to_string())?;
-    let pub_bytes = subject_verifying_key.to_encoded_point(false);
+    let pub_bytes = subject_verifying_key.to_sec1_point(false);
     let spki = SubjectPublicKeyInfoOwned {
         algorithm: AlgorithmIdentifierOwned {
             oid: OID_EC_PUBLIC_KEY,

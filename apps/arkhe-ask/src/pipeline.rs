@@ -20,6 +20,7 @@
 use arkhe_cognition_sdk::Digest32;
 use arkhe_rag::citation::{CitationVerifier, Claim, Evidence, OverlapVerifier};
 use arkhe_rag::ncm_harness::ClaimData;
+use arkhe_rag::PinnedSnapshotKey;
 use async_trait::async_trait;
 use tracing::Instrument;
 
@@ -118,10 +119,14 @@ pub struct AskResponse {
     pub answer: String,
     pub claims: Vec<ClaimData>,
     pub citation_proof: CitationProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_receipt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunk_evidence: Vec<crate::providers::invariant::ChunkEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody_receipt: Option<arkhe_custody::bundle::CustodyCommitResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_proof: Option<crate::events::AskAnchorCustodyProof>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -141,6 +146,7 @@ pub struct AskPipeline<S, L> {
     llm: L,
     verifier: OverlapVerifier,
     snapshot_trust: Option<crate::providers::invariant::SnapshotCheckpointTrust>,
+    pinned_snapshot_keys: Vec<PinnedSnapshotKey>,
 }
 
 impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
@@ -150,6 +156,7 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
             llm,
             verifier: OverlapVerifier::default(),
             snapshot_trust: None,
+            pinned_snapshot_keys: Vec::new(),
         }
     }
 
@@ -160,6 +167,11 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
         trust: crate::providers::invariant::SnapshotCheckpointTrust,
     ) -> Self {
         self.snapshot_trust = Some(trust);
+        self
+    }
+
+    pub fn with_pinned_snapshot_keys(mut self, keys: Vec<PinnedSnapshotKey>) -> Self {
+        self.pinned_snapshot_keys = keys;
         self
     }
 
@@ -192,6 +204,14 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
                 if let Some(ref trust) = self.snapshot_trust {
                     e.verify_with_checkpoint(tenant, trust)
                         .map_err(AskError::Store)?;
+                } else if !self.pinned_snapshot_keys.is_empty()
+                    || e.rag_snapshot_checkpoint.is_some()
+                {
+                    if !e.verify_authenticated(tenant, &self.pinned_snapshot_keys) {
+                        return Err(AskError::Store(
+                            "invalid retrieval inclusion evidence".into(),
+                        ));
+                    }
                 } else if !e.verify(tenant, &e.inclusion_proof.root) {
                     return Err(AskError::Store(
                         "invalid retrieval inclusion evidence".into(),
@@ -276,7 +296,9 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
         Ok(AskResponse {
             answer: generated.answer,
             claims: generated.claims,
+            custody_receipt_id: None,
             chunk_evidence,
+            custody_proof: None,
             citation_proof: CitationProof {
                 tenant_id: tenant.to_string(),
                 evidence_ids,

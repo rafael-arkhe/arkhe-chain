@@ -14,6 +14,7 @@ use thiserror::Error;
 pub mod certificates;
 pub mod cob;
 pub mod gateway;
+pub mod pix;
 
 pub use cob::{
     CobCalendario, CobCalendarioResponse, CobDevedor, CobInfoAdicional, CobRequest, CobResponse,
@@ -21,10 +22,16 @@ pub use cob::{
 };
 pub use gateway::{
     compute_request_digest, compute_response_digest, sign_gateway_response, verify_gateway_request,
-    GatewayClientAuth, GatewayClientConfig, GatewayCobRequest, GatewayEndpoint, GatewayHttpClient,
-    PixGatewayClient, SignMessageRequest, SignedMessageResponse, DEFAULT_CONNECT_TIMEOUT,
-    DEFAULT_IO_TIMEOUT, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_RESPONSE_BYTES,
-    HEADER_CLIENT_KEY_ID, HEADER_GATEWAY_KEY_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    GatewayAttestationsRequest, GatewayAttestationsResponse, GatewayClientAuth,
+    GatewayClientConfig, GatewayCobLookupRequest, GatewayCobRequest, GatewayEndpoint,
+    GatewayHttpClient, GatewayPutCobRequest, GatewaySettlementRequest, PixGatewayClient,
+    SignMessageRequest, SignedMessageResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_RESPONSE_BYTES, HEADER_CLIENT_KEY_ID,
+    HEADER_GATEWAY_KEY_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+};
+pub use pix::{
+    validate_e2eid, validate_txid, PixDevolucao, PixDevolucaoHorario, PixDevolucaoStatus,
+    PixSettlementResponse,
 };
 
 #[derive(Debug, Error)]
@@ -146,5 +153,128 @@ impl<G: PixGatewayClient> BcbClient<G> {
             ));
         }
         Ok(response)
+    }
+
+    /// Authorizes `Purpose::CertpicChannel` locally and submits `PUT /cob/{txid}` through
+    /// the operator-managed mTLS PSP gateway.
+    pub fn put_cob(
+        &self,
+        registry: &certificates::CertificateRegistry,
+        fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        txid: &str,
+        request: &CobRequest,
+    ) -> Result<CobResponse, BcbError> {
+        registry.authorize(
+            fingerprint,
+            certificates::Purpose::CertpicChannel,
+            environment,
+            now,
+        )?;
+        validate_txid(txid)?;
+        request.validate()?;
+        if let Some(req_txid) = &request.txid {
+            if req_txid != txid {
+                return Err(BcbError::InvalidRequest(
+                    "cob request txid does not match path txid",
+                ));
+            }
+        }
+        let gateway_request = GatewayPutCobRequest {
+            certificate_sha256: hex::encode(fingerprint),
+            environment,
+            txid: txid.to_owned(),
+            cob: request.clone(),
+        };
+        let response = self.gateway.put_cob(&gateway_request)?;
+        response.validate()?;
+        if response.txid != txid {
+            return Err(BcbError::InvalidGatewayResponse(
+                "gateway returned mismatched cob txid".into(),
+            ));
+        }
+        if response.chave != request.chave || response.valor.original != request.valor.original {
+            return Err(BcbError::InvalidGatewayResponse(
+                "gateway returned mismatched cob chave or valor".into(),
+            ));
+        }
+        Ok(response)
+    }
+
+    /// Authorizes `Purpose::CertpicChannel` locally and queries `GET /cob/{txid}` through
+    /// the operator-managed mTLS PSP gateway.
+    pub fn get_cob(
+        &self,
+        registry: &certificates::CertificateRegistry,
+        fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        txid: &str,
+    ) -> Result<CobResponse, BcbError> {
+        registry.authorize(
+            fingerprint,
+            certificates::Purpose::CertpicChannel,
+            environment,
+            now,
+        )?;
+        validate_txid(txid)?;
+        let gateway_request = GatewayCobLookupRequest {
+            certificate_sha256: hex::encode(fingerprint),
+            environment,
+            txid: txid.to_owned(),
+        };
+        let response = self.gateway.get_cob(&gateway_request)?;
+        response.validate()?;
+        if response.txid != txid {
+            return Err(BcbError::InvalidGatewayResponse(
+                "gateway returned mismatched cob txid".into(),
+            ));
+        }
+        Ok(response)
+    }
+
+    /// Authorizes `Purpose::CertpicChannel` locally and queries `GET /pix/{e2eid}` through
+    /// the operator-managed mTLS PSP gateway to verify bank settlement.
+    pub fn get_pix_settlement(
+        &self,
+        registry: &certificates::CertificateRegistry,
+        fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        e2eid: &str,
+    ) -> Result<PixSettlementResponse, BcbError> {
+        registry.authorize(
+            fingerprint,
+            certificates::Purpose::CertpicChannel,
+            environment,
+            now,
+        )?;
+        validate_e2eid(e2eid)?;
+        let gateway_request = GatewaySettlementRequest {
+            certificate_sha256: hex::encode(fingerprint),
+            environment,
+            end_to_end_id: e2eid.to_owned(),
+        };
+        let response = self.gateway.get_pix_settlement(&gateway_request)?;
+        response.validate()?;
+        if response.end_to_end_id != e2eid {
+            return Err(BcbError::InvalidGatewayResponse(
+                "gateway returned mismatched pix endToEndId".into(),
+            ));
+        }
+        Ok(response)
+    }
+
+    /// Fetches signed trust-broker attestations from the operator gateway so a key-free
+    /// application node can initialize or refresh its local `CertificateRegistry`.
+    pub fn fetch_attestations(
+        &self,
+        environment: certificates::Environment,
+    ) -> Result<Vec<certificates::TrustAttestation>, BcbError> {
+        let resp = self
+            .gateway
+            .get_attestations(&GatewayAttestationsRequest { environment })?;
+        Ok(resp.attestations)
     }
 }

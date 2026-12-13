@@ -1,0 +1,952 @@
+//! Async batched custody receipts, supervised background batch sealer,
+//! and live OpenTimestamps calendar client.
+//!
+//! Only 32-byte digests are ever transmitted to external RFC 3161 TSA or
+//! OpenTimestamps calendar servers; raw query, answer, and chunk text remain
+//! strictly local.
+
+use crate::events::{AskCustodyConfig, ProofJournal, VerifiedEvent};
+use crate::pipeline::CitationProof;
+use arkhe_core::{evidence::EvidenceEnvelope, Digest32};
+use arkhe_verify_core::{
+    mmr::{build_root_and_proof, verify_proof_at, ProofStep},
+    ots::{build_ots_proof, upgrade_ots_proof, verify_ots_proof},
+};
+use arkhe_wormgraph::{
+    akg_mmr::PROFILE_DIGEST_HEX,
+    anchor::{CheckpointTrust, SignedCheckpoint},
+    regenerate::{rebuild, CheckpointBinding},
+};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// Lifecycle state of an asynchronous custody receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptStatus {
+    Pending,
+    Sealed,
+    Anchored,
+}
+
+impl ReceiptStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sealed => "sealed",
+            Self::Anchored => "anchored",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "sealed" => Ok(Self::Sealed),
+            "anchored" => Ok(Self::Anchored),
+            other => Err(format!("unknown custody receipt status: {other}")),
+        }
+    }
+}
+
+/// Complete offline-verifiable custody bundle for a sealed or anchored receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyBundle {
+    pub batch_id: String,
+    pub policy_digest_hex: String,
+    pub leaf_index: usize,
+    pub leaf_count: usize,
+    pub mmr_inclusion_steps: Vec<ProofStep>,
+    pub checkpoint: SignedCheckpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ots_proof_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ots_bitcoin_block_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ots_bitcoin_merkle_root_hex: Option<String>,
+}
+
+impl CustodyBundle {
+    /// Verify the entire custody bundle completely offline (zero network or clock I/O):
+    /// 1. `envelope.policy_digest` matches `policy_digest_hex`.
+    /// 2. `checkpoint` passes KMS Ed25519 signature and RFC 3161 CMS TSA verification.
+    /// 3. `envelope.record_hash` is included in `checkpoint.root` via `mmr_inclusion_steps`.
+    /// 4. If an OpenTimestamps proof is attached, it verifies against `checkpoint.timestamp_imprint()`
+    ///    and matches any declared Bitcoin block height / Merkle root.
+    pub fn verify_offline(
+        &self,
+        envelope: &EvidenceEnvelope,
+        trust: &CheckpointTrust,
+    ) -> Result<(), String> {
+        let env_policy = envelope
+            .policy_digest
+            .ok_or_else(|| "custody bundle envelope missing policy_digest".to_string())?;
+        if env_policy.to_hex() != self.policy_digest_hex {
+            return Err("custody bundle policy_digest mismatch".into());
+        }
+        if self.leaf_count == 0 || self.leaf_index >= self.leaf_count {
+            return Err("custody bundle leaf index out of bounds".into());
+        }
+        if self.leaf_count as u64 != self.checkpoint.leaf_count {
+            return Err("custody bundle leaf_count does not match checkpoint".into());
+        }
+
+        self.checkpoint
+            .verify(&self.checkpoint.binding(), trust)
+            .map_err(|e| format!("checkpoint verification failed: {}", e.0))?;
+
+        let included = verify_proof_at(
+            &envelope.record_hash.0,
+            self.leaf_count,
+            self.leaf_index,
+            &self.mmr_inclusion_steps,
+            &self.checkpoint.root,
+        )
+        .map_err(|e| format!("MMR inclusion proof verification failed: {e}"))?;
+        if !included {
+            return Err("envelope record_hash is not included in checkpoint MMR root".into());
+        }
+
+        if let Some(ref ots_hex) = self.ots_proof_hex {
+            let ots_bytes =
+                hex::decode(ots_hex).map_err(|_| "invalid ots_proof_hex encoding".to_string())?;
+            let imprint = self.checkpoint.timestamp_imprint();
+            let verified_ots = verify_ots_proof(&ots_bytes, &imprint)
+                .map_err(|e| format!("OpenTimestamps offline verification failed: {e}"))?;
+            if let Some(expected_height) = self.ots_bitcoin_block_height {
+                let (actual_height, actual_root) =
+                    verified_ots.first_bitcoin().ok_or_else(|| {
+                        "OTS proof missing BitcoinBlockHeaderAttestation for anchored bundle"
+                            .to_string()
+                    })?;
+                if actual_height != expected_height {
+                    return Err("OTS Bitcoin block height mismatch".into());
+                }
+                if let Some(ref expected_root_hex) = self.ots_bitcoin_merkle_root_hex {
+                    if hex::encode(actual_root) != *expected_root_hex {
+                        return Err("OTS Bitcoin merkle root mismatch".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Response returned by `GET /v1/ask/receipts/{receipt_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyReceiptResponse {
+    pub receipt_id: String,
+    pub tenant_id: String,
+    pub status: ReceiptStatus,
+    pub record_digest: Digest32,
+    pub envelope: EvidenceEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<CustodyBundle>,
+}
+
+/// Result of submitting a 32-byte digest to an OpenTimestamps calendar server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtsSubmission {
+    pub ots_proof: Vec<u8>,
+    pub calendar_url: String,
+    pub pending_commitment: Option<Vec<u8>>,
+    pub bitcoin_block_height: Option<u64>,
+    pub bitcoin_merkle_root: Option<[u8; 32]>,
+}
+
+/// Client interface for OpenTimestamps calendar submission and upgrade.
+#[async_trait]
+pub trait OtsCalendarClient: Send + Sync {
+    /// Submit ONLY a 32-byte SHA-256 digest to an OTS calendar server (`POST /digest`).
+    async fn submit_digest(&self, digest: &[u8; 32]) -> Result<OtsSubmission, String>;
+
+    /// Query a calendar server (`GET /timestamp/{commitment_hex}`) for upgraded OTS ops
+    /// containing a Bitcoin block header attestation. Returns `Ok(None)` if still pending.
+    async fn upgrade_commitment(
+        &self,
+        calendar_url: &str,
+        commitment: &[u8],
+    ) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// Default public OpenTimestamps calendar servers.
+pub const DEFAULT_OTS_CALENDARS: &[&str] = &[
+    "https://a.pool.opentimestamps.org",
+    "https://b.pool.opentimestamps.org",
+    "https://a.pool.eternitywall.com",
+];
+
+/// Live HTTP client for public OpenTimestamps calendar servers.
+///
+/// Strictly transmits ONLY 32-byte digests (never query, answer, or chunk text).
+#[derive(Clone)]
+pub struct HttpOtsCalendarClient {
+    client: reqwest::Client,
+    calendars: Vec<String>,
+}
+
+impl HttpOtsCalendarClient {
+    pub fn new(calendars: Vec<String>) -> Result<Self, String> {
+        let cleaned: Vec<String> = calendars
+            .into_iter()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Err("at least one OpenTimestamps calendar URL is required".into());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .user_agent("arkhe-ask-ots/0.1")
+            .build()
+            .map_err(|e| format!("failed to build OTS HTTP client: {e}"))?;
+        Ok(Self {
+            client,
+            calendars: cleaned,
+        })
+    }
+}
+
+#[async_trait]
+impl OtsCalendarClient for HttpOtsCalendarClient {
+    async fn submit_digest(&self, digest: &[u8; 32]) -> Result<OtsSubmission, String> {
+        let mut last_err = String::from("no OpenTimestamps calendars configured");
+        for calendar in &self.calendars {
+            let url = format!("{calendar}/digest");
+            let resp = match self
+                .client
+                .post(&url)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1")
+                .body(digest.to_vec())
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    last_err = format!("OTS calendar {calendar} request failed: {err}");
+                    continue;
+                }
+            };
+            if !resp.status().is_success() {
+                last_err = format!("OTS calendar {calendar} returned HTTP {}", resp.status());
+                continue;
+            }
+            let ops = match resp.bytes().await {
+                Ok(b) => b.to_vec(),
+                Err(err) => {
+                    last_err = format!("OTS calendar {calendar} body read failed: {err}");
+                    continue;
+                }
+            };
+            let ots_proof = build_ots_proof(digest, &ops);
+            let verified = match verify_ots_proof(&ots_proof, digest) {
+                Ok(v) => v,
+                Err(err) => {
+                    last_err = format!("OTS calendar {calendar} returned invalid proof: {err}");
+                    continue;
+                }
+            };
+            let (pending_uri, pending_commitment) = verified
+                .first_pending()
+                .map(|(u, c)| (u.to_string(), Some(c.to_vec())))
+                .unwrap_or_else(|| (calendar.clone(), None));
+            let (bitcoin_block_height, bitcoin_merkle_root) = verified
+                .first_bitcoin()
+                .map(|(h, r)| (Some(h), Some(r)))
+                .unwrap_or((None, None));
+            return Ok(OtsSubmission {
+                ots_proof,
+                calendar_url: pending_uri,
+                pending_commitment,
+                bitcoin_block_height,
+                bitcoin_merkle_root,
+            });
+        }
+        Err(last_err)
+    }
+
+    async fn upgrade_commitment(
+        &self,
+        calendar_url: &str,
+        commitment: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        let base = calendar_url.trim().trim_end_matches('/');
+        let url = format!("{base}/timestamp/{}", hex::encode(commitment));
+        let resp = self
+            .client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1")
+            .send()
+            .await
+            .map_err(|e| format!("OTS upgrade request to {base} failed: {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(format!(
+                "OTS calendar {base} upgrade returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("OTS upgrade response read failed: {e}"))?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(bytes.to_vec()))
+    }
+}
+
+/// Pending receipt row read by the background batch sealer.
+#[derive(Debug, Clone)]
+pub struct PendingCustodyReceipt {
+    pub receipt_id: String,
+    pub tenant_id: String,
+    pub event: VerifiedEvent,
+}
+
+/// Sealed batch record persisted in `ask_custody_batches`.
+#[derive(Debug, Clone)]
+pub struct CustodyBatchRecord {
+    pub batch_id: String,
+    pub status: ReceiptStatus,
+    pub policy_digest_hex: String,
+    pub leaf_count: usize,
+    pub checkpoint: SignedCheckpoint,
+    pub ots_proof_hex: Option<String>,
+    pub ots_pending_commitment_hex: Option<String>,
+    pub ots_calendar_url: Option<String>,
+    pub ots_bitcoin_block_height: Option<u64>,
+    pub ots_bitcoin_merkle_root_hex: Option<String>,
+}
+
+/// Per-receipt inclusion update committed atomically with a sealed batch.
+#[derive(Debug, Clone)]
+pub struct SealedReceiptUpdate {
+    pub receipt_id: String,
+    pub envelope: EvidenceEnvelope,
+    pub leaf_index: usize,
+    pub leaf_count: usize,
+    pub mmr_inclusion_steps: Vec<ProofStep>,
+}
+
+/// Sealed batch awaiting Bitcoin block attestation upgrade from an OTS calendar.
+#[derive(Debug, Clone)]
+pub struct PendingOtsBatch {
+    pub batch_id: String,
+    pub checkpoint_imprint: [u8; 32],
+    pub ots_proof_hex: String,
+    pub ots_pending_commitment_hex: String,
+    pub ots_calendar_url: String,
+}
+
+/// Summary returned after sealing a batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedBatchSummary {
+    pub batch_id: String,
+    pub receipt_count: usize,
+    pub status: ReceiptStatus,
+}
+
+/// Durable storage contract for custody receipts and sealed batches.
+#[async_trait]
+pub trait CustodyReceiptStore: Send + Sync {
+    async fn get_receipt(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+    ) -> Result<Option<CustodyReceiptResponse>, String>;
+
+    async fn list_pending_receipts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PendingCustodyReceipt>, String>;
+
+    async fn commit_sealed_batch(
+        &self,
+        batch: &CustodyBatchRecord,
+        updates: &[SealedReceiptUpdate],
+    ) -> Result<(), String>;
+
+    async fn list_pending_ots_batches(&self, limit: usize) -> Result<Vec<PendingOtsBatch>, String>;
+
+    async fn mark_batch_anchored(
+        &self,
+        batch_id: &str,
+        ots_proof_hex: &str,
+        block_height: u64,
+        merkle_root_hex: &str,
+    ) -> Result<(), String>;
+}
+
+/// Configuration for the supervised background batch sealer and OTS upgrader.
+#[derive(Debug, Clone)]
+pub struct BatchSealerConfig {
+    pub batch_interval: Duration,
+    pub batch_max_size: usize,
+    pub ots_upgrade_interval: Duration,
+    pub ots_calendars: Vec<String>,
+}
+
+impl Default for BatchSealerConfig {
+    fn default() -> Self {
+        Self {
+            batch_interval: Duration::from_secs(5),
+            batch_max_size: 64,
+            ots_upgrade_interval: Duration::from_secs(60),
+            ots_calendars: DEFAULT_OTS_CALENDARS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl BatchSealerConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(ms) = std::env::var("ARKHE_ASK_BATCH_INTERVAL_MS") {
+            if let Ok(parsed) = ms.trim().parse::<u64>() {
+                if parsed > 0 {
+                    cfg.batch_interval = Duration::from_millis(parsed);
+                }
+            }
+        }
+        if let Ok(max_sz) = std::env::var("ARKHE_ASK_BATCH_MAX_SIZE") {
+            if let Ok(parsed) = max_sz.trim().parse::<usize>() {
+                if parsed > 0 {
+                    cfg.batch_max_size = parsed;
+                }
+            }
+        }
+        if let Ok(ms) = std::env::var("ARKHE_ASK_OTS_UPGRADE_INTERVAL_MS") {
+            if let Ok(parsed) = ms.trim().parse::<u64>() {
+                if parsed > 0 {
+                    cfg.ots_upgrade_interval = Duration::from_millis(parsed);
+                }
+            }
+        }
+        if let Ok(raw) = std::env::var("ARKHE_ASK_OTS_CALENDARS") {
+            let parsed: Vec<String> = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parsed.is_empty() {
+                cfg.ots_calendars = parsed;
+            }
+        }
+        cfg
+    }
+}
+
+/// Background sealer that groups pending retrieval proofs into a single MMR checkpoint,
+/// signs it through KMS, obtains one RFC 3161 CMS token per batch, submits the 32-byte
+/// imprint to OpenTimestamps calendars, and upgrades pending OTS proofs to Bitcoin blocks.
+pub struct BatchSealer {
+    store: Arc<dyn CustodyReceiptStore>,
+    custody: Arc<AskCustodyConfig>,
+    ots_client: Option<Arc<dyn OtsCalendarClient>>,
+    batch_max_size: usize,
+}
+
+impl BatchSealer {
+    pub fn new(
+        store: Arc<dyn CustodyReceiptStore>,
+        custody: Arc<AskCustodyConfig>,
+        ots_client: Option<Arc<dyn OtsCalendarClient>>,
+        batch_max_size: usize,
+    ) -> Self {
+        Self {
+            store,
+            custody,
+            ots_client,
+            batch_max_size: batch_max_size.max(1),
+        }
+    }
+
+    /// Seal up to `batch_max_size` pending receipts into a single KMS-signed,
+    /// RFC 3161-timestamped, OpenTimestamps-submitted MMR checkpoint batch.
+    pub async fn seal_pending_batch(
+        &self,
+        now_unix: u64,
+    ) -> Result<Option<SealedBatchSummary>, String> {
+        let pending = self
+            .store
+            .list_pending_receipts(self.batch_max_size)
+            .await?;
+        if pending.is_empty() {
+            return Ok(None);
+        }
+
+        let mut envelopes = Vec::with_capacity(pending.len());
+        let mut record_hashes = Vec::with_capacity(pending.len());
+        let mut leaves = Vec::with_capacity(pending.len());
+        for item in &pending {
+            let env = item
+                .event
+                .envelope_with_policy(Some(self.custody.policy_digest))?;
+            record_hashes.push(env.record_hash);
+            leaves.push(env.record_hash.0.to_vec());
+            envelopes.push(env);
+        }
+
+        let mmr =
+            rebuild(&record_hashes).map_err(|e| format!("batch MMR rebuild failed: {e:?}"))?;
+        let profile_digest = Digest32(
+            hex::decode(PROFILE_DIGEST_HEX)
+                .map_err(|e| e.to_string())?
+                .try_into()
+                .map_err(|_| "invalid MMR profile digest length".to_string())?,
+        );
+        let covered_up_to = *record_hashes.last().expect("non-empty batch");
+        let binding = CheckpointBinding {
+            tenant_id: self.custody.trust.tenant_id.clone(),
+            stream_id: self.custody.trust.stream_id.clone(),
+            leaf_count: mmr.leaf_count,
+            mmr_size: mmr.mmr_size,
+            root: mmr.root,
+            peaks: mmr.peaks,
+            profile_digest,
+            covered_up_to,
+        };
+
+        // Run blocking KMS + RFC 3161 HTTP calls off the async executor thread.
+        let custody = Arc::clone(&self.custody);
+        let checkpoint =
+            tokio::task::spawn_blocking(move || -> Result<SignedCheckpoint, String> {
+                let mut cp = SignedCheckpoint::from_binding(
+                    &binding,
+                    custody.trust.log_id,
+                    now_unix,
+                    String::new(),
+                );
+                cp.key_id = custody.signer.key_id().map(ToOwned::to_owned);
+                cp.signature_hex = hex::encode(custody.signer.sign(&cp.signing_bytes())?);
+                let ts_proof = custody.tsa_provider.timestamp_checkpoint(&cp)?;
+                cp.timestamp_proof = Some(ts_proof);
+                cp.verify(&cp.binding(), &custody.trust).map_err(|e| {
+                    format!("batch checkpoint failed offline verification: {}", e.0)
+                })?;
+                Ok(cp)
+            })
+            .await
+            .map_err(|e| format!("batch checkpoint signing task failed: {e}"))??;
+
+        let mut updates = Vec::with_capacity(pending.len());
+        for (idx, (item, env)) in pending.into_iter().zip(envelopes).enumerate() {
+            let (root, steps) = build_root_and_proof(&leaves, idx)
+                .map_err(|e| format!("MMR inclusion proof build failed: {e:?}"))?;
+            if root != checkpoint.root {
+                return Err("batch MMR root mismatch between rebuild and inclusion builder".into());
+            }
+            updates.push(SealedReceiptUpdate {
+                receipt_id: item.receipt_id,
+                envelope: env,
+                leaf_index: idx,
+                leaf_count: leaves.len(),
+                mmr_inclusion_steps: steps,
+            });
+        }
+
+        // Submit ONLY the 32-byte SHA-256 checkpoint imprint to OpenTimestamps calendars.
+        let mut status = ReceiptStatus::Sealed;
+        let mut ots_proof_hex = None;
+        let mut ots_pending_commitment_hex = None;
+        let mut ots_calendar_url = None;
+        let mut ots_bitcoin_block_height = None;
+        let mut ots_bitcoin_merkle_root_hex = None;
+
+        if let Some(ref ots) = self.ots_client {
+            let imprint = checkpoint.timestamp_imprint();
+            let sub = ots.submit_digest(&imprint).await?;
+            ots_proof_hex = Some(hex::encode(&sub.ots_proof));
+            ots_calendar_url = Some(sub.calendar_url);
+            if let Some(pending_comm) = sub.pending_commitment {
+                ots_pending_commitment_hex = Some(hex::encode(pending_comm));
+            }
+            if let (Some(height), Some(merkle_root)) =
+                (sub.bitcoin_block_height, sub.bitcoin_merkle_root)
+            {
+                status = ReceiptStatus::Anchored;
+                ots_bitcoin_block_height = Some(height);
+                ots_bitcoin_merkle_root_hex = Some(hex::encode(merkle_root));
+                ots_pending_commitment_hex = None;
+            }
+        }
+
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        let batch = CustodyBatchRecord {
+            batch_id: batch_id.clone(),
+            status,
+            policy_digest_hex: self.custody.policy_digest.to_hex(),
+            leaf_count: leaves.len(),
+            checkpoint,
+            ots_proof_hex,
+            ots_pending_commitment_hex,
+            ots_calendar_url,
+            ots_bitcoin_block_height,
+            ots_bitcoin_merkle_root_hex,
+        };
+        self.store.commit_sealed_batch(&batch, &updates).await?;
+
+        Ok(Some(SealedBatchSummary {
+            batch_id,
+            receipt_count: updates.len(),
+            status,
+        }))
+    }
+
+    /// Poll pending sealed batches and upgrade their OpenTimestamps proofs with
+    /// Bitcoin block header attestations once confirmed by the calendar server.
+    pub async fn upgrade_pending_ots_once(&self) -> Result<usize, String> {
+        let Some(ref ots) = self.ots_client else {
+            return Ok(0);
+        };
+        let batches = self.store.list_pending_ots_batches(32).await?;
+        let mut upgraded_count = 0usize;
+        for batch in batches {
+            let commitment = hex::decode(&batch.ots_pending_commitment_hex)
+                .map_err(|_| "invalid stored ots_pending_commitment_hex".to_string())?;
+            let Some(upgraded_ops) = ots
+                .upgrade_commitment(&batch.ots_calendar_url, &commitment)
+                .await?
+            else {
+                continue;
+            };
+            let existing_ots = hex::decode(&batch.ots_proof_hex)
+                .map_err(|_| "invalid stored ots_proof_hex".to_string())?;
+            let upgraded_ots = upgrade_ots_proof(&existing_ots, &commitment, &upgraded_ops)?;
+            let verified = verify_ots_proof(&upgraded_ots, &batch.checkpoint_imprint)?;
+            let Some((height, merkle_root)) = verified.first_bitcoin() else {
+                continue;
+            };
+            self.store
+                .mark_batch_anchored(
+                    &batch.batch_id,
+                    &hex::encode(&upgraded_ots),
+                    height,
+                    &hex::encode(merkle_root),
+                )
+                .await?;
+            upgraded_count += 1;
+        }
+        Ok(upgraded_count)
+    }
+}
+
+/// Run the background batch sealer and OTS upgrader loop under [`arkhe_supervisor`].
+pub async fn run_batch_sealer_worker(
+    sealer: Arc<BatchSealer>,
+    config: BatchSealerConfig,
+    backoff: arkhe_supervisor::BackoffPolicy,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) {
+    let mut backoff_state = backoff.state();
+    let mut last_ots_check = std::time::Instant::now()
+        .checked_sub(config.ots_upgrade_interval)
+        .unwrap_or_else(std::time::Instant::now);
+
+    while !shutdown.is_cancelled() {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1);
+        match sealer.seal_pending_batch(now_unix).await {
+            Ok(Some(summary)) => {
+                backoff_state.reset();
+                tracing::info!(
+                    worker = "custody_batch_sealer",
+                    batch_id = %summary.batch_id,
+                    receipt_count = summary.receipt_count,
+                    status = summary.status.as_str(),
+                    "sealed custody batch checkpoint"
+                );
+            }
+            Ok(None) => {
+                backoff_state.reset();
+            }
+            Err(err) => {
+                let delay = backoff_state.next_delay();
+                tracing::warn!(
+                    worker = "custody_batch_sealer",
+                    attempt = backoff_state.attempts(),
+                    backoff_ms = delay.as_millis() as u64,
+                    error = %err,
+                    "custody batch seal failed; retrying with backoff"
+                );
+                if backoff.sleep_or_shutdown(delay, &shutdown).await {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        if last_ots_check.elapsed() >= config.ots_upgrade_interval {
+            last_ots_check = std::time::Instant::now();
+            match sealer.upgrade_pending_ots_once().await {
+                Ok(upgraded) if upgraded > 0 => {
+                    tracing::info!(
+                        worker = "custody_batch_sealer",
+                        upgraded_batches = upgraded,
+                        "upgraded OpenTimestamps proofs with Bitcoin block attestations"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        worker = "custody_batch_sealer",
+                        error = %err,
+                        "OpenTimestamps upgrade poll failed"
+                    );
+                }
+            }
+        }
+
+        if backoff
+            .sleep_or_shutdown(config.batch_interval, &shutdown)
+            .await
+        {
+            break;
+        }
+    }
+
+    tracing::info!(
+        worker = "custody_batch_sealer",
+        "custody batch sealer drained cleanly"
+    );
+}
+
+#[derive(Default)]
+struct InMemoryCustodyState {
+    receipts: BTreeMap<String, InMemoryReceiptRow>,
+    order: Vec<String>,
+    batches: BTreeMap<String, CustodyBatchRecord>,
+}
+
+struct InMemoryReceiptRow {
+    receipt_id: String,
+    tenant_id: String,
+    status: ReceiptStatus,
+    event: VerifiedEvent,
+    envelope: EvidenceEnvelope,
+    batch_id: Option<String>,
+    leaf_index: Option<usize>,
+    leaf_count: Option<usize>,
+    mmr_inclusion_steps: Option<Vec<ProofStep>>,
+}
+
+/// In-memory [`ProofJournal`] + [`CustodyReceiptStore`] for deterministic tests
+/// and single-process development without PostgreSQL.
+pub struct InMemoryCustodyStore {
+    policy_digest: Option<Digest32>,
+    state: RwLock<InMemoryCustodyState>,
+}
+
+impl InMemoryCustodyStore {
+    pub fn new(policy_digest: Option<Digest32>) -> Self {
+        Self {
+            policy_digest,
+            state: RwLock::new(InMemoryCustodyState::default()),
+        }
+    }
+}
+
+#[async_trait]
+impl ProofJournal for InMemoryCustodyStore {
+    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
+        let event = VerifiedEvent::deterministic(proof.clone());
+        let envelope = event.envelope_with_policy(self.policy_digest)?;
+        let receipt_id = event.event_id.clone();
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| "custody store lock poisoned".to_string())?;
+        if let Some(existing) = guard.receipts.get(&receipt_id) {
+            if existing.event != event {
+                return Err("receipt id bound to different payload".into());
+            }
+            return Ok(receipt_id);
+        }
+        guard.order.push(receipt_id.clone());
+        guard.receipts.insert(
+            receipt_id.clone(),
+            InMemoryReceiptRow {
+                receipt_id: receipt_id.clone(),
+                tenant_id: proof.tenant_id.clone(),
+                status: ReceiptStatus::Pending,
+                event,
+                envelope,
+                batch_id: None,
+                leaf_index: None,
+                leaf_count: None,
+                mmr_inclusion_steps: None,
+            },
+        );
+        Ok(receipt_id)
+    }
+}
+
+#[async_trait]
+impl CustodyReceiptStore for InMemoryCustodyStore {
+    async fn get_receipt(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+    ) -> Result<Option<CustodyReceiptResponse>, String> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| "custody store lock poisoned".to_string())?;
+        let Some(row) = guard.receipts.get(receipt_id) else {
+            return Ok(None);
+        };
+        if row.tenant_id != tenant_id {
+            return Ok(None);
+        }
+        let bundle = match (
+            &row.batch_id,
+            row.leaf_index,
+            row.leaf_count,
+            &row.mmr_inclusion_steps,
+        ) {
+            (Some(batch_id), Some(leaf_index), Some(leaf_count), Some(steps)) => {
+                guard.batches.get(batch_id).map(|b| CustodyBundle {
+                    batch_id: b.batch_id.clone(),
+                    policy_digest_hex: b.policy_digest_hex.clone(),
+                    leaf_index,
+                    leaf_count,
+                    mmr_inclusion_steps: steps.clone(),
+                    checkpoint: b.checkpoint.clone(),
+                    ots_proof_hex: b.ots_proof_hex.clone(),
+                    ots_bitcoin_block_height: b.ots_bitcoin_block_height,
+                    ots_bitcoin_merkle_root_hex: b.ots_bitcoin_merkle_root_hex.clone(),
+                })
+            }
+            _ => None,
+        };
+        Ok(Some(CustodyReceiptResponse {
+            receipt_id: row.receipt_id.clone(),
+            tenant_id: row.tenant_id.clone(),
+            status: row.status,
+            record_digest: row.event.proof.record_digest,
+            envelope: row.envelope.clone(),
+            bundle,
+        }))
+    }
+
+    async fn list_pending_receipts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PendingCustodyReceipt>, String> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| "custody store lock poisoned".to_string())?;
+        let mut out = Vec::new();
+        for id in &guard.order {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(row) = guard.receipts.get(id) {
+                if row.status == ReceiptStatus::Pending {
+                    out.push(PendingCustodyReceipt {
+                        receipt_id: row.receipt_id.clone(),
+                        tenant_id: row.tenant_id.clone(),
+                        event: row.event.clone(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn commit_sealed_batch(
+        &self,
+        batch: &CustodyBatchRecord,
+        updates: &[SealedReceiptUpdate],
+    ) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| "custody store lock poisoned".to_string())?;
+        guard.batches.insert(batch.batch_id.clone(), batch.clone());
+        for upd in updates {
+            if let Some(row) = guard.receipts.get_mut(&upd.receipt_id) {
+                row.status = batch.status;
+                row.envelope = upd.envelope.clone();
+                row.batch_id = Some(batch.batch_id.clone());
+                row.leaf_index = Some(upd.leaf_index);
+                row.leaf_count = Some(upd.leaf_count);
+                row.mmr_inclusion_steps = Some(upd.mmr_inclusion_steps.clone());
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_pending_ots_batches(&self, limit: usize) -> Result<Vec<PendingOtsBatch>, String> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| "custody store lock poisoned".to_string())?;
+        let mut out = Vec::new();
+        for b in guard.batches.values() {
+            if out.len() >= limit {
+                break;
+            }
+            if b.status == ReceiptStatus::Sealed {
+                if let (Some(ots_hex), Some(comm_hex), Some(cal_url)) = (
+                    &b.ots_proof_hex,
+                    &b.ots_pending_commitment_hex,
+                    &b.ots_calendar_url,
+                ) {
+                    out.push(PendingOtsBatch {
+                        batch_id: b.batch_id.clone(),
+                        checkpoint_imprint: b.checkpoint.timestamp_imprint(),
+                        ots_proof_hex: ots_hex.clone(),
+                        ots_pending_commitment_hex: comm_hex.clone(),
+                        ots_calendar_url: cal_url.clone(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn mark_batch_anchored(
+        &self,
+        batch_id: &str,
+        ots_proof_hex: &str,
+        block_height: u64,
+        merkle_root_hex: &str,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| "custody store lock poisoned".to_string())?;
+        if let Some(batch) = guard.batches.get_mut(batch_id) {
+            batch.status = ReceiptStatus::Anchored;
+            batch.ots_proof_hex = Some(ots_proof_hex.to_string());
+            batch.ots_pending_commitment_hex = None;
+            batch.ots_bitcoin_block_height = Some(block_height);
+            batch.ots_bitcoin_merkle_root_hex = Some(merkle_root_hex.to_string());
+        }
+        for row in guard.receipts.values_mut() {
+            if row.batch_id.as_deref() == Some(batch_id) {
+                row.status = ReceiptStatus::Anchored;
+            }
+        }
+        Ok(())
+    }
+}

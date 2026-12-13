@@ -40,6 +40,7 @@ async fn question_through_http_hybrid_reranking_citations_and_inclusion() {
     let snapshot = corpus();
     let retriever = store(Ok(vec![snapshot[1].clone(), snapshot[0].clone()]));
     let root = retriever.snapshot_root("a").unwrap();
+    let trust = retriever.snapshot_trust("a").unwrap();
     let app = arkhe_ask::router(Box::new(retriever), Box::new(EchoProvider));
     let response = app
         .oneshot(
@@ -61,8 +62,16 @@ async fn question_through_http_hybrid_reranking_citations_and_inclusion() {
     assert_eq!(answer.chunk_evidence.len(), 1);
     let proof = &answer.chunk_evidence[0];
     assert!(proof.verify("a", &root));
+    assert!(proof.verify_authenticated("a", &trust));
     assert!(!proof.verify("b", &root));
+    assert!(!proof.verify_authenticated("b", &trust));
     assert!(!proof.verify("a", &[0; 32]));
+    let mut forged_trust = trust.clone();
+    forged_trust.public_key[0] ^= 1;
+    assert!(!proof.verify_authenticated("a", &forged_trust));
+    let mut unsigned = proof.clone();
+    unsigned.snapshot_checkpoint = None;
+    assert!(!unsigned.verify_authenticated("a", &trust));
     let mut tampered = proof.clone();
     tampered.text.push('!');
     assert!(!tampered.verify("a", &root));
