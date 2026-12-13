@@ -91,14 +91,13 @@ jobs:
     needs: [resolve-tier]
     if: needs.resolve-tier.outputs.tier == 'commercial_ga'
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/windows-release.yml
+    uses: ./.github/workflows/reusable-windows-build-and-sign.yml
     with:
       version: ${{ needs.resolve-tier.outputs.release_tag }}
       signing_provider: ${{ inputs.signing_provider || 'azure-trusted-signing' }}
-      publish_release: false
     secrets: inherit
 
   podman-containment-verify:
