@@ -7,11 +7,13 @@ license.workspace = true
 [dependencies]
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 uuid = { workspace = true, optional = true }
-ed25519-dalek = { workspace = true, optional = true }
+ed25519-dalek.workspace = true
 hex = { workspace = true, optional = true }
 arkhe-core = { path = "../arkhe-core" }
 arkhe-agi-lean-bridge = { version = "0.1.0", path = "../arkhe-agi-lean-bridge" }
 arkhe-gate = { path = "../arkhe-gate" }
+arkhe-safety-core = { path = "../arkhe-safety-core" }
+arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 serde.workspace = true
@@ -28,7 +30,7 @@ default = ["std", "baremetal"]
 std = []
 baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
-sqlite-activation = ["std", "dep:rusqlite", "dep:ed25519-dalek", "dep:hex"]
+sqlite-activation = ["std", "dep:rusqlite", "dep:hex"]
 test-unbound-agi = []
 
 [dev-dependencies]
