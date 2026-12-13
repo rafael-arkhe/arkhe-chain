@@ -9,7 +9,7 @@ pub struct TelemetryGuard(arkhe_telemetry::TelemetryGuard);
 impl TelemetryGuard {
     pub fn shutdown(self) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.block_on(self.0.shutdown());
+            handle.block_on(arkhe_telemetry::shutdown(self.0));
         }
     }
 }
@@ -22,5 +22,5 @@ pub async fn init(service_name: &'static str) -> Result<Option<TelemetryGuard>, 
 }
 
 pub fn instrument_http(app: Router) -> Router {
-    arkhe_telemetry::instrument_layers(app)
+    arkhe_telemetry::http::instrument(app)
 }
