@@ -265,7 +265,7 @@ async fn kafka_replays_lost_ack_once_and_rehydrates_wormgraph() {
     assert_eq!(post_forged_consumed, 4);
 
     let (offset,): (i64,) =
-        sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
+        sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1 AND partition=0")
             .bind(&topic)
             .fetch_one(journal.pool())
             .await
