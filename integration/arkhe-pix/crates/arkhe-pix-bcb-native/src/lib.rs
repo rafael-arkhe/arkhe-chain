@@ -5,9 +5,7 @@
 //! Per `ADR-001-receipt-not-settlement.md`, synthetic Ed25519 receipts produced by
 //! `arkhe-pix-receipt` remain strictly distinct from PSP settlement proofs.
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 pub mod certificates;
@@ -40,21 +38,10 @@ pub enum NativeBcbError {
     NoCredentials,
 }
 
-/// Configuration for automatic OAuth2 `client_credentials` token acquisition and refresh
-/// over the `CERTPIC` mTLS channel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OAuth2Config {
-    pub token_url: String,
-    pub client_id: String,
-    pub client_secret: String,
-    pub scope: Option<String>,
-    pub refresh_margin_secs: u64,
-}
-
 #[derive(Debug, Clone)]
-struct CachedOAuthToken {
-    access_token: String,
-    expires_at: u64,
+struct CachedBearerToken {
+    token: String,
+    expires_at: Option<u64>,
 }
 
 /// Operator-managed native BCB Pix client combining HSM/KMS message signing
@@ -111,7 +98,7 @@ impl NativeBcbClient {
         channel_fingerprint: &[u8; 32],
         environment: certificates::Environment,
         now: u64,
-        config: &OAuth2TokenConfig,
+        config: &OAuth2Config,
     ) -> Result<OAuth2TokenResponse, NativeBcbError> {
         registry.authorize(
             channel_fingerprint,
@@ -129,8 +116,7 @@ impl NativeBcbClient {
             ));
         }
 
-        let basic =
-            BASE64_STANDARD.encode(format!("{}:{}", config.client_id, config.client_secret));
+        let basic = encode_basic_auth(&format!("{}:{}", config.client_id, config.client_secret));
         let mut form = String::from("grant_type=client_credentials");
         if let Some(scope) = &config.scope {
             let trimmed = scope.trim();
@@ -261,7 +247,7 @@ impl NativeBcbClient {
         let mut extra_headers = Vec::new();
         if !oauth2.client_id.is_empty() {
             let encoded =
-                BASE64_STANDARD.encode(format!("{}:{}", oauth2.client_id, oauth2.client_secret));
+                encode_basic_auth(&format!("{}:{}", oauth2.client_id, oauth2.client_secret));
             extra_headers.push(("Authorization".to_string(), format!("Basic {encoded}")));
         }
 
@@ -327,7 +313,6 @@ impl NativeBcbClient {
             }
         }
     }
-
     /// Authorizes a `CERTPIC` mTLS channel credential in `Environment::Pix`,
     /// validates the BCB Pix API v2.10.0 `POST /cob` request, sends it through
     /// the configured [`psp::PspTransport`], and validates the parsed response.
@@ -453,26 +438,6 @@ impl NativeBcbClient {
         Ok(parsed)
     }
 
-    /// Alias for [`NativeBcbClient::create_cob_with_txid`] (`PUT /cob/{txid}`).
-    pub fn put_cob(
-        &self,
-        registry: &certificates::NativeCertificateRegistry,
-        channel_fingerprint: &[u8; 32],
-        environment: certificates::Environment,
-        now: u64,
-        txid: &str,
-        request: &CobRequest,
-    ) -> Result<CobResponse, NativeBcbError> {
-        self.create_cob_with_txid(
-            registry,
-            channel_fingerprint,
-            environment,
-            now,
-            txid,
-            request,
-        )
-    }
-
     /// Queries an immediate Pix charge by `txid` via BCB Pix API v2.10.0 `GET /cob/{txid}`.
     pub fn get_cob(
         &self,
@@ -585,18 +550,30 @@ impl NativeBcbClient {
             .map_err(NativeBcbError::InvalidResponse)?;
         Ok(parsed)
     }
+}
 
-    /// Alias for [`NativeBcbClient::get_pix`] (`GET /pix/{e2eid}`).
-    pub fn get_pix_settlement(
-        &self,
-        registry: &certificates::NativeCertificateRegistry,
-        channel_fingerprint: &[u8; 32],
-        environment: certificates::Environment,
-        now: u64,
-        e2eid: &str,
-    ) -> Result<PixSettlementResponse, NativeBcbError> {
-        self.get_pix(registry, channel_fingerprint, environment, now, e2eid)
+fn encode_basic_auth(input: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
     }
+    out
 }
 
 fn percent_encode_form_component(input: &str) -> String {

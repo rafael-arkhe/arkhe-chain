@@ -50,6 +50,16 @@ pub const BUNDLED_ICP_BRASIL_ROOT_PEMS: &[&str] = &[
     include_str!("../certs/ICP-Brasilv12.pem"),
 ];
 
+pub const BUNDLED_ICP_BRASIL_ROOTS_PEM: &str = concat!(
+    include_str!("../certs/ICP-Brasilv5.pem"),
+    "\n",
+    include_str!("../certs/ICP-Brasilv10.pem"),
+    "\n",
+    include_str!("../certs/ICP-Brasilv11.pem"),
+    "\n",
+    include_str!("../certs/ICP-Brasilv12.pem"),
+);
+
 const MAX_PEM_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 
 /// `id-pkix-ocsp-basic` OID (`1.3.6.1.5.5.7.48.1.1`).
@@ -192,7 +202,6 @@ impl Default for TrustAnchorStore {
         Self::icp_brasil_default().expect("bundled official ITI ICP-Brasil AC-Raiz roots are valid")
     }
 }
-
 impl TrustAnchorStore {
     /// Creates an empty trust anchor store (intended for explicit programmatic pinning
     /// and deterministic tests). For production ICP-Brasil validation, prefer
@@ -306,6 +315,24 @@ impl TrustAnchorStore {
         Self::from_pem_file(path)
     }
 
+    /// Loads the bundled official ITI ICP-Brasil AC-Raiz root CA certificates
+    /// (v5, v10, v11, and v12).
+    pub fn bundled_icp_brasil() -> Result<Self, CertificateError> {
+        let mut store = Self::empty();
+        for pem in BUNDLED_ICP_BRASIL_ROOT_PEMS {
+            let parsed = parse_pem_certificates(pem.as_bytes())?;
+            for cert in parsed {
+                store.add_root_ca(&cert.der)?;
+            }
+        }
+        if store.is_empty() {
+            return Err(CertificateError::UntrustedChain(
+                "bundled ICP-Brasil root CA list contains no certificates".into(),
+            ));
+        }
+        Ok(store)
+    }
+
     /// Loads the bundled ITI ICP-Brasil AC-Raiz root CA certificates.
     pub fn icp_brasil_default() -> Result<Self, CertificateError> {
         Self::bundled_icp_brasil()
@@ -322,11 +349,11 @@ impl TrustAnchorStore {
         }
     }
 
-    /// Alias for [`TrustAnchorStore::load_icp_brasil_or_override`].
-    pub fn with_override_or_default(
+    /// Alias for [`TrustAnchorStore::with_override_or_default`].
+    pub fn load_icp_brasil_or_override(
         override_path: Option<&Path>,
     ) -> Result<Self, CertificateError> {
-        Self::load_icp_brasil_or_override(override_path)
+        Self::with_override_or_default(override_path)
     }
 
     pub fn add_root_ca(&mut self, bytes: &[u8]) -> Result<&mut Self, CertificateError> {
@@ -457,6 +484,7 @@ pub fn verify_certificate_for_registration(
         );
     }
 
+    let revocation_good_until = earliest_good_until.ok_or(CertificateError::TrustNotChecked)?;
     Ok(Registration {
         certificate_sha256: cert_fp,
         public_key_sha256: pubkey_fp,
@@ -1180,6 +1208,11 @@ pub fn extract_ocsp_urls(cert: &Certificate) -> Result<Vec<String>, CertificateE
     Ok(urls)
 }
 
+/// Alias for [`extract_ocsp_urls`] kept for backward compatibility with callers and tests.
+pub fn extract_ocsp_responders(cert: &Certificate) -> Result<Vec<String>, CertificateError> {
+    extract_ocsp_urls(cert)
+}
+
 /// Constructs a DER-encoded RFC 6960 `OCSPRequest` for `(leaf, issuer)` using SHA-256 `CertID`.
 pub fn build_ocsp_request_der(
     leaf: &Certificate,
@@ -1549,6 +1582,6 @@ impl RevocationChecker for HttpOcspCrlRevocationChecker {
     }
 }
 
-/// Alias for [`OcspWithCrlFallbackChecker`].
+/// Alias for [`HttpOcspCrlRevocationChecker`].
 #[cfg(feature = "psp-http")]
-pub type HttpOcspCrlRevocationChecker = OcspWithCrlFallbackChecker;
+pub type OcspWithCrlFallbackChecker = HttpOcspCrlRevocationChecker;

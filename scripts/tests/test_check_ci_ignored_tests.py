@@ -37,7 +37,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             ),
             {t.key for t in covered},
         )
-        self.assertEqual(len(allowlisted), 6)
+        self.assertEqual(len(allowlisted), 7)
         self.assertEqual(
             {t.function for t in allowlisted},
             {
@@ -47,6 +47,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 "tdx_hardware_e2e_confidential_spdx_admitted_by_kernel",
                 "bench_16_writers_16_readers_solana_swap_gateway",
                 "bench_concurrent_route_inference_and_chain_status",
+                "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
             },
         )
         self.assertEqual(gate.main([]), 0)
@@ -69,7 +70,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 workflow_path=tmp_workflow
             )
             self.assertEqual(stale, [])
-            self.assertEqual(len(allowlisted), 6)
+            self.assertEqual(len(allowlisted), 7)
             self.assertGreaterEqual(len(covered), 41)
             self.assertEqual(
                 [(t.package, t.target, t.function) for t in uncovered],
@@ -78,7 +79,17 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                         "arkhe-runtime",
                         "pg_broker_postgres",
                         "multi_node_pg_broker_atomic_mandate_nonce_and_kill_switch",
-                    )
+                    ),
+                    (
+                        "arkhe-runtime",
+                        "pg_broker_postgres",
+                        "concurrent_insert_race_rejects_mismatched_mandate_or_nonce",
+                    ),
+                    (
+                        "arkhe-runtime",
+                        "pg_broker_postgres",
+                        "crash_recovery_reconciles_or_escalates_uncertain_slots_with_monotonic_fence",
+                    ),
                 ],
             )
             self.assertEqual(gate.main(["--workflow", str(tmp_workflow)]), 1)

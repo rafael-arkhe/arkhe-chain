@@ -67,6 +67,11 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "lib",
         "bench_concurrent_route_inference_and_chain_status",
     ): "Manual concurrent latency and throughput benchmark, not a PostgreSQL integration test",
+    (
+        "arkhe-verify-core",
+        "lib",
+        "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
+    ): "Full RISC Zero STARK proof generation is compute-intensive; not a PostgreSQL integration test",
 }
 
 IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*$")

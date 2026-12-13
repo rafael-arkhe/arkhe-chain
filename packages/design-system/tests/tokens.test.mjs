@@ -1,0 +1,182 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  LIGHT_SURFACES,
+  SURFACE_IDS,
+  SURFACE_PALETTES,
+  SURFACES,
+  resolveSurfaceFromPathname,
+} from '../dist/surfaces.js';
+import { arkheTailwindPreset } from '../tailwind-preset.mjs';
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const tokensCss = readFileSync(join(root, 'styles/tokens.css'), 'utf8');
+
+function relativeLuminance(hex) {
+  const clean = hex.replace('#', '');
+  const rgb = [0, 2, 4].map((offset) => {
+    const channel = parseInt(clean.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+
+function contrastRatio(hexA, hexB) {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function parseBlockTokens(css, selectorPattern) {
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const match = stripped.match(new RegExp(`${selectorPattern}\\s*\\{([^}]*)\\}`));
+  assert.ok(match, `tokens.css missing block matching ${selectorPattern}`);
+  const tokens = {};
+  for (const chunk of match[1].split(';')) {
+    const colon = chunk.indexOf(':');
+    if (colon === -1) continue;
+    const name = chunk.slice(0, colon).trim();
+    const value = chunk.slice(colon + 1).trim();
+    if (name.startsWith('--') && value.length > 0) tokens[name] = value;
+  }
+  return tokens;
+}
+
+function resolveHex(tokenName, tokens, depth = 0) {
+  if (depth > 10) throw new Error(`var() cycle for ${tokenName}`);
+  const raw = tokens[tokenName];
+  assert.ok(raw, `Missing token ${tokenName}`);
+  const ref = raw.match(/^var\(\s*(--[\w-]+)\s*\)$/);
+  if (ref) return resolveHex(ref[1], tokens, depth + 1);
+  assert.match(raw, /^#[0-9a-fA-F]{6}$/, `Token ${tokenName} did not resolve to hex: ${raw}`);
+  return raw;
+}
+
+test('all surface accent presets pass WCAG AA (>= 4.5:1) on white and light cool-gray backgrounds', () => {
+  for (const id of SURFACE_IDS) {
+    const palette = SURFACE_PALETTES[id];
+    for (const [bgName, bgHex] of [
+      ['white', LIGHT_SURFACES.white],
+      ['canvas', LIGHT_SURFACES.canvas],
+      ['coolGray', LIGHT_SURFACES.coolGray],
+    ]) {
+      const ratio = contrastRatio(palette.accent, bgHex);
+      assert.ok(
+        ratio >= 4.5,
+        `Surface ${id} accent ${palette.accent} on ${bgName} (${bgHex}) has contrast ${ratio.toFixed(2)} < 4.5`,
+      );
+      const hoverRatio = contrastRatio(palette.accentHover, bgHex);
+      assert.ok(
+        hoverRatio >= 4.5,
+        `Surface ${id} accentHover ${palette.accentHover} on ${bgName} (${bgHex}) has contrast ${hoverRatio.toFixed(2)} < 4.5`,
+      );
+    }
+
+    const onAccentRatio = contrastRatio(palette.onAccent, palette.accent);
+    assert.ok(
+      onAccentRatio >= 4.5,
+      `Surface ${id} onAccent ${palette.onAccent} on ${palette.accent} has contrast ${onAccentRatio.toFixed(2)} < 4.5`,
+    );
+
+    const badgeRatio = contrastRatio(palette.onAccent, palette.sidebarBadge);
+    assert.ok(
+      badgeRatio >= 4.5,
+      `Surface ${id} onAccent on sidebarBadge ${palette.sidebarBadge} has contrast ${badgeRatio.toFixed(2)} < 4.5`,
+    );
+
+    const indicatorRatio = contrastRatio(palette.sidebarIndicator, LIGHT_SURFACES.sidebar);
+    assert.ok(
+      indicatorRatio >= 4.5,
+      `Surface ${id} sidebarIndicator ${palette.sidebarIndicator} on sidebar has contrast ${indicatorRatio.toFixed(2)} < 4.5`,
+    );
+  }
+});
+
+test('tokens.css supports light and dark modes with WCAG AA contrast and zero remote CDN fonts', () => {
+  assert.doesNotMatch(tokensCss, /https?:\/\//i, 'tokens.css must stay free of remote CDN URLs');
+
+  const light = parseBlockTokens(tokensCss, ':root');
+  const darkOverrides = parseBlockTokens(tokensCss, "\\[data-theme=['\"]dark['\"]\\]");
+  const dark = { ...light, ...darkOverrides };
+
+  // Resolved conflicts: single canonical --arkhe-surface and --arkhe-border
+  assert.equal(light['--arkhe-surface'], '#ffffff');
+  assert.equal(light['--arkhe-border'], '#dce2ec');
+
+  const themes = [
+    ['light', light],
+    ['dark', dark],
+  ];
+
+  const textPairs = [
+    ['--arkhe-on-surface', '--arkhe-bg', 4.5],
+    ['--arkhe-on-surface', '--arkhe-surface', 4.5],
+    ['--arkhe-on-surface-variant', '--arkhe-bg', 4.5],
+    ['--arkhe-on-surface-variant', '--arkhe-surface', 4.5],
+    ['--arkhe-text-muted', '--arkhe-bg', 4.5],
+    ['--arkhe-primary', '--arkhe-bg', 4.5],
+    ['--arkhe-primary', '--arkhe-surface', 4.5],
+    ['--arkhe-on-primary', '--arkhe-primary', 4.5],
+    ['--arkhe-pass', '--arkhe-pass-bg', 4.5],
+    ['--arkhe-fail', '--arkhe-fail-bg', 4.5],
+    ['--arkhe-inconclusive', '--arkhe-inconclusive-bg', 4.5],
+    ['--arkhe-error', '--arkhe-bg', 4.5],
+    ['--arkhe-warning', '--arkhe-warning-soft', 4.5],
+    ['--arkhe-input-border', '--arkhe-bg', 3.0],
+    ['--arkhe-input-border', '--arkhe-surface', 3.0],
+    ['--arkhe-focus-ring', '--arkhe-bg', 3.0],
+    ['--arkhe-focus-ring', '--arkhe-surface', 3.0],
+  ];
+
+  for (const [themeName, tokens] of themes) {
+    for (const [fg, bg, min] of textPairs) {
+      const fgHex = resolveHex(fg, tokens);
+      const bgHex = resolveHex(bg, tokens);
+      const ratio = contrastRatio(fgHex, bgHex);
+      assert.ok(
+        ratio >= min,
+        `[${themeName}] ${fg} (${fgHex}) on ${bg} (${bgHex}) contrast ${ratio.toFixed(2)} < ${min}`,
+      );
+    }
+  }
+
+  for (const id of SURFACE_IDS) {
+    const blockMatch = tokensCss.match(new RegExp(`\\[data-surface=['"]${id}['"]\\]\\s*\\{([^}]+)\\}`));
+    assert.ok(blockMatch, `tokens.css missing [data-surface="${id}"] block`);
+    const body = blockMatch[1];
+    assert.equal(body.includes('--arkhe-sidebar-width'), false, `surface ${id} must not alter shell geometry`);
+    assert.equal(body.includes('--arkhe-bg'), false, `surface ${id} must not alter canvas background`);
+  }
+});
+
+test('tailwind-preset.mjs references CSS custom properties instead of hardcoded hex strings', () => {
+  const colors = arkheTailwindPreset.theme.extend.colors;
+  function assertNoHex(node, path) {
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'ck') continue;
+      const fullPath = `${path}.${key}`;
+      if (typeof value === 'string') {
+        assert.match(value, /^var\(--arkhe-/, `${fullPath} must reference var(--arkhe-*), got ${value}`);
+      } else if (value && typeof value === 'object') {
+        assertNoHex(value, fullPath);
+      }
+    }
+  }
+  assertNoHex(colors, 'colors');
+});
+
+test('resolveSurfaceFromPathname maps routes cleanly and never exposes cockpit in SURFACES', () => {
+  assert.equal(resolveSurfaceFromPathname('/'), 'core');
+  assert.equal(resolveSurfaceFromPathname('/documentos'), 'core');
+  assert.equal(resolveSurfaceFromPathname('/enterprise'), 'enterprise');
+  assert.equal(resolveSurfaceFromPathname('/enterprise/perfis'), 'enterprise');
+  assert.equal(resolveSurfaceFromPathname('/govtech'), 'govtech');
+  assert.equal(resolveSurfaceFromPathname('/govtech/casos'), 'govtech');
+  assert.equal(SURFACES.length, 3);
+  assert.equal(SURFACES.some((surface) => surface.href === '/cockpit'), false);
+});

@@ -31,6 +31,10 @@ BEGIN
     FOR mapping IN
         SELECT *
         FROM (VALUES
+            -- Suíte: storage-sql (storage/sql/migrations)
+            (20261213000028::BIGINT, 'calibration pairs sequence'::TEXT, 20261213000029::BIGINT),
+            (20261213000028::BIGINT, 'incremental calibration accumulator'::TEXT, 20261213000030::BIGINT),
+
             -- Suíte: arkhe-ask (apps/arkhe-ask/migrations)
             (1::BIGINT, 'chunks'::TEXT, 20261201000001::BIGINT),
             (2::BIGINT, 'tenant chunks'::TEXT, 20261201000002::BIGINT),
@@ -40,6 +44,8 @@ BEGIN
             (6::BIGINT, 'custody batches and receipts'::TEXT, 20261201000006::BIGINT),
             (6::BIGINT, 'rls and roles'::TEXT, 20261201000007::BIGINT),
             (7::BIGINT, 'rls and roles'::TEXT, 20261201000007::BIGINT),
+            (8::BIGINT, 'async outbox leases and kafka partitions'::TEXT, 20261201000008::BIGINT),
+            (8::BIGINT, 'outbox leases and kafka quarantine'::TEXT, 20261201000009::BIGINT),
 
             -- Suíte: cloud-billing (packaging/core/deploy/cloud/migrations)
             (1::BIGINT, 'cloud billing rls'::TEXT, 20261201000001::BIGINT),
