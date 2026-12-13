@@ -9,13 +9,12 @@ use arkhe_barrier::{container::OsPreemptionDriver, MediatedGrant};
 use arkhe_broker_daemon::{
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, BrokerEffectExecutor, ProcessOutcome},
-    kill_switch::{serve_unix_socket_with_shutdown, KillSwitchController},
+    kill_switch::{serve_unix_socket, KillSwitchController},
     queue::{LeasedBrokerJob, PgBrokerDispatchStore},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
 };
 use arkhe_core::Digest32;
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
-use arkhe_supervisor::{BackoffPolicy, WorkerSupervisor};
 use async_trait::async_trait;
 use clap::Parser;
 use ed25519_dalek::SigningKey;
@@ -179,7 +178,6 @@ async fn run() -> Result<(), String> {
         shutdown_rx.clone(),
     )
     .await?;
-    supervisor.track("ks_task", ks_task);
 
     // 4. Recover in-flight checkpoints from arkhe-state and start async reconciler.
     let reconciler = Arc::new(ReconcilerWorker::new(
@@ -243,6 +241,9 @@ async fn run() -> Result<(), String> {
 
     touch_heartbeat(heartbeat_file.as_deref());
 
+    let shutdown = arkhe_telemetry::shutdown_signal();
+    tokio::pin!(shutdown);
+
     loop {
         tokio::select! {
             _ = &mut shutdown => {
@@ -273,17 +274,8 @@ async fn run() -> Result<(), String> {
                 }
             }
         }
-    });
-
-    let report = supervisor.wait_for_shutdown_and_drain().await;
-    if !report.is_clean() {
-        tracing::warn!(
-            completed = ?report.completed,
-            panicked = ?report.panicked,
-            timed_out = ?report.timed_out,
-            "arkhe-broker-daemon drain finished with warnings"
-        );
     }
+
     arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
     Ok(())
 }

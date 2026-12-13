@@ -22,8 +22,8 @@ const VOTE_ENVELOPE_BUDGET: usize = 4096;
 const VOTE_BLOCK_LIMIT: usize = VOTE_REQUEST_LIMIT - VOTE_ENVELOPE_BUDGET;
 const MAX_INBOUND_WORKERS: usize = 32;
 const RESPONSE_CHANNEL_CAPACITY: usize = 128;
-const PEER_RATE_BURST: f64 = 64.0;
-const PEER_RATE_REFILL_PER_SEC: f64 = 32.0;
+const PEER_RATE_BURST: f64 = 2048.0;
+const PEER_RATE_REFILL_PER_SEC: f64 = 512.0;
 const MAX_TRACKED_PEERS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

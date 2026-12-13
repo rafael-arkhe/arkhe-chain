@@ -55,6 +55,16 @@ members = [
   "verification/arkhe-native-control-lab",
 
   # Integrations & Apps
+  "integration/arkhe-crm-bridge",
+  "integration/arkhe-depin",
+  "integration/arkhe-p2p",
+  "integration/arkhe-network",
+  "integration/auth-md",
+  "integration/orkut",
+  "integration/arkhe-ollama",
+  "integration/arkhe-bugbounty",
+  "integration/arkhe-exec-adapter",
+  "integration/arkhe-ethercat-bus",
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
   "formal/arkhe-tla-trace",
