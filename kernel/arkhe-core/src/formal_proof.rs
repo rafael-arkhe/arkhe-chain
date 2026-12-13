@@ -136,6 +136,15 @@ pub struct TeeSpdxReceipt {
 }
 
 /// Pinned ZK verifier configuration inside an operator's `LicensePolicy`.
+/// Pinned RISC Zero zkVM guest ELF image ID for `arkhe/spdx23-obligations/v2-zk`.
+///
+/// Updated deterministically by `scripts/build-spdx-zk-guest.sh` and verified in CI
+/// against `risc0_binfmt::compute_image_id(SPDX_ZK_GUEST_ELF)`.
+pub const PINNED_SPDX_ZK_IMAGE_ID: [u8; 32] = [
+    0x89, 0x71, 0xae, 0x99, 0x6a, 0xc0, 0x38, 0x20, 0x16, 0x9c, 0x8d, 0x81, 0x4e, 0xd3, 0x30, 0x8b,
+    0xbb, 0x30, 0x9c, 0xe8, 0x8a, 0xbb, 0x34, 0x94, 0xd5, 0x8e, 0x60, 0xc5, 0x83, 0x6b, 0x19, 0xe6,
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZkLicenseConfig {
