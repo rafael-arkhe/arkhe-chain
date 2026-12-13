@@ -18,12 +18,12 @@ pub fn propose(p: Proposal) -> WorkerExecutionRecord {
     b.extend_from_slice(&p.evaluation_ref.0);
     b.extend_from_slice(&p.rollback_ref.0);
     let out = Digest32::blake3(b"AKG:LEARNING:PROPOSAL:v0\0", &b);
-    if p.baseline_ref == Digest32::ZERO
+    let malformed = p.baseline_ref == Digest32::ZERO
         || p.candidate_ref == Digest32::ZERO
         || p.evaluation_ref == Digest32::ZERO
         || p.rollback_ref == Digest32::ZERO
-        || p.baseline_ref == p.candidate_ref
-    {
+        || p.baseline_ref == p.candidate_ref;
+    if malformed {
         return WorkerExecutionRecord {
             classification: None,
             operation: None,
@@ -33,8 +33,8 @@ pub fn propose(p: Proposal) -> WorkerExecutionRecord {
             output_digest: out,
             evidence_refs: vec![],
             confidence_bps: None,
-            uncertainty_note: Some("rejected malformed proposal: invalid or aliased refs".into()),
-            execution_id: format!("learn:{}", out.to_hex()),
+            uncertainty_note: Some("rejected malformed proposal: zero or identical digests".into()),
+            execution_id: format!("learn:rejected:{}", out.to_hex()),
         };
     }
     WorkerExecutionRecord {

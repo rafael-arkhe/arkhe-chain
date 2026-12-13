@@ -58,7 +58,9 @@ fn perfect_root_and_path(hashes: &[[u8; 32]], mut idx: usize) -> ([u8; 32], Vec<
             hash: level[sib],
         });
         level = level
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| node_hash(&p[0], &p[1]))
             .collect();
         idx /= 2;

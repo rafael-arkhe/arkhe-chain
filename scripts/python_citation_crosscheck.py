@@ -143,6 +143,40 @@ def load(path):
     return strict_json(raw)
 
 
+def _is_sha256_hex(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _validate_nli_v2_claims(predictions, observed, claims):
+    if len(predictions) != len(observed):
+        raise ValueError("claim count differs between answer and NLI citation report")
+    for pred, obs, claim in zip(predictions, observed, claims):
+        if obs.get("evidence_id") != pred["evidence_id"]:
+            raise ValueError("NLI claim evidence_id mismatch")
+        status = obs.get("status")
+        if status not in ("PASS_ENTAILMENT", "FAIL_ENTAILMENT"):
+            raise ValueError("invalid NLI claim status")
+        if pred["status"] == "FAIL_LEXICAL" and status == "PASS_ENTAILMENT":
+            raise ValueError("claim failed lexical prefilter but passed NLI entailment")
+        label = obs.get("entailment_label")
+        if label not in ("entailment", "contradiction", "neutral"):
+            raise ValueError("invalid NLI entailment_label")
+        c_bps = obs.get("contradiction_bps")
+        n_bps = obs.get("neutral_bps")
+        e_bps = obs.get("entailment_bps")
+        for score_val in (c_bps, n_bps, e_bps):
+            if type(score_val) is not int or not 0 <= score_val <= 10000:
+                raise ValueError("NLI basis-point scores must be integers in 0..=10000")
+        if c_bps + n_bps + e_bps != 10000:
+            raise ValueError("NLI basis-point scores must sum to 10000")
+        if status == "PASS_ENTAILMENT":
+            if label != "entailment" or "reason" in obs:
+                raise ValueError("passing NLI claim must have entailment label and no failure reason")
+        else:
+            if not isinstance(obs.get("reason"), str) or not obs["reason"]:
+                raise ValueError("failing NLI claim must record a failure reason")
+
+
 def check_export(directory):
     generation=load(directory/"generation.json")
     retrieval=load(directory/"retrieval.json")
@@ -162,10 +196,40 @@ def check_export(directory):
         ascii_text(text)
     predictions=[lexical(claim,evidence) for claim in answer["claims"]]
     observed=report["claims"]
-    agree=len(predictions)==len(observed) and all(matches_native(p,o,c) for p,o,c in zip(predictions,observed,answer["claims"]))
-    expected_status="PASS_LEXICAL" if all(p["status"]=="PASS_LEXICAL" for p in predictions) else "FAIL_LEXICAL"
-    agree=agree and report["status"]==expected_status
-    if not agree: raise ValueError("Python lexical result disagrees with native report")
+    is_nli_v2 = (
+        report.get("verifier") == "arkhe_rag::citation::NliEntailmentVerifier"
+        or "nli_model_digest" in report
+    )
+    if is_nli_v2:
+        nli_digest = report.get("nli_model_digest")
+        if not _is_sha256_hex(nli_digest):
+            raise ValueError("NLI citation report missing valid pinned nli_model_digest")
+        if report.get("semantic_entailment") not in ("PASS_ENTAILMENT", "FAIL_ENTAILMENT"):
+            raise ValueError("NLI citation report missing valid semantic_entailment verdict")
+        manifest_path = directory / "manifest.json"
+        if manifest_path.is_file():
+            manifest = load(manifest_path)
+            if manifest.get("nli_model_digest") != nli_digest:
+                raise ValueError("citation report nli_model_digest differs from frozen manifest")
+            if manifest.get("sampling", {}).get("raw_prompt") is True:
+                raise ValueError("frozen manifest must not enable raw_prompt")
+        _validate_nli_v2_claims(predictions, observed, answer["claims"])
+        expected_status = (
+            "PASS_ENTAILMENT"
+            if all(o["status"] == "PASS_ENTAILMENT" for o in observed)
+            else "FAIL_ENTAILMENT"
+        )
+        if report.get("status") != expected_status or report.get("semantic_entailment") != expected_status:
+            raise ValueError("NLI citation report status disagrees with per-claim verdicts")
+        profile_name = "ASCII_LEXICAL_AND_NLI_ENTAILMENT_V2"
+        semantic_entailment_out = report["semantic_entailment"]
+    else:
+        agree=len(predictions)==len(observed) and all(matches_native(p,o,c) for p,o,c in zip(predictions,observed,answer["claims"]))
+        expected_status="PASS_LEXICAL" if all(p["status"]=="PASS_LEXICAL" for p in predictions) else "FAIL_LEXICAL"
+        agree=agree and report["status"]==expected_status
+        if not agree: raise ValueError("Python lexical result disagrees with native report")
+        profile_name = "ASCII_LEXICAL_AND_UNSIGNED_EXPORT_V1"
+        semantic_entailment_out = "NOT_MEASURED"
     if native["citation_report"]!=report: raise ValueError("saved report differs from native evidence")
     report_digest=b3(b"AKG:PILOT:CITATION-REPORT:v1\0"+cbor(report)).hex()
     if report_digest!=native["citation_report_digest"]: raise ValueError("citation report digest mismatch")
@@ -189,15 +253,18 @@ def check_export(directory):
         raise ValueError("WER does not bind report digest")
     answer_digest=b3(b"AKG:PILOT:ANSWER:v1\0"+generation["answer"].encode()).hex()
     if answer_digest!=bytes32(worker["output_digest"]).hex(): raise ValueError("WER answer binding mismatch")
-    return {"phase":"python_lexical_crosscheck","profile":"ASCII_LEXICAL_AND_UNSIGNED_EXPORT_V1",
+    out = {"phase":"python_lexical_crosscheck","profile":profile_name,
         "agreement":"MATCHED","claims":predictions,"citation_report_digest":report_digest,
         "report_digest_matched":True,"unsigned_wer_encoding_and_digest_matched":True,
         "model_calls":0,"rust_invoked_for_lexical_computation":False,
         "production_trust_field_modified":False,"organizational_independence":False,
-        "semantic_entailment":"NOT_MEASURED","artifact_authenticity":"NOT_VERIFIED_UNSIGNED",
+        "semantic_entailment":semantic_entailment_out,"artifact_authenticity":"NOT_VERIFIED_UNSIGNED",
         "scope_exclusions":["BM25 ranking","ACL decisions","source truth","model identity","signatures"],
         "capability_demonstrated":False,
         "python_source_sha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+    if is_nli_v2:
+        out["nli_model_digest"] = report["nli_model_digest"]
+    return out
 
 
 if __name__=="__main__":

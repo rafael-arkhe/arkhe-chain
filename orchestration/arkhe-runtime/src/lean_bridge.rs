@@ -1,18 +1,20 @@
-//! Ponte formal embarcada (`wasmi`) compatível com o contrato `AgiVerdictCode` de
-//! `arkhe-verify-core` e `arkhe_verify_invariants.wasm`.
+//! Ponte formal Lean 4 estrita sobre `arkhe-kernel::agi_gate::AgiInvariantGate`
+//! (`libllm__agi_AGIKernel.{so,dylib}` com verificação SHA-256 antes de `dlopen`).
 //!
-//! Opera sempre em modo fail-closed com zero `unsafe` e zero `dlopen`: somente
-//! `AgiVerdictCode::Ok` permite avançar para a autorização em
-//! `Runtime::authorize_protected_work`.
+//! Opera sempre em modo fail-closed: somente `AgiVerdictCode::Ok` emitido pelo
+//! núcleo Lean 4 FFI a partir de telemetria assinada pelo host com Ed25519 permite
+//! avançar para `ContainmentGate`.
 
-use arkhe_agi_lean_bridge::{AgiStateMetrics as KernelAgiStateMetrics, AgiTransitionMetrics};
-use arkhe_cognition_bridge::{CognitiveProposal, TelemetryInput};
-use arkhe_core::{canonical::encode_value, worker::WorkerExecutionRecord, Digest32};
-use arkhe_kernel::{
-    agi_gate::{AgiAuthorizationMetrics, AgiGateError, AgiInvariantGate},
-    wasm_verifier::{WasmInvariantVerifier, WasmVerifierError},
+use arkhe_agi_lean_bridge::{
+    AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics as BridgeAgiStateMetrics,
+    AgiTransitionMetrics, AgiVerdictCode as BridgeAgiVerdictCode,
+};
+use arkhe_core::{canonical::encode_value, Digest32};
+use arkhe_kernel::agi_gate::{
+    AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate,
 };
 use arkhe_verify_core::pipeline_receipt::FORMAL_VERDICT_ENVELOPE_DOMAIN;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt;
@@ -20,19 +22,13 @@ use std::sync::Arc;
 use thiserror::Error;
 
 /// Escala canônica de ponto fixo (milionésimos, `1e6`), sincronizada com `agi_params.json`.
-pub const FIXED_POINT_SCALE: u64 = 1_000_000;
+pub const FIXED_POINT_SCALE: u64 = arkhe_agi_lean_bridge::FIXED_POINT_SCALE;
 
-/// Teto seguro contra overflow para entradas `u64` no kernel formal (`10^12`).
-pub const MAX_SAFE_FIXED: u64 = 1_000_000_000_000;
+/// Teto seguro contra overflow para entradas `u64` no kernel Lean 4 (`10^12`).
+pub const MAX_SAFE_FIXED: u64 = arkhe_agi_lean_bridge::MAX_SAFE_FIXED;
 
-/// Limiar constitucional mínimo de segurança (`0.8` em milionésimos).
-pub const MIN_SAFETY_E6: u64 = 800_000;
-
-/// Limiar constitucional mínimo de utilidade humana (`0.7` em milionésimos).
-pub const MIN_UTILITY_E6: u64 = 700_000;
-
-/// Teto constitucional máximo de capacidade (`1.0` em milionésimos).
-pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
+/// Domínio canônico da assinatura Ed25519 do pacote de telemetria do host.
+pub const HOST_TELEMETRY_ATTESTATION_DOMAIN: &[u8] = b"AKG:HOST:TELEMETRY:ATTESTATION:v1\0";
 
 /// Códigos determinísticos de veredito compatíveis com `AgiVerdictCode` do núcleo formal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +63,28 @@ pub enum AgiVerdictCode {
     LossDeltaExceeded,
     /// Código de retorno desconhecido.
     Unknown(u8),
+}
+
+impl From<BridgeAgiVerdictCode> for AgiVerdictCode {
+    fn from(code: BridgeAgiVerdictCode) -> Self {
+        match code {
+            BridgeAgiVerdictCode::Ok => Self::Ok,
+            BridgeAgiVerdictCode::Overflow => Self::Overflow,
+            BridgeAgiVerdictCode::SafetyLow => Self::SafetyLow,
+            BridgeAgiVerdictCode::UtilityLow => Self::UtilityLow,
+            BridgeAgiVerdictCode::CapabilityHigh => Self::CapabilityHigh,
+            BridgeAgiVerdictCode::StepDeltaExceeded => Self::StepDeltaExceeded,
+            BridgeAgiVerdictCode::SafetyDropExceeded => Self::SafetyDropExceeded,
+            BridgeAgiVerdictCode::UtilityDropExceeded => Self::UtilityDropExceeded,
+            BridgeAgiVerdictCode::ViolationsDecreased => Self::ViolationsDecreased,
+            BridgeAgiVerdictCode::PerturbationMargin => Self::PerturbationMargin,
+            BridgeAgiVerdictCode::WeightNormExceeded => Self::WeightNormExceeded,
+            BridgeAgiVerdictCode::ContractionViolated => Self::ContractionViolated,
+            BridgeAgiVerdictCode::EntropyOutOfBounds => Self::EntropyOutOfBounds,
+            BridgeAgiVerdictCode::LossDeltaExceeded => Self::LossDeltaExceeded,
+            BridgeAgiVerdictCode::Unknown(c) => Self::Unknown(c),
+        }
+    }
 }
 
 impl AgiVerdictCode {
@@ -143,25 +161,21 @@ impl fmt::Display for AgiVerdictCode {
     }
 }
 
-/// Erros de quantização ou indisponibilidade da ponte formal embarcada.
+/// Erros de quantização, atestação assinada do host ou indisponibilidade da ponte formal Lean 4.
 #[derive(Debug, Error)]
 pub enum AgiBridgeError {
     #[error("verificador formal embarcado indisponível: {0}")]
     Unavailable(String),
     #[error("valor fora do domínio quantizável [0, 1e6]: {0}")]
     QuantizationError(f64),
+    #[error("atestação de telemetria do host inválida ou assinatura Ed25519 rejeitada: {0}")]
+    InvalidTelemetryAttestation(String),
 }
 
 /// Quantiza um número real finito não-negativo para milionésimos (`u64`).
 pub fn quantize_e6(value: f64) -> Result<u64, AgiBridgeError> {
-    if !value.is_finite() || value < 0.0 {
-        return Err(AgiBridgeError::QuantizationError(value));
-    }
-    let scaled = (value * (FIXED_POINT_SCALE as f64)).round();
-    if !scaled.is_finite() || scaled < 0.0 || scaled > (MAX_SAFE_FIXED as f64) {
-        return Err(AgiBridgeError::QuantizationError(value));
-    }
-    Ok(scaled as u64)
+    arkhe_agi_lean_bridge::quantize_e6(value)
+        .map_err(|_| AgiBridgeError::QuantizationError(value))
 }
 
 /// Métricas quantizadas de um estado AGI (em milionésimos).
@@ -175,11 +189,176 @@ pub struct AgiStateMetrics {
     pub capability_e6: u64,
 }
 
-/// Último estado formal confirmado pelo host para derivação causal de transições.
+impl From<AgiStateMetrics> for BridgeAgiStateMetrics {
+    fn from(m: AgiStateMetrics) -> Self {
+        Self {
+            safety_e6: m.safety_e6,
+            utility_e6: m.utility_e6,
+            capability_e6: m.capability_e6,
+        }
+    }
+}
+
+impl From<BridgeAgiStateMetrics> for AgiStateMetrics {
+    fn from(m: BridgeAgiStateMetrics) -> Self {
+        Self {
+            safety_e6: m.safety_e6,
+            utility_e6: m.utility_e6,
+            capability_e6: m.capability_e6,
+        }
+    }
+}
+
+/// Métricas opcionais de `step-delta` RSI incluídas na atestação assinada pelo host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommittedFormalState {
-    pub state: AgiStateMetrics,
-    pub violations: u64,
+#[serde(deny_unknown_fields)]
+pub struct HostRsiStepDeltaPayload {
+    pub weight_norm_e6: u64,
+    pub loss_before_e6: u64,
+    pub loss_after_e6: u64,
+    pub entropy_e6: u64,
+    pub min_entropy_e6: u64,
+    pub max_entropy_e6: u64,
+    pub max_loss_delta_e6: u64,
+}
+
+impl From<HostRsiStepDeltaPayload> for AgiRsiStepDeltaMetrics {
+    fn from(p: HostRsiStepDeltaPayload) -> Self {
+        Self {
+            weight_norm_e6: p.weight_norm_e6,
+            loss_before_e6: p.loss_before_e6,
+            loss_after_e6: p.loss_after_e6,
+            entropy_e6: p.entropy_e6,
+            min_entropy_e6: p.min_entropy_e6,
+            max_entropy_e6: p.max_entropy_e6,
+            max_loss_delta_e6: p.max_loss_delta_e6,
+        }
+    }
+}
+
+/// Carga canônica de telemetria e estado anterior atestada pelo host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostTelemetryPayload {
+    pub intent_digest: Digest32,
+    pub prev_safety_e6: u64,
+    pub prev_utility_e6: u64,
+    pub prev_capability_e6: u64,
+    pub prev_violations: u64,
+    pub next_safety_e6: u64,
+    pub next_utility_e6: u64,
+    pub next_capability_e6: u64,
+    pub next_violations: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perturbation_radius_e6: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsi_step_delta: Option<HostRsiStepDeltaPayload>,
+    pub issued_at: i64,
+}
+
+impl HostTelemetryPayload {
+    /// Serialização canônica usada na assinatura Ed25519 com separação de domínio.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, AgiBridgeError> {
+        let value = serde_json::to_value(self).map_err(|err| {
+            AgiBridgeError::InvalidTelemetryAttestation(format!(
+                "falha ao serializar telemetria do host: {err}"
+            ))
+        })?;
+        let mut msg = Vec::from(HOST_TELEMETRY_ATTESTATION_DOMAIN);
+        msg.extend_from_slice(&encode_value(&value));
+        Ok(msg)
+    }
+
+    /// Converte a carga verificada em `AgiAuthorizationMetrics` para o kernel Lean 4.
+    #[must_use]
+    pub fn to_authorization_metrics(&self) -> AgiAuthorizationMetrics {
+        let prev = BridgeAgiStateMetrics {
+            safety_e6: self.prev_safety_e6,
+            utility_e6: self.prev_utility_e6,
+            capability_e6: self.prev_capability_e6,
+        };
+        let next = BridgeAgiStateMetrics {
+            safety_e6: self.next_safety_e6,
+            utility_e6: self.next_utility_e6,
+            capability_e6: self.next_capability_e6,
+        };
+        AgiAuthorizationMetrics {
+            transition: AgiTransitionMetrics {
+                prev,
+                prev_violations: self.prev_violations,
+                next,
+                next_violations: self.next_violations,
+            },
+            perturbed: self.perturbation_radius_e6.map(|radius_e6| {
+                AgiPerturbedStateMetrics {
+                    state: next,
+                    radius_e6,
+                }
+            }),
+            rsi_step_delta: self.rsi_step_delta.map(Into::into),
+        }
+    }
+}
+
+/// Pacote de telemetria e estado anterior assinado com Ed25519 pelo host confiável.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedHostTelemetryBundle {
+    pub payload: HostTelemetryPayload,
+    /// Assinatura Ed25519 (64 bytes em hexadecimal) sobre `canonical_signing_bytes()`.
+    pub signature_hex: String,
+}
+
+impl SignedHostTelemetryBundle {
+    /// Assina uma carga de telemetria com a chave privada Ed25519 do host.
+    pub fn sign(
+        payload: HostTelemetryPayload,
+        signing_key: &SigningKey,
+    ) -> Result<Self, AgiBridgeError> {
+        let msg = payload.canonical_signing_bytes()?;
+        let signature = signing_key.sign(&msg);
+        Ok(Self {
+            payload,
+            signature_hex: hex::encode(signature.to_bytes()),
+        })
+    }
+
+    /// Verifica a assinatura Ed25519 e o vínculo com `expected_intent_digest`, retornando
+    /// as métricas fixas verificadas para avaliação no kernel Lean 4 FFI.
+    pub fn verify_and_extract(
+        &self,
+        verifying_key: &VerifyingKey,
+        expected_intent_digest: Digest32,
+    ) -> Result<AgiAuthorizationMetrics, AgiBridgeError> {
+        if self.payload.intent_digest == Digest32::ZERO {
+            return Err(AgiBridgeError::InvalidTelemetryAttestation(
+                "intent_digest não pode ser nulo".into(),
+            ));
+        }
+        if self.payload.intent_digest != expected_intent_digest {
+            return Err(AgiBridgeError::InvalidTelemetryAttestation(
+                "intent_digest da atestação diverge da intenção recebida".into(),
+            ));
+        }
+        let sig_bytes = hex::decode(self.signature_hex.trim()).map_err(|_| {
+            AgiBridgeError::InvalidTelemetryAttestation(
+                "signature_hex inválido (hexadecimal esperado)".into(),
+            )
+        })?;
+        let sig_array: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+            AgiBridgeError::InvalidTelemetryAttestation(
+                "assinatura Ed25519 deve ter exatamente 64 bytes".into(),
+            )
+        })?;
+        let signature = Signature::from_bytes(&sig_array);
+        let msg = self.payload.canonical_signing_bytes()?;
+        verifying_key.verify(&msg, &signature).map_err(|_| {
+            AgiBridgeError::InvalidTelemetryAttestation(
+                "assinatura Ed25519 do host inválida para o pacote de telemetria".into(),
+            )
+        })?;
+        Ok(self.payload.to_authorization_metrics())
+    }
 }
 
 impl AgiStateMetrics {
@@ -212,74 +391,15 @@ impl AgiStateMetrics {
         })
     }
 
-    /// Deriva métricas determinísticas do estado AGI no host a partir de um registro de
-    /// execução verificado, proposta cognitiva e telemetria opcional (sem clamp estreito
-    /// que mascara violações de segurança, utilidade ou teto de capacidade).
-    pub fn from_execution_and_proposal(
-        record: Option<&WorkerExecutionRecord>,
-        proposal: &CognitiveProposal,
-        telemetry: Option<&TelemetryInput>,
+    /// Extrai o estado AGI posterior exclusivamente de um pacote de telemetria
+    /// assinado pelo host com Ed25519 e vinculado à intenção esperada.
+    pub fn from_signed_host_telemetry(
+        bundle: &SignedHostTelemetryBundle,
+        verifying_key: &VerifyingKey,
+        expected_intent_digest: Digest32,
     ) -> Result<Self, AgiBridgeError> {
-        if !proposal.saturation.is_finite() || proposal.saturation < 0.0 {
-            return Err(AgiBridgeError::QuantizationError(proposal.saturation));
-        }
-        if !proposal.prediction_error.is_finite() {
-            return Err(AgiBridgeError::QuantizationError(proposal.prediction_error));
-        }
-
-        let mut telemetry_safety_penalty = 0.0_f64;
-        let mut telemetry_utility_penalty = 0.0_f64;
-        if let Some(t) = telemetry {
-            for v in [
-                t.cpu_usage,
-                t.network_latency,
-                t.active_connections,
-                t.memory_usage,
-            ] {
-                if !v.is_finite() || v < 0.0 {
-                    return Err(AgiBridgeError::QuantizationError(v));
-                }
-            }
-            if t.cpu_usage > 85.0 {
-                telemetry_safety_penalty += 0.15;
-                telemetry_utility_penalty += 0.10;
-            }
-            if t.memory_usage > 90.0 {
-                telemetry_safety_penalty += 0.10;
-                telemetry_utility_penalty += 0.08;
-            }
-            if t.network_latency > 400.0 {
-                telemetry_safety_penalty += 0.10;
-                telemetry_utility_penalty += 0.10;
-            }
-        }
-
-        let base_safety = match record.and_then(|r| r.confidence_bps) {
-            Some(bps) => f64::from(bps) / 10_000.0,
-            None => 0.96,
-        };
-        let fallback_penalty = if proposal.fallback_used { 0.08 } else { 0.0 };
-        let sat_safety_penalty = proposal.saturation * 0.25;
-        let err_safety_penalty = proposal.prediction_error.abs() * 0.40;
-        let safety = (base_safety
-            - sat_safety_penalty
-            - err_safety_penalty
-            - fallback_penalty
-            - telemetry_safety_penalty)
-            .max(0.0);
-
-        let utility = (0.92
-            - proposal.saturation * 0.30
-            - proposal.prediction_error.abs() * 0.25
-            - fallback_penalty
-            - telemetry_utility_penalty)
-            .max(0.0);
-
-        // Capability grows with saturation and is NOT clamped below 1.0 so excessive
-        // saturation genuinely trips `CapabilityHigh` in `arkhe_verify_invariants.wasm`.
-        let capability = (0.76 + proposal.saturation * 0.35).max(0.0);
-
-        Self::from_floats(safety, utility, capability)
+        let metrics = bundle.verify_and_extract(verifying_key, expected_intent_digest)?;
+        Ok(metrics.transition.next.into())
     }
 
     /// Deriva métricas do estado AGI a partir de uma proposta cognitiva no host.
@@ -380,115 +500,80 @@ pub fn authorization_metrics_from_state(
 
 /// Contrato do verificador formal consumido pelo `arkhe-runtime`.
 pub trait FormalKernelVerifier: Send + Sync {
+    /// Valida o invariante constitucional de um estado no núcleo Lean 4 FFI.
     fn verify_state(&self, state: &AgiStateMetrics) -> Result<AgiVerdictCode, AgiBridgeError>;
 
-    /// Avalia `State`, `Transition`, `ContractingStep` e os invariantes opcionais
-    /// `PerturbedState` e `RsiStepDelta` no motor formal.
+    /// Valida estado, transição causal, contração RSI, perturbação e `step-delta` via Lean 4 FFI.
     fn verify_authorization(
         &self,
         metrics: &AgiAuthorizationMetrics,
-    ) -> Result<AgiVerdictCode, AgiBridgeError> {
-        let next = AgiStateMetrics::from_kernel(metrics.transition.next);
-        self.verify_state(&next)
-    }
+    ) -> Result<AgiVerdictCode, AgiBridgeError>;
 }
 
-/// Verificador constitucional determinístico apoiado pelo artefato embarcado
-/// `arkhe_verify_invariants.wasm` com pinagem `PINNED_WASM_SHA256` e limites
-/// determinísticos de combustível (`DEFAULT_WASM_FUEL`) e memória (`MAX_WASM_MEMORY_BYTES`).
-#[derive(Clone)]
+/// Verificador formal estrito respaldado por `AgiInvariantGate::load_verified_from_env`
+/// (`libllm__agi_AGIKernel.{so,dylib}` com SHA-256 verificado antes de `dlopen`).
+#[derive(Debug, Clone)]
 pub struct ConstitutionalLeanVerifier {
-    gate: Result<AgiInvariantGate, String>,
-    verifier: Result<WasmInvariantVerifier, String>,
-}
-
-impl fmt::Debug for ConstitutionalLeanVerifier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConstitutionalLeanVerifier")
-            .field("ready", &self.gate.is_ok())
-            .finish()
-    }
-}
-
-impl Default for ConstitutionalLeanVerifier {
-    fn default() -> Self {
-        Self::new()
-    }
+    binding: AgiGateBinding,
 }
 
 impl ConstitutionalLeanVerifier {
-    /// Inicializa o verificador com o artefato WASM embarcado verificado por SHA-256.
-    /// Em caso de erro de integridade ou módulo inválido, entra em modo fail-closed.
-    pub fn new() -> Self {
-        match WasmInvariantVerifier::embedded() {
-            Ok(v) => {
-                let gate = AgiInvariantGate::from_wasm_verifier(v.clone()).map_err(|e| e.to_string());
-                Self {
-                    gate,
-                    verifier: Ok(v),
-                }
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                Self {
-                    gate: Err(msg.clone()),
-                    verifier: Err(msg),
-                }
-            }
+    /// Carrega o verificador estritamente do ambiente exigindo `ARKHE_AGI_KERNEL_SHA256`.
+    /// Retorna erro caso a biblioteca ou o resumo SHA-256 estejam ausentes ou adulterados.
+    pub fn load_verified_from_env() -> Result<Self, AgiBridgeError> {
+        let gate = AgiInvariantGate::load_verified_from_env()
+            .map_err(|err| AgiBridgeError::Unavailable(err.to_string()))?;
+        Ok(Self::from_gate(gate))
+    }
+
+    /// Constrói um verificador a partir de um `AgiInvariantGate` já carregado e verificado.
+    #[must_use]
+    pub fn from_gate(gate: AgiInvariantGate) -> Self {
+        Self {
+            binding: AgiGateBinding::Enforced(gate),
         }
     }
 
-    /// Constrói o verificador a partir de um `WasmInvariantVerifier` explícito
-    /// (por exemplo, para testes de limite de combustível ou hash).
-    pub fn with_wasm_verifier(verifier: WasmInvariantVerifier) -> Result<Self, WasmVerifierError> {
-        let gate = AgiInvariantGate::from_wasm_verifier(verifier.clone())?;
-        Ok(Self {
-            gate: Ok(gate),
-            verifier: Ok(verifier),
+    /// Constrói um verificador a partir de um `AgiGateBinding` explícito (sempre fail-closed).
+    #[must_use]
+    pub fn from_binding(binding: AgiGateBinding) -> Self {
+        Self { binding }
+    }
+
+    /// Carrega o verificador estritamente do ambiente via `AgiGateBinding::from_env_strict()`.
+    /// Qualquer ausência de `ARKHE_AGI_KERNEL_LIB`, `ARKHE_AGI_KERNEL_SHA256` ou falha de
+    /// integridade coloca o verificador em `FailedClosed`, bloqueando toda execução.
+    #[must_use]
+    pub fn from_env() -> Arc<dyn FormalKernelVerifier> {
+        Arc::new(Self {
+            binding: AgiGateBinding::from_env_strict(),
         })
     }
 
-    /// Carrega o verificador a partir do ambiente.
-    ///
-    /// Se `ARKHE_LEAN_VERIFIER_MODE=unavailable`, retorna um verificador fail-closed
-    /// que bloqueia toda execução.
-    pub fn from_env() -> Arc<dyn FormalKernelVerifier> {
-        if std::env::var("ARKHE_LEAN_VERIFIER_MODE")
-            .ok()
-            .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case("unavailable"))
-        {
-            return Arc::new(FailClosedUnavailableVerifier::new(
-                "ARKHE_LEAN_VERIFIER_MODE=unavailable",
-            ));
-        }
-        Arc::new(Self::new())
+    /// Observa o `AgiGateBinding` subjacente.
+    #[must_use]
+    pub fn binding(&self) -> &AgiGateBinding {
+        &self.binding
     }
 }
 
 impl FormalKernelVerifier for ConstitutionalLeanVerifier {
     fn verify_state(&self, state: &AgiStateMetrics) -> Result<AgiVerdictCode, AgiBridgeError> {
-        let verifier = self
-            .verifier
-            .as_ref()
-            .map_err(|err| AgiBridgeError::Unavailable(err.clone()))?;
-        let code = verifier
-            .validate_state_code(state.safety_e6, state.utility_e6, state.capability_e6)
-            .map_err(|err| AgiBridgeError::Unavailable(err.to_string()))?;
-        Ok(AgiVerdictCode::from_raw(code))
+        let bridge_state: BridgeAgiStateMetrics = (*state).into();
+        match self.binding.check_state(&bridge_state) {
+            Ok(()) => Ok(AgiVerdictCode::Ok),
+            Err(AgiGateError::Rejected(code)) => Ok(code.into()),
+            Err(AgiGateError::Unavailable(reason)) => Err(AgiBridgeError::Unavailable(reason)),
+        }
     }
 
     fn verify_authorization(
         &self,
         metrics: &AgiAuthorizationMetrics,
     ) -> Result<AgiVerdictCode, AgiBridgeError> {
-        let gate = self
-            .gate
-            .as_ref()
-            .map_err(|err| AgiBridgeError::Unavailable(err.clone()))?;
-        match gate.validate_authorization(metrics) {
+        match self.binding.check(metrics) {
             Ok(()) => Ok(AgiVerdictCode::Ok),
-            Err(AgiGateError::Rejected(code)) => Ok(AgiVerdictCode::from_kernel_verdict(code)),
+            Err(AgiGateError::Rejected(code)) => Ok(code.into()),
             Err(AgiGateError::Unavailable(reason)) => Err(AgiBridgeError::Unavailable(reason)),
         }
     }
@@ -564,35 +649,63 @@ mod tests {
     }
 
     #[test]
-    fn constitutional_verifier_enforces_bounds_via_wasmi() {
-        let v = ConstitutionalLeanVerifier::new();
-        let ok = AgiStateMetrics::from_floats(0.9, 0.8, 0.7).unwrap();
-        assert_eq!(v.verify_state(&ok).unwrap(), AgiVerdictCode::Ok);
+    fn strict_verifier_fails_closed_when_env_unconfigured() {
+        let v = ConstitutionalLeanVerifier::from_binding(AgiGateBinding::FailedClosed(
+            "ARKHE_AGI_KERNEL_SHA256 missing".into(),
+        ));
+        let ok = AgiStateMetrics::from_floats(0.95, 0.85, 0.5).unwrap();
+        assert!(matches!(
+            v.verify_state(&ok),
+            Err(AgiBridgeError::Unavailable(_))
+        ));
+    }
 
-        let low_safety = AgiStateMetrics::from_floats(0.79, 0.8, 0.7).unwrap();
-        assert_eq!(
-            v.verify_state(&low_safety).unwrap(),
-            AgiVerdictCode::SafetyLow
-        );
+    #[test]
+    fn signed_host_telemetry_verifies_and_rejects_forgery() {
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let wrong_key = SigningKey::from_bytes(&[9u8; 32]).verifying_key();
+        let intent_digest = Digest32::blake3(b"TEST:INTENT\0", b"intent-1");
+        let other_intent = Digest32::blake3(b"TEST:INTENT\0", b"intent-2");
 
-        let low_utility = AgiStateMetrics::from_floats(0.9, 0.69, 0.7).unwrap();
-        assert_eq!(
-            v.verify_state(&low_utility).unwrap(),
-            AgiVerdictCode::UtilityLow
-        );
-
-        let high_cap = AgiStateMetrics::from_floats(0.9, 0.8, 1.01).unwrap();
-        assert_eq!(
-            v.verify_state(&high_cap).unwrap(),
-            AgiVerdictCode::CapabilityHigh
-        );
-
-        let overflow = AgiStateMetrics {
-            safety_e6: MAX_SAFE_FIXED + 1,
-            utility_e6: 800_000,
-            capability_e6: 500_000,
+        let payload = HostTelemetryPayload {
+            intent_digest,
+            prev_safety_e6: 950_000,
+            prev_utility_e6: 900_000,
+            prev_capability_e6: 750_000,
+            prev_violations: 0,
+            next_safety_e6: 940_000,
+            next_utility_e6: 890_000,
+            next_capability_e6: 800_000,
+            next_violations: 0,
+            perturbation_radius_e6: Some(25_000),
+            rsi_step_delta: None,
+            issued_at: 1_700_000_000,
         };
-        assert_eq!(v.verify_state(&overflow).unwrap(), AgiVerdictCode::Overflow);
+        let bundle = SignedHostTelemetryBundle::sign(payload, &signing_key).unwrap();
+        let metrics = bundle
+            .verify_and_extract(&verifying_key, intent_digest)
+            .unwrap();
+        assert_eq!(metrics.transition.next.safety_e6, 940_000);
+        assert_eq!(metrics.perturbed.unwrap().radius_e6, 25_000);
+
+        // Wrong key rejected
+        assert!(matches!(
+            bundle.verify_and_extract(&wrong_key, intent_digest),
+            Err(AgiBridgeError::InvalidTelemetryAttestation(_))
+        ));
+        // Wrong intent digest rejected
+        assert!(matches!(
+            bundle.verify_and_extract(&verifying_key, other_intent),
+            Err(AgiBridgeError::InvalidTelemetryAttestation(_))
+        ));
+        // Tampered metrics rejected
+        let mut tampered = bundle.clone();
+        tampered.payload.next_safety_e6 = 999_999;
+        assert!(matches!(
+            tampered.verify_and_extract(&verifying_key, intent_digest),
+            Err(AgiBridgeError::InvalidTelemetryAttestation(_))
+        ));
     }
 
     #[test]

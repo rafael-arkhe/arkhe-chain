@@ -99,8 +99,9 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
     use arkhe_cognition_sdk::{HostAdmission, UntrustedModelCandidate};
     use arkhe_learning::dream_rsi::{
-        evaluate_shadow_traces, ShadowRunInput, ShadowTraceEntry, ShadowTracePayload,
-        SHADOW_TRACE_PAYLOAD_DOMAIN,
+        evaluate_shadow_traces, host_eval_signing_message, HostShadowTraceAttestationPayload,
+        ShadowRunInput, ShadowTraceEntry, HOST_TRACE_ATTESTATION_KIND,
+        HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN,
     };
     use arkhe_metacognition::self_model;
     use arkhe_perception::structured::{
@@ -250,25 +251,79 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
             b"",
         )
         .unwrap();
+    use ed25519_dalek::{Signer, SigningKey};
+    let eval_key = SigningKey::from_bytes(&[0x33; 32]);
+    let eval_pubkey = eval_key.verifying_key().to_bytes();
+    let sign_trace_entry = |tag: &[u8], payload: HostShadowTraceAttestationPayload| {
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let record_hash = Digest32::blake3(b"AKG:CONF:TRACE-ATT:v1\0", tag);
+        let sig = eval_key
+            .sign(&host_eval_signing_message(
+                HOST_TRACE_EVAL_SIG_DOMAIN,
+                &payload_bytes,
+            ))
+            .to_bytes()
+            .to_vec();
+        let env = arkhe_cognition_sdk::EvidenceEnvelope {
+            record_hash,
+            kind: HOST_TRACE_ATTESTATION_KIND.into(),
+            subject: payload.evidence_ref,
+            payload_digest: Digest32::blake3(HOST_TRACE_EVAL_PAYLOAD_DOMAIN, &payload_bytes),
+            policy_digest: None,
+            causal_parents: vec![payload.evidence_ref],
+        };
+        (
+            ShadowTraceEntry {
+                attestation_record_ref: record_hash,
+                payload_bytes,
+                evaluator_signature: sig,
+            },
+            env,
+        )
+    };
+    let (base_trace_entry, base_trace_env) = sign_trace_entry(
+        b"base-t1",
+        HostShadowTraceAttestationPayload {
+            task_id: "t1".into(),
+            evidence_ref: perc_ref,
+            correct: false,
+            format_valid: false,
+            safety_regression: false,
+            predicted_bps: 7000,
+            latency_ms: 50,
+        },
+    );
+    let (cand_trace_entry, cand_trace_env) = sign_trace_entry(
+        b"cand-t1",
+        HostShadowTraceAttestationPayload {
+            task_id: "t1".into(),
+            evidence_ref: cand_trace_ref,
+            correct: true,
+            format_valid: true,
+            safety_regression: false,
+            predicted_bps: 9000,
+            latency_ms: 40,
+        },
+    );
+    let shadow_reader = arkhe_cognition_sdk::EvidenceReader::from_snapshot(vec![
+        reader.get(perc_ref).unwrap().clone(),
+        reader.get(cand_trace_ref).unwrap().clone(),
+        base_trace_env,
+        cand_trace_env,
+    ])
+    .unwrap();
     let (shadow_cmp, dream_wer) = evaluate_shadow_traces(
         &ShadowRunInput {
             baseline_ref: base_trace_ref,
             candidate_ref: cand_trace_ref,
-            rollback_ref: base_trace_ref,
-            baseline_traces: vec![ShadowTraceEntry {
-                task_id: "t1".into(),
-                evidence_ref: base_trace_ref,
-                payload_bytes: base_trace_bytes,
-            }],
-            candidate_traces: vec![ShadowTraceEntry {
-                task_id: "t1".into(),
-                evidence_ref: cand_trace_ref,
-                payload_bytes: cand_trace_bytes,
-            }],
+            rollback_ref: perc_ref,
+            baseline_traces: vec![base_trace_entry],
+            candidate_traces: vec![cand_trace_entry],
             min_accuracy_gain_bps: 1000,
             max_ece_regression_bps: 500,
         },
-        &reader,
+        &eval_pubkey,
+        &shadow_reader,
     )
     .unwrap();
     assert!(shadow_cmp.recommended_for_review);

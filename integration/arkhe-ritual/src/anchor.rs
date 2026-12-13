@@ -12,6 +12,8 @@ use arkhe_verify_core::anchor_attestation::{
 };
 use arkhe_verify_core::mmr::profile::PROFILE_DIGEST_HEX;
 use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof_at, ProofStep};
+use arkhe_verify_core::release_keyset::{admit_with_domain, DelegateSignature};
+use arkhe_verify_core::rfc3161::verify_rfc3161_cms_token;
 use arkhe_wormgraph::{
     anchor::{
         CheckpointTrust, SignedCheckpoint, TimestampProof, WitnessCosignature, WITNESS_SIG_DOMAIN,
@@ -23,6 +25,168 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
+
+/// External attestation attached to a [`SignedCheckpoint`] before committing.
+#[derive(Debug, Clone)]
+pub enum CheckpointAttestation {
+    /// Verified RFC 3161 CMS `TimeStampToken` backed by pinned X.509 TSA root certificates.
+    Rfc3161Cms {
+        proof: TimestampProof,
+        pinned_root_certs_der: Vec<Vec<u8>>,
+    },
+    /// Independent k-of-n witness cosignature quorum over the checkpoint digest.
+    WitnessQuorum {
+        signatures: Vec<WitnessCosignature>,
+        trust: WitnessQuorumTrust,
+    },
+}
+
+/// External checkpoint attestation provider (RFC 3161 CMS TSA or witness quorum).
+#[async_trait]
+pub trait CheckpointAttester: Send + Sync {
+    async fn attest(&self, checkpoint: &SignedCheckpoint) -> Result<CheckpointAttestation>;
+}
+
+/// Default fail-closed attester when no external TSA or witness quorum is configured.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AbsentCheckpointAttester;
+
+#[async_trait]
+impl CheckpointAttester for AbsentCheckpointAttester {
+    async fn attest(&self, _checkpoint: &SignedCheckpoint) -> Result<CheckpointAttestation> {
+        Err(Error::Rejected(
+            "FAIL_CLOSED: external checkpoint attester (RFC 3161 CMS TSA or witness quorum) unavailable",
+        ))
+    }
+}
+
+/// Witness-quorum attester signing checkpoints with an explicit set of independent witness keys.
+pub struct WitnessQuorumAttester {
+    witness_keys: Vec<SigningKey>,
+    threshold: usize,
+}
+
+impl WitnessQuorumAttester {
+    pub fn new(witness_keys: Vec<SigningKey>, threshold: usize) -> Result<Self> {
+        require(
+            threshold >= 1 && threshold <= witness_keys.len(),
+            "invalid witness quorum threshold",
+        )?;
+        Ok(Self {
+            witness_keys,
+            threshold,
+        })
+    }
+
+    pub fn trust(&self) -> WitnessQuorumTrust {
+        WitnessQuorumTrust {
+            witness_public_keys: self
+                .witness_keys
+                .iter()
+                .map(|k| k.verifying_key().to_bytes())
+                .collect(),
+            threshold: self.threshold,
+        }
+    }
+}
+
+#[async_trait]
+impl CheckpointAttester for WitnessQuorumAttester {
+    async fn attest(&self, checkpoint: &SignedCheckpoint) -> Result<CheckpointAttestation> {
+        let signatures = self
+            .witness_keys
+            .iter()
+            .map(|key| checkpoint.sign_witness(key))
+            .collect();
+        Ok(CheckpointAttestation::WitnessQuorum {
+            signatures,
+            trust: self.trust(),
+        })
+    }
+}
+
+/// Sign a [`CheckpointBinding`] and attach a verified external attestation (RFC 3161 CMS or
+/// k-of-n witness quorum). Fails closed if the attester is unavailable or returns an invalid proof.
+pub async fn attest_signed_checkpoint(
+    binding: &CheckpointBinding,
+    log_id: Hash,
+    issued_at: u64,
+    checkpoint_key: &SigningKey,
+    attester: &dyn CheckpointAttester,
+) -> Result<SignedCheckpoint> {
+    let mut checkpoint = SignedCheckpoint::from_binding(binding, log_id, issued_at, String::new());
+    checkpoint.signature_hex =
+        hex::encode(checkpoint_key.sign(&checkpoint.signing_bytes()).to_bytes());
+
+    let attestation = attester.attest(&checkpoint).await?;
+    match attestation {
+        CheckpointAttestation::Rfc3161Cms {
+            proof,
+            pinned_root_certs_der,
+        } => {
+            require(
+                !pinned_root_certs_der.is_empty(),
+                "FAIL_CLOSED: RFC 3161 CMS attestation requires pinned TSA root certificates",
+            )?;
+            let TimestampProof::Rfc3161CmsToken {
+                ref tsa_id,
+                ref token_der_hex,
+                gen_time,
+                ref message_imprint_hex,
+            } = proof
+            else {
+                return Err(Error::Rejected(
+                    "FAIL_CLOSED: RFC 3161 attestation must be Rfc3161CmsToken",
+                ));
+            };
+            require(!tsa_id.trim().is_empty(), "empty RFC 3161 CMS tsa_id")?;
+            let expected_imprint = checkpoint.timestamp_imprint();
+            require(
+                message_imprint_hex == &hex::encode(expected_imprint),
+                "RFC 3161 CMS message_imprint mismatch",
+            )?;
+            let token_der = hex::decode(token_der_hex)
+                .map_err(|_| Error::Rejected("invalid RFC 3161 CMS token hex"))?;
+            let verified =
+                verify_rfc3161_cms_token(&token_der, &expected_imprint, &pinned_root_certs_der)
+                    .map_err(|_| Error::Rejected("RFC 3161 CMS verification failed"))?;
+            require(
+                verified.gen_time == gen_time,
+                "RFC 3161 CMS genTime mismatch",
+            )?;
+            checkpoint.timestamp_proof = Some(proof);
+        }
+        CheckpointAttestation::WitnessQuorum { signatures, trust } => {
+            require(
+                trust.threshold >= 1 && !trust.witness_public_keys.is_empty(),
+                "FAIL_CLOSED: invalid witness quorum trust",
+            )?;
+            let mut delegates = Vec::with_capacity(signatures.len());
+            for vote in &signatures {
+                let raw_sig = hex::decode(&vote.signature_hex)
+                    .map_err(|_| Error::Rejected("invalid witness signature hex"))?;
+                let sig_bytes: [u8; 64] = raw_sig
+                    .try_into()
+                    .map_err(|_| Error::Rejected("invalid witness signature length"))?;
+                delegates.push(DelegateSignature {
+                    public_key: vote.public_key,
+                    signature: sig_bytes,
+                });
+            }
+            admit_with_domain(
+                WITNESS_SIG_DOMAIN,
+                &checkpoint.checkpoint_digest(),
+                &trust.witness_public_keys,
+                trust.threshold,
+                &delegates,
+            )
+            .map_err(|_| Error::Rejected("FAIL_CLOSED: external witness quorum rejected"))?;
+            checkpoint.witness_signatures = signatures;
+        }
+    }
+
+    Ok(checkpoint)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

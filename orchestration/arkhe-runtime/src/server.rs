@@ -3,11 +3,11 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
+    federation::{FederationCoordinator, FederationError},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
-        derive_authorization_metrics, CommittedFormalState, FormalKernelVerifier,
-        FormalVerdictRecord,
+        AgiStateMetrics, FormalKernelVerifier, FormalVerdictRecord, SignedHostTelemetryBundle,
     },
     pg_broker::PgDispatchJournal,
     policy::RuntimePolicyResolver,
@@ -65,7 +65,7 @@ pub struct LiveState {
     pub dispatch: Option<Arc<LiveDispatchPipeline>>,
     pub cognition_bridge: Option<PythonCognitionBridge>,
     pub formal_verifier: Option<Arc<dyn FormalKernelVerifier>>,
-    pub latest_formal_state: Arc<Mutex<Option<CommittedFormalState>>>,
+    pub federation: Option<Arc<FederationCoordinator>>,
 }
 
 type ApiError = HttpApiError;
@@ -165,6 +165,8 @@ pub struct ProposedWork {
     #[serde(default)]
     pub telemetry: Option<TelemetryInput>,
     #[serde(default)]
+    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
+    #[serde(default)]
     pub review_decision: Option<ReviewDecision>,
     #[serde(default)]
     pub human_review: Option<HumanReviewEvidence>,
@@ -194,7 +196,6 @@ async fn commit(
 
     // Layer 1: Bounded cognitive proposal via PythonCognitionBridge (required for Protected work).
     let mut cognitive_proposal_hash: Option<Digest32> = None;
-    let mut derived_agi_metrics: Option<arkhe_kernel::AgiAuthorizationMetrics> = None;
     let worker_record = if let Some(telemetry) = work.telemetry {
         let Some(bridge) = s.cognition_bridge.clone() else {
             return Err(HttpApiError::new(
@@ -234,23 +235,7 @@ async fn commit(
                 )
             })?;
         cognitive_proposal_hash = Some(cog_hash);
-        let record = work.worker_record.unwrap_or(eval.record);
-        let agi_metrics = derive_authorization_metrics(
-            &record,
-            &eval.proposal,
-            Some(&telemetry_for_metrics),
-            prior_formal_state.as_ref(),
-        )
-        .map_err(|_| {
-            HttpApiError::new(
-                StatusCode::FORBIDDEN,
-                locale,
-                "FORMAL_VERIFICATION_REJECTED",
-                "http.error.FORMAL_VERIFICATION_REJECTED",
-            )
-        })?;
-        derived_agi_metrics = Some(agi_metrics);
-        record
+        work.worker_record.unwrap_or(eval.record)
     } else {
         work.worker_record.ok_or_else(|| {
             HttpApiError::new(
@@ -265,37 +250,57 @@ async fn commit(
     if classify(&work.intent.intent_type) == Classification::Protected {
         let now = current_unix_secs(locale)?;
 
-        // Layer 2: Mandatory embedded WASM / Lean 4 formal verification before ContainmentGate.
-        // Never allow caller-supplied formal metrics or unverified Protected work to bypass Layer 2.
-        let Some(agi_metrics) = derived_agi_metrics else {
+        // Layer 2: Mandatory host-signed telemetry attestation + Lean 4 FFI verification.
+        let Some(attestation) = work.telemetry_attestation.as_ref() else {
             return Err(HttpApiError::new(
                 StatusCode::FORBIDDEN,
                 locale,
                 "FORMAL_VERIFICATION_REJECTED",
                 "http.error.FORMAL_VERIFICATION_REJECTED",
+            )
+            .with_field(
+                "reason",
+                Value::String("missing host-signed telemetry and prior-state attestation".into()),
             ));
         };
+        let Some(verifying_key) = s.telemetry_verifying_key.as_ref() else {
+            return Err(HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "FORMAL_VERIFIER_UNAVAILABLE",
+                "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+            ));
+        };
+        let verified_metrics = attestation
+            .verify_and_extract(verifying_key, work.intent.digest())
+            .map_err(|err| {
+                HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "FORMAL_VERIFICATION_REJECTED",
+                    "http.error.FORMAL_VERIFICATION_REJECTED",
+                )
+                .with_field("reason", Value::String(err.to_string()))
+            })?;
         let Some(verifier) = &s.formal_verifier else {
             return Err(HttpApiError::new(
-                StatusCode::FORBIDDEN,
+                StatusCode::SERVICE_UNAVAILABLE,
                 locale,
                 "FORMAL_VERIFIER_UNAVAILABLE",
                 "http.error.FORMAL_VERIFIER_UNAVAILABLE",
             ));
         };
-        let verdict = verifier.verify_authorization(&agi_metrics).map_err(|_| {
-            HttpApiError::new(
-                StatusCode::FORBIDDEN,
-                locale,
-                "FORMAL_VERIFIER_UNAVAILABLE",
-                "http.error.FORMAL_VERIFIER_UNAVAILABLE",
-            )
-        })?;
-        let state = crate::lean_bridge::AgiStateMetrics {
-            safety_e6: agi_metrics.transition.next.safety_e6,
-            utility_e6: agi_metrics.transition.next.utility_e6,
-            capability_e6: agi_metrics.transition.next.capability_e6,
-        };
+        let verdict = verifier
+            .verify_authorization(&verified_metrics)
+            .map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "EVIDENCE_COMMIT_FAILED",
+                    "http.error.EVIDENCE_COMMIT_FAILED",
+                )
+            })?;
+        let state: AgiStateMetrics = verified_metrics.transition.next.into();
         let proposal_ref = cognitive_proposal_hash.unwrap_or_else(|| worker_record.digest());
         let formal_record = FormalVerdictRecord {
             intent_digest: work.intent.digest(),
@@ -350,7 +355,7 @@ async fn commit(
                 work.review_decision.as_ref(),
                 work.human_review.as_ref(),
                 now,
-                &agi_metrics,
+                &verified_metrics,
             )
             .await
         {

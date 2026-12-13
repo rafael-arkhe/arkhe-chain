@@ -394,10 +394,12 @@ dependencies = [
 name = "arkhe-chain"
 version = "0.1.0"
 dependencies = [
+ "arkhe-consensus-core",
  "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-l10n",
+ "arkhe-p2p-guard",
  "arkhe-verify-core",
  "arkhe-verify-primitives",
  "async-trait",
@@ -437,6 +439,17 @@ name = "arkhe-cognition-sdk"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+]
+
+[[package]]
+name = "arkhe-consensus-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -565,6 +578,7 @@ dependencies = [
 name = "arkhe-hyperspace-sdk"
 version = "0.1.0"
 dependencies = [
+ "arkhe-consensus-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
  "chrono",
@@ -590,6 +604,7 @@ dependencies = [
  "parity-scale-codec",
  "serde",
  "serde_json",
+ "sha3",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -628,6 +643,7 @@ name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "ed25519-dalek 2.2.0",
  "serde",
  "serde_json",
 ]
@@ -951,9 +967,11 @@ dependencies = [
  "arkhe-governance",
  "arkhe-verify-core",
  "ed25519-dalek 2.2.0",
+ "hex",
  "llguidance",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "xgrammar",
 ]
 
@@ -996,6 +1014,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
@@ -4671,11 +4690,11 @@ name = "hyperspace-node-service"
 version = "0.1.0"
 dependencies = [
  "arkhe-afir",
- "arkhe-ann-spec",
  "arkhe-crypto",
  "arkhe-hyperspace-sdk",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-p2p-guard",
  "ed25519-dalek 2.2.0",
  "hex",
  "opentelemetry",

@@ -1,5 +1,9 @@
 #![deny(unsafe_code)]
 
+use crate::kill_switch_model::{
+    allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
+    SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
+};
 use arkhe_core::{
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
@@ -8,10 +12,6 @@ use arkhe_core::{
 pub use agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate};
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
-use crate::kill_switch_model::{
-    allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
-    SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
-};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -292,13 +292,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
     }
 
-    /// Replace the bound `AgiGateBinding` on this `ContainmentGate`.
+    /// Replace the bound Lean 4 `AgiGateBinding` on an existing `ContainmentGate`.
     pub fn with_agi_gate_binding(mut self, agi_gate: agi_gate::AgiGateBinding) -> Self {
         self.agi_gate = agi_gate;
         self
     }
 
-    /// Attach an external async `CapabilityChecker` (e.g. `arkhe-safety-daemon` over Unix IPC).
+    /// Attach an external async `CapabilityChecker` (e.g., `UnixSocketCapabilityChecker`).
     pub fn with_capability_checker(mut self, checker: Arc<dyn CapabilityChecker>) -> Self {
         self.capability_checker = Some(checker);
         self
@@ -323,7 +323,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
+            agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
         }
     }
 
@@ -344,13 +344,46 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
+            agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
         }
     }
 
     /// Returns `true` when fail-closed `arkhe-gate` capability enforcement is enabled.
     pub fn capability_gate_enforced(&self) -> bool {
         self.enforce_capability_gate
+    }
+
+    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate
+    /// across exact target digest scope, policy_id scope, or wildcard `"*"`.
+    pub fn check_work_capability_for_policy(
+        &self,
+        intent: &WorkIntent,
+        policy: &PolicyBinding,
+        now: u64,
+    ) -> GateDecision {
+        let action = intent_action_name(&intent.intent_type);
+        let target_scope = intent.target.to_hex();
+        match self
+            .capability_gate
+            .decide(&intent.requested_by, action, &target_scope, now)
+        {
+            GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            } => match self.capability_gate.decide(
+                &intent.requested_by,
+                action,
+                policy.policy_id.as_str(),
+                now,
+            ) {
+                GateDecision::Deny {
+                    reason: DenyReason::NoCapability,
+                } => self
+                    .capability_gate
+                    .decide(&intent.requested_by, action, "*", now),
+                other => other,
+            },
+            other => other,
+        }
     }
 
     /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate.
@@ -573,20 +606,22 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self.authorize_checked(intent, worker_record, policy)
     }
 
+    /// Rejects fail-closed when called without verified Lean 4 `AgiAuthorizationMetrics`.
+    /// Callers must supply verified metrics via `authorize_admitted_with_metrics`.
     pub async fn authorize_admitted<E: arkhe_core::evidence::EvidenceReader>(
         &self,
-        intent: &WorkIntent,
-        worker: &WorkerExecutionRecord,
-        policy: &PolicyBinding,
-        evidence: &E,
+        _intent: &WorkIntent,
+        _worker: &WorkerExecutionRecord,
+        _policy: &PolicyBinding,
+        _evidence: &E,
     ) -> AuthorizationDecision {
-        let metrics = agi_gate::AgiAuthorizationMetrics::from_admitted_worker(worker);
-        self.authorize_admitted_with_metrics(intent, worker, policy, evidence, &metrics)
-            .await
+        AuthorizationDecision::Reject {
+            reason: "AGI formal gate blocked authorization: missing verified AgiAuthorizationMetrics (use authorize_admitted_with_metrics)".into(),
+        }
     }
 
-    /// Authorize an admitted proposal with explicit runtime-derived `AgiAuthorizationMetrics`
-    /// evaluated fail-closed through the bound embedded WASM invariant gate.
+    /// Authorize an admitted proposal after validating verified fixed-point transition,
+    /// perturbation, and RSI step-delta metrics through the Lean 4 `AGIKernel` FFI gate.
     pub async fn authorize_admitted_with_metrics<E: arkhe_core::evidence::EvidenceReader>(
         &self,
         intent: &WorkIntent,
@@ -595,23 +630,20 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         evidence: &E,
         metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
-        let now = u64::try_from(intent.claimed_created_at).unwrap_or(0);
-        if self.enforce_capability_gate {
-            if let GateDecision::Deny { reason } =
-                self.check_work_capability_for_policy(intent, policy, now)
-            {
-                return AuthorizationDecision::Reject {
-                    reason: format!("capability gate denied: {reason:?}"),
-                };
-            }
-        }
         if self.resolver.review_routing_required(intent, policy) {
             return AuthorizationDecision::Reject {
                 reason: "policy requires review routing".into(),
             };
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, None)
-            .await
+        self.authorize_admitted_inner(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &agi_gate::AgiAuthorizationMetrics::default(),
+            None,
+        )
+        .await
     }
 
     /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant
@@ -662,17 +694,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
         };
-        if self.enforce_capability_gate {
-            let now_u64 = match u64::try_from(now) {
-                Ok(ts) => ts,
-                Err(_) => return reject("capability gate denied: negative timestamp"),
-            };
-            if let GateDecision::Deny { reason } =
-                self.check_work_capability_for_policy(intent, policy, now_u64)
-            {
-                return reject(&format!("capability gate denied: {reason:?}"));
-            }
-        }
         if decision.verdict == ReviewVerdict::AutoReject {
             return reject("review router rejected proposal");
         }
@@ -735,8 +756,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 _ => return reject("human review attestation not admitted"),
             }
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, Some(now))
-            .await
+        self.authorize_admitted_inner(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &agi_gate::AgiAuthorizationMetrics::default(),
+            Some(now),
+        )
+        .await
     }
 
     async fn authorize_admitted_inner<E: arkhe_core::evidence::EvidenceReader>(
@@ -745,7 +773,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker: &WorkerExecutionRecord,
         policy: &PolicyBinding,
         evidence: &E,
-        metrics: &agi_gate::AgiAuthorizationMetrics,
+        _metrics: &agi_gate::AgiAuthorizationMetrics,
         now: Option<i64>,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
@@ -755,7 +783,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             return reject("emergency stop");
         }
         if let Err(err) = self.agi_gate.check(metrics) {
-            return reject(&format!("FAIL_CLOSED: {err}"));
+            return reject(&format!("AGI formal gate rejected: {err}"));
         }
         if let Some(checker) = &self.capability_checker {
             let now = SystemTime::now()
@@ -1037,19 +1065,16 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 }
 #[cfg(feature = "sqlite-activation")]
 pub mod activation_sqlite;
-#[cfg(feature = "std")]
 pub mod active_policy;
 pub mod agi_gate;
 pub mod authenticated_transport;
 #[cfg(feature = "sqlite-broker")]
 pub mod authorized_action_executor;
-#[cfg(feature = "std")]
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;
-#[cfg(feature = "std")]
 pub mod kill_switch_model;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;

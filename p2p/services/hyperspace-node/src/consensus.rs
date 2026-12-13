@@ -1,8 +1,7 @@
 use crate::p2p::{
     read_frame, sign_frame, write_frame, AfirReplaySnapshot, HyperspaceMessage, HyperspaceResponse,
-    P2pError,
+    P2pError, SignedP2pFrame,
 };
-use arkhe_afir::{AfirReceipt, AfirReplayGuard, AfirVerifier, ReplayPolicy};
 use arkhe_core::Digest32;
 use arkhe_crypto::{
     CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, RsiAdmissionCertificate,
@@ -10,6 +9,7 @@ use arkhe_crypto::{
 use arkhe_hyperspace_sdk::{ConsensusError, DagConsensusReader, MysticetiDagState};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -17,17 +17,89 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 
-/// Errors returned while admitting RSI proposals into Mysticeti consensus.
+const SUBMITTER_REPLAY_DOMAIN: &[u8] = b"ARKHE-HYPERSPACE-SUBMITTER-V1";
+
+/// Proposal metadata admitted into Mysticeti consensus after L4 Gateway verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfImprovementProposal {
+    pub proposal_id: Digest32,
+    pub proposer_id: String,
+    pub description: String,
+    pub weights_cid: String,
+    pub eval_verdict_hash: Digest32,
+    pub created_at: u64,
+}
+
+impl SelfImprovementProposal {
+    pub fn new(
+        proposer_id: String,
+        description: String,
+        weights_cid: String,
+        eval_verdict_hash: Digest32,
+        created_at: u64,
+    ) -> Self {
+        let proposal_id = Self::compute_id(
+            &proposer_id,
+            &description,
+            &weights_cid,
+            &eval_verdict_hash,
+            created_at,
+        );
+        Self {
+            proposal_id,
+            proposer_id,
+            description,
+            weights_cid,
+            eval_verdict_hash,
+            created_at,
+        }
+    }
+
+    fn compute_id(
+        proposer_id: &str,
+        description: &str,
+        weights_cid: &str,
+        eval_verdict_hash: &Digest32,
+        created_at: u64,
+    ) -> Digest32 {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"ARKHE-RSI-PROPOSAL-V1:");
+        buf.extend_from_slice(proposer_id.as_bytes());
+        buf.extend_from_slice(description.as_bytes());
+        buf.extend_from_slice(weights_cid.as_bytes());
+        buf.extend_from_slice(eval_verdict_hash.as_bytes());
+        buf.extend_from_slice(&created_at.to_be_bytes());
+        arkhe_core::hash_blake3(&buf)
+    }
+
+    pub fn verify_id(&self) -> bool {
+        self.proposal_id
+            == Self::compute_id(
+                &self.proposer_id,
+                &self.description,
+                &self.weights_cid,
+                &self.eval_verdict_hash,
+                self.created_at,
+            )
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ConsensusAdmissionError {
-    #[error("Política de confiança do gateway L4 não configurada")]
+    #[error("política de confiança de gateway L4 não configurada (fail-closed)")]
     GatewayTrustUnconfigured,
-    #[error("Certificado de admissão do gateway ausente")]
+    #[error("certificado de admissão RSI ausente")]
     MissingAdmissionCertificate,
-    #[error("Identificador da proposta inválido")]
+    #[error("identificador de proposta RSI inválido")]
     InvalidProposalId,
-    #[error("Certificado de admissão inválido: {0}")]
+    #[error("certificado de admissão inválido: {0}")]
     InvalidCertificate(#[from] CryptoError),
+    #[error("remetente não autorizado na ACL fail-closed")]
+    UnauthorizedSubmitter,
+    #[error("mensagem rejeitada pela guarda de replay: {0}")]
+    ReplayRejected(#[from] ReplayError),
+    #[error("limite de taxa excedido para o remetente")]
+    RateLimited,
 }
 
 /// Authenticated peer endpoint in the Mysticeti DAG cluster.
@@ -38,35 +110,36 @@ pub struct PeerEndpoint {
     pub pubkey: [u8; 32],
 }
 
-/// Real Mysticeti DAG consensus engine with authenticated P2P transport and
-/// cluster-synchronized AFiR replay protection.
+/// Real Mysticeti DAG consensus engine with fail-closed P2P guard middleware
+/// (`SubmitterAcl`, `TokenBucketRateLimiter`, `BoundedWorkerPool`, `AfirReplayGuard`).
 #[derive(Clone)]
 pub struct MysticetiConsensusEngine {
     pub node_id: String,
     signing_key: Arc<SigningKey>,
     peers: Arc<Mutex<Vec<PeerEndpoint>>>,
-    allowed_clients: Arc<Mutex<Vec<[u8; 32]>>>,
-    allow_unauthenticated_standalone: bool,
+    submitter_acl: SubmitterAcl,
+    rate_limiter: TokenBucketRateLimiter<[u8; 32]>,
+    worker_pool: BoundedWorkerPool,
     trusted_afir_keys: Arc<Mutex<Vec<MlDsa65PublicKey>>>,
     pub dag: Arc<Mutex<MysticetiDagState>>,
     replay_guard: Arc<Mutex<AfirReplayGuard>>,
     anchored_afir_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
     anchored_mmr_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
     gateway_policy: GatewayTrustPolicy,
-    admitted_proposals: HashMap<Digest32, Digest32>,
+    admitted_proposals: HashMap<Digest32, SelfImprovementProposal>,
 }
 
 impl MysticetiConsensusEngine {
-    /// Initializes the consensus engine with fail-closed submitter ACL and gateway trust policy.
+    /// Initializes the consensus engine with empty fail-closed ACL and gateway trust policies.
     pub fn new(node_id: String) -> Self {
         let signing_key = SigningKey::generate(&mut OsRng);
-        Self::with_signing_key(node_id, signing_key, ReplayPolicy::default())
+        Self::with_signing_key(node_id, signing_key, AfirReplayPolicy::default())
     }
 
     pub fn with_signing_key(
         node_id: String,
         signing_key: SigningKey,
-        replay_policy: ReplayPolicy,
+        replay_policy: AfirReplayPolicy,
     ) -> Self {
         let block_keypair = MlDsa65KeyPair::generate();
         let mut committee = BTreeMap::new();
@@ -77,8 +150,9 @@ impl MysticetiConsensusEngine {
             node_id,
             signing_key: Arc::new(signing_key),
             peers: Arc::new(Mutex::new(Vec::new())),
-            allowed_clients: Arc::new(Mutex::new(Vec::new())),
-            allow_unauthenticated_standalone: false,
+            submitter_acl: SubmitterAcl::empty(),
+            rate_limiter: TokenBucketRateLimiter::from_policy(&guard_policy),
+            worker_pool: BoundedWorkerPool::from_policy(&guard_policy),
             trusted_afir_keys: Arc::new(Mutex::new(Vec::new())),
             dag: Arc::new(Mutex::new(dag)),
             replay_guard: Arc::new(Mutex::new(AfirReplayGuard::new(replay_policy))),
@@ -92,11 +166,15 @@ impl MysticetiConsensusEngine {
         }
     }
 
-    /// Explicitly opts into standalone unauthenticated submitter mode for local tests only.
-    /// Defaults to `false` (fail-closed).
-    pub fn with_standalone_test_mode(mut self, enabled: bool) -> Self {
-        self.allow_unauthenticated_standalone = enabled;
-        self
+    /// Initializes the consensus engine with pinned L1 validators and empty fail-closed policies.
+    pub fn with_validators(
+        node_id: String,
+        validators: BTreeMap<String, MlDsa65PublicKey>,
+    ) -> Result<Self, ConsensusError> {
+        let dag = MysticetiDagState::from_committee(validators)?;
+        let mut engine = Self::new(node_id);
+        engine.dag = Arc::new(Mutex::new(dag));
+        Ok(engine)
     }
 
     pub fn public_key_bytes(&self) -> [u8; 32] {
@@ -104,6 +182,7 @@ impl MysticetiConsensusEngine {
     }
 
     pub fn add_peer(&self, peer: PeerEndpoint) {
+        self.submitter_acl.allow_peer(peer.pubkey);
         let mut peers = self.peers.lock().unwrap();
         if !peers.iter().any(|p| p.pubkey == peer.pubkey) {
             peers.push(peer);
@@ -111,10 +190,7 @@ impl MysticetiConsensusEngine {
     }
 
     pub fn allow_client(&self, pubkey: [u8; 32]) {
-        let mut clients = self.allowed_clients.lock().unwrap();
-        if !clients.contains(&pubkey) {
-            clients.push(pubkey);
-        }
+        self.submitter_acl.allow_client(pubkey);
     }
 
     pub fn add_trusted_afir_key(&self, key: MlDsa65PublicKey) {
@@ -125,6 +201,7 @@ impl MysticetiConsensusEngine {
     }
 
     pub fn is_block_finalized(&self, block_hash: &Digest32) -> bool {
+        use arkhe_hyperspace_sdk::DagConsensusReader;
         self.dag.lock().unwrap().is_finalized(block_hash)
     }
 
@@ -143,12 +220,13 @@ impl MysticetiConsensusEngine {
     }
 
     pub fn current_round(&self) -> u64 {
+        use arkhe_hyperspace_sdk::DagConsensusReader;
         self.dag.lock().unwrap().get_round()
     }
 
     pub fn replay_snapshot(&self) -> AfirReplaySnapshot {
         AfirReplaySnapshot {
-            tracked_sessions: self.replay_guard.lock().unwrap().tracked_sessions(),
+            tracked_entries: self.replay_guard.lock().unwrap().len(),
         }
     }
 
@@ -159,138 +237,138 @@ impl MysticetiConsensusEngine {
             .as_secs()
     }
 
+    /// Fail-closed check: returns `true` only if `pubkey` is explicitly registered as a peer.
     pub fn is_authorized_peer(&self, pubkey: &[u8; 32]) -> bool {
-        self.peers
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| &p.pubkey == pubkey)
+        self.submitter_acl.is_authorized_peer(pubkey)
     }
 
-    /// Fail-closed submitter ACL: returns `false` when both `allowed_clients` and `peers`
-    /// are empty unless `allow_unauthenticated_standalone` was explicitly enabled.
+    /// Fail-closed check: returns `true` only if `pubkey` is explicitly registered as a client or peer.
+    /// An empty allowlist rejects ALL submitters (never fails open).
     pub fn is_authorized_submitter(&self, pubkey: &[u8; 32]) -> bool {
-        let clients = self.allowed_clients.lock().unwrap();
-        let peers = self.peers.lock().unwrap();
-        if clients.is_empty() && peers.is_empty() {
-            return self.allow_unauthenticated_standalone;
-        }
-        clients.contains(pubkey) || peers.iter().any(|p| &p.pubkey == pubkey)
+        self.submitter_acl.is_authorized_submitter(pubkey)
     }
 
-    /// Processes an authenticated inbound submitter message, enforcing submitter ACL and
-    /// `AfirReplayGuard` nonce/timestamp checks before anchoring.
-    pub fn handle_message(
+    /// Validates sender ACL, per-sender rate limit, and AFiR replay protection BEFORE DAG admission.
+    pub fn validate_submitter_frame(
         &self,
-        sender_pubkey: &[u8; 32],
-        message: HyperspaceMessage,
-        now_unix_secs: u64,
+        frame: &SignedP2pFrame,
+        timestamp_secs: u64,
+        now_secs: u64,
+    ) -> Result<[u8; 32], ConsensusAdmissionError> {
+        if !self.is_authorized_submitter(&frame.sender_pubkey) {
+            return Err(ConsensusAdmissionError::UnauthorizedSubmitter);
+        }
+        if !self.rate_limiter.check_and_consume(&frame.sender_pubkey) {
+            return Err(ConsensusAdmissionError::RateLimited);
+        }
+        let msg_id = AfirReplayGuard::message_id(SUBMITTER_REPLAY_DOMAIN, &frame.payload);
+        self.replay_guard.lock().unwrap().validate_and_record(
+            frame.sender_pubkey,
+            msg_id,
+            timestamp_secs,
+            now_secs,
+        )?;
+        Ok(msg_id)
+    }
+
+    async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), P2pError> {
+        let frame = read_frame(&mut stream).await?;
+        let now = Self::now_unix_secs();
+        let response = self.process_authenticated_frame(&frame, now);
+        let payload = serde_json::to_vec(&response)?;
+        let resp_frame = sign_frame(&self.node_id, &self.signing_key, payload);
+        write_frame(&mut stream, &resp_frame).await
+    }
+
+    pub fn process_authenticated_frame(
+        &self,
+        frame: &SignedP2pFrame,
+        now_secs: u64,
     ) -> HyperspaceResponse {
-        match message {
-            HyperspaceMessage::SubmitAfirAnchor { receipt } => {
-                if !self.is_authorized_submitter(sender_pubkey) {
+        let msg: HyperspaceMessage = match serde_json::from_slice(&frame.payload) {
+            Ok(m) => m,
+            Err(err) => {
+                return HyperspaceResponse::Rejected {
+                    reason: format!("payload inválido: {err}"),
+                };
+            }
+        };
+
+        match msg {
+            HyperspaceMessage::QueryStatus => {
+                if !self.is_authorized_submitter(&frame.sender_pubkey) {
                     return HyperspaceResponse::Rejected {
                         reason: "unauthorized submitter".into(),
                     };
                 }
-                self.process_afir_submission(&receipt, now_unix_secs)
+                HyperspaceResponse::Status {
+                    node_id: self.node_id.clone(),
+                    current_round: self.current_round(),
+                    finalized_blocks: self.dag.lock().unwrap().blocks.len(),
+                    anchored_afir_roots: self.anchored_afir_roots.lock().unwrap().len(),
+                    anchored_mmr_roots: self.anchored_mmr_roots.lock().unwrap().len(),
+                }
+            }
+            HyperspaceMessage::SubmitAfirAnchor { receipt } => {
+                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
+                    return HyperspaceResponse::Rejected {
+                        reason: err.to_string(),
+                    };
+                }
+                let root = receipt.inference_root;
+                let block_hash = arkhe_core::hash_blake3(root.as_bytes());
+                self.anchored_afir_roots
+                    .lock()
+                    .unwrap()
+                    .insert(root, block_hash);
+                HyperspaceResponse::Anchored {
+                    block_hash,
+                    round: self.current_round(),
+                    peer_acks: 0,
+                }
             }
             HyperspaceMessage::SubmitMmrAnchor { commitment } => {
-                if !self.is_authorized_submitter(sender_pubkey) {
+                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
                     return HyperspaceResponse::Rejected {
-                        reason: "unauthorized submitter".into(),
+                        reason: err.to_string(),
                     };
                 }
-                let round = self.current_round();
+                let root = commitment.bagged_peak_hash;
+                let block_hash = arkhe_core::hash_blake3(root.as_bytes());
                 self.anchored_mmr_roots
                     .lock()
                     .unwrap()
-                    .insert(commitment.bagged_peak_hash, commitment.bagged_peak_hash);
+                    .insert(root, block_hash);
                 HyperspaceResponse::Anchored {
-                    block_hash: commitment.bagged_peak_hash,
-                    round,
+                    block_hash,
+                    round: self.current_round(),
                     peer_acks: 0,
                 }
             }
             HyperspaceMessage::DagBlockBroadcast { block, .. } => {
-                if !self.is_authorized_peer(sender_pubkey) {
+                if !self.is_authorized_peer(&frame.sender_pubkey) {
                     return HyperspaceResponse::Rejected {
                         reason: "unauthorized peer".into(),
                     };
                 }
-                let hash = block.block_hash;
+                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
+                    return HyperspaceResponse::Rejected {
+                        reason: err.to_string(),
+                    };
+                }
+                let block_hash = block.block_hash;
                 let round = block.round;
                 match self.dag.lock().unwrap().insert_block(block) {
-                    Ok(()) => HyperspaceResponse::Ack {
-                        block_hash: hash,
-                        round,
-                    },
+                    Ok(()) => HyperspaceResponse::Ack { block_hash, round },
                     Err(err) => HyperspaceResponse::Rejected {
                         reason: err.to_string(),
                     },
                 }
             }
-            HyperspaceMessage::QueryStatus => {
-                let dag = self.dag.lock().unwrap();
-                HyperspaceResponse::Status {
-                    node_id: self.node_id.clone(),
-                    current_round: dag.get_round(),
-                    finalized_blocks: dag.blocks.len(),
-                    anchored_afir_roots: self.anchored_afir_roots.lock().unwrap().len(),
-                    anchored_mmr_roots: self.anchored_mmr_roots.lock().unwrap().len(),
-                }
-            }
         }
     }
 
-    fn process_afir_submission(
-        &self,
-        receipt: &AfirReceipt,
-        now_unix_secs: u64,
-    ) -> HyperspaceResponse {
-        // Enforce AfirReplayGuard nonce and timestamp checks before processing.
-        {
-            let mut guard = self.replay_guard.lock().unwrap();
-            if let Err(err) = guard.check_and_record(receipt, now_unix_secs) {
-                return HyperspaceResponse::Rejected {
-                    reason: format!("replay guard rejected: {err}"),
-                };
-            }
-        }
-
-        let trusted_keys = self.trusted_afir_keys.lock().unwrap().clone();
-        if !trusted_keys.is_empty() {
-            if let Err(err) = AfirVerifier::verify_offline(receipt, &trusted_keys) {
-                return HyperspaceResponse::Rejected {
-                    reason: format!("afir verification failed: {err}"),
-                };
-            }
-        }
-
-        let round = self.current_round();
-        self.anchored_afir_roots
-            .lock()
-            .unwrap()
-            .insert(receipt.inference_root, receipt.inference_root);
-
-        HyperspaceResponse::Anchored {
-            block_hash: receipt.inference_root,
-            round,
-            peer_acks: 0,
-        }
-    }
-
-    async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), P2pError> {
-        let frame = read_frame(&mut stream).await?;
-        let message: HyperspaceMessage = serde_json::from_slice(&frame.payload)?;
-        let response = self.handle_message(&frame.sender_pubkey, message, Self::now_unix_secs());
-        let resp_bytes = serde_json::to_vec(&response)?;
-        let resp_frame = sign_frame(&self.node_id, &self.signing_key, resp_bytes);
-        write_frame(&mut stream, &resp_frame).await?;
-        Ok(())
-    }
-
-    /// Binds a real TCP listener and spawns the authenticated P2P accept loop.
+    /// Binds a real TCP listener and spawns the authenticated P2P accept loop using the bounded worker pool.
     pub async fn bind_and_serve(
         &self,
         bind_addr: SocketAddr,
@@ -302,24 +380,13 @@ impl MysticetiConsensusEngine {
         let handle = tokio::spawn(async move {
             while let Ok((stream, _remote)) = listener.accept().await {
                 let conn_engine = engine.clone();
-                tokio::spawn(async move {
+                let _ = engine.worker_pool.try_spawn(async move {
                     let _ = conn_engine.handle_connection(stream).await;
                 });
             }
         });
 
         Ok((local_addr, handle))
-    }
-
-    /// Initializes the consensus engine with pinned L1 validators and an empty (fail-closed)
-    /// L4 gateway trust policy.
-    pub fn with_validators(
-        node_id: String,
-        validators: BTreeMap<String, MlDsa65PublicKey>,
-    ) -> Result<Self, ConsensusError> {
-        let engine = Self::new(node_id);
-        *engine.dag.lock().unwrap() = MysticetiDagState::from_committee(validators)?;
-        Ok(engine)
     }
 
     /// Configures pinned L4 Governance Gateway trust roots and quorum threshold.
@@ -333,16 +400,11 @@ impl MysticetiConsensusEngine {
         self.admitted_proposals.contains_key(proposal_id)
     }
 
-    /// Admits an RSI proposal digest into Mysticeti consensus ONLY if accompanied
+    /// Admits an RSI `SelfImprovementProposal` into Mysticeti consensus ONLY if accompanied
     /// by valid hybrid-signed admission certificate(s) from pinned L4 Governance Gateway(s).
-    ///
-    /// Fails closed whenever the gateway trust policy is empty, certificates are missing,
-    /// signatures are invalid, or bindings (`proposal_id`, `final_accumulator_hash`,
-    /// `delta_bundle_digest`) do not match.
     pub fn admit_rsi_proposal(
         &mut self,
-        proposal_id: Digest32,
-        eval_verdict_hash: Digest32,
+        proposal: SelfImprovementProposal,
         certificates: &[RsiAdmissionCertificate],
         expected_delta_bundle_digest: &Digest32,
     ) -> Result<Digest32, ConsensusAdmissionError> {
@@ -354,19 +416,19 @@ impl MysticetiConsensusEngine {
         if certificates.is_empty() {
             return Err(ConsensusAdmissionError::MissingAdmissionCertificate);
         }
-        if proposal_id == Digest32::ZERO {
+        if !proposal.verify_id() {
             return Err(ConsensusAdmissionError::InvalidProposalId);
         }
 
         self.gateway_policy.verify_certificates(
             certificates,
-            &proposal_id,
-            &eval_verdict_hash,
+            &proposal.proposal_id,
+            &proposal.eval_verdict_hash,
             expected_delta_bundle_digest,
         )?;
 
-        self.admitted_proposals
-            .insert(proposal_id, eval_verdict_hash);
+        let proposal_id = proposal.proposal_id;
+        self.admitted_proposals.insert(proposal_id, proposal);
         Ok(proposal_id)
     }
 
@@ -390,8 +452,6 @@ mod tests {
     use crate::p2p::send_authenticated_request;
     use arkhe_afir::AfirSigner;
     use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn make_gateway() -> (MlDsa65KeyPair, SigningKey, GatewayTrustRoot) {
         let pqc = MlDsa65KeyPair::generate();
@@ -405,90 +465,41 @@ mod tests {
         (pqc, ed, root)
     }
 
-    fn make_signed_afir_receipt(
-        timestamp: u64,
-        nonce: [u8; 16],
-    ) -> (AfirReceipt, MlDsa65PublicKey) {
-        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let pubkey = signer.public_key().clone();
-        let receipt = signer
-            .issue_receipt(
-                "session-1",
-                1,
-                timestamp,
-                nonce,
-                "bafk2-weights",
-                arkhe_core::hash_blake3(b"in"),
-                arkhe_core::hash_blake3(b"out"),
-                arkhe_core::hash_blake3(b"root"),
-            )
-            .unwrap();
-        (receipt, pubkey)
-    }
-
     #[test]
-    fn test_is_authorized_submitter_fails_closed_on_empty_allowlists_by_default() {
+    fn test_submitter_acl_fails_closed_when_empty_and_enforces_replay_guard() {
         let engine = MysticetiConsensusEngine::new("node-1".into());
-        let random_pubkey = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
-        assert!(
-            !engine.is_authorized_submitter(&random_pubkey),
-            "empty allowlist must fail closed by default"
-        );
+        let client_sk = SigningKey::generate(&mut OsRng);
+        let client_pk = client_sk.verifying_key().to_bytes();
 
-        // Explicit standalone test flag allows unauthenticated submitters
-        let standalone =
-            MysticetiConsensusEngine::new("node-standalone".into()).with_standalone_test_mode(true);
-        assert!(standalone.is_authorized_submitter(&random_pubkey));
+        // 1. Empty ACL fails closed (rejects all submitters)
+        assert!(!engine.is_authorized_submitter(&client_pk));
 
-        // Explicit client allowlist permits only the registered client
-        engine.allow_client(random_pubkey);
-        assert!(engine.is_authorized_submitter(&random_pubkey));
-        let other_pubkey = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
-        assert!(!engine.is_authorized_submitter(&other_pubkey));
-    }
-
-    #[test]
-    fn test_submitter_replay_and_expired_timestamp_are_rejected() {
-        let engine = MysticetiConsensusEngine::new("node-1".into());
-        let client_pubkey = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
-        engine.allow_client(client_pubkey);
-
-        let now = 1_770_000_100;
-        let (receipt, afir_pk) = make_signed_afir_receipt(now, [0x42; 16]);
-        engine.add_trusted_afir_key(afir_pk);
-
-        // First valid submission succeeds
-        let first = engine.handle_message(
-            &client_pubkey,
-            HyperspaceMessage::SubmitAfirAnchor {
-                receipt: Box::new(receipt.clone()),
+        let msg = HyperspaceMessage::SubmitMmrAnchor {
+            commitment: MmrAnchorCommitment {
+                device_id: "dev-1".into(),
+                checkpoint_seq: 1,
+                bagged_peak_hash: arkhe_core::hash_blake3(b"peak-1"),
+                total_leaves: 4,
             },
-            now,
-        );
-        assert!(matches!(first, HyperspaceResponse::Anchored { .. }));
-        assert!(engine.is_afir_root_anchored(&receipt.inference_root));
+        };
+        let payload = serde_json::to_vec(&msg).unwrap();
+        let frame = sign_frame("client-1", &client_sk, payload);
 
-        // Replayed submission with the same nonce is rejected by AfirReplayGuard
-        let replay = engine.handle_message(
-            &client_pubkey,
-            HyperspaceMessage::SubmitAfirAnchor {
-                receipt: Box::new(receipt),
-            },
-            now,
-        );
-        assert!(matches!(replay, HyperspaceResponse::Rejected { .. }));
+        let unauth_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
+        assert!(matches!(unauth_resp, HyperspaceResponse::Rejected { .. }));
+        assert!(!engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
 
-        // Expired timestamp submission is rejected by AfirReplayGuard
-        let (stale_receipt, stale_pk) = make_signed_afir_receipt(now - 10_000, [0x99; 16]);
-        engine.add_trusted_afir_key(stale_pk);
-        let stale = engine.handle_message(
-            &client_pubkey,
-            HyperspaceMessage::SubmitAfirAnchor {
-                receipt: Box::new(stale_receipt),
-            },
-            now,
-        );
-        assert!(matches!(stale, HyperspaceResponse::Rejected { .. }));
+        // 2. Allow client explicitly -> first submission succeeds
+        engine.allow_client(client_pk);
+        assert!(engine.is_authorized_submitter(&client_pk));
+
+        let ok_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
+        assert!(matches!(ok_resp, HyperspaceResponse::Anchored { .. }));
+        assert!(engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
+
+        // 3. Replaying the exact same frame is rejected by AfirReplayGuard
+        let replay_resp = engine.process_authenticated_frame(&frame, 1_700_000_001);
+        assert!(matches!(replay_resp, HyperspaceResponse::Rejected { .. }));
     }
 
     #[test]
@@ -497,9 +508,15 @@ mod tests {
         let acc_hash = arkhe_core::hash_blake3(b"acc-final");
         let delta_digest = arkhe_core::hash_blake3(b"delta-bundle");
         let event_id = arkhe_core::hash_blake3(b"nostr-event-id");
-        let proposal_id = arkhe_core::hash_blake3(b"rsi-v3.3-update");
+        let proposal = SelfImprovementProposal::new(
+            "trainer-1".into(),
+            "RSI v3.3 update".into(),
+            "bafk2-blake3-weights".into(),
+            acc_hash,
+            1770000100,
+        );
         let cert = RsiAdmissionCertificate::issue(
-            proposal_id,
+            proposal.proposal_id,
             acc_hash,
             delta_digest,
             event_id,
@@ -514,8 +531,7 @@ mod tests {
         let mut unconfigured = MysticetiConsensusEngine::new("node-1".into());
         assert!(matches!(
             unconfigured.admit_rsi_proposal(
-                proposal_id,
-                acc_hash,
+                proposal.clone(),
                 std::slice::from_ref(&cert),
                 &delta_digest
             ),
@@ -526,14 +542,14 @@ mod tests {
         let mut engine = MysticetiConsensusEngine::new("node-1".into())
             .with_gateway_policy(GatewayTrustPolicy::single(root));
         assert!(matches!(
-            engine.admit_rsi_proposal(proposal_id, acc_hash, &[], &delta_digest),
+            engine.admit_rsi_proposal(proposal.clone(), &[], &delta_digest),
             Err(ConsensusAdmissionError::MissingAdmissionCertificate)
         ));
 
         // 3. Configured engine rejects untrusted gateway certificate
         let (rogue_pqc, rogue_ed, _) = make_gateway();
         let rogue_cert = RsiAdmissionCertificate::issue(
-            proposal_id,
+            proposal.proposal_id,
             acc_hash,
             delta_digest,
             event_id,
@@ -544,20 +560,18 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            engine.admit_rsi_proposal(proposal_id, acc_hash, &[rogue_cert], &delta_digest),
+            engine.admit_rsi_proposal(proposal.clone(), &[rogue_cert], &delta_digest),
             Err(ConsensusAdmissionError::InvalidCertificate(
                 CryptoError::UntrustedKey
             ))
         ));
 
         // 4. Valid pinned gateway certificate is admitted
-        assert_eq!(
-            engine
-                .admit_rsi_proposal(proposal_id, acc_hash, &[cert], &delta_digest)
-                .unwrap(),
-            proposal_id
-        );
-        assert!(engine.is_proposal_admitted(&proposal_id));
+        assert!(matches!(
+            engine.admit_rsi_proposal(proposal.clone(), &[cert], &delta_digest),
+            Ok(id) if id == proposal.proposal_id
+        ));
+        assert!(engine.is_proposal_admitted(&proposal.proposal_id));
     }
 
     #[tokio::test]

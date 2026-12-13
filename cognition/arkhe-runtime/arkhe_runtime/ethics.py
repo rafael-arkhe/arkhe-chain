@@ -1,8 +1,9 @@
-"""Frozen worldview and a veto over irreversible actions.
+"""Frozen worldview and a fail-closed veto over irreversible or unknown actions.
 
 Safety outranks the planner. Aggressive purge is allowed only under the
 critical anchor when the causal engine already estimates saturation above
-one half. The weights are not exposed to the meta-learner.
+one half. Any unknown action, unknown anchor, or non-finite saturation is
+vetoed by default. The weights are not exposed to the meta-learner.
 """
 
 from __future__ import annotations
@@ -64,6 +65,9 @@ class EthicsModule:
             verdict = "ALLOW"
             penalty = 0.0
             reasons.append("within frozen norms")
+        else:
+            reasons.append(f"unknown action rejected fail-closed: {action}")
+
         return {
             "verdict": verdict,
             "penalty": penalty,

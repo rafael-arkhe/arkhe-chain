@@ -10,6 +10,8 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
 llguidance = "1.2"
 # C++ binding: server target only, behind a feature so the default build
 # (and WASM) never needs CMake/C++. Compilation budget guard against

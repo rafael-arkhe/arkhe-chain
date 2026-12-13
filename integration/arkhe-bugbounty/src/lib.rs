@@ -584,20 +584,10 @@ impl<C: HackenProofMcpClient, L: LlmAnalyzer, K: Kernel, O: OperationalLog, R: P
                     }
                 }
             }
-            let agi_metrics =
-                arkhe_kernel::agi_gate::AgiAuthorizationMetrics::from_admitted_worker(&analysis);
-            self.gate
-                .authorize_routed_admitted(
-                    &intent,
-                    &analysis,
-                    &self.policy,
-                    &self.kernel,
-                    decision,
-                    human,
-                    now,
-                    &agi_metrics,
-                )
-                .await
+            let _ = (decision, human, now);
+            AuthorizationDecision::Reject {
+                reason: "AGI formal gate blocked authorization: missing verified AgiAuthorizationMetrics".into(),
+            }
         } else {
             self.gate
                 .authorize_admitted(&intent, &analysis, &self.policy, &self.kernel)

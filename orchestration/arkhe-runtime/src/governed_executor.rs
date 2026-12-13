@@ -116,7 +116,7 @@ impl AllowlistedCapabilityExecutor {
         config.validate()?;
         Ok(Self {
             config,
-            agi_gate: AgiGateBinding::embedded_wasm(),
+            agi_gate: AgiGateBinding::from_env_strict(),
         })
     }
 
@@ -130,15 +130,15 @@ impl AllowlistedCapabilityExecutor {
         self.config.target_for(intent_type).is_some()
     }
 
-    /// Fails closed when called without explicit verified `AgiAuthorizationMetrics`.
-    /// Callers must derive and pass verified metrics via `execute_with_agi_metrics`.
+    /// Rejects fail-closed when called without verified Lean 4 `AgiAuthorizationMetrics`.
+    /// Callers must pass verified metrics via `execute_with_agi_metrics`.
     pub fn execute_with_input(
         &self,
         _intent: &WorkIntent,
         _action_input: &[u8],
     ) -> Result<Vec<u8>, String> {
         Err(
-            "FAIL_CLOSED: explicit verified AgiAuthorizationMetrics required; use execute_with_agi_metrics"
+            "AGI formal gate blocked capability execution: missing verified AgiAuthorizationMetrics (use execute_with_agi_metrics)"
                 .into(),
         )
     }

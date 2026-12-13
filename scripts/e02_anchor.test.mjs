@@ -313,6 +313,13 @@ test('confirmation fails closed on error, non-finalized status, and timeout', as
     }),
     /finalization timeout/,
   );
+  await assert.rejects(
+    confirmSignature(async () => ({ value: [{ slot: 2, confirmationStatus: 'confirmed', err: null }] }), anchorSig, {
+      timeoutMs: 0,
+      sleep: async () => {},
+    }),
+    /finalized confirmation timeout/,
+  );
   await assert.rejects(confirmSignature(async () => ({ value: [] }), 'nope'), /invalid signature/);
   await assert.rejects(confirmSignature(async () => { throw new DOMException('RPC timeout', 'TimeoutError'); }, anchorSig), /RPC timeout/);
 });
@@ -434,8 +441,8 @@ test('anchor receipts with gateway attestation feed the verifier CLI', async (t)
     process.execPath,
     [
       verifyPath,
-      '--receipt', refPath,
-      '--anchor', anchorPath,
+      '--receipt', refQuorumPath,
+      '--anchor', anchorQuorumPath,
       '--dataset', datasetPath,
       '--attestation', attestationPath,
       '--witness-trust', trustPath,
@@ -449,4 +456,34 @@ test('anchor receipts with gateway attestation feed the verifier CLI', async (t)
   assert.equal(verdict.observed.anchor_ref, result.anchor.signature);
   assert.equal(verdict.observed.anchor_slot, 42);
   assert.match(verdict.statement, /run-b/);
+
+  // Single-RPC unauthenticated receipt is rejected by default in CLI.
+  assert.throws(() => {
+    execFileSync(
+      process.execPath,
+      [
+        verifyPath,
+        '--receipt', refSinglePath,
+        '--anchor', anchorSinglePath,
+        '--dataset', datasetPath,
+        '--cluster', 'mainnet-beta',
+      ],
+      { encoding: 'utf8' },
+    );
+  });
+
+  // Single-RPC receipt passes only when --allow-unauthenticated-rpc is explicitly set.
+  const devStdout = execFileSync(
+    process.execPath,
+    [
+      verifyPath,
+      '--receipt', refSinglePath,
+      '--anchor', anchorSinglePath,
+      '--dataset', datasetPath,
+      '--cluster', 'mainnet-beta',
+      '--allow-unauthenticated-rpc',
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.equal(JSON.parse(devStdout).outcome, 'VERIFIED');
 });

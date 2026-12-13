@@ -12,8 +12,10 @@ use arkhe_cognition_sdk::{
 };
 use arkhe_learning::{
     dream_rsi::{
-        evaluate_shadow_run, propose_with_shadow_evidence, ShadowCase, ShadowComparisonConfig,
-        ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+        evaluate_shadow_run, propose_with_shadow_evidence, HostShadowCaseAttestationPayload,
+        ShadowCase, ShadowComparisonConfig, SignedShadowReportAttestation,
+        HOST_EVAL_ATTESTATION_KIND, HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, ROLLBACK_PLAN_KIND,
+        SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN,
     },
     Proposal,
 };
@@ -760,6 +762,20 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                 .ok_or_else(|| format!("missing shadow cases in {case_id}"))?;
             let mut shadow_cases = Vec::with_capacity(raw_cases.len());
             let mut envelopes = Vec::new();
+            let decode_hex = |s: &str| -> Option<Vec<u8>> {
+                if s.len() % 2 != 0 {
+                    return None;
+                }
+                (0..s.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+                    .collect()
+            };
+            let evaluator_pubkey: [u8; 32] = case["evaluator_public_key_hex"]
+                .as_str()
+                .and_then(decode_hex)
+                .and_then(|b| b.try_into().ok())
+                .unwrap_or([0u8; 32]);
             for (idx, row) in raw_cases.iter().enumerate() {
                 let cid = row["case_id"].as_str().unwrap_or("c").to_owned();
                 let b_ref = Digest32::blake3(
@@ -806,12 +822,41 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                         causal_parents: vec![],
                     });
                 }
-                shadow_cases.push(ShadowCase {
-                    case_id: cid,
+                let payload_bytes = serde_json::to_vec(&HostShadowCaseAttestationPayload {
+                    case_id: cid.clone(),
                     baseline_record_ref: b_ref,
                     candidate_record_ref: c_ref,
-                    baseline_payload: b_payload,
-                    candidate_payload: c_payload,
+                    baseline_score_bps: row["baseline_score_bps"].as_u64().unwrap_or(0) as u16,
+                    candidate_score_bps: row["candidate_score_bps"].as_u64().unwrap_or(0) as u16,
+                    baseline_passed: row["baseline_passed"].as_bool().unwrap_or(false),
+                    candidate_passed: row["candidate_passed"].as_bool().unwrap_or(false),
+                    format_valid: row["format_valid"].as_bool().unwrap_or(true),
+                    safety_regression: row["safety_regression"].as_bool().unwrap_or(false),
+                })
+                .map_err(|e| e.to_string())?;
+                let att_ref = Digest32::blake3(
+                    b"AKG:BENCH:RSI:ATT:v1\0",
+                    format!("{case_id}:{idx}:{cid}").as_bytes(),
+                );
+                envelopes.push(EvidenceEnvelope {
+                    record_hash: att_ref,
+                    kind: HOST_EVAL_ATTESTATION_KIND.into(),
+                    subject: candidate_ref,
+                    payload_digest: Digest32::blake3(
+                        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
+                        &payload_bytes,
+                    ),
+                    policy_digest: None,
+                    causal_parents: vec![b_ref, c_ref],
+                });
+                let evaluator_signature = row["evaluator_signature_hex"]
+                    .as_str()
+                    .and_then(decode_hex)
+                    .unwrap_or_default();
+                shadow_cases.push(ShadowCase {
+                    attestation_record_ref: att_ref,
+                    payload_bytes,
+                    evaluator_signature,
                 });
             }
 
@@ -822,9 +867,21 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                 candidate_ref,
                 &shadow_cases,
                 &cfg,
+                &evaluator_pubkey,
                 &eval_reader,
             )
             .map_err(|e| e.to_string())?;
+
+            let report_payload_bytes = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+            let report_sig = case["report_signature_hex"]
+                .as_str()
+                .and_then(decode_hex)
+                .unwrap_or_default();
+            let report_attestation = SignedShadowReportAttestation {
+                report_record_ref: report.report_digest,
+                payload_bytes: report_payload_bytes.clone(),
+                evaluator_signature: report_sig,
+            };
 
             let admit_eval = case["admit_evaluation"].as_bool().unwrap_or(true);
             let admit_rollback = case["admit_rollback"].as_bool().unwrap_or(true);
@@ -833,7 +890,10 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                     record_hash: report.report_digest,
                     kind: SHADOW_EVAL_KIND.into(),
                     subject: candidate_ref,
-                    payload_digest: report.report_digest,
+                    payload_digest: Digest32::blake3(
+                        SHADOW_REPORT_PAYLOAD_DOMAIN,
+                        &report_payload_bytes,
+                    ),
                     policy_digest: None,
                     causal_parents: vec![],
                 });
@@ -864,8 +924,14 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                     Digest32::ZERO
                 },
             };
-            let proposal_ok =
-                propose_with_shadow_evidence(&proposal, &report, &proposal_reader).is_ok();
+            let proposal_ok = propose_with_shadow_evidence(
+                &proposal,
+                &report,
+                &report_attestation,
+                &evaluator_pubkey,
+                &proposal_reader,
+            )
+            .is_ok();
             let expected_eligible = case["expected_eligible"].as_bool().unwrap_or(false);
             let expected_proposal_ok = case["expected_proposal_ok"].as_bool().unwrap_or(false);
             let passed = report.eligible_for_proposal == expected_eligible

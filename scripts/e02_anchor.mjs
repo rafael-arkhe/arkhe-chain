@@ -14,7 +14,7 @@ import {
   datasetSigningPreimage,
 } from './e02_memo_commitment.mjs';
 import { createMmr, loadNodeVerifier } from './e02_mmr.mjs';
-import { artifactFromLeaf, receiptFacts } from './e02_verify.mjs';
+import { artifactFromLeaf, QUORUM_RECEIPT_SCHEMA, receiptFacts } from './e02_verify.mjs';
 
 const wasm = loadNodeVerifier();
 const blake3Hex = (bytes) => wasm.blake3_hex(bytes);
@@ -26,6 +26,18 @@ export const devnetRpc = (method, params = []) => rpc(method, params, RPC);
 export function clusterRpc(cluster = 'devnet') {
   const endpoint = clusterConfig(cluster).rpc;
   return (method, params = []) => rpc(method, params, endpoint);
+}
+
+export function createClusterRpc({ cluster = 'devnet', endpoint, auth, fetch: fetchImpl } = {}) {
+  const profile = resolveCluster(cluster);
+  const target = endpoint ?? profile.defaultEndpoints[0];
+  return (method, params = []) =>
+    rpc(method, params, target, {
+      cluster: profile.name,
+      allowCustomEndpoint: Boolean(endpoint),
+      auth,
+      fetch: fetchImpl,
+    });
 }
 
 export function signerFromSeed(seedHex) {
@@ -211,12 +223,31 @@ export async function sendMemo({ signer, memo, rpcCall = devnetRpc, sleep = DEFA
     { encoding: 'base64', preflightCommitment: 'finalized' },
   ]);
   await confirmSignature(rpcCall, built.signature, { sleep });
+  if (Array.isArray(quorumRpcCalls) && quorumRpcCalls.length > 0) {
+    const bundle = await fetchQuorumReceipt({
+      signature: built.signature,
+      quorumRpcCalls,
+      cluster,
+      minQuorum,
+      sleep,
+    });
+    const facts = receiptFacts(bundle.receipt, built.signature, { verifySignatures: true });
+    if (!facts.ok || !facts.bytes.equals(Buffer.from(memo, 'ascii'))) {
+      throw new Error(`receipt mismatch:${facts.ok ? 'memo' : facts.error}`);
+    }
+    return {
+      signature: built.signature,
+      slot: bundle.receipt.slot,
+      receipt: bundle.receipt,
+      quorumBundle: bundle,
+    };
+  }
   const receipt = await fetchReceipt(rpcCall, built.signature, { sleep });
   const facts = receiptFacts(receipt, built.signature);
   if (!facts.ok || !facts.bytes.equals(Buffer.from(memo, 'ascii'))) {
     throw new Error(`receipt mismatch:${facts.ok ? 'memo' : facts.error}`);
   }
-  return { signature: built.signature, slot: receipt.slot, receipt };
+  return { signature: built.signature, slot: receipt.slot, receipt, quorumBundle: null };
 }
 
 export async function airdrop({ signer, lamports, rpcCall = devnetRpc, sleep = DEFAULT_SLEEP }) {
@@ -270,6 +301,9 @@ export async function commitDataset({
     signer,
     memo: encodeAnchor({ root, n: dataset.n, datasetDigest }),
     rpcCall,
+    quorumRpcCalls,
+    cluster,
+    minQuorum,
     sleep,
   });
   let attestation = null;
@@ -295,6 +329,9 @@ export async function commitDataset({
         anchorRef: anchor.signature,
       }),
       rpcCall,
+      quorumRpcCalls,
+      cluster,
+      minQuorum,
       sleep,
     });
     reference.index = prepared.index;
@@ -315,8 +352,8 @@ function parseArgs(argv) {
       continue;
     }
     i += 1;
-    if (name === 'artifact') {
-      options.artifact = [...(options.artifact ?? []), next];
+    if (name === 'artifact' || name === 'rpc') {
+      options[name] = [...(options[name] ?? []), next];
     } else {
       options[name] = next;
     }
@@ -328,6 +365,32 @@ function requireOption(options, name) {
   const value = options[name];
   if (typeof value !== 'string') throw new Error(`--${name} is required`);
   return value;
+}
+
+function resolveCliRpcConfig(options) {
+  const cluster = options.cluster ?? 'devnet';
+  const profile = resolveCluster(cluster);
+  const auth = {};
+  if (typeof options['rpc-bearer'] === 'string') auth.bearerToken = options['rpc-bearer'];
+  if (typeof options['rpc-api-key'] === 'string') auth.apiKey = options['rpc-api-key'];
+  const endpoints = options.rpc && options.rpc.length > 0
+    ? options.rpc
+    : [...profile.defaultEndpoints];
+  const allowUnauthenticated = options['allow-unauthenticated-rpc'] === true;
+  const distinctEndpoints = [...new Set(endpoints)];
+  if (!allowUnauthenticated && distinctEndpoints.length < 2) {
+    throw new Error(
+      'FAIL_CLOSED: at least 2 independent --rpc endpoints are required for finalized quorum anchoring (or pass --allow-unauthenticated-rpc for devnet-only testing)',
+    );
+  }
+  const rpcCall = createClusterRpc({ cluster, endpoint: distinctEndpoints[0], auth });
+  const quorumRpcCalls = distinctEndpoints.length >= 2
+    ? distinctEndpoints.map((endpoint) => ({
+        endpoint,
+        rpcCall: createClusterRpc({ cluster, endpoint, auth }),
+      }))
+    : undefined;
+  return { cluster, rpcCall, quorumRpcCalls };
 }
 
 const USAGE = [
@@ -409,7 +472,8 @@ async function main() {
     });
     mkdirSync(outDir, { recursive: true });
     const anchorPath = join(outDir, 'anchor.json');
-    writeFileSync(anchorPath, `${JSON.stringify(result.anchor.receipt, null, 2)}\n`);
+    const anchorPayload = result.anchor.quorumBundle ?? result.anchor.receipt;
+    writeFileSync(anchorPath, `${JSON.stringify(anchorPayload, null, 2)}\n`);
     const files = { anchor: anchorPath };
     if (result.attestation) {
       const attPath = join(outDir, 'attestation.json');
@@ -418,7 +482,8 @@ async function main() {
     }
     if (result.reference) {
       const refPath = join(outDir, 'ref.json');
-      writeFileSync(refPath, `${JSON.stringify(result.reference.receipt, null, 2)}\n`);
+      const refPayload = result.reference.quorumBundle ?? result.reference.receipt;
+      writeFileSync(refPath, `${JSON.stringify(refPayload, null, 2)}\n`);
       files.ref = refPath;
     }
     console.log(
@@ -463,7 +528,11 @@ async function main() {
     if (!facts.ok) throw new Error(facts.error);
     writeFileSync(out, `${JSON.stringify(receipt, null, 2)}\n`);
     console.log(
-      JSON.stringify({ out, signature, slot: facts.slot, payer: facts.payer, bytes: facts.bytes.length }, null, 2),
+      JSON.stringify(
+        { out, cluster, commitment: 'finalized', signature, slot: facts.slot, payer: facts.payer, bytes: facts.bytes.length },
+        null,
+        2,
+      ),
     );
     return;
   }

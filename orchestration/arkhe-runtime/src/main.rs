@@ -167,10 +167,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
-    let capability_checker = Arc::new(arkhe_kernel::UnixSocketCapabilityChecker::from_env());
     let state = Arc::new(LiveState {
         runtime: Runtime {
-            gate: ContainmentGate::new(policy_resolver).with_capability_checker(capability_checker),
+            gate: ContainmentGate::new(policy_resolver),
         },
         store,
         policy,
@@ -180,7 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
-        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+        federation: None,
     });
     let app = build_router(state).merge(control_plane_routes);
 

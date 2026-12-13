@@ -1,0 +1,13 @@
+[package]
+name = "arkhe-consensus-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Camada compartilhada de certificação de consenso BFT, view-change e registro de validadores"
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

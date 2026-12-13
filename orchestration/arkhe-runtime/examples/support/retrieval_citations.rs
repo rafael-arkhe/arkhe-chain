@@ -2,7 +2,7 @@
 use arkhe_core::Digest32;
 use arkhe_rag::{
     authorized_retrieval,
-    citation::{CitationVerifier, Claim, Evidence, OverlapVerifier},
+    citation::{CitationVerifier, Claim, Evidence, NliEntailmentVerifier, OverlapVerifier},
     retrieval::{Bm25Index, Document},
     RetrievalChunk,
 };
@@ -43,6 +43,10 @@ struct Input {
     query: Option<String>,
     #[serde(default = "default_top_k")]
     top_k: usize,
+    #[serde(default)]
+    nli_model_path: Option<String>,
+    #[serde(default)]
+    nli_model_digest: Option<String>,
 }
 fn default_top_k() -> usize {
     3
@@ -124,6 +128,77 @@ fn verify(input: Input) -> Result<Value, String> {
     {
         return Err("nonempty bounded claims required".into());
     }
+    if let Some(expected_digest) = input.nli_model_digest.as_deref() {
+        let verifier = if let Some(path) = input.nli_model_path.as_deref() {
+            NliEntailmentVerifier::from_onnx_file(path, expected_digest)
+                .map_err(|err| err.to_string())?
+        } else {
+            let default_v = NliEntailmentVerifier::default_pinned();
+            if default_v.model_digest() != expected_digest {
+                return Err("NLI model digest mismatch".into());
+            }
+            default_v
+        };
+        let mut results = vec![];
+        for claim in &answer.claims {
+            let checked = verifier.verify(
+                &[Claim {
+                    text: &claim.text,
+                    evidence_id: &claim.evidence_id,
+                }],
+                &evidence,
+            );
+            let score = evidence
+                .iter()
+                .find(|e| e.id == claim.evidence_id)
+                .and_then(|chunk| verifier.score_pair(chunk.text, &claim.text).ok());
+            let (c_bps, n_bps, e_bps, label) = match score {
+                Some(s) => {
+                    let (c, n, e) = s.to_bps();
+                    (c, n, e, s.label.as_str())
+                }
+                None => (0, 10_000, 0, "neutral"),
+            };
+            results.push(match checked {
+                Ok(()) => json!({
+                    "status": "PASS_ENTAILMENT",
+                    "evidence_id": claim.evidence_id,
+                    "entailment_label": label,
+                    "entailment_bps": e_bps,
+                    "contradiction_bps": c_bps,
+                    "neutral_bps": n_bps,
+                }),
+                Err(error) => json!({
+                    "status": "FAIL_ENTAILMENT",
+                    "evidence_id": claim.evidence_id,
+                    "entailment_label": label,
+                    "entailment_bps": e_bps,
+                    "contradiction_bps": c_bps,
+                    "neutral_bps": n_bps,
+                    "reason": format!("{error:?}"),
+                }),
+            });
+        }
+        let overall = if results.iter().all(|r| r["status"] == "PASS_ENTAILMENT") {
+            "PASS_ENTAILMENT"
+        } else {
+            "FAIL_ENTAILMENT"
+        };
+        return Ok(json!({
+            "phase": "structured_citation_diagnostic",
+            "verifier": "arkhe_rag::citation::NliEntailmentVerifier",
+            "nli_model_digest": verifier.model_digest(),
+            "status": overall,
+            "scope": "EXPLICIT_CLAIMS_VS_AUTHORIZED_TEXT_CHUNKS",
+            "claims": results,
+            "authorized_chunks": evidence.iter().map(|e| e.id).collect::<Vec<_>>(),
+            "authorized_content_digests": allowed_ids.len(),
+            "semantic_entailment": overall,
+            "source_factual_validity": "NOT_VERIFIED",
+            "host_supplied_acl_and_digest_trust": true,
+            "capability_demonstrated": false
+        }));
+    }
     let verifier = OverlapVerifier::default();
     let mut results = vec![];
     for claim in &answer.claims {
@@ -173,6 +248,8 @@ mod tests {
             response_json: json!({"claims":[{"text":claim,"evidence_id":"chunk1"}]}).to_string(),
             query: None,
             top_k: 3,
+            nli_model_path: None,
+            nli_model_digest: None,
         }
     }
     #[test]
