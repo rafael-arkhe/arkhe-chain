@@ -1,16 +1,16 @@
 //! Transparent and ZK-backed bounded SPDX-2.3 JSON policy compatibility.
 //! Not legal advice, full SPDX conformance validation, SBOM completeness or proof of fulfillment.
+#![allow(dead_code, unused_imports)]
 use crate::{hash::sha256, spdx_tee, spdx_zk};
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 pub use arkhe_spdx_eval::{evaluate_spdx_document, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
 use ed25519_dalek::{Signature, VerifyingKey};
+use serde::Deserialize;
 use std::collections::HashSet;
 
 pub const CHECKER: &str = CHECKER_SPDX_V1;
 pub const CHECKER_ZK: &str = spdx_zk::CHECKER_ZK;
 pub const CHECKER_TEE: &str = spdx_tee::CHECKER_TEE;
-pub const MAX_SBOM_BYTES: usize = 512 * 1024;
-pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SBOM_ISSUERS: usize = 64;
 
 #[derive(Deserialize)]
