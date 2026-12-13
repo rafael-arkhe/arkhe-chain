@@ -13,6 +13,8 @@ determinística, auditável e em modo fail-closed:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import json

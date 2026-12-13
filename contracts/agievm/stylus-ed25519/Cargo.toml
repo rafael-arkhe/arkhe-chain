@@ -1,0 +1,33 @@
+[package]
+name = "arkhe-stylus-ed25519"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Verificador isolado Ed25519 em Arbitrum Stylus para o AGIEVM Stage 2."
+
+[workspace]
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+ed25519-dalek = { version = "2.1.1", default-features = false }
+stylus-sdk = "0.10.10"
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["rand_core"] }
+hex = "0.4"
+
+[features]
+default = ["mini-alloc"]
+export-abi = ["stylus-sdk/export-abi"]
+debug = ["stylus-sdk/debug"]
+mini-alloc = ["stylus-sdk/mini-alloc"]
+contract-client-gen = []
+
+[profile.release]
+codegen-units = 1
+strip = true
+lto = true
+panic = "abort"
+opt-level = "z"
