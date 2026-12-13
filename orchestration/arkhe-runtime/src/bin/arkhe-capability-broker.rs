@@ -17,9 +17,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
-use arkhe_runtime::capability_broker_daemon::{
-    enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
-    HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+use arkhe_runtime::{
+    capability_broker_daemon::{
+        enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
+        HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+    },
+    portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
 use arkhe_runtime::portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -42,6 +45,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Start the host capability broker daemon (always starts fail-closed with global kill switch engaged).
     Serve {
