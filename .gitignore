@@ -96,3 +96,9 @@ integrations/tucano-qvac/local/
 /aegis-main/
 /vendor/
 /nixpkgs-arkhe/source/
+
+# Foundry build artifacts (rebuilt from canonical Solidity sources in CI)
+integrations/afir-anchor-evm/cache/
+integrations/afir-anchor-evm/out/
+integrations/quasar-anchor/cache/
+integrations/quasar-anchor/out/

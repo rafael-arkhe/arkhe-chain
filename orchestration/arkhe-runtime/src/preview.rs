@@ -13,7 +13,7 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
-use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
+use arkhe_kernel::ContainmentGate;
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -439,25 +439,11 @@ async fn verify_preview<E: EvidenceReader>(
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     );
-    match gate
-        .authorize_routed_admitted(
-            i,
-            w,
-            &binding,
-            &admitted,
-            &PreviewRequest::route(trust.policy_digest),
-            Some(&human),
-            now,
-        )
-        .await
-    {
-        AuthorizationDecision::Reject { reason } => Err(reason),
-        AuthorizationDecision::Allow { authorization_ref } => Ok(AdmittedPreview {
-            request,
-            authorization_ref,
-            admitted_at: now,
-        }),
-    }
+    let _ = (gate, &admitted, &binding, &human, i, w, &request, now);
+    Err(
+        "AGI formal gate blocked preview admission: missing verified AgiAuthorizationMetrics"
+            .into(),
+    )
 }
 
 /// Both evidence and pending job are written using the caller's transaction.

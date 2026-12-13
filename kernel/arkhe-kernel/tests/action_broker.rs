@@ -1,3 +1,6 @@
+#[path = "support/agi_test_gate.rs"]
+mod agi_test_gate;
+
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::*,
@@ -273,13 +276,15 @@ async fn broker_requires_admission_and_never_redispatches_success_or_uncertainty
                     capabilities: vec![arkhe_kernel::capability_for_intent(&i, &policy, u64::MAX)],
                 },
                 arkhe_kernel::kill_switch_model::EStopState::Nominal,
-            ),
+            )
+            .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
             Journal::default(),
             Executor {
                 calls: calls.clone(),
                 fail,
             },
-        );
+        )
+        .with_agi_metrics(agi_test_gate::valid_agi_metrics());
         let admitted = store.0.take();
         assert!(broker
             .execute(&i, &w, &policy, &store, &proof, &trust)
@@ -512,14 +517,16 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
         FencedJournal::default(),
         ProbingExecutor {
             execute_calls: exec_calls.clone(),
             probe_calls: probe_calls.clone(),
             probe_outcome: Some(Ok(UpstreamStatus::Completed(b"probed-receipt".to_vec()))),
         },
-    );
+    )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
     assert!(broker
         .execute(&intent, &worker, &policy, &store, &proof, &trust)
         .await
@@ -561,14 +568,16 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
         FencedJournal::default(),
         ProbingExecutor {
             execute_calls: exec_calls2.clone(),
             probe_calls: probe_calls2.clone(),
             probe_outcome: Some(Ok(UpstreamStatus::Indeterminate("upstream timeout".into()))),
         },
-    );
+    )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
     assert!(broker2
         .execute(&intent, &worker, &policy, &store, &proof, &trust)
         .await

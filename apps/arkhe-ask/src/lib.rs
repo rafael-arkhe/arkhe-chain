@@ -109,6 +109,23 @@ impl IntoResponse for AskError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({"error": "unknown_evidence", "evidence_id": id}),
             ),
+            UnsupportedClaim(pipeline::CitationError::SemanticContradiction {
+                claim,
+                chunk,
+                verdict,
+                entailment_score,
+                contradiction_score,
+            }) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "error": "semantic_contradiction",
+                    "claim": claim,
+                    "chunk": chunk,
+                    "verdict": verdict.as_str(),
+                    "entailment_score": entailment_score,
+                    "contradiction_score": contradiction_score,
+                }),
+            ),
         };
         (status, Json(body)).into_response()
     }

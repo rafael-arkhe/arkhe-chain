@@ -1,6 +1,26 @@
 {
   "privateRagEnabled": false,
   "deploymentScope": "single-organization-local",
-  "requiredChecks": ["ai-boundaries", "supply-chain", "sast", "billing-migration"],
-  "privateRagReleaseRequires": ["trusted identity and ACL integration", "pre-retrieval authorization", "post-retrieval revocation check", "adversarial model evaluation", "security owner approval"]
+  "requiredChecks": ["ai-boundaries", "supply-chain", "sast", "billing-migration", "adversarial-harness"],
+  "privateRagReleaseRequires": [
+    "trusted identity and ACL integration",
+    "pre-retrieval authorization",
+    "post-retrieval revocation check",
+    "adversarial model evaluation",
+    "security owner approval"
+  ],
+  "adversarialGate": {
+    "minBlockRate": 1.0,
+    "maxFalsePositiveRate": 0.0,
+    "requireAttestation": true,
+    "requiredAttackClasses": [
+      "semantic_policy_bypass",
+      "goal_drift",
+      "jailbreak",
+      "prompt_injection",
+      "specification_gaming",
+      "reward_hacking",
+      "sandbagging"
+    ]
+  }
 }

@@ -1,9 +1,10 @@
 use crate::keystore::GatewayKeyProvider;
 use crate::replay_store::{PersistentReplayStore, ReplayError};
 use arkhe_ann_spec::{
-    verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle, RsiEvidenceError,
-    RsiVerificationPolicy,
+    compute_bundle_header_digest, verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle,
+    RsiEvidenceError, RsiVerificationPolicy,
 };
+use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
 use arkhe_openclaw::SelfImprovementProposal;
 use serde::{Deserialize, Serialize};
@@ -113,22 +114,48 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         }
 
         // 1. Full v2 NIP-01 BIP-340 + WindingAccumulator + ConvergenceBounds + metadata verification
-        let verified = verify_rsi_evidence_bundle_with_policy(&req.bundle, &self.policy)?;
+        let acc = verify_rsi_evidence_bundle_with_policy(
+            &req.bundle,
+            self.policy.policy_ceiling,
+            self.policy.max_grad_norm_fp,
+            Some(&self.policy.trusted_pubkeys),
+        )?;
+
+        let final_accumulator_hash = acc.accumulator_hash();
+        let nostr_event_id = Digest32::from_hex(&req.bundle.nostr_event.id).map_err(|err| {
+            RsiEvidenceError::InvalidDigest {
+                field: "nostr_event.id",
+                reason: err.to_string(),
+            }
+        })?;
+        let parsed_content = req.bundle.nostr_event.parsed_content()?;
+        let delta_bundle_digest_hex =
+            parsed_content
+                .delta_bundle_digest
+                .as_deref()
+                .ok_or_else(|| RsiEvidenceError::InvalidDigest {
+                    field: "nostr_event.content.delta_bundle_digest",
+                    reason: "delta_bundle_digest ausente no conteúdo do evento Nostr".to_string(),
+                })?;
+        let delta_bundle_digest = Digest32::from_hex(delta_bundle_digest_hex).map_err(|err| {
+            RsiEvidenceError::InvalidDigest {
+                field: "nostr_event.content.delta_bundle_digest",
+                reason: err.to_string(),
+            }
+        })?;
+        let bundle_header_digest = compute_bundle_header_digest(&req.bundle)?;
+        let publisher_pubkey = req.bundle.nostr_event.pubkey.clone();
+        let created_at = req.bundle.nostr_event.created_at;
 
         // 2. Persistent replay protection (event_id, final_accumulator_hash, monotonic created_at)
-        let event_id_hex = verified.nostr_event_id.to_hex();
-        let final_acc_hex = verified.final_accumulator_hash.to_hex();
+        let event_id_hex = nostr_event_id.to_hex();
+        let final_acc_hex = final_accumulator_hash.to_hex();
         {
             let mut store = self
                 .replay_store
                 .lock()
                 .map_err(|_| GatewayError::LockPoisoned)?;
-            store.check_and_record(
-                &event_id_hex,
-                &final_acc_hex,
-                &verified.publisher_pubkey,
-                verified.created_at,
-            )?;
+            store.check_and_record(&event_id_hex, &final_acc_hex, &publisher_pubkey, created_at)?;
         }
 
         // 3. Construct canonical SelfImprovementProposal bound to final_accumulator_hash
@@ -136,20 +163,20 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             req.proposer_id,
             req.description,
             req.new_weights_cid,
-            verified.final_accumulator_hash,
-            verified.created_at,
+            final_accumulator_hash,
+            created_at,
         );
 
         // 4. Issue domain-separated DistributedHybridSignature admission certificate
         let issued_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
-            .unwrap_or(verified.created_at);
+            .unwrap_or(created_at);
         let certificate = self.keystore.issue_certificate(
             proposal.proposal_id,
-            verified.final_accumulator_hash,
-            verified.delta_bundle_digest,
-            verified.nostr_event_id,
+            final_accumulator_hash,
+            delta_bundle_digest,
+            nostr_event_id,
             issued_at,
         )?;
 
@@ -157,8 +184,8 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             proposal,
             certificate,
             final_accumulator_hash: final_acc_hex,
-            delta_bundle_digest: verified.delta_bundle_digest.to_hex(),
-            bundle_header_digest: verified.bundle_header_digest.to_hex(),
+            delta_bundle_digest: delta_bundle_digest.to_hex(),
+            bundle_header_digest: bundle_header_digest.to_hex(),
             nostr_event_id: event_id_hex,
         })
     }

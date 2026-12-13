@@ -554,8 +554,7 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
             .ok_or("local transaction requires authenticated policy")?;
         let mandate = action_proof::verify(proof, intent, trust).map_err(str::to_owned)?;
         if let AuthorizationDecision::Reject { reason } = self
-            .gate
-            .authorize_admitted(intent, worker, policy, evidence)
+            .authorize_broker_admitted(intent, worker, policy, evidence)
             .await
         {
             return Err(reason);
@@ -582,6 +581,7 @@ pub struct CapabilityBroker<R: PolicyResolver, J: DispatchJournal, X: Capability
     gate: ContainmentGate<R>,
     journal: J,
     executor: X,
+    agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
 }
 impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBroker<R, J, X> {
     pub fn new(gate: ContainmentGate<R>, journal: J, executor: X) -> Self {
@@ -589,6 +589,36 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             gate,
             journal,
             executor,
+            agi_metrics: None,
+        }
+    }
+
+    pub fn with_agi_metrics(
+        mut self,
+        metrics: crate::agi_gate::AgiAuthorizationMetrics,
+    ) -> Self {
+        self.agi_metrics = Some(metrics);
+        self
+    }
+
+    async fn authorize_broker_admitted<E: EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+    ) -> AuthorizationDecision {
+        match &self.agi_metrics {
+            Some(metrics) => {
+                self.gate
+                    .authorize_admitted_with_metrics(intent, worker, policy, evidence, metrics)
+                    .await
+            }
+            None => {
+                self.gate
+                    .authorize_admitted(intent, worker, policy, evidence)
+                    .await
+            }
         }
     }
     /// AP2-validated path. The required Payment predicate is checked by the
@@ -625,8 +655,7 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             _ => return Err("payment consumption identity unavailable or unbound".into()),
         };
         match self
-            .gate
-            .authorize_admitted(intent, worker, policy, evidence)
+            .authorize_broker_admitted(intent, worker, policy, evidence)
             .await
         {
             AuthorizationDecision::Allow { .. } => {}
@@ -686,8 +715,7 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             .authenticated_request(intent, worker, policy, evidence)
             .await?;
         let authorization = match self
-            .gate
-            .authorize_admitted(intent, worker, policy, evidence)
+            .authorize_broker_admitted(intent, worker, policy, evidence)
             .await
         {
             AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
@@ -852,6 +880,7 @@ pub struct AsyncCapabilityBroker<
     gate: ContainmentGate<R>,
     journal: J,
     executor: X,
+    agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
 }
 
 impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
@@ -862,6 +891,36 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             gate,
             journal,
             executor,
+            agi_metrics: None,
+        }
+    }
+
+    pub fn with_agi_metrics(
+        mut self,
+        metrics: crate::agi_gate::AgiAuthorizationMetrics,
+    ) -> Self {
+        self.agi_metrics = Some(metrics);
+        self
+    }
+
+    async fn authorize_broker_admitted<E: EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+    ) -> AuthorizationDecision {
+        match &self.agi_metrics {
+            Some(metrics) => {
+                self.gate
+                    .authorize_admitted_with_metrics(intent, worker, policy, evidence, metrics)
+                    .await
+            }
+            None => {
+                self.gate
+                    .authorize_admitted(intent, worker, policy, evidence)
+                    .await
+            }
         }
     }
 
@@ -903,8 +962,7 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             _ => return Err("payment consumption identity unavailable or unbound".into()),
         };
         match self
-            .gate
-            .authorize_admitted(intent, worker, policy, evidence)
+            .authorize_broker_admitted(intent, worker, policy, evidence)
             .await
         {
             AuthorizationDecision::Allow { .. } => {}
@@ -958,8 +1016,7 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             .authenticated_request(intent, worker, policy, evidence)
             .await?;
         let authorization = match self
-            .gate
-            .authorize_admitted(intent, worker, policy, evidence)
+            .authorize_broker_admitted(intent, worker, policy, evidence)
             .await
         {
             AuthorizationDecision::Allow { authorization_ref } => authorization_ref,

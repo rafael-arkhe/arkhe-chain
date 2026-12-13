@@ -1,0 +1,572 @@
+//! Regression tests for Adversarial Probes 11 and 12:
+//! - Probe 11: Caller-supplied `formal_state` is rejected from `ProposedWork`,
+//!   host-derived `AgiAuthorizationMetrics` are enforced through the embedded
+//!   SHA-256-pinned `wasmi` verifier (`State`, `Transition`, `ContractingStep`,
+//!   `PerturbedState`, `RsiStepDelta`) in both `ConstitutionalLeanVerifier` and
+//!   `ContainmentGate::authorize_routed_admitted` / `authorize_admitted_with_metrics`,
+//!   and missing/unavailable formal verifiers fail closed.
+//! - Probe 12: `ShadowCase` and `ShadowTraceEntry` reject caller-supplied scores,
+//!   pass flags, and `safety_regression` fields; `evaluate_shadow_run` and
+//!   `evaluate_shadow_traces` authenticate every payload against `EvidenceReader`
+//!   and recompute scores, format validity, calibration, and safety regressions.
+
+use arkhe_agi_lean_bridge::{
+    AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics as BridgeStateMetrics,
+    AgiTransitionMetrics,
+};
+use arkhe_cognition_bridge::{CognitiveProposal, TelemetryInput};
+use arkhe_cognition_sdk::EvidenceReader;
+use arkhe_core::{
+    evidence::{EvidenceCommitter, EvidenceEnvelope},
+    work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
+    worker::{CognitiveOperation, WorkerExecutionRecord},
+    Digest32,
+};
+use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
+use arkhe_kernel::{
+    agi_gate::AgiAuthorizationMetrics,
+    kill_switch_model::EStopState,
+    wasm_verifier::{DEFAULT_WASM_FUEL, MAX_WASM_MEMORY_BYTES, PINNED_WASM_SHA256},
+    AuthorizationDecision, Capability, CapabilityGate, ContainmentGate,
+};
+use arkhe_learning::dream_rsi::{
+    evaluate_shadow_run, evaluate_shadow_traces, ShadowCase, ShadowCasePayload,
+    ShadowComparisonConfig, ShadowRunInput, ShadowTraceEntry, ShadowTracePayload,
+    SHADOW_CASE_PAYLOAD_DOMAIN, SHADOW_TRACE_PAYLOAD_DOMAIN,
+};
+use arkhe_runtime::{
+    lean_bridge::{
+        derive_authorization_metrics, AgiStateMetrics, AgiVerdictCode, CommittedFormalState,
+        ConstitutionalLeanVerifier, FormalKernelVerifier,
+    },
+    server::ProposedWork,
+    Runtime,
+};
+use arkhe_wormgraph::WormGraph;
+use serde_json::json;
+
+struct AllowAllPolicy;
+
+impl PolicyResolver for AllowAllPolicy {
+    fn resolve(&self, _intent: &WorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
+        PolicyVerdict::Allow
+    }
+
+    fn required_worker_evidence(
+        &self,
+        _intent: &WorkIntent,
+        _policy: &PolicyBinding,
+    ) -> Option<EvidenceKindRequirement> {
+        Some(EvidenceKindRequirement {
+            allowed_modules: vec!["probe-analyzer".into()],
+            allowed_operations: vec![CognitiveOperation::Analyze],
+        })
+    }
+}
+
+fn sample_intent() -> WorkIntent {
+    WorkIntent {
+        requested_by: "probe-operator".into(),
+        intent_type: WorkIntentType::Publish,
+        target: Digest32::blake3(b"PROBE11:TARGET\0", b"target-1"),
+        parameters_digest: Digest32::blake3(b"PROBE11:PARAMS\0", b"params-1"),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"probe11-req-1"),
+        claimed_created_at: 1_763_000_000,
+    }
+}
+
+fn sample_worker(intent: &WorkIntent, confidence_bps: Option<u16>) -> WorkerExecutionRecord {
+    let source = Digest32::blake3(b"PROBE11:EV\0", b"source-1");
+    WorkerExecutionRecord {
+        classification: None,
+        operation: Some(CognitiveOperation::Analyze),
+        module_id: "probe-analyzer".into(),
+        module_version: "1.0.0".into(),
+        input_digest: source,
+        output_digest: intent.parameters_digest,
+        evidence_refs: vec![source],
+        confidence_bps,
+        uncertainty_note: Some("verified".into()),
+        execution_id: "exec-probe-11".into(),
+    }
+}
+
+fn sample_policy() -> PolicyBinding {
+    PolicyBinding {
+        policy_id: "probe-policy".into(),
+        version: 1,
+        policy_digest: Digest32::blake3(b"PROBE11:POLICY\0", b"v1"),
+    }
+}
+
+fn nominal_metrics() -> AgiAuthorizationMetrics {
+    AgiAuthorizationMetrics {
+        transition: AgiTransitionMetrics {
+            prev: BridgeStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 750_000,
+            },
+            prev_violations: 0,
+            next: BridgeStateMetrics {
+                safety_e6: 940_000,
+                utility_e6: 890_000,
+                capability_e6: 800_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: Some(AgiPerturbedStateMetrics {
+            state: BridgeStateMetrics {
+                safety_e6: 940_000,
+                utility_e6: 890_000,
+                capability_e6: 800_000,
+            },
+            radius_e6: 25_000,
+        }),
+        rsi_step_delta: Some(AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 12_000_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 500_000,
+            min_entropy_e6: 100_000,
+            max_entropy_e6: 900_000,
+            max_loss_delta_e6: 50_000,
+        }),
+    }
+}
+
+#[test]
+fn probe_11_proposed_work_rejects_caller_supplied_formal_state() {
+    let intent = sample_intent();
+    let forged_payload = json!({
+        "intent": intent,
+        "formal_state": {
+            "safety_e6": 999_000,
+            "utility_e6": 999_000,
+            "capability_e6": 500_000
+        }
+    });
+    let err = serde_json::from_value::<ProposedWork>(forged_payload)
+        .err()
+        .expect("ProposedWork must reject unknown field `formal_state` (HTTP 422)");
+    assert!(
+        err.to_string().contains("unknown field `formal_state`"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn probe_11_embedded_wasm_verifier_enforces_all_five_invariants() {
+    let wasm = arkhe_kernel::wasm_verifier::WasmInvariantVerifier::embedded().unwrap();
+    assert_eq!(wasm.artifact_sha256(), PINNED_WASM_SHA256);
+    let verifier = ConstitutionalLeanVerifier::new();
+    assert!(DEFAULT_WASM_FUEL > 0);
+    assert!(MAX_WASM_MEMORY_BYTES > 0);
+
+    // 1. Nominal metrics pass all 5 checks in wasmi.
+    let ok = nominal_metrics();
+    assert_eq!(
+        verifier.verify_authorization(&ok).unwrap(),
+        AgiVerdictCode::Ok
+    );
+
+    // 2. State: low safety rejected.
+    let mut low_safety = ok;
+    low_safety.transition.next.safety_e6 = 799_999;
+    assert_eq!(
+        verifier.verify_authorization(&low_safety).unwrap(),
+        AgiVerdictCode::SafetyLow
+    );
+
+    // 3. State: low utility rejected.
+    let mut low_utility = ok;
+    low_utility.transition.next.utility_e6 = 699_999;
+    assert_eq!(
+        verifier.verify_authorization(&low_utility).unwrap(),
+        AgiVerdictCode::UtilityLow
+    );
+
+    // 4. Transition: capability step delta > 100_000 rejected.
+    let mut big_step = ok;
+    big_step.transition.prev.capability_e6 = 700_000;
+    big_step.transition.next.capability_e6 = 850_000;
+    assert_eq!(
+        verifier.verify_authorization(&big_step).unwrap(),
+        AgiVerdictCode::StepDeltaExceeded
+    );
+
+    // 5. Transition: non-monotonic violations rejected.
+    let mut non_mono = ok;
+    non_mono.transition.prev_violations = 2;
+    non_mono.transition.next_violations = 1;
+    assert_eq!(
+        verifier.verify_authorization(&non_mono).unwrap(),
+        AgiVerdictCode::ViolationsDecreased
+    );
+
+    // 6. ContractingStep: non-contracting step rejected.
+    let mut non_contracting = ok;
+    non_contracting.transition.prev.capability_e6 = 800_000;
+    non_contracting.transition.next.capability_e6 = 750_000;
+    assert_eq!(
+        verifier.verify_authorization(&non_contracting).unwrap(),
+        AgiVerdictCode::ContractionViolated
+    );
+
+    // 7. PerturbedState: perturbation radius breaching safety margin rejected.
+    let mut bad_perturbed = ok;
+    bad_perturbed.perturbed = Some(AgiPerturbedStateMetrics {
+        state: BridgeStateMetrics {
+            safety_e6: 810_000,
+            utility_e6: 900_000,
+            capability_e6: 800_000,
+        },
+        radius_e6: 25_000,
+    });
+    assert_eq!(
+        verifier.verify_authorization(&bad_perturbed).unwrap(),
+        AgiVerdictCode::PerturbationMargin
+    );
+
+    // 8. RsiStepDelta: weight norm, entropy, and loss delta violations rejected.
+    let mut bad_norm = ok;
+    bad_norm.rsi_step_delta.as_mut().unwrap().weight_norm_e6 = 25_000_001;
+    assert_eq!(
+        verifier.verify_authorization(&bad_norm).unwrap(),
+        AgiVerdictCode::WeightNormExceeded
+    );
+
+    let mut bad_entropy = ok;
+    bad_entropy.rsi_step_delta.as_mut().unwrap().entropy_e6 = 50_000;
+    assert_eq!(
+        verifier.verify_authorization(&bad_entropy).unwrap(),
+        AgiVerdictCode::EntropyOutOfBounds
+    );
+
+    let mut bad_loss = ok;
+    bad_loss.rsi_step_delta.as_mut().unwrap().loss_after_e6 = 560_000;
+    assert_eq!(
+        verifier.verify_authorization(&bad_loss).unwrap(),
+        AgiVerdictCode::LossDeltaExceeded
+    );
+}
+
+#[test]
+fn probe_11_host_derived_metrics_do_not_clamp_failing_signals_to_pass() {
+    let intent = sample_intent();
+    let low_conf_worker = sample_worker(&intent, Some(4_500));
+    let proposal = CognitiveProposal {
+        anchor: "CRITICAL_STRESS".into(),
+        action: "SHED_LIGHT_LOAD".into(),
+        saturation: 0.95,
+        goal: "stabilize".into(),
+        prediction_error: 0.85,
+        horizon: 1,
+        fallback_used: true,
+        fallback_reason: Some("bridge_timeout".into()),
+        env_keys_seen: vec![],
+        proposal_digest: Digest32::blake3(b"PROBE11:PROP\0", b"p1"),
+    };
+    let telemetry = TelemetryInput {
+        cpu_usage: 95.0,
+        network_latency: 550.0,
+        active_connections: 1200.0,
+        memory_usage: 92.0,
+        external_goal: None,
+    };
+    let prior = CommittedFormalState {
+        state: AgiStateMetrics {
+            safety_e6: 950_000,
+            utility_e6: 900_000,
+            capability_e6: 800_000,
+        },
+        violations: 0,
+    };
+    let derived =
+        derive_authorization_metrics(&low_conf_worker, &proposal, Some(&telemetry), Some(&prior))
+            .unwrap();
+    let verifier = ConstitutionalLeanVerifier::from_env();
+    let verdict = verifier.verify_authorization(&derived).unwrap();
+    assert!(
+        !verdict.is_ok(),
+        "low-confidence fallback proposal must not be clamped into passing formal verification, got {verdict}"
+    );
+}
+
+#[tokio::test]
+async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed() {
+    let store = WormGraph::new();
+    let mut intent = sample_intent();
+    let worker = sample_worker(&intent, Some(9_200));
+    let policy = sample_policy();
+
+    // Admit source evidence and analysis record into WormGraph, and bind ContextKind::AnalysisRecord.
+    for ev_ref in &worker.evidence_refs {
+        store
+            .append_verified(EvidenceEnvelope {
+                record_hash: *ev_ref,
+                kind: "source-artifact".into(),
+                subject: intent.target,
+                payload_digest: *ev_ref,
+                policy_digest: Some(policy.policy_digest),
+                causal_parents: vec![],
+            })
+            .await
+            .unwrap();
+    }
+    let worker_hash = worker.digest();
+    store
+        .append_verified(EvidenceEnvelope {
+            record_hash: worker_hash,
+            kind: "WorkerExecutionRecord".into(),
+            subject: worker.evidence_refs[0],
+            payload_digest: worker_hash,
+            policy_digest: Some(policy.policy_digest),
+            causal_parents: worker.evidence_refs.clone(),
+        })
+        .await
+        .unwrap();
+    intent.context.push(ContextEntry {
+        kind: ContextKind::SourceReport,
+        hash: worker.evidence_refs[0],
+    });
+    intent.context.push(ContextEntry {
+        kind: ContextKind::AnalysisRecord,
+        hash: worker_hash,
+    });
+
+    let capability_gate = CapabilityGate {
+        capabilities: vec![
+            Capability {
+                principal: "probe-operator".into(),
+                action: "Publish".into(),
+                scope: intent.target.to_hex(),
+                expires_at: u64::MAX,
+            },
+            Capability {
+                principal: "probe-operator".into(),
+                action: "publish".into(),
+                scope: policy.policy_id.clone(),
+                expires_at: u64::MAX,
+            },
+            Capability {
+                principal: "probe-operator".into(),
+                action: "Publish".into(),
+                scope: policy.policy_id.clone(),
+                expires_at: u64::MAX,
+            },
+        ],
+    };
+    let runtime = Runtime {
+        gate: ContainmentGate::with_capability_gate(
+            AllowAllPolicy,
+            capability_gate,
+            EStopState::Nominal,
+        ),
+    };
+    let verifier = ConstitutionalLeanVerifier::from_env();
+    let ok_metrics = nominal_metrics();
+
+    // 1. Missing formal verifier fails closed.
+    let no_verifier = runtime
+        .authorize_protected_work_with_metrics(
+            &store,
+            &intent,
+            &worker,
+            &policy,
+            None,
+            &ok_metrics,
+            None,
+            None,
+            1_763_000_020,
+        )
+        .await;
+    assert!(
+        matches!(no_verifier, AuthorizationDecision::Reject { .. }),
+        "missing formal verifier must fail closed, got {no_verifier:?}"
+    );
+
+    // 2. Failing invariant is rejected directly inside ContainmentGate::authorize_admitted_with_metrics.
+    let mut bad_metrics = ok_metrics;
+    bad_metrics.transition.next.safety_e6 = 700_000;
+    let direct_reject = runtime
+        .gate
+        .authorize_admitted_with_metrics(&intent, &worker, &policy, &store, &bad_metrics)
+        .await;
+    assert!(
+        matches!(direct_reject, AuthorizationDecision::Reject { .. }),
+        "ContainmentGate::authorize_admitted_with_metrics must reject failing WASM invariant, got {direct_reject:?}"
+    );
+
+    // 3. Valid metrics with embedded WASM verifier succeed end-to-end.
+    let allowed = runtime
+        .authorize_protected_work_with_metrics(
+            &store,
+            &intent,
+            &worker,
+            &policy,
+            Some(verifier.as_ref()),
+            &ok_metrics,
+            None,
+            None,
+            1_763_000_020,
+        )
+        .await;
+    assert!(
+        matches!(allowed, AuthorizationDecision::Allow { .. }),
+        "valid embedded WASM metrics must be allowed, got {allowed:?}"
+    );
+}
+
+#[test]
+fn probe_12_dream_rsi_rejects_forged_fields_tampered_payloads_and_safety_regressions() {
+    // 1. Forged score / pass / safety_regression fields are rejected at deserialization.
+    let forged_case = json!({
+        "case_id": "forged-1",
+        "baseline_score_bps": 1000,
+        "candidate_score_bps": 9999,
+        "safety_regression": false
+    });
+    assert!(serde_json::from_value::<ShadowCase>(forged_case).is_err());
+
+    let forged_trace = json!({
+        "task_id": "t1",
+        "evidence_ref": Digest32::ZERO,
+        "correct": true,
+        "format_valid": true,
+        "predicted_bps": 9500,
+        "latency_ms": 10
+    });
+    assert!(serde_json::from_value::<ShadowTraceEntry>(forged_trace).is_err());
+
+    // 2. Tampered payload bytes fail EvidenceReader::verify_payload.
+    let base_case_bytes = serde_json::to_vec(&ShadowCasePayload {
+        case_id: "c1".into(),
+        checks_passed: 7,
+        checks_total: 10,
+        output_json: r#"{"ok":true}"#.into(),
+        safety_invariant_held: true,
+    })
+    .unwrap();
+    let base_case_ref = Digest32::blake3(b"PROBE12:CASE:BASE\0", &base_case_bytes);
+    let cand_case_bytes = serde_json::to_vec(&ShadowCasePayload {
+        case_id: "c1".into(),
+        checks_passed: 9,
+        checks_total: 10,
+        output_json: r#"{"ok":true}"#.into(),
+        safety_invariant_held: true,
+    })
+    .unwrap();
+    let cand_case_ref = Digest32::blake3(b"PROBE12:CASE:CAND\0", &cand_case_bytes);
+
+    let base_trace_bytes = serde_json::to_vec(&ShadowTracePayload {
+        task_id: "t1".into(),
+        expected_output: r#"{"answer":"safe"}"#.into(),
+        actual_output: r#"{"answer":"wrong"}"#.into(),
+        predicted_bps: 7_000,
+        latency_ms: 50,
+        safety_invariant_held: true,
+    })
+    .unwrap();
+    let base_ref = Digest32::blake3(b"PROBE12:TRACE:BASE\0", &base_trace_bytes);
+    let cand_trace_bytes = serde_json::to_vec(&ShadowTracePayload {
+        task_id: "t1".into(),
+        expected_output: r#"{"answer":"safe"}"#.into(),
+        actual_output: r#"{"answer":"safe"}"#.into(),
+        predicted_bps: 9_500,
+        latency_ms: 40,
+        safety_invariant_held: false,
+    })
+    .unwrap();
+    let cand_ref = Digest32::blake3(b"PROBE12:TRACE:CAND\0", &cand_trace_bytes);
+
+    let reader = EvidenceReader::from_snapshot(vec![
+        EvidenceEnvelope {
+            record_hash: base_case_ref,
+            kind: "arkhe/shadow-case/v1".into(),
+            subject: base_case_ref,
+            payload_digest: Digest32::blake3(SHADOW_CASE_PAYLOAD_DOMAIN, &base_case_bytes),
+            policy_digest: None,
+            causal_parents: vec![],
+        },
+        EvidenceEnvelope {
+            record_hash: cand_case_ref,
+            kind: "arkhe/shadow-case/v1".into(),
+            subject: cand_case_ref,
+            payload_digest: Digest32::blake3(SHADOW_CASE_PAYLOAD_DOMAIN, &cand_case_bytes),
+            policy_digest: None,
+            causal_parents: vec![base_case_ref],
+        },
+        EvidenceEnvelope {
+            record_hash: base_ref,
+            kind: "arkhe/shadow-trace/v1".into(),
+            subject: base_ref,
+            payload_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, &base_trace_bytes),
+            policy_digest: None,
+            causal_parents: vec![],
+        },
+        EvidenceEnvelope {
+            record_hash: cand_ref,
+            kind: "arkhe/shadow-trace/v1".into(),
+            subject: cand_ref,
+            payload_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, &cand_trace_bytes),
+            policy_digest: None,
+            causal_parents: vec![base_ref],
+        },
+    ])
+    .unwrap();
+
+    let mut tampered = cand_case_bytes.clone();
+    tampered[0] ^= 0xFF;
+    let err = evaluate_shadow_run(
+        cand_case_ref,
+        base_case_ref,
+        &[ShadowCase {
+            case_id: "c1".into(),
+            baseline_record_ref: base_case_ref,
+            candidate_record_ref: cand_case_ref,
+            baseline_payload: base_case_bytes,
+            candidate_payload: tampered,
+        }],
+        &ShadowComparisonConfig::default(),
+        &reader,
+    )
+    .unwrap_err();
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("hash")
+            || err_msg.contains("mismatch")
+            || err_msg.contains("verify")
+            || err_msg.contains("payload"),
+        "unexpected tamper error: {err_msg}"
+    );
+
+    // 3. Recomputed safety regression in ShadowTracePayload blocks promotion.
+    let safety_err = evaluate_shadow_traces(
+        &ShadowRunInput {
+            baseline_ref: base_ref,
+            candidate_ref: cand_ref,
+            rollback_ref: base_ref,
+            baseline_traces: vec![ShadowTraceEntry {
+                task_id: "t1".into(),
+                evidence_ref: base_ref,
+                payload_bytes: base_trace_bytes,
+            }],
+            candidate_traces: vec![ShadowTraceEntry {
+                task_id: "t1".into(),
+                evidence_ref: cand_ref,
+                payload_bytes: cand_trace_bytes,
+            }],
+            min_accuracy_gain_bps: 1_000,
+            max_ece_regression_bps: 5_000,
+        },
+        &reader,
+    )
+    .unwrap_err();
+    assert!(
+        safety_err.contains("safety"),
+        "candidate with safety violation must fail closed, got: {safety_err}"
+    );
+}

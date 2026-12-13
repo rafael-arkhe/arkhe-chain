@@ -4,11 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "arkhe_test"
+
 [dependencies]
 arkhe-core = { package = "arkhe-p2p-core", path = "../crates/common/arkhe-p2p-core" }
 arkhe-crypto.workspace = true
 arkhe-test-utils.workspace = true
-arkhe-omninode-client.workspace = true
+arkhe-omninode-client = { workspace = true, features = ["mock-fetcher"] }
 arkhe-hyperspace-sdk.workspace = true
 arkhe-petals-adapter.workspace = true
 arkhe-afir.workspace = true

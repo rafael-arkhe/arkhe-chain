@@ -216,6 +216,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-anchor-gateway"
+version = "0.1.0"
+dependencies = [
+ "arkhe-verify-core",
+ "async-trait",
+ "axum 0.8.9",
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "arkhe-ann-py"
+version = "0.1.0"
+dependencies = [
+ "arkhe-ann-spec",
+ "arkhe-p2p-core",
+ "pyo3",
+ "serde_json",
+]
+
+[[package]]
 name = "arkhe-ann-spec"
 version = "0.1.0"
 dependencies = [
@@ -366,15 +396,18 @@ dependencies = [
 name = "arkhe-chain"
 version = "0.1.0"
 dependencies = [
+ "arkhe-consensus-core",
  "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-l10n",
+ "arkhe-p2p-guard",
  "arkhe-verify-core",
  "arkhe-verify-primitives",
  "async-trait",
  "base64 0.22.1",
  "blake3",
+ "ed25519-dalek 2.2.0",
  "fips204",
  "futures",
  "hex",
@@ -408,6 +441,17 @@ name = "arkhe-cognition-sdk"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+]
+
+[[package]]
+name = "arkhe-consensus-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -549,6 +593,7 @@ dependencies = [
 name = "arkhe-hyperspace-sdk"
 version = "0.1.0"
 dependencies = [
+ "arkhe-consensus-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
  "chrono",
@@ -612,6 +657,7 @@ name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "ed25519-dalek 2.2.0",
  "serde",
  "serde_json",
 ]
@@ -674,6 +720,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-mobile-mmr"
+version = "0.1.0"
+dependencies = [
+ "arkhe-crypto",
+ "arkhe-mmr",
+ "arkhe-mobile-wer",
+ "arkhe-p2p-core",
+ "ed25519-dalek 2.2.0",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "arkhe-mobile-verify"
+version = "0.1.0"
+dependencies = [
+ "arkhe-afir",
+ "arkhe-crypto",
+ "arkhe-mobile-mmr",
+ "arkhe-mobile-wer",
+ "arkhe-p2p-core",
+ "arkhe-spice",
+ "getrandom 0.2.17",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "arkhe-mobile-wer"
+version = "0.1.0"
+dependencies = [
+ "arkhe-p2p-core",
+ "blake3",
+ "chrono",
+ "der 0.8.3",
+ "ecdsa",
+ "p256",
+ "serde",
+ "serde_json",
+ "spki 0.8.1",
+ "thiserror 2.0.21",
+ "x509-cert 0.3.1",
+]
+
+[[package]]
 name = "arkhe-native-lab"
 version = "0.1.0"
 dependencies = [
@@ -721,10 +816,14 @@ dependencies = [
 name = "arkhe-omninode-client"
 version = "0.1.0"
 dependencies = [
+ "arkhe-p2p",
  "arkhe-p2p-core",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -793,6 +892,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-p2p-guard"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libp2p",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "arkhe-p2p-test"
+version = "0.1.0"
+dependencies = [
+ "arkhe-afir",
+ "arkhe-ann-spec",
+ "arkhe-crypto",
+ "arkhe-hyperspace-sdk",
+ "arkhe-inference-router",
+ "arkhe-mobile-mmr",
+ "arkhe-mobile-verify",
+ "arkhe-mobile-wer",
+ "arkhe-omninode-client",
+ "arkhe-openclaw",
+ "arkhe-p2p-core",
+ "arkhe-petals-adapter",
+ "arkhe-spice",
+ "arkhe-test-utils",
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "k256",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "arkhe-perception"
 version = "0.1.0"
 dependencies = [
@@ -800,6 +940,16 @@ dependencies = [
  "llguidance",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-petals-adapter"
+version = "0.1.0"
+dependencies = [
+ "arkhe-p2p-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -843,9 +993,11 @@ dependencies = [
  "arkhe-governance",
  "arkhe-verify-core",
  "ed25519-dalek 2.2.0",
+ "hex",
  "llguidance",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "xgrammar",
 ]
 
@@ -889,6 +1041,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
@@ -943,6 +1096,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-p2p-core",
  "arkhe-tee",
+ "async-trait",
  "blake3",
  "dcap-qvl",
  "halo2-axiom",
@@ -1016,6 +1170,46 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
+name = "arkhe-test-utils"
+version = "0.1.0"
+dependencies = [
+ "arkhe-crypto",
+ "arkhe-mobile-wer",
+ "arkhe-p2p-core",
+ "ed25519-dalek 2.2.0",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "arkhe-tests"
+version = "0.1.0"
+dependencies = [
+ "arkhe-afir",
+ "arkhe-ann-spec",
+ "arkhe-crypto",
+ "arkhe-hyperspace-sdk",
+ "arkhe-inference-router",
+ "arkhe-mobile-mmr",
+ "arkhe-mobile-verify",
+ "arkhe-mobile-wer",
+ "arkhe-omninode-client",
+ "arkhe-openclaw",
+ "arkhe-p2p-core",
+ "arkhe-petals-adapter",
+ "arkhe-spice",
+ "arkhe-test-utils",
+ "dcap-qvl",
+ "omninode-service",
+ "parity-scale-codec",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -4472,10 +4666,10 @@ name = "hyperspace-node-service"
 version = "0.1.0"
 dependencies = [
  "arkhe-afir",
- "arkhe-ann-spec",
  "arkhe-crypto",
  "arkhe-health",
  "arkhe-hyperspace-sdk",
+ "arkhe-openclaw",
  "arkhe-p2p-core",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -4724,6 +4918,15 @@ dependencies = [
  "portable-atomic",
  "unicode-width",
  "web-time",
+]
+
+[[package]]
+name = "indoc"
+version = "2.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a37b2691796cffeb8a8cd305ac66e65841559f147f4e63231d0eafa4db5384d1"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]
@@ -6837,7 +7040,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit",
+ "toml_edit 0.25.21+spec-1.1.0",
 ]
 
 [[package]]
@@ -6941,6 +7144,69 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52c2c1bf36ddb1a1c396b3601a3cec27c2462e45f07c386894ec3ccf5332bd16"
 dependencies = [
  "prost 0.13.5",
+]
+
+[[package]]
+name = "pyo3"
+version = "0.23.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7778bffd85cf38175ac1f545509665d0b9b92a198ca7941f131f85f7a4f9a872"
+dependencies = [
+ "cfg-if",
+ "indoc",
+ "libc",
+ "memoffset",
+ "once_cell",
+ "portable-atomic",
+ "pyo3-build-config",
+ "pyo3-ffi",
+ "pyo3-macros",
+ "unindent",
+]
+
+[[package]]
+name = "pyo3-build-config"
+version = "0.23.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94f6cbe86ef3bf18998d9df6e0f3fc1050a8c5efa409bf712e661a4366e010fb"
+dependencies = [
+ "once_cell",
+ "target-lexicon",
+]
+
+[[package]]
+name = "pyo3-ffi"
+version = "0.23.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9f1b4c431c0bb1c8fb0a338709859eed0d030ff6daa34368d3b152a63dfdd8d"
+dependencies = [
+ "libc",
+ "pyo3-build-config",
+]
+
+[[package]]
+name = "pyo3-macros"
+version = "0.23.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbc2201328f63c4710f68abdf653c89d8dbc2858b88c5d88b0ff38a75288a9da"
+dependencies = [
+ "proc-macro2",
+ "pyo3-macros-backend",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "pyo3-macros-backend"
+version = "0.23.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fca6726ad0f3da9c9de093d6f116a93c1a38e417ed73bf138472cf4064f72028"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "pyo3-build-config",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -7956,6 +8222,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_spanned"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "serde_urlencoded"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8785,6 +9060,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "target-lexicon"
+version = "0.12.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9068,6 +9349,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
+dependencies = [
+ "serde",
+ "serde_spanned",
+ "toml_datetime 0.6.11",
+ "toml_edit 0.22.27",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9078,14 +9380,28 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
+version = "0.22.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
+dependencies = [
+ "indexmap 2.15.0",
+ "serde",
+ "serde_spanned",
+ "toml_datetime 0.6.11",
+ "toml_write",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_edit"
 version = "0.25.21+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
  "indexmap 2.15.0",
- "toml_datetime",
+ "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
- "winnow",
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -9094,8 +9410,14 @@ version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
- "winnow",
+ "winnow 1.0.5",
 ]
+
+[[package]]
+name = "toml_write"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "tonic"
@@ -9481,6 +9803,12 @@ name = "unicode_categories"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
+
+[[package]]
+name = "unindent"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7264e107f553ccae879d21fbea1d6724ac785e8c3bfc762137959b5802826ef3"
 
 [[package]]
 name = "universal-hash"
@@ -10353,6 +10681,15 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 
 [[package]]
 name = "winnow"
+version = "0.7.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
@@ -10427,6 +10764,7 @@ dependencies = [
  "const-oid 0.10.3",
  "der 0.8.3",
  "spki 0.8.1",
+ "tls_codec",
 ]
 
 [[package]]

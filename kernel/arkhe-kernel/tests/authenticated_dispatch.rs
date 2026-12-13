@@ -1,4 +1,7 @@
 #![cfg(feature = "sqlite-broker")]
+
+#[path = "support/agi_test_gate.rs"]
+mod agi_test_gate;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::*,
@@ -247,7 +250,8 @@ fn broker(
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
         SqliteDispatchJournal::open(path).unwrap(),
         Effect {
             calls,
@@ -255,6 +259,7 @@ fn broker(
             panic: false,
         },
     )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics())
 }
 async fn execute(
     b: &mut CapabilityBroker<AuthenticatedResolver<Allow>, SqliteDispatchJournal, Effect>,
@@ -357,14 +362,16 @@ fn panic_after_external_effect_cannot_redispatch() {
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
         SqliteDispatchJournal::open(&path).unwrap(),
         Effect {
             calls: calls.clone(),
             fail: false,
             panic: true,
         },
-    );
+    )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -523,10 +530,12 @@ fn process_crash_child() {
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
         SqliteDispatchJournal::open(&path).unwrap(),
         Abort(marker),
-    );
+    )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
     let e = AuthenticatedEvidence {
         source: &f.store,
         worker: f.worker.digest(),
