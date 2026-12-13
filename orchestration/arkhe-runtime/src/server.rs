@@ -3,7 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    federation::{FederationCoordinator, FederationError},
+    federation::FederationCoordinator,
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
@@ -129,6 +129,7 @@ fn current_unix_secs(locale: Locale) -> Result<i64, ApiError> {
     })
 }
 
+#[cfg(test)]
 async fn healthz() -> (StatusCode, Json<Value>) {
     (
         StatusCode::OK,
@@ -139,10 +140,7 @@ async fn healthz() -> (StatusCode, Json<Value>) {
     )
 }
 
-async fn readyz(State(s): State<Arc<LiveState>>) -> (StatusCode, Json<Value>) {
-    evaluate_readiness(s.store.health(), READINESS_PROBE_TIMEOUT).await
-}
-
+#[cfg(test)]
 async fn evaluate_readiness<F>(fut: F, timeout: Duration) -> (StatusCode, Json<Value>)
 where
     F: std::future::Future<Output = Result<(), String>>,
@@ -847,12 +845,19 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         },
     }));
     let health_store = state.store.clone();
-    let health_registry = Arc::new(arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
-        arkhe_health::AsyncHealthCheck::new("evidence_store", move || {
-            let store = Arc::clone(&health_store);
-            async move { arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok()) }
-        }),
-    ));
+    let health_registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-runtime")
+            .with_timeout(READINESS_PROBE_TIMEOUT)
+            .with_check(arkhe_health::AsyncHealthCheck::new(
+                "evidence_store",
+                move || {
+                    let store = Arc::clone(&health_store);
+                    async move {
+                        arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok())
+                    }
+                },
+            )),
+    );
     let router = http_routes::versioned_routes_raw(
         get(health),
         post(commit),
@@ -860,8 +865,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         get(object),
         get(retention),
     )
-    .route("/healthz", get(healthz))
-    .route("/readyz", get(readyz))
     .route("/v1/federated/work", post(federated_work))
     .with_state(state)
     .merge(arkhe_health::axum::router(health_registry))
@@ -972,5 +975,107 @@ mod probe_tests {
         let body: Value =
             serde_json::from_slice(&to_bytes(timed_out.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ready"], false);
+    }
+
+    #[tokio::test]
+    async fn build_router_mounts_unauthenticated_healthz_and_readyz_without_collision() {
+        use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload, TrustStore};
+        use arkhe_kernel::active_policy::ACTIVE_POLICY_SCHEMA;
+        use ed25519_dalek::SigningKey;
+
+        let store = Arc::new(
+            PgWormGraph::connect_lazy_unverified(
+                "postgres://127.0.0.1:1/arkhe_test",
+                "test-tenant",
+            )
+            .expect("lazy PgWormGraph"),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let policy_signer = SigningKey::from_bytes(&[42u8; 32]);
+        let mut trust_store = TrustStore::new();
+        trust_store
+            .insert_signing("test-policy-key", &policy_signer)
+            .unwrap();
+        let bundle = sign_policy_bundle(
+            PolicyPayload {
+                policy_id: "exec-adapter-dev-v1".into(),
+                statements: json!({
+                    "schema": ACTIVE_POLICY_SCHEMA,
+                    "allowed_intents": ["Publish"],
+                    "review_required_intents": [],
+                    "allowed_worker_modules": ["analyzer-v1"],
+                    "allowed_worker_operations": ["Analyze"],
+                    "human_review_modules": ["human-review-v1"],
+                    "automatic_review_approved": false
+                }),
+            },
+            1,
+            1,
+            "arkhe-governance",
+            "test-policy-key",
+            now - 60,
+            now + 3600,
+            &policy_signer,
+        );
+        let (resolver, policy) =
+            RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, 1, None, now)
+                .expect("valid signed policy bundle");
+        let state = Arc::new(LiveState {
+            runtime: Runtime {
+                gate: arkhe_kernel::ContainmentGate::new(resolver),
+            },
+            store,
+            policy,
+            token: "0123456789abcdef0123456789abcdef".into(),
+            actor: "local-operator".into(),
+            retention: RetentionPolicy::default(),
+            dispatch: None,
+            cognition_bridge: None,
+            formal_verifier: None,
+            telemetry_verifying_key: None,
+            latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+            federation: None,
+        });
+
+        let app = build_router(state);
+
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let health_body: Value =
+            serde_json::from_slice(&to_bytes(health_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(health_body["service"], "arkhe-runtime");
+        assert_eq!(health_body["status"], "ok");
+        assert_eq!(health_body["alive"], true);
+
+        let ready_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            ready_resp.status(),
+            StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE
+        ));
+        let ready_body: Value =
+            serde_json::from_slice(&to_bytes(ready_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(ready_body["service"], "arkhe-runtime");
+        assert!(ready_body["components"]["evidence_store"].is_string());
     }
 }

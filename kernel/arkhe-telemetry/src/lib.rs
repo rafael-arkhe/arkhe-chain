@@ -63,6 +63,11 @@ impl TelemetryGuard {
     }
 }
 
+/// Encerra o provedor OTLP drenando spans pendentes com timeout limitado.
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
 struct JsonFieldVisitor {
     fields: Map<String, Value>,
 }
@@ -454,7 +459,7 @@ mod http_axum {
         ))
     }
 
-    async fn http_span(request: Request, next: Next) -> Response {
+    pub async fn http_span(request: Request, next: Next) -> Response {
         let route = request
             .extensions()
             .get::<MatchedPath>()
@@ -516,3 +521,11 @@ mod http_axum {
 
 #[cfg(feature = "axum")]
 pub use http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+
+/// Camada HTTP Axum compatível com consumidores da feature `http`.
+#[cfg(feature = "axum")]
+pub mod http {
+    pub use crate::http_axum::{
+        http_span, instrument, instrument_layers, metrics_handle, render_metrics,
+    };
+}

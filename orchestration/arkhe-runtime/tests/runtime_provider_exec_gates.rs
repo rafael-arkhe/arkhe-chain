@@ -3,41 +3,41 @@
 //! AP2 route mounting in `arkhe-runtime`.
 
 use arkhe_core::{
-    Digest32,
     evidence::{EvidenceEnvelope, EvidenceReader},
     formal_proof::Ap2Flow,
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
+    Digest32,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
-    AuthorizationDecision, ContainmentGate,
     broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
     kill_switch_model::EStopState,
+    AuthorizationDecision, ContainmentGate,
 };
 use arkhe_runtime::{
-    Runtime,
     ap2_role_connector::{
-        Ap2AttestRequest, Ap2NonceStore, Ap2RoleVerifier, Ap2RoleVerifierConfig,
         build_required_ap2_role_router, build_signed_sd_jwt, make_sd_disclosure, sign_eddsa_jws,
+        Ap2AttestRequest, Ap2NonceStore, Ap2RoleVerifier, Ap2RoleVerifierConfig,
     },
     exec_dispatch::{
         ExecAdapterCapabilityExecutor, HttpExternalProviderClient, HttpExternalProviderConfig,
         HttpProviderEndpointConfig,
     },
     policy::{load_strict_signing_key_file, parse_capability_gate_json},
+    Runtime,
 };
 use arkhe_verify_core::hash::sha256;
 use arkhe_wormgraph::WormGraph;
 use async_trait::async_trait;
 use axum::{
-    Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode},
     routing::post,
+    Json, Router,
 };
 use ed25519_dalek::SigningKey;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -282,8 +282,8 @@ async fn mock_provider_handler(
 }
 
 #[tokio::test]
-async fn exec_adapter_dispatches_provider_with_operation_id_idempotency_and_marks_failures_uncertain()
- {
+async fn exec_adapter_dispatches_provider_with_operation_id_idempotency_and_marks_failures_uncertain(
+) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mode = Arc::new(Mutex::new(MockProviderMode::Accept));
     let token = "host-provider-secret-token-123456";

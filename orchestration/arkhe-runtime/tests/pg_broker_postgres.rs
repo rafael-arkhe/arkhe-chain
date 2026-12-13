@@ -44,7 +44,9 @@ async fn host_payment_executor_isolates_provider_credentials() {
         HostPaymentChannelConfig { channels }
     };
 
-    assert!(HostPaymentExecutor::new(mk_cfg("", "secret-api-key-0123456789"), signer.clone()).is_err());
+    assert!(
+        HostPaymentExecutor::new(mk_cfg("", "secret-api-key-0123456789"), signer.clone()).is_err()
+    );
     assert!(HostPaymentExecutor::new(
         mk_cfg("https://rail.example.com/pay", "too-short"),
         signer.clone()

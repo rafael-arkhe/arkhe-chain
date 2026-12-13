@@ -64,6 +64,26 @@ impl PgWormGraph {
         Self::connect_with_stream(url, tenant, DEFAULT_STREAM_ID).await
     }
 
+    /// Constrói um `PgWormGraph` com pool preguiçoso sem conectar ao banco.
+    /// Destinado apenas a testes unitários offline de roteamento HTTP.
+    #[doc(hidden)]
+    pub fn connect_lazy_unverified(url: &str, tenant: &str) -> Result<Self, String> {
+        if tenant.trim().is_empty() {
+            return Err("tenant is required".into());
+        }
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy(url)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            pool,
+            tenant: tenant.into(),
+            stream_id: DEFAULT_STREAM_ID.into(),
+            writer_epoch: None,
+        })
+    }
+
     pub async fn connect_with_stream(
         url: &str,
         tenant: &str,
