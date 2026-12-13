@@ -161,6 +161,7 @@ pub fn verify_request(
             "verify_trust_list": true
         }
     });
+    #[allow(deprecated)]
     c2pa::settings::load_settings_from_str(&settings.to_string(), "json")
         .map_err(|e| format!("failed to configure offline c2pa trust settings: {e}"))?;
 

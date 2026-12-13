@@ -1,0 +1,29 @@
+[package]
+name = "arkhe-attestation-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Serviço verificador isolado fora do processo para atestação constitucional e AGI com assinatura Ed25519, razão durável de estado formal e diário de replay INV-ARKHE-07."
+
+[dependencies]
+arkhe-agi-lean-bridge = { path = "../../kernel/arkhe-agi-lean-bridge" }
+arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
+arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand.workspace = true
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+arkhe-gate = { path = "../../kernel/arkhe-gate" }
+async-trait.workspace = true
+tempfile.workspace = true

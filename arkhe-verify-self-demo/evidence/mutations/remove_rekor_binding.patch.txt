@@ -1,2 +1,0 @@
-- crate::verify_impl::verify_hashedrekord_entries(bundle, &artifact)?;
-+ // MUTATION ONLY: hashedrekord validator group disabled.
