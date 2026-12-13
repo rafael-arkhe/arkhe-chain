@@ -110,11 +110,11 @@ import { PipelineService } from '../services/pipeline.service';
           </div>
           <div class="mt-3 pt-3 border-t border-slate-800/60 grid grid-cols-2 gap-2 text-[11px] text-slate-400 font-mono">
             <div>
-              <span class="text-slate-500 block">ISRC:</span>
+              <span class="text-slate-400 block">ISRC:</span>
               <span class="text-slate-300 truncate block">{{ targetA().recording.isrcs[0] || 'N/A' }}</span>
             </div>
             <div>
-              <span class="text-slate-500 block">MBID:</span>
+              <span class="text-slate-400 block">MBID:</span>
               <span class="text-slate-300 truncate block" [title]="targetA().recording.mbid">{{ targetA().recording.mbid.slice(0, 13) }}...</span>
             </div>
           </div>
@@ -138,11 +138,11 @@ import { PipelineService } from '../services/pipeline.service';
           </div>
           <div class="mt-3 pt-3 border-t border-slate-800/60 grid grid-cols-2 gap-2 text-[11px] text-slate-400 font-mono">
             <div>
-              <span class="text-slate-500 block">ISRC:</span>
+              <span class="text-slate-400 block">ISRC:</span>
               <span class="text-slate-300 truncate block">{{ targetB().recording.isrcs[0] || 'N/A' }}</span>
             </div>
             <div>
-              <span class="text-slate-500 block">MBID:</span>
+              <span class="text-slate-400 block">MBID:</span>
               <span class="text-slate-300 truncate block" [title]="targetB().recording.mbid">{{ targetB().recording.mbid.slice(0, 13) }}...</span>
             </div>
           </div>
