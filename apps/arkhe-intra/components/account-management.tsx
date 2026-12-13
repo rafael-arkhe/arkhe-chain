@@ -267,6 +267,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                           <button
                             type="button"
                             className="directory-action-btn primary"
+                            aria-haspopup="dialog"
                             onClick={event =>
                               selectAccountAction(
                                 account,
@@ -284,6 +285,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                           <button
                             type="button"
                             className="directory-action-btn danger"
+                            aria-haspopup="dialog"
                             onClick={event =>
                               selectAccountAction(account, 'revoke', null, event.currentTarget)
                             }
@@ -293,6 +295,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                           <button
                             type="button"
                             className="directory-action-btn secondary"
+                            aria-haspopup="dialog"
                             onClick={event => handleGuidedRoleChange(account, event.currentTarget)}
                           >
                             Trocar papel (revogar e reconvidar)

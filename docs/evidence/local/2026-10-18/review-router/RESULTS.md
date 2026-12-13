@@ -1,10 +1,10 @@
-# Execution results
+# Resultados de execução
 
-Local execution only; no remote CI, protocol freeze or production attestation
+Execução local apenas; sem CI remoto, congelamento de protocolo ou atestação de produção
 
-Latest attempt per gate; earlier failures remain in results.json.
+Última tentativa por portão; falhas anteriores permanecem em `results.json`.
 
-| Gate | Result | Exit | Log |
+| Portão | Resultado | Saída | Log |
 |---|---|---|---|
 | review-router-workspace | PASS | 0 | [01-review-router-workspace.log](01-review-router-workspace.log) |
 | seed-origin-corrected | PASS | 0 | [02-seed-origin-corrected.log](02-seed-origin-corrected.log) |

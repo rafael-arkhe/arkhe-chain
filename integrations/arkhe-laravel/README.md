@@ -1,6 +1,6 @@
 # Arkhe — relatórios de execução do scheduler Laravel
 
-Faz com que um `schedule:run` que deixou de correr fique registado como evidência,
+Faz com que um `schedule:run` que deixou de correr fique registrado como evidência,
 em vez de passar despercebido. Tem três partes:
 
 1. **Este pacote (Laravel).** Quando uma tarefa nomeada termina com código 0, envia
@@ -10,11 +10,11 @@ em vez de passar despercebido. Tem três partes:
    `ExecutionExpectation` com os WERs admitidos. Para cada janela vazia grava um
    envelope `AbsenceRecord` no WormGraph.
 3. **`arkhe-verify verify-absence`.** Confirma offline que um `record_hash` gravado
-   é o registo de ausência daquela expectativa e daquela janela.
+   é o registro de ausência daquela expectativa e daquela janela.
 
 Uma tarefa que falha, é ignorada pelo scheduler ou nunca chega a arrancar não envia
 nada. O mesmo acontece se o cron do `schedule:run` morrer ou se o runtime estiver
-inacessível. Em todos estes casos, a janela acaba registada como ausência.
+inacessível. Em todos estes casos, a janela acaba registrada como ausência.
 
 > **Estado:** o PHP deste pacote não foi executado nem testado (não havia PHP na
 > máquina onde foi escrito). A parte em Rust tem testes.
@@ -49,7 +49,7 @@ expectativa e só pode ter letras, dígitos e `._@+-/:` (máximo de 128 bytes).
 
 ## Expectativa e auditoria
 
-Define a cadência num ficheiro como [`examples/billing-cron.expectation.json`](examples/billing-cron.expectation.json):
+Define a cadência num arquivo como [`examples/billing-cron.expectation.json`](examples/billing-cron.expectation.json):
 
 | Campo | Significado |
 | :--- | :--- |
@@ -68,7 +68,7 @@ DATABASE_URL=... ARKHE_TENANT_ID=... arkhe-runtime audit-expectation billing-cro
 
 O resultado traz `next_window` e o `record_hash` de cada ausência. Guarda o
 `next_window` para a passagem seguinte. Repetir janelas já auditadas não estraga
-nada: produz os mesmos registos, e o WormGraph aceita-os sem os duplicar.
+nada: produz os mesmos registros, e o WormGraph aceita-os sem os duplicar.
 
 Verificação offline de uma ausência:
 
@@ -86,8 +86,8 @@ arkhe-verify verify-absence billing-cron.expectation.json 7 <record_hash> --now 
 - Quando há ambiguidade (uma execução atrasada da janela k e nenhuma outra em k+1),
   cada execução conta para uma janela no máximo. A ausência pode então ser
   atribuída à janela seguinte. O número total de ausências fica sempre certo.
-- O `verify-absence` confirma que o registo corresponde à expectativa e à janela.
-  Não volta a provar que a janela esteve vazia: isso depende do registo de admissões
+- O `verify-absence` confirma que o registro corresponde à expectativa e à janela.
+  Não volta a provar que a janela esteve vazia: isso depende do registro de admissões
   que o auditor leu.
 - Quem vigia o auditor? Declara também uma expectativa para ele e audita-a a
   partir de outro host.

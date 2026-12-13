@@ -271,7 +271,6 @@ export default function EquipePage() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showBatchForm, selectedMemberId]);
-
   const memberParams = new URLSearchParams({
     page: String(memberPage),
     pageSize: '20',
@@ -533,12 +532,12 @@ export default function EquipePage() {
                   </div>
                   <button
                     type="button"
-                    className="equipe-icon-btn"
+                    className="equipe-icon-btn equipe-batch-remove-btn"
                     aria-label={`Remover linha ${idx + 1}`}
                     disabled={busy || batchRows.length <= 1}
                     onClick={() => setBatchRows(rows => rows.filter((_, i) => i !== idx))}
                   >
-                    <Trash2 size={16} />
+                    <Trash2 size={16} aria-hidden="true" />
                   </button>
                 </div>
               ))}
@@ -754,14 +753,13 @@ export default function EquipePage() {
                         const isSelected = selectedMember?.id === member.id;
                         const fpCopyKey = `fp-${member.id}`;
                         return (
-                          <tr
-                            key={member.id}
-                            className={isSelected ? 'selected' : undefined}
-                          >
+                          <tr key={member.id} className={isSelected ? 'selected' : undefined}>
                             <td>
                               <button
                                 type="button"
                                 className="equipe-member-trigger"
+                                aria-haspopup="dialog"
+                                aria-expanded={isSelected}
                                 onClick={event => openMemberDialog(member, event.currentTarget)}
                               >
                                 <span className="equipe-member-name">{member.name}</span>
@@ -1278,7 +1276,8 @@ export default function EquipePage() {
                                   type="button"
                                   className="equipe-action-btn"
                                   disabled={busy}
-                                  onClick={() =>
+                                  onClick={event => {
+                                    batchTriggerRef.current = event.currentTarget;
                                     void runOperation(async () => {
                                       const res = await api<BatchInviteResponse>(
                                         'team/invitations/batch',
@@ -1288,8 +1287,8 @@ export default function EquipePage() {
                                       setBatchErrors(res.errors || []);
                                       setShowBatchForm(true);
                                       setSuccess(`Novo convite emitido para ${inv.email}.`);
-                                    })
-                                  }
+                                    });
+                                  }}
                                 >
                                   <RefreshCw size={12} style={{ marginRight: 4 }} />
                                   Reemitir

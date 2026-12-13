@@ -40,5 +40,10 @@ describe('CalibrationTabComponent', () => {
     failuresInput.value = '3';
     failuresInput.dispatchEvent(new Event('input'));
     expect(failuresSpy).toHaveBeenCalledWith('3');
+
+    expect(trialsInput.className).toContain('border-slate-500');
+    expect(failuresInput.className).toContain('border-slate-500');
+    const statusBox = el.querySelector('[role="status"][aria-live="polite"]');
+    expect(statusBox?.textContent).toContain('4.650%');
   });
 });
