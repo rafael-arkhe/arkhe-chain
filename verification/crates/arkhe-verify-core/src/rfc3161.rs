@@ -969,7 +969,7 @@ fn verify_tsa_leaf_eku(leaf: &Certificate) -> Result<(), String> {
             let eku = ExtendedKeyUsage::from_der(ext.extn_value.as_bytes()).map_err(|_| {
                 "malformed ExtendedKeyUsage extension on TSA leaf certificate".to_string()
             })?;
-            if eku.0.iter().any(|oid| *oid == OID_KP_TIMESTAMPING) {
+            if eku.0.contains(&OID_KP_TIMESTAMPING) {
                 return Ok(());
             }
             return Err(

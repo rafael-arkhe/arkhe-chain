@@ -140,22 +140,23 @@ fn touch_heartbeat(path: Option<&std::path::Path>) {
 
 #[tokio::main]
 async fn main() {
-    let telemetry = arkhe_broker_daemon::telemetry::init()
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("arkhe-broker-daemon telemetry init warning: {e}");
-            None
-        });
-    let res = run().await;
-    if let Some(guard) = telemetry {
-        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
-    }
-    if let Err(err) = res {
+    let telemetry =
+        match arkhe_telemetry::init("arkhe-broker-daemon", "info,arkhe_broker_daemon=info").await {
+            Ok(provider) => provider,
+            Err(err) => {
+                std::process::exit(if err.is_empty() { 1 } else { 1 });
+            }
+        };
+    let result = run().await;
+    if let Err(err) = &result {
         tracing::error!(
             service = "arkhe-broker-daemon",
             error = %err,
             "arkhe-broker-daemon exited with error"
         );
+    }
+    arkhe_telemetry::shutdown(telemetry).await;
+    if result.is_err() {
         std::process::exit(1);
     }
 }
@@ -251,6 +252,19 @@ async fn run() -> Result<(), String> {
         InitialKillSwitchMode::Halted,
     )?);
     let driver = Arc::new(OsPreemptionDriver);
+    let dispatch_lease = arkhe_health::heartbeat::HeartbeatLease::new(Duration::from_secs(30));
+    let ks_health = kill_switch.clone();
+    let health_registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-broker-daemon")
+            .with_check(arkhe_health::SyncHealthCheck::new(
+                "kill_switch",
+                move || ks_health.state().is_ok(),
+            ))
+            .with_check(arkhe_health::heartbeat::HeartbeatCheck::new(
+                "dispatch_loop",
+                Arc::clone(&dispatch_lease),
+            )),
+    );
 
     let drain_timeout = std::env::var("ARKHE_BROKER_SHUTDOWN_TIMEOUT_MS")
         .ok()
@@ -263,11 +277,12 @@ async fn run() -> Result<(), String> {
     let shutdown_token = supervisor.shutdown_token();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let ks_task = serve_unix_socket_with_shutdown(
+    let ks_task = serve_unix_socket_with_health_and_shutdown(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
         driver.clone(),
+        health_registry,
         shutdown_token.clone(),
     )
     .await?;
@@ -289,14 +304,12 @@ async fn run() -> Result<(), String> {
         kms_key_id = receipt_signer.key_id().unwrap_or("unknown"),
         provider_adapters = provider_registry.len(),
         recovered_uncertain = recovered.len(),
-        providers = provider_adapter.provider_count(),
-        qualification_digest = %hex::encode(qualification_digest),
         "broker daemon started"
     );
 
-    reconciler.clone().spawn_supervised(
-        &mut supervisor,
+    let reconcile_task = reconciler.clone().spawn_loop(
         Duration::from_millis(config.reconcile_interval_ms),
+        shutdown_rx,
     );
 
     // 6. Run broker dispatch loop bound to ProviderAdapterRegistry & KMS signer.
@@ -321,7 +334,7 @@ async fn run() -> Result<(), String> {
         let _ = shutdown_tx.send(true);
         supervisor.trigger_shutdown();
         arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
-        return result.map(|_| ());
+        return Ok(());
     }
 
     let heartbeat_file = args.heartbeat_file.or_else(|| {
@@ -333,12 +346,12 @@ async fn run() -> Result<(), String> {
     });
 
     touch_heartbeat(heartbeat_file.as_deref());
-    let shutdown = arkhe_broker_daemon::shutdown_signal();
+    let shutdown = arkhe_telemetry::shutdown_signal();
     tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
-            _ = &mut shutdown => {
+            _ = arkhe_telemetry::shutdown_signal() => {
                 let _ = shutdown_tx.send(true);
                 supervisor.trigger_shutdown();
                 break;
@@ -346,10 +359,12 @@ async fn run() -> Result<(), String> {
             res = daemon.process_one(unix_now()) => {
                 match res {
                     Ok(ProcessOutcome::Idle) => {
+                        dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Ok(outcome) => {
+                        dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
                         tracing::info!(
                             event = "job_processed",
@@ -358,8 +373,8 @@ async fn run() -> Result<(), String> {
                         );
                     }
                     Err(err) => {
+                        dispatch_lease.mark_unhealthy();
                         tracing::error!(
-                            service = "arkhe-broker-daemon",
                             error = %err,
                             "arkhe-broker-daemon dispatch error"
                         );
@@ -379,5 +394,7 @@ async fn run() -> Result<(), String> {
             "arkhe-broker-daemon drain finished with warnings"
         );
     }
+
+    arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
     Ok(())
 }

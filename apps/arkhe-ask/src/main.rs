@@ -7,16 +7,10 @@
 //!   available; otherwise falls back to the in-memory corpus (logged).
 //! - Identity defaults to Keycloak JWT; dev-header mode requires explicit opt-in.
 
-use arkhe_ask::custody::{
-    run_batch_sealer_worker, BatchSealer, BatchSealerConfig, HttpOtsCalendarClient,
-    OtsCalendarClient,
-};
-use arkhe_ask::events::{run_outbox_worker, AskCustodyConfig, PgKafkaOutboxDriver, PgProofJournal};
 use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::pgvector::PgVectorStore;
 use arkhe_ask::providers::{EchoProvider, InMemoryStore};
-use arkhe_supervisor::{BackoffPolicy, WorkerSupervisor};
 use std::{sync::Arc, time::Duration};
 
 fn dev_corpus() -> Vec<StoredChunk> {
@@ -30,16 +24,12 @@ fn dev_corpus() -> Vec<StoredChunk> {
 fn select_llm() -> (Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>) {
     match AzureOpenAiProvider::from_env() {
         Ok(provider) => {
-            tracing::info!(
-                service = "arkhe-ask",
-                llm = "azure-openai",
-                "selected LLM provider"
-            );
+            tracing::info!(provider = "azure-openai", "configured LLM provider");
             let embedder: Arc<dyn Embedder> = Arc::new(provider.clone());
             (Box::new(provider), Some(embedder))
         }
         Err(reason) => {
-            tracing::warn!(service = "arkhe-ask", llm = "grounded-echo", %reason, "falling back to grounded echo provider");
+            tracing::warn!(provider = "grounded-echo", %reason, "falling back to grounded echo provider");
             (Box::new(EchoProvider), None)
         }
     }
@@ -84,20 +74,15 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
             )
             .expect("valid invariant snapshot");
             tracing::info!(
-                service = "arkhe-ask",
                 store = "hybrid-invariants",
-                "selected hybrid-invariants store (BM25 + pgvector + RRF + overlap; immutable local snapshot)"
+                "configured BM25 + pgvector + RRF + overlap retriever"
             );
             return Box::new(store);
         }
         mode => panic!("unknown ARKHE_RETRIEVER: {mode}"),
     }
     if database_url.is_empty() {
-        tracing::info!(
-            service = "arkhe-ask",
-            store = "in-memory",
-            "selected in-memory dev corpus"
-        );
+        tracing::info!(store = "in-memory", "configured dev corpus store");
         return Box::new(InMemoryStore {
             chunks: dev_corpus(),
         });
@@ -106,7 +91,6 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
         // No embedder means no way to index or search vectors: fail loudly
         // into the dev store rather than silently mis-answering.
         tracing::warn!(
-            service = "arkhe-ask",
             store = "in-memory",
             "DATABASE_URL is set but no AZURE_OPENAI_* embedder; falling back to in-memory (pgvector needs embeddings)"
         );
@@ -114,11 +98,7 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
             chunks: dev_corpus(),
         });
     };
-    tracing::info!(
-        service = "arkhe-ask",
-        store = "pgvector",
-        "selected pgvector store"
-    );
+    tracing::info!(store = "pgvector", "configured pgvector store");
     Box::new(PgVectorStore::lazy(database_url, embedder))
 }
 
@@ -139,16 +119,11 @@ async fn main() {
             let auth = arkhe_ask::auth::KeycloakAuth::from_env()
                 .await
                 .unwrap_or_else(|e| panic!("Keycloak authentication configuration: {e}"));
-            tracing::info!(
-                service = "arkhe-ask",
-                auth = "keycloak-jwt",
-                "configured authentication"
-            );
+            tracing::info!(auth = "keycloak-jwt", "configured authentication mode");
             Some(auth)
         }
         "dev-header" => {
             tracing::warn!(
-                service = "arkhe-ask",
                 auth = "dev-header",
                 "explicit development X-Tenant-Id mode enabled"
             );
@@ -214,12 +189,6 @@ async fn main() {
                     .with_readiness_flag(Arc::clone(&flag)),
             );
             outbox_worker = Some(spawn_outbox_worker(backend, worker_config, shutdown_rx));
-            let heartbeat_file = std::env::var("ARKHE_HEARTBEAT_FILE")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from);
-            touch_heartbeat(heartbeat_file.as_deref());
             tracing::info!(
                 service = "arkhe-ask",
                 proof_journal = "postgres-outbox-kafka",
@@ -263,21 +232,22 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .unwrap_or_else(|e| panic!("cannot bind {listen}: {e}"));
-    tracing::info!(service = "arkhe-ask", %listen, "arkhe-ask listening");
+    tracing::info!(%listen, "arkhe-ask listening");
     axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
-    let report = supervisor.drain().await;
-    if !report.is_clean() {
-        tracing::warn!(
-            service = "arkhe-ask",
-            panicked = ?report.panicked,
-            timed_out = ?report.timed_out,
-            "supervised workers did not drain cleanly"
-        );
+    let _ = shutdown_tx.send(true);
+    if let Some(worker) = outbox_worker {
+        if tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                service = "arkhe-ask",
+                "proof outbox worker timed out while draining"
+            );
+        }
     }
-    if let Some(guard) = telemetry {
-        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
-    }
+    telemetry.shutdown().await;
 }

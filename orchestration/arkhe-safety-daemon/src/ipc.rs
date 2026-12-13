@@ -212,6 +212,43 @@ impl SafetyPlaneEngine {
         self.inner.lock().unwrap().last_active_stop.clone()
     }
 
+    /// Avalia a prontidão do plano de segurança e do watchdog monotônico sem I/O de disco ou rede.
+    pub fn health_report(&self) -> arkhe_health::ipc::HealthIpcResponse {
+        let mut components = std::collections::BTreeMap::new();
+        match self.inner.lock() {
+            Ok(inner) => {
+                let watchdog_ok = inner.watchdog_level == WatchdogLevel::Healthy
+                    && inner.safety_state == EStopState::Nominal;
+                components.insert(
+                    "safety_plane".to_string(),
+                    arkhe_health::ComponentStatus::Ready,
+                );
+                components.insert(
+                    "watchdog".to_string(),
+                    arkhe_health::ComponentStatus::from_ready(watchdog_ok),
+                );
+            }
+            Err(_) => {
+                components.insert(
+                    "safety_plane".to_string(),
+                    arkhe_health::ComponentStatus::Unavailable,
+                );
+                components.insert(
+                    "watchdog".to_string(),
+                    arkhe_health::ComponentStatus::Unavailable,
+                );
+            }
+        }
+        let ready = components.values().all(|s| s.is_ready());
+        arkhe_health::ipc::HealthIpcResponse {
+            service: "arkhe-safety-daemon".to_string(),
+            alive: true,
+            ready,
+            status: arkhe_health::ComponentStatus::from_ready(ready),
+            components,
+        }
+    }
+
     /// Periodic 10 ms monotonic watchdog supervision tick (zero SQLite I/O).
     pub fn tick_watchdog(&self) -> (EStopState, WatchdogLevel) {
         let now_ns = self.clock.now_ns();
@@ -595,8 +632,9 @@ impl SafetyPlaneEngine {
                     }
                 }
             }
-            SafetyIpcCommand::Status => SafetyIpcResponse {
-                ok: true,
+            SafetyIpcCommand::Status | SafetyIpcCommand::Health => SafetyIpcResponse {
+                ok: inner.watchdog_level == WatchdogLevel::Healthy
+                    && inner.safety_state == EStopState::Nominal,
                 code: "OK".into(),
                 safety_state: inner.safety_state,
                 watchdog_level: inner.watchdog_level,
@@ -700,7 +738,18 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
         return Ok(());
     }
 
-    let response = match serde_json::from_str::<SafetyIpcCommand>(line.trim()) {
+    let parsed = serde_json::from_str::<SafetyIpcCommand>(line.trim());
+    if matches!(parsed, Ok(SafetyIpcCommand::Health)) {
+        let report = engine.health_report();
+        let mut out = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+        out.push(b'\n');
+        writer_half
+            .write_all(&out)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let response = match parsed {
         Ok(cmd) => engine.handle_command(uid, pid, cmd),
         Err(e) => {
             // Corrupted IPC payload fails closed.
@@ -753,4 +802,92 @@ pub async fn send_ipc_command(
         .await
         .map_err(|e| e.to_string())?;
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid safety response: {e}"))
+}
+
+/// Consulta estruturada de saúde (`{"command":"health"}`) sobre o socket Unix autenticado.
+pub async fn send_health_probe(
+    socket_path: &Path,
+) -> Result<arkhe_health::ipc::HealthIpcResponse, String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| format!("failed to connect to safety daemon socket: {e}"))?;
+    let mut payload = serde_json::to_vec(&SafetyIpcCommand::Health).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(line.trim()).map_err(|e| format!("invalid safety health response: {e}"))
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use crate::watchdog::MockMonotonicClock;
+
+    #[tokio::test]
+    async fn unix_socket_health_probe_reflects_watchdog_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-safety-health-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("safety.sock");
+
+        let uid = unsafe { libc::geteuid() };
+        let clock = Arc::new(MockMonotonicClock::new(1_000_000));
+        let engine = Arc::new(SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: Vec::new(),
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: Vec::new(),
+            },
+            clock.clone(),
+        ));
+
+        let handle = serve_unix_socket(&socket_path, engine.clone())
+            .await
+            .unwrap();
+
+        let healthy = send_health_probe(&socket_path).await.unwrap();
+        assert!(healthy.alive);
+        assert!(healthy.ready);
+        assert_eq!(healthy.service, "arkhe-safety-daemon");
+        assert_eq!(
+            healthy.components.get("safety_plane"),
+            Some(&arkhe_health::ComponentStatus::Ready)
+        );
+        assert_eq!(
+            healthy.components.get("watchdog"),
+            Some(&arkhe_health::ComponentStatus::Ready)
+        );
+
+        // Avança o relógio além do limite do watchdog para disparar degradação fail-closed.
+        clock.advance_ns(3_000_000_000);
+        engine.tick_watchdog();
+
+        let degraded = send_health_probe(&socket_path).await.unwrap();
+        assert!(degraded.alive);
+        assert!(!degraded.ready);
+        assert_eq!(
+            degraded.components.get("watchdog"),
+            Some(&arkhe_health::ComponentStatus::Unavailable)
+        );
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

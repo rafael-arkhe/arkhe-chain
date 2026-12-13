@@ -1,0 +1,189 @@
+{
+  "payload": {
+    "policy_id": "arkhe/spdx23-obligations",
+    "statements": {
+      "version": 1,
+      "obligations": {
+        "0BSD": [],
+        "AGPL-3.0-only": [
+          "attribution",
+          "network-source",
+          "strong-copyleft"
+        ],
+        "Apache-2.0": [
+          "attribution",
+          "license-copy",
+          "notice",
+          "state-changes"
+        ],
+        "Apache-2.0 WITH LLVM-exception": [
+          "attribution",
+          "license-copy",
+          "notice",
+          "state-changes"
+        ],
+        "BSD-2-Clause": [
+          "attribution",
+          "license-copy"
+        ],
+        "BSD-3-Clause": [
+          "attribution",
+          "license-copy",
+          "no-endorsement"
+        ],
+        "BSL-1.0": [
+          "license-copy"
+        ],
+        "CC0-1.0": [],
+        "CDLA-Permissive-2.0": [
+          "attribution",
+          "license-copy"
+        ],
+        "GPL-3.0-only": [
+          "attribution",
+          "strong-copyleft"
+        ],
+        "ISC": [
+          "attribution",
+          "license-copy"
+        ],
+        "MIT": [
+          "attribution",
+          "license-copy"
+        ],
+        "MIT-0": [],
+        "MPL-2.0": [
+          "attribution",
+          "file-copyleft"
+        ],
+        "Unicode-3.0": [
+          "attribution",
+          "license-copy"
+        ],
+        "Unlicense": [],
+        "Zlib": [
+          "attribution",
+          "license-copy"
+        ]
+      },
+      "permitted_obligations": [
+        "attribution",
+        "license-copy",
+        "no-endorsement",
+        "notice",
+        "state-changes"
+      ],
+      "require_zk": false,
+      "require_tee": false,
+      "trusted_sbom_issuers": {
+        "arkhe-release-sbom-issuer-v1": [
+          220,
+          19,
+          135,
+          151,
+          163,
+          248,
+          237,
+          227,
+          197,
+          248,
+          152,
+          193,
+          54,
+          236,
+          121,
+          173,
+          131,
+          35,
+          153,
+          153,
+          122,
+          197,
+          11,
+          14,
+          23,
+          208,
+          131,
+          107,
+          41,
+          80,
+          111,
+          17
+        ]
+      },
+      "sbom_issuer_threshold": 1
+    }
+  },
+  "version": 1,
+  "min_version": 1,
+  "issuer": "arkhe-governance",
+  "key_id": "arkhe-gov-license-root-v1",
+  "issued_at": 1700000000,
+  "expires_at": 2000000000,
+  "signature": [
+    176,
+    222,
+    41,
+    69,
+    211,
+    221,
+    218,
+    180,
+    237,
+    136,
+    54,
+    131,
+    47,
+    176,
+    157,
+    62,
+    58,
+    229,
+    49,
+    181,
+    125,
+    245,
+    32,
+    177,
+    145,
+    180,
+    110,
+    3,
+    182,
+    40,
+    101,
+    171,
+    115,
+    131,
+    176,
+    120,
+    24,
+    159,
+    119,
+    44,
+    22,
+    41,
+    163,
+    136,
+    188,
+    20,
+    52,
+    129,
+    60,
+    24,
+    247,
+    37,
+    224,
+    136,
+    143,
+    109,
+    80,
+    149,
+    102,
+    174,
+    211,
+    241,
+    213,
+    2
+  ]
+}

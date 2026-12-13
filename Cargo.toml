@@ -4,6 +4,7 @@ members = [
   # Kernel & Core Contracts
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
+  "kernel/arkhe-telemetry",
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-kernel",
@@ -41,6 +42,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
+  "orchestration/arkhe-health",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
@@ -82,10 +84,12 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
-arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-crypto = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
@@ -101,7 +105,7 @@ arkhe-mobile-mmr = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", 
 arkhe-mobile-verify = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-openclaw = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-ann-spec = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "6fb43665cd3acf796888efdf3d5a683345006230", default-features = false }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392", default-features = false }
 
 # Unified shared external dependencies
 anyhow = "1"
@@ -135,6 +139,9 @@ tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+metrics = "0.24"
+axum-prometheus = "0.10.1"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"

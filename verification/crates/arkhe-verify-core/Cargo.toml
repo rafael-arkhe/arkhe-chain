@@ -7,9 +7,11 @@ license.workspace = true
 [dependencies]
 arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
 arkhe-mmr = { workspace = true, optional = true }
+arkhe-tee = { workspace = true, optional = true }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"], optional = true }
 blake3 = { workspace = true, optional = true }
 const-oid = { version = "0.9.6", optional = true }
+dcap-qvl = { version = "0.6.6", optional = true }
 der = { version = "0.7.10", features = ["alloc", "oid"], optional = true }
 ed25519-dalek = { version = "2.2.0", optional = true }
 getrandom = { workspace = true, optional = true }
@@ -34,7 +36,7 @@ fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44
 rand.workspace = true
 
 [features]
-default = ["full"]
+default = ["full", "tee-tdx"]
 full = [
     "dep:arkhe-core",
     "dep:arkhe-mmr",
@@ -46,7 +48,6 @@ full = [
     "dep:fips204",
     "dep:getrandom",
     "dep:hex",
-    "dep:num-bigint",
     "dep:p256",
     "dep:p384",
     "dep:rsa",
@@ -60,6 +61,7 @@ full = [
     "dep:spdx",
     "dep:x509-cert",
 ]
+tee-tdx = ["full", "dep:arkhe-tee", "dep:dcap-qvl"]
 rbb-pqc = ["full", "dep:fips204"]
 dev-simulated-zk = []
 

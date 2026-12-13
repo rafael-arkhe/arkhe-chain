@@ -284,6 +284,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     constitutional_enforcer: ConstitutionalEnforcer,
     constitutional_matrix: ConstitutionalEnforcementMatrix,
     matrix_completeness: Result<(), MatrixCompletenessError>,
+    constitutional_enforcer: ConstitutionalEnforcer,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -338,6 +339,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
+            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -407,6 +409,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
+            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -433,6 +436,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
+            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -491,28 +495,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } => self
                 .capability_gate
                 .decide(&intent.requested_by, &action, "*", now),
-            other => other,
-        }
-    }
-
-    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` capability gate using
-    /// `policy.policy_id` scope first, falling back to `check_work_capability` on `NoCapability`.
-    pub fn check_work_capability_for_policy(
-        &self,
-        intent: &WorkIntent,
-        policy: &PolicyBinding,
-        now: u64,
-    ) -> GateDecision {
-        let action = intent_action_name(&intent.intent_type);
-        match self.capability_gate.decide(
-            intent.requested_by.as_str(),
-            action,
-            policy.policy_id.as_str(),
-            now,
-        ) {
-            GateDecision::Deny {
-                reason: DenyReason::NoCapability,
-            } => self.check_work_capability(intent, now),
             other => other,
         }
     }

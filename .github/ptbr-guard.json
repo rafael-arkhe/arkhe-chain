@@ -14,6 +14,9 @@
   ],
   "docsLanguageIgnoreGlobs": [
     "docs/en/**",
+    "docs/evidence/**",
+    "docs/audits/**/bundle/report.md",
+    "docs/ebook/**/*.en.md",
     "os/docs/en/**"
   ]
 }

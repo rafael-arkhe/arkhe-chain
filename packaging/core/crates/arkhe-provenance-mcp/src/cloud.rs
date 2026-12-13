@@ -1,12 +1,11 @@
 //! Managed cloud extensions for `arkhe-provenance-mcp`:
 //! - Prometheus `/metrics` exposition
-//! - `/readyz` readiness probe with PostgreSQL connectivity check
+//! - `/readyz` readiness probe with PostgreSQL & event broker connectivity checks
 //! - W3C `traceparent` distributed trace propagation
 //! - `POST /v1/auth/tokens` stateless short-lived `CallerToken` minting
 //! - `POST /v1/auth/revoke` distributed token revocation
-//! - `GET /v1/billing/plans` static Stripe Payment Links with tenant `client_reference_id`
-//! - `GET /v1/billing/portal` static Stripe Customer Portal login URL
-//! - `POST /v1/billing/webhooks/stripe` verified Stripe webhook settlement & subscription sync
+//! - Asynchronous `billing.entitlement.updates` subscriber & periodic PostgreSQL reconciliation
+//! - Bounded-spill drain worker for `billing.meter.events`
 
 use axum::body::Bytes;
 use axum::extract::{MatchedPath, Request, State};
@@ -14,6 +13,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -70,10 +70,19 @@ pub struct CloudState {
     pub caller_token_signing_seed: Option<OperatorSigningSeed>,
     pub revocations: Option<Arc<arkhe_platform::RevocationList>>,
     pub rate_limiter: Option<Arc<arkhe_platform::TenantRateLimiter>>,
+    pub entitlement_cache: Option<Arc<arkhe_platform::EntitlementCache>>,
+    pub meter_publisher: Option<Arc<arkhe_platform::MeterPublisher>>,
+    pub broker: Option<Arc<dyn arkhe_platform::BillingEventBroker>>,
     pub stripe_billing: Option<arkhe_platform::StripeBillingConfig>,
     pub stripe_checkout: Option<arkhe_platform::StripeCheckoutConfig>,
     pub stripe_client: Option<Arc<dyn crate::billing_api::StripeApiClient>>,
+    pub stripe_meter_id: Option<String>,
+    pub summary_cache: Arc<crate::billing_api::StripeSummaryCache>,
+    pub quota_alerts: Arc<crate::meter_worker::QuotaAlertStore>,
     pub billing_ledger: Option<Arc<arkhe_platform::BillingLedger>>,
+    /// When `true`, `/v1/verify` enforces `tenant_billing_accounts.status` (`active` or `trialing`)
+    /// even when Stripe keys are not mounted locally (e.g., via `ARKHE_ENFORCE_BILLING_STATUS`).
+    pub enforce_billing_status: bool,
     pub api_keys: Arc<crate::api_keys::ApiKeyStore>,
     pub metrics: Arc<MetricsRegistry>,
 }
@@ -95,13 +104,20 @@ pub struct MetricsRegistry {
     pub auth_rejected_revoked: AtomicU64,
     pub auth_rejected_cross_seat: AtomicU64,
     pub rate_limit_rejected: AtomicU64,
+    pub entitlement_rejected: AtomicU64,
     pub meter_appended: AtomicU64,
     pub meter_replayed: AtomicU64,
     pub meter_conflict: AtomicU64,
+    pub meter_published: AtomicU64,
+    pub meter_spilled: AtomicU64,
+    pub meter_publish_errors: AtomicU64,
+    pub meter_events_consumed: AtomicU64,
+    pub meter_events_persisted: AtomicU64,
     pub meter_sync_flushed: AtomicU64,
     pub meter_sync_failed: AtomicU64,
     pub meter_sync_retries: AtomicU64,
     pub billing_rejected_inactive: AtomicU64,
+    pub quota_alerts_triggered: AtomicU64,
     pub webhook_accepted: AtomicU64,
     pub webhook_rejected: AtomicU64,
     pub pg_obs_recorded: AtomicU64,
@@ -148,14 +164,21 @@ impl MetricsRegistry {
         let auth_revoked = self.auth_rejected_revoked.load(Ordering::Relaxed);
         let auth_cross = self.auth_rejected_cross_seat.load(Ordering::Relaxed);
         let rl_rej = self.rate_limit_rejected.load(Ordering::Relaxed);
+        let ent_rej = self.entitlement_rejected.load(Ordering::Relaxed);
 
         let m_app = self.meter_appended.load(Ordering::Relaxed);
         let m_rep = self.meter_replayed.load(Ordering::Relaxed);
         let m_conf = self.meter_conflict.load(Ordering::Relaxed);
+        let m_pub = self.meter_published.load(Ordering::Relaxed);
+        let m_spill = self.meter_spilled.load(Ordering::Relaxed);
+        let m_err = self.meter_publish_errors.load(Ordering::Relaxed);
+        let m_cons = self.meter_events_consumed.load(Ordering::Relaxed);
+        let m_pers = self.meter_events_persisted.load(Ordering::Relaxed);
         let ms_flushed = self.meter_sync_flushed.load(Ordering::Relaxed);
         let ms_failed = self.meter_sync_failed.load(Ordering::Relaxed);
         let ms_retries = self.meter_sync_retries.load(Ordering::Relaxed);
         let bill_rej = self.billing_rejected_inactive.load(Ordering::Relaxed);
+        let qa_trig = self.quota_alerts_triggered.load(Ordering::Relaxed);
 
         let wh_ok = self.webhook_accepted.load(Ordering::Relaxed);
         let wh_rej = self.webhook_rejected.load(Ordering::Relaxed);
@@ -187,11 +210,29 @@ impl MetricsRegistry {
              # HELP arkhe_rate_limit_rejections_total Per-tenant token-bucket rate limit rejections.\n\
              # TYPE arkhe_rate_limit_rejections_total counter\n\
              arkhe_rate_limit_rejections_total {rl_rej}\n\
+             # HELP arkhe_entitlement_rejections_total Verification requests rejected due to inactive billing entitlement.\n\
+             # TYPE arkhe_entitlement_rejections_total counter\n\
+             arkhe_entitlement_rejections_total {ent_rej}\n\
              # HELP arkhe_billing_meter_events_total Metered billing events by outcome.\n\
              # TYPE arkhe_billing_meter_events_total counter\n\
              arkhe_billing_meter_events_total{{outcome=\"appended\"}} {m_app}\n\
              arkhe_billing_meter_events_total{{outcome=\"replay\"}} {m_rep}\n\
              arkhe_billing_meter_events_total{{outcome=\"conflict\"}} {m_conf}\n\
+             # HELP arkhe_meter_events_published_total Durable meter events published to event broker.\n\
+             # TYPE arkhe_meter_events_published_total counter\n\
+             arkhe_meter_events_published_total {m_pub}\n\
+             # HELP arkhe_meter_events_spilled_total Durable meter events spilled locally during broker outage.\n\
+             # TYPE arkhe_meter_events_spilled_total counter\n\
+             arkhe_meter_events_spilled_total {m_spill}\n\
+             # HELP arkhe_meter_publish_errors_total Meter event publish failures causing fail-closed 503.\n\
+             # TYPE arkhe_meter_publish_errors_total counter\n\
+             arkhe_meter_publish_errors_total {m_err}\n\
+             # HELP arkhe_meter_events_consumed_total Meter events consumed from durable event broker.\n\
+             # TYPE arkhe_meter_events_consumed_total counter\n\
+             arkhe_meter_events_consumed_total {m_cons}\n\
+             # HELP arkhe_meter_events_persisted_total Consumed meter events persisted under RLS.\n\
+             # TYPE arkhe_meter_events_persisted_total counter\n\
+             arkhe_meter_events_persisted_total {m_pers}\n\
              # HELP arkhe_billing_meter_sync_total Background Stripe meter sync outcomes.\n\
              # TYPE arkhe_billing_meter_sync_total counter\n\
              arkhe_billing_meter_sync_total{{status=\"flushed\"}} {ms_flushed}\n\
@@ -200,6 +241,9 @@ impl MetricsRegistry {
              # HELP arkhe_billing_inactive_rejections_total Verification requests rejected with HTTP 402 due to inactive billing account.\n\
              # TYPE arkhe_billing_inactive_rejections_total counter\n\
              arkhe_billing_inactive_rejections_total {bill_rej}\n\
+             # HELP arkhe_billing_quota_alerts_triggered_total Idempotent tenant quota threshold alerts triggered.\n\
+             # TYPE arkhe_billing_quota_alerts_triggered_total counter\n\
+             arkhe_billing_quota_alerts_triggered_total {qa_trig}\n\
              # HELP arkhe_stripe_webhooks_total Stripe billing webhook deliveries.\n\
              # TYPE arkhe_stripe_webhooks_total counter\n\
              arkhe_stripe_webhooks_total{{status=\"accepted\"}} {wh_ok}\n\
@@ -274,33 +318,9 @@ pub async fn http_trace_middleware(request: Request, next: Next) -> Response {
     response
 }
 
-/// Extract an incoming W3C `traceparent` header or generate a valid new one.
+/// Extract an incoming W3C `traceparent` header or generate a valid new one via OpenTelemetry `TraceContextPropagator`.
 pub fn resolve_traceparent(headers: &HeaderMap) -> String {
-    if let Some(val) = headers
-        .get("traceparent")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-    {
-        let parts: Vec<&str> = val.split('-').collect();
-        if parts.len() == 4
-            && parts[0] == "00"
-            && parts[1].len() == 32
-            && parts[2].len() == 16
-            && parts[3].len() == 2
-            && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
-            && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return val.to_string();
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let hash = Sha256::digest(nanos.to_le_bytes());
-    let trace_id = hex::encode(&hash[..16]);
-    let span_id = hex::encode(&hash[16..24]);
-    format!("00-{trace_id}-{span_id}-01")
+    arkhe_platform::telemetry::http::resolve_traceparent(headers)
 }
 
 /// `GET /readyz`: verifies PostgreSQL connectivity when configured.
@@ -367,7 +387,7 @@ pub async fn mint_caller_token_http(
     let locale = crate::http_error::resolve_locale(&headers);
     let traceparent = resolve_traceparent(&headers);
 
-    let caller = match crate::authenticate_request(&state, &headers) {
+    let caller = match crate::authenticate_request(&state, &headers).await {
         Ok(Some(c)) => c,
         Ok(None) => {
             state
@@ -652,13 +672,20 @@ pub async fn revoke_token_http(
         || state.cloud.kms_keyring.is_some()
         || state.cloud.oidc.is_some()
         || state.cloud.api_keys.has_any_keys();
-    if auth_configured && crate::authenticate_request(&state, &headers).await.is_err() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "credencial de operador autenticada é obrigatória para revogar tokens"})),
-        )
-            .into_response();
-    }
+    let authenticated = if auth_configured {
+        match crate::authenticate_request(&state, &headers).await {
+            Ok(caller) => caller,
+            Err(_) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "credencial de operador autenticada é obrigatória para revogar tokens"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
     if let Err(err) = revocations.revoke(&req.token_id, req.expires_at) {
         return (
             StatusCode::BAD_REQUEST,
@@ -683,6 +710,110 @@ pub async fn revoke_token_http(
         Json(json!({"revoked": true, "token_id": req.token_id})),
     )
         .into_response()
+}
+
+/// Hydrate or reconcile the local [`arkhe_platform::EntitlementCache`] from PostgreSQL
+/// `tenant_billing_accounts` under `SET LOCAL app.tenant_id` (`FORCE ROW LEVEL SECURITY`)
+/// for the given tenant IDs.
+pub async fn hydrate_entitlement_cache_from_db(
+    pool: &sqlx::PgPool,
+    cache: &arkhe_platform::EntitlementCache,
+    tenant_ids: &[String],
+) -> usize {
+    let mut updated = 0usize;
+    for tenant_id in tenant_ids {
+        let Ok(mut tx) = pool.begin().await else {
+            continue;
+        };
+        if sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let row = sqlx::query(
+            "SELECT tenant_id, plan_tier, status, updated_at
+             FROM tenant_billing_accounts
+             WHERE tenant_id = $1",
+        )
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await;
+        let _ = tx.commit().await;
+        if let Ok(Some(r)) = row {
+            cache.hydrate([arkhe_platform::TenantEntitlement {
+                tenant_id: r.get("tenant_id"),
+                plan_tier: r.get("plan_tier"),
+                status: r.get("status"),
+                updated_at: r.get("updated_at"),
+            }]);
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// Spawn a background subscriber listening on `billing.entitlement.updates`
+/// that updates `cache` in real time across every running verification pod.
+pub fn spawn_entitlement_subscriber(
+    broker: Arc<dyn arkhe_platform::BillingEventBroker>,
+    cache: Arc<arkhe_platform::EntitlementCache>,
+    consumer_name: String,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let mut stream = match broker.subscribe_entitlement_updates(&consumer_name).await {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(
+                        consumer_name = %consumer_name,
+                        error = %err,
+                        "failed to subscribe to billing.entitlement.updates; retrying"
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+
+            loop {
+                tokio::select! {
+                    item = stream.next() => {
+                        match item {
+                            Some(msg) => {
+                                cache.apply_update(&msg.payload);
+                                let _ = msg.ack().await;
+                            }
+                            None => {
+                                tracing::warn!(
+                                    consumer_name = %consumer_name,
+                                    "billing.entitlement.updates stream closed; reconnecting"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Require a verified caller credential for billing self-serve endpoints.
@@ -796,9 +927,10 @@ pub async fn billing_portal_http(
 }
 
 /// `POST /v1/billing/webhooks/stripe`: verify `Stripe-Signature` HMAC-SHA256
-/// and apply invoice settlement or checkout/subscription sync to the billing ledger
-/// and atomically persist `stripe_webhook_events`, `tenant_billing_accounts`, and
-/// `stripe_invoices` when PostgreSQL is configured.
+/// and apply invoice settlement or checkout/subscription sync to the billing ledger,
+/// atomically persist `stripe_webhook_events`, `tenant_billing_accounts`, and
+/// `stripe_invoices` when PostgreSQL is configured, and broadcast entitlement updates
+/// to `billing.entitlement.updates` when the event broker is configured.
 pub async fn stripe_webhook_http(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -867,7 +999,7 @@ pub async fn stripe_webhook_http(
                 .into_response();
         }
     };
-    let event = match arkhe_platform::StripeBillingWebhookEvent::parse(&raw_json) {
+    let mut event = match arkhe_platform::StripeBillingWebhookEvent::parse(&raw_json) {
         Ok(ev) => ev,
         Err(err) => {
             state
@@ -882,8 +1014,53 @@ pub async fn stripe_webhook_http(
                 .into_response();
         }
     };
+    let resolved_tenant = match event.tenant_id() {
+        Some(tid) => Some(tid.to_string()),
+        None => {
+            let cus = event.stripe_customer_id();
+            match ledger.tenant_for_customer(cus) {
+                Some(tid) => Some(tid),
+                None => {
+                    if let Some(pool) = &state.pool {
+                        match crate::billing_api::pg_resolve_tenant_by_stripe_customer(pool, cus)
+                            .await
+                        {
+                            Ok(tid) => tid,
+                            Err(err) => {
+                                state
+                                    .cloud
+                                    .metrics
+                                    .webhook_rejected
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({"error": format!("failed to resolve stripe customer: {err}")})),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    };
+    if let Some(tid) = resolved_tenant {
+        event = event.with_resolved_tenant(tid.clone());
+        if ledger.get_account(&tid).is_none() {
+            if let Some(pool) = &state.pool {
+                if let Ok(Some(acc)) =
+                    crate::billing_api::pg_get_billing_account(pool, &tid).await
+                {
+                    let _ = ledger.upsert_account(acc);
+                }
+            }
+        }
+    }
     match ledger.apply_billing_webhook(&event, cfg) {
         Ok(arkhe_platform::WebhookApplyOutcome::Invoice(invoice)) => {
+            let updated_account = ledger.get_account(&invoice.tenant_id);
             if let Some(pool) = &state.pool {
                 match crate::billing_api::pg_record_webhook_atomically(
                     pool,
@@ -891,7 +1068,7 @@ pub async fn stripe_webhook_http(
                     &invoice.tenant_id,
                     &event.event_type,
                     &payload_sha256,
-                    None,
+                    updated_account.as_ref(),
                     Some(&invoice),
                 )
                 .await
@@ -988,6 +1165,23 @@ pub async fn stripe_webhook_http(
                     }
                 }
             }
+            let entitlement_ev = arkhe_platform::EntitlementUpdateEvent::from_account(
+                event.id.clone(),
+                &account,
+            );
+            if let Some(cache) = &state.cloud.entitlement_cache {
+                cache.apply_update(&entitlement_ev);
+            }
+            if let Some(broker) = &state.cloud.broker {
+                if let Err(err) = broker.publish_entitlement_update(&entitlement_ev).await {
+                    tracing::warn!(
+                        tenant_id = %account.tenant_id,
+                        event_id = %event.id,
+                        error = %err,
+                        "failed to publish entitlement update to event broker"
+                    );
+                }
+            }
             state
                 .cloud
                 .metrics
@@ -1020,4 +1214,68 @@ pub async fn stripe_webhook_http(
                 .into_response()
         }
     }
+}
+
+/// Spawn a periodic PostgreSQL reconciliation loop to bound eventual consistency
+/// of the local entitlement cache.
+pub fn spawn_entitlement_reconciler(
+    pool: sqlx::PgPool,
+    cache: Arc<arkhe_platform::EntitlementCache>,
+    static_tenants: Vec<String>,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let mut all_tenants = cache.list_tenant_ids();
+                    for t in &static_tenants {
+                        if !all_tenants.contains(t) {
+                            all_tenants.push(t.clone());
+                        }
+                    }
+                    if !all_tenants.is_empty() {
+                        let _ = hydrate_entitlement_cache_from_db(&pool, &cache, &all_tenants).await;
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Spawn a background task to drain locally spilled meter events back to the
+/// broker once connectivity recovers.
+pub fn spawn_spill_drainer(
+    publisher: Arc<arkhe_platform::MeterPublisher>,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if let Ok(drained) = publisher.drain_spill().await {
+                        if drained > 0 {
+                            tracing::info!(drained, "drained locally spilled meter events to event broker");
+                        }
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
 }

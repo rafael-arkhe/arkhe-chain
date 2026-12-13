@@ -1,30 +1,86 @@
 'use client';
 
-import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { ChevronDown, ExternalLink, ShieldAlert } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ExternalLink,
+  RefreshCw,
+  ShieldAlert,
+} from 'lucide-react';
 import { api } from '@/lib/client';
-import type {
-  BillingInvoiceRow,
-  BillingInvoicesResponse,
-  BillingUsageResponse,
-  User,
-} from '@/lib/types';
-import { Empty, LoadingCards, Notice } from '@/components/ui';
-import './faturamento.css';
+import type { User } from '@/lib/types';
+import { LoadingCards, Notice } from '@/components/ui';
 
-type CycleOption = {
-  key: string;
-  label: string;
-  monthLower: string;
-  year: number;
-  monthIndex: number;
-  daysInMonth: number;
-  from: string;
-  to: string;
+type UsagePoint = {
+  date: string;
+  localUnits: number;
+  stripeUnits: number | null;
 };
 
-const MONTH_NAMES = [
+type BillingUsageResponse = {
+  tenantId: string;
+  cycle: string;
+  periodStart: number;
+  periodEnd: number;
+  plan: string;
+  planName: string;
+  status: string;
+  currency: string;
+  includedUnits: number;
+  localUnits: number;
+  stripeUnits: number | null;
+  divergenceUnits: number;
+  usagePercent: number;
+  burnRatePerDay: number;
+  projectedUnits: number;
+  projectedCostMinor: number;
+  reconciliationStatus: 'reconciled' | 'stale' | 'local_only';
+  stale: boolean;
+  lastReconciledAt: number | null;
+  syncLagSeconds: number | null;
+  reconciliationError: string | null;
+  series: UsagePoint[];
+};
+
+type InvoiceRow = {
+  id: string;
+  period: string;
+  status: string;
+  dueDate: number | null;
+  created: number;
+  validUntil: number;
+  totalMinor: number;
+  currency: string;
+  hostedInvoiceUrl: string | null;
+  invoicePdfUrl: string | null;
+};
+
+type BillingInvoicesResponse = {
+  tenantId: string;
+  invoices: InvoiceRow[];
+};
+
+type AlertThresholdRow = {
+  thresholdPercent: number;
+  enabled: boolean;
+  channel: string;
+  destination: string;
+  triggered: boolean;
+  lastTriggeredCycle: string | null;
+  lastTriggeredAt: number | null;
+};
+
+type BillingAlertsResponse = {
+  tenantId: string;
+  cycle: string;
+  channel: string;
+  destination: string;
+  thresholds: AlertThresholdRow[];
+};
+
+const MONTH_NAMES_FULL = [
   'Janeiro',
   'Fevereiro',
   'Março',
@@ -39,521 +95,797 @@ const MONTH_NAMES = [
   'Dezembro',
 ];
 
-function buildCycleOptions(count = 12): CycleOption[] {
+const MONTH_NAMES_SHORT = [
+  'Jan',
+  'Fev',
+  'Mar',
+  'Abr',
+  'Mai',
+  'Jun',
+  'Jul',
+  'Ago',
+  'Set',
+  'Out',
+  'Nov',
+  'Dez',
+];
+
+function recentCycleOptions(): Array<{ value: string; label: string }> {
   const now = new Date();
-  const baseYear = now.getUTCFullYear();
-  const baseMonth = now.getUTCMonth();
-  const options: CycleOption[] = [];
-  for (let offset = 0; offset < count; offset += 1) {
-    const d = new Date(Date.UTC(baseYear, baseMonth - offset, 1));
-    const year = d.getUTCFullYear();
-    const monthIndex = d.getUTCMonth();
-    const daysInMonth = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
-    const mm = String(monthIndex + 1).padStart(2, '0');
-    const dd = String(daysInMonth).padStart(2, '0');
-    options.push({
-      key: `${year}-${mm}`,
-      label: `${MONTH_NAMES[monthIndex]} ${year}`,
-      monthLower: MONTH_NAMES[monthIndex].toLocaleLowerCase('pt-BR'),
-      year,
-      monthIndex,
-      daysInMonth,
-      from: `${year}-${mm}-01`,
-      to: `${year}-${mm}-${dd}`,
-    });
+  const options: Array<{ value: string; label: string }> = [];
+  for (let offset = 0; offset < 4; offset += 1) {
+    const dt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - offset, 1));
+    const year = dt.getUTCFullYear();
+    const monthIndex = dt.getUTCMonth();
+    const value = `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
+    const label = `${MONTH_NAMES_FULL[monthIndex]} ${year}`;
+    options.push({ value, label });
   }
   return options;
 }
 
-function formatMoney(minorUnits: number, currency: string): string {
-  const amount = minorUnits / 100;
-  const code = (currency || 'USD').toUpperCase();
-  const formatted = amount.toLocaleString('pt-BR', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-  if (code === 'BRL') return `R$ ${formatted}`;
-  if (code === 'USD') return `$${formatted}`;
-  return `${code} ${formatted}`;
+function formatUnits(value: number): string {
+  return new Intl.NumberFormat('pt-BR').format(Math.round(value));
 }
 
-function formatDateBr(iso: string | null): string {
-  if (!iso) return '—';
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return '—';
-  const dd = String(parsed.getUTCDate()).padStart(2, '0');
-  const mm = String(parsed.getUTCMonth() + 1).padStart(2, '0');
-  const yyyy = parsed.getUTCFullYear();
-  return `${dd}/${mm}/${yyyy}`;
+function formatCompactUnits(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `${Math.round(value / 1_000)}k`;
+  return String(Math.round(value));
 }
 
-function formatInvoicePeriod(inv: BillingInvoiceRow): string {
-  if (inv.periodStart && inv.periodEnd) {
-    return `${formatDateBr(inv.periodStart)} – ${formatDateBr(inv.periodEnd)}`;
+function formatMoney(minor: number, currency = 'usd'): string {
+  const code = (currency || 'usd').toUpperCase();
+  const major = Number(minor || 0) / 100;
+  if (code === 'USD') {
+    return `$${new Intl.NumberFormat('pt-BR', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(major)}`;
   }
-  const ref = inv.createdAt || inv.settledAt;
-  if (!ref) return '—';
-  const d = new Date(ref);
-  if (Number.isNaN(d.getTime())) return '—';
-  const y = d.getUTCFullYear();
-  const m = d.getUTCMonth();
-  const lastDay = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
-  const mm = String(m + 1).padStart(2, '0');
-  return `01/${mm}/${y} – ${String(lastDay).padStart(2, '0')}/${mm}/${y}`;
+  try {
+    return new Intl.NumberFormat('pt-BR', {
+      style: 'currency',
+      currency: code,
+    }).format(major);
+  } catch {
+    return `${code} ${major.toFixed(2)}`;
+  }
+}
+
+function formatCycleRange(periodStart: number, periodEnd: number): string {
+  const start = new Date(periodStart * 1000);
+  const end = new Date((periodEnd - 1) * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(start.getUTCDate())}/${pad(start.getUTCMonth() + 1)} – ${pad(end.getUTCDate())}/${pad(end.getUTCMonth() + 1)}/${end.getUTCFullYear()}`;
+}
+
+function formatShortDate(isoDate: string): string {
+  const parts = isoDate.split('-');
+  if (parts.length !== 3) return isoDate;
+  const monthIdx = Number(parts[1]) - 1;
+  return `${parts[2]} ${MONTH_NAMES_SHORT[monthIdx] || parts[1]}`;
+}
+
+function formatPeriodLabel(period: string): string {
+  const parts = period.split('-');
+  if (parts.length !== 2) return period;
+  const monthIdx = Number(parts[1]) - 1;
+  return `${MONTH_NAMES_SHORT[monthIdx] || parts[1]} ${parts[0]}`;
+}
+
+function formatLag(seconds: number | null): string {
+  if (seconds === null) return 'Sem reconciliação recente';
+  if (seconds < 60) return 'Reconciliado agora';
+  const mins = Math.floor(seconds / 60);
+  if (mins < 60) return `Reconciliado há ${mins} min`;
+  const hours = Math.floor(mins / 60);
+  return `Reconciliado há ${hours} h`;
+}
+
+function statusMeta(status: string): { label: string; tone: string } {
+  switch (status) {
+    case 'active':
+    case 'trialing':
+      return { label: 'Ativo', tone: 'billing-pill--ok' };
+    case 'past_due':
+    case 'unpaid':
+      return { label: 'Pendente', tone: 'billing-pill--warn' };
+    case 'canceled':
+    case 'suspended':
+      return { label: 'Suspenso', tone: 'billing-pill--danger' };
+    default:
+      return { label: 'Inativo', tone: 'billing-pill--muted' };
+  }
 }
 
 function invoiceStatusMeta(status: string): { label: string; tone: string } {
   switch (status) {
     case 'paid':
-      return { label: 'Paga', tone: 'tone-active' };
+      return { label: 'Paga', tone: 'billing-pill--ok' };
     case 'open':
-      return { label: 'Aberta', tone: 'tone-warning' };
-    case 'past_due':
-      return { label: 'Em atraso', tone: 'tone-error' };
+      return { label: 'Aberta', tone: 'billing-pill--warn' };
     case 'uncollectible':
-      return { label: 'Incobrável', tone: 'tone-error' };
+      return { label: 'Inadimplente', tone: 'billing-pill--danger' };
     case 'void':
-      return { label: 'Anulada', tone: 'tone-neutral' };
+      return { label: 'Anulada', tone: 'billing-pill--muted' };
     default:
-      return { label: status || 'Pendente', tone: 'tone-neutral' };
+      return { label: 'Rascunho', tone: 'billing-pill--muted' };
   }
 }
 
-function planStatusMeta(status: string, anchoringAllowed: boolean): { label: string; tone: string } {
-  if (status === 'active' && anchoringAllowed) {
-    return { label: 'Ativo · Ancoragem liberada', tone: 'tone-active' };
+function UsageChart({
+  series,
+  includedUnits,
+  granularity,
+}: {
+  series: UsagePoint[];
+  includedUnits: number;
+  granularity: 'daily' | 'monthly';
+}) {
+  if (!series.length) {
+    return (
+      <div className="billing-chart-empty">
+        Nenhum evento de consumo registrado neste ciclo até o momento.
+      </div>
+    );
   }
-  if (status === 'past_due' || status === 'unpaid') {
-    return { label: 'Pendência · Ancoragem suspensa', tone: 'tone-error' };
-  }
-  if (status === 'unconfigured') {
-    return { label: 'Não configurado · Sem assinatura ativa', tone: 'tone-neutral' };
-  }
-  return {
-    label: anchoringAllowed ? `${status} · Ancoragem liberada` : `${status} · Ancoragem suspensa`,
-    tone: anchoringAllowed ? 'tone-active' : 'tone-warning',
-  };
+
+  const plotted: UsagePoint[] =
+    granularity === 'monthly' && series.length > 2
+      ? [series[0], series[Math.floor(series.length / 2)], series[series.length - 1]]
+      : series;
+
+  const width = 620;
+  const height = 220;
+  const padLeft = 52;
+  const padRight = 18;
+  const padTop = 18;
+  const padBottom = 34;
+  const innerW = width - padLeft - padRight;
+  const innerH = height - padTop - padBottom;
+
+  const maxObserved = Math.max(
+    includedUnits,
+    ...plotted.map(p => Math.max(p.localUnits, p.stripeUnits ?? 0)),
+    100,
+  );
+  const yMax = Math.ceil(maxObserved / 100) * 100;
+  const yTicks = [0.25, 0.5, 0.75, 1].map(ratio => Math.round(yMax * ratio));
+
+  const xFor = (idx: number) =>
+    plotted.length === 1
+      ? padLeft + innerW / 2
+      : padLeft + (idx / (plotted.length - 1)) * innerW;
+  const yFor = (val: number) => padTop + innerH - (val / yMax) * innerH;
+
+  const localPath = plotted
+    .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${xFor(idx).toFixed(1)} ${yFor(p.localUnits).toFixed(1)}`)
+    .join(' ');
+  const areaPath = `${localPath} L ${xFor(plotted.length - 1).toFixed(1)} ${(padTop + innerH).toFixed(1)} L ${xFor(0).toFixed(1)} ${(padTop + innerH).toFixed(1)} Z`;
+
+  const stripePoints = plotted.filter(p => p.stripeUnits !== null);
+  const stripePath =
+    stripePoints.length > 0
+      ? plotted
+          .map((p, idx) =>
+            p.stripeUnits === null
+              ? null
+              : `${idx === 0 ? 'M' : 'L'} ${xFor(idx).toFixed(1)} ${yFor(p.stripeUnits).toFixed(1)}`,
+          )
+          .filter(Boolean)
+          .join(' ')
+      : '';
+
+  const labelStep = Math.max(1, Math.ceil(plotted.length / 6));
+  const lastPoint = plotted[plotted.length - 1];
+
+  return (
+    <div className="billing-chart-wrap">
+      <svg
+        className="billing-chart-svg"
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label="Gráfico de consumo acumulado local comparado à reconciliação Stripe"
+      >
+        <defs>
+          <linearGradient id="billingAreaGradient" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#1D4ED8" stopOpacity="0.22" />
+            <stop offset="100%" stopColor="#1D4ED8" stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        {yTicks.map(tick => {
+          const y = yFor(tick);
+          return (
+            <g key={tick}>
+              <line
+                x1={padLeft}
+                y1={y}
+                x2={width - padRight}
+                y2={y}
+                stroke="#e2e8f0"
+                strokeWidth="1"
+              />
+              <text
+                x={padLeft - 8}
+                y={y + 4}
+                textAnchor="end"
+                fontSize="10"
+                fill="#64748b"
+                fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                {formatCompactUnits(tick)}
+              </text>
+            </g>
+          );
+        })}
+        <path d={areaPath} fill="url(#billingAreaGradient)" />
+        <path
+          d={localPath}
+          fill="none"
+          stroke="#1D4ED8"
+          strokeWidth="2.5"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+        />
+        {stripePath ? (
+          <path
+            d={stripePath}
+            fill="none"
+            stroke="#0F766E"
+            strokeWidth="2"
+            strokeDasharray="4 3"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          />
+        ) : null}
+        <circle
+          cx={xFor(plotted.length - 1)}
+          cy={yFor(lastPoint.localUnits)}
+          r="4"
+          fill="#1D4ED8"
+          stroke="#ffffff"
+          strokeWidth="2"
+        />
+        {plotted.map((p, idx) => {
+          if (idx % labelStep !== 0 && idx !== plotted.length - 1) return null;
+          return (
+            <text
+              key={p.date}
+              x={xFor(idx)}
+              y={height - 10}
+              textAnchor="middle"
+              fontSize="10"
+              fill="#64748b"
+              fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+            >
+              {formatShortDate(p.date)}
+            </text>
+          );
+        })}
+      </svg>
+    </div>
+  );
 }
 
 export default function FaturamentoPage() {
-  const cycles = useMemo(() => buildCycleOptions(12), []);
-  const [selectedCycleKey, setSelectedCycleKey] = useState(cycles[0].key);
-  const [portalBusy, setPortalBusy] = useState(false);
-  const [checkoutBusy, setCheckoutBusy] = useState<string | null>(null);
-  const [actionError, setActionError] = useState('');
-  const [extraInvoices, setExtraInvoices] = useState<BillingInvoiceRow[]>([]);
-  const [extraCursor, setExtraCursor] = useState<string | null>(null);
-  const [extraHasMore, setExtraHasMore] = useState<boolean | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const queryClient = useQueryClient();
+  const cycleOptions = useMemo(() => recentCycleOptions(), []);
+  const [selectedCycle, setSelectedCycle] = useState(cycleOptions[0].value);
+  const [granularity, setGranularity] = useState<'daily' | 'monthly'>('daily');
+  const [reconciling, setReconciling] = useState(false);
+  const [portalLoading, setPortalLoading] = useState(false);
+  const [portalError, setPortalError] = useState('');
 
-  const selectedCycle = cycles.find(c => c.key === selectedCycleKey) ?? cycles[0];
+  const [alertRows, setAlertRows] = useState<AlertThresholdRow[]>([]);
+  const [alertChannel, setAlertChannel] = useState<'email' | 'webhook'>('email');
+  const [alertDestination, setAlertDestination] = useState('');
+  const [savingAlerts, setSavingAlerts] = useState(false);
+  const [alertFeedback, setAlertFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(
+    null,
+  );
 
-  const me = useQuery({
+  const user = useQuery({
     queryKey: ['me'],
     queryFn: () => api<User>('me'),
   });
-  const isOwner = me.data?.role === 'owner';
+
+  const isOwner = user.data?.role === 'owner';
 
   const usageQuery = useQuery({
-    queryKey: ['billing-usage', selectedCycle.from, selectedCycle.to],
-    queryFn: () =>
-      api<BillingUsageResponse>(
-        `billing/usage?from=${encodeURIComponent(selectedCycle.from)}&to=${encodeURIComponent(selectedCycle.to)}&granularity=day`,
-      ),
+    queryKey: ['billing', 'usage', selectedCycle],
+    queryFn: () => api<BillingUsageResponse>(`billing/usage?cycle=${encodeURIComponent(selectedCycle)}`),
     enabled: isOwner,
-    retry: false,
   });
 
   const invoicesQuery = useQuery({
-    queryKey: ['billing-invoices'],
-    queryFn: () => api<BillingInvoicesResponse>('billing/invoices?limit=20'),
+    queryKey: ['billing', 'invoices'],
+    queryFn: () => api<BillingInvoicesResponse>('billing/invoices'),
     enabled: isOwner,
-    retry: false,
   });
 
-  const dailyBars = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const row of usageQuery.data?.buckets ?? []) {
-      map.set(row.bucket, row.units);
-    }
-    const mm = String(selectedCycle.monthIndex + 1).padStart(2, '0');
-    const items = [];
-    for (let day = 1; day <= selectedCycle.daysInMonth; day += 1) {
-      const dd = String(day).padStart(2, '0');
-      const key = `${selectedCycle.year}-${mm}-${dd}`;
-      items.push({
-        key,
-        shortLabel: `${dd}/${mm}`,
-        units: map.get(key) ?? 0,
-      });
-    }
-    return items;
-  }, [usageQuery.data?.buckets, selectedCycle]);
+  const alertsQuery = useQuery({
+    queryKey: ['billing', 'alerts'],
+    queryFn: () => api<BillingAlertsResponse>('billing/alerts'),
+    enabled: isOwner,
+  });
 
-  const maxDailyUnits = useMemo(
-    () => dailyBars.reduce((max, item) => (item.units > max ? item.units : max), 0),
-    [dailyBars],
-  );
+  useEffect(() => {
+    if (!alertsQuery.data) return;
+    setAlertRows(alertsQuery.data.thresholds);
+    setAlertChannel(alertsQuery.data.channel === 'webhook' ? 'webhook' : 'email');
+    setAlertDestination(alertsQuery.data.destination || '');
+  }, [alertsQuery.data]);
 
-  const avgDailyUnits = useMemo(() => {
-    if (!dailyBars.length) return 0;
-    const sum = dailyBars.reduce((acc, item) => acc + item.units, 0);
-    return sum / dailyBars.length;
-  }, [dailyBars]);
-
-  async function openStripePortal() {
-    setActionError('');
-    setPortalBusy(true);
+  async function handleReconcileNow() {
+    setReconciling(true);
     try {
-      const result = await api<{ url: string }>('billing/portal', {
-        operationId: `portal-${Date.now()}`,
-      });
-      if (result.url) {
-        window.open(result.url, '_blank', 'noopener,noreferrer');
-      }
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Não foi possível abrir o portal Stripe.');
-    } finally {
-      setPortalBusy(false);
-    }
-  }
-
-  async function startCheckout(plan: 'starter' | 'pro') {
-    setActionError('');
-    setCheckoutBusy(plan);
-    try {
-      const result = await api<{ url: string }>('billing/checkout', {
-        operationId: `checkout-${plan}-${Date.now()}`,
-        plan,
-      });
-      if (result.url) {
-        window.open(result.url, '_blank', 'noopener,noreferrer');
-      }
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Não foi possível iniciar o checkout.');
-    } finally {
-      setCheckoutBusy(null);
-    }
-  }
-
-  async function loadMoreInvoices() {
-    const cursor = extraCursor ?? invoicesQuery.data?.nextCursor;
-    if (!cursor) return;
-    setLoadingMore(true);
-    setActionError('');
-    try {
-      const next = await api<BillingInvoicesResponse>(
-        `billing/invoices?limit=20&cursor=${encodeURIComponent(cursor)}`,
+      const fresh = await api<BillingUsageResponse>(
+        `billing/usage?cycle=${encodeURIComponent(selectedCycle)}&refresh=1`,
       );
-      setExtraInvoices(prev => [...prev, ...next.invoices]);
-      setExtraCursor(next.nextCursor);
-      setExtraHasMore(next.hasMore);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Não foi possível carregar mais faturas.');
+      queryClient.setQueryData(['billing', 'usage', selectedCycle], fresh);
     } finally {
-      setLoadingMore(false);
+      setReconciling(false);
     }
   }
 
-  if (me.isPending) {
+  async function handleOpenPortal() {
+    setPortalError('');
+    setPortalLoading(true);
+    try {
+      const result = await api<{ url?: string }>('billing/portal', {});
+      if (result.url) {
+        window.open(result.url, '_blank', 'noopener,noreferrer');
+      } else {
+        setPortalError('O portal Stripe ainda não está configurado para este tenant.');
+      }
+    } catch (err) {
+      setPortalError(
+        err instanceof Error ? err.message : 'Não foi possível abrir o portal Stripe.',
+      );
+    } finally {
+      setPortalLoading(false);
+    }
+  }
+
+  async function handleSaveAlerts(event: React.FormEvent) {
+    event.preventDefault();
+    setAlertFeedback(null);
+    setSavingAlerts(true);
+    try {
+      const payload = {
+        channel: alertChannel,
+        destination: alertDestination.trim(),
+        thresholds: alertRows.map(row => ({
+          thresholdPercent: Number(row.thresholdPercent),
+          enabled: row.enabled,
+          channel: alertChannel,
+          destination: alertDestination.trim(),
+        })),
+      };
+      const updated = await api<BillingAlertsResponse>('billing/alerts', payload, 'PUT');
+      queryClient.setQueryData(['billing', 'alerts'], updated);
+      setAlertFeedback({ kind: 'ok', text: 'Alertas de cota salvos com sucesso.' });
+    } catch (err) {
+      setAlertFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Não foi possível salvar os alertas.',
+      });
+    } finally {
+      setSavingAlerts(false);
+    }
+  }
+
+  if (user.isPending) {
     return <LoadingCards />;
   }
 
   if (!isOwner) {
     return (
-      <section className="billing-page">
-        <div className="panel billing-summary-panel">
-          <div className="billing-plan-row">
-            <ShieldAlert size={22} aria-hidden="true" />
-            <h2>Acesso restrito à governança</h2>
-          </div>
-          <p>
-            Apenas o responsável pela governança (<code>owner</code>) pode consultar o consumo
-            medido, as cotas do plano e o histórico de faturas.
-          </p>
-        </div>
+      <section className="panel billing-restricted">
+        <ShieldAlert size={28} aria-hidden="true" />
+        <h1>Acesso restrito à governança</h1>
+        <p>
+          O painel de faturamento, consumo criptográfico e alertas de cota é acessível apenas ao
+          responsável pela governança do ambiente.
+        </p>
       </section>
     );
   }
 
   const usage = usageQuery.data;
-  const planTitle = usage?.planName ? `Plano ${usage.planName}` : 'Plano não configurado';
-  const statusInfo = planStatusMeta(usage?.status ?? 'unconfigured', Boolean(usage?.anchoringAllowed));
-  const quotaPct = usage?.quotaUtilizationPct ?? 0;
-  const clampedPct = Math.min(100, Math.max(0, quotaPct));
-  const progressTone = quotaPct >= 100 ? 'tone-error' : quotaPct >= 85 ? 'tone-warning' : '';
-  const allInvoices = [...(invoicesQuery.data?.invoices ?? []), ...extraInvoices];
-  const hasMoreInvoices = extraHasMore ?? Boolean(invoicesQuery.data?.hasMore);
-  const unconfigured = !usage || usage.status === 'unconfigured' || !usage.plan;
-  const mmLabel = String(selectedCycle.monthIndex + 1).padStart(2, '0');
-  const lastDayLabel = String(selectedCycle.daysInMonth).padStart(2, '0');
+  const invoices = invoicesQuery.data?.invoices ?? [];
+  const planBadge = statusMeta(usage?.status ?? 'inactive');
+
+  const rawPct = usage ? Math.max(0, usage.usagePercent) : 0;
+  const baseBarPct = Math.min(rawPct, 75);
+  const warnBarPct = rawPct > 75 ? Math.min(rawPct, 100) - 75 : 0;
+  const overBarPct = rawPct > 100 ? Math.min(rawPct - 100, 100) : 0;
+  const usageBadgeTone =
+    rawPct >= 100
+      ? 'billing-pill--danger'
+      : rawPct >= 75
+        ? 'billing-pill--warn'
+        : 'billing-pill--ok';
 
   return (
     <div className="billing-page">
-      <div className="billing-header">
-        <div className="billing-header-copy">
-          <h1>Faturamento e consumo medido</h1>
-          <p>Consumo do ciclo atual, cota do plano e histórico de faturas</p>
+      <header className="billing-header">
+        <div>
+          <h1>Faturamento e governança de consumo</h1>
+          <p>Monitoramento de cota criptográfica, reconciliação Stripe e histórico de faturas</p>
         </div>
         <div className="billing-header-actions">
-          <div className="billing-cycle-select-wrap">
-            <select
-              aria-label="Selecionar ciclo de faturamento"
-              className="billing-cycle-select"
-              value={selectedCycleKey}
-              onChange={event => setSelectedCycleKey(event.target.value)}
-            >
-              {cycles.map(cycle => (
-                <option key={cycle.key} value={cycle.key}>
-                  {cycle.label}
-                </option>
-              ))}
-            </select>
-            <ChevronDown size={16} className="billing-cycle-chevron" aria-hidden="true" />
-          </div>
+          <select
+            aria-label="Selecionar ciclo de faturamento"
+            className="billing-cycle-select"
+            value={selectedCycle}
+            onChange={e => setSelectedCycle(e.target.value)}
+          >
+            {cycleOptions.map(opt => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
           <button
             type="button"
             className="billing-portal-btn"
-            disabled={portalBusy}
-            onClick={openStripePortal}
+            onClick={handleOpenPortal}
+            disabled={portalLoading}
           >
-            <span>{portalBusy ? 'Abrindo portal…' : 'Abrir portal Stripe'}</span>
-            <ExternalLink size={16} aria-hidden="true" />
+            <span>{portalLoading ? 'Abrindo…' : 'Abrir portal Stripe'}</span>
+            <ExternalLink size={15} aria-hidden="true" />
           </button>
         </div>
-      </div>
+      </header>
 
-      {actionError ? <Notice error>{actionError}</Notice> : null}
-      {usageQuery.error ? <Notice error>{usageQuery.error.message}</Notice> : null}
+      {portalError ? <Notice error>{portalError}</Notice> : null}
+      {usageQuery.isError ? (
+        <Notice error>
+          {usageQuery.error instanceof Error
+            ? usageQuery.error.message
+            : 'Não foi possível carregar o consumo do ciclo.'}
+        </Notice>
+      ) : null}
 
-      {usageQuery.isPending ? (
-        <LoadingCards />
-      ) : (
-        <>
-          <section className="panel billing-summary-panel" aria-label="Resumo do plano e cota">
-            <div className="billing-summary-top">
-              <div className="billing-plan-row">
-                <h2>{planTitle}</h2>
-                <span className={`billing-status-pill ${statusInfo.tone}`}>
-                  <span className="billing-status-dot" aria-hidden="true" />
-                  {statusInfo.label}
-                </span>
-              </div>
-              <div className="billing-cost-stack">
-                <div className="billing-cost-line">
-                  <span>Base mensal:</span>
-                  <span className="billing-mono">
-                    {formatMoney(usage?.monthlyBaseMinor ?? 0, usage?.currency ?? 'USD')}
-                  </span>
-                </div>
-                <div className="billing-cost-line">
-                  <span>Custo estimado do ciclo:</span>
-                  <strong>
-                    {formatMoney(usage?.estimatedCostMinor ?? 0, usage?.currency ?? 'USD')}
-                  </strong>
-                </div>
-              </div>
-            </div>
-
-            <div className="billing-quota-block">
-              <div className="billing-quota-labels">
-                <span className="billing-quota-ratio">
-                  {usage && usage.includedUnits > 0
-                    ? `${usage.totalUnits.toLocaleString('pt-BR')} / ${usage.includedUnits.toLocaleString('pt-BR')} unidades incluídas`
-                    : `${(usage?.totalUnits ?? 0).toLocaleString('pt-BR')} unidades medidas neste ciclo`}
-                </span>
-                <span className="billing-quota-pct">{Math.round(quotaPct)}%</span>
-              </div>
-              <div
-                className="billing-progress-track"
-                role="progressbar"
-                aria-label="Utilização da cota do plano no ciclo"
-                aria-valuenow={Math.round(quotaPct)}
-                aria-valuemin={0}
-                aria-valuemax={100}
-              >
-                <div
-                  className={`billing-progress-fill ${progressTone}`}
-                  style={{ width: `${clampedPct}%` }}
-                />
-              </div>
-            </div>
-
-            {unconfigured ? (
-              <div className="billing-setup-callout">
-                <p>
-                  Nenhuma assinatura ativa configurada para este tenant. Inicie o checkout para
-                  ativar sua cota mensal e acompanhar o consumo medido.
-                </p>
-                <div className="billing-setup-actions">
-                  <button
-                    type="button"
-                    className="button secondary"
-                    disabled={checkoutBusy !== null}
-                    onClick={() => startCheckout('starter')}
-                  >
-                    {checkoutBusy === 'starter' ? 'Abrindo…' : 'Iniciar plano Starter'}
-                  </button>
-                  <button
-                    type="button"
-                    className="button"
-                    disabled={checkoutBusy !== null}
-                    onClick={() => startCheckout('pro')}
-                  >
-                    {checkoutBusy === 'pro' ? 'Abrindo…' : 'Iniciar plano Pro'}
-                  </button>
-                </div>
-              </div>
-            ) : null}
-          </section>
-
-          <section className="panel billing-chart-panel" aria-label="Consumo diário no ciclo">
-            <div className="billing-chart-header">
-              <div>
-                <h2>Consumo diário no ciclo</h2>
-                <p>
-                  Lotes de verificação medidos por dia (01 a {lastDayLabel} de{' '}
-                  {selectedCycle.monthLower})
-                </p>
-              </div>
-              <div className="billing-chart-legend" aria-hidden="true">
-                <span className="billing-legend-item">
-                  <span className="billing-legend-swatch" />
-                  Volume diário
-                </span>
-                <span className="billing-legend-item">
-                  <span className="billing-legend-dash" />
-                  Média diária
-                </span>
-              </div>
-            </div>
-
-            <div className="billing-chart-body">
-              <div
-                className="billing-chart-plot"
-                style={{ gridTemplateColumns: `repeat(${selectedCycle.daysInMonth}, minmax(0, 1fr))` }}
-                role="img"
-                aria-label={`Gráfico de consumo diário de ${selectedCycle.label}: total de ${(usage?.totalUnits ?? 0).toLocaleString('pt-BR')} unidades`}
-              >
-                {maxDailyUnits > 0 ? (
-                  <div
-                    className="billing-chart-avg-line"
-                    style={{
-                      bottom: `${Math.min(96, Math.max(4, (avgDailyUnits / maxDailyUnits) * 100))}%`,
-                    }}
-                    title={`Média diária: ${Math.round(avgDailyUnits).toLocaleString('pt-BR')} unidades`}
-                  />
-                ) : null}
-                {dailyBars.map(day => {
-                  const pct =
-                    maxDailyUnits > 0 && day.units > 0
-                      ? Math.max(4, Math.round((day.units / maxDailyUnits) * 100))
-                      : 0;
-                  return (
-                    <div
-                      key={day.key}
-                      className={`billing-chart-bar${day.units === 0 ? ' is-zero' : ''}`}
-                      style={{ height: `${pct}%` }}
-                      title={`Dia ${day.shortLabel}: ${day.units.toLocaleString('pt-BR')} unidades`}
-                    />
-                  );
-                })}
-              </div>
-              {maxDailyUnits === 0 ? (
-                <p className="billing-chart-empty-note">
-                  Nenhum lote medido registrado neste ciclo.
-                </p>
-              ) : null}
-              <div className="billing-chart-axis">
-                <span>01/{mmLabel}</span>
-                <span>08/{mmLabel}</span>
-                <span>15/{mmLabel}</span>
-                <span>22/{mmLabel}</span>
-                <span>
-                  {lastDayLabel}/{mmLabel}
-                </span>
-              </div>
-            </div>
-          </section>
-
-          <section className="panel billing-invoices-panel" aria-label="Histórico de faturas">
-            <div className="billing-invoices-header">
-              <h2>Histórico de faturas</h2>
-            </div>
-
-            {invoicesQuery.error ? (
-              <div className="billing-invoices-empty">
-                <Notice error>{invoicesQuery.error.message}</Notice>
-              </div>
-            ) : invoicesQuery.isPending ? (
-              <div className="billing-invoices-empty">
-                <LoadingCards />
-              </div>
-            ) : allInvoices.length === 0 ? (
-              <div className="billing-invoices-empty">
-                <Empty title="Nenhuma fatura registrada">
-                  <p>
-                    As faturas emitidas e liquidadas no Stripe aparecerão automaticamente nesta
-                    tabela.
-                  </p>
-                </Empty>
-              </div>
+      <div className="billing-grid">
+        <div className="billing-main-col">
+          <section className="panel billing-panel" aria-label="Cota e projeção do ciclo">
+            {usageQuery.isPending || !usage ? (
+              <LoadingCards />
             ) : (
               <>
-                <div className="billing-invoices-table-wrap">
-                  <table className="billing-invoices-table" aria-label="Histórico de faturas do tenant">
-                    <thead>
-                      <tr>
-                        <th>Fatura</th>
-                        <th>Período</th>
-                        <th>Status</th>
-                        <th className="col-right">Valor</th>
-                        <th className="col-right">Liquidação</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {allInvoices.map(inv => {
-                        const badge = invoiceStatusMeta(inv.status);
-                        return (
-                          <tr key={inv.id}>
-                            <td className="billing-mono">{inv.id}</td>
-                            <td className="billing-mono billing-muted">
-                              {formatInvoicePeriod(inv)}
-                            </td>
-                            <td>
-                              <span className={`billing-status-pill ${badge.tone}`}>
-                                {badge.label}
-                              </span>
-                            </td>
-                            <td className="billing-mono col-right">
-                              {formatMoney(inv.totalMinor, inv.currency)}
-                            </td>
-                            <td className="billing-mono billing-muted col-right">
-                              {inv.settledAt ? formatDateBr(inv.settledAt) : 'Em aberto'}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-                {hasMoreInvoices ? (
-                  <div className="billing-invoices-footer">
-                    <button
-                      type="button"
-                      className="button secondary"
-                      disabled={loadingMore}
-                      onClick={loadMoreInvoices}
-                    >
-                      {loadingMore ? 'Carregando…' : 'Carregar mais faturas'}
-                    </button>
+                <div className="billing-quota-top">
+                  <div className="billing-plan-title">
+                    <h2>Plano {usage.planName}</h2>
+                    <span className={`billing-pill ${planBadge.tone}`}>● {planBadge.label}</span>
                   </div>
-                ) : null}
+                  <span className="billing-cycle-range">
+                    Ciclo: {formatCycleRange(usage.periodStart, usage.periodEnd)}
+                  </span>
+                </div>
+
+                <div className="billing-quota-metrics">
+                  <div className="billing-quota-count">
+                    {formatUnits(usage.localUnits)}{' '}
+                    <span>/ {formatUnits(usage.includedUnits)} unidades</span>
+                  </div>
+                  <span className={`billing-pill ${usageBadgeTone}`}>
+                    {rawPct >= 75 ? <AlertTriangle size={12} aria-hidden="true" /> : null}
+                    {Math.round(rawPct)}% utilizado
+                  </span>
+                </div>
+
+                <div
+                  className="billing-progress-track"
+                  role="progressbar"
+                  aria-label="Percentual da cota utilizada"
+                  aria-valuenow={Math.min(100, Math.round(rawPct))}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div className="billing-progress-base" style={{ width: `${baseBarPct}%` }} />
+                  {warnBarPct > 0 ? (
+                    <div className="billing-progress-warn" style={{ width: `${warnBarPct}%` }} />
+                  ) : null}
+                  {overBarPct > 0 ? (
+                    <div className="billing-progress-over" style={{ width: `${overBarPct}%` }} />
+                  ) : null}
+                </div>
+
+                <div className="billing-forecast-strip">
+                  <div className="billing-forecast-cell">
+                    <span className="billing-forecast-label">Ritmo atual</span>
+                    <strong className="billing-forecast-value">
+                      {formatUnits(usage.burnRatePerDay)} un/dia
+                    </strong>
+                  </div>
+                  <div className="billing-forecast-cell">
+                    <span className="billing-forecast-label">Projeção do ciclo</span>
+                    <strong className="billing-forecast-value">
+                      {formatUnits(usage.projectedUnits)} un ·{' '}
+                      {formatMoney(usage.projectedCostMinor, usage.currency)}
+                    </strong>
+                  </div>
+                </div>
               </>
             )}
           </section>
-        </>
-      )}
+
+          <section className="panel billing-panel" aria-label="Consumo acumulado versus Stripe">
+            <div className="billing-section-head">
+              <div>
+                <h2>Consumo acumulado vs. reconciliação Stripe</h2>
+                <p>Comparativo entre rollup criptográfico local e medidores faturados</p>
+              </div>
+            </div>
+            <div className="billing-chart-toolbar">
+              <div className="billing-chart-legend">
+                <span className="billing-legend-item">
+                  <span className="billing-swatch-local" aria-hidden="true" />
+                  Consumo local
+                </span>
+                <span className="billing-legend-item">
+                  <span className="billing-swatch-stripe" aria-hidden="true" />
+                  Reconciliação Stripe
+                </span>
+              </div>
+              <div className="billing-segmented" role="group" aria-label="Granularidade do gráfico">
+                <button
+                  type="button"
+                  aria-pressed={granularity === 'daily'}
+                  onClick={() => setGranularity('daily')}
+                >
+                  Diário
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={granularity === 'monthly'}
+                  onClick={() => setGranularity('monthly')}
+                >
+                  Mensal
+                </button>
+              </div>
+            </div>
+            <UsageChart
+              series={usage?.series ?? []}
+              includedUnits={usage?.includedUnits ?? 1000}
+              granularity={granularity}
+            />
+          </section>
+
+          <section className="panel billing-panel" aria-label="Faturas e comprovantes">
+            <div className="billing-section-head">
+              <div>
+                <h2>Faturas e comprovantes</h2>
+              </div>
+              <span className="billing-cycle-range">
+                {invoices.length === 1
+                  ? 'Último ciclo'
+                  : `Últimos ${Math.max(invoices.length, 0)} ciclos`}
+              </span>
+            </div>
+            {invoices.length === 0 ? (
+              <div className="billing-chart-empty">
+                Nenhuma fatura sincronizada para este tenant até o momento.
+              </div>
+            ) : (
+              <div className="billing-table-wrap">
+                <table className="billing-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Fatura</th>
+                      <th scope="col">Período</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Total</th>
+                      <th scope="col">Comprovante</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {invoices.map(inv => {
+                      const badge = invoiceStatusMeta(inv.status);
+                      return (
+                        <tr key={inv.id}>
+                          <td className="billing-mono">{inv.id}</td>
+                          <td>{formatPeriodLabel(inv.period)}</td>
+                          <td>
+                            <span className={`billing-pill ${badge.tone}`}>{badge.label}</span>
+                          </td>
+                          <td className="billing-mono">
+                            {formatMoney(inv.totalMinor, inv.currency)}
+                          </td>
+                          <td>
+                            <span className="billing-invoice-actions">
+                              {inv.invoicePdfUrl ? (
+                                <a
+                                  href={inv.invoicePdfUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  Baixar PDF
+                                </a>
+                              ) : (
+                                <span className="billing-cycle-range">PDF indisponível</span>
+                              )}
+                              {inv.hostedInvoiceUrl ? (
+                                <a
+                                  href={inv.hostedInvoiceUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  aria-label={`Abrir fatura hospedada ${inv.id}`}
+                                  title="Abrir fatura hospedada no Stripe"
+                                >
+                                  <ExternalLink size={14} aria-hidden="true" />
+                                </a>
+                              ) : null}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+
+        <aside className="billing-rail-col" aria-label="Sincronização e alertas de cota">
+          <section className="panel billing-panel">
+            <div className="billing-section-head">
+              <h2>Sincronização Stripe</h2>
+              <RefreshCw size={16} aria-hidden="true" />
+            </div>
+
+            {usage?.stale ? (
+              <div className="billing-sync-banner billing-sync-banner--stale" role="status">
+                <AlertTriangle size={18} aria-hidden="true" />
+                <div>
+                  Reconciliação em modo degradado
+                  <small>
+                    {usage.reconciliationError ||
+                      'Exibindo rollup local enquanto o Stripe responde com erro temporário.'}
+                  </small>
+                </div>
+              </div>
+            ) : usage?.reconciliationStatus === 'reconciled' ? (
+              <div className="billing-sync-banner billing-sync-banner--ok" role="status">
+                <CheckCircle2 size={18} aria-hidden="true" />
+                <div>{formatLag(usage.syncLagSeconds)}</div>
+              </div>
+            ) : (
+              <div className="billing-sync-banner billing-sync-banner--local" role="status">
+                <CheckCircle2 size={18} aria-hidden="true" />
+                <div>
+                  Rollup criptográfico local ativo
+                  <small>Medidor Stripe ainda não vinculado neste ambiente.</small>
+                </div>
+              </div>
+            )}
+
+            <div className="billing-sync-row">
+              <span>Divergência</span>
+              <strong className="billing-mono">
+                {formatUnits(Math.abs(usage?.divergenceUnits ?? 0))} unidades
+              </strong>
+            </div>
+
+            <button
+              type="button"
+              className="billing-sync-btn"
+              onClick={handleReconcileNow}
+              disabled={reconciling}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              <span>{reconciling ? 'Reconciliando…' : 'Reconciliar agora'}</span>
+            </button>
+          </section>
+
+          <section className="panel billing-panel">
+            <div className="billing-section-head">
+              <div>
+                <h2>Alertas de cota</h2>
+                <p>Gatilhos automáticos de consumo</p>
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveAlerts}>
+              <div className="billing-alerts-list">
+                {alertRows.map((row, index) => {
+                  const statusLabel = row.triggered
+                    ? 'Disparado'
+                    : row.enabled
+                      ? 'Ativo'
+                      : 'Inativo';
+                  const statusTone = row.triggered
+                    ? 'billing-pill--warn'
+                    : row.enabled
+                      ? 'billing-pill--ok'
+                      : 'billing-pill--muted';
+                  return (
+                    <div className="billing-alert-row" key={index}>
+                      <div className="billing-alert-left">
+                        <span className="billing-pct-input-wrap">
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            step={1}
+                            aria-label={`Percentual do alerta ${index + 1}`}
+                            className="billing-pct-input"
+                            value={row.thresholdPercent}
+                            onChange={e => {
+                              const nextPct = Number(e.target.value);
+                              setAlertRows(prev =>
+                                prev.map((item, i) =>
+                                  i === index ? { ...item, thresholdPercent: nextPct } : item,
+                                ),
+                              );
+                            }}
+                          />
+                          <span className="billing-pct-suffix">%</span>
+                        </span>
+                        <span className={`billing-pill ${statusTone}`}>{statusLabel}</span>
+                      </div>
+                      <label className="billing-toggle">
+                        <input
+                          type="checkbox"
+                          aria-label={`Ativar alerta de ${row.thresholdPercent}%`}
+                          checked={row.enabled}
+                          onChange={e => {
+                            const checked = e.target.checked;
+                            setAlertRows(prev =>
+                              prev.map((item, i) =>
+                                i === index ? { ...item, enabled: checked } : item,
+                              ),
+                            );
+                          }}
+                        />
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="billing-alert-field">
+                <label htmlFor="billing-alert-channel">Canal de notificação</label>
+                <select
+                  id="billing-alert-channel"
+                  value={alertChannel}
+                  onChange={e => setAlertChannel(e.target.value === 'webhook' ? 'webhook' : 'email')}
+                >
+                  <option value="email">E-mail</option>
+                  <option value="webhook">Webhook HTTP(S)</option>
+                </select>
+              </div>
+
+              <div className="billing-alert-field">
+                <label htmlFor="billing-alert-destination">Destino das notificações</label>
+                <input
+                  id="billing-alert-destination"
+                  type={alertChannel === 'email' ? 'email' : 'url'}
+                  placeholder={
+                    alertChannel === 'email'
+                      ? 'financeiro@empresa.com.br'
+                      : 'https://alertas.empresa.com.br/webhook'
+                  }
+                  value={alertDestination}
+                  onChange={e => setAlertDestination(e.target.value)}
+                />
+              </div>
+
+              {alertFeedback ? (
+                <Notice error={alertFeedback.kind === 'error'}>{alertFeedback.text}</Notice>
+              ) : null}
+
+              <button type="submit" className="billing-save-btn" disabled={savingAlerts}>
+                {savingAlerts ? 'Salvando…' : 'Salvar alertas'}
+              </button>
+            </form>
+          </section>
+        </aside>
+      </div>
     </div>
   );
 }
