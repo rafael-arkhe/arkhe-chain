@@ -1,4 +1,4 @@
-use arkhe_telemetry::{HTTP_SPAN_ATTRIBUTES, JSON_LOG_FIELDS};
+use arkhe_orchestration_telemetry::{HTTP_SPAN_ATTRIBUTES, JSON_LOG_FIELDS};
 use std::path::Path;
 
 fn extract_const_array(source: &str, const_name: &str) -> Vec<String> {

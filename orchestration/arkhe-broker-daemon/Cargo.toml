@@ -14,7 +14,7 @@ arkhe-kernel = { path = "../../kernel/arkhe-kernel", features = ["sqlite-broker"
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
-arkhe-telemetry.workspace = true
+arkhe-telemetry = { package = "arkhe-orchestration-telemetry", path = "../arkhe-telemetry" }
 arkhe-supervisor = { path = "../arkhe-supervisor" }
 async-trait.workspace = true
 blake3.workspace = true

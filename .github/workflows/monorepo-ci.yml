@@ -74,15 +74,33 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
           enable-sccache: "true"
-      - name: Validar unicidade dos 6 crates centrais via cargo metadata
+      - name: Validar unicidade de todos os crates do workspace via cargo metadata
         run: |
+          set -euo pipefail
+          python3 -c '
+          import collections, pathlib, tomllib
+          ws = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+          by_name = collections.defaultdict(list)
+          for member in ws["members"]:
+              manifest = pathlib.Path(member) / "Cargo.toml"
+              pkg = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"]
+              by_name[pkg].append(str(manifest))
+          duplicates = {name: paths for name, paths in by_name.items() if len(paths) > 1}
+          assert not duplicates, f"Nomes de pacotes duplicados no workspace: {duplicates}"
+          print(f"OK: {len(by_name)} membros do workspace com nomes de pacote unicos.")
+          '
           cargo metadata --no-deps --format-version 1 --locked | python3 -c '
-          import sys, json
+          import collections, json, sys
           m = json.load(sys.stdin)
+          by_name = collections.defaultdict(list)
+          for p in m["packages"]:
+              by_name[p["name"]].append(p["manifest_path"])
+          duplicates = {name: paths for name, paths in by_name.items() if len(paths) > 1}
+          assert not duplicates, f"Pacotes duplicados em cargo metadata: {duplicates}"
           for core in ["arkhe-core", "arkhe-kernel", "arkhe-governance", "arkhe-verify-core", "arkhe-wormgraph", "arkhe-runtime"]:
-              hits = [p["manifest_path"] for p in m["packages"] if p["name"] == core]
+              hits = by_name.get(core, [])
               assert len(hits) == 1, f"{core} expected 1, got {hits}"
-          print("OK: 6 crates centrais unicos no workspace.")
+          print(f"OK: {len(by_name)} pacotes unicos e 6 crates centrais validados no workspace.")
           '
       - name: Validar compilação no_std bare-metal do arkhe-kernel
         run: cargo check --locked -p arkhe-kernel --no-default-features --features baremetal

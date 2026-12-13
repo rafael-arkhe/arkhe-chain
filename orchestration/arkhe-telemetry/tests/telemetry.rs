@@ -1,4 +1,6 @@
-use arkhe_telemetry::{capture_context, restore_parent, HTTP_SPAN_ATTRIBUTES, JSON_LOG_FIELDS};
+use arkhe_orchestration_telemetry::{
+    capture_context, restore_parent, HTTP_SPAN_ATTRIBUTES, JSON_LOG_FIELDS,
+};
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -56,7 +58,7 @@ async fn http_middleware_extracts_traceparent_emits_json_logs_exports_spans_and_
         )
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("arkhe-telemetry-test")));
 
-    let app = arkhe_telemetry::http::instrument(
+    let app = arkhe_orchestration_telemetry::http::instrument(
         Router::new()
             .route(
                 "/v1/ping",

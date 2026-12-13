@@ -1,5 +1,9 @@
+# DEPRECATED: Crate duplicado legado mantido temporariamente para chamadores
+# existentes de orquestração e P2P até a consolidação definitiva em `kernel/arkhe-telemetry`.
+# Novos crates não devem adotar `arkhe-orchestration-telemetry`; utilize `arkhe-telemetry`
+# (`kernel/arkhe-telemetry`).
 [package]
-name = "arkhe-telemetry"
+name = "arkhe-orchestration-telemetry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
