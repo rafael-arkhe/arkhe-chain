@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Guarda unificada dos 4 workspaces Rust independentes do repositório arkhe-chain.
+"""Guarda unificada dos workspaces Rust do repositório arkhe-chain.
 
-Valida, para cada workspace (`Cargo.toml`, `packaging/core/Cargo.toml`,
-`integration/arkhe-ritual/Cargo.toml` e `integration/arkhe-pix/Cargo.toml`):
+Valida, para cada workspace configurado (atualmente o workspace raiz consolidado `Cargo.toml`):
 1. Sintaxe TOML válida e ausência de chaves duplicadas no manifesto raiz e nos membros.
 2. Unicidade de nomes de pacote (`[package].name`) dentro de cada workspace.
 3. Integridade do `Cargo.lock` correspondente (TOML válido e sem entradas `[[package]]`
@@ -16,14 +15,12 @@ import argparse
 import glob
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 WORKSPACES: tuple[str, ...] = (
     "Cargo.toml",
-    "packaging/core/Cargo.toml",
-    "integration/arkhe-ritual/Cargo.toml",
-    "integration/arkhe-pix/Cargo.toml",
 )
 
 
@@ -184,7 +181,7 @@ def check_all_workspaces(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Valida manifestos TOML, nomes de pacote e Cargo.lock dos 4 workspaces Rust."
+        description="Valida manifestos TOML, nomes de pacote e Cargo.lock dos workspaces Rust configurados."
     )
     parser.add_argument(
         "--repo-root",
@@ -209,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(
-        f"[OK] Todos os {len(WORKSPACES)} workspaces Rust independentes validados com --locked."
+        f"[OK] Todos os {len(WORKSPACES)} workspace(s) Rust validados com --locked."
     )
     return 0
 

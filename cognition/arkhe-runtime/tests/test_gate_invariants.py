@@ -2,21 +2,36 @@
 
 from __future__ import annotations
 
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import time
 import unittest
+from pathlib import Path
 
 import blake3
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import numpy as np
+from arkhe_runtime.eval_receipt import (
+    ConstitutionalEnvelopeSummary,
+    EvaluationReceipt,
+    GuardrailPolicyDeltaSummary,
+    StepMetricsSummary,
+    quantize_e6,
+    sign_evaluation_receipt,
+)
 from arkhe_runtime.gate import (
+    GATE_LEASE_DOMAIN,
+    REJECTED_PAYLOAD_TOO_LARGE,
+    REJECTED_SIDECAR_UNAVAILABLE,
+    SIDECAR_SOCKET_ENV,
     ForgettingAttestation,
     GateDecision,
     GatePolicy,
     MetacognitiveGate,
-    REJECTED_PAYLOAD_TOO_LARGE,
-    REJECTED_SIDECAR_UNAVAILABLE,
     RustAuthorityClient,
-    SIDECAR_SOCKET_ENV,
     SelfImprovementProposal,
     SidecarGateClient,
     compute_weights_hash,
@@ -29,6 +44,7 @@ from cryptography.hazmat.primitives.serialization import (
     Encoding,
     NoEncryption,
     PrivateFormat,
+    PublicFormat,
 )
 
 _TEST_EVAL_PRIV = Ed25519PrivateKey.generate()
@@ -124,9 +140,7 @@ def _make_valid_proposal(
         weights_before=weights_before,
         weights_after=weights_after,
         model_hash_before=(
-            compute_weights_hash(weights_before)
-            if model_hash_before is None
-            else model_hash_before
+            compute_weights_hash(weights_before) if model_hash_before is None else model_hash_before
         ),
         target_scope=target_scope,
         evaluation_receipt=receipt,
@@ -134,7 +148,9 @@ def _make_valid_proposal(
 
 
 def _is_sha256_hex(value: str) -> bool:
-    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    return (
+        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    )
 
 
 class _SignedTestAuthorityClient(RustAuthorityClient):
@@ -165,7 +181,9 @@ class _SignedTestAuthorityClient(RustAuthorityClient):
             "ledger_entry_hash": "b" * 64,
             "runtime_id": self.runtime_id,
         }
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        canonical = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical).digest()
         lease = {
             "lease_id": payload["lease_id"],
@@ -812,7 +830,9 @@ class SidecarGateClientTests(unittest.TestCase):
         else:
             sidecar_bin = _find_governance_sidecar_binary()
             if sidecar_bin is None:
-                self.skipTest("governance-sidecar binary not built and ARKHE_GOVERNANCE_SIDECAR_SOCKET unset")
+                self.skipTest(
+                    "governance-sidecar binary not built and ARKHE_GOVERNANCE_SIDECAR_SOCKET unset"
+                )
             tmpdir_ctx = tempfile.TemporaryDirectory()
             sock_path = Path(tmpdir_ctx.name) / "sidecar.sock"
             ledger_path = Path(tmpdir_ctx.name) / "audit.ndjson"
@@ -821,7 +841,9 @@ class SidecarGateClientTests(unittest.TestCase):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            self.assertTrue(_wait_for_socket(sock_path, timeout_secs=5.0), "sidecar failed to bind socket")
+            self.assertTrue(
+                _wait_for_socket(sock_path, timeout_secs=5.0), "sidecar failed to bind socket"
+            )
 
         try:
             projector = LifelongProjector(seed=7)

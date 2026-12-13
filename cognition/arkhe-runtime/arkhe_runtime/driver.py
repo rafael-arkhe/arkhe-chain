@@ -18,7 +18,9 @@ class IntrinsicDriver:
         recent_vetoes: int,
         external_goal: str | None = None,
     ) -> dict:
-        viability = {"CRITICAL_STRESS": 1.0, "NOMINAL_ACTIVE": 0.15, "NOMINAL_IDLE": 0.0}.get(anchor, 0.2)
+        viability = {"CRITICAL_STRESS": 1.0, "NOMINAL_ACTIVE": 0.15, "NOMINAL_IDLE": 0.0}.get(
+            anchor, 0.2
+        )
         viability = max(viability, 0.5 * arousal if anchor == "CRITICAL_STRESS" else 0.0)
         competence = max(prediction_error, sensory_energy)
         alignment = min(1.0, recent_vetoes / 3.0)
@@ -28,9 +30,19 @@ class IntrinsicDriver:
             "ALIGNMENT": alignment,
         }
         if anchor == "CRITICAL_STRESS":
-            return {"goal": "VIABILITY", "source": "endogenous", "scores": scores, "urgency": scores["VIABILITY"]}
+            return {
+                "goal": "VIABILITY",
+                "source": "endogenous",
+                "scores": scores,
+                "urgency": scores["VIABILITY"],
+            }
         if external_goal in scores:
-            return {"goal": external_goal, "source": "external", "scores": scores, "urgency": scores[external_goal]}
+            return {
+                "goal": external_goal,
+                "source": "external",
+                "scores": scores,
+                "urgency": scores[external_goal],
+            }
         goal = max(scores, key=scores.get)
         urgency = scores[goal]
         if urgency < 0.05:

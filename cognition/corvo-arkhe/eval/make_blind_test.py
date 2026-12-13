@@ -13,12 +13,12 @@ nao e -- e julgamento de quem conhece a voz. Eu escrevi a especificacao e os
 bracos gerados, entao nao posso ser juiz cego do meu proprio texto. Esta
 perna e sua.
 """
+
 from __future__ import annotations
 
 import json
 import os
 import random
-import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEED = 7331
@@ -45,15 +45,13 @@ def main():
     gen = load(os.path.join(arms, CANDIDATE_ARM), tagged=False)
 
     rng = random.Random(SEED)
-    gen = rng.sample(gen, len(real))      # mesmo n dos reais: 50/50
+    gen = rng.sample(gen, len(real))  # mesmo n dos reais: 50/50
     items = real + gen
     rng.shuffle(items)
 
-    key = {str(i + 1): {"label": it["label"], "src": it["src"]}
-           for i, it in enumerate(items)}
+    key = {str(i + 1): {"label": it["label"], "src": it["src"]} for i, it in enumerate(items)}
     with open(os.path.join(HERE, "blind-key.json"), "w", encoding="utf-8") as fh:
-        json.dump({"seed": SEED, "n": len(items), "key": key}, fh,
-                  ensure_ascii=False, indent=2)
+        json.dump({"seed": SEED, "n": len(items), "key": key}, fh, ensure_ascii=False, indent=2)
 
     n = len(items)
     L = []
@@ -73,7 +71,7 @@ def main():
     w("`G` se foi gerada — e rode:")
     w("")
     w("```bash")
-    w("python -I eval/score_blind.py \"RGGRG...\"")
+    w('python -I eval/score_blind.py "RGGRG..."')
     w("```")
     w("")
     w("Chute quando não souber; não pule. O número que importa não é quantas")

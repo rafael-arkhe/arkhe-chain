@@ -23,8 +23,8 @@ use tracing_subscriber::layer::SubscriberExt;
 struct Journal;
 #[async_trait]
 impl ProofJournal for Journal {
-    async fn record(&self, _proof: &CitationProof) -> Result<(), String> {
-        Ok(())
+    async fn record(&self, _proof: &CitationProof) -> Result<String, String> {
+        Ok("test-receipt-id".into())
     }
 }
 

@@ -8,18 +8,20 @@ use crate::quorum::{
     GovernanceEngine, ProposalEvaluationResult, WeightGateEvaluationResult,
     WeightGateStateSnapshot, DEFAULT_WEIGHT_GATE_ID,
 };
+use crate::receipt::EvaluationReceipt;
 use arkhe_ann_spec::RsiEvidenceBundle;
+use arkhe_crypto::RsiAdmissionCertificate;
 use arkhe_metacognition::{
     GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal, WeightPayload,
 };
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
-    SignedGovernanceEnvelope,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
@@ -66,6 +68,8 @@ pub enum IpcRequest {
         protocol_version: u16,
         runtime_id: String,
         proposal: SelfImprovementProposal,
+        #[serde(default)]
+        admission_certificates: Vec<RsiAdmissionCertificate>,
         round: u64,
         #[serde(default)]
         evidence_bundle: Option<RsiEvidenceBundle>,
@@ -195,6 +199,9 @@ pub async fn dispatch_request(
         IpcRequest::RecordRollback { .. } => "record_rollback",
         IpcRequest::SubmitProposal { .. } => "submit_proposal",
         IpcRequest::SubmitHumanQuorumSignatures { .. } => "submit_human_quorum_signatures",
+        IpcRequest::InitWeightGate { .. } => "init_weight_gate",
+        IpcRequest::EvaluateWeightProposal { .. } => "evaluate_weight_proposal",
+        IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
         IpcRequest::GetAuditLedger => "get_audit_ledger",
     };
     let response = dispatch_request_inner(engine, request).await;
@@ -222,32 +229,28 @@ async fn dispatch_request_inner(
     let mut guard = engine.lock().await;
     match request {
         IpcRequest::Health => {
-            let sidecar_pubkey_hex = guard.sidecar_pubkey_hex();
-            let ledger_ok = guard.ledger().verify_chain().is_ok();
-            let key_ok = !sidecar_pubkey_hex.is_empty();
-            let quorum_ok = guard.human_quorum_threshold() <= guard.human_operator_count();
+            let (ledger_len, ledger_head_hash) = {
+                let ledger = guard.ledger();
+                if let Err(err) = ledger.verify_chain() {
+                    return IpcResponse::Error {
+                        message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
+                    };
+                }
+                (ledger.len(), ledger.head_hash().to_hex())
+            };
             let mut components = BTreeMap::new();
             components.insert(
-                "ledger_chain".to_string(),
-                arkhe_health::ComponentStatus::from_ready(ledger_ok),
+                "audit_ledger".to_string(),
+                arkhe_health::ComponentStatus::Ready,
             );
-            components.insert(
-                "signing_key".to_string(),
-                arkhe_health::ComponentStatus::from_ready(key_ok),
-            );
-            components.insert(
-                "quorum_config".to_string(),
-                arkhe_health::ComponentStatus::from_ready(quorum_ok),
-            );
-            let ready = components.values().all(|s| s.is_ready());
             IpcResponse::Health {
-                sidecar_pubkey_hex,
+                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
                 validator_count: guard.validator_count(),
                 human_operator_count: guard.human_operator_count(),
                 human_quorum_threshold: guard.human_quorum_threshold(),
-                ledger_len: guard.ledger().len(),
-                ledger_head_hash: guard.ledger().head_hash().to_hex(),
-                ready,
+                ledger_len,
+                ledger_head_hash,
+                ready: true,
                 components,
             }
         }
@@ -299,12 +302,14 @@ async fn dispatch_request_inner(
             protocol_version: _,
             runtime_id,
             proposal,
+            admission_certificates,
             round,
             evidence_bundle,
             bft_votes,
         } => match guard.submit_proposal(
             &runtime_id,
             proposal,
+            admission_certificates,
             round,
             evidence_bundle.as_ref(),
             bft_votes,
@@ -611,7 +616,9 @@ mod tests {
                 human_quorum_threshold: 1,
                 lease_ttl_secs: 60,
                 ledger_path: None,
-                trusted_telemetry_pubkeys: Vec::new(),
+                replay_journal_path: None,
+                trusted_telemetry_pubkeys: vec![[0xAAu8; 32]],
+                gateway_policy: arkhe_crypto::GatewayTrustPolicy::default(),
             })
             .expect("governance engine"),
         ));

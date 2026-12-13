@@ -7,6 +7,7 @@ server-side admission probes confirming:
   2. Unsigned image is REJECTED.
   3. Image signed by an unauthorized OIDC identity is REJECTED.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -14,8 +15,8 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Callable
 
 DIGEST_RE = re.compile(r"^[^@\s]+@sha256:[a-f0-9]{64}$")
 WEBHOOK_NAME_DEFAULT = "policy.sigstore.dev"
@@ -23,7 +24,9 @@ WEBHOOK_NAME_DEFAULT = "policy.sigstore.dev"
 
 def validate_image_ref(ref: str, label: str) -> None:
     if not ref or "*" in ref or not DIGEST_RE.match(ref):
-        raise ValueError(f"{label} must be an exact digest-pinned image ref without wildcards: {ref!r}")
+        raise ValueError(
+            f"{label} must be an exact digest-pinned image ref without wildcards: {ref!r}"
+        )
 
 
 def build_probe_pod_manifest(name: str, namespace: str, image_ref: str) -> dict:
@@ -126,7 +129,9 @@ def run_admission_probes(
     all_passed = True
 
     for probe_name, image_ref, expect_admitted in probes:
-        manifest = build_probe_pod_manifest(f"arkhe-probe-{probe_name.replace('_', '-')}", namespace, image_ref)
+        manifest = build_probe_pod_manifest(
+            f"arkhe-probe-{probe_name.replace('_', '-')}", namespace, image_ref
+        )
         rc, stdout, stderr = runner(
             ["apply", "--dry-run=server", "-f", "-"],
             json.dumps(manifest),
@@ -161,7 +166,9 @@ def run_admission_probes(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Kubernetes staging ClusterImagePolicy admission probes.")
+    parser = argparse.ArgumentParser(
+        description="Run Kubernetes staging ClusterImagePolicy admission probes."
+    )
     parser.add_argument("--namespace", default="arkhe-system")
     parser.add_argument("--signed-image", required=True)
     parser.add_argument("--unsigned-image", required=True)

@@ -1,4 +1,5 @@
 """Append-only audit log."""
+
 import json
 import time
 

@@ -11,7 +11,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import check_rust_workspaces as guard
+import check_rust_workspaces as guard  # noqa: E402
 
 
 class CheckRustWorkspacesTest(unittest.TestCase):
