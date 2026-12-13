@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -35,9 +36,9 @@ from arkhe_runtime.attestation_bridge import (
     DEFAULT_MODEL_ADDRESS,
     GateTransitionAttestation,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.gate import (
-    AuthorityProvider,
+    SIDECAR_SOCKET_ENV,
+    GateProfile,
     MetacognitiveGate,
     SelfImprovementProposal,
     compute_weights_hash,
@@ -516,9 +517,12 @@ class LifelongProjector:
         attestation_client: object | None = None,
         registry_client: object | None = None,
         model_address: str = DEFAULT_MODEL_ADDRESS,
+        *,
+        gate_profile: GateProfile | None = None,
         stylus_client: StylusGateClient | None = None,
-        stylus_signing_key: Any = None,
+        stylus_signing_key: Ed25519PrivateKey | None = None,
         target_model_address: str = DEFAULT_MODEL_ADDRESS,
+        onchain_adapter: Any | None = None,
     ):
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim
@@ -531,10 +535,10 @@ class LifelongProjector:
         self.attestation_client = attestation_client
         self.registry_client = registry_client
         self.model_address = model_address
-        self.receipt_issuer = receipt_issuer
         self.stylus_client = stylus_client
         self.stylus_signing_key = stylus_signing_key
         self.target_model_address = target_model_address
+        self.onchain_adapter = onchain_adapter
         self._stylus_nonce = 0
         self.last_stylus_payload: StylusTransitionPayload | None = None
         self.last_stylus_result: StylusSubmissionResult | None = None
@@ -547,19 +551,19 @@ class LifelongProjector:
         self.b_r = 0.0
         self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
         self.b_x = np.zeros(4)
-        resolved_trusted_pubkeys = trusted_evaluator_pubkeys
-        if (
-            evaluator_key_registry is None
-            and resolved_trusted_pubkeys is None
-            and receipt_issuer is not None
-            and hasattr(receipt_issuer, "pubkey_hex")
-        ):
-            resolved_trusted_pubkeys = (receipt_issuer.pubkey_hex,)
+        has_sidecar = authority_client is not None or bool(os.environ.get(SIDECAR_SOCKET_ENV))
+        effective_profile = (
+            gate_profile
+            if gate_profile is not None
+            else (GateProfile.PRODUCTION if has_sidecar else GateProfile.LOCAL_LAB)
+        )
         self.gate = (
             gate
             if (gate is not None or not enforce_gate)
             else MetacognitiveGate(
                 initial_weights=self._encoder_weights(),
+                profile=effective_profile,
+                forgetting_probe=lambda _before, after: self.forgetting_of(after),
                 authority_client=authority_client,
                 evaluator_key_registry=evaluator_key_registry,
                 trusted_evaluator_pubkeys=resolved_trusted_pubkeys,
