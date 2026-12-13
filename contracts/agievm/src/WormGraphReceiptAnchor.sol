@@ -2,201 +2,140 @@
 pragma solidity 0.8.28;
 
 /// @title WormGraphReceiptAnchor
-/// @notice Contrato canônico de ancoragem on-chain de raízes AKG-MMR-v2 do arkhe-wormgraph
-///         vinculadas aos hashes de recibo emitidos pelo ActionGate.sol.
-/// @dev Impõe autorização explícita de submetedores, contagem monotônica de folhas MMR
-///      por (tenantIdHash, streamIdHash) e replay idempotente exato sem duplicação de eventos.
+/// @notice Contrato isolado de ancoragem de memória episódica on-chain (AGIEVM Stage 1).
+/// @dev Restringe `anchorReceipt` exclusivamente ao `ActionGate` vinculado, mantendo sequência
+///      monotônica, encadeamento por `parentHash` e raiz MMR determinística sem dependências Rust.
 contract WormGraphReceiptAnchor {
-    /// @notice Registro imutável de um checkpoint AKG-MMR-v2 ancorado on-chain.
-    struct CheckpointRecord {
-        uint64 leafCount;
-        uint64 mmrSize;
+    error Unauthorized();
+    error ZeroAddress();
+    error ActionGateAlreadySet();
+    error InvalidReceiptHash();
+    error DuplicateReceipt();
+
+    struct AnchoredReceipt {
+        bytes32 receiptHash;
+        bytes32 parentHash;
+        bytes32 modelId;
+        bytes32 chatSeed;
+        uint64 sequence;
         bytes32 mmrRoot;
-        bytes32 profileDigest;
-        bytes32 coveredUpToHash;
-        bytes32 actionGateReceiptHash;
-        uint256 anchoredAt;
-        address submitter;
     }
 
-    /// @notice Emitido quando uma nova raiz de checkpoint AKG-MMR-v2 é ancorada on-chain.
+    event ActionGateBound(address indexed actionGate);
+
     event ReceiptAnchored(
-        bytes32 indexed streamKey,
-        bytes32 indexed mmrRoot,
-        bytes32 indexed actionGateReceiptHash,
-        uint64 leafCount,
-        uint64 mmrSize,
-        bytes32 coveredUpToHash,
-        bytes32 profileDigest,
-        address submitter
+        bytes32 indexed receiptHash,
+        bytes32 indexed parentHash,
+        bytes32 indexed modelId,
+        bytes32 chatSeed,
+        uint64 sequence,
+        bytes32 mmrRoot
     );
 
-    /// @notice Emitido quando a autorização de um submetedor é atualizada pelo deployer.
-    event SubmitterUpdated(address indexed submitter, bool authorized);
-
-    error ZeroAddress();
-    error UnauthorizedDeployer(address caller);
-    error UnauthorizedSubmitter(address caller);
-    error InvalidCheckpointParameters();
-    error NonMonotonicLeafCount(uint64 provided, uint64 current);
-    error ConflictingCheckpointReplay(uint64 leafCount, bytes32 existingRoot, bytes32 providedRoot);
-
-    /// @notice Endereço responsável pela governança de submetedores autorizados.
     address public immutable deployer;
+    address public actionGate;
+    uint64 public sequence;
+    bytes32 public latestReceiptHash;
+    bytes32 public mmrRoot;
+    uint8 public maxPeakHeight;
 
-    /// @notice Conjunto de submetedores autorizados a ancorar checkpoints.
-    mapping(address => bool) public authorizedSubmitters;
+    mapping(uint8 => bytes32) public peaks;
+    mapping(uint64 => AnchoredReceipt) private _receiptsBySequence;
+    mapping(bytes32 => uint64) public sequenceByReceiptHash;
 
-    /// @notice Última contagem monotônica de folhas registrada por streamKey.
-    mapping(bytes32 => uint64) public latestLeafCount;
-
-    /// @notice Último checkpoint registrado por streamKey.
-    mapping(bytes32 => CheckpointRecord) private _latestCheckpoints;
-
-    /// @notice Histórico imutável de checkpoints por (streamKey, leafCount).
-    mapping(bytes32 => mapping(uint64 => CheckpointRecord)) private _checkpointsByLeafCount;
-
-    /// @notice Índice auxiliar de actionGateReceiptHash para a raiz MMR ancorada.
-    mapping(bytes32 => bytes32) public receiptToRoot;
-
-    /// @param initialSubmitter Endereço inicial autorizado a submeter checkpoints (além do deployer).
-    constructor(address initialSubmitter) {
-        if (initialSubmitter == address(0)) {
-            revert ZeroAddress();
-        }
+    constructor(address actionGate_) {
         deployer = msg.sender;
-        authorizedSubmitters[msg.sender] = true;
-        emit SubmitterUpdated(msg.sender, true);
-        if (initialSubmitter != msg.sender) {
-            authorizedSubmitters[initialSubmitter] = true;
-            emit SubmitterUpdated(initialSubmitter, true);
+        if (actionGate_ != address(0)) {
+            actionGate = actionGate_;
+            emit ActionGateBound(actionGate_);
         }
     }
 
-    /// @notice Atualiza a autorização de um submetedor. Restrito ao deployer.
-    function setSubmitter(address submitter, bool authorized) external {
-        if (msg.sender != deployer) {
-            revert UnauthorizedDeployer(msg.sender);
-        }
-        if (submitter == address(0)) {
-            revert ZeroAddress();
-        }
-        authorizedSubmitters[submitter] = authorized;
-        emit SubmitterUpdated(submitter, authorized);
+    /// @notice Vincula o contrato `ActionGate` autorizado uma única vez; restrito ao deployer.
+    function setActionGate(address actionGate_) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (actionGate_ == address(0)) revert ZeroAddress();
+        if (actionGate != address(0)) revert ActionGateAlreadySet();
+
+        actionGate = actionGate_;
+        emit ActionGateBound(actionGate_);
     }
 
-    /// @notice Calcula a chave canônica de fluxo a partir dos hashes de tenant e stream.
-    function computeStreamKey(bytes32 tenantIdHash, bytes32 streamIdHash) public pure returns (bytes32) {
-        return keccak256(abi.encode(tenantIdHash, streamIdHash));
-    }
-
-    /// @notice Ancora uma nova raiz de checkpoint AKG-MMR-v2 com validação monotônica de leafCount.
-    /// @dev Replay exato para o leafCount atual retorna `false` sem emitir novo evento.
-    ///      Qualquer divergência de campos para o mesmo leafCount ou regressão de leafCount reverte.
-    function anchorCheckpoint(
-        bytes32 tenantIdHash,
-        bytes32 streamIdHash,
-        uint64 leafCount,
-        uint64 mmrSize,
-        bytes32 mmrRoot,
-        bytes32 profileDigest,
-        bytes32 coveredUpToHash,
-        bytes32 actionGateReceiptHash
-    ) external returns (bool newlyAnchored) {
-        if (!authorizedSubmitters[msg.sender]) {
-            revert UnauthorizedSubmitter(msg.sender);
+    /// @notice Ancora um recibo de execução aprovado exclusivamente a partir do `ActionGate`.
+    function anchorReceipt(bytes32 receiptHash, bytes32 modelId, bytes32 chatSeed)
+        external
+        returns (uint64 seq, bytes32 parentHash, bytes32 newMmrRoot)
+    {
+        if (msg.sender != actionGate || actionGate == address(0)) {
+            revert Unauthorized();
         }
-        if (
-            tenantIdHash == bytes32(0) || streamIdHash == bytes32(0) || leafCount == 0 || mmrSize < leafCount
-                || mmrRoot == bytes32(0) || profileDigest == bytes32(0) || coveredUpToHash == bytes32(0)
-        ) {
-            revert InvalidCheckpointParameters();
+        if (receiptHash == bytes32(0)) {
+            revert InvalidReceiptHash();
+        }
+        if (sequenceByReceiptHash[receiptHash] != 0) {
+            revert DuplicateReceipt();
         }
 
-        bytes32 streamKey = computeStreamKey(tenantIdHash, streamIdHash);
-        uint64 currentLeafCount = latestLeafCount[streamKey];
+        parentHash = latestReceiptHash;
+        uint64 leafIndex = sequence;
+        seq = leafIndex + 1;
 
-        if (leafCount == currentLeafCount) {
-            CheckpointRecord storage existing = _checkpointsByLeafCount[streamKey][leafCount];
-            if (
-                existing.mmrRoot == mmrRoot && existing.mmrSize == mmrSize && existing.profileDigest == profileDigest
-                    && existing.coveredUpToHash == coveredUpToHash
-                    && existing.actionGateReceiptHash == actionGateReceiptHash
-            ) {
-                return false;
-            }
-            revert ConflictingCheckpointReplay(leafCount, existing.mmrRoot, mmrRoot);
-        }
+        newMmrRoot = _appendMmrLeaf(receiptHash, leafIndex);
 
-        if (leafCount < currentLeafCount) {
-            revert NonMonotonicLeafCount(leafCount, currentLeafCount);
-        }
-
-        CheckpointRecord memory record = CheckpointRecord({
-            leafCount: leafCount,
-            mmrSize: mmrSize,
-            mmrRoot: mmrRoot,
-            profileDigest: profileDigest,
-            coveredUpToHash: coveredUpToHash,
-            actionGateReceiptHash: actionGateReceiptHash,
-            anchoredAt: block.timestamp,
-            submitter: msg.sender
+        sequence = seq;
+        latestReceiptHash = receiptHash;
+        mmrRoot = newMmrRoot;
+        sequenceByReceiptHash[receiptHash] = seq;
+        _receiptsBySequence[seq] = AnchoredReceipt({
+            receiptHash: receiptHash,
+            parentHash: parentHash,
+            modelId: modelId,
+            chatSeed: chatSeed,
+            sequence: seq,
+            mmrRoot: newMmrRoot
         });
 
-        latestLeafCount[streamKey] = leafCount;
-        _latestCheckpoints[streamKey] = record;
-        _checkpointsByLeafCount[streamKey][leafCount] = record;
+        emit ReceiptAnchored(receiptHash, parentHash, modelId, chatSeed, seq, newMmrRoot);
+    }
 
-        if (actionGateReceiptHash != bytes32(0)) {
-            receiptToRoot[actionGateReceiptHash] = mmrRoot;
+    /// @notice Retorna o recibo ancorado para um número de sequência específico.
+    function getReceipt(uint64 seq) external view returns (AnchoredReceipt memory) {
+        return _receiptsBySequence[seq];
+    }
+
+    function _appendMmrLeaf(bytes32 leaf, uint64 leafIndex) private returns (bytes32 root) {
+        bytes32 node = leaf;
+        uint8 height = 0;
+        uint64 idx = leafIndex;
+
+        while ((idx & 1) == 1) {
+            bytes32 leftPeak = peaks[height];
+            peaks[height] = bytes32(0);
+            node = keccak256(abi.encodePacked(leftPeak, node));
+            idx >>= 1;
+            unchecked {
+                ++height;
+            }
         }
 
-        emit ReceiptAnchored(
-            streamKey,
-            mmrRoot,
-            actionGateReceiptHash,
-            leafCount,
-            mmrSize,
-            coveredUpToHash,
-            profileDigest,
-            msg.sender
-        );
-
-        return true;
-    }
-
-    /// @notice Retorna o checkpoint ancorado para (tenantIdHash, streamIdHash, leafCount).
-    function getCheckpoint(bytes32 tenantIdHash, bytes32 streamIdHash, uint64 leafCount)
-        external
-        view
-        returns (CheckpointRecord memory)
-    {
-        bytes32 streamKey = computeStreamKey(tenantIdHash, streamIdHash);
-        return _checkpointsByLeafCount[streamKey][leafCount];
-    }
-
-    /// @notice Retorna o checkpoint mais recente para (tenantIdHash, streamIdHash).
-    function getLatestCheckpoint(bytes32 tenantIdHash, bytes32 streamIdHash)
-        external
-        view
-        returns (CheckpointRecord memory)
-    {
-        bytes32 streamKey = computeStreamKey(tenantIdHash, streamIdHash);
-        return _latestCheckpoints[streamKey];
-    }
-
-    /// @notice Verifica se a raiz esperada corresponde ao checkpoint ancorado em leafCount.
-    function verifyCheckpointRoot(
-        bytes32 tenantIdHash,
-        bytes32 streamIdHash,
-        uint64 leafCount,
-        bytes32 expectedRoot
-    ) external view returns (bool) {
-        if (leafCount == 0 || expectedRoot == bytes32(0)) {
-            return false;
+        peaks[height] = node;
+        if (height > maxPeakHeight) {
+            maxPeakHeight = height;
         }
-        bytes32 streamKey = computeStreamKey(tenantIdHash, streamIdHash);
-        CheckpointRecord storage record = _checkpointsByLeafCount[streamKey][leafCount];
-        return record.leafCount == leafCount && record.mmrRoot == expectedRoot;
+
+        root = bytes32(0);
+        uint8 current = maxPeakHeight;
+        while (true) {
+            bytes32 peak = peaks[current];
+            if (peak != bytes32(0)) {
+                root = root == bytes32(0) ? peak : keccak256(abi.encodePacked(root, peak));
+            }
+            if (current == 0) {
+                break;
+            }
+            unchecked {
+                --current;
+            }
+        }
     }
 }

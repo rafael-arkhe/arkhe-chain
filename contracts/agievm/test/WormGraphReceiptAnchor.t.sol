@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {ActionGate} from "../src/ActionGate.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {IChatModel} from "../src/IChatModel.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
@@ -18,10 +19,10 @@ interface Vm {
 
     function addr(uint256 privateKey) external returns (address);
     function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
+    function expectCall(address callee, bytes calldata data, uint64 count) external;
     function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter)
         external;
     function expectRevert(bytes4 selector) external;
-    function expectRevert(bytes calldata revertData) external;
     function prank(address msgSender) external;
     function recordLogs() external;
     function getRecordedLogs() external returns (Log[] memory entries);
@@ -31,245 +32,246 @@ contract WormGraphReceiptAnchorTest {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     uint256 private constant SIGNER_PK = 0xA11CE;
-    address private constant SUBMITTER = address(0x50B177E2);
-    address private constant UNAUTHORIZED = address(0xBAD00001);
+    uint256 private constant OTHER_PK = 0xB0B;
 
-    bytes32 private constant TENANT_HASH = keccak256("tenant-custody-01");
-    bytes32 private constant STREAM_HASH = keccak256("wormgraph");
-    bytes32 private constant PROFILE_DIGEST = keccak256("AKG-MMR-v2");
-    bytes32 private constant ROOT_1 = keccak256("mmr-root-leaf-1");
-    bytes32 private constant ROOT_3 = keccak256("mmr-root-leaf-3");
-    bytes32 private constant ROOT_7 = keccak256("mmr-root-leaf-7");
-    bytes32 private constant COVERED_1 = keccak256("record-hash-1");
-    bytes32 private constant COVERED_3 = keccak256("record-hash-3");
-    bytes32 private constant COVERED_7 = keccak256("record-hash-7");
-    bytes32 private constant RECEIPT_1 = keccak256("action-gate-receipt-1");
-    bytes32 private constant RECEIPT_3 = keccak256("action-gate-receipt-3");
+    bytes32 private constant GATE_VERSION = keccak256("agievm-stage1-v0.1.0");
+    bytes32 private constant POLICY_ID = keccak256("policy-stage1-default");
+    bytes32 private constant MODEL_ID = keccak256("chatevm-mock-v1");
+    bytes32 private constant PROPOSAL_1 = keccak256("proposal-cycle-1");
+    bytes32 private constant PROPOSAL_2 = keccak256("proposal-cycle-2");
+    bytes32 private constant PROPOSAL_3 = keccak256("proposal-cycle-3");
+    bytes private constant PROMPT_1 = bytes("cycle-1:COLLECT_METRICS");
+    bytes private constant PROMPT_2 = bytes("cycle-2:OPTIMIZE_CONGESTION");
+    bytes private constant PROMPT_3 = bytes("cycle-3:MAINTAIN_STEADY_STATE");
+    bytes private constant DEFAULT_REPLY = bytes("resposta-stage1-ok");
 
+    SafetyPlaneStub private safetyPlane;
+    ECDSAVerifier private verifier;
+    ModelRegistry private registry;
+    MockChatModel private mockModel;
+    ActionGate private gate;
     WormGraphReceiptAnchor private anchor;
+    address private signer;
 
     event ReceiptAnchored(
-        bytes32 indexed streamKey,
-        bytes32 indexed mmrRoot,
-        bytes32 indexed actionGateReceiptHash,
-        uint64 leafCount,
-        uint64 mmrSize,
-        bytes32 coveredUpToHash,
-        bytes32 profileDigest,
-        address submitter
+        bytes32 indexed receiptHash,
+        bytes32 indexed parentHash,
+        bytes32 indexed modelId,
+        bytes32 chatSeed,
+        uint64 sequence,
+        bytes32 mmrRoot
     );
 
     function setUp() public {
-        anchor = new WormGraphReceiptAnchor(SUBMITTER);
+        signer = vm.addr(SIGNER_PK);
+        safetyPlane = new SafetyPlaneStub();
+        verifier = new ECDSAVerifier();
+        registry = new ModelRegistry();
+        mockModel = new MockChatModel("mock-chatevm-stage1", DEFAULT_REPLY, keccak256("salt-stage1"));
+        registry.setModel(MODEL_ID, address(mockModel));
+        gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        anchor = new WormGraphReceiptAnchor(address(0));
+        anchor.setActionGate(address(gate));
+        gate.setReceiptAnchor(anchor);
     }
 
-    /// 1. Submetedor autorizado ancora checkpoint inicial e emite ReceiptAnchored.
-    function test_authorized_submitter_anchors_and_emits_event() public {
-        bytes32 expectedStreamKey = anchor.computeStreamKey(TENANT_HASH, STREAM_HASH);
+    function _signAction(
+        uint256 pk,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes memory prompt
+    ) internal returns (bytes memory sig) {
+        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        sig = abi.encodePacked(r, s, v);
+    }
+
+    /// 1. Chamadores não autorizados não podem invocar `anchorReceipt`.
+    function test_unauthorized_caller_cannot_anchor_receipt() public {
+        vm.prank(address(0xBEEF));
+        vm.expectRevert(WormGraphReceiptAnchor.Unauthorized.selector);
+        anchor.anchorReceipt(keccak256("r1"), MODEL_ID, keccak256("seed1"));
+
+        // Nem o próprio deployer pode chamar anchorReceipt diretamente; apenas ActionGate.
+        vm.expectRevert(WormGraphReceiptAnchor.Unauthorized.selector);
+        anchor.anchorReceipt(keccak256("r1"), MODEL_ID, keccak256("seed1"));
+    }
+
+    /// 2. Vínculo de ActionGate e ReceiptAnchor é restrito ao deployer e imutável após definido.
+    function test_binding_is_deployer_only_and_one_time() public {
+        WormGraphReceiptAnchor freshAnchor = new WormGraphReceiptAnchor(address(0));
+
+        vm.prank(address(0xCAFE));
+        vm.expectRevert(WormGraphReceiptAnchor.Unauthorized.selector);
+        freshAnchor.setActionGate(address(gate));
+
+        vm.expectRevert(WormGraphReceiptAnchor.ZeroAddress.selector);
+        freshAnchor.setActionGate(address(0));
+
+        freshAnchor.setActionGate(address(gate));
+        vm.expectRevert(WormGraphReceiptAnchor.ActionGateAlreadySet.selector);
+        freshAnchor.setActionGate(address(gate));
+
+        vm.prank(address(0xCAFE));
+        vm.expectRevert(ActionGate.Unauthorized.selector);
+        gate.setReceiptAnchor(freshAnchor);
+
+        vm.expectRevert(ActionGate.ReceiptAnchorAlreadySet.selector);
+        gate.setReceiptAnchor(freshAnchor);
+    }
+
+    /// 3. Execuções aprovadas emitem `ReceiptAnchored` com sequência monotônica, `parentHash` encadeado e `mmrRoot`.
+    function test_approved_actions_anchor_monotonic_receipt_chain_and_mmr() public {
+        bytes memory pubkey = abi.encodePacked(signer);
+
+        // Ciclo 1
+        bytes memory sig1 = _signAction(SIGNER_PK, PROPOSAL_1, MODEL_ID, 1, PROMPT_1);
+        IChatModel.Answer memory expectedAns1 = mockModel.chat(PROMPT_1);
+        bytes32 expectedReceipt1 = keccak256(
+            abi.encode(
+                PROPOSAL_1,
+                MODEL_ID,
+                uint256(1),
+                expectedAns1.seed,
+                keccak256(expectedAns1.reply),
+                GATE_VERSION,
+                POLICY_ID,
+                ReasonCodes.SCHEME_ECDSA_SECP256K1
+            )
+        );
+        bytes32 expectedMmr1 = expectedReceipt1;
 
         vm.expectEmit(true, true, true, true, address(anchor));
         emit ReceiptAnchored(
-            expectedStreamKey, ROOT_1, RECEIPT_1, 1, 1, COVERED_1, PROFILE_DIGEST, SUBMITTER
+            expectedReceipt1,
+            bytes32(0),
+            MODEL_ID,
+            expectedAns1.seed,
+            1,
+            expectedMmr1
         );
 
-        vm.prank(SUBMITTER);
-        bool newlyAnchored = anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 1, 1, ROOT_1, PROFILE_DIGEST, COVERED_1, RECEIPT_1
+        ActionGate.GateResult memory res1 = gate.executeAction(
+            PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(res1.approved);
+        assert(anchor.sequence() == 1);
+        assert(anchor.latestReceiptHash() == expectedReceipt1);
+        assert(anchor.mmrRoot() == expectedMmr1);
+
+        // Ciclo 2
+        bytes memory sig2 = _signAction(SIGNER_PK, PROPOSAL_2, MODEL_ID, 2, PROMPT_2);
+        IChatModel.Answer memory expectedAns2 = mockModel.chat(PROMPT_2);
+        bytes32 expectedReceipt2 = keccak256(
+            abi.encode(
+                PROPOSAL_2,
+                MODEL_ID,
+                uint256(2),
+                expectedAns2.seed,
+                keccak256(expectedAns2.reply),
+                GATE_VERSION,
+                POLICY_ID,
+                ReasonCodes.SCHEME_ECDSA_SECP256K1
+            )
+        );
+        bytes32 expectedMmr2 = keccak256(abi.encodePacked(expectedReceipt1, expectedReceipt2));
+
+        vm.expectEmit(true, true, true, true, address(anchor));
+        emit ReceiptAnchored(
+            expectedReceipt2,
+            expectedReceipt1,
+            MODEL_ID,
+            expectedAns2.seed,
+            2,
+            expectedMmr2
         );
 
-        assert(newlyAnchored);
-        assert(anchor.latestLeafCount(expectedStreamKey) == 1);
-        assert(anchor.verifyCheckpointRoot(TENANT_HASH, STREAM_HASH, 1, ROOT_1));
-        assert(!anchor.verifyCheckpointRoot(TENANT_HASH, STREAM_HASH, 1, ROOT_3));
-        assert(anchor.receiptToRoot(RECEIPT_1) == ROOT_1);
+        ActionGate.GateResult memory res2 = gate.executeAction(
+            PROPOSAL_2, MODEL_ID, 2, PROMPT_2, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(res2.approved);
+        assert(anchor.sequence() == 2);
+        assert(anchor.latestReceiptHash() == expectedReceipt2);
+        assert(anchor.mmrRoot() == expectedMmr2);
 
-        WormGraphReceiptAnchor.CheckpointRecord memory rec =
-            anchor.getCheckpoint(TENANT_HASH, STREAM_HASH, 1);
-        assert(rec.leafCount == 1);
-        assert(rec.mmrSize == 1);
-        assert(rec.mmrRoot == ROOT_1);
-        assert(rec.profileDigest == PROFILE_DIGEST);
-        assert(rec.coveredUpToHash == COVERED_1);
-        assert(rec.actionGateReceiptHash == RECEIPT_1);
-        assert(rec.submitter == SUBMITTER);
+        // Ciclo 3 (testa bagging de múltiplos picos: peaks[1] e peaks[0])
+        bytes memory sig3 = _signAction(SIGNER_PK, PROPOSAL_3, MODEL_ID, 3, PROMPT_3);
+        IChatModel.Answer memory expectedAns3 = mockModel.chat(PROMPT_3);
+        bytes32 expectedReceipt3 = keccak256(
+            abi.encode(
+                PROPOSAL_3,
+                MODEL_ID,
+                uint256(3),
+                expectedAns3.seed,
+                keccak256(expectedAns3.reply),
+                GATE_VERSION,
+                POLICY_ID,
+                ReasonCodes.SCHEME_ECDSA_SECP256K1
+            )
+        );
+        bytes32 expectedMmr3 = keccak256(abi.encodePacked(expectedMmr2, expectedReceipt3));
+
+        ActionGate.GateResult memory res3 = gate.executeAction(
+            PROPOSAL_3, MODEL_ID, 3, PROMPT_3, sig3, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(res3.approved);
+        assert(anchor.sequence() == 3);
+        assert(anchor.latestReceiptHash() == expectedReceipt3);
+        assert(anchor.mmrRoot() == expectedMmr3);
+
+        WormGraphReceiptAnchor.AnchoredReceipt memory stored2 = anchor.getReceipt(2);
+        assert(stored2.receiptHash == expectedReceipt2);
+        assert(stored2.parentHash == expectedReceipt1);
+        assert(stored2.modelId == MODEL_ID);
+        assert(stored2.chatSeed == expectedAns2.seed);
+        assert(stored2.sequence == 2);
+        assert(stored2.mmrRoot == expectedMmr2);
+
+        // Verificação via replay() do whitepaper IChatModel.
+        IChatModel.Answer memory replayed2 = mockModel.replay(PROMPT_2, stored2.chatSeed);
+        assert(replayed2.seed == stored2.chatSeed);
+        assert(keccak256(replayed2.reply) == res2.replyHash);
     }
 
-    /// 2. Avanço monotônico de leafCount (1 -> 3 -> 7) é aceito e preserva histórico.
-    function test_monotonic_leaf_count_advancement_succeeds() public {
-        vm.prank(SUBMITTER);
-        assert(
-            anchor.anchorCheckpoint(
-                TENANT_HASH, STREAM_HASH, 1, 1, ROOT_1, PROFILE_DIGEST, COVERED_1, RECEIPT_1
-            )
-        );
+    /// 4. Veto do SafetyPlaneStub não chama `chat()` nem `anchorReceipt()` e não emite `ReceiptAnchored`.
+    function test_safety_plane_veto_emits_no_receipt_anchored() public {
+        safetyPlane.setProposalVeto(PROPOSAL_1, true);
+        bytes memory sig = _signAction(SIGNER_PK, PROPOSAL_1, MODEL_ID, 1, PROMPT_1);
+        bytes memory pubkey = abi.encodePacked(signer);
 
-        vm.prank(SUBMITTER);
-        assert(
-            anchor.anchorCheckpoint(
-                TENANT_HASH, STREAM_HASH, 3, 4, ROOT_3, PROFILE_DIGEST, COVERED_3, RECEIPT_3
-            )
-        );
-
-        vm.prank(SUBMITTER);
-        assert(
-            anchor.anchorCheckpoint(
-                TENANT_HASH, STREAM_HASH, 7, 11, ROOT_7, PROFILE_DIGEST, COVERED_7, bytes32(0)
-            )
-        );
-
-        WormGraphReceiptAnchor.CheckpointRecord memory latest =
-            anchor.getLatestCheckpoint(TENANT_HASH, STREAM_HASH);
-        assert(latest.leafCount == 7);
-        assert(latest.mmrSize == 11);
-        assert(latest.mmrRoot == ROOT_7);
-
-        // Checkpoints anteriores permanecem verificáveis para auditoria.
-        assert(anchor.verifyCheckpointRoot(TENANT_HASH, STREAM_HASH, 1, ROOT_1));
-        assert(anchor.verifyCheckpointRoot(TENANT_HASH, STREAM_HASH, 3, ROOT_3));
-        assert(anchor.verifyCheckpointRoot(TENANT_HASH, STREAM_HASH, 7, ROOT_7));
-    }
-
-    /// 3. Contagem de folhas não monotônica (regressão) reverte com NonMonotonicLeafCount.
-    function test_non_monotonic_leaf_count_reverts() public {
-        vm.prank(SUBMITTER);
-        anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 3, 4, ROOT_3, PROFILE_DIGEST, COVERED_3, RECEIPT_3
-        );
-
-        vm.prank(SUBMITTER);
-        vm.expectRevert(
-            abi.encodeWithSelector(WormGraphReceiptAnchor.NonMonotonicLeafCount.selector, uint64(2), uint64(3))
-        );
-        anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 2, 3, ROOT_1, PROFILE_DIGEST, COVERED_1, RECEIPT_1
-        );
-    }
-
-    /// 4. Replay idempotente exato retorna false sem emitir novo evento; replay conflitante reverte.
-    function test_idempotent_replay_and_conflicting_replay() public {
-        vm.prank(SUBMITTER);
-        assert(
-            anchor.anchorCheckpoint(
-                TENANT_HASH, STREAM_HASH, 3, 4, ROOT_3, PROFILE_DIGEST, COVERED_3, RECEIPT_3
-            )
-        );
-
-        // Replay idempotente exato: retorna false e não emite logs.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        vm.expectCall(address(anchor), abi.encodeWithSelector(WormGraphReceiptAnchor.anchorReceipt.selector), 0);
         vm.recordLogs();
-        vm.prank(SUBMITTER);
-        bool replayed = anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 3, 4, ROOT_3, PROFILE_DIGEST, COVERED_3, RECEIPT_3
-        );
-        assert(!replayed);
-        assert(vm.getRecordedLogs().length == 0);
-
-        // Replay conflitante com outra raiz no mesmo leafCount: deve reverter.
-        vm.prank(SUBMITTER);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                WormGraphReceiptAnchor.ConflictingCheckpointReplay.selector, uint64(3), ROOT_3, ROOT_7
-            )
-        );
-        anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 3, 4, ROOT_7, PROFILE_DIGEST, COVERED_3, RECEIPT_3
-        );
-    }
-
-    /// 5. Submetedor não autorizado reverte com UnauthorizedSubmitter e não emite eventos.
-    function test_unauthorized_submitter_reverts_without_event() public {
-        vm.recordLogs();
-        vm.prank(UNAUTHORIZED);
-        vm.expectRevert(
-            abi.encodeWithSelector(WormGraphReceiptAnchor.UnauthorizedSubmitter.selector, UNAUTHORIZED)
-        );
-        anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 1, 1, ROOT_1, PROFILE_DIGEST, COVERED_1, RECEIPT_1
-        );
-        assert(vm.getRecordedLogs().length == 0);
-    }
-
-    /// 6. Parâmetros inválidos (leafCount zero, mmrSize < leafCount, root zero) revertem.
-    function test_invalid_parameters_revert() public {
-        vm.prank(SUBMITTER);
-        vm.expectRevert(WormGraphReceiptAnchor.InvalidCheckpointParameters.selector);
-        anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 0, 0, ROOT_1, PROFILE_DIGEST, COVERED_1, RECEIPT_1
-        );
-
-        vm.prank(SUBMITTER);
-        vm.expectRevert(WormGraphReceiptAnchor.InvalidCheckpointParameters.selector);
-        anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 3, 2, ROOT_3, PROFILE_DIGEST, COVERED_3, RECEIPT_3
-        );
-
-        vm.prank(SUBMITTER);
-        vm.expectRevert(WormGraphReceiptAnchor.InvalidCheckpointParameters.selector);
-        anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 1, 1, bytes32(0), PROFILE_DIGEST, COVERED_1, RECEIPT_1
-        );
-    }
-
-    /// 7. Apenas deployer pode autorizar ou revogar submetedores.
-    function test_submitter_governance_restricted_to_deployer() public {
-        vm.prank(UNAUTHORIZED);
-        vm.expectRevert(
-            abi.encodeWithSelector(WormGraphReceiptAnchor.UnauthorizedDeployer.selector, UNAUTHORIZED)
-        );
-        anchor.setSubmitter(UNAUTHORIZED, true);
-
-        // Deployer revoga SUBMITTER.
-        anchor.setSubmitter(SUBMITTER, false);
-        vm.prank(SUBMITTER);
-        vm.expectRevert(
-            abi.encodeWithSelector(WormGraphReceiptAnchor.UnauthorizedSubmitter.selector, SUBMITTER)
-        );
-        anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 1, 1, ROOT_1, PROFILE_DIGEST, COVERED_1, RECEIPT_1
-        );
-    }
-
-    /// 8. Integração com ActionGate.sol: apenas ações aprovadas geram receiptHash vinculado ao MMR.
-    function test_links_approved_action_gate_receipt_to_mmr_root() public {
-        address signer = vm.addr(SIGNER_PK);
-        SafetyPlaneStub safetyPlane = new SafetyPlaneStub();
-        ECDSAVerifier verifier = new ECDSAVerifier();
-        ModelRegistry registry = new ModelRegistry();
-        bytes32 modelId = keccak256("chatevm-mock-v0");
-        MockChatModel mockModel =
-            new MockChatModel("mock-chatevm-stage1", bytes("ok-htn-leaf"), keccak256("salt"));
-        registry.setModel(modelId, address(mockModel));
-        ActionGate gate = new ActionGate(
-            safetyPlane,
-            verifier,
-            registry,
-            keccak256("agievm-stage1-v0.1.0"),
-            keccak256("policy-stage1")
-        );
-
-        bytes32 proposalHash = keccak256("proposal-htn-01");
-        bytes memory prompt = bytes("MAINTAIN_STEADY_STATE");
-        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, 1, prompt);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
-        bytes memory sig = abi.encodePacked(r, s, v);
 
         ActionGate.GateResult memory res = gate.executeAction(
-            proposalHash,
-            modelId,
-            1,
-            prompt,
-            sig,
-            abi.encodePacked(signer),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
-        assert(res.approved);
-        assert(res.receiptHash != bytes32(0));
+        assert(!res.approved);
+        assert(res.reasonCode == ReasonCodes.REJECTED_SAFETY_PLANE);
+        assert(anchor.sequence() == 0);
+        assert(anchor.latestReceiptHash() == bytes32(0));
+        assert(vm.getRecordedLogs().length == 0);
+    }
 
-        vm.prank(SUBMITTER);
-        bool newlyAnchored = anchor.anchorCheckpoint(
-            TENANT_HASH, STREAM_HASH, 1, 1, ROOT_1, PROFILE_DIGEST, COVERED_1, res.receiptHash
+    /// 5. Falha na verificação de assinatura não chama `chat()` nem `anchorReceipt()` e não emite `ReceiptAnchored`.
+    function test_invalid_signature_emits_no_receipt_anchored() public {
+        bytes memory badSig = _signAction(OTHER_PK, PROPOSAL_1, MODEL_ID, 1, PROMPT_1);
+        bytes memory pubkey = abi.encodePacked(signer);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        vm.expectCall(address(anchor), abi.encodeWithSelector(WormGraphReceiptAnchor.anchorReceipt.selector), 0);
+        vm.recordLogs();
+
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_1, MODEL_ID, 1, PROMPT_1, badSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
-        assert(newlyAnchored);
-        assert(anchor.receiptToRoot(res.receiptHash) == ROOT_1);
+
+        assert(!res.approved);
+        assert(res.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        assert(anchor.sequence() == 0);
+        assert(anchor.latestReceiptHash() == bytes32(0));
+        assert(vm.getRecordedLogs().length == 0);
     }
 }

@@ -125,15 +125,16 @@ members = [
   "packaging/core/crates/arkhe-provenance-mcp",
   "packaging/core/crates/arkhe-platform",
   "packaging/core/crates/arkhe-anonymize",
-  "verification/c2pa-sidecar",
 ]
 
-# Bindings FFI nativos Android JNI e o guest SP1 (riscv32im-succinct-zkvm-elf) permanecem isolados do workspace raiz.
+# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf) e o verificador Stylus Ed25519 permanecem isolados do workspace raiz.
 exclude = [
   "p2p/mobile/native",
   "p2p/crates/common/arkhe-zkvm-guest",
+  "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
+  "contracts/agievm/stylus/p256-verifier",
 ]
 
 [workspace.package]
