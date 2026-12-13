@@ -7,7 +7,6 @@ import threading
 import urllib.request
 
 import numpy as np
-
 from arkhe_runtime.bridge_worker import handle_request
 from arkhe_runtime.broker_service import bind_service
 from arkhe_runtime.metacognition.interrupt import (
@@ -21,7 +20,6 @@ from arkhe_runtime.teleology.constraint_engine import (
     VerificationOutcome,
 )
 from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
-
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -225,6 +223,7 @@ def test_bridge_worker_verify_rsi_evidence_delegates_to_arkhe_ann_py(monkeypatch
 
 def test_bridge_worker_verify_rsi_evidence_fails_closed_without_wheel(monkeypatch):
     import sys
+
     import pytest
 
     monkeypatch.setitem(sys.modules, "arkhe_ann_py", None)
@@ -382,4 +381,3 @@ def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage
     assert recovered["l4_gate"]["allowed"] is True
     assert recovered["lifelong"]["applied"] is True
     assert cycle.projector.gate.active_model_hash != hash_before
-

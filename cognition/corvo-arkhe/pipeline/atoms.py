@@ -15,6 +15,7 @@ fail-closed, quatro checagens sequenciais, cada uma capaz de rejeitar sozinha.
 Atomo rejeitado NAO desaparece: fica no arquivo com `verdict: Reject` e o
 motivo, porque a historia tem de ser completa pra identidade ser auditavel.
 """
+
 from __future__ import annotations
 
 import json
@@ -38,14 +39,29 @@ except ImportError:  # pragma: no cover
 
 # Prioridade do kind primario quando a linha bate em varios padroes.
 KIND_PRIORITY = [
-    "identity", "project", "relationship", "biography", "skill",
-    "preference", "practice", "analysis", "belief", "state",
+    "identity",
+    "project",
+    "relationship",
+    "biography",
+    "skill",
+    "preference",
+    "practice",
+    "analysis",
+    "belief",
+    "state",
 ]
 
 KIND_WEIGHT = {
-    "identity": 1.00, "project": 0.95, "analysis": 0.85, "relationship": 0.80,
-    "biography": 0.80, "skill": 0.75, "preference": 0.70, "practice": 0.70,
-    "belief": 0.60, "state": 0.40,
+    "identity": 1.00,
+    "project": 0.95,
+    "analysis": 0.85,
+    "relationship": 0.80,
+    "biography": 0.80,
+    "skill": 0.75,
+    "preference": 0.70,
+    "practice": 0.70,
+    "belief": 0.60,
+    "state": 0.40,
 }
 
 # Topicos cujo conteudo e mais util pro agente operar hoje.
@@ -78,10 +94,7 @@ def dedup_key(text):
 
 
 def content_words(text):
-    return [
-        w for w in P.WORD.findall(text.lower())
-        if len(w) >= 4 and w not in P.STOPWORDS
-    ]
+    return [w for w in P.WORD.findall(text.lower()) if len(w) >= 4 and w not in P.STOPWORDS]
 
 
 def salience(kind, support_n, claim, topics, epoch):
@@ -89,7 +102,7 @@ def salience(kind, support_n, claim, topics, epoch):
 
     Pesos escolhidos a mao, nao aprendidos -- ver honesty-note, TAU: CONJECTURE.
     """
-    corrob = min(math.log1p(support_n) / math.log(11.0), 1.0)      # saturа em 10 repeticoes
+    corrob = min(math.log1p(support_n) / math.log(11.0), 1.0)  # saturа em 10 repeticoes
     cw = content_words(claim)
     spec = min(len(cw) / 12.0, 1.0)
     anchored = 0.5 * bool(PROPER.search(claim)) + 0.5 * bool(NUMBER.search(claim))
@@ -97,14 +110,7 @@ def salience(kind, support_n, claim, topics, epoch):
     tw = 0.3 if not topics else (0.9 if any(t in TOPIC_WEIGHT_HIGH for t in topics) else 0.55)
     rec = epoch / 9.0
 
-    s = (
-        0.22 * corrob
-        + 0.20 * spec
-        + 0.10 * anchored
-        + 0.26 * kw
-        + 0.12 * tw
-        + 0.10 * rec
-    )
+    s = 0.22 * corrob + 0.20 * spec + 0.10 * anchored + 0.26 * kw + 0.12 * tw + 0.10 * rec
     return round(min(max(s, 0.0), 1.0), 4)
 
 
@@ -168,11 +174,7 @@ def run(out_dir):
             if "arkhe_govtech" in r["topics"]:
                 kinds.append("project")
             # Broadening 2: raciocinio dele nos dominios de trabalho.
-            if (
-                set(r["topics"]) & ANALYSIS_TOPICS
-                and r["moves"]
-                and len(claim) >= ANALYSIS_MIN_LEN
-            ):
+            if set(r["topics"]) & ANALYSIS_TOPICS and r["moves"] and len(claim) >= ANALYSIS_MIN_LEN:
                 kinds.append("analysis")
             if not kinds:
                 continue
@@ -271,7 +273,9 @@ def run(out_dir):
                 "note": "epoca = decil da posicao no corpus (tempo ordinal, nao data)",
                 "topic_by_epoch": {t: dict(sorted(c.items())) for t, c in topic_epoch.items()},
             },
-            fh, ensure_ascii=False, indent=2,
+            fh,
+            ensure_ascii=False,
+            indent=2,
         )
 
     # indice invertido sobre os atomos ADMITIDOS do tier publico
@@ -286,9 +290,13 @@ def run(out_dir):
     inv = {w: ids for w, ids in inv.items() if len(ids) <= 400}
     with open(os.path.join(mem_dir, "index.json"), "w", encoding="utf-8") as fh:
         json.dump(
-            {"note": "token -> atom_id, apenas atomos Allow do tier publico",
-             "tokens": len(inv), "index": inv},
-            fh, ensure_ascii=False,
+            {
+                "note": "token -> atom_id, apenas atomos Allow do tier publico",
+                "tokens": len(inv),
+                "index": inv,
+            },
+            fh,
+            ensure_ascii=False,
         )
 
     print(f"[atoms] grupos: {len(groups)}")

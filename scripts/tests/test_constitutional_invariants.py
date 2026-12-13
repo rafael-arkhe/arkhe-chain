@@ -56,7 +56,9 @@ class ConstitutionalManifestTests(unittest.TestCase):
     def test_manifest_rejects_fewer_than_18_invariants(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             manifest_path = Path(tmp) / "constitutional_invariants.json"
-            data = json.loads((ROOT / "formal/constitutional_invariants.json").read_text(encoding="utf-8"))
+            data = json.loads(
+                (ROOT / "formal/constitutional_invariants.json").read_text(encoding="utf-8")
+            )
             data["invariants"] = data["invariants"][:17]
             manifest_path.write_text(json.dumps(data), encoding="utf-8")
 
