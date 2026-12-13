@@ -119,6 +119,8 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
           enable-sccache: "true"
+      - name: Verificar paridade dos contratos EVM e payment.rs
+        run: python3 scripts/check_evm_p2p_parity.py
       - name: Testar crates P2P (L1-L3)
         run: |
           cargo test --locked --lib \

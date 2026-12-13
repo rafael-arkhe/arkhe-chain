@@ -207,7 +207,11 @@ impl MysticetiConsensusEngine {
     }
 
     pub async fn start(&self) {
-        println!("Node {} advancing DAG consensus rounds...", self.node_id);
+        tracing::info!(
+            service = "hyperspace-node",
+            node_id = %self.node_id,
+            "Advancing DAG consensus rounds"
+        );
     }
 }
 
