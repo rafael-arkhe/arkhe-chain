@@ -73,7 +73,6 @@ members = [
   "apps/arkhe-ask",
   "apps/arkhe-custody",
   "formal/arkhe-tla-trace",
-
   # P2P Crates (Common, L1-L4)
   "p2p/crates/common/arkhe-p2p-core",
   "p2p/crates/common/arkhe-crypto",

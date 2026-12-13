@@ -252,6 +252,19 @@ async fn run() -> Result<(), String> {
         InitialKillSwitchMode::Halted,
     )?);
     let driver = Arc::new(OsPreemptionDriver);
+    let dispatch_lease = arkhe_health::heartbeat::HeartbeatLease::new(Duration::from_secs(30));
+    let ks_health = kill_switch.clone();
+    let health_registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-broker-daemon")
+            .with_check(arkhe_health::SyncHealthCheck::new(
+                "kill_switch",
+                move || ks_health.state().is_ok(),
+            ))
+            .with_check(arkhe_health::heartbeat::HeartbeatCheck::new(
+                "dispatch_loop",
+                Arc::clone(&dispatch_lease),
+            )),
+    );
 
     let drain_timeout = std::env::var("ARKHE_BROKER_SHUTDOWN_TIMEOUT_MS")
         .ok()
@@ -264,11 +277,12 @@ async fn run() -> Result<(), String> {
     let shutdown_token = supervisor.shutdown_token();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let ks_task = serve_unix_socket_with_shutdown(
+    let ks_task = serve_unix_socket_with_health_and_shutdown(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
         driver.clone(),
+        health_registry,
         shutdown_token.clone(),
     )
     .await?;
@@ -320,7 +334,7 @@ async fn run() -> Result<(), String> {
         let _ = shutdown_tx.send(true);
         supervisor.trigger_shutdown();
         arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
-        return result.map(|_| ());
+        return Ok(());
     }
 
     let heartbeat_file = args.heartbeat_file.or_else(|| {
@@ -345,10 +359,12 @@ async fn run() -> Result<(), String> {
             res = daemon.process_one(unix_now()) => {
                 match res {
                     Ok(ProcessOutcome::Idle) => {
+                        dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Ok(outcome) => {
+                        dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
                         tracing::info!(
                             event = "job_processed",
@@ -357,6 +373,7 @@ async fn run() -> Result<(), String> {
                         );
                     }
                     Err(err) => {
+                        dispatch_lease.mark_unhealthy();
                         tracing::error!(
                             error = %err,
                             "arkhe-broker-daemon dispatch error"
@@ -377,6 +394,7 @@ async fn run() -> Result<(), String> {
             "arkhe-broker-daemon drain finished with warnings"
         );
     }
+
     arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
     Ok(())
 }

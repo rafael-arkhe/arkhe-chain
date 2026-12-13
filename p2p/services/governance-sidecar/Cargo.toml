@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 arkhe-ann-spec.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
+arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-openclaw.workspace = true
 arkhe-telemetry.workspace = true
 blake3.workspace = true

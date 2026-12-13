@@ -559,6 +559,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-health",
  "arkhe-kernel",
  "arkhe-sql",
  "arkhe-state",
@@ -822,6 +823,19 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-health"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower 0.5.3",
 ]
 
 [[package]]
@@ -1256,6 +1270,7 @@ dependencies = [
  "arkhe-federation-proto",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-health",
  "arkhe-kernel",
  "arkhe-l10n",
  "arkhe-learning",
@@ -1299,6 +1314,7 @@ name = "arkhe-safety-daemon"
 version = "0.1.0"
 dependencies = [
  "arkhe-gate",
+ "arkhe-health",
  "arkhe-kernel",
  "arkhe-telemetry",
  "blake3",
@@ -4515,6 +4531,7 @@ name = "governance-sidecar"
 version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
+ "arkhe-health",
  "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-telemetry",
@@ -4527,6 +4544,17 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "group"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
+dependencies = [
+ "ff 0.13.1",
+ "rand_core 0.6.4",
+ "subtle",
 ]
 
 [[package]]
@@ -5039,6 +5067,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-afir",
  "arkhe-crypto",
+ "arkhe-health",
  "arkhe-hyperspace-sdk",
  "arkhe-observability",
  "arkhe-openclaw",
@@ -6880,6 +6909,7 @@ dependencies = [
  "arkhe-afir",
  "arkhe-ann-spec",
  "arkhe-crypto",
+ "arkhe-health",
  "arkhe-inference-router",
  "arkhe-observability",
  "arkhe-omninode-client",

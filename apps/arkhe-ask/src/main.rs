@@ -7,16 +7,10 @@
 //!   available; otherwise falls back to the in-memory corpus (logged).
 //! - Identity defaults to Keycloak JWT; dev-header mode requires explicit opt-in.
 
-use arkhe_ask::custody::{
-    run_batch_sealer_worker, BatchSealer, BatchSealerConfig, HttpOtsCalendarClient,
-    OtsCalendarClient,
-};
-use arkhe_ask::events::{run_outbox_worker, AskCustodyConfig, PgKafkaOutboxDriver, PgProofJournal};
 use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::pgvector::PgVectorStore;
 use arkhe_ask::providers::{EchoProvider, InMemoryStore};
-use arkhe_supervisor::{BackoffPolicy, WorkerSupervisor};
 use std::{sync::Arc, time::Duration};
 
 fn dev_corpus() -> Vec<StoredChunk> {
@@ -195,12 +189,6 @@ async fn main() {
                     .with_readiness_flag(Arc::clone(&flag)),
             );
             outbox_worker = Some(spawn_outbox_worker(backend, worker_config, shutdown_rx));
-            let heartbeat_file = std::env::var("ARKHE_HEARTBEAT_FILE")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from);
-            touch_heartbeat(heartbeat_file.as_deref());
             tracing::info!(
                 service = "arkhe-ask",
                 proof_journal = "postgres-outbox-kafka",
@@ -249,14 +237,17 @@ async fn main() {
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
-    let report = supervisor.drain().await;
-    if !report.is_clean() {
-        tracing::warn!(
-            service = "arkhe-ask",
-            panicked = ?report.panicked,
-            timed_out = ?report.timed_out,
-            "supervised workers did not drain cleanly"
-        );
+    let _ = shutdown_tx.send(true);
+    if let Some(worker) = outbox_worker {
+        if tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                service = "arkhe-ask",
+                "proof outbox worker timed out while draining"
+            );
+        }
     }
     telemetry.shutdown().await;
 }

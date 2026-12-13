@@ -31,6 +31,7 @@
     "cognition/arkhe-world-model",
     "cognition/arkhe-learning",
     "cognition/arkhe-agent",
+    "orchestration/arkhe-health",
     "orchestration/arkhe-runtime",
     "orchestration/arkhe-supervisor",
     "orchestration/arkhe-broker-daemon",
@@ -59,6 +60,9 @@
     "apps/arkhe-custody",
     "formal/arkhe-tla-trace",
     "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
+    "p2p/services/l4-governance-gateway",
+    "p2p/services/governance-sidecar",
+    "p2p/services/omninode",
     "p2p/services/hyperspace-node"
   ],
   "skeleton_members": [

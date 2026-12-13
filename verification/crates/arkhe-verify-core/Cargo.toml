@@ -46,7 +46,6 @@ full = [
     "dep:fips204",
     "dep:getrandom",
     "dep:hex",
-    "dep:num-bigint",
     "dep:p256",
     "dep:p384",
     "dep:rsa",

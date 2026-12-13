@@ -70,6 +70,10 @@ pub enum IpcResponse {
         human_quorum_threshold: usize,
         ledger_len: usize,
         ledger_head_hash: String,
+        #[serde(default)]
+        ready: bool,
+        #[serde(default)]
+        components: BTreeMap<String, arkhe_health::ComponentStatus>,
     },
     GateLease {
         lease: GateDecisionLease,
