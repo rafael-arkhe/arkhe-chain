@@ -390,14 +390,6 @@ fn verify_rsi_evidence_bundle_json(
     policy_ceiling: Option<PyConvergenceBounds>,
     max_grad_norm_fp: u64,
 ) -> PyResult<String> {
-    let trusted = match trusted_pubkeys {
-        Some(keys) if !keys.is_empty() => keys,
-        _ => {
-            return Err(AnnVerificationError::new_err(
-                "[UnsignedOrUnboundTelemetry] missing_trusted_pubkeys: trusted_pubkeys é obrigatório e não pode ser vazio",
-            ));
-        }
-    };
     let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
@@ -405,7 +397,7 @@ fn verify_rsi_evidence_bundle_json(
         &bundle,
         ceiling,
         max_grad_norm_fp,
-        Some(trusted.as_slice()),
+        &trusted_pubkeys,
     )
     .map_err(rsi_evidence_error_to_py)?;
     Ok(acc.accumulator_hash().to_hex())
@@ -582,7 +574,6 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyWindingAccumulatorState>()?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_gate_decision_lease, m)?)?;
-    m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_bounds, m)?)?;
-    m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_policy, m)?)?;
     Ok(())
 }

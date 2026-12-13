@@ -716,17 +716,17 @@ async fn isolated_http_pool_serves_readyz_and_ask_while_worker_pool_is_wedged() 
         .await
         .unwrap();
     for ddl in [
-        include_str!("../migrations/002_tenant_chunks.sql"),
-        include_str!("../migrations/003_verified_outbox.sql"),
-        include_str!("../migrations/004_outbox_trace_context.sql"),
-        include_str!("../migrations/005_proof_anchor_custody.sql"),
-        include_str!("../migrations/006_custody_batches_and_receipts.sql"),
-        include_str!("../migrations/007_rls_and_roles.sql"),
+        include_str!("../migrations/20261201000002_tenant_chunks.sql"),
+        include_str!("../migrations/20261201000003_verified_outbox.sql"),
+        include_str!("../migrations/20261201000004_outbox_trace_context.sql"),
+        include_str!("../migrations/20261201000005_proof_anchor_custody.sql"),
+        include_str!("../migrations/20261201000006_custody_batches_and_receipts.sql"),
+        include_str!("../migrations/20261201000007_rls_and_roles.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&setup_pool).await.unwrap();
     }
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay"
+        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker"
     )))
     .execute(&setup_pool)
     .await

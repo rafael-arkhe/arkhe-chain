@@ -138,6 +138,10 @@ async fn task_admission_returns_pt_br_errors() {
                     "invariant.no-direct-identifier".into(),
                 )],
             },
+            capability_gate: arkhe_kernel::CapabilityGate {
+                capabilities: Vec::new(),
+            },
+            capability_checker: None,
         }))
     };
 

@@ -13,8 +13,6 @@ determinística, auditável e em modo fail-closed:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -24,7 +22,7 @@ import socket
 import struct
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -778,13 +776,6 @@ class MetacognitiveGate:
         runtime_id: str = "arkhe-runtime",
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
-        trusted_evaluator_pubkeys: Iterable[str] | None = None,
-        revoked_evaluator_pubkeys: Iterable[str] | None = None,
-        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
-        require_evaluator_receipt: bool = True,
-        forgetting_probe: Callable[[Any, Any], float] | None = None,
-        forgetting_attestation_key: bytes | None = None,
-        allow_unverified_forgetting_for_lab: bool = False,
     ):
         policy = GatePolicy(
             max_delta_norm=max_delta_norm,

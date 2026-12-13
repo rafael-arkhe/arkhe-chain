@@ -126,6 +126,8 @@ impl ConstitutionalVerifier for TcbEpistemicVerifier {
 
 /// Janela temporal padrão (em segundos) aplicada pelo [`ConfinementVerifier`] para `INV-ARKHE-10`.
 pub const DEFAULT_MAX_EPOCH_WINDOW_SECS: i64 = 300;
+/// Alias de compatibilidade para [`DEFAULT_MAX_EPOCH_WINDOW_SECS`].
+pub const DEFAULT_MAX_EPOCH_WINDOW: i64 = DEFAULT_MAX_EPOCH_WINDOW_SECS;
 
 /// Verificador de confinamento do kernel (`INV-ARKHE-07`..`10`).
 pub struct ConfinementVerifier {
@@ -186,7 +188,9 @@ impl ConstitutionalVerifier for ConfinementVerifier {
                     return VerificationOutcome::Fail;
                 }
                 if self.track_replays {
-                    if ctx.intent.request_identity.0 == Digest32::ZERO {
+                    if ctx.operation_class != OperationClass::ReadOnly
+                        && ctx.intent.request_identity.0 == Digest32::ZERO
+                    {
                         return VerificationOutcome::Fail;
                     }
                     let Ok(mut consumed) = self.consumed_operations.lock() else {
@@ -245,7 +249,9 @@ impl ConstitutionalVerifier for ConfinementVerifier {
                             }
                         }
                     }
-                    None if self.max_epoch_window.is_some() => {
+                    None if self.max_epoch_window.is_some()
+                        && ctx.operation_class != OperationClass::ReadOnly =>
+                    {
                         return VerificationOutcome::Fail;
                     }
                     None => {}

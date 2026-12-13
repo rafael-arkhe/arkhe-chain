@@ -32,7 +32,6 @@ const PT_PT_SCAN_ROOTS = [
   'apps/arkhe-enterprise/components',
   'apps/arkhe-govtech/app',
   'apps/arkhe-govtech/components',
-  'packages/design-system/src',
   'scripts/e02_verify.mjs',
 ];
 

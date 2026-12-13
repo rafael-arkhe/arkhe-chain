@@ -1,10 +1,12 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use arkhe_core::Digest32;
 use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, SemanticInferenceRouter,
 };
+use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -255,16 +257,19 @@ impl OmniNodeServer {
     }
 
     fn record_omninode_metrics(op: &'static str, ok: bool, elapsed: std::time::Duration) {
-        let status = if ok { "ok" } else { "error" };
-        let _ = arkhe_observability::prometheus_handle();
-        metrics::histogram!(
-            "omninode_request_duration_seconds",
-            "service" => "omninode",
-            "op" => op,
-            "status" => status,
-        )
-        .record(elapsed.as_secs_f64());
-        arkhe_observability::record_rpc_request("omninode", op, status, elapsed);
+        let status = arkhe_telemetry::rpc_status(ok);
+        arkhe_telemetry::record_rpc_duration(op, status, elapsed);
+        arkhe_telemetry::meter("omninode")
+            .u64_counter("omninode.requests")
+            .with_description("Total OmniNode TCP RPC requests handled")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("rpc.method", op),
+                    KeyValue::new("rpc.status", status),
+                ],
+            );
     }
 
     /// Verifica se o roteador de inferência semântica responde sem bloqueio indefinido.
@@ -280,6 +285,22 @@ impl OmniNodeServer {
     }
 
     pub async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
+        let start = Instant::now();
+        let op = match &request {
+            OmniNodeRequest::PreviewNextRoot { .. } => "preview_next_root",
+            OmniNodeRequest::RouteInference { .. } => "route_inference",
+            OmniNodeRequest::ChainStatus => "chain_status",
+        };
+        let response = self.handle_request_inner(request).await;
+        Self::record_omninode_metrics(
+            op,
+            !matches!(response, OmniNodeResponse::Error { .. }),
+            start.elapsed(),
+        );
+        response
+    }
+
+    async fn handle_request_inner(&self, request: OmniNodeRequest) -> OmniNodeResponse {
         match request {
             OmniNodeRequest::ChainStatus => {
                 let (inference_root, chain_len) = *self.snapshot_rx.borrow();
@@ -430,24 +451,11 @@ impl OmniNodeServer {
     pub async fn serve_until(
         &self,
         listener: TcpListener,
-        mut shutdown: oneshot::Receiver<()>,
+        shutdown: oneshot::Receiver<()>,
     ) -> std::io::Result<()> {
-        loop {
-            tokio::select! {
-                _ = &mut shutdown => {
-                    break;
-                }
-                accepted = listener.accept() => {
-                    let (stream, _addr) = accepted?;
-                    let server = self.clone();
-                    tokio::spawn(async move {
-                        Self::handle_connection(server, stream).await;
-                    });
-                }
-            }
-        }
-        self.actor.shutdown().await;
-        Ok(())
+        let health = OmniNodeHealthMonitor::new(self);
+        self.serve_until_with_health(listener, shutdown, &health)
+            .await
     }
 
     /// Aceita conexões até receber o sinal de encerramento `shutdown`, atualizando o monitor de saúde.
@@ -487,16 +495,8 @@ impl OmniNodeServer {
     }
 
     pub async fn run(&self) -> std::io::Result<()> {
-        let listener = self.bind().await?;
-        let local_addr = listener.local_addr()?;
-        tracing::info!(service = "omninode", listen = %local_addr, "Servidor OmniNode escutando");
-        loop {
-            let (stream, _addr) = listener.accept().await?;
-            let server = self.clone();
-            tokio::spawn(async move {
-                Self::handle_connection(server, stream).await;
-            });
-        }
+        let health = OmniNodeHealthMonitor::new(self);
+        self.run_with_health(&health).await
     }
 
     /// Vincula o listener TCP e executa o loop de aceite atualizando o [`OmniNodeHealthMonitor`].

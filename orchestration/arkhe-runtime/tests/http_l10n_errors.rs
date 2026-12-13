@@ -144,6 +144,10 @@ async fn task_admission_errors_negotiate_accept_language_and_emit_headers() {
                 "invariant.no-direct-identifier".into(),
             )],
         },
+        capability_gate: arkhe_kernel::CapabilityGate {
+            capabilities: Vec::new(),
+        },
+        capability_checker: None,
     }));
 
     let bad_target_body = serde_json::json!({

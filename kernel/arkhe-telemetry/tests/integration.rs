@@ -1,10 +1,17 @@
-use arkhe_telemetry::{capture_context, restore_parent, JsonLogLayer};
+use arkhe_telemetry::{
+    build_meter_provider, capture_context, record_rpc_duration, restore_parent, rpc_status,
+    JsonLogLayer, DURATION_HISTOGRAM_BUCKETS,
+};
 use opentelemetry::{global, trace::TracerProvider};
 use opentelemetry_sdk::{
+    metrics::{Aggregation, InMemoryMetricExporter, Instrument, SdkMeterProvider, Stream},
     propagation::TraceContextPropagator,
     trace::{InMemorySpanExporter, SdkTracerProvider},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -100,21 +107,33 @@ fn capture_and_restore_parent_propagates_w3c_context() {
 }
 
 #[tokio::test]
-async fn otlp_http_exporter_delivers_spans_to_in_memory_collector() {
+async fn otlp_http_exporter_delivers_spans_and_metrics_to_in_memory_collector() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
     let received_clone = Arc::clone(&received);
 
     let server = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
+        for _ in 0..4 {
+            let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+            else {
+                break;
+            };
             let mut buf = vec![0u8; 65536];
             if let Ok(n) = stream.read(&mut buf).await {
-                buf.truncate(n);
-                received_clone.lock().unwrap().push(buf);
+                if n > 0 {
+                    buf.truncate(n);
+                    let head = String::from_utf8_lossy(&buf)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    received_clone.lock().unwrap().push(head);
+                }
             }
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -123,76 +142,116 @@ async fn otlp_http_exporter_delivers_spans_to_in_memory_collector() {
     });
 
     use opentelemetry_otlp::WithExportConfig;
-    let endpoint = format!("http://{addr}/v1/traces");
-    let exporter = tokio::task::spawn_blocking(move || {
+    let traces_endpoint = format!("http://{addr}/v1/traces");
+    let metrics_endpoint = format!("http://{addr}/v1/metrics");
+    let span_exporter = tokio::task::spawn_blocking(move || {
         opentelemetry_otlp::SpanExporter::builder()
             .with_http()
-            .with_endpoint(endpoint)
-            .with_timeout(std::time::Duration::from_secs(5))
+            .with_endpoint(traces_endpoint)
+            .with_timeout(Duration::from_secs(5))
             .build()
             .unwrap()
     })
     .await
     .unwrap();
 
-    let provider = SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_batch_exporter(span_exporter)
         .with_resource(
             opentelemetry_sdk::Resource::builder()
                 .with_service_name("daemon-otlp-test")
                 .build(),
         )
         .build();
-    let subscriber = tracing_subscriber::registry()
-        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("daemon-otlp-test")));
+    let (meter_provider, metrics_enabled) = build_meter_provider(
+        "daemon-otlp-test".to_string(),
+        Some(metrics_endpoint),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert!(metrics_enabled);
+    global::set_meter_provider(meter_provider.clone());
+
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("daemon-otlp-test")),
+    );
 
     async {
         let span = tracing::info_span!("daemon.work");
         let _entered = span.enter();
         tracing::info!("executing background job");
+        record_rpc_duration("process_job", rpc_status(true), Duration::from_millis(42));
     }
     .with_subscriber(subscriber)
     .await;
 
     tokio::task::spawn_blocking(move || {
-        let _ = provider.force_flush();
-        let _ = provider.shutdown();
+        let _ = tracer_provider.force_flush();
+        let _ = tracer_provider.shutdown();
+        let _ = meter_provider.force_flush();
+        let _ = meter_provider.shutdown();
     })
     .await
     .unwrap();
 
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
-    let payloads = received.lock().unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    let heads = received.lock().unwrap().clone();
     assert!(
-        !payloads.is_empty(),
-        "expected OTLP HTTP POST to in-memory collector"
+        heads
+            .iter()
+            .any(|h| h.starts_with("POST /v1/traces HTTP/1.1")),
+        "expected OTLP HTTP POST /v1/traces, got {heads:?}"
     );
-    let head = String::from_utf8_lossy(&payloads[0]);
     assert!(
-        head.starts_with("POST /v1/traces HTTP/1.1"),
-        "unexpected collector request: {head}"
+        heads
+            .iter()
+            .any(|h| h.starts_with("POST /v1/metrics HTTP/1.1")),
+        "expected OTLP HTTP POST /v1/metrics, got {heads:?}"
     );
 }
 
 #[cfg(feature = "axum")]
 #[tokio::test]
-async fn axum_instrument_propagates_traceparent_and_preserves_privacy() {
+async fn axum_instrument_records_otlp_histograms_propagates_traceparent_and_preserves_privacy() {
     use axum::{
         body::Body,
         http::{Request, StatusCode},
         routing::get,
         Router,
     };
-    use http_body_util::BodyExt;
     use tower::ServiceExt;
 
     global::set_text_map_propagator(TraceContextPropagator::new());
-    let exporter = InMemorySpanExporter::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exporter.clone())
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter.clone())
         .build();
+
+    let metric_exporter = InMemoryMetricExporter::default();
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(metric_exporter.clone())
+        .with_view(|inst: &Instrument| {
+            if matches!(
+                inst.name(),
+                "http.server.request.duration" | "rpc.server.duration"
+            ) {
+                Stream::builder()
+                    .with_aggregation(Aggregation::ExplicitBucketHistogram {
+                        boundaries: DURATION_HISTOGRAM_BUCKETS.to_vec(),
+                        record_min_max: true,
+                    })
+                    .build()
+                    .ok()
+            } else {
+                None
+            }
+        })
+        .build();
+    global::set_meter_provider(meter_provider.clone());
+
     let subscriber = tracing_subscriber::registry()
-        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("http-test")));
+        .with(tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("http-test")));
 
     let app =
         arkhe_telemetry::instrument(Router::new().route("/v1/ping", get(|| async { "pong" })));
@@ -215,33 +274,29 @@ async fn axum_instrument_propagates_traceparent_and_preserves_privacy() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let metrics_resp = app
-            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        let unmatched = app
+            .oneshot(
+                Request::get("/unknown/path-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        assert_eq!(metrics_resp.status(), StatusCode::OK);
-        let body = String::from_utf8(
-            metrics_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(body.contains("http_requests_total"));
-        assert!(body.contains("http_request_duration_seconds_bucket"));
-        assert!(body.contains("le=\"0.25\""));
-        for secret in ["secret_token", "jwt-secret", "tenant-secret"] {
-            assert!(!body.contains(secret), "metric leaked {secret}");
-        }
+        assert_eq!(unmatched.status(), StatusCode::NOT_FOUND);
+
+        record_rpc_duration(
+            "route_inference",
+            rpc_status(false),
+            Duration::from_millis(12),
+        );
     }
     .with_subscriber(subscriber)
     .await;
 
-    provider.force_flush().unwrap();
-    let spans = exporter.get_finished_spans().unwrap();
+    tracer_provider.force_flush().unwrap();
+    meter_provider.force_flush().unwrap();
+
+    let spans = span_exporter.get_finished_spans().unwrap();
     let http_span = spans.iter().find(|s| s.name == "GET /v1/ping").unwrap();
     assert_eq!(
         http_span.span_context.trace_id().to_string(),
@@ -249,8 +304,32 @@ async fn axum_instrument_propagates_traceparent_and_preserves_privacy() {
     );
     assert_eq!(http_span.parent_span_id.to_string(), "00f067aa0ba902b7");
     let attrs = format!("{:?}", http_span.attributes);
-    for secret in ["secret_token", "jwt-secret", "tenant-secret"] {
+    for secret in ["secret_token", "jwt-secret", "tenant-secret", "path-secret"] {
         assert!(!attrs.contains(secret), "span leaked {secret}");
     }
-    provider.shutdown().unwrap();
+
+    let exported_metrics = metric_exporter.get_finished_metrics().unwrap();
+    let metrics_debug = format!("{exported_metrics:?}");
+    assert!(
+        metrics_debug.contains("http.server.request.duration"),
+        "missing http.server.request.duration in {metrics_debug}"
+    );
+    assert!(
+        metrics_debug.contains("http.request.method")
+            && metrics_debug.contains("http.route")
+            && metrics_debug.contains("http.response.status_code"),
+        "missing HTTP semantic convention attributes in {metrics_debug}"
+    );
+    assert!(
+        metrics_debug.contains("rpc.server.duration")
+            && metrics_debug.contains("rpc.status")
+            && metrics_debug.contains("error"),
+        "missing rpc.server.duration with rpc.status=error in {metrics_debug}"
+    );
+    for secret in ["secret_token", "jwt-secret", "tenant-secret", "path-secret"] {
+        assert!(!metrics_debug.contains(secret), "metric leaked {secret}");
+    }
+
+    tracer_provider.shutdown().unwrap();
+    meter_provider.shutdown().unwrap();
 }

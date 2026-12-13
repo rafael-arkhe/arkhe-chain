@@ -210,6 +210,7 @@ fn build_config(
         reconcile_interval_ms: 50,
         max_reconcile_attempts: 2,
         providers: vec![provider_cfg],
+        payment_channels: None,
         kms_signer: Some(kms_cfg),
         sealed_qualification_digest_hex: Some(sealed_digest_hex.clone()),
         host_isolation: None,

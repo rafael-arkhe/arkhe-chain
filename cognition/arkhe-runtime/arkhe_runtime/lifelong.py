@@ -23,6 +23,10 @@ from collections import deque
 
 import numpy as np
 
+from arkhe_runtime.attestation_bridge import (
+    DEFAULT_MODEL_ADDRESS,
+    GateTransitionAttestation,
+)
 from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compute_weights_hash
 from arkhe_runtime.perception import l2_normalize
 
@@ -43,6 +47,9 @@ class LifelongProjector:
         authority_client: object | None = None,
         enforce_gate: bool = True,
         seed: int = 42,
+        attestation_client: object | None = None,
+        registry_client: object | None = None,
+        model_address: str = DEFAULT_MODEL_ADDRESS,
     ):
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim
@@ -52,6 +59,9 @@ class LifelongProjector:
         self.reward_weight = reward_weight
         self.next_weight = next_weight
         self.enforce_gate = enforce_gate
+        self.attestation_client = attestation_client
+        self.registry_client = registry_client
+        self.model_address = model_address
         rng = np.random.RandomState(seed)
         self.W1 = rng.normal(0.0, 0.4, (4, hidden_dim))
         self.b1 = np.zeros(hidden_dim)
@@ -173,6 +183,7 @@ class LifelongProjector:
         delta_norm = float(np.sqrt(encoder_delta))
         forgetting = self.forgetting_of(proposed)
         budget_ratio = float(min(0.5, self.lr))
+        model_hash_before = compute_weights_hash(weights_before)
         proposal = SelfImprovementProposal(
             proposal_id=proposal_id,
             delta_norm=delta_norm,
@@ -180,16 +191,20 @@ class LifelongProjector:
             forgetting_estimate=forgetting,
             weights_before=weights_before,
             weights_after=proposed,
-            model_hash_before=compute_weights_hash(weights_before),
+            model_hash_before=model_hash_before,
             target_scope="lifelong_projector.encoder",
         )
         proof_hash: str | None = None
         model_hash_after: str | None = None
+        attestation: GateTransitionAttestation | None = None
+        onchain_submission: dict | None = None
+        decision_approved = False
         if not update_encoder:
             allowed, status = False, "HEAD_ONLY"
         elif self.enforce_gate:
             decision = self.gate.evaluate_proposal(proposal)
-            allowed = decision.approved
+            decision_approved = bool(decision.approved)
+            allowed = decision_approved
             status = decision.status
             proof_hash = decision.proof_hash
             model_hash_after = decision.model_hash_after
@@ -200,6 +215,21 @@ class LifelongProjector:
                 setattr(self, name, proposed[name])
                 self._fisher_acc[name] = self._fisher_acc[name] + grads[name] ** 2
             self._fisher_count += 1
+            if (
+                decision_approved
+                and self.attestation_client is not None
+                and proof_hash is not None
+                and model_hash_after is not None
+            ):
+                attestation = self.attestation_client.attest_transition(
+                    proposal_id=proposal_id,
+                    model_hash_before=model_hash_before,
+                    model_hash_after=model_hash_after,
+                    model_address=self.model_address,
+                    proof_hash=proof_hash,
+                )
+                if self.registry_client is not None:
+                    onchain_submission = self.registry_client.submit_transition(attestation)
         elif update_encoder:
             self.lr = max(1e-4, self.lr * 0.5)
         self.replay.append(raw.copy())
@@ -215,6 +245,8 @@ class LifelongProjector:
             "next_loss": next_loss,
             "proof_hash": proof_hash,
             "model_hash_after": model_hash_after,
+            "attestation": attestation,
+            "onchain_submission": onchain_submission,
         }
 
     def consolidate(self) -> bool:
