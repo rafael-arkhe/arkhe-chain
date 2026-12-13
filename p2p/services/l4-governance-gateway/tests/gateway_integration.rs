@@ -7,7 +7,7 @@ use arkhe_openclaw::ProposalScope;
 use axum::http::StatusCode;
 use l4_governance_gateway::{
     build_router, GatewayError, HttpGatewayState, IngestRsiRequest, IngestRsiResponse,
-    IsolatedGatewayKeystore, L4GatewayService, ReplayError,
+    IsolatedGatewayKeystore, L4GatewayService, PersistentReplayStore, ReplayError,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -325,4 +325,190 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
     server_task.abort();
     let _ = std::fs::remove_file(&store_path);
     let _ = std::fs::remove_file(&strict_store);
+}
+
+#[test]
+fn test_replay_store_migrates_legacy_json_snapshot_to_ndjson() {
+    let store_path = temp_store_path("legacy_migration");
+    let legacy_json = serde_json::to_string_pretty(&serde_json::json!({
+        "verified_event_ids": ["legacy-evt-1", "legacy-evt-2"],
+        "final_accumulator_hashes": ["legacy-acc-1", "legacy-acc-2"],
+        "publisher_watermarks": {
+            "pub-alpha": 1700000100u64,
+            "pub-beta": 1700000200u64
+        }
+    }))
+    .unwrap();
+    std::fs::write(&store_path, legacy_json).unwrap();
+
+    // First open detects legacy JSON, loads state, and rewrites as a single-line legacy_snapshot.
+    let mut store = PersistentReplayStore::open(&store_path).unwrap();
+    assert_eq!(store.verified_event_count(), 2);
+    assert!(store.has_event_id("legacy-evt-1"));
+    assert!(store.has_event_id("legacy-evt-2"));
+    assert!(store.has_accumulator_hash("legacy-acc-1"));
+    assert!(store.has_accumulator_hash("legacy-acc-2"));
+    assert_eq!(store.publisher_watermark("pub-alpha"), Some(1700000100));
+    assert_eq!(store.publisher_watermark("pub-beta"), Some(1700000200));
+
+    let migrated_contents = std::fs::read_to_string(&store_path).unwrap();
+    let migrated_lines: Vec<&str> = migrated_contents.lines().collect();
+    assert_eq!(migrated_lines.len(), 1);
+    let first_entry: serde_json::Value = serde_json::from_str(migrated_lines[0]).unwrap();
+    assert_eq!(first_entry["kind"], "legacy_snapshot");
+
+    // Migrated replay invariants must be enforced immediately.
+    assert!(matches!(
+        store.check_and_record("legacy-evt-1", "new-acc", "pub-alpha", 1700000101),
+        Err(ReplayError::DuplicateEventId(_))
+    ));
+    assert!(matches!(
+        store.check_and_record("new-evt", "legacy-acc-2", "pub-alpha", 1700000101),
+        Err(ReplayError::DuplicateAccumulatorCheckpoint(_))
+    ));
+    assert!(matches!(
+        store.check_and_record("new-evt", "new-acc", "pub-alpha", 1700000100),
+        Err(ReplayError::StaleTimestampWatermark { .. })
+    ));
+
+    // Appending a fresh event adds a second NDJSON event line without rewriting the snapshot.
+    store
+        .check_and_record("post-mig-evt-3", "post-mig-acc-3", "pub-alpha", 1700000105)
+        .unwrap();
+    drop(store);
+
+    let after_append = std::fs::read_to_string(&store_path).unwrap();
+    let lines: Vec<&str> = after_append.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let second_entry: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(second_entry["kind"], "event");
+    assert_eq!(second_entry["event_id"], "post-mig-evt-3");
+
+    // Reopening from the migrated NDJSON log restores both legacy and newly appended records.
+    let reopened = PersistentReplayStore::open(&store_path).unwrap();
+    assert_eq!(reopened.verified_event_count(), 3);
+    assert!(reopened.has_event_id("legacy-evt-1"));
+    assert!(reopened.has_event_id("post-mig-evt-3"));
+    assert_eq!(reopened.publisher_watermark("pub-alpha"), Some(1700000105));
+
+    let _ = std::fs::remove_file(&store_path);
+}
+
+#[test]
+fn test_replay_store_recovers_torn_trailing_line_and_rejects_corrupt_middle_line() {
+    use std::io::Write;
+
+    let store_path = temp_store_path("torn_tail_recovery");
+    {
+        let mut store = PersistentReplayStore::open(&store_path).unwrap();
+        store
+            .check_and_record("evt-1", "acc-1", "pub-1", 100)
+            .unwrap();
+        store
+            .check_and_record("evt-2", "acc-2", "pub-1", 200)
+            .unwrap();
+    }
+    let valid_len_before_crash = std::fs::metadata(&store_path).unwrap().len();
+
+    // Simulate an unclean shutdown leaving an incomplete trailing NDJSON line without newline.
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&store_path)
+            .unwrap();
+        file.write_all(br#"{"kind":"event","event_id":"evt-torn","final_acc"#)
+            .unwrap();
+        file.sync_all().unwrap();
+    }
+    assert!(std::fs::metadata(&store_path).unwrap().len() > valid_len_before_crash);
+
+    // Reopening must truncate the torn tail back to the last valid newline and preserve prior records.
+    {
+        let mut recovered = PersistentReplayStore::open(&store_path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&store_path).unwrap().len(),
+            valid_len_before_crash
+        );
+        assert_eq!(recovered.verified_event_count(), 2);
+        assert!(recovered.has_event_id("evt-1"));
+        assert!(recovered.has_event_id("evt-2"));
+        assert!(!recovered.has_event_id("evt-torn"));
+
+        // Subsequent appends must continue cleanly after recovery.
+        recovered
+            .check_and_record("evt-3", "acc-3", "pub-1", 300)
+            .unwrap();
+    }
+
+    let reopened = PersistentReplayStore::open(&store_path).unwrap();
+    assert_eq!(reopened.verified_event_count(), 3);
+    assert!(reopened.has_event_id("evt-3"));
+    assert_eq!(reopened.publisher_watermark("pub-1"), Some(300));
+    let _ = std::fs::remove_file(&store_path);
+
+    // A corrupt non-final line must fail closed with ReplayError::Persistence.
+    let corrupt_path = temp_store_path("corrupt_middle_line");
+    let corrupt_contents = concat!(
+        r#"{"kind":"event","event_id":"evt-1","final_accumulator_hash":"acc-1","publisher_pubkey":"pub-1","created_at":100}"#,
+        "\n",
+        r#"{"kind":"event","corrupt_middle_line":true"#,
+        "\n",
+        r#"{"kind":"event","event_id":"evt-2","final_accumulator_hash":"acc-2","publisher_pubkey":"pub-1","created_at":200}"#,
+        "\n"
+    );
+    std::fs::write(&corrupt_path, corrupt_contents).unwrap();
+    let err = PersistentReplayStore::open(&corrupt_path);
+    assert!(matches!(err, Err(ReplayError::Persistence(_))));
+    let _ = std::fs::remove_file(&corrupt_path);
+}
+
+#[test]
+fn test_replay_store_append_only_o1_bytes_written_across_1000_events() {
+    let store_path = temp_store_path("scaling_1000");
+    let mut store = PersistentReplayStore::open(&store_path).unwrap();
+
+    const TOTAL_EVENTS: usize = 1_000;
+    let mut per_ingest_bytes = Vec::with_capacity(TOTAL_EVENTS);
+    let mut prev_len = std::fs::metadata(&store_path).unwrap().len();
+
+    for i in 0..TOTAL_EVENTS {
+        let event_id = format!("{i:064x}");
+        let acc_hash = format!("{:064x}", i + 10_000);
+        let created_at = 1_700_000_000u64 + (i as u64);
+        store
+            .check_and_record(&event_id, &acc_hash, TRUSTED_PUBKEY_HEX, created_at)
+            .unwrap();
+
+        let new_len = std::fs::metadata(&store_path).unwrap().len();
+        per_ingest_bytes.push(new_len - prev_len);
+        prev_len = new_len;
+    }
+
+    // With fixed-width 64-hex-char IDs and timestamps, every append must be O(1) constant size.
+    let first_50_avg = per_ingest_bytes[..50].iter().sum::<u64>() / 50;
+    let last_50_avg = per_ingest_bytes[TOTAL_EVENTS - 50..].iter().sum::<u64>() / 50;
+    let max_single_ingest = *per_ingest_bytes.iter().max().unwrap();
+
+    assert!(
+        max_single_ingest < 512,
+        "cada ingestão deve anexar apenas uma linha NDJSON compacta (obtido {max_single_ingest} bytes)"
+    );
+    assert_eq!(
+        first_50_avg, last_50_avg,
+        "bytes escritos por ingestão devem permanecer O(1) constantes entre o início ({first_50_avg} B) e o fim ({last_50_avg} B)"
+    );
+    drop(store);
+
+    // Reopen must reconstruct all 1,000 events accurately.
+    let reopened = PersistentReplayStore::open(&store_path).unwrap();
+    assert_eq!(reopened.verified_event_count(), TOTAL_EVENTS);
+    assert!(reopened.has_event_id(&format!("{:064x}", 0)));
+    assert!(reopened.has_event_id(&format!("{:064x}", TOTAL_EVENTS - 1)));
+    assert!(reopened.has_accumulator_hash(&format!("{:064x}", TOTAL_EVENTS - 1 + 10_000)));
+    assert_eq!(
+        reopened.publisher_watermark(TRUSTED_PUBKEY_HEX),
+        Some(1_700_000_000u64 + (TOTAL_EVENTS as u64) - 1)
+    );
+
+    let _ = std::fs::remove_file(&store_path);
 }
