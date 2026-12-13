@@ -280,6 +280,8 @@ async fn http_trace_middleware(request: Request, next: Next) -> Response {
 pub fn router(cfg: Arc<Config>) -> Router {
     let app = Router::new()
         .route("/v1/activate", post(activate))
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(http_trace_middleware))
         .with_state((cfg, reqwest::Client::new()));
@@ -341,7 +343,7 @@ async fn main() -> anyhow::Result<()> {
             axum::serve(listener, router(cfg))
                 .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
                 .await?;
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
         }
     }
     Ok(())

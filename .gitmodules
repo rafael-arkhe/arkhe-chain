@@ -1,3 +1,4 @@
 [submodule "os"]
 	path = os
 	url = https://github.com/rafael-arkhe/arkhe-os.git
+	update = none

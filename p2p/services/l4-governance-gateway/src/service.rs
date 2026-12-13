@@ -9,6 +9,7 @@ use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
 use arkhe_openclaw::{ProposalScope, SelfImprovementProposal};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -58,6 +59,7 @@ pub struct L4GatewayService<K: GatewayKeyProvider> {
     keystore: K,
     policy: RsiVerificationPolicy,
     replay_store: Mutex<PersistentReplayStore>,
+    verified_events: AtomicUsize,
 }
 
 impl<K: GatewayKeyProvider> L4GatewayService<K> {
@@ -67,10 +69,12 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         replay_store_path: impl AsRef<Path>,
     ) -> Result<Self, GatewayError> {
         let replay_store = PersistentReplayStore::open(replay_store_path)?;
+        let verified_events = AtomicUsize::new(replay_store.verified_event_count());
         Ok(Self {
             keystore,
             policy,
             replay_store: Mutex::new(replay_store),
+            verified_events,
         })
     }
 
@@ -83,22 +87,26 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
     }
 
     pub fn verified_event_count(&self) -> usize {
-        self.replay_store
-            .lock()
-            .map(|s| s.verified_event_count())
-            .unwrap_or(0)
+        self.verified_events.load(Ordering::Acquire)
     }
 
-    /// Verifica a aquisição de lock e a integridade SQLite WAL do `PersistentReplayStore`
-    /// e o estado do keystore.
+    /// Verifica a integridade SQLite WAL do `PersistentReplayStore` sem bloquear
+    /// sondas `/readyz` quando o mutex está ocupado por uma ingestão ativa, além
+    /// do estado do keystore.
     pub fn check_readiness(&self) -> Result<(), &'static str> {
-        let store = self
-            .replay_store
-            .lock()
-            .map_err(|_| "replay_store_unavailable")?;
-        store
-            .health_check()
-            .map_err(|_| "replay_store_unavailable")?;
+        match self.replay_store.try_lock() {
+            Ok(store) => {
+                store
+                    .health_check()
+                    .map_err(|_| "replay_store_unavailable")?;
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("replay_store_unavailable");
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Lock está ativamente em uso por uma ingestão em andamento; não bloquear /readyz.
+            }
+        }
         if !self.keystore.is_ready() {
             return Err("keystore_unavailable");
         }
@@ -194,6 +202,8 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
                 None,
                 issued_at,
             )?;
+            self.verified_events
+                .store(store.verified_event_count(), Ordering::Release);
         }
 
         // 4. Issue domain-separated DistributedHybridSignature admission certificate
@@ -213,5 +223,41 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             bundle_header_digest: bundle_header_digest.to_hex(),
             nostr_event_id: event_id_hex,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keystore::IsolatedGatewayKeystore;
+
+    #[test]
+    fn health_and_readiness_do_not_block_while_replay_store_mutex_is_held() {
+        let store_path = std::env::temp_dir().join(format!(
+            "l4_gateway_lockfree_probe_{}_{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let service = L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-lockfree-test"),
+            RsiVerificationPolicy::with_training_defaults(Vec::new()),
+            &store_path,
+        )
+        .unwrap();
+
+        // Hold the replay_store mutex on the current thread; if verified_event_count or
+        // check_readiness attempted to lock the mutex, this would deadlock immediately.
+        let _guard = service.replay_store.lock().unwrap();
+        assert_eq!(service.verified_event_count(), 0);
+        assert_eq!(service.check_readiness(), Ok(()));
+        drop(_guard);
+
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
     }
 }

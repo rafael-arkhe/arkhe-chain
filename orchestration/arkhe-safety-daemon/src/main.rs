@@ -427,7 +427,7 @@ fn main() -> Result<(), String> {
         );
 
         arkhe_telemetry::shutdown_signal().await;
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         Ok(())
     })
 }

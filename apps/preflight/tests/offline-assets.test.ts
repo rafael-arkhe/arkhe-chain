@@ -22,7 +22,7 @@ function parseCsp(header: string): Map<string, string[]> {
   return directives;
 }
 
-test('src/index.html and src/styles.css block external font CDNs and use @arkhe/design-system offline typography', () => {
+test('src/index.html and src/styles.css block external font CDNs and use @arkhe/tokens offline typography', () => {
   assert.doesNotMatch(indexHtml, /fonts\.googleapis\.com/i);
   assert.doesNotMatch(indexHtml, /fonts\.gstatic\.com/i);
   assert.doesNotMatch(indexHtml, /<link\b[^>]*\bhref\s*=\s*["']https?:\/\//i);
@@ -30,7 +30,7 @@ test('src/index.html and src/styles.css block external font CDNs and use @arkhe/
   assert.doesNotMatch(stylesCss, /fonts\.googleapis\.com/i);
   assert.doesNotMatch(stylesCss, /fonts\.gstatic\.com/i);
   assert.doesNotMatch(stylesCss, /@fontsource\/material-icons/i);
-  assert.match(stylesCss, /@import\s+["']@arkhe\/design-system\/tokens\.css["'];/);
+  assert.match(stylesCss, /@import\s+["']@arkhe\/tokens\/tokens\.css["'];/);
 });
 
 test('Express SSR server wires strict offline Content-Security-Policy headers', async () => {
@@ -55,6 +55,11 @@ test('Express SSR server wires strict offline Content-Security-Policy headers', 
     const directives = parseCsp(cspHeader);
     assert.deepEqual(directives.get('font-src'), ["'self'"]);
     assert.deepEqual(directives.get('style-src'), ["'self'", "'unsafe-inline'"]);
+    assert.deepEqual(directives.get('script-src'), ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"]);
+    assert.ok(
+      !directives.get('script-src')?.includes("'unsafe-eval'"),
+      'script-src must not permit unsafe-eval',
+    );
     assert.ok(
       directives.get('connect-src')?.includes('http://127.0.0.1:*'),
       'Expected connect-src to allow localhost Solana RPC calls',

@@ -7,8 +7,8 @@ license.workspace = true
 [dependencies]
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 uuid = { workspace = true, optional = true }
-ed25519-dalek.workspace = true
 blake3.workspace = true
+ed25519-dalek.workspace = true
 hex.workspace = true
 arkhe-core = { path = "../arkhe-core" }
 arkhe-agi-lean-bridge = { version = "0.1.0", path = "../arkhe-agi-lean-bridge" }

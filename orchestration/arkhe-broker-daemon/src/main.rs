@@ -157,7 +157,7 @@ async fn main() {
             "arkhe-broker-daemon exited with error"
         );
     }
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     if result.is_err() {
         std::process::exit(1);
     }
@@ -388,7 +388,7 @@ async fn run() -> Result<(), String> {
 
     loop {
         tokio::select! {
-            _ = arkhe_telemetry::shutdown_signal() => {
+            _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
                 supervisor.trigger_shutdown();
                 break;
@@ -415,7 +415,6 @@ async fn run() -> Result<(), String> {
                             ProcessOutcome::HeldByBarrier { .. } => "held_by_barrier",
                             ProcessOutcome::Succeeded { .. } => "succeeded",
                             ProcessOutcome::Uncertain { .. } => "uncertain",
-                            _ => "other",
                         };
                         metrics::counter!(
                             "arkhe_broker_jobs_total",
@@ -473,6 +472,5 @@ async fn run() -> Result<(), String> {
             "arkhe-broker-daemon drain finished with warnings"
         );
     }
-
     Ok(())
 }

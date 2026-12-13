@@ -8,8 +8,8 @@ description = "Bounded signed local status snapshots using the BSL v1.0 bit enco
 [dependencies]
 arkhe-kya-primitives = { path = "../arkhe-kya-primitives" }
 serde = { version = "1", features = ["derive"] }
-base64 = "=0.22.1"
-flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+base64.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 ed25519-dalek = "=2.2.0"

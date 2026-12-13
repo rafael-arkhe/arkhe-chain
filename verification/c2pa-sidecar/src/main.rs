@@ -161,11 +161,14 @@ pub fn verify_request(
             "verify_trust_list": true
         }
     });
-    c2pa::settings::load_settings_from_str(&settings.to_string(), "json")
+    let c2pa_settings = c2pa::settings::Settings::from_string(&settings.to_string(), "json")
         .map_err(|e| format!("failed to configure offline c2pa trust settings: {e}"))?;
+    let context = c2pa::Context::new()
+        .with_settings(c2pa_settings)
+        .map_err(|e| format!("failed to configure offline c2pa context: {e}"))?;
 
     let mut cursor = Cursor::new(&asset_bytes);
-    let reader = match Reader::from_stream(&req.mime_type, &mut cursor) {
+    let reader = match Reader::from_context(context).with_stream(&req.mime_type, &mut cursor) {
         Ok(r) => r,
         Err(err) => {
             let receipt = build_dsse_receipt(
