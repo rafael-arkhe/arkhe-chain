@@ -35,6 +35,7 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.ONPREM_PROFILE_REL,
         rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
         rg.WINDOWS_RELEASE_WORKFLOW_REL,
+        rg.WINDOWS_REUSABLE_WORKFLOW_REL,
         rg.WINDOWS_MSI_WORKFLOW_REL,
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
