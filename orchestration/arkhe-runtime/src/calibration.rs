@@ -19,8 +19,9 @@ use arkhe_l10n::Locale;
 use arkhe_metacognition::{
     assess_with_snapshot,
     self_model::{
-        calibrate_history, outcome_payload_digest, prediction_payload_digest, CalibrationReport,
-        HistoryStatus, ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
+        advance_calibration_accumulator, calibration_worker_record, outcome_payload_digest,
+        prediction_payload_digest, CalibrationReport, CohortAccumulator, HistoryStatus,
+        ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
     },
     CalibrationSnapshotContext, SelfAssessment,
 };
@@ -1357,6 +1358,12 @@ fn map_storage_err(err: String) -> CalibrationError {
         CalibrationError::Conflict(err)
     } else {
         CalibrationError::Storage(err)
+    }
+}
+
+impl From<String> for CalibrationError {
+    fn from(err: String) -> Self {
+        map_storage_err(err)
     }
 }
 

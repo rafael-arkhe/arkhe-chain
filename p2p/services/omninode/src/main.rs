@@ -45,7 +45,7 @@ async fn main() {
                 error = %err,
                 "Erro ao iniciar servidor de saúde do OmniNode"
             );
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -68,9 +68,9 @@ async fn main() {
     if let Err(err) = server.run_with_health(&health).await {
         health.mark_unhealthy();
         tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         std::process::exit(1);
     }
 
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
 }

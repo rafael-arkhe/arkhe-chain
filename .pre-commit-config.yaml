@@ -9,6 +9,11 @@ repos:
 
   - repo: local
     hooks:
+      - id: check-cargo-manifests
+        name: Validador de manifestos Cargo.toml e marcadores de conflito
+        entry: python3 scripts/check_cargo_manifests.py
+        language: system
+        pass_filenames: false
       - id: check-architecture
         name: Verificador de camadas e dependências de arquitetura
         entry: python3 scripts/check_architecture.py
@@ -49,14 +54,14 @@ repos:
         entry: cargo fmt --all -- --check
         language: system
         files: '\.rs$'
-        exclude: '^integration/arkhe-p2p/'
+        exclude: '^integration/(arkhe-p2p|arkhe-pix)/'
         pass_filenames: false
       - id: clippy-workspace
         name: clippy (workspace raiz)
         entry: cargo clippy --workspace --all-targets --locked -- -D warnings
         language: system
         files: '\.(rs|toml)$'
-        exclude: '^integration/arkhe-p2p/'
+        exclude: '^integration/(arkhe-p2p|arkhe-pix)/'
         pass_filenames: false
       - id: rustfmt-p2p
         name: rustfmt (integration/arkhe-p2p)
@@ -69,4 +74,16 @@ repos:
         entry: cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
         language: system
         files: '^integration/arkhe-p2p/.*\.(rs|toml)$'
+        pass_filenames: false
+      - id: rustfmt-pix
+        name: rustfmt (integration/arkhe-pix)
+        entry: cargo fmt --manifest-path integration/arkhe-pix/Cargo.toml --all --check
+        language: system
+        files: '^integration/arkhe-pix/.*\.rs$'
+        pass_filenames: false
+      - id: clippy-pix
+        name: clippy (integration/arkhe-pix)
+        entry: cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml --workspace --all-targets --locked -- -D warnings
+        language: system
+        files: '^integration/arkhe-pix/.*\.(rs|toml)$'
         pass_filenames: false
