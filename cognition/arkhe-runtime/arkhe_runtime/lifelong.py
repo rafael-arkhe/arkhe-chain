@@ -560,13 +560,12 @@ class LifelongProjector:
         self.gate = (
             gate
             if (gate is not None or not enforce_gate)
-            else MetacognitiveGate(
+            else MetacognitiveGate.local_embedded(
                 initial_weights=self._encoder_weights(),
                 profile=effective_profile,
                 forgetting_probe=lambda _before, after: self.forgetting_of(after),
                 authority_client=authority_client,
-                evaluator_key_registry=evaluator_key_registry,
-                trusted_evaluator_pubkeys=resolved_trusted_pubkeys,
+                forgetting_probe=lambda _before, after: self.forgetting_of(after),
             )
         )
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
