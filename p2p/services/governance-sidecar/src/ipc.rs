@@ -3,7 +3,10 @@ use crate::lease::{GateDecisionLease, HumanQuorumSignature};
 use crate::ledger::AuditLedgerEntry;
 use crate::quorum::{GovernanceEngine, ProposalEvaluationResult};
 use arkhe_ann_spec::RsiEvidenceBundle;
-use arkhe_openclaw::{BftVote, ProposalVerdict, SelfImprovementProposal};
+use arkhe_openclaw::{
+    BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
+    SignedGovernanceEnvelope,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +17,13 @@ use tokio::sync::Mutex;
 
 /// Maximum single IPC NDJSON frame size (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Versão atual do protocolo IPC do governance-sidecar.
+pub const IPC_PROTOCOL_VERSION: u16 = 2;
+
+fn default_ipc_protocol_version() -> u16 {
+    IPC_PROTOCOL_VERSION
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -34,16 +44,26 @@ pub enum IpcRequest {
         reason: String,
     },
     SubmitProposal {
+        #[serde(default = "default_ipc_protocol_version")]
+        protocol_version: u16,
         runtime_id: String,
         proposal: SelfImprovementProposal,
         round: u64,
-        is_protected: bool,
         #[serde(default)]
         evidence_bundle: Option<RsiEvidenceBundle>,
         #[serde(default)]
         bft_votes: Vec<BftVote>,
+    },
+    SubmitHumanQuorumAttestations {
+        runtime_id: String,
+        proposal_id: String,
+        attestations: Vec<HumanQuorumAttestation>,
+    },
+    VerifyGovernanceEnvelope {
+        runtime_id: String,
+        envelope: SignedGovernanceEnvelope,
         #[serde(default)]
-        requested_verdict: Option<ProposalVerdict>,
+        now: Option<u64>,
     },
     SubmitHumanQuorumSignatures {
         runtime_id: String,
@@ -73,6 +93,9 @@ pub enum IpcResponse {
     },
     ProposalEvaluated {
         result: ProposalEvaluationResult,
+    },
+    EnvelopeVerified {
+        permit: GovernanceExecutionPermit,
     },
     AuditLedger {
         chain_valid: bool,
@@ -131,23 +154,51 @@ pub async fn dispatch_request(
             }
         }
         IpcRequest::SubmitProposal {
+            protocol_version,
             runtime_id,
             proposal,
             round,
-            is_protected,
             evidence_bundle,
             bft_votes,
-            requested_verdict,
-        } => match guard.submit_proposal(
-            &runtime_id,
-            proposal,
-            round,
-            is_protected,
-            evidence_bundle.as_ref(),
-            bft_votes,
-            requested_verdict,
-        ) {
-            Ok(result) => IpcResponse::ProposalEvaluated { result },
+        } => {
+            if protocol_version > IPC_PROTOCOL_VERSION || protocol_version == 0 {
+                return IpcResponse::Error {
+                    message: format!(
+                        "Versão de protocolo IPC não suportada: {protocol_version} (suportado: 1..={IPC_PROTOCOL_VERSION})"
+                    ),
+                };
+            }
+            match guard.submit_proposal(
+                &runtime_id,
+                proposal,
+                round,
+                evidence_bundle.as_ref(),
+                bft_votes,
+            ) {
+                Ok(result) => IpcResponse::ProposalEvaluated { result },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::SubmitHumanQuorumAttestations {
+            runtime_id,
+            proposal_id,
+            attestations,
+        } => {
+            match guard.submit_human_quorum_attestations(&runtime_id, &proposal_id, attestations) {
+                Ok(result) => IpcResponse::ProposalEvaluated { result },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::VerifyGovernanceEnvelope {
+            runtime_id,
+            envelope,
+            now,
+        } => match guard.verify_governance_envelope(&runtime_id, &envelope, now) {
+            Ok(permit) => IpcResponse::EnvelopeVerified { permit },
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
             },

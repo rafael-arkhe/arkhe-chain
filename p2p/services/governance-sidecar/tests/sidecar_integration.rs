@@ -1,11 +1,13 @@
 use arkhe_ann_spec::rsi_evidence::RsiEvidenceBundle;
-use arkhe_core::hash_blake3;
-use arkhe_openclaw::{BftVote, ProposalVerdict, SelfImprovementProposal, ValidatorSet};
+use arkhe_core::Digest32;
+use arkhe_openclaw::{
+    BftVote, GovernanceExecutionGate, HumanQuorumAttestation, ProposalScope, ProposalVerdict,
+    SelfImprovementProposal, DEFAULT_MAX_ATTESTATION_AGE_SECS,
+};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance_sidecar::{
-    current_unix_timestamp, GateAction, GovernanceConfig, GovernanceEngine, HumanQuorumSignature,
-    IpcRequest, IpcResponse, MetacognitiveProfile, SidecarIpcClient, SidecarServer,
-    VerificationOutcome,
+    current_unix_timestamp, GateAction, GovernanceConfig, GovernanceEngine, IpcRequest,
+    IpcResponse, MetacognitiveProfile, SidecarIpcClient, SidecarServer, VerificationOutcome,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -67,6 +69,8 @@ fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
 async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     let (engine, val_keys, op_keys) = build_test_engine();
     let verifier = engine.verifier();
+    let human_registry = engine.human_registry().clone();
+    let validator_set = engine.validator_set().clone();
     let sock_path = std::env::temp_dir().join(format!(
         "arkhe_sidecar_integ_{}_{}.sock",
         std::process::id(),
@@ -154,20 +158,17 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         other => panic!("Expected GateLease denial, got {other:?}"),
     }
 
-    // 4. Protected SelfImprovementProposal: reject ApprovedByBft assertion without human quorum
-    let proposal = SelfImprovementProposal::new(
+    // 4. Protected SelfImprovementProposal: scope tampering is rejected fail-closed
+    let acc_hash = Digest32::from_hex(&valid_bundle.final_accumulator_hash).unwrap();
+    let proposal = SelfImprovementProposal::new_with_scope(
         "quadratic-agi".to_string(),
         "Update LoRA policy weights".to_string(),
         "bafk2-weights-v2".to_string(),
-        hash_blake3(b"eval-verdict"),
+        acc_hash,
         current_unix_timestamp(),
+        ProposalScope::ProtectedWeights,
     );
 
-    let validator_map: HashMap<String, VerifyingKey> = val_keys
-        .iter()
-        .map(|(vid, sk)| (vid.clone(), sk.verifying_key()))
-        .collect();
-    let validator_set = ValidatorSet::new("arkhe-governance-sidecar", 1, validator_map, 1).unwrap();
     let bft_votes: Vec<BftVote> = val_keys[0..3]
         .iter()
         .map(|(vid, sk)| {
@@ -183,30 +184,30 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         })
         .collect();
 
-    let rejected_bypass = client
+    let mut tampered_proposal = proposal.clone();
+    tampered_proposal.scope = ProposalScope::Standard;
+    let rejected_tamper = client
         .send(&IpcRequest::SubmitProposal {
+            protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
-            proposal: proposal.clone(),
+            proposal: tampered_proposal,
             round: 1,
-            is_protected: true,
             evidence_bundle: Some(valid_bundle.clone()),
             bft_votes: bft_votes.clone(),
-            requested_verdict: Some(ProposalVerdict::ApprovedByBft),
         })
         .await
         .unwrap();
-    assert!(matches!(rejected_bypass, IpcResponse::Error { .. }));
+    assert!(matches!(rejected_tamper, IpcResponse::Error { .. }));
 
-    // 5. Submit protected proposal properly -> RequiresHumanQuorum, no lease yet
+    // 5. Submit protected proposal properly (no caller-controlled is_protected or requested_verdict)
     let prop_resp = client
         .send(&IpcRequest::SubmitProposal {
+            protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
             proposal: proposal.clone(),
             round: 1,
-            is_protected: true,
             evidence_bundle: Some(valid_bundle.clone()),
             bft_votes,
-            requested_verdict: None,
         })
         .await
         .unwrap();
@@ -215,54 +216,86 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         IpcResponse::ProposalEvaluated { result } => {
             assert_eq!(result.verdict, ProposalVerdict::RequiresHumanQuorum);
             assert!(result.human_quorum_certificate.is_none());
+            assert!(result.governance_envelope.is_none());
             assert!(result.lease.is_none());
             result.proposal_id
         }
         other => panic!("Expected ProposalEvaluated, got {other:?}"),
     };
 
-    // 6. Submit 2 valid human operator Ed25519 signatures -> receives certificate + signed lease
-    let sig0 = HumanQuorumSignature::new_signed(
+    // 6. Submit 2 valid HumanQuorumAttestations -> receives SignedGovernanceEnvelope + signed lease
+    let now = current_unix_timestamp();
+    let att0 = HumanQuorumAttestation::new_signed(
+        &human_registry,
         op_keys[0].0.clone(),
         &proposal,
-        &valid_bundle.final_accumulator_hash,
+        true,
+        now,
         &op_keys[0].1,
     )
     .unwrap();
-    let sig1 = HumanQuorumSignature::new_signed(
+    let att1 = HumanQuorumAttestation::new_signed(
+        &human_registry,
         op_keys[1].0.clone(),
         &proposal,
-        &valid_bundle.final_accumulator_hash,
+        true,
+        now,
         &op_keys[1].1,
     )
     .unwrap();
 
     let quorum_resp = client
-        .send(&IpcRequest::SubmitHumanQuorumSignatures {
+        .send(&IpcRequest::SubmitHumanQuorumAttestations {
             runtime_id: "quadratic-agi".to_string(),
             proposal_id: prop_id_hex,
-            signatures: vec![sig0, sig1],
+            attestations: vec![att0, att1],
         })
         .await
         .unwrap();
 
-    match quorum_resp {
+    let envelope = match quorum_resp {
         IpcResponse::ProposalEvaluated { result } => {
             assert_eq!(result.human_signatures_collected, 2);
-            let cert = result.human_quorum_certificate.expect("certificate issued");
+            let env = result
+                .governance_envelope
+                .expect("SignedGovernanceEnvelope must be issued");
             let lease = result.lease.expect("commit lease issued");
             verifier
-                .verify_proposal_commit(
-                    &proposal,
-                    &ProposalVerdict::RequiresHumanQuorum,
-                    true,
-                    &lease,
-                    Some(&cert),
-                    current_unix_timestamp(),
-                )
+                .verify_lease(&lease, Some(&proposal.proposal_id.to_hex()), now)
                 .unwrap();
+
+            // Verify offline against pinned ValidatorSet and HumanQuorumRegistry
+            let permit = GovernanceExecutionGate::verify_envelope(
+                &env,
+                &validator_set,
+                &human_registry,
+                now,
+                DEFAULT_MAX_ATTESTATION_AGE_SECS,
+            )
+            .expect("offline SignedGovernanceEnvelope verification must pass");
+            assert_eq!(permit.proposal_id, proposal.proposal_id);
+            assert_eq!(permit.verdict, ProposalVerdict::RequiresHumanQuorum);
+            assert_eq!(permit.verified_human_signers.len(), 2);
+            env
         }
         other => panic!("Expected certified ProposalEvaluated, got {other:?}"),
+    };
+
+    // 6b. Verify the SignedGovernanceEnvelope via IPC VerifyGovernanceEnvelope
+    let verify_resp = client
+        .send(&IpcRequest::VerifyGovernanceEnvelope {
+            runtime_id: "quadratic-agi".to_string(),
+            envelope,
+            now: Some(now),
+        })
+        .await
+        .unwrap();
+    match verify_resp {
+        IpcResponse::EnvelopeVerified { permit } => {
+            assert_eq!(permit.proposal_id, proposal.proposal_id);
+            assert_eq!(permit.scope, ProposalScope::ProtectedWeights);
+        }
+        other => panic!("Expected EnvelopeVerified, got {other:?}"),
     }
 
     // 7. Verify hash-chained audit ledger

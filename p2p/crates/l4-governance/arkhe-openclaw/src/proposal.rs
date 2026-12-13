@@ -1,6 +1,25 @@
 use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
 
+/// Governance impact scope of a self-improvement proposal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProposalScope {
+    /// Routine non-protected heuristic or runtime parameter update.
+    Standard,
+    /// Protected model weights update requiring human quorum canonification (I-07).
+    #[default]
+    ProtectedWeights,
+    /// Constitutional invariant or governance rule amendment requiring human quorum (I-07).
+    ConstitutionalAmendment,
+}
+
+impl ProposalScope {
+    /// Returns `true` when this scope cannot execute on BFT approval alone.
+    pub const fn requires_human_quorum(self) -> bool {
+        matches!(self, Self::ProtectedWeights | Self::ConstitutionalAmendment)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfImprovementProposal {
     pub proposal_id: Digest32,
@@ -9,6 +28,8 @@ pub struct SelfImprovementProposal {
     pub new_weights_cid: String,
     pub eval_verdict_hash: Digest32,
     pub submitted_at: u64,
+    #[serde(default)]
+    pub scope: ProposalScope,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,7 +40,7 @@ pub enum ProposalVerdict {
     RequiresHumanQuorum,
 }
 
-const PROPOSAL_HASH_DOMAIN: &str = "ARKHE:OPENCLAW:SELF_IMPROVEMENT_PROPOSAL:v1";
+const PROPOSAL_HASH_DOMAIN: &str = "ARKHE:OPENCLAW:SELF_IMPROVEMENT_PROPOSAL:v2";
 
 #[derive(Serialize)]
 struct ProposalHashPayload<'a> {
@@ -28,6 +49,7 @@ struct ProposalHashPayload<'a> {
     new_weights_cid: &'a str,
     eval_verdict_hash: &'a Digest32,
     submitted_at: u64,
+    scope: ProposalScope,
 }
 
 impl SelfImprovementProposal {
@@ -37,6 +59,7 @@ impl SelfImprovementProposal {
         new_weights_cid: &str,
         eval_verdict_hash: &Digest32,
         submitted_at: u64,
+        scope: ProposalScope,
     ) -> Digest32 {
         let payload = ProposalHashPayload {
             proposer_id,
@@ -44,12 +67,14 @@ impl SelfImprovementProposal {
             new_weights_cid,
             eval_verdict_hash,
             submitted_at,
+            scope,
         };
         let encoded = arkhe_core::to_canonical_cbor(&payload)
             .expect("canonical CBOR serialization of proposal fields cannot fail");
         arkhe_core::hash_domain(PROPOSAL_HASH_DOMAIN, &encoded)
     }
 
+    /// Creates a proposal with fail-closed default scope (`ProposalScope::ProtectedWeights`).
     pub fn new(
         proposer_id: String,
         description: String,
@@ -57,12 +82,32 @@ impl SelfImprovementProposal {
         eval_verdict_hash: Digest32,
         submitted_at: u64,
     ) -> Self {
+        Self::new_with_scope(
+            proposer_id,
+            description,
+            new_weights_cid,
+            eval_verdict_hash,
+            submitted_at,
+            ProposalScope::ProtectedWeights,
+        )
+    }
+
+    /// Creates a scope-bound `SelfImprovementProposal` whose `proposal_id` commits to `scope`.
+    pub fn new_with_scope(
+        proposer_id: String,
+        description: String,
+        new_weights_cid: String,
+        eval_verdict_hash: Digest32,
+        submitted_at: u64,
+        scope: ProposalScope,
+    ) -> Self {
         let proposal_id = Self::compute_id_from_parts(
             &proposer_id,
             &description,
             &new_weights_cid,
             &eval_verdict_hash,
             submitted_at,
+            scope,
         );
 
         Self {
@@ -72,6 +117,7 @@ impl SelfImprovementProposal {
             new_weights_cid,
             eval_verdict_hash,
             submitted_at,
+            scope,
         }
     }
 
@@ -83,6 +129,7 @@ impl SelfImprovementProposal {
             &self.new_weights_cid,
             &self.eval_verdict_hash,
             self.submitted_at,
+            self.scope,
         )
     }
 
@@ -164,5 +211,34 @@ mod tests {
             1770000000,
         );
         assert_eq!(prop_a.proposal_id, prop_a_repeat.proposal_id);
+    }
+
+    #[test]
+    fn test_proposal_id_commits_to_scope_and_detects_tampering() {
+        let verdict = arkhe_core::hash_blake3(b"verdict-scope");
+        let standard = SelfImprovementProposal::new_with_scope(
+            "agent-alpha".into(),
+            "Runtime tuning".into(),
+            "cid-1".into(),
+            verdict,
+            1770000000,
+            ProposalScope::Standard,
+        );
+        let protected = SelfImprovementProposal::new_with_scope(
+            "agent-alpha".into(),
+            "Runtime tuning".into(),
+            "cid-1".into(),
+            verdict,
+            1770000000,
+            ProposalScope::ProtectedWeights,
+        );
+        assert_ne!(standard.proposal_id, protected.proposal_id);
+        assert!(standard.verify_id());
+        assert!(protected.verify_id());
+
+        // Downgrading scope from ProtectedWeights -> Standard invalidates proposal_id
+        let mut tampered = protected;
+        tampered.scope = ProposalScope::Standard;
+        assert!(!tampered.verify_id());
     }
 }
