@@ -12,12 +12,13 @@ use arkhe_p2p_guard::{
     SubmitterAcl, TokenBucketRateLimiter,
 };
 use ed25519_dalek::SigningKey;
+use opentelemetry::KeyValue;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -290,87 +291,119 @@ impl MysticetiConsensusEngine {
         frame: &SignedP2pFrame,
         now_secs: u64,
     ) -> HyperspaceResponse {
+        let start = Instant::now();
         let msg: HyperspaceMessage = match serde_json::from_slice(&frame.payload) {
             Ok(m) => m,
             Err(err) => {
+                arkhe_telemetry::record_rpc_duration(
+                    "decode",
+                    arkhe_telemetry::rpc_status(false),
+                    start.elapsed(),
+                );
                 return HyperspaceResponse::Rejected {
                     reason: format!("payload inválido: {err}"),
                 };
             }
         };
 
-        match msg {
+        let rpc_method = match &msg {
+            HyperspaceMessage::QueryStatus => "query_status",
+            HyperspaceMessage::SubmitAfirAnchor { .. } => "submit_afir_anchor",
+            HyperspaceMessage::SubmitMmrAnchor { .. } => "submit_mmr_anchor",
+            HyperspaceMessage::DagBlockBroadcast { .. } => "dag_block_broadcast",
+        };
+
+        let response = match msg {
             HyperspaceMessage::QueryStatus => {
                 if !self.is_authorized_submitter(&frame.sender_pubkey) {
-                    return HyperspaceResponse::Rejected {
+                    HyperspaceResponse::Rejected {
                         reason: "unauthorized submitter".into(),
-                    };
-                }
-                HyperspaceResponse::Status {
-                    node_id: self.node_id.clone(),
-                    current_round: self.current_round(),
-                    finalized_blocks: self.dag.lock().unwrap().blocks.len(),
-                    anchored_afir_roots: self.anchored_afir_roots.lock().unwrap().len(),
-                    anchored_mmr_roots: self.anchored_mmr_roots.lock().unwrap().len(),
+                    }
+                } else {
+                    HyperspaceResponse::Status {
+                        node_id: self.node_id.clone(),
+                        current_round: self.current_round(),
+                        finalized_blocks: self.dag.lock().unwrap().blocks.len(),
+                        anchored_afir_roots: self.anchored_afir_roots.lock().unwrap().len(),
+                        anchored_mmr_roots: self.anchored_mmr_roots.lock().unwrap().len(),
+                    }
                 }
             }
             HyperspaceMessage::SubmitAfirAnchor { receipt } => {
                 if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
-                    return HyperspaceResponse::Rejected {
+                    HyperspaceResponse::Rejected {
                         reason: err.to_string(),
-                    };
-                }
-                let root = receipt.inference_root;
-                let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                self.anchored_afir_roots
-                    .lock()
-                    .unwrap()
-                    .insert(root, block_hash);
-                HyperspaceResponse::Anchored {
-                    block_hash,
-                    round: self.current_round(),
-                    peer_acks: 0,
+                    }
+                } else {
+                    let root = receipt.inference_root;
+                    let block_hash = arkhe_core::hash_blake3(root.as_bytes());
+                    self.anchored_afir_roots
+                        .lock()
+                        .unwrap()
+                        .insert(root, block_hash);
+                    HyperspaceResponse::Anchored {
+                        block_hash,
+                        round: self.current_round(),
+                        peer_acks: 0,
+                    }
                 }
             }
             HyperspaceMessage::SubmitMmrAnchor { commitment } => {
                 if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
-                    return HyperspaceResponse::Rejected {
+                    HyperspaceResponse::Rejected {
                         reason: err.to_string(),
-                    };
-                }
-                let root = commitment.bagged_peak_hash;
-                let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                self.anchored_mmr_roots
-                    .lock()
-                    .unwrap()
-                    .insert(root, block_hash);
-                HyperspaceResponse::Anchored {
-                    block_hash,
-                    round: self.current_round(),
-                    peer_acks: 0,
+                    }
+                } else {
+                    let root = commitment.bagged_peak_hash;
+                    let block_hash = arkhe_core::hash_blake3(root.as_bytes());
+                    self.anchored_mmr_roots
+                        .lock()
+                        .unwrap()
+                        .insert(root, block_hash);
+                    HyperspaceResponse::Anchored {
+                        block_hash,
+                        round: self.current_round(),
+                        peer_acks: 0,
+                    }
                 }
             }
             HyperspaceMessage::DagBlockBroadcast { block, .. } => {
                 if !self.is_authorized_peer(&frame.sender_pubkey) {
-                    return HyperspaceResponse::Rejected {
+                    HyperspaceResponse::Rejected {
                         reason: "unauthorized peer".into(),
-                    };
-                }
-                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
-                    return HyperspaceResponse::Rejected {
+                    }
+                } else if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
+                    HyperspaceResponse::Rejected {
                         reason: err.to_string(),
-                    };
-                }
-                let block_hash = block.block_hash;
-                let round = block.round;
-                match self.dag.lock().unwrap().insert_block(block) {
-                    Ok(()) => HyperspaceResponse::Ack { block_hash, round },
-                    Err(err) => HyperspaceResponse::Rejected {
-                        reason: err.to_string(),
-                    },
+                    }
+                } else {
+                    let block_hash = block.block_hash;
+                    let round = block.round;
+                    match self.dag.lock().unwrap().insert_block(block) {
+                        Ok(()) => HyperspaceResponse::Ack { block_hash, round },
+                        Err(err) => HyperspaceResponse::Rejected {
+                            reason: err.to_string(),
+                        },
+                    }
                 }
             }
-        }
+        };
+
+        let status =
+            arkhe_telemetry::rpc_status(!matches!(response, HyperspaceResponse::Rejected { .. }));
+        arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+        arkhe_telemetry::meter("hyperspace-node")
+            .u64_counter("hyperspace.messages")
+            .with_description("Total authenticated Hyperspace P2P consensus messages processed")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("rpc.method", rpc_method),
+                    KeyValue::new("rpc.status", status),
+                ],
+            );
+        response
     }
 
     /// Binds a real TCP listener and spawns the authenticated P2P accept loop using the bounded worker pool.

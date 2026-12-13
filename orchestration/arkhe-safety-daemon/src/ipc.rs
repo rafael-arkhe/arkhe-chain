@@ -15,11 +15,13 @@ use arkhe_kernel::kill_switch_model::{
     REJECTED_AUTHORITY_VIOLATION,
 };
 use ed25519_dalek::VerifyingKey;
+use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -278,6 +280,40 @@ impl SafetyPlaneEngine {
 
     /// Process a single command from an OS-authenticated peer (`SO_PEERCRED`).
     pub fn handle_command(
+        &self,
+        peer_uid: u32,
+        peer_pid: Option<i32>,
+        command: SafetyIpcCommand,
+    ) -> SafetyIpcResponse {
+        let start = Instant::now();
+        let rpc_method = match &command {
+            SafetyIpcCommand::Heartbeat { .. } => "heartbeat",
+            SafetyIpcCommand::ActuatorCommand { .. } => "actuator_command",
+            SafetyIpcCommand::TriggerEStop { .. } => "trigger_estop",
+            SafetyIpcCommand::DisableSafety { .. } => "disable_safety",
+            SafetyIpcCommand::OperatorReset { .. } => "operator_reset",
+            SafetyIpcCommand::CheckCapability { .. } => "check_capability",
+            SafetyIpcCommand::Status => "status",
+            SafetyIpcCommand::Health => "health",
+        };
+        let response = self.handle_command_inner(peer_uid, peer_pid, command);
+        let status = arkhe_telemetry::rpc_status(response.ok);
+        arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+        arkhe_telemetry::meter("arkhe-safety-daemon")
+            .u64_counter("safety.commands")
+            .with_description("Total safety-plane IPC commands evaluated")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("rpc.method", rpc_method),
+                    KeyValue::new("rpc.status", status),
+                ],
+            );
+        response
+    }
+
+    fn handle_command_inner(
         &self,
         peer_uid: u32,
         peer_pid: Option<i32>,
@@ -834,10 +870,8 @@ mod health_tests {
 
     #[tokio::test]
     async fn unix_socket_health_probe_reflects_watchdog_state() {
-        let dir = std::env::temp_dir().join(format!(
-            "arkhe-safety-health-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-safety-health-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket_path = dir.join("safety.sock");
 

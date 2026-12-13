@@ -376,7 +376,7 @@ async fn main() -> anyhow::Result<()> {
                 creem_base = %cfg.creem_base,
                 "arkhe-license-issuer listening"
             );
-            axum::serve(listener, router(cfg))
+            axum::serve(listener, arkhe_telemetry::instrument(router(cfg)))
                 .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
                 .await?;
             arkhe_telemetry::shutdown(telemetry).await;

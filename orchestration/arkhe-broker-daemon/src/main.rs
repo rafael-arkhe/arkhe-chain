@@ -24,10 +24,11 @@ use arkhe_broker_daemon::{
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
 use arkhe_supervisor::WorkerSupervisor;
 use clap::Parser;
+use opentelemetry::KeyValue;
 use std::{
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Parser)]
@@ -273,12 +274,10 @@ async fn run() -> Result<(), String> {
         .map(Duration::from_millis)
         .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
     let mut supervisor = WorkerSupervisor::new(drain_timeout);
-
-    let supervisor = WorkerSupervisor::new(drain_timeout);
     let shutdown_token = supervisor.shutdown_token();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let ks_task = serve_unix_socket_with_health_and_shutdown(
+    let ks_task = arkhe_broker_daemon::kill_switch::serve_unix_socket_with_health_and_shutdown(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
@@ -334,7 +333,8 @@ async fn run() -> Result<(), String> {
         }
         let _ = shutdown_tx.send(true);
         supervisor.trigger_shutdown();
-        arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+        let _ = supervisor.drain().await;
+        let _ = tokio::time::timeout(drain_timeout, reconcile_task).await;
         return Ok(());
     }
 
@@ -351,8 +351,9 @@ async fn run() -> Result<(), String> {
     tokio::pin!(shutdown);
 
     loop {
+        let dispatch_start = Instant::now();
         tokio::select! {
-            _ = arkhe_telemetry::shutdown_signal() => {
+            _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
                 supervisor.trigger_shutdown();
                 break;
@@ -367,6 +368,16 @@ async fn run() -> Result<(), String> {
                     Ok(outcome) => {
                         dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
+                        arkhe_telemetry::record_rpc_duration(
+                            "process_job",
+                            arkhe_telemetry::rpc_status(true),
+                            dispatch_start.elapsed(),
+                        );
+                        arkhe_telemetry::meter("arkhe-broker-daemon")
+                            .u64_counter("broker.jobs.processed")
+                            .with_description("Total broker jobs processed by status")
+                            .build()
+                            .add(1, &[KeyValue::new("rpc.status", "ok")]);
                         tracing::info!(
                             event = "job_processed",
                             outcome = ?outcome,
@@ -375,6 +386,16 @@ async fn run() -> Result<(), String> {
                     }
                     Err(err) => {
                         dispatch_lease.mark_unhealthy();
+                        arkhe_telemetry::record_rpc_duration(
+                            "process_job",
+                            arkhe_telemetry::rpc_status(false),
+                            dispatch_start.elapsed(),
+                        );
+                        arkhe_telemetry::meter("arkhe-broker-daemon")
+                            .u64_counter("broker.jobs.processed")
+                            .with_description("Total broker jobs processed by status")
+                            .build()
+                            .add(1, &[KeyValue::new("rpc.status", "error")]);
                         tracing::error!(
                             error = %err,
                             "arkhe-broker-daemon dispatch error"
@@ -396,6 +417,6 @@ async fn run() -> Result<(), String> {
         );
     }
 
-    arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+    let _ = tokio::time::timeout(drain_timeout, reconcile_task).await;
     Ok(())
 }

@@ -1,11 +1,18 @@
-//! Public low-cardinality HTTP metrics, structured JSON logs, and OTLP spans.
+//! Public low-cardinality OTLP push metrics, structured JSON logs, and OTLP spans.
 //! Query strings, request bodies, JWTs, and tenant identifiers are never telemetry attributes or metric labels.
 
 use opentelemetry::{
     global,
+    metrics::Meter,
     trace::{TraceContextExt, TracerProvider},
+    KeyValue,
 };
-use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider, Resource};
+use opentelemetry_sdk::{
+    metrics::{Aggregation, Instrument, PeriodicReader, SdkMeterProvider, Stream},
+    propagation::TraceContextPropagator,
+    trace::SdkTracerProvider,
+    Resource,
+};
 use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
@@ -25,21 +32,50 @@ use tracing_subscriber::{
     util::SubscriberInitExt, EnvFilter, Layer,
 };
 
-/// Default bounded timeout for OTLP HTTP span exports.
+/// Canonical fields required in structured JSON logs across the Arkhe platform.
+pub const JSON_LOG_FIELDS: &[&str] = &["timestamp", "level", "fields", "target"];
+
+/// Canonical low-cardinality HTTP attributes recorded on the `http.server` span.
+pub const HTTP_SPAN_ATTRIBUTES: &[&str] = &[
+    "otel.name",
+    "otel.kind",
+    "http.request.method",
+    "http.route",
+    "http.response.status_code",
+    "otel.status_code",
+];
+
+/// Standard OpenTelemetry histogram bucket boundaries (in seconds) aligned with `slo-rules.yml`
+/// (including the `0.25`s latency SLO boundary).
+pub const DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+/// Default bounded timeout for OTLP HTTP trace and metric exports.
 pub const OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Default bounded timeout for flushing spans during graceful shutdown.
+/// Default periodic interval for non-blocking OTLP metric export.
+pub const OTLP_METRIC_EXPORT_INTERVAL: Duration = Duration::from_secs(15);
+/// Default bounded timeout for flushing traces and metrics during graceful shutdown.
 pub const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// Guard returned by [`init`] that flushes pending OTLP spans on [`TelemetryGuard::shutdown`].
+/// Guard returned by [`init`] that flushes pending OTLP traces and metrics on
+/// [`TelemetryGuard::shutdown`].
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,
+    meter_provider: Option<SdkMeterProvider>,
     otlp_enabled: bool,
+    otlp_metrics_enabled: bool,
 }
 
 impl TelemetryGuard {
-    /// Returns `true` when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` was configured.
+    /// Returns `true` when OTLP trace export was configured.
     pub fn otlp_enabled(&self) -> bool {
         self.otlp_enabled
+    }
+
+    /// Returns `true` when OTLP metric export was configured.
+    pub fn otlp_metrics_enabled(&self) -> bool {
+        self.otlp_metrics_enabled
     }
 
     /// Returns a reference to the underlying [`SdkTracerProvider`], if initialized.
@@ -47,20 +83,112 @@ impl TelemetryGuard {
         self.provider.as_ref()
     }
 
-    /// Flush pending spans and shut down the OpenTelemetry tracer provider with a bounded timeout.
+    /// Returns a reference to the underlying [`SdkMeterProvider`], if initialized.
+    pub fn meter_provider(&self) -> Option<&SdkMeterProvider> {
+        self.meter_provider.as_ref()
+    }
+
+    /// Flush pending spans and metrics and shut down both OpenTelemetry providers
+    /// with a bounded timeout.
     pub async fn shutdown(self) {
-        let Some(provider) = self.provider else {
+        let tracer_provider = self.provider;
+        let meter_provider = self.meter_provider;
+        if tracer_provider.is_none() && meter_provider.is_none() {
             return;
-        };
+        }
         let _ = tokio::time::timeout(
             SHUTDOWN_FLUSH_TIMEOUT,
             tokio::task::spawn_blocking(move || {
-                let _ = provider.force_flush();
-                let _ = provider.shutdown();
+                if let Some(provider) = tracer_provider {
+                    let _ = provider.force_flush();
+                    let _ = provider.shutdown();
+                }
+                if let Some(meter_provider) = meter_provider {
+                    let _ = meter_provider.force_flush();
+                    let _ = meter_provider.shutdown();
+                }
             }),
         )
         .await;
     }
+}
+
+/// Convenience helper to flush and shut down a [`TelemetryGuard`] with bounded timeout.
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
+/// Returns an OpenTelemetry [`Meter`] from the process-wide global meter provider.
+pub fn meter(scope: &'static str) -> Meter {
+    global::meter(scope)
+}
+
+/// Normalizes an HTTP method into a bounded low-cardinality RFC verb or `"_OTHER"`.
+pub fn normalize_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        _ => "_OTHER",
+    }
+}
+
+/// Normalizes an RPC success flag into the canonical low-cardinality `rpc.status` label.
+pub fn rpc_status(ok: bool) -> &'static str {
+    if ok {
+        "ok"
+    } else {
+        "error"
+    }
+}
+
+/// Records an OpenTelemetry semantic-convention `http.server.request.duration` histogram sample
+/// (unit `"s"`) with low-cardinality attributes `http.request.method`, `http.route`, and
+/// `http.response.status_code`.
+pub fn record_http_server_duration(
+    method: &str,
+    route: &str,
+    status_code: u16,
+    duration: Duration,
+) {
+    let normalized_method = normalize_http_method(method);
+    let histogram = global::meter("arkhe-telemetry")
+        .f64_histogram("http.server.request.duration")
+        .with_unit("s")
+        .with_description("Duration of inbound HTTP server requests in seconds")
+        .build();
+    histogram.record(
+        duration.as_secs_f64(),
+        &[
+            KeyValue::new("http.request.method", normalized_method),
+            KeyValue::new("http.route", route.to_owned()),
+            KeyValue::new("http.response.status_code", status_code as i64),
+        ],
+    );
+}
+
+/// Records an OpenTelemetry semantic-convention `rpc.server.duration` histogram sample
+/// (unit `"s"`) with low-cardinality attributes `rpc.method` and `rpc.status` (`"ok"` | `"error"`).
+pub fn record_rpc_duration(method: &'static str, status: &'static str, duration: Duration) {
+    let normalized_status = if status == "ok" { "ok" } else { "error" };
+    let histogram = global::meter("arkhe-telemetry")
+        .f64_histogram("rpc.server.duration")
+        .with_unit("s")
+        .with_description("Duration of inbound RPC/IPC server requests in seconds")
+        .build();
+    histogram.record(
+        duration.as_secs_f64(),
+        &[
+            KeyValue::new("rpc.method", method),
+            KeyValue::new("rpc.status", normalized_status),
+        ],
+    );
 }
 
 struct JsonFieldVisitor {
@@ -227,9 +355,86 @@ where
     }
 }
 
-/// Initialize structured NDJSON logging (`EnvFilter` from `RUST_LOG` or `default_filter`)
-/// and OpenTelemetry tracing with optional OTLP HTTP/protobuf export when
-/// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is configured.
+fn resolve_otlp_signal_endpoint(specific_var: &str, signal_path: &str) -> Option<String> {
+    if let Some(specific) = std::env::var(specific_var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(specific);
+    }
+    std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .map(|base| format!("{base}{signal_path}"))
+}
+
+fn resolve_metric_export_interval() -> Duration {
+    std::env::var("OTEL_METRIC_EXPORT_INTERVAL")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(OTLP_METRIC_EXPORT_INTERVAL)
+}
+
+/// Builds an [`SdkMeterProvider`] configured with explicit SLO histogram boundaries
+/// (`DURATION_HISTOGRAM_BUCKETS`) and optional periodic OTLP HTTP/protobuf push export.
+pub async fn build_meter_provider(
+    service_name: String,
+    metrics_endpoint: Option<String>,
+    export_interval: Duration,
+) -> Result<(SdkMeterProvider, bool), String> {
+    let resource = Resource::builder().with_service_name(service_name).build();
+    let mut builder = SdkMeterProvider::builder()
+        .with_resource(resource)
+        .with_view(|inst: &Instrument| {
+            if matches!(
+                inst.name(),
+                "http.server.request.duration" | "rpc.server.duration"
+            ) {
+                Stream::builder()
+                    .with_aggregation(Aggregation::ExplicitBucketHistogram {
+                        boundaries: DURATION_HISTOGRAM_BUCKETS.to_vec(),
+                        record_min_max: true,
+                    })
+                    .build()
+                    .ok()
+            } else {
+                None
+            }
+        });
+
+    let otlp_metrics_enabled = if let Some(endpoint) = metrics_endpoint {
+        use opentelemetry_otlp::WithExportConfig;
+        let exporter = tokio::task::spawn_blocking(move || {
+            opentelemetry_otlp::MetricExporter::builder()
+                .with_http()
+                .with_endpoint(endpoint)
+                .with_timeout(OTLP_EXPORT_TIMEOUT)
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let reader = PeriodicReader::builder(exporter)
+            .with_interval(export_interval)
+            .build();
+        builder = builder.with_reader(reader);
+        true
+    } else {
+        false
+    };
+
+    Ok((builder.build(), otlp_metrics_enabled))
+}
+
+/// Initialize structured NDJSON logging (`EnvFilter` from `RUST_LOG` or `default_filter`),
+/// OpenTelemetry tracing (`SdkTracerProvider`), and OpenTelemetry push metrics
+/// (`SdkMeterProvider` with `PeriodicReader`) with optional OTLP HTTP/protobuf export when
+/// `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or
+/// `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is configured.
 pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryGuard, String> {
     let resolved_service = std::env::var("OTEL_SERVICE_NAME")
         .ok()
@@ -239,11 +444,12 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
     let fmt_layer = JsonLogLayer::new(resolved_service.clone());
 
-    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let traces_endpoint =
+        resolve_otlp_signal_endpoint("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "/v1/traces");
+    let metrics_endpoint =
+        resolve_otlp_signal_endpoint("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "/v1/metrics");
 
-    let (provider, otlp_enabled) = if let Some(endpoint) = endpoint {
+    let (provider, otlp_enabled) = if let Some(endpoint) = traces_endpoint {
         use opentelemetry_otlp::WithExportConfig;
         let exporter = tokio::task::spawn_blocking(move || {
             opentelemetry_otlp::SpanExporter::builder()
@@ -277,8 +483,16 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
         (provider, false)
     };
 
+    let (meter_provider, otlp_metrics_enabled) = build_meter_provider(
+        resolved_service.clone(),
+        metrics_endpoint,
+        resolve_metric_export_interval(),
+    )
+    .await?;
+
     let tracer = provider.tracer(resolved_service);
     global::set_tracer_provider(provider.clone());
+    global::set_meter_provider(meter_provider.clone());
     global::set_text_map_propagator(TraceContextPropagator::new());
 
     tracing_subscriber::registry()
@@ -290,7 +504,9 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
 
     Ok(TelemetryGuard {
         provider: Some(provider),
+        meter_provider: Some(meter_provider),
         otlp_enabled,
+        otlp_metrics_enabled,
     })
 }
 
@@ -335,83 +551,32 @@ pub fn current_traceparent() -> Option<String> {
 }
 
 #[cfg(feature = "axum")]
-mod http_axum {
+pub mod http {
+    //! Axum middleware recording low-cardinality OTLP `http.server.request.duration` histograms
+    //! and W3C `traceparent` server spans.
+
+    use crate::{normalize_http_method, record_http_server_duration};
     use axum::{
         extract::{MatchedPath, Request},
         middleware::{self, Next},
         response::Response,
-        routing::get,
         Router,
     };
-    use axum_prometheus::{EndpointLabel, PrometheusMetricLayerBuilder};
-    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
     use opentelemetry::{global, propagation::Extractor};
-    use std::sync::OnceLock;
+    use std::time::Instant;
     use tracing::Instrument;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-    /// Returns the process-wide Prometheus recorder handle, installing it on first use.
-    pub fn metrics_handle() -> &'static PrometheusHandle {
-        static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
-        HANDLE.get_or_init(|| {
-            PrometheusBuilder::new()
-                .set_buckets_for_metric(
-                    metrics_exporter_prometheus::Matcher::Full(
-                        "axum_http_requests_duration_seconds".into(),
-                    ),
-                    &[
-                        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-                    ],
-                )
-                .expect("valid metric buckets")
-                .install_recorder()
-                .expect("metrics recorder already installed")
-        })
-    }
-
-    /// Runs Prometheus upkeep and returns the rendered Prometheus text exposition payload.
-    pub fn render_metrics() -> String {
-        let handle = metrics_handle();
-        handle.run_upkeep();
-        handle.render()
-    }
-
-    /// Wraps an Axum [`Router`] with low-cardinality Prometheus metrics at `/metrics`,
-    /// `MatchedPath` HTTP metrics layer, and W3C `traceparent` server span middleware.
+    /// Wraps an Axum [`Router`] with low-cardinality OTLP `http.server.request.duration`
+    /// histogram recording and W3C `traceparent` server span middleware.
     pub fn instrument(app: Router) -> Router {
-        let handle = metrics_handle().clone();
-        let app = app.route(
-            "/metrics",
-            get(move || {
-                let handle = handle.clone();
-                async move {
-                    handle.run_upkeep();
-                    (
-                        [(
-                            axum::http::header::CONTENT_TYPE,
-                            "text/plain; version=0.0.4; charset=utf-8",
-                        )],
-                        handle.render(),
-                    )
-                }
-            }),
-        );
         instrument_layers(app)
     }
 
-    /// Applies the low-cardinality Prometheus HTTP metrics layer and W3C `traceparent`
-    /// server span middleware without registering a `/metrics` route.
-    ///
-    /// Use this when a service already mounts `/metrics` and appends [`render_metrics`]
-    /// alongside its domain-specific counters.
+    /// Applies the low-cardinality OTLP HTTP histogram and W3C `traceparent` server span
+    /// middleware to an Axum [`Router`].
     pub fn instrument_layers(app: Router) -> Router {
-        let _ = metrics_handle();
-        let layer = PrometheusMetricLayerBuilder::new()
-            .with_endpoint_label_type(EndpointLabel::MatchedPathWithFallbackFn(|_| {
-                "unmatched".into()
-            }))
-            .build();
-        app.layer(layer).layer(middleware::from_fn(http_span))
+        app.layer(middleware::from_fn(http_span))
     }
 
     struct Headers<'a>(&'a axum::http::HeaderMap);
@@ -454,24 +619,15 @@ mod http_axum {
         ))
     }
 
-    async fn http_span(request: Request, next: Next) -> Response {
+    /// Axum middleware that creates the `http.server` span with low-cardinality attributes,
+    /// extracts W3C `traceparent`, and records `http.server.request.duration` via OTLP.
+    pub async fn http_span(request: Request, next: Next) -> Response {
         let route = request
             .extensions()
             .get::<MatchedPath>()
             .map(|m| m.as_str().to_owned())
             .unwrap_or_else(|| "unmatched".to_owned());
-        let method = match request.method().as_str() {
-            "GET" => "GET",
-            "HEAD" => "HEAD",
-            "POST" => "POST",
-            "PUT" => "PUT",
-            "DELETE" => "DELETE",
-            "CONNECT" => "CONNECT",
-            "OPTIONS" => "OPTIONS",
-            "TRACE" => "TRACE",
-            "PATCH" => "PATCH",
-            _ => "_OTHER",
-        };
+        let method = normalize_http_method(request.method().as_str());
         let span_method = if method == "_OTHER" { "HTTP" } else { method };
         let name = if route == "unmatched" {
             span_method.to_string()
@@ -494,12 +650,15 @@ mod http_axum {
         );
         let parent = global::get_text_map_propagator(|p| p.extract(&Headers(request.headers())));
         let _ = span.set_parent(parent);
+        let start = Instant::now();
         let response = next.run(request).instrument(span.clone()).await;
-        let status = response.status().as_u16() as i64;
+        let status_u16 = response.status().as_u16();
+        let status = status_u16 as i64;
         span.record("http.response.status_code", status);
         if response.status().is_server_error() {
             span.record("otel.status_code", "ERROR");
         }
+        record_http_server_duration(method, &route, status_u16, start.elapsed());
         span.in_scope(|| {
             tracing::info!(
                 http.request.method = method,
@@ -515,4 +674,4 @@ mod http_axum {
 }
 
 #[cfg(feature = "axum")]
-pub use http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+pub use http::{http_span, instrument, instrument_layers};

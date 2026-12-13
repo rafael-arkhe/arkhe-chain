@@ -21,6 +21,7 @@ blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+opentelemetry.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

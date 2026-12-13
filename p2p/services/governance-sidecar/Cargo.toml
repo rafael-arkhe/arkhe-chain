@@ -13,6 +13,7 @@ arkhe-telemetry.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+opentelemetry.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

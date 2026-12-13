@@ -1,8 +1,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arkhe_core::Digest32;
 use arkhe_inference_router::{AttestationProof, RoutedInferenceEnvelope, SemanticInferenceRouter};
+use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -84,8 +86,14 @@ impl OmniNodeServer {
     }
 
     pub async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
+        let start = Instant::now();
+        let rpc_method = match &request {
+            OmniNodeRequest::PreviewNextRoot { .. } => "preview_next_root",
+            OmniNodeRequest::RouteInference { .. } => "route_inference",
+            OmniNodeRequest::ChainStatus => "chain_status",
+        };
         let mut router = self.router.lock().await;
-        match request {
+        let response = match request {
             OmniNodeRequest::PreviewNextRoot {
                 input_digest,
                 output_digest,
@@ -111,7 +119,22 @@ impl OmniNodeServer {
                 inference_root: router.current_inference_root(),
                 chain_len: router.chain_len(),
             },
-        }
+        };
+        let status =
+            arkhe_telemetry::rpc_status(!matches!(response, OmniNodeResponse::Error { .. }));
+        arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+        arkhe_telemetry::meter("omninode")
+            .u64_counter("omninode.requests")
+            .with_description("Total OmniNode TCP RPC requests handled")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("rpc.method", rpc_method),
+                    KeyValue::new("rpc.status", status),
+                ],
+            );
+        response
     }
 
     /// Abre o `TcpListener` no endereço configurado (`0.0.0.0:{port}`).
@@ -155,9 +178,16 @@ impl OmniNodeServer {
 
             let response = match serde_json::from_str::<OmniNodeRequest>(trimmed) {
                 Ok(req) => server.handle_request(req).await,
-                Err(err) => OmniNodeResponse::Error {
-                    message: format!("Requisição JSON inválida: {err}"),
-                },
+                Err(err) => {
+                    arkhe_telemetry::record_rpc_duration(
+                        "decode",
+                        arkhe_telemetry::rpc_status(false),
+                        std::time::Duration::ZERO,
+                    );
+                    OmniNodeResponse::Error {
+                        message: format!("Requisição JSON inválida: {err}"),
+                    }
+                }
             };
 
             match serde_json::to_string(&response) {

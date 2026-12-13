@@ -6,10 +6,12 @@ use arkhe_ann_spec::RsiEvidenceBundle;
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
 };
+use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
@@ -104,21 +106,38 @@ pub async fn dispatch_request(
     engine: &Arc<Mutex<GovernanceEngine>>,
     request: IpcRequest,
 ) -> IpcResponse {
+    let start = Instant::now();
+    let rpc_method = match &request {
+        IpcRequest::Health => "health",
+        IpcRequest::EvaluateGate { .. } => "evaluate_gate",
+        IpcRequest::RecordRollback { .. } => "record_rollback",
+        IpcRequest::SubmitProposal { .. } => "submit_proposal",
+        IpcRequest::SubmitHumanQuorumSignatures { .. } => "submit_human_quorum_signatures",
+        IpcRequest::GetAuditLedger => "get_audit_ledger",
+    };
     let mut guard = engine.lock().await;
-    match request {
+    let response = match request {
         IpcRequest::Health => {
             if let Err(err) = guard.ledger().verify_chain() {
-                return IpcResponse::Error {
+                IpcResponse::Error {
                     message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
-                };
-            }
-            IpcResponse::Health {
-                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-                validator_count: guard.validator_count(),
-                human_operator_count: guard.human_operator_count(),
-                human_quorum_threshold: guard.human_quorum_threshold(),
-                ledger_len: guard.ledger().len(),
-                ledger_head_hash: guard.ledger().head_hash().to_hex(),
+                }
+            } else {
+                let mut components = BTreeMap::new();
+                components.insert(
+                    "audit_ledger".to_string(),
+                    arkhe_health::ComponentStatus::Ready,
+                );
+                IpcResponse::Health {
+                    sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                    validator_count: guard.validator_count(),
+                    human_operator_count: guard.human_operator_count(),
+                    human_quorum_threshold: guard.human_quorum_threshold(),
+                    ledger_len: guard.ledger().len(),
+                    ledger_head_hash: guard.ledger().head_hash().to_hex(),
+                    ready: true,
+                    components,
+                }
             }
         }
         IpcRequest::EvaluateGate {
@@ -189,7 +208,21 @@ pub async fn dispatch_request(
                 entries: guard.ledger().entries().to_vec(),
             }
         }
-    }
+    };
+    let status = arkhe_telemetry::rpc_status(!matches!(response, IpcResponse::Error { .. }));
+    arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+    arkhe_telemetry::meter("governance-sidecar")
+        .u64_counter("governance.sidecar.requests")
+        .with_description("Total governance-sidecar Unix IPC requests handled")
+        .build()
+        .add(
+            1,
+            &[
+                KeyValue::new("rpc.method", rpc_method),
+                KeyValue::new("rpc.status", status),
+            ],
+        );
+    response
 }
 
 /// Unix domain socket IPC server for the governance sidecar.
