@@ -100,8 +100,7 @@ full = [
     "dep:sha3",
     "dep:spdx",
 ]
-zk-prover = ["full", "risc0-zkvm/prove", "dep:risc0-binfmt", "dep:risc0-zkos-v1compat"]
-tee-tdx = ["full", "dep:arkhe-tee", "dep:dcap-qvl"]
+tee-tdx = ["kernel-verifier", "dep:arkhe-tee", "dep:dcap-qvl"]
 rbb-pqc = ["full", "dep:fips204"]
 
 [dependencies.fips204]
