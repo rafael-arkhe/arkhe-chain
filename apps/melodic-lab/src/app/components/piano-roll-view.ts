@@ -12,7 +12,7 @@ import { PipelineService } from '../services/pipeline.service';
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <mat-icon class="text-amber-400 text-lg">piano</mat-icon>
+            <mat-icon class="text-amber-400 text-lg" svgIcon="piano"></mat-icon>
             Contornos Monofônicos Skyline Principal (Piano Roll)
           </h2>
           <p class="text-xs text-slate-400">

@@ -26,6 +26,28 @@ on:
         description: "Publish GitHub Release and update feed assets"
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      version:
+        description: "Release semantic version (e.g. 0.2.0)"
+        required: false
+        default: "0.1.0"
+        type: string
+      channel:
+        description: "Auto-update release channel"
+        required: false
+        default: "stable"
+        type: string
+      signing_provider:
+        description: "Cloud hardware-backed signing provider"
+        required: false
+        default: "azure-trusted-signing"
+        type: string
+      publish_release:
+        description: "Publish GitHub Release and update feed assets"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -41,8 +63,10 @@ jobs:
     environment: windows-release
     timeout-minutes: 90
     permissions:
-      contents: write
+      contents: read
       id-token: write
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     env:
       ARKHE_RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
       ARKHE_RELEASE_CHANNEL: ${{ inputs.channel || 'stable' }}
@@ -60,10 +84,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
+      - name: Setup Rust CI (1.96.0 + wasm32 + wasm-pack + rust-cache, sccache disabled)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
+          toolchain: "1.96.0"
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
@@ -92,6 +118,7 @@ jobs:
             exit 1
           }
           echo "version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          echo "channel=$env:ARKHE_RELEASE_CHANNEL" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Cache compiled WASM verifier artifacts
         id: cache-wasm
@@ -104,7 +131,9 @@ jobs:
 
       - name: Install wasm-pack on cache miss
         if: steps.cache-wasm.outputs.cache-hit != 'true'
-        uses: taiki-e/install-action@wasm-pack
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: wasm-pack@0.14.0
 
       - name: Install Node dependencies and ensure WASM verifier
         run: |
@@ -194,29 +223,75 @@ jobs:
             exit 1
           }
 
+      - name: Install Cosign for keyless OIDC artifact attestations
+        uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
+        with:
+          cosign-release: "v2.4.1"
+
+      - name: Sign Windows release artifacts with keyless Cosign OIDC bundles
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ steps.ver.outputs.version }}"
+          $distName = "Arkhe-$ver-windows-x64"
+          cosign initialize
+          $targets = @(
+            "dist/$distName.msi",
+            "dist/$distName.zip",
+            "dist/SHA256SUMS.json",
+            "dist/update-manifest.json",
+            "dist/velopack/ArkheIntra-$env:ARKHE_RELEASE_CHANNEL-Setup.exe"
+          )
+          foreach ($artifact in $targets) {
+            if (-not (Test-Path $artifact)) {
+              Write-Error "Missing expected artifact for Cosign signing: $artifact"
+              exit 1
+            }
+            cosign sign-blob --yes --new-bundle-format --bundle "$artifact.sigstore.json" "$artifact"
+          }
+
+      - name: Attest Windows release artifacts via Sigstore OIDC
+        id: attest_windows
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.msi
+            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.zip
+            dist/SHA256SUMS.json
+            dist/update-manifest.json
+            dist/velopack/ArkheIntra-${{ env.ARKHE_RELEASE_CHANNEL }}-Setup.exe
+          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
+
       - name: Upload signed Windows release bundle and update feed
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-windows-x64-${{ steps.ver.outputs.version }}
           path: |
             dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.msi
+            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.msi.sigstore.json
             dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.zip
+            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.zip.sigstore.json
             dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.sha256.json
             dist/SHA256SUMS.json
+            dist/SHA256SUMS.json.sigstore.json
             dist/update-manifest.json
+            dist/update-manifest.json.sigstore.json
             dist/velopack/**
+            ${{ steps.attest_windows.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish GitHub Release with signed installer and auto-update feed
-        if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('intra-v{0}', steps.ver.outputs.version) }}
-          name: "Arkhe Intra ${{ steps.ver.outputs.version }} (Windows x64 Signed)"
-          files: |
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.msi
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.zip
-            dist/SHA256SUMS.json
-            dist/update-manifest.json
-            dist/velopack/*
+  publish-release:
+    name: publish-windows-github-release
+    needs: build-and-sign-windows
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@bbd41831c9f3aa183146f5fcfcfd2dbbb0067d7c
+    with:
+      artifact_pattern: arkhe-windows-x64-${{ needs.build-and-sign-windows.outputs.version }}
+      release_tag: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('intra-v{0}', needs.build-and-sign-windows.outputs.version) }}
+      release_name: "Arkhe Intra ${{ needs.build-and-sign-windows.outputs.version }} (Windows x64 Signed)"
+      generate_release_notes: true

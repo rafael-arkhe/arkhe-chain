@@ -20,6 +20,7 @@ pub mod entitlement;
 pub mod error;
 #[cfg(feature = "full")]
 pub mod eth_sig_pilot;
+#[cfg(feature = "full")]
 pub mod federation;
 #[cfg(feature = "full")]
 pub mod gguf;

@@ -321,6 +321,10 @@ pub fn count_negations(text: &str) -> usize {
     count
 }
 
+pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
+    count_negations(claim) % 2 != count_negations(evidence) % 2
+}
+
 fn keyword_set(text: &str) -> HashSet<String> {
     tokenize(text)
         .into_iter()

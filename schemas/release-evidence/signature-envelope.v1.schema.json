@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/signature-envelope.v1.schema.json",
+  "title": "Arkhe Signed Release Evidence Envelope (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "signature_scheme",
+    "payload_sha256",
+    "signer_identity",
+    "signed_at_utc"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-signature/v1"
+    },
+    "signature_scheme": {
+      "type": "string",
+      "enum": ["cosign-oidc-bundle-v0.3", "ed25519-detached-v1"]
+    },
+    "payload_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "signer_identity": {
+      "type": "string",
+      "minLength": 3
+    },
+    "signed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "oidc_issuer": {
+      "type": "string",
+      "format": "uri"
+    },
+    "certificate_identity": {
+      "type": "string",
+      "minLength": 3
+    },
+    "cosign_bundle_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "rekor_log_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "public_key_id": {
+      "type": "string",
+      "minLength": 3
+    },
+    "signature_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{128}$"
+    }
+  }
+}
