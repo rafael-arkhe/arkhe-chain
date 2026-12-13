@@ -104,6 +104,7 @@ members = [
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
 exclude = [
   "p2p/mobile/native",
+  "verification/spdx-zk-guest",
 ]
 
 [workspace.package]

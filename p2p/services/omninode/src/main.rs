@@ -1,4 +1,4 @@
-use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthState};
+use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
 use omninode_service::server::OmniNodeServer;
 use omninode_service::storage::ChunkStorage;
 use std::net::SocketAddr;
@@ -14,38 +14,39 @@ async fn main() {
         .unwrap_or_else(|_| "127.0.0.1:9002".into())
         .parse()
         .expect("OMNINODE_HEALTH_ADDR must be a valid SocketAddr");
-    let health_state = OmniNodeHealthState::new(false);
-    let _health_task = match spawn_loopback_health_server(health_addr, health_state.clone()).await {
+
+    let storage = ChunkStorage::new();
+    let server = OmniNodeServer::new(storage, 9001);
+    let health = OmniNodeHealthMonitor::new(&server);
+
+    let _health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
         Ok((addr, handle)) => {
             tracing::info!(
                 service = "omninode",
                 health_addr = %addr,
-                "OmniNode HTTP probes listening on /healthz and /readyz"
+                "Sondas HTTP do OmniNode escutando em /healthz e /readyz"
             );
-            Some(handle)
+            handle
         }
         Err(err) => {
             tracing::error!(
                 service = "omninode",
                 health_addr = %health_addr,
                 error = %err,
-                "OmniNode health probe error"
+                "Erro ao iniciar servidor de saúde do OmniNode"
             );
             telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
 
-    let storage = ChunkStorage::new();
-    let server = OmniNodeServer::new(storage, 9001);
-    health_state.set_ready(true);
     tracing::info!(
         service = "omninode",
         port = 9001,
         "Servidor OmniNode inicializado"
     );
-    let exit_code = if let Err(err) = server.run().await {
-        health_state.set_ready(false);
+    let exit_code = if let Err(err) = server.run_with_health(&health).await {
+        health.mark_unhealthy();
         tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
         1
     } else {

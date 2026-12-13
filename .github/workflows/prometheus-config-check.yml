@@ -1,0 +1,56 @@
+name: Prometheus Config Check
+
+on:
+  pull_request:
+    paths:
+      - "ops/prometheus/**"
+      - ".github/workflows/prometheus-config-check.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "ops/prometheus/**"
+      - ".github/workflows/prometheus-config-check.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  promtool:
+    name: Validate Prometheus Config and SLO Rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned promtool (v2.55.1)
+        run: |
+          set -euo pipefail
+          PROM_VERSION="2.55.1"
+          PROM_TARBALL="prometheus-${PROM_VERSION}.linux-amd64.tar.gz"
+          PROM_SHA256="19700bdd42ec31ee162e4079ebda4cd0a44432df4daa637141bdbea4b1cd8927"
+          mkdir -p "$HOME/.local/bin"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/${PROM_TARBALL}" \
+            -o "/tmp/${PROM_TARBALL}"
+          printf '%s  %s\n' "${PROM_SHA256}" "/tmp/${PROM_TARBALL}" | sha256sum -c -
+          tar -xzf "/tmp/${PROM_TARBALL}" --strip-components=1 -C "$HOME/.local/bin" "prometheus-${PROM_VERSION}.linux-amd64/promtool"
+          rm -f "/tmp/${PROM_TARBALL}"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/promtool" --version
+
+      - name: Check Prometheus config
+        run: promtool check config ops/prometheus/prometheus.yml
+
+      - name: Check Prometheus SLO rules
+        run: promtool check rules ops/prometheus/slo-rules.yml
+
+      - name: Test Prometheus SLO rules
+        run: promtool test rules ops/prometheus/slo-rules.test.yml
