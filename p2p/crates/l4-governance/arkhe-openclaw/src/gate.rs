@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use crate::proposal::ProposalScope;
 
-const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2";
+pub const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2";
 
 /// Janela padrão máxima de idade (em segundos) para um atestado de quórum humano.
 pub const DEFAULT_ATTESTATION_MAX_AGE_SECS: u64 = 3_600;

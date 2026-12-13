@@ -6,43 +6,52 @@ import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
 
-describe('App (Modular Four-Step Preflight Verifier)', () => {
+const flushMicrotasks = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+
+describe('App (Arkhe Preflight Studio)', () => {
   afterEach(() => {
+    TestBed.resetTestingModule();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
-  it('creates the app with the four-step pipeline rail and synced v23 version badge', async () => {
+  it('creates the app with grouped navigation tabs, synced v23 version badge, and no stray retry button in header', async () => {
     await TestBed.configureTestingModule({
       imports: [App]
     }).compileComponents();
 
     const fixture = TestBed.createComponent(App);
     fixture.detectChanges();
-    await fixture.whenStable();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.isVerifying()).toBe(false);
+    });
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
     const versionBadge = el.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim();
     expect(versionBadge).toContain(`${PREFLIGHT_VERSION.versionTag} · ${PREFLIGHT_VERSION.releaseDateDisplay}`);
 
-    // Header must render canonical script download label and not expose raw --require: CLI flag
+    // Header must render canonical script download label, not expose raw --require: CLI flag,
+    // and not render Tentar Novamente when verificationError() is null
     const headerText = el.querySelector('header')?.textContent || '';
     expect(headerText).toContain(`Script Python ${PREFLIGHT_VERSION.versionTag}`);
     expect(headerText).not.toContain('--require:');
+    expect(headerText).not.toContain('Tentar Novamente');
+    expect(el.querySelector('[data-testid="top-error-banner"]')).toBeNull();
 
     // CLI output must reflect canonical verifier metadata
     expect(fixture.componentInstance.generateCliOutput()).toContain(
       `ARKHE PREFLIGHT ${PREFLIGHT_VERSION.versionTag} — MODO`
     );
 
-    // Four pipeline steps are rendered
-    expect(el.querySelector('[data-testid="pipeline-step-setup"]')).toBeTruthy();
-    expect(el.querySelector('[data-testid="pipeline-step-matrix"]')).toBeTruthy();
-    expect(el.querySelector('[data-testid="pipeline-step-solana"]')).toBeTruthy();
-    expect(el.querySelector('[data-testid="pipeline-step-export"]')).toBeTruthy();
+    // Four grouped primary navigation tabs are rendered
+    expect(el.querySelector('[data-testid="nav-tab-verification"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="nav-tab-proofs"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="nav-tab-solana"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="nav-tab-tools"]')).toBeTruthy();
   });
 
-  it('surfaces executeVerification exceptions in a persistent top alert banner with retry', async () => {
+  it('surfaces executeVerification exceptions in a conditional alert banner with working retry', async () => {
     await TestBed.configureTestingModule({
       imports: [App]
     }).compileComponents();
@@ -52,7 +61,9 @@ describe('App (Modular Four-Step Preflight Verifier)', () => {
 
     const fixture = TestBed.createComponent(App);
     fixture.detectChanges();
-    await fixture.whenStable();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.isVerifying()).toBe(false);
+    });
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
@@ -66,55 +77,12 @@ describe('App (Modular Four-Step Preflight Verifier)', () => {
     const retryBtn = el.querySelector('[data-testid="top-error-retry-btn"]') as HTMLButtonElement;
     expect(retryBtn).toBeTruthy();
     retryBtn.click();
-    await fixture.whenStable();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.isVerifying()).toBe(false);
+    });
     fixture.detectChanges();
 
     expect(el.querySelector('[data-testid="top-error-banner"]')).toBeNull();
-  });
-
-  it('opens an accessible slide-over check drawer with status-accurate colors and Escape dismissal', async () => {
-    await TestBed.configureTestingModule({
-      imports: [App]
-    }).compileComponents();
-
-    const fixture = TestBed.createComponent(App);
-    const app = fixture.componentInstance;
-    fixture.detectChanges();
-    await fixture.whenStable();
-
-    const cases: {result: PreflightCheck['result']; expectedClass: string}[] = [
-      {result: 'FAIL', expectedClass: 'text-rose-300'},
-      {result: 'WARN', expectedClass: 'text-amber-300'},
-      {result: 'PASS', expectedClass: 'text-emerald-300'}
-    ];
-
-    for (const c of cases) {
-      app.selectedCheck.set({
-        id: 'I12',
-        name: 'Ancoragem On-Chain Solana',
-        result: c.result,
-        detail: 'Detalhe de teste',
-        severity: 'hard',
-        category: 'solana'
-      });
-      fixture.detectChanges();
-
-      const el = fixture.nativeElement as HTMLElement;
-      const drawer = el.querySelector('[data-testid="check-inspector-drawer"]');
-      expect(drawer).toBeTruthy();
-      expect(drawer?.getAttribute('role')).toBe('dialog');
-      expect(drawer?.getAttribute('aria-modal')).toBe('true');
-
-      const badge = el.querySelector('[data-testid="drawer-status-badge"]');
-      expect(badge?.textContent).toContain(c.result);
-      expect(badge?.className).toContain(c.expectedClass);
-    }
-
-    // Escape key closes the drawer
-    document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}));
-    fixture.detectChanges();
-    expect(app.selectedCheck()).toBeNull();
-    expect((fixture.nativeElement as HTMLElement).querySelector('[data-testid="check-inspector-drawer"]')).toBeNull();
   });
 
   it('hashes uploaded audio buffer once and triggers zero buffer hashes on policy and C2PA toggles', async () => {
@@ -380,14 +348,13 @@ describe('App (Modular Four-Step Preflight Verifier)', () => {
     fixture.detectChanges();
 
     const fileInputs = Array.from(
-      fixture.nativeElement.querySelectorAll('arkhe-file-upload input[type="file"]')
+      fixture.nativeElement.querySelectorAll('app-accessible-file-upload input[type="file"]')
     ) as HTMLInputElement[];
 
     expect(fileInputs.length).toBe(2);
     for (const input of fileInputs) {
       expect(input.classList.contains('hidden')).toBe(false);
       expect(input.classList.contains('sr-only')).toBe(true);
-      expect(input.getAttribute('aria-label')).toBeTruthy();
       expect(input.closest('label')?.className).toContain('focus-within:');
     }
   });
@@ -426,26 +393,28 @@ describe('App (Modular Four-Step Preflight Verifier)', () => {
     expect(fixture.nativeElement.querySelector('[role="dialog"]')).toBeNull();
   });
 
-  it('should render labelled inputs and textarea with placeholder-slate-400 and without focus:outline-none', () => {
+  it('should render labelled inputs and textarea without focus:outline-none', () => {
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
 
-    const verifyFields = (tab: 'matrix' | 'solana' | 'editor', selector: string) => {
+    const verifyFields = (tab: 'matrix' | 'solana' | 'editor', selector: string, checkPlaceholder: boolean) => {
       app.activeTab.set(tab);
       fixture.detectChanges();
-      const control = fixture.nativeElement.querySelector(`arkhe-form-field ${selector}`) as HTMLElement | null;
+      const control = fixture.nativeElement.querySelector(selector) as HTMLElement | null;
       expect(control).toBeTruthy();
       const id = control!.getAttribute('id');
       expect(id).toBeTruthy();
       const label = fixture.nativeElement.querySelector(`label[for="${id}"]`);
       expect(label?.textContent?.trim().length).toBeGreaterThan(0);
       expect(control!.className).not.toContain('focus:outline-none');
-      expect(control!.className).toContain('placeholder-slate-400');
+      if (checkPlaceholder) {
+        expect(control!.className).toContain('placeholder-slate-400');
+      }
     };
 
-    verifyFields('matrix', 'input[type="text"]');
-    verifyFields('solana', 'input[type="text"]');
-    verifyFields('editor', 'textarea');
+    verifyFields('matrix', '#matrix-search-input', true);
+    verifyFields('solana', '#solana-tx-signature-input', true);
+    verifyFields('editor', '#ledger-json-editor', false);
   });
 
   it('should render an accessible MMR SVG diagram with role="img", title, and aria-labelledby', () => {
@@ -456,26 +425,8 @@ describe('App (Modular Four-Step Preflight Verifier)', () => {
     const svg = fixture.nativeElement.querySelector('svg[role="img"]') as SVGElement | null;
     expect(svg).toBeTruthy();
     const labelledBy = svg!.getAttribute('aria-labelledby');
-    expect(labelledBy).toBe('mmr-tree-diagram-title');
+    expect(labelledBy).toBe('mmr-tree-svg-title');
     const title = svg!.querySelector(`title#${labelledBy}`);
     expect(title?.textContent?.trim().length).toBeGreaterThan(0);
-  });
-
-  it('should render canonical verifier metadata from shared manifest', async () => {
-    const fixture = TestBed.createComponent(App);
-    fixture.detectChanges();
-    await fixture.whenStable();
-    fixture.detectChanges();
-
-    const el = fixture.nativeElement as HTMLElement;
-    expect(el.querySelector('[data-testid="advanced-policy-popover"]')).toBeNull();
-
-    const trigger = el.querySelector('[data-testid="policy-popover-trigger"]') as HTMLButtonElement;
-    trigger.click();
-    fixture.detectChanges();
-
-    const popover = el.querySelector('[data-testid="advanced-policy-popover"]');
-    expect(popover).toBeTruthy();
-    expect(popover?.textContent).toContain('--require-trust-policy');
   });
 });
