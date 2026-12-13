@@ -4,9 +4,11 @@ pub mod lease;
 pub mod ledger;
 pub mod quorum;
 
+#[allow(deprecated)]
+pub use gate::MetacognitiveGate;
 pub use gate::{
     evaluate_teleological_constraints, GateAction, GateDecision, InterruptAuthority,
-    InterruptSignal, MetacognitiveGate, MetacognitiveProfile, TeleologicalVerdict,
+    InterruptSignal, L4GovernanceGate, MetacognitiveProfile, TeleologicalVerdict,
     VerificationOutcome,
 };
 pub use ipc::{dispatch_request, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer};
