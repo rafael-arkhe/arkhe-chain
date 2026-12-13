@@ -198,7 +198,6 @@ pub struct TrustAnchorStore {
 }
 
 impl Default for TrustAnchorStore {
-    /// Loads the bundled official ITI ICP-Brasil AC-Raiz root CA certificates.
     fn default() -> Self {
         Self::icp_brasil_default().expect("bundled official ITI ICP-Brasil AC-Raiz roots are valid")
     }
@@ -495,7 +494,7 @@ pub fn verify_certificate_for_registration(
         valid_from,
         valid_until,
         chain_checked: true,
-        revocation_good_until: Some(revocation_good_until),
+        revocation_good_until: Some(earliest_good_until.ok_or(CertificateError::TrustNotChecked)?),
         revoked: false,
     })
 }

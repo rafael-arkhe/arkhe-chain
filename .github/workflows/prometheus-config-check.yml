@@ -50,16 +50,7 @@ jobs:
         run: promtool check config ops/prometheus/prometheus.yml
 
       - name: Check Prometheus SLO rules
-        run: |
-          set -euo pipefail
-          rule_files=()
-          for file in ops/prometheus/rules/*.yml; do
-            case "$file" in
-              *-test.yml) continue ;;
-            esac
-            rule_files+=("$file")
-          done
-          promtool check rules "${rule_files[@]}"
+        run: promtool check rules ops/prometheus/slo-rules.yml
 
       - name: Test Prometheus SLO rules
-        run: promtool test rules ops/prometheus/rules/slo-rules-test.yml
+        run: promtool test rules ops/prometheus/slo-rules.test.yml

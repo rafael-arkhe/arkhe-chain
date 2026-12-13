@@ -1645,7 +1645,7 @@ pub(crate) mod tests {
     fn make_enrolled_tracker(vset: &ValidatorSet) -> AgentReputationTracker {
         let mut tracker = AgentReputationTracker::new();
         let enroll_epoch = vset.epoch().saturating_sub(1);
-        for (_, pubkey) in vset.validators() {
+        for pubkey in vset.validators().values() {
             tracker
                 .enroll_validator(
                     *pubkey,

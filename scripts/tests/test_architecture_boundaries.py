@@ -284,6 +284,8 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                 ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
                 ("orchestration/arkhe-runtime", "arkhe-runtime"),
                 ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+                ("kernel/arkhe-l10n", "arkhe-l10n"),
+                ("probes/arkhe-observability", "arkhe-observability"),
             ]:
                 crate_dir = root / rel
                 crate_dir.mkdir(parents=True, exist_ok=True)

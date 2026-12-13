@@ -20,11 +20,13 @@ use arkhe_kernel::{
     safety_client::SignedSafetyReceipt,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -450,13 +452,17 @@ impl SafetyPlaneEngine {
             WatchdogLevel::CertifiedDeEnergized => "certified_de_energized",
             WatchdogLevel::ClockFault => "clock_fault",
         };
-        metrics::counter!(
-            "arkhe_safety_watchdog_ticks_total",
-            "service" => "arkhe-safety-daemon",
-            "state" => state_label,
-            "level" => level_label,
-        )
-        .increment(1);
+        arkhe_telemetry::meter("arkhe-safety-daemon")
+            .u64_counter("safety.watchdog.ticks")
+            .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("state", state_label),
+                    KeyValue::new("level", level_label),
+                ],
+            );
         (inner.safety_state, inner.watchdog_level)
     }
 
@@ -496,8 +502,8 @@ impl SafetyPlaneEngine {
         peer_pid: Option<i32>,
         command: SafetyIpcCommand,
     ) -> SafetyIpcResponse {
-        let start = std::time::Instant::now();
-        let cmd_label = match &command {
+        let start = Instant::now();
+        let rpc_method = match &command {
             SafetyIpcCommand::Heartbeat { .. } => "heartbeat",
             SafetyIpcCommand::ActuatorCommand { .. } => "actuator_command",
             SafetyIpcCommand::TriggerEStop { .. } => "trigger_estop",
@@ -509,21 +515,19 @@ impl SafetyPlaneEngine {
             SafetyIpcCommand::Health => "health",
         };
         let response = self.handle_command_inner(peer_uid, peer_pid, command);
-        let status = if response.ok { "ok" } else { "error" };
-        let _ = arkhe_observability::prometheus_handle();
-        metrics::counter!(
-            "arkhe_safety_ipc_requests_total",
-            "service" => "arkhe-safety-daemon",
-            "command" => cmd_label,
-            "status" => status,
-        )
-        .increment(1);
-        arkhe_observability::record_rpc_request(
-            "arkhe-safety-daemon",
-            cmd_label,
-            status,
-            start.elapsed(),
-        );
+        let status = arkhe_telemetry::rpc_status(response.ok);
+        arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+        arkhe_telemetry::meter("arkhe-safety-daemon")
+            .u64_counter("safety.commands")
+            .with_description("Total safety-plane IPC commands evaluated")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("rpc.method", rpc_method),
+                    KeyValue::new("rpc.status", status),
+                ],
+            );
         response
     }
 
@@ -1079,17 +1083,21 @@ impl SafetyPlaneEngine {
                     } else {
                         "DEGRADED".into()
                     },
-                    Some(peer_uid),
-                    None,
-                    telemetry,
-                    None,
-                    None,
-                    if healthy {
+                    safety_state: inner.safety_state,
+                    watchdog_level: inner.watchdog_level,
+                    clamps_active: true,
+                    pinned_cpu: self.pinned_cpu,
+                    peer_uid: Some(peer_uid),
+                    audit_events: inner.audit_log.len(),
+                    command_evaluation: None,
+                    active_stop_telemetry: inner.last_active_stop.clone(),
+                    capability_decision: None,
+                    error: if healthy {
                         None
                     } else {
                         Some("safety_plane_degraded".into())
                     },
-                )
+                }
             }
         }
     }

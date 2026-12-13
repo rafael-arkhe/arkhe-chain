@@ -196,7 +196,7 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
         v11_flags_inline,
     ) = if magic == MAGIC_V12 {
         let flags = rd.take(1)?[0];
-        if flags & !0b111 != 0 {
+        if flags & !0x07 != 0 {
             return Err(ChainError::Snapshot);
         }
         (
