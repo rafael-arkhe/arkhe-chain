@@ -6,12 +6,12 @@ license.workspace = true
 
 [dependencies]
 arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
+arkhe-telemetry = { package = "arkhe-orchestration-telemetry", path = "../../../orchestration/arkhe-telemetry" }
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
 arkhe-crypto.workspace = true
 arkhe-afir.workspace = true
 arkhe-hyperspace-sdk.workspace = true
 arkhe-observability = { path = "../../../probes/arkhe-observability", default-features = false, features = ["tokio-server"] }
-arkhe-openclaw.workspace = true
 arkhe-p2p-guard.workspace = true
 ed25519-dalek.workspace = true
 metrics = "0.24"

@@ -11,6 +11,7 @@ description = "Módulo local de telemetria (OpenTelemetry OTLP, logs JSON e mét
 
 [features]
 default = []
+axum = ["http"]
 http = [
     "dep:axum",
     "dep:axum-prometheus",
