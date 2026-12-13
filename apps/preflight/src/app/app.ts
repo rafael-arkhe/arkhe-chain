@@ -1,11 +1,7 @@
 import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild, viewChildren} from '@angular/core';
 import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
-import {
-  ArkheTabDirective,
-  ArkheTabListDirective,
-  ArkheTabPanelDirective,
-} from '@arkhe/preflight-a11y';
+import {ArkheTabListDirective} from '@arkhe/preflight-a11y';
 import {
   ArkheLedger,
   GoldenVectorResult,
@@ -62,8 +58,6 @@ export interface MmrEdgeVisual {
     CommonModule,
     MatIconModule,
     ArkheTabListDirective,
-    ArkheTabDirective,
-    ArkheTabPanelDirective,
     AccessibleFileUploadComponent,
     AccessibleDialogComponent,
   ],
@@ -414,6 +408,12 @@ export class App {
 
   setGroup(group: NavGroup) {
     this.activeTab.set(this.lastTabByGroup[group]);
+  }
+
+  onGroupTabChange(group: string) {
+    if (group === 'verification' || group === 'proofs' || group === 'solana' || group === 'tools') {
+      this.setGroup(group);
+    }
   }
 
   onGroupTabKeydown(event: KeyboardEvent, currentGroup: NavGroup) {
