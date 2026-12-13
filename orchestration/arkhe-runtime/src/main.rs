@@ -10,7 +10,9 @@ use arkhe_runtime::{
         self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
         load_trust_store_from_json,
     },
-    exec_dispatch::ExecAdapterCapabilityExecutor,
+    exec_dispatch::{
+        ExecAdapterCapabilityExecutor, FencedBrokerDispatchExecutor, RoutedCapabilityExecutor,
+    },
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
@@ -138,7 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             trust_store,
             min_policy_version,
             evidence: store.clone(),
-            queue: dispatch_queue,
+            queue: dispatch_queue.clone(),
         },
         token: token.clone(),
         actor: actor.clone(),
@@ -167,6 +169,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let cognition_bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let formal_verifier = ConstitutionalLeanVerifier::from_env();
+    let telemetry_verifying_key = match env::var("ARKHE_TELEMETRY_VERIFYING_KEY_HEX") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let bytes = hex::decode(raw.trim()).map_err(std::io::Error::other)?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "ARKHE_TELEMETRY_VERIFYING_KEY_HEX must be 32 bytes")?;
+            Some(
+                ed25519_dalek::VerifyingKey::from_bytes(&arr)
+                    .map_err(|e| format!("invalid ARKHE_TELEMETRY_VERIFYING_KEY_HEX: {e}"))?,
+            )
+        }
+        _ => None,
+    };
 
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
@@ -190,7 +205,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
-        telemetry_verifying_key: None,
+        telemetry_verifying_key,
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
     });
     let app = build_router(state).merge(control_plane_routes);
@@ -203,7 +219,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(upstream = %role_url, "Mounted /v1/ap2/* role connector proxy");
             app.merge(ap2_router)
         }
-        None => app,
+        None => {
+            tracing::warn!(
+                "ARKHE_AP2_POLICY=disabled: /v1/ap2/* routes explicitly disabled by operator"
+            );
+            app
+        }
     };
 
     #[cfg(feature = "sqlite-activation")]

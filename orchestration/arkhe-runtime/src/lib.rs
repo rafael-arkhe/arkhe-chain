@@ -405,7 +405,7 @@ impl<R: PolicyResolver> Runtime<R> {
 
         // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
         let authorization_ref = match self
-            .authorize_protected_work_with_formal(
+            .authorize_protected_work(
                 store,
                 intent,
                 admitted_analysis,

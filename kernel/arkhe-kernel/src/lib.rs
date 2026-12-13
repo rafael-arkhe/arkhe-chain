@@ -454,10 +454,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
     }
 
-    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate,
-    /// checking `policy.policy_id` scope first before falling back on `NoCapability` to
-    /// `intent.target` / `"*"` via [`Self::check_work_capability`]. An expired capability
-    /// in any checked scope always fails closed as `Expired`.
+    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` capability gate using
+    /// `policy.policy_id` scope first, falling back to `check_work_capability` on `NoCapability`.
     pub fn check_work_capability_for_policy(
         &self,
         intent: &WorkIntent,

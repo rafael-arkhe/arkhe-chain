@@ -10,11 +10,13 @@
 //!   external provider with an idempotency key derived from `WorkIntent::operation_id()`.
 //! - Unconfigured providers fail closed.
 
-use arkhe_core::{evidence::EvidenceCommitter, work::WorkIntent};
+use crate::control_plane::{BrokerDispatchEnqueue, FencedDispatchJob};
+use arkhe_core::{evidence::EvidenceCommitter, work::WorkIntent, Digest32};
 use arkhe_exec_adapter::{
     InvariantProfile, Registry, RunReport, TaskSpec, admit, invariants::NoDirectIdentifier,
 };
-use arkhe_kernel::broker::AsyncCapabilityExecutor;
+use arkhe_governance::PolicyBinding;
+use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -351,6 +353,13 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
     for ExecAdapterCapabilityExecutor<C>
 {
     async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        if classify(&intent.intent_type) == Classification::Protected {
+            return Err(format!(
+                "FAIL_CLOSED: ExecAdapterCapabilityExecutor é restrito à admissão de artefatos locais; intenção protegida {:?} deve ser encaminhada via fila isolada do broker",
+                intent.intent_type
+            ));
+        }
+
         let intent_digest = intent.digest();
         let operation_id = intent.operation_id();
         let operation_id_hex = operation_id.to_hex();
@@ -362,7 +371,7 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
             "target": intent.target.to_hex(),
             "parameters_digest": intent.parameters_digest.to_hex(),
         }))
-        .map_err(|e| format!("failed to serialize execution artifact: {e}"))?;
+        .map_err(|e| format!("falha ao serializar artefato de execução local: {e}"))?;
 
         let spec = TaskSpec {
             requested_by: intent.requested_by.clone(),
@@ -381,7 +390,7 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
 
         let admission = admit(&spec, &run, &self.registry, self.store.as_ref())
             .await
-            .map_err(|e| format!("exec-adapter rejected execution: {}", e.reason()))?;
+            .map_err(|e| format!("exec-adapter rejeitou execução local: {}", e.reason()))?;
 
         let provider_request = ExternalProviderRequest {
             intent_digest: intent_digest.to_hex(),
@@ -401,6 +410,7 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
         let provider_receipt = self.provider.dispatch(&provider_request).await?;
 
         serde_json::to_vec(&json!({
+            "execution_mode": "local_artifact_admission",
             "intent_digest": intent_digest.to_hex(),
             "operation_id": operation_id_hex,
             "idempotency_key": provider_request.idempotency_key,
@@ -414,6 +424,138 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
             "provider_status": provider_receipt.status,
             "provider_receipt": provider_receipt.raw,
         }))
-        .map_err(|e| format!("failed to encode execution receipt: {e}"))
+        .map_err(|e| format!("falha ao codificar recibo de execução local: {e}"))
+    }
+}
+
+/// Fenced broker enqueue executor for external/protected effects.
+///
+/// Holds ZERO provider credentials and ZERO broker signing keys: it solely writes
+/// a deterministic [`FencedDispatchJob`] into the PostgreSQL broker queue
+/// (`PgBrokerDispatchEnqueue`) to be leased and executed by the isolated
+/// `arkhe-broker-daemon`.
+pub struct FencedBrokerDispatchExecutor {
+    queue: Arc<dyn BrokerDispatchEnqueue>,
+    tenant_id: String,
+    policy: PolicyBinding,
+    required_channels: Vec<String>,
+}
+
+impl FencedBrokerDispatchExecutor {
+    pub fn new(
+        queue: Arc<dyn BrokerDispatchEnqueue>,
+        tenant_id: impl Into<String>,
+        policy: PolicyBinding,
+        required_channels: Vec<String>,
+    ) -> Self {
+        Self {
+            queue,
+            tenant_id: tenant_id.into(),
+            policy,
+            required_channels,
+        }
+    }
+
+    pub fn action_for_intent(intent: &WorkIntent) -> String {
+        format!("{:?}", intent.intent_type)
+    }
+}
+
+#[async_trait]
+impl AsyncCapabilityExecutor for FencedBrokerDispatchExecutor {
+    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        let intent_digest = intent.digest();
+        let operation_id = intent.operation_id();
+        let action = Self::action_for_intent(intent);
+        let scope = self.policy.policy_id.clone();
+        let authorization_ref = Digest32::blake3(
+            b"AKG:RUNTIME:FENCED_DISPATCH_AUTH:v1\0",
+            format!(
+                "{}:{}:{}:{}",
+                self.tenant_id,
+                intent.requested_by,
+                operation_id.to_hex(),
+                self.policy.policy_digest.to_hex()
+            )
+            .as_bytes(),
+        );
+        let payload = json!({
+            "intent_digest": intent_digest.to_hex(),
+            "operation_id": operation_id.to_hex(),
+            "intent_type": action,
+            "target": intent.target.to_hex(),
+            "parameters_digest": intent.parameters_digest.to_hex(),
+            "claimed_created_at": intent.claimed_created_at,
+        });
+        let admission_digest = FencedDispatchJob::compute_admission_digest(
+            &self.tenant_id,
+            &intent.requested_by,
+            operation_id,
+            self.policy.policy_digest,
+            authorization_ref,
+            &action,
+            &scope,
+            &self.required_channels,
+            &payload,
+        );
+        let job = FencedDispatchJob {
+            tenant_id: self.tenant_id.clone(),
+            requested_by: intent.requested_by.clone(),
+            operation_id,
+            policy_digest: self.policy.policy_digest,
+            authorization_ref,
+            action,
+            scope,
+            required_channels: self.required_channels.clone(),
+            payload,
+            admission_digest,
+        };
+        let enqueued = self.queue.enqueue(&job).await.map_err(|e| {
+            format!("FAIL_CLOSED: falha ao enfileirar intenção no broker isolado: {e}")
+        })?;
+
+        serde_json::to_vec(&json!({
+            "execution_mode": "fenced_broker_enqueue",
+            "intent_digest": intent_digest.to_hex(),
+            "operation_id": enqueued.operation_id,
+            "state": enqueued.state,
+            "fence": enqueued.fence,
+            "authorization_ref": enqueued.authorization_ref,
+            "admission_digest": enqueued.admission_digest,
+        }))
+        .map_err(|e| format!("falha ao codificar recibo de enfileiramento do broker: {e}"))
+    }
+}
+
+/// Composite executor that strictly separates local artifact admission from
+/// external/protected effect dispatch:
+/// - `Classification::Proposed` -> [`ExecAdapterCapabilityExecutor`] (local only)
+/// - `Classification::Protected` -> [`FencedBrokerDispatchExecutor`] (fenced broker queue)
+pub struct RoutedCapabilityExecutor<C: EvidenceCommitter + Send + Sync + 'static> {
+    local_executor: ExecAdapterCapabilityExecutor<C>,
+    broker_executor: FencedBrokerDispatchExecutor,
+}
+
+impl<C: EvidenceCommitter + Send + Sync + 'static> RoutedCapabilityExecutor<C> {
+    pub fn new(
+        local_executor: ExecAdapterCapabilityExecutor<C>,
+        broker_executor: FencedBrokerDispatchExecutor,
+    ) -> Self {
+        Self {
+            local_executor,
+            broker_executor,
+        }
+    }
+}
+
+#[async_trait]
+impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
+    for RoutedCapabilityExecutor<C>
+{
+    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        match classify(&intent.intent_type) {
+            Classification::Protected => self.broker_executor.execute(intent).await,
+            _ => self.local_executor.execute(intent).await,
+        }
     }
 }
