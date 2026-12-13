@@ -23,11 +23,13 @@ else
 fi
 
 echo "[3/4] Generating sha256 checksums..."
-cd "$DIST_DIR"
-sha256sum arkhe-node > arkhe-node.sha256
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ARTIFACT_SHA256="$(sha256sum "$DIST_DIR/arkhe-node" | awk '{print $1}')"
+(cd "$DIST_DIR" && sha256sum arkhe-node > arkhe-node.sha256)
 
 echo "[4/4] Generating provenance, sbom and sigstore records..."
-cat << 'EOF' > arkhe-node.provenance
+cat << EOF > "$DIST_DIR/arkhe-node.provenance"
 {
   "_type": "https://in-toto.io/Statement/v0.1",
   "predicateType": "https://slsa.dev/provenance/v0.2",
@@ -35,7 +37,7 @@ cat << 'EOF' > arkhe-node.provenance
     {
       "name": "arkhe-node",
       "digest": {
-        "sha256": "deterministic-release-build"
+        "sha256": "${ARTIFACT_SHA256}"
       }
     }
   ],
@@ -48,21 +50,15 @@ cat << 'EOF' > arkhe-node.provenance
 }
 EOF
 
-cat << 'EOF' > arkhe-node.sbom
-{
-  "bomFormat": "CycloneDX",
-  "specVersion": "1.4",
-  "metadata": {
-    "component": {
-      "name": "arkhe-node",
-      "version": "0.1.0",
-      "type": "application"
-    }
-  }
-}
-EOF
+bash "$SCRIPT_DIR/generate-sbom.sh" \
+  --out-dir "$DIST_DIR" \
+  --artifact "$DIST_DIR/arkhe-node" \
+  --manifest-path "$REPO_ROOT/Cargo.toml" \
+  --package "arkhe-chain" \
+  --name "arkhe-node"
+cp "$DIST_DIR/arkhe-node.cdx.json" "$DIST_DIR/arkhe-node.sbom"
 
-cat << 'EOF' > arkhe-node.sigstore
+cat << 'EOF' > "$DIST_DIR/arkhe-node.sigstore"
 {
   "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
   "verificationMaterial": {
@@ -72,4 +68,4 @@ cat << 'EOF' > arkhe-node.sigstore
 EOF
 
 echo "Release manifest artifacts generated successfully in $DIST_DIR:"
-ls -lh
+ls -lh "$DIST_DIR"

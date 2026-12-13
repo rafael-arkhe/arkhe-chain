@@ -68,6 +68,31 @@ pub fn adopted_obligation_table() -> (BTreeMap<String, BTreeSet<String>>, BTreeS
             BTreeSet::from(["attribution".into(), "license-copy".into()]),
         ),
         ("CC0-1.0".into(), BTreeSet::new()),
+        ("0BSD".into(), BTreeSet::new()),
+        ("MIT-0".into(), BTreeSet::new()),
+        ("Unlicense".into(), BTreeSet::new()),
+        ("BSL-1.0".into(), BTreeSet::from(["license-copy".into()])),
+        (
+            "Zlib".into(),
+            BTreeSet::from(["attribution".into(), "license-copy".into()]),
+        ),
+        (
+            "Unicode-3.0".into(),
+            BTreeSet::from(["attribution".into(), "license-copy".into()]),
+        ),
+        (
+            "CDLA-Permissive-2.0".into(),
+            BTreeSet::from(["attribution".into(), "license-copy".into()]),
+        ),
+        (
+            "Apache-2.0 WITH LLVM-exception".into(),
+            BTreeSet::from([
+                "attribution".into(),
+                "license-copy".into(),
+                "notice".into(),
+                "state-changes".into(),
+            ]),
+        ),
         (
             "MPL-2.0".into(),
             BTreeSet::from(["attribution".into(), "file-copyleft".into()]),
@@ -158,6 +183,12 @@ pub fn load_verified_license_policy(
             "trusted_sbom_issuers and positive sbom_issuer_threshold are required".into(),
         ));
     }
+    #[cfg(not(feature = "dev-simulated-zk"))]
+    if policy.require_zk {
+        return Err(LicensePolicyLoadError::InvalidLicensePolicy(
+            "require_zk=true is disabled in production builds; transparent arkhe/spdx23-obligations/v1 verification is required until a real confidential backend ships".into(),
+        ));
+    }
     Ok((binding, policy))
 }
 
@@ -233,5 +264,39 @@ mod tests {
             load_verified_license_policy(&tampered, &trust, 1, 1_500).unwrap_err(),
             LicensePolicyLoadError::Bundle(PolicyBundleError::InvalidSignature)
         );
+    }
+
+    #[cfg(not(feature = "dev-simulated-zk"))]
+    #[test]
+    fn production_build_rejects_require_zk_policy_at_load_time() {
+        let gov_key = SigningKey::from_bytes(&[33; 32]);
+        let sbom_key = SigningKey::from_bytes(&[34; 32]);
+        let mut trust = TrustStore::new();
+        trust.insert_signing("gov-root-v1", &gov_key).unwrap();
+
+        let mut policy = test_policy(&sbom_key);
+        policy.require_zk = true;
+        let bundle = sign_license_policy_bundle(
+            &policy,
+            1,
+            1,
+            "arkhe-governance",
+            "gov-root-v1",
+            1_000,
+            2_000,
+            &gov_key,
+        )
+        .unwrap();
+
+        let err = load_verified_license_policy(&bundle, &trust, 1, 1_500).unwrap_err();
+        match err {
+            LicensePolicyLoadError::InvalidLicensePolicy(msg) => {
+                assert!(
+                    msg.contains("require_zk=true") && msg.contains("arkhe/spdx23-obligations/v1"),
+                    "unexpected diagnostic: {msg}"
+                );
+            }
+            other => panic!("expected InvalidLicensePolicy for require_zk=true, got {other:?}"),
+        }
     }
 }
