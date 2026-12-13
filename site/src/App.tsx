@@ -29,7 +29,7 @@ const GATE_ROWS: GateRow[] = [
     label: i18n.t('gates.c2.label'),
     detail: i18n.t('gates.c2.detail'),
   },
-  { id: 'C1', status: 'open', label: i18n.t('gates.c1.label'), detail: i18n.t('gates.c1.detail') },
+  { id: 'C1', status: 'verified', label: i18n.t('gates.c1.label'), detail: i18n.t('gates.c1.detail') },
   { id: 'F1', status: 'open', label: i18n.t('gates.f1.label'), detail: i18n.t('gates.f1.detail') },
   { id: 'F2', status: 'open', label: i18n.t('gates.f2.label'), detail: i18n.t('gates.f2.detail') },
   { id: 'F3', status: 'open', label: i18n.t('gates.f3.label'), detail: i18n.t('gates.f3.detail') },

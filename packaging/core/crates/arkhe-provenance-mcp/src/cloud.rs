@@ -17,155 +17,10 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::Instrument;
-
-const HTTP_DURATION_BUCKETS: &[f64] = &[
-    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-];
-
-fn normalize_http_method(method: &str) -> &'static str {
-    match method {
-        "GET" => "GET",
-        "HEAD" => "HEAD",
-        "POST" => "POST",
-        "PUT" => "PUT",
-        "DELETE" => "DELETE",
-        "CONNECT" => "CONNECT",
-        "OPTIONS" => "OPTIONS",
-        "TRACE" => "TRACE",
-        "PATCH" => "PATCH",
-        _ => "_OTHER",
-    }
-}
-
-fn escape_prom_label(raw: &str) -> String {
-    raw.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-}
-
-#[derive(Debug, Default)]
-struct LatencyHistogram {
-    buckets: [u64; 12],
-    count: u64,
-    sum_secs: f64,
-}
-
-impl LatencyHistogram {
-    fn observe(&mut self, secs: f64) {
-        self.count += 1;
-        self.sum_secs += secs;
-        for (idx, bound) in HTTP_DURATION_BUCKETS.iter().enumerate() {
-            if secs <= *bound {
-                self.buckets[idx] += 1;
-            }
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct HttpMetricsInner {
-    requests: BTreeMap<(&'static str, String, u16), u64>,
-    durations: BTreeMap<(&'static str, String), LatencyHistogram>,
-}
-
-/// Bounded-cardinality HTTP request counter and latency histogram registry.
-#[derive(Debug, Default)]
-pub struct HttpMetrics {
-    inner: Mutex<HttpMetricsInner>,
-}
-
-impl HttpMetrics {
-    pub fn record(&self, method: &str, endpoint: &str, status: u16, duration_secs: f64) {
-        let method = normalize_http_method(method);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        *guard
-            .requests
-            .entry((method, endpoint.to_string(), status))
-            .or_insert(0) += 1;
-        guard
-            .durations
-            .entry((method, endpoint.to_string()))
-            .or_default()
-            .observe(duration_secs);
-    }
-
-    pub fn render_prometheus(&self) -> String {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = String::new();
-        out.push_str(
-            "# HELP http_requests_total Total HTTP requests handled by method, matched endpoint, and status.\n\
-             # TYPE http_requests_total counter\n",
-        );
-        for ((method, endpoint, status), count) in &guard.requests {
-            let ep = escape_prom_label(endpoint);
-            let _ = writeln!(
-                out,
-                "http_requests_total{{method=\"{method}\",endpoint=\"{ep}\",status=\"{status}\"}} {count}"
-            );
-        }
-        out.push_str(
-            "# HELP http_request_duration_seconds HTTP request latency in seconds by method and matched endpoint.\n\
-             # TYPE http_request_duration_seconds histogram\n",
-        );
-        for ((method, endpoint), hist) in &guard.durations {
-            let ep = escape_prom_label(endpoint);
-            for (idx, bound) in HTTP_DURATION_BUCKETS.iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "http_request_duration_seconds_bucket{{method=\"{method}\",endpoint=\"{ep}\",le=\"{bound}\"}} {}",
-                    hist.buckets[idx]
-                );
-            }
-            let _ = writeln!(
-                out,
-                "http_request_duration_seconds_bucket{{method=\"{method}\",endpoint=\"{ep}\",le=\"+Inf\"}} {}",
-                hist.count
-            );
-            let _ = writeln!(
-                out,
-                "http_request_duration_seconds_sum{{method=\"{method}\",endpoint=\"{ep}\"}} {:.6}",
-                hist.sum_secs
-            );
-            let _ = writeln!(
-                out,
-                "http_request_duration_seconds_count{{method=\"{method}\",endpoint=\"{ep}\"}} {}",
-                hist.count
-            );
-        }
-        out
-    }
-}
-
-/// Axum middleware recording bounded-cardinality `http_requests_total` counters
-/// and `http_request_duration_seconds` histograms using matched route templates.
-pub async fn http_metrics_middleware(
-    State(metrics): State<Arc<MetricsRegistry>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let endpoint = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map(MatchedPath::as_str)
-        .unwrap_or("unmatched")
-        .to_string();
-    let method = request.method().as_str().to_string();
-    let start = Instant::now();
-    let response = next.run(request).await;
-    metrics.http.record(
-        &method,
-        &endpoint,
-        response.status().as_u16(),
-        start.elapsed().as_secs_f64(),
-    );
-    response
-}
 
 use crate::AppState;
 
@@ -255,7 +110,6 @@ pub struct MetricsRegistry {
     pub webhook_rejected: AtomicU64,
     pub pg_obs_recorded: AtomicU64,
     pub pg_obs_unavailable: AtomicU64,
-    pub http: HttpMetrics,
 }
 
 impl MetricsRegistry {
@@ -362,7 +216,7 @@ impl MetricsRegistry {
              # TYPE arkhe_postgres_observations_total counter\n\
              arkhe_postgres_observations_total{{status=\"recorded\"}} {pg_ok}\n\
              arkhe_postgres_observations_total{{status=\"unavailable\"}} {pg_err}\n"
-        ) + &self.http.render_prometheus()
+        )
     }
 }
 
@@ -428,33 +282,9 @@ pub async fn http_trace_middleware(request: Request, next: Next) -> Response {
     response
 }
 
-/// Extract an incoming W3C `traceparent` header or generate a valid new one.
+/// Extract an incoming W3C `traceparent` header or generate a valid new one via OpenTelemetry `TraceContextPropagator`.
 pub fn resolve_traceparent(headers: &HeaderMap) -> String {
-    if let Some(val) = headers
-        .get("traceparent")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-    {
-        let parts: Vec<&str> = val.split('-').collect();
-        if parts.len() == 4
-            && parts[0] == "00"
-            && parts[1].len() == 32
-            && parts[2].len() == 16
-            && parts[3].len() == 2
-            && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
-            && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return val.to_string();
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let hash = Sha256::digest(nanos.to_le_bytes());
-    let trace_id = hex::encode(&hash[..16]);
-    let span_id = hex::encode(&hash[16..24]);
-    format!("00-{trace_id}-{span_id}-01")
+    arkhe_platform::telemetry::http::resolve_traceparent(headers)
 }
 
 /// `GET /readyz`: verifies PostgreSQL connectivity when configured.
@@ -485,12 +315,14 @@ pub async fn readyz(State(state): State<AppState>, headers: HeaderMap) -> axum::
 
 /// `GET /metrics`: Prometheus text exposition format.
 pub async fn metrics_http(State(state): State<AppState>) -> axum::response::Response {
-    let body = state.cloud.metrics.render_prometheus();
+    let domain_metrics = state.cloud.metrics.render_prometheus();
+    let http_metrics = arkhe_observability::render_metrics();
+    let body = format!("{domain_metrics}{http_metrics}");
     (
         StatusCode::OK,
         [(
             axum::http::header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            HeaderValue::from_static(arkhe_observability::PROMETHEUS_CONTENT_TYPE),
         )],
         body,
     )
