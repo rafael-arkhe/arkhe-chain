@@ -163,15 +163,27 @@ async fn main() -> anyhow::Result<()> {
                 metrics,
             };
 
+            let telemetry = arkhe_billing_api::telemetry::init()
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("arkhe-billing-api telemetry init warning: {e}");
+                    None
+                });
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, sync_interval_secs, "billing control-plane listening");
-            axum::serve(listener, router(state))
-                .with_graceful_shutdown(async move {
-                    let _ = tokio::signal::ctrl_c().await;
-                    let _ = shutdown_tx.send(true);
-                })
-                .await?;
+            axum::serve(
+                listener,
+                arkhe_billing_api::telemetry::instrument_http(router(state)),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = shutdown_tx.send(true);
+            })
+            .await?;
             let _ = worker_handle.await;
+            if let Some(guard) = telemetry {
+                let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+            }
         }
     }
     Ok(())
