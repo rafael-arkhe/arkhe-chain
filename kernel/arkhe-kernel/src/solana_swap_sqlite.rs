@@ -9,12 +9,12 @@
 //! - Append-only receipt log (`swap_receipts`) with BLAKE3 integrity verification on `open()`
 //!   and deterministic `arkhe_verify_core::rbb::mmr` Frontier & inclusion proofs.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use arkhe_verify_core::hash::blake3_256;
 use arkhe_verify_core::rbb::mmr::{self, Frontier, Proof};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthConsumeStatus {
@@ -106,15 +106,91 @@ pub struct SigningBoundaryEventRow {
     pub recorded_at: i64,
 }
 
+/// Raw receipt row fetched from SQLite without computing an MMR proof.
+#[derive(Debug, Clone)]
+pub struct StoredReceiptRow {
+    pub seq: u64,
+    pub receipt_id: String,
+    pub leaf_json: Vec<u8>,
+    pub leaf_digest: [u8; 32],
+    pub signature_hex: String,
+    pub verdict: String,
+    pub final_outcome: String,
+}
+
+/// Synchronized in-memory MMR state updated strictly after SQLite commits
+/// so concurrent read endpoints can serve consistent checkpoints and proofs
+/// without blocking the dedicated SQLite writer actor.
+#[derive(Debug, Clone, Default)]
+pub struct SolanaSwapMmrSnapshot {
+    records: Vec<[u8; 32]>,
+    frontier: Frontier,
+}
+
+impl SolanaSwapMmrSnapshot {
+    pub fn new(records: Vec<[u8; 32]>, frontier: Frontier) -> Self {
+        Self { records, frontier }
+    }
+
+    pub fn leaf_count(&self) -> u64 {
+        self.records.len() as u64
+    }
+
+    pub fn append_leaf(&mut self, leaf_digest: [u8; 32]) -> Result<(u64, [u8; 32]), String> {
+        self.frontier
+            .append(&leaf_digest)
+            .map_err(|e| format!("mmr snapshot append failed: {e:?}"))?;
+        self.records.push(leaf_digest);
+        let root = self
+            .frontier
+            .root()
+            .map_err(|e| format!("mmr snapshot root failed: {e:?}"))?;
+        Ok((self.records.len() as u64, root))
+    }
+
+    pub fn latest_mmr_state(&self) -> Result<Option<(u64, [u8; 32])>, String> {
+        if self.records.is_empty() {
+            return Ok(None);
+        }
+        let root = self
+            .frontier
+            .root()
+            .map_err(|e| format!("mmr root failed: {e:?}"))?;
+        Ok(Some((self.records.len() as u64, root)))
+    }
+
+    pub fn root_hex(&self) -> Result<Option<String>, String> {
+        Ok(self.latest_mmr_state()?.map(|(_, root)| hex::encode(root)))
+    }
+
+    pub fn prove(&self, seq: u64) -> Result<(u64, [u8; 32], Proof), String> {
+        if (seq as usize) >= self.records.len() {
+            return Err(format!(
+                "mmr snapshot skew: seq {seq} not yet present in snapshot (leaf_count={})",
+                self.records.len()
+            ));
+        }
+        let mmr_root = self
+            .frontier
+            .root()
+            .map_err(|e| format!("mmr root failed: {e:?}"))?;
+        let mmr_proof = mmr::prove(&self.records, seq as usize)
+            .map_err(|e| format!("mmr prove failed: {e:?}"))?;
+        Ok((self.records.len() as u64, mmr_root, mmr_proof))
+    }
+}
+
 pub struct SqliteSolanaSwapStore {
     conn: Connection,
+    db_path: PathBuf,
     records: Vec<[u8; 32]>,
     frontier: Frontier,
 }
 
 impl SqliteSolanaSwapStore {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| format!("sqlite open failed: {e}"))?;
+        let db_path = path.as_ref().to_path_buf();
+        let conn = Connection::open(&db_path).map_err(|e| format!("sqlite open failed: {e}"))?;
         conn.busy_timeout(Duration::from_millis(5_000))
             .map_err(|e| format!("sqlite busy_timeout failed: {e}"))?;
         conn.execute_batch(
@@ -221,9 +297,46 @@ impl SqliteSolanaSwapStore {
 
         Ok(Self {
             conn,
+            db_path,
             records,
             frontier,
         })
+    }
+
+    /// Open a read-only SQLite WAL connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`)
+    /// with `PRAGMA query_only = ON` and 5,000 ms `busy_timeout`.
+    ///
+    /// Does not replay the MMR log; callers combine WAL row reads with the
+    /// writer-published [`SolanaSwapMmrSnapshot`].
+    pub fn open_read_only<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let db_path = path.as_ref().to_path_buf();
+        if db_path == Path::new(":memory:") || db_path.as_os_str().is_empty() {
+            return Err("read-only solana swap store requires a filesystem database".into());
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("sqlite read-only open failed: {e}"))?;
+        conn.busy_timeout(Duration::from_millis(5_000))
+            .map_err(|e| format!("sqlite busy_timeout failed: {e}"))?;
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| format!("sqlite query_only pragma failed: {e}"))?;
+        Ok(Self {
+            conn,
+            db_path,
+            records: Vec::new(),
+            frontier: Frontier::default(),
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Snapshot the current post-commit MMR state for read-only endpoints.
+    pub fn mmr_snapshot(&self) -> SolanaSwapMmrSnapshot {
+        SolanaSwapMmrSnapshot::new(self.records.clone(), self.frontier.clone())
     }
 
     pub fn health(&self) -> Result<(), String> {
@@ -456,7 +569,65 @@ impl SqliteSolanaSwapStore {
         }))
     }
 
+    pub fn get_receipt_row(&self, receipt_id: &str) -> Result<Option<StoredReceiptRow>, String> {
+        let row: Option<(i64, Vec<u8>, String, String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT seq, leaf_json, leaf_digest, signature_hex, verdict, final_outcome
+                 FROM swap_receipts WHERE receipt_id = ?1",
+                params![receipt_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| format!("sqlite query swap_receipts failed: {e}"))?;
+
+        let Some((seq_i64, leaf_json, stored_digest, signature_hex, verdict, final_outcome)) = row
+        else {
+            return Ok(None);
+        };
+        let seq = seq_i64 as u64;
+        let leaf_digest = blake3_256(&leaf_json);
+        if hex::encode(leaf_digest) != stored_digest {
+            return Err(format!("stored receipt integrity violation at seq {seq}"));
+        }
+        Ok(Some(StoredReceiptRow {
+            seq,
+            receipt_id: receipt_id.to_string(),
+            leaf_json,
+            leaf_digest,
+            signature_hex,
+            verdict,
+            final_outcome,
+        }))
+    }
+
     pub fn stats(&self) -> Result<SolanaSwapStoreStats, String> {
+        let mmr_root_hex = if self.records.is_empty() {
+            None
+        } else {
+            Some(hex::encode(
+                self.frontier
+                    .root()
+                    .map_err(|e| format!("mmr root failed: {e:?}"))?,
+            ))
+        };
+        self.stats_with_mmr(self.records.len() as u64, mmr_root_hex)
+    }
+
+    pub fn stats_with_mmr(
+        &self,
+        receipt_count: u64,
+        mmr_root_hex: Option<String>,
+    ) -> Result<SolanaSwapStoreStats, String> {
         let consumed_0x_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM consumed_0x_responses", [], |r| {
@@ -497,18 +668,9 @@ impl SqliteSolanaSwapStore {
                 |r| r.get(0),
             )
             .map_err(|e| format!("sqlite count pending_reconciliations failed: {e}"))?;
-        let mmr_root_hex = if self.records.is_empty() {
-            None
-        } else {
-            Some(hex::encode(
-                self.frontier
-                    .root()
-                    .map_err(|e| format!("mmr root failed: {e:?}"))?,
-            ))
-        };
 
         Ok(SolanaSwapStoreStats {
-            receipt_count: self.records.len() as u64,
+            receipt_count,
             consumed_0x_count: consumed_0x_count as u64,
             issued_auth_count: issued_auth_count as u64,
             consumed_auth_count: consumed_auth_count as u64,
@@ -734,6 +896,43 @@ impl SqliteSolanaSwapStore {
                 })
             })
             .map_err(|e| format!("sqlite query list_receipts failed: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("sqlite row decode failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// List receipts whose `seq < max_leaf_count`, guaranteeing every returned
+    /// receipt is already present in the published MMR snapshot.
+    pub fn list_receipts_up_to(
+        &self,
+        limit: u64,
+        offset: u64,
+        max_leaf_count: u64,
+    ) -> Result<Vec<ReceiptSummaryRow>, String> {
+        let clamped_limit = limit.clamp(1, 200) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT seq, receipt_id, leaf_digest, verdict, final_outcome
+                 FROM swap_receipts WHERE seq < ?3 ORDER BY seq ASC LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(|e| format!("sqlite prepare list_receipts_up_to failed: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![clamped_limit, offset as i64, max_leaf_count as i64],
+                |r| {
+                    Ok(ReceiptSummaryRow {
+                        seq: r.get::<_, i64>(0)? as u64,
+                        receipt_id: r.get(1)?,
+                        leaf_digest: r.get(2)?,
+                        verdict: r.get(3)?,
+                        final_outcome: r.get(4)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("sqlite query list_receipts_up_to failed: {e}"))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(|e| format!("sqlite row decode failed: {e}"))?);

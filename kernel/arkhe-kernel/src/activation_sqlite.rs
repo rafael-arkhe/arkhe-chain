@@ -12,9 +12,11 @@ use arkhe_governance::activation::{
     activate, Activated, ActivationError, ActivationEvent, ActivationStore, Active, CommitError,
 };
 use arkhe_governance::policy_bundle::{SignaturePolicy, SignedPolicyBundle, TrustStore};
-use rusqlite::{params, Connection, Error as SqliteError, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    params, Connection, Error as SqliteError, OpenFlags, OptionalExtension, TransactionBehavior,
+};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Controlled crash points for subprocess durability and outbox redelivery tests.
@@ -111,6 +113,7 @@ struct StagedBundle {
 /// SQLite WAL-backed durable [`ActivationStore`] with idempotent outbox reconciliation.
 pub struct SqliteActivationStore {
     conn: Connection,
+    db_path: PathBuf,
     fault: FaultInjection,
     staged_bundle: Option<StagedBundle>,
 }
@@ -224,9 +227,41 @@ impl SqliteActivationStore {
         }
         Ok(Self {
             conn,
+            db_path: path.to_path_buf(),
             fault: FaultInjection::None,
             staged_bundle: None,
         })
+    }
+
+    /// Open a read-only SQLite WAL connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`)
+    /// with `PRAGMA query_only = ON` and the specified `busy_timeout_ms`.
+    ///
+    /// Intended for pooled concurrent WAL readers running on blocking threads without
+    /// contending with the dedicated writer actor.
+    pub fn open_read_only(path: &Path, busy_timeout_ms: u64) -> Result<Self, String> {
+        if path == Path::new(":memory:") || path.as_os_str().is_empty() {
+            return Err("read-only activation store requires a filesystem database".into());
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format_sqlite_err(&e))?;
+        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
+            .map_err(|e| format_sqlite_err(&e))?;
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| format_sqlite_err(&e))?;
+        Ok(Self {
+            conn,
+            db_path: path.to_path_buf(),
+            fault: FaultInjection::None,
+            staged_bundle: None,
+        })
+    }
+
+    /// Returns the filesystem path of the underlying SQLite database.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     /// Arm a controlled crash point for subprocess durability tests.

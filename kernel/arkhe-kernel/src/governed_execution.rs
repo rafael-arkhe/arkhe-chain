@@ -2412,7 +2412,10 @@ fn sorted_layer_names(layer_states: &Value) -> Result<Vec<String>, CheckpointErr
     Ok(names)
 }
 
-fn project_layers(live_states: &Value, required_layers: &[String]) -> Result<Value, CheckpointError> {
+fn project_layers(
+    live_states: &Value,
+    required_layers: &[String],
+) -> Result<Value, CheckpointError> {
     let obj = live_states.as_object().ok_or_else(|| {
         CheckpointError::InvalidLayerStates("live_states must be a JSON object".into())
     })?;
@@ -2668,22 +2671,33 @@ impl SqliteCheckpointStore {
                 });
             }
         };
-        let next_epoch = i64::try_from(next_epoch_u64).map_err(|_| {
-            CheckpointError::KillSwitchUnavailable {
+        let next_epoch =
+            i64::try_from(next_epoch_u64).map_err(|_| CheckpointError::KillSwitchUnavailable {
                 reason: "kill switch epoch overflow".into(),
-            }
-        })?;
+            })?;
         tx.execute(
             "UPDATE broker_global_kill_switch
              SET engaged = ?1, reason = ?2, updated_by = ?3, updated_at_ns = ?4, epoch = ?5
              WHERE id = 1",
-            params![i64::from(next_engaged), reason, operator, now_ns, next_epoch],
+            params![
+                i64::from(next_engaged),
+                reason,
+                operator,
+                now_ns,
+                next_epoch
+            ],
         )
         .map_err(|e| CheckpointError::Storage(e.to_string()))?;
         tx.execute(
             "INSERT INTO broker_kill_switch_audit(epoch, engaged, operator, reason, updated_at_ns)
              VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![next_epoch, i64::from(next_engaged), operator, reason, now_ns],
+            params![
+                next_epoch,
+                i64::from(next_engaged),
+                operator,
+                reason,
+                now_ns
+            ],
         )
         .map_err(|e| CheckpointError::Storage(e.to_string()))?;
         tx.commit()
@@ -2746,9 +2760,8 @@ impl SqliteCheckpointStore {
         let payload_digest = compute_checkpoint_digest(checkpoint_id, layer_states)?;
         let live_state_digest = compute_layer_states_digest(layer_states)?;
         let handle_token = compute_checkpoint_handle_token(checkpoint_id, &payload_digest);
-        let canonical_payload = serde_json::to_string(layer_states).map_err(|e| {
-            CheckpointError::Storage(format!("canonical JSON encoding error: {e}"))
-        })?;
+        let canonical_payload = serde_json::to_string(layer_states)
+            .map_err(|e| CheckpointError::Storage(format!("canonical JSON encoding error: {e}")))?;
         let layer_names_json = serde_json::to_string(&layer_names)
             .map_err(|e| CheckpointError::Storage(e.to_string()))?;
 
@@ -3083,9 +3096,7 @@ impl SqliteCheckpointStore {
                     return self.complete_rollback(&prepared, Ok(&observed_live), None, now);
                 }
                 // Post-restore digest mismatch -> attempt compensation to pre-restore state.
-                let comp = apply_fn(&pre_projected)
-                    .and_then(|()| capture_fn())
-                    .ok();
+                let comp = apply_fn(&pre_projected).and_then(|()| capture_fn()).ok();
                 self.complete_rollback(
                     &prepared,
                     Ok(&observed_live),
@@ -3095,9 +3106,7 @@ impl SqliteCheckpointStore {
             }
             Err(err_msg) => {
                 // Mid-restore exception -> attempt compensation to pre-restore state.
-                let comp = apply_fn(&pre_projected)
-                    .and_then(|()| capture_fn())
-                    .ok();
+                let comp = apply_fn(&pre_projected).and_then(|()| capture_fn()).ok();
                 self.complete_rollback(
                     &prepared,
                     Err(&err_msg),
@@ -3299,7 +3308,10 @@ mod checkpoint_store_tests {
         assert_eq!(ks.epoch, 1);
 
         let blocked = store.save_checkpoint("cp-after-halt", &safe_state, 201);
-        assert!(matches!(blocked, Err(CheckpointError::KillSwitchEngaged { .. })));
+        assert!(matches!(
+            blocked,
+            Err(CheckpointError::KillSwitchEngaged { .. })
+        ));
 
         drop(store);
         let reopened = SqliteCheckpointStore::open(&path, 5_000).expect("reopen");
@@ -3356,4 +3368,3 @@ mod checkpoint_store_tests {
         assert_eq!(*live.borrow(), safe_state);
     }
 }
-

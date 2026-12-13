@@ -18,10 +18,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arkhe_kernel::solana_swap_sqlite::{AuthConsumeStatus, SqliteSolanaSwapStore};
+use arkhe_kernel::solana_swap_sqlite::{
+    AppendedReceipt, AuthConsumeStatus, PendingReconciliationRow, ReceiptSummaryRow,
+    SigningBoundaryEventRow, SolanaSwapMmrSnapshot, SolanaSwapStoreStats, SqliteSolanaSwapStore,
+    StoredConfirmationRow, StoredReceiptRow,
+};
 use arkhe_l10n::Locale;
 use arkhe_verify_core::hash::blake3_256;
 use arkhe_verify_core::rbb::mmr::{self, Proof};
@@ -433,6 +437,51 @@ impl SolanaSwapGatewayState {
         checkpoint_signer: SigningKey,
         clock: Arc<ClockFn>,
     ) -> Self {
+        Self::new_with_queue_capacity(
+            store,
+            token,
+            policy,
+            trusted_0x_keys,
+            auth_key_id,
+            auth_signer,
+            receipt_key_id,
+            receipt_signer,
+            checkpoint_key_id,
+            checkpoint_signer,
+            clock,
+            DEFAULT_WRITER_QUEUE_CAPACITY,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_queue_capacity(
+        store: SqliteSolanaSwapStore,
+        token: impl Into<String>,
+        policy: SolanaSwapPolicy,
+        trusted_0x_keys: BTreeMap<String, [u8; 32]>,
+        auth_key_id: impl Into<String>,
+        auth_signer: SigningKey,
+        receipt_key_id: impl Into<String>,
+        receipt_signer: SigningKey,
+        checkpoint_key_id: impl Into<String>,
+        checkpoint_signer: SigningKey,
+        clock: Arc<ClockFn>,
+        writer_queue_capacity: usize,
+    ) -> Self {
+        let db_path = store.db_path().to_path_buf();
+        let initial_mmr = store.mmr_snapshot();
+        let initial_leaf_count = initial_mmr.leaf_count();
+        let mmr_snapshot = Arc::new(RwLock::new(initial_mmr));
+        let (mmr_leaf_count_tx, mmr_leaf_count_rx) =
+            tokio::sync::watch::channel(initial_leaf_count);
+        let writer = SolanaSwapWriterHandle::spawn(
+            store,
+            mmr_snapshot.clone(),
+            mmr_leaf_count_tx,
+            writer_queue_capacity,
+        );
+        let readers = SolanaSwapReaderPool::new(db_path, DEFAULT_READER_POOL_SIZE);
+
         Self {
             store: Arc::new(Mutex::new(store)),
             blocking_semaphore: Arc::new(tokio::sync::Semaphore::new(
@@ -457,6 +506,112 @@ impl SolanaSwapGatewayState {
             real_signatures_produced: AtomicU64::new(0),
             broadcast_calls: AtomicU64::new(0),
         }
+    }
+
+    /// Gracefully drains queued SQLite writer commands and joins the writer OS thread.
+    pub async fn shutdown(&self) {
+        self.writer.shutdown().await;
+    }
+
+    fn mmr_summary(&self) -> Result<(u64, Option<String>), String> {
+        let guard = self
+            .mmr_snapshot
+            .read()
+            .map_err(|_| "mmr snapshot lock poisoned".to_string())?;
+        Ok((guard.leaf_count(), guard.root_hex()?))
+    }
+
+    fn latest_mmr_state(&self) -> Result<Option<(u64, [u8; 32])>, String> {
+        let guard = self
+            .mmr_snapshot
+            .read()
+            .map_err(|_| "mmr snapshot lock poisoned".to_string())?;
+        guard.latest_mmr_state()
+    }
+
+    async fn prove_receipt_in_snapshot(
+        &self,
+        seq: u64,
+    ) -> Result<(u64, [u8; 32], arkhe_verify_core::rbb::mmr::Proof), String> {
+        let mut rx = self.mmr_leaf_count_rx.clone();
+        if *rx.borrow() <= seq {
+            rx.wait_for(|&count| count > seq)
+                .await
+                .map_err(|_| "mmr snapshot channel closed before leaf publication".to_string())?;
+        }
+        let guard = self
+            .mmr_snapshot
+            .read()
+            .map_err(|_| "mmr snapshot lock poisoned".to_string())?;
+        guard.prove(seq)
+    }
+
+    async fn read_stats(&self) -> Result<SolanaSwapStoreStats, String> {
+        let (leaf_count, root_hex) = self.mmr_summary()?;
+        self.readers
+            .read(move |r| r.stats_with_mmr(leaf_count, root_hex))
+            .await
+    }
+
+    async fn read_health_and_stats(&self) -> Result<SolanaSwapStoreStats, String> {
+        let (leaf_count, root_hex) = self.mmr_summary()?;
+        self.readers
+            .read(move |r| {
+                r.health()?;
+                r.stats_with_mmr(leaf_count, root_hex)
+            })
+            .await
+    }
+
+    async fn read_receipts_consistent(
+        &self,
+        limit: u64,
+        offset: u64,
+    ) -> Result<(Vec<ReceiptSummaryRow>, SolanaSwapStoreStats), String> {
+        let (leaf_count, root_hex) = self.mmr_summary()?;
+        self.readers
+            .read(move |r| {
+                let rows = r.list_receipts_up_to(limit, offset, leaf_count)?;
+                let stats = r.stats_with_mmr(leaf_count, root_hex)?;
+                Ok((rows, stats))
+            })
+            .await
+    }
+
+    async fn read_receipt_row(
+        &self,
+        receipt_id: String,
+    ) -> Result<Option<StoredReceiptRow>, String> {
+        self.readers
+            .read(move |r| r.get_receipt_row(&receipt_id))
+            .await
+    }
+
+    async fn read_signing_boundary_events(
+        &self,
+        auth_id: Option<String>,
+    ) -> Result<Vec<SigningBoundaryEventRow>, String> {
+        self.readers
+            .read(move |r| r.list_signing_boundary_events(auth_id.as_deref()))
+            .await
+    }
+
+    async fn read_onchain_confirmation(
+        &self,
+        receipt_id: String,
+    ) -> Result<Option<StoredConfirmationRow>, String> {
+        self.readers
+            .read(move |r| r.get_onchain_confirmation(&receipt_id))
+            .await
+    }
+
+    async fn read_pending_reconciliations(
+        &self,
+        limit: u64,
+    ) -> Result<Vec<PendingReconciliationRow>, String> {
+        self.readers
+            .read(move |r| r.list_pending_reconciliations(limit))
+            .await
     }
 
     pub fn with_zerox_client(mut self, client: ZeroXSwapClient) -> Self {
@@ -1024,8 +1179,16 @@ async fn evaluate_swap_internal(
             .unwrap_or_default();
         let key_id = http_check.key_id.clone().unwrap_or_default();
         let created = http_check.created.unwrap_or(now);
-        let first_use = store
-            .consume_0x_response_once(sig_digest, key_id, created, now)
+        let first_use = state
+            .writer
+            .call(|reply| SolanaSwapWriterCmd::Consume0xResponseOnce {
+                response_sig_digest: sig_digest,
+                key_id,
+                created_at: created,
+                consumed_at: now,
+                reply,
+            })
+            .await
             .map_err(|_| {
                 swap_err(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1102,15 +1265,25 @@ async fn evaluate_swap_internal(
                         "SWAP_INVALID_COMPILED_MESSAGE_BASE64",
                         "http.error.SWAP_INVALID_COMPILED_MESSAGE_BASE64",
                     )
-                })?,
-                (None, Some(bh)) => {
-                    compile_solana_message_v0(
-                        &state.policy.taker,
-                        bh,
-                        &normalized_payload,
-                        &req.address_lookup_tables,
+                })?;
+                let raw_res_json: Value = serde_json::from_slice(&raw_res_bytes).map_err(|_| {
+                    swap_err(
+                        StatusCode::BAD_REQUEST,
+                        locale,
+                        "SWAP_INVALID_0X_JSON",
+                        "http.error.SWAP_INVALID_0X_JSON",
                     )
-                    .map_err(|_| {
+                })?;
+                let normalized_payload = normalize_raw_0x_payload(&raw_res_json).map_err(|_| {
+                    swap_err(
+                        StatusCode::BAD_REQUEST,
+                        locale,
+                        "SWAP_INVALID_0X_PAYLOAD",
+                        "http.error.SWAP_INVALID_0X_PAYLOAD",
+                    )
+                })?;
+                let compiled_bytes = match (&compiled_b64, &recent_bh) {
+                    (Some(b64), _) => base64_decode_strict(b64).map_err(|_| {
                         swap_err(
                             StatusCode::BAD_REQUEST,
                             locale,
@@ -1136,25 +1309,41 @@ async fn evaluate_swap_internal(
             swap_instructions_payload: normalized_payload,
         };
 
-            let eval = evaluate_message_v0(&compiled_bytes, &ctx).map_err(|_| {
+                evaluate_message_v0(&compiled_bytes, &ctx).map_err(|_| {
+                    swap_err(
+                        StatusCode::BAD_REQUEST,
+                        locale,
+                        "SWAP_MESSAGE_V0_EVAL_FAILED",
+                        "http.error.SWAP_MESSAGE_V0_EVAL_FAILED",
+                    )
+                })
+            })
+            .await
+            .map_err(|_| {
                 swap_err(
                     StatusCode::BAD_REQUEST,
                     locale,
                     "SWAP_MESSAGE_V0_EVAL_FAILED",
                     "http.error.SWAP_MESSAGE_V0_EVAL_FAILED",
                 )
-            })?;
+            })??;
 
             if eval.verdict == VERDICT_ELIGIBLE {
                 let auth_id = format!("auth-{}", uuid::Uuid::new_v4());
                 let expires_at = now + state.auth_ttl_seconds;
-                store
-                    .record_issued_authorization(
-                        &auth_id,
-                        &eval.compiled_message.sha256,
-                        &eval.compiled_message.blake3,
+                let msg_sha256 = eval.compiled_message.sha256.clone();
+                let msg_blake3 = eval.compiled_message.blake3.clone();
+                let auth_id_for_store = auth_id.clone();
+                state
+                    .writer
+                    .call(|reply| SolanaSwapWriterCmd::RecordIssuedAuthorization {
+                        auth_id: auth_id_for_store,
+                        message_sha256: msg_sha256,
+                        message_blake3: msg_blake3,
                         expires_at,
-                    )
+                        reply,
+                    })
+                    .await
                     .map_err(|_| {
                         swap_err(
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -1235,14 +1424,17 @@ async fn evaluate_swap_internal(
         )
     })?;
 
-    let appended = store
-        .append_receipt(
-            &receipt_id,
-            &leaf_json,
-            &receipt_sig_hex,
-            &policy_verdict,
-            &receipt.final_outcome,
-        )
+    let appended = state
+        .writer
+        .call(|reply| SolanaSwapWriterCmd::AppendReceipt {
+            receipt_id: receipt_id.clone(),
+            leaf_json,
+            signature_hex: receipt_sig_hex.clone(),
+            verdict: policy_verdict.clone(),
+            final_outcome: receipt.final_outcome.clone(),
+            reply,
+        })
+        .await
         .map_err(|_| {
             swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1252,7 +1444,21 @@ async fn evaluate_swap_internal(
             )
         })?;
 
-    let checkpoint = state.sign_checkpoint(appended.leaf_count, &appended.mmr_root, now);
+    let checkpoint = {
+        let state_for_cp = state.clone();
+        let leaf_count = appended.leaf_count;
+        let root = appended.mmr_root;
+        tokio::task::spawn_blocking(move || state_for_cp.sign_checkpoint(leaf_count, &root, now))
+            .await
+            .map_err(|_| {
+                swap_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    locale,
+                    "SWAP_RECEIPT_SIGN_FAILED",
+                    "http.error.SWAP_RECEIPT_SIGN_FAILED",
+                )
+            })?
+    };
 
     Ok((
         http_status,
@@ -1288,15 +1494,18 @@ fn build_boundary_reject_response(
     now: i64,
     locale: Locale,
 ) -> Result<(StatusCode, Json<SigningBoundaryResponse>), HttpApiError> {
-    store
-        .record_signing_boundary_event(
-            auth_id,
-            false,
-            Some(code),
-            received_sha256,
-            received_blake3,
-            now,
-        )
+    state
+        .writer
+        .call(|reply| SolanaSwapWriterCmd::RecordSigningBoundaryEvent {
+            auth_id: auth_id.to_string(),
+            accepted: false,
+            reject_code: Some(code.to_string()),
+            received_sha256: received_sha256.to_string(),
+            received_blake3: received_blake3.to_string(),
+            recorded_at: now,
+            reply,
+        })
+        .await
         .map_err(|_| {
             swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1362,7 +1571,6 @@ async fn signing_boundary(
         if let Err((code, detail)) = verify_signed_authorization(&req.authorization, &auth_vk, now)
         {
             return reject_boundary_and_log(
-                &mut store,
                 &state,
                 &auth_id,
                 code,
@@ -1372,7 +1580,8 @@ async fn signing_boundary(
                 &authorized_sha256,
                 now,
                 locale,
-            );
+            )
+            .await;
         }
 
         // 2. Verify exact message digest binding BEFORE consuming authorization or touching key sink
@@ -1380,7 +1589,6 @@ async fn signing_boundary(
             || received_blake3 != req.authorization.payload.compiled_message_blake3
         {
             return reject_boundary_and_log(
-                &mut store,
                 &state,
                 &auth_id,
                 "MESSAGE_DIGEST_MISMATCH_AFTER_AUTHORIZATION",
@@ -1393,7 +1601,8 @@ async fn signing_boundary(
                 &authorized_sha256,
                 now,
                 locale,
-            );
+            )
+            .await;
         }
 
         // 3. Atomically consume single-use authorization in SQLite WAL
@@ -2009,17 +2218,20 @@ fn confirm_receipt_with_context(
         ));
     }
 
-    let inserted = store
-        .record_onchain_confirmation(
-            &receipt_id,
-            &reconciliation.tx_signature,
-            reconciliation.slot,
-            &reconciliation.confirmation_status,
-            &reconciliation.status,
-            &raw_json,
-            &sig_hex,
-            now,
-        )
+    let inserted = state
+        .writer
+        .call(|reply| SolanaSwapWriterCmd::RecordOnchainConfirmation {
+            receipt_id: receipt_id.clone(),
+            tx_signature: reconciliation.tx_signature.clone(),
+            slot: reconciliation.slot,
+            confirmation_status: reconciliation.confirmation_status.clone(),
+            reconciliation_status: reconciliation.status.clone(),
+            report_json: raw_json.clone(),
+            signature_hex: sig_hex.clone(),
+            recorded_at: now,
+            reply,
+        })
+        .await
         .map_err(|_| {
             swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
