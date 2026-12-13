@@ -1,0 +1,18 @@
+[package]
+name = "arkhe-supervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared daemon supervision primitives: SIGINT/SIGTERM shutdown, capped exponential backoff with jitter, and bounded worker drain."
+
+[features]
+default = []
+metrics = ["dep:metrics"]
+
+[dependencies]
+metrics = { version = "0.24", optional = true }
+tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }

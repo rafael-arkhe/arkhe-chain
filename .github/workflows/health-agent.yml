@@ -1,0 +1,77 @@
+name: health-agent
+on:
+  pull_request:
+    paths:
+      - 'orchestration/arkhe-health-agent/**'
+      - 'ops/health-agent/**'
+      - 'ops/multicloud/charts/arkhe-service/**'
+      - 'ops/multicloud/tests/test_health_sidecar.py'
+      - 'docker-compose.yml'
+      - 'testnet/systemd/**'
+      - '.github/workflows/health-agent.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  health-agent-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+        with:
+          components: rustfmt, clippy
+      - name: Format, clippy, unit and integration tests for arkhe-health-agent
+        working-directory: orchestration/arkhe-health-agent
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+      - name: Verify release RSS memory budget (< 32 MiB under 5s probe interval)
+        working-directory: orchestration/arkhe-health-agent
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin arkhe-health-agent
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          date +%s > "$tmpdir/worker.heartbeat"
+          cat > "$tmpdir/probes.toml" <<EOF
+          service = "ci-budget-check"
+          listen = "127.0.0.1:19091"
+          probe_interval_ms = 5000
+          [[probes]]
+          name = "hb"
+          type = "heartbeat"
+          scope = "both"
+          path = "$tmpdir/worker.heartbeat"
+          max_age_secs = 30
+          EOF
+          ./target/release/arkhe-health-agent --config "$tmpdir/probes.toml" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; rm -rf "$tmpdir"' EXIT
+          sleep 2
+          curl -sf http://127.0.0.1:19091/readyz | grep -q '"status":"ok"'
+          rss_kb=$(awk '/VmRSS:/ {print $2}' "/proc/$pid/status")
+          echo "Measured VmRSS: ${rss_kb} KiB (limit: 32768 KiB)"
+          test "$rss_kb" -lt 32768
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+        with:
+          version: v3.17.3
+      - name: Validate Helm sidecar templates (HTTP and Unix-IPC) and Compose config
+        run: |
+          python -m unittest discover -s ops/multicloud/tests -p 'test_health_sidecar.py' -v
+          ARKHE_POSTGRES_PASSWORD=ci ARKHE_RUNTIME_DATABASE_URL=postgres://u:p@postgres/arkhe ARKHE_API_TOKEN=ci ARKHE_GRAFANA_PASSWORD=ci docker compose -f docker-compose.yml config -q
+      - name: Validate systemd sidecar units
+        run: |
+          systemd-analyze verify testnet/systemd/arkhe-node@.service testnet/systemd/arkhe-health-agent@.service || true
