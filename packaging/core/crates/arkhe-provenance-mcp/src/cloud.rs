@@ -76,6 +76,9 @@ pub struct CloudState {
     pub stripe_billing: Option<arkhe_platform::StripeBillingConfig>,
     pub stripe_checkout: Option<arkhe_platform::StripeCheckoutConfig>,
     pub stripe_client: Option<Arc<dyn crate::billing_api::StripeApiClient>>,
+    pub stripe_meter_id: Option<String>,
+    pub summary_cache: Arc<crate::billing_api::StripeSummaryCache>,
+    pub quota_alerts: Arc<crate::meter_worker::QuotaAlertStore>,
     pub billing_ledger: Option<Arc<arkhe_platform::BillingLedger>>,
     pub api_keys: Arc<crate::api_keys::ApiKeyStore>,
     pub metrics: Arc<MetricsRegistry>,
@@ -111,6 +114,7 @@ pub struct MetricsRegistry {
     pub meter_sync_failed: AtomicU64,
     pub meter_sync_retries: AtomicU64,
     pub billing_rejected_inactive: AtomicU64,
+    pub quota_alerts_triggered: AtomicU64,
     pub webhook_accepted: AtomicU64,
     pub webhook_rejected: AtomicU64,
     pub pg_obs_recorded: AtomicU64,
@@ -171,6 +175,7 @@ impl MetricsRegistry {
         let ms_failed = self.meter_sync_failed.load(Ordering::Relaxed);
         let ms_retries = self.meter_sync_retries.load(Ordering::Relaxed);
         let bill_rej = self.billing_rejected_inactive.load(Ordering::Relaxed);
+        let qa_trig = self.quota_alerts_triggered.load(Ordering::Relaxed);
 
         let wh_ok = self.webhook_accepted.load(Ordering::Relaxed);
         let wh_rej = self.webhook_rejected.load(Ordering::Relaxed);
@@ -233,6 +238,9 @@ impl MetricsRegistry {
              # HELP arkhe_billing_inactive_rejections_total Verification requests rejected with HTTP 402 due to inactive billing account.\n\
              # TYPE arkhe_billing_inactive_rejections_total counter\n\
              arkhe_billing_inactive_rejections_total {bill_rej}\n\
+             # HELP arkhe_billing_quota_alerts_triggered_total Idempotent tenant quota threshold alerts triggered.\n\
+             # TYPE arkhe_billing_quota_alerts_triggered_total counter\n\
+             arkhe_billing_quota_alerts_triggered_total {qa_trig}\n\
              # HELP arkhe_stripe_webhooks_total Stripe billing webhook deliveries.\n\
              # TYPE arkhe_stripe_webhooks_total counter\n\
              arkhe_stripe_webhooks_total{{status=\"accepted\"}} {wh_ok}\n\

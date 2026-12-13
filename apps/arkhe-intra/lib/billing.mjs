@@ -1,17 +1,98 @@
 import { createHmac, timingSafeEqual, createHash } from 'node:crypto';
 import { db, transaction } from './store.mjs';
 
-function check(ok, status, message) { if (!ok) throw Object.assign(new Error(message), { status }); }
+function check(ok, status, message) {
+  if (!ok) throw Object.assign(new Error(message), { status });
+}
+
 const tenant = () => {
   const id = process.env.ARKHE_BILLING_TENANT_ID;
-  check(id && /^[a-zA-Z0-9_-]{1,100}$/.test(id), 503, 'Configure ARKHE_BILLING_TENANT_ID no servidor.');
+  check(
+    id && /^[a-zA-Z0-9_-]{1,100}$/.test(id),
+    503,
+    'Configure ARKHE_BILLING_TENANT_ID no servidor.',
+  );
   return id;
 };
+
 const PLAN_CATALOG = {
-  starter: { name: 'Starter', includedUnits: 10000, monthlyBaseMinor: 4900, unitPriceMinor: 25, currency: 'USD' },
-  pro: { name: 'Pro', includedUnits: 100000, monthlyBaseMinor: 29900, unitPriceMinor: 15, currency: 'USD' },
-  enterprise: { name: 'Enterprise Sovereign', includedUnits: 1000000, monthlyBaseMinor: 149900, unitPriceMinor: 8, currency: 'USD' },
+  starter: {
+    planTier: 'starter',
+    name: 'Starter',
+    monthlyBaseMinor: 4900,
+    unitPriceMinor: 25,
+    includedUnits: 10000,
+    currency: 'USD',
+  },
+  pro: {
+    planTier: 'pro',
+    name: 'Pro',
+    monthlyBaseMinor: 29900,
+    unitPriceMinor: 15,
+    includedUnits: 100000,
+    currency: 'USD',
+  },
+  enterprise: {
+    planTier: 'enterprise',
+    name: 'Enterprise Sovereign',
+    monthlyBaseMinor: 149900,
+    unitPriceMinor: 8,
+    includedUnits: 1000000,
+    currency: 'USD',
+  },
 };
+
+const SUMMARY_CACHE_TTL_MS = 60_000;
+const SUMMARY_CACHE_MAX = 128;
+const summaryCache = new Map();
+
+function cycleKeyFor(date = new Date()) {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+function parseCycleWindow(cycle) {
+  const key = cycle ? String(cycle).trim() : cycleKeyFor();
+  check(/^\d{4}-(0[1-9]|1[0-2])$/.test(key), 400, 'Formato de ciclo inválido; use AAAA-MM.');
+  const [y, m] = key.split('-').map(Number);
+  const startMs = Date.UTC(y, m - 1, 1, 0, 0, 0);
+  const endMs = Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1, 0, 0, 0);
+  return {
+    cycle: key,
+    periodStart: Math.floor(startMs / 1000),
+    periodEnd: Math.floor(endMs / 1000),
+    totalDays: Math.max(1, Math.round((endMs - startMs) / 86_400_000)),
+  };
+}
+
+function defaultMonthBounds(now = new Date()) {
+  const y = now.getUTCFullYear();
+  const m = now.getUTCMonth();
+  const fromSec = Math.floor(Date.UTC(y, m, 1) / 1000);
+  const toSec = Math.floor(Date.UTC(y, m + 1, 1) / 1000);
+  return { fromSec, toSec };
+}
+
+function parseDateBound(raw, isEnd) {
+  const trimmed = String(raw || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const [y, m, d] = trimmed.split('-').map(Number);
+    const ms = Date.UTC(y, m - 1, d);
+    const checkDate = new Date(ms);
+    check(
+      checkDate.getUTCFullYear() === y &&
+        checkDate.getUTCMonth() === m - 1 &&
+        checkDate.getUTCDate() === d,
+      400,
+      'Data inválida.',
+    );
+    return Math.floor(ms / 1000) + (isEnd ? 86400 : 0);
+  }
+  const ms = Date.parse(trimmed);
+  check(Number.isFinite(ms), 400, 'Timestamp inválido.');
+  return Math.floor(ms / 1000);
+}
 
 export function billingStore() {
   const sql = db();
@@ -24,20 +105,45 @@ export function billingStore() {
       id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL,
       due_date INTEGER, created INTEGER NOT NULL, valid_until INTEGER NOT NULL DEFAULT 0,
       amount_minor INTEGER NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'usd',
+      hosted_invoice_url TEXT, invoice_pdf_url TEXT,
       settled_at INTEGER, period_start INTEGER, period_end INTEGER);
+    CREATE TABLE IF NOT EXISTS billing_operations (
+      id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS billing_usage_events (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, operation_id TEXT NOT NULL,
-      batch_quantity INTEGER NOT NULL, recorded_at INTEGER NOT NULL);
+      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, units INTEGER NOT NULL DEFAULT 0,
+      recorded_at INTEGER NOT NULL, stripe_synced INTEGER NOT NULL DEFAULT 1,
+      cycle TEXT NOT NULL DEFAULT '', operation_id TEXT NOT NULL DEFAULT '',
+      batch_quantity INTEGER NOT NULL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS idx_billing_usage_events_tenant_cycle
+      ON billing_usage_events (tenant_id, cycle, recorded_at);
     CREATE INDEX IF NOT EXISTS idx_billing_usage_events_tenant_time
       ON billing_usage_events (tenant_id, recorded_at DESC);
-    CREATE TABLE IF NOT EXISTS billing_operations (
-      id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL);`);
-  const cols = new Set(sql.prepare('PRAGMA table_info(billing_invoices)').all().map(c => c.name));
-  if (!cols.has('amount_minor')) sql.exec("ALTER TABLE billing_invoices ADD COLUMN amount_minor INTEGER NOT NULL DEFAULT 0");
-  if (!cols.has('currency')) sql.exec("ALTER TABLE billing_invoices ADD COLUMN currency TEXT NOT NULL DEFAULT 'usd'");
-  if (!cols.has('settled_at')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN settled_at INTEGER');
-  if (!cols.has('period_start')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_start INTEGER');
-  if (!cols.has('period_end')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_end INTEGER');
+    CREATE TABLE IF NOT EXISTS billing_quota_alerts (
+      tenant_id TEXT NOT NULL, threshold_percent INTEGER NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1, channel TEXT NOT NULL DEFAULT 'email',
+      destination TEXT NOT NULL DEFAULT '', last_triggered_cycle TEXT, last_triggered_at INTEGER,
+      PRIMARY KEY (tenant_id, threshold_percent));
+    CREATE TABLE IF NOT EXISTS billing_quota_alert_deliveries (
+      idempotency_key TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, cycle TEXT NOT NULL,
+      threshold_percent INTEGER NOT NULL, channel TEXT NOT NULL, destination TEXT NOT NULL,
+      triggered_at INTEGER NOT NULL, UNIQUE (tenant_id, cycle, threshold_percent));`);
+
+  const invCols = new Set(sql.prepare('PRAGMA table_info(billing_invoices)').all().map(c => c.name));
+  if (!invCols.has('amount_minor')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN amount_minor INTEGER NOT NULL DEFAULT 0');
+  if (!invCols.has('currency')) sql.exec("ALTER TABLE billing_invoices ADD COLUMN currency TEXT NOT NULL DEFAULT 'usd'");
+  if (!invCols.has('hosted_invoice_url')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN hosted_invoice_url TEXT');
+  if (!invCols.has('invoice_pdf_url')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN invoice_pdf_url TEXT');
+  if (!invCols.has('settled_at')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN settled_at INTEGER');
+  if (!invCols.has('period_start')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_start INTEGER');
+  if (!invCols.has('period_end')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_end INTEGER');
+
+  const usageCols = new Set(sql.prepare('PRAGMA table_info(billing_usage_events)').all().map(c => c.name));
+  if (!usageCols.has('units')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN units INTEGER NOT NULL DEFAULT 0');
+  if (!usageCols.has('stripe_synced')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN stripe_synced INTEGER NOT NULL DEFAULT 1');
+  if (!usageCols.has('cycle')) sql.exec("ALTER TABLE billing_usage_events ADD COLUMN cycle TEXT NOT NULL DEFAULT ''");
+  if (!usageCols.has('operation_id')) sql.exec("ALTER TABLE billing_usage_events ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''");
+  if (!usageCols.has('batch_quantity')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN batch_quantity INTEGER NOT NULL DEFAULT 0');
+
   return sql;
 }
 
@@ -168,20 +274,51 @@ export async function billingPlans() {
   };
 }
 
+function localBillingState() {
+  const sql = billingStore();
+  const id = tenant();
+  const row = sql.prepare('SELECT * FROM tenant_billing WHERE tenant_id=?').get(id);
+  const now = Math.floor(Date.now() / 1000);
+  const debt = sql
+    .prepare(
+      "SELECT id FROM billing_invoices WHERE tenant_id=? AND (status='uncollectible' OR (status='open' AND (due_date IS NULL OR due_date<=?))) LIMIT 1",
+    )
+    .get(id, now);
+  const entitled =
+    row &&
+    (row.subscription_status === 'active' ||
+      row.subscription_status === 'trialing' ||
+      row.enterprise_until > now);
+  return {
+    mode: 'local',
+    enforced: isBillingEnforced(),
+    tenantId: id,
+    customerId: row?.customer_id ?? null,
+    subscriptionId: row?.subscription_id ?? null,
+    plan: row?.plan_tier ?? null,
+    status: debt ? 'past_due' : entitled ? (row.subscription_status === 'trialing' ? 'trialing' : 'active') : row?.subscription_status ?? 'unconfigured',
+    anchoringAllowed: Boolean(entitled && !debt),
+    updatedAt: null,
+  };
+}
+
 export async function billingState() {
   const enforced = isBillingEnforced();
-  if (!rawGatewayUrl() && !enforced) {
-    return {
-      mode: 'offline-bypass',
-      enforced: false,
-      tenantId: null,
-      customerId: null,
-      subscriptionId: null,
-      plan: null,
-      status: 'offline_bypass',
-      anchoringAllowed: true,
-      updatedAt: null,
-    };
+  if (!rawGatewayUrl()) {
+    if (!enforced) {
+      return {
+        mode: 'offline-bypass',
+        enforced: false,
+        tenantId: process.env.ARKHE_BILLING_TENANT_ID || null,
+        customerId: null,
+        subscriptionId: null,
+        plan: null,
+        status: 'offline_bypass',
+        anchoringAllowed: true,
+        updatedAt: null,
+      };
+    }
+    return localBillingState();
   }
 
   const { status, ok, data } = await gatewayFetch('/v1/billing/account', {
@@ -202,20 +339,9 @@ export async function billingState() {
       updatedAt: null,
     };
   }
-  if (action === 'usage') {
-    requireBillingAccess();
-    check(Number.isSafeInteger(input.batchQuantity) && input.batchQuantity > 0 && input.batchQuantity <= 1000000, 400, 'Quantidade de lotes inválida.');
-    check(process.env.STRIPE_METER_EVENT_NAME, 503, 'Configure STRIPE_METER_EVENT_NAME.');
-    return operation('usage', input, async key => {
-      const identifier = createHash('sha256').update(key).digest('hex');
-      await stripeRequest('billing/meter_events', { event_name: process.env.STRIPE_METER_EVENT_NAME,
-        'payload[stripe_customer_id]': row.customer_id, 'payload[value]': input.batchQuantity, identifier }, key);
-      const recordedAt = Math.floor(Date.now() / 1000);
-      billingStore()
-        .prepare('INSERT OR IGNORE INTO billing_usage_events(id,tenant_id,operation_id,batch_quantity,recorded_at) VALUES(?,?,?,?,?)')
-        .run(identifier, tenant(), input.operationId, input.batchQuantity, recordedAt);
-      return { identifier, batchQuantity: input.batchQuantity };
-    });
+
+  if (!ok || !data) {
+    mapGatewayError(status, data, 'Não foi possível consultar a conta de faturamento.');
   }
 
   const accountStatus = typeof data.status === 'string' ? data.status : 'unconfigured';
@@ -247,56 +373,58 @@ export async function requireBillingAccess() {
   );
 }
 
-// Reconcile current Stripe state rather than trusting an old delivery snapshot.
-// A single installation uses one Node process and a durable SQLite event ledger.
-let queue = Promise.resolve();
-export function processStripeEvent(event, api = stripeRequest) {
-  const work = queue.then(async () => {
-    const sql = billingStore();
-    if (sql.prepare('SELECT id FROM billing_events WHERE id=?').get(event.id)) return { received: true, duplicate: true };
-    const object = event.data.object;
-    const supported = ['invoice.paid', 'invoice.payment_failed', 'invoice.updated', 'invoice.voided', 'invoice.marked_uncollectible',
-      'customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted', 'checkout.session.completed'];
-    if (!supported.includes(event.type)) return { received: true, ignored: true };
-    const row = sql.prepare('SELECT * FROM tenant_billing WHERE customer_id=?').get(objectId(object.customer) || '');
-    check(row, 503, 'Cliente Stripe ainda não vinculado; reenvie o evento após o cadastro.');
-    const subscriptions = await api(`subscriptions?customer=${encodeURIComponent(row.customer_id)}&status=all&limit=100`);
-    check(!subscriptions.has_more, 503, 'Reconciliação exige paginação de assinaturas.');
-    const active = subscriptions.data.find(s => s.status === 'active' || s.status === 'trialing') ?? subscriptions.data[0];
-    let invoice;
-    if (event.type.startsWith('invoice.')) invoice = await api(`invoices/${object.id}`);
-    transaction(() => {
-      if (invoice) {
-        check(objectId(invoice.customer) === row.customer_id, 400, 'Cliente da fatura divergente.');
-        const until = Number(invoice.metadata?.coverage_until || 0);
-        const amountMinor = Number.isSafeInteger(invoice.amount_paid) && invoice.status === 'paid'
-          ? invoice.amount_paid
-          : Number.isSafeInteger(invoice.amount_due)
-            ? invoice.amount_due
-            : Number.isSafeInteger(invoice.total)
-              ? invoice.total
-              : 0;
-        const currency = typeof invoice.currency === 'string' && invoice.currency.length === 3 ? invoice.currency.toLowerCase() : 'usd';
-        const settledAt = Number.isSafeInteger(invoice.status_transitions?.paid_at)
-          ? invoice.status_transitions.paid_at
-          : invoice.status === 'paid'
-            ? invoice.created
-            : null;
-        const periodStart = Number.isSafeInteger(invoice.period_start) ? invoice.period_start : null;
-        const periodEnd = Number.isSafeInteger(invoice.period_end) ? invoice.period_end : null;
-        sql.prepare(`INSERT INTO billing_invoices (id,tenant_id,status,due_date,created,valid_until,amount_minor,currency,settled_at,period_start,period_end)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?)
-          ON CONFLICT(id) DO UPDATE SET status=excluded.status,due_date=excluded.due_date,valid_until=excluded.valid_until,
-          amount_minor=excluded.amount_minor,currency=excluded.currency,settled_at=COALESCE(excluded.settled_at,billing_invoices.settled_at),
-          period_start=COALESCE(excluded.period_start,billing_invoices.period_start),period_end=COALESCE(excluded.period_end,billing_invoices.period_end)`)
-          .run(invoice.id, row.tenant_id, invoice.status || 'draft', invoice.due_date ?? null, invoice.created,
-            invoice.metadata?.tenant_id === row.tenant_id && invoice.metadata?.plan_tier === 'enterprise' && Number.isSafeInteger(until) ? until : 0,
-            amountMinor, currency, settledAt, periodStart, periodEnd);
-      }
-      const until = sql.prepare("SELECT MAX(valid_until) AS value FROM billing_invoices WHERE tenant_id=? AND status='paid'").get(row.tenant_id).value || 0;
-      sql.prepare('UPDATE tenant_billing SET subscription_id=?,subscription_status=?,plan_tier=?,enterprise_until=? WHERE tenant_id=?')
-        .run(active?.id ?? null, active?.status ?? 'canceled', until > Date.now() / 1000 ? 'enterprise' : active?.metadata?.plan_tier ?? null, until, row.tenant_id);
-      sql.prepare('INSERT INTO billing_events VALUES(?,?)').run(event.id, Date.now());
+function stripeMode() {
+  return (process.env.ARKHE_STRIPE_MODE || 'test').trim().toLowerCase() === 'live' ? 'live' : 'test';
+}
+
+export async function stripeRequest(path, params, key) {
+  const secret = process.env.STRIPE_SECRET_KEY;
+  const live = stripeMode() === 'live';
+  check(
+    secret && (live ? /^sk_live_/.test(secret) : /^sk_test_/.test(secret)),
+    503,
+    live
+      ? 'Configure STRIPE_SECRET_KEY de produção (sk_live_) na memória do processo.'
+      : 'Configure STRIPE_SECRET_KEY de teste (sk_test_) na memória do processo.',
+  );
+  const response = await fetch(`https://api.stripe.com/v1/${path}`, {
+    method: params ? 'POST' : 'GET',
+    signal: AbortSignal.timeout(20000),
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      'Stripe-Version': '2025-06-30.basil',
+      ...(key ? { 'Idempotency-Key': key } : {}),
+    },
+    ...(params
+      ? { body: new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])) }
+      : {}),
+  });
+  check(response.ok, 502, 'Stripe recusou a operação. Verifique a configuração no Dashboard.');
+  return response.json();
+}
+
+export async function billingAction(action, input = {}, user, baseUrl) {
+  check(user?.role === 'owner', 403, 'Faturamento exige o responsável pela governança.');
+  const originUrl = String(baseUrl || '').replace(/\/+$/, '');
+
+  if (action === 'checkout') {
+    check(/^https?:\/\/[^\s/]+$/.test(originUrl), 400, 'URL de retorno inválida.');
+    const planTier = typeof input.plan === 'string' ? input.plan.trim().toLowerCase() : '';
+    check(['starter', 'pro', 'enterprise'].includes(planTier), 400, 'Plano inválido.');
+    const body = {
+      plan_tier: planTier,
+      success_url: `${originUrl}/faturamento?billing=success`,
+      cancel_url: `${originUrl}/faturamento?billing=canceled`,
+    };
+    if (typeof input.currency === 'string' && input.currency.trim()) {
+      const currency = input.currency.trim().toUpperCase();
+      check(['USD', 'BRL'].includes(currency), 400, 'Moeda inválida.');
+      body.currency = currency;
+    }
+    const { status, ok, data } = await gatewayFetch('/v1/billing/checkout-sessions', {
+      method: 'POST',
+      requireAuth: true,
+      body,
     });
     if (!ok || !data?.url) {
       mapGatewayError(status, data, 'Não foi possível criar a sessão de Checkout.');
@@ -347,6 +475,162 @@ export function processStripeEvent(event, api = stripeRequest) {
   check(false, 404, 'Operação de faturamento não encontrada.');
 }
 
+const objectId = value => (typeof value === 'string' ? value : value?.id);
+
+export function verifyStripeEvent(raw, signature, now = Date.now()) {
+  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+  check(secret, 503, 'Configure STRIPE_WEBHOOK_SECRET.');
+  const parts = (signature || '').split(',').map(part => part.split('='));
+  const stamp = parts.find(([name]) => name === 't')?.[1];
+  check(
+    /^\d+$/.test(stamp || '') && Math.abs(now / 1000 - Number(stamp)) <= 300,
+    400,
+    'Assinatura Stripe inválida ou expirada.',
+  );
+  const expected = createHmac('sha256', secret).update(`${stamp}.`).update(raw).digest();
+  check(
+    parts.some(
+      ([name, value]) =>
+        name === 'v1' &&
+        /^[a-f0-9]{64}$/.test(value || '') &&
+        timingSafeEqual(expected, Buffer.from(value, 'hex')),
+    ),
+    400,
+    'Assinatura Stripe inválida.',
+  );
+  let event;
+  try {
+    event = JSON.parse(raw.toString('utf8'));
+  } catch {
+    check(false, 400, 'Evento inválido.');
+  }
+  const expectLive = stripeMode() === 'live';
+  check(
+    event && /^evt_/.test(event.id) && event.data?.object && event.livemode === expectLive,
+    400,
+    expectLive ? 'Evento de produção inválido.' : 'Evento de teste inválido.',
+  );
+  return event;
+}
+
+let queue = Promise.resolve();
+export function processStripeEvent(event, api = stripeRequest) {
+  const work = queue.then(async () => {
+    const sql = billingStore();
+    if (sql.prepare('SELECT id FROM billing_events WHERE id=?').get(event.id)) {
+      return { received: true, duplicate: true };
+    }
+    const object = event.data.object;
+    const supported = [
+      'invoice.paid',
+      'invoice.payment_failed',
+      'invoice.updated',
+      'invoice.voided',
+      'invoice.marked_uncollectible',
+      'customer.subscription.created',
+      'customer.subscription.updated',
+      'customer.subscription.deleted',
+      'checkout.session.completed',
+    ];
+    if (!supported.includes(event.type)) return { received: true, ignored: true };
+    const row = sql
+      .prepare('SELECT * FROM tenant_billing WHERE customer_id=?')
+      .get(objectId(object.customer) || '');
+    check(row, 503, 'Cliente Stripe ainda não vinculado; reenvie o evento após o cadastro.');
+    const subscriptions = await api(
+      `subscriptions?customer=${encodeURIComponent(row.customer_id)}&status=all&limit=100`,
+    );
+    check(!subscriptions.has_more, 503, 'Reconciliação exige paginação de assinaturas.');
+    const active =
+      subscriptions.data.find(s => s.status === 'active' || s.status === 'trialing') ??
+      subscriptions.data[0];
+    let invoice;
+    if (event.type.startsWith('invoice.')) invoice = await api(`invoices/${object.id}`);
+    transaction(() => {
+      if (invoice) {
+        check(objectId(invoice.customer) === row.customer_id, 400, 'Cliente da fatura divergente.');
+        const until = Number(invoice.metadata?.coverage_until || 0);
+        const amountMinor =
+          Number.isSafeInteger(invoice.amount_paid) && invoice.status === 'paid'
+            ? invoice.amount_paid
+            : Number.isSafeInteger(invoice.amount_due)
+              ? invoice.amount_due
+              : Number.isSafeInteger(invoice.total)
+                ? invoice.total
+                : 0;
+        const currency =
+          typeof invoice.currency === 'string' && invoice.currency.length === 3
+            ? invoice.currency.toLowerCase()
+            : 'usd';
+        const settledAt = Number.isSafeInteger(invoice.status_transitions?.paid_at)
+          ? invoice.status_transitions.paid_at
+          : invoice.status === 'paid'
+            ? invoice.created
+            : null;
+        const periodStart = Number.isSafeInteger(invoice.period_start) ? invoice.period_start : null;
+        const periodEnd = Number.isSafeInteger(invoice.period_end) ? invoice.period_end : null;
+        sql
+          .prepare(
+            `INSERT INTO billing_invoices (
+               id, tenant_id, status, due_date, created, valid_until,
+               amount_minor, currency, hosted_invoice_url, invoice_pdf_url,
+               settled_at, period_start, period_end
+             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET
+               status=excluded.status,
+               due_date=excluded.due_date,
+               valid_until=excluded.valid_until,
+               amount_minor=CASE WHEN excluded.amount_minor > 0 THEN excluded.amount_minor ELSE billing_invoices.amount_minor END,
+               currency=excluded.currency,
+               hosted_invoice_url=COALESCE(excluded.hosted_invoice_url, billing_invoices.hosted_invoice_url),
+               invoice_pdf_url=COALESCE(excluded.invoice_pdf_url, billing_invoices.invoice_pdf_url),
+               settled_at=COALESCE(excluded.settled_at, billing_invoices.settled_at),
+               period_start=COALESCE(excluded.period_start, billing_invoices.period_start),
+               period_end=COALESCE(excluded.period_end, billing_invoices.period_end)`,
+          )
+          .run(
+            invoice.id,
+            row.tenant_id,
+            invoice.status || 'draft',
+            invoice.due_date ?? null,
+            invoice.created,
+            invoice.metadata?.tenant_id === row.tenant_id &&
+              invoice.metadata?.plan_tier === 'enterprise' &&
+              Number.isSafeInteger(until)
+              ? until
+              : 0,
+            amountMinor,
+            currency,
+            invoice.hosted_invoice_url ?? null,
+            invoice.invoice_pdf ?? null,
+            settledAt,
+            periodStart,
+            periodEnd,
+          );
+      }
+      const until =
+        sql
+          .prepare("SELECT MAX(valid_until) AS value FROM billing_invoices WHERE tenant_id=? AND status='paid'")
+          .get(row.tenant_id).value || 0;
+      sql
+        .prepare(
+          'UPDATE tenant_billing SET subscription_id=?,subscription_status=?,plan_tier=?,enterprise_until=? WHERE tenant_id=?',
+        )
+        .run(
+          active?.id ?? null,
+          active?.status ?? 'canceled',
+          until > Date.now() / 1000 ? 'enterprise' : active?.metadata?.plan_tier ?? null,
+          until,
+          row.tenant_id,
+        );
+      sql.prepare('INSERT INTO billing_events VALUES(?,?)').run(event.id, Date.now());
+    });
+    return { received: true };
+  });
+  queue = work.catch(() => {});
+  return work;
+}
+
 export async function stripeWebhook() {
   check(
     false,
@@ -355,33 +639,24 @@ export async function stripeWebhook() {
   );
 }
 
-function defaultMonthBounds(now = new Date()) {
-  const y = now.getUTCFullYear(), m = now.getUTCMonth();
-  const fromSec = Math.floor(Date.UTC(y, m, 1) / 1000);
-  const toSec = Math.floor(Date.UTC(y, m + 1, 1) / 1000);
-  return { fromSec, toSec };
-}
-
-function parseDateBound(raw, isEnd) {
-  const trimmed = String(raw || '').trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    const [y, m, d] = trimmed.split('-').map(Number);
-    const ms = Date.UTC(y, m - 1, d);
-    const checkDate = new Date(ms);
-    check(checkDate.getUTCFullYear() === y && checkDate.getUTCMonth() === m - 1 && checkDate.getUTCDate() === d, 400, 'Data inválida.');
-    return Math.floor(ms / 1000) + (isEnd ? 86400 : 0);
-  }
-  const ms = Date.parse(trimmed);
-  check(Number.isFinite(ms), 400, 'Timestamp inválido.');
-  return Math.floor(ms / 1000);
+function resolvePlan(planTier) {
+  return PLAN_CATALOG[planTier] || PLAN_CATALOG.starter;
 }
 
 function cloudBillingBaseUrl() {
   const raw = process.env.ARKHE_BILLING_API_URL?.trim();
   if (!raw) return null;
   let parsed;
-  try { parsed = new URL(raw); } catch { check(false, 503, 'ARKHE_BILLING_API_URL inválida.'); }
-  check(parsed.protocol === 'https:' || parsed.protocol === 'http:', 503, 'ARKHE_BILLING_API_URL deve usar HTTP ou HTTPS.');
+  try {
+    parsed = new URL(raw);
+  } catch {
+    check(false, 503, 'ARKHE_BILLING_API_URL inválida.');
+  }
+  check(
+    parsed.protocol === 'https:' || parsed.protocol === 'http:',
+    503,
+    'ARKHE_BILLING_API_URL deve usar HTTP ou HTTPS.',
+  );
   return raw.replace(/\/+$/, '');
 }
 
@@ -390,105 +665,360 @@ async function cloudBillingGet(path, searchParams, tenantId) {
   const qs = searchParams.toString();
   const url = `${base}${path}${qs ? `?${qs}` : ''}`;
   const headers = { Accept: 'application/json', 'X-Arkhe-Tenant': tenantId };
-  if (process.env.ARKHE_BILLING_API_TOKEN) headers.Authorization = `Bearer ${process.env.ARKHE_BILLING_API_TOKEN}`;
-  const response = await fetch(url, { method: 'GET', headers, signal: AbortSignal.timeout(15000) });
+  if (process.env.ARKHE_BILLING_API_TOKEN) {
+    headers.Authorization = `Bearer ${process.env.ARKHE_BILLING_API_TOKEN}`;
+  }
+  const response = await fetch(url, {
+    method: 'GET',
+    headers,
+    signal: AbortSignal.timeout(15000),
+  });
   let payload;
-  try { payload = await response.json(); } catch { payload = null; }
-  check(response.ok && payload, response.status >= 400 && response.status < 500 ? response.status : 502, payload?.error || 'Falha ao consultar API cloud de faturamento.');
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  check(
+    response.ok && payload,
+    response.status >= 400 && response.status < 500 ? response.status : 502,
+    payload?.error || 'Falha ao consultar API cloud de faturamento.',
+  );
   return payload;
 }
 
-export async function billingUsage(params = {}) {
-  const sp = params instanceof URLSearchParams ? params : new URLSearchParams(params);
+export function evaluateQuotaAlerts(sql, tenantId, cycle = cycleKeyFor()) {
+  const account = sql.prepare('SELECT plan_tier FROM tenant_billing WHERE tenant_id=?').get(tenantId);
+  const plan = resolvePlan(account?.plan_tier);
+  const totalRow = sql
+    .prepare(
+      `SELECT COALESCE(SUM(CASE WHEN units > 0 THEN units ELSE batch_quantity END), 0) AS total
+       FROM billing_usage_events
+       WHERE tenant_id=? AND (cycle=? OR (cycle='' AND strftime('%Y-%m', datetime(recorded_at, 'unixepoch'))=?))`,
+    )
+    .get(tenantId, cycle, cycle);
+  const currentUnits = Number(totalRow?.total || 0);
+  const usagePercent =
+    plan.includedUnits > 0 ? Math.floor((currentUnits * 100) / plan.includedUnits) : 0;
+  const rules = sql
+    .prepare('SELECT * FROM billing_quota_alerts WHERE tenant_id=? AND enabled=1 ORDER BY threshold_percent ASC')
+    .all(tenantId);
+  const triggered = [];
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const rule of rules) {
+    if (usagePercent < rule.threshold_percent) continue;
+    const key = `quota:${tenantId}:${cycle}:${rule.threshold_percent}`;
+    const res = sql
+      .prepare(
+        `INSERT OR IGNORE INTO billing_quota_alert_deliveries(
+           idempotency_key, tenant_id, cycle, threshold_percent, channel, destination, triggered_at
+         ) VALUES(?,?,?,?,?,?,?)`,
+      )
+      .run(key, tenantId, cycle, rule.threshold_percent, rule.channel, rule.destination, nowSec);
+    if (res.changes > 0) {
+      sql
+        .prepare(
+          'UPDATE billing_quota_alerts SET last_triggered_cycle=?, last_triggered_at=? WHERE tenant_id=? AND threshold_percent=?',
+        )
+        .run(cycle, nowSec, tenantId, rule.threshold_percent);
+      triggered.push({
+        idempotencyKey: key,
+        thresholdPercent: rule.threshold_percent,
+        channel: rule.channel,
+        destination: rule.destination,
+        triggeredAt: nowSec,
+      });
+    }
+  }
+  return triggered;
+}
+
+function normalizeParams(params) {
+  if (params instanceof URLSearchParams) return params;
+  const sp = new URLSearchParams();
+  if (params && typeof params === 'object') {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null) sp.set(k, String(v));
+    }
+  }
+  return sp;
+}
+
+export async function billingUsage(params = {}, api = stripeRequest) {
+  const sp = normalizeParams(params);
   const granularity = sp.get('granularity') || 'day';
-  check(granularity === 'day' || granularity === 'month', 400, "Parâmetro granularity deve ser 'day' ou 'month'.");
+  check(
+    granularity === 'day' || granularity === 'month',
+    400,
+    "Parâmetro granularity deve ser 'day' ou 'month'.",
+  );
+  const cycleParam = sp.get('cycle');
   const fromParam = sp.get('from');
   const toParam = sp.get('to');
-  const defaults = defaultMonthBounds();
-  const fromSec = fromParam ? parseDateBound(fromParam, false) : defaults.fromSec;
-  const toSec = toParam ? parseDateBound(toParam, true) : defaults.toSec;
-  check(fromSec < toSec, 400, 'Parâmetro from deve ser anterior a to.');
+  const refresh = sp.get('refresh') === 'true';
+
+  let window;
+  if (fromParam || toParam) {
+    const defaults = defaultMonthBounds();
+    const fromSec = fromParam ? parseDateBound(fromParam, false) : defaults.fromSec;
+    const toSec = toParam ? parseDateBound(toParam, true) : defaults.toSec;
+    check(fromSec < toSec, 400, 'Parâmetro from deve ser anterior a to.');
+    window = {
+      cycle: cycleKeyFor(new Date(fromSec * 1000)),
+      periodStart: fromSec,
+      periodEnd: toSec,
+      totalDays: Math.max(1, Math.round((toSec - fromSec) / 86400)),
+    };
+  } else {
+    window = parseCycleWindow(cycleParam);
+  }
 
   const id = tenant();
   if (cloudBillingBaseUrl()) {
     const query = new URLSearchParams({ granularity });
+    if (cycleParam) query.set('cycle', cycleParam);
     if (fromParam) query.set('from', fromParam);
     if (toParam) query.set('to', toParam);
+    if (refresh) query.set('refresh', 'true');
     const data = await cloudBillingGet('/v1/billing/usage', query, id);
-    const localState = (() => { try { return billingState(); } catch { return null; } })();
+    const localUnits = Number(data.local_units ?? data.total_units ?? 0);
+    const totalUnits = Number(data.total_units ?? localUnits);
+    const includedUnits = Number(data.included_units ?? 0);
+    const usagePercent = Number(data.usage_percent ?? data.quota_utilization_pct ?? 0);
+    const quotaUtilizationPct = Number(data.quota_utilization_pct ?? usagePercent);
+    const buckets = Array.isArray(data.buckets)
+      ? data.buckets.map(b => ({ bucket: String(b.bucket), units: Number(b.units || 0) }))
+      : [];
+    const series = Array.isArray(data.series)
+      ? data.series.map(pt => ({
+          date: String(pt.date),
+          localUnits: Number(pt.local_units ?? 0),
+          stripeUnits: pt.stripe_units === null || pt.stripe_units === undefined ? null : Number(pt.stripe_units),
+        }))
+      : buckets.map(b => ({ date: b.bucket, localUnits: b.units, stripeUnits: null }));
     return {
       schema: data.schema || 'arkhe-billing-usage/v1',
       source: 'cloud',
       tenantId: data.tenant_id || id,
-      plan: data.plan_tier ?? localState?.plan ?? null,
+      cycle: data.cycle || window.cycle,
+      periodStart: window.periodStart,
+      periodEnd: window.periodEnd,
+      plan: data.plan_tier ?? null,
       planName: data.plan_name ?? (data.plan_tier ? PLAN_CATALOG[data.plan_tier]?.name ?? data.plan_tier : null),
-      status: data.status || localState?.status || 'unconfigured',
-      anchoringAllowed: localState ? localState.anchoringAllowed : data.status === 'active',
-      customerId: localState?.customerId ?? null,
+      status: data.status || 'unconfigured',
+      anchoringAllowed: data.status === 'active' || data.status === 'trialing',
+      customerId: null,
       granularity: data.granularity || granularity,
-      from: data.from,
-      to: data.to,
+      from: data.from || new Date(window.periodStart * 1000).toISOString(),
+      to: data.to || new Date(window.periodEnd * 1000).toISOString(),
       currency: data.currency || 'USD',
-      totalUnits: Number(data.total_units || 0),
-      includedUnits: Number(data.included_units || 0),
-      overageUnits: Number(data.overage_units || 0),
-      quotaUtilizationPct: Number(data.quota_utilization_pct || 0),
-      monthlyBaseMinor: Number(data.monthly_base_minor || 0),
-      unitPriceMinor: Number(data.unit_price_minor || 0),
-      overageCostMinor: Number(data.overage_cost_minor || 0),
-      estimatedCostMinor: Number(data.estimated_cost_minor || 0),
-      buckets: Array.isArray(data.buckets) ? data.buckets.map(b => ({ bucket: String(b.bucket), units: Number(b.units || 0) })) : [],
+      totalUnits,
+      localUnits,
+      stripeUnits: data.stripe_units === null || data.stripe_units === undefined ? null : Number(data.stripe_units),
+      divergenceUnits: Number(data.divergence_units ?? 0),
+      includedUnits,
+      overageUnits: Number(data.overage_units ?? Math.max(0, totalUnits - includedUnits)),
+      usagePercent,
+      quotaUtilizationPct,
+      monthlyBaseMinor: Number(data.monthly_base_minor ?? 0),
+      unitPriceMinor: Number(data.unit_price_minor ?? 0),
+      overageCostMinor: Number(data.overage_cost_minor ?? 0),
+      estimatedCostMinor: Number(data.estimated_cost_minor ?? 0),
+      burnRatePerDay: Number(data.burn_rate_per_day ?? 0),
+      projectedUnits: Number(data.projected_cycle_units ?? totalUnits),
+      projectedCostMinor: Number(data.projected_cycle_cost_minor ?? data.estimated_cost_minor ?? 0),
+      reconciliationStatus: data.reconciliation_status || 'reconciled',
+      stale: Boolean(data.stale),
+      lastReconciledAt: data.last_reconciled_at ?? null,
+      syncLagSeconds: data.sync_lag_seconds ?? null,
+      reconciliationError: data.reconciliation_error ?? null,
+      series,
+      buckets,
     };
   }
 
   const sql = billingStore();
-  const state = billingState();
-  const fmt = granularity === 'month' ? '%Y-%m' : '%Y-%m-%d';
-  const rows = sql.prepare(
-    `SELECT strftime(?, datetime(recorded_at, 'unixepoch')) AS bucket, COALESCE(SUM(batch_quantity), 0) AS units
-     FROM billing_usage_events
-     WHERE tenant_id=? AND recorded_at>=? AND recorded_at<?
-     GROUP BY bucket
-     ORDER BY bucket ASC`
-  ).all(fmt, id, fromSec, toSec);
-  const buckets = rows.map(r => ({ bucket: r.bucket, units: Number(r.units || 0) }));
-  const totalUnits = buckets.reduce((acc, row) => acc + row.units, 0);
-  const plan = state.plan ? PLAN_CATALOG[state.plan] ?? null : null;
-  const includedUnits = plan ? plan.includedUnits : 0;
-  const overageUnits = Math.max(0, totalUnits - includedUnits);
-  const quotaUtilizationPct = includedUnits > 0 ? Math.round((totalUnits / includedUnits) * 10000) / 100 : 0;
-  const monthlyBaseMinor = plan ? plan.monthlyBaseMinor : 0;
-  const unitPriceMinor = plan ? plan.unitPriceMinor : 25;
-  const overageCostMinor = overageUnits * unitPriceMinor;
-  const estimatedCostMinor = plan ? monthlyBaseMinor + overageCostMinor : totalUnits * unitPriceMinor;
+  const state = localBillingState();
+  const plan = resolvePlan(state.plan);
+  const events = sql
+    .prepare(
+      `SELECT CASE WHEN units > 0 THEN units ELSE batch_quantity END AS units,
+              recorded_at, stripe_synced
+       FROM billing_usage_events
+       WHERE tenant_id=? AND recorded_at>=? AND recorded_at<?
+       ORDER BY recorded_at ASC`,
+    )
+    .all(id, window.periodStart, window.periodEnd);
+
+  const dailyLocal = new Map();
+  const bucketMap = new Map();
+  let localUnits = 0;
+  let syncedLocalUnits = 0;
+  for (const ev of events) {
+    const units = Number(ev.units || 0);
+    localUnits += units;
+    if (ev.stripe_synced) syncedLocalUnits += units;
+    const iso = new Date(Number(ev.recorded_at) * 1000).toISOString();
+    const day = iso.slice(0, 10);
+    dailyLocal.set(day, (dailyLocal.get(day) || 0) + units);
+    const bucketKey = granularity === 'month' ? iso.slice(0, 7) : day;
+    bucketMap.set(bucketKey, (bucketMap.get(bucketKey) || 0) + units);
+  }
+  const buckets = Array.from(bucketMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([bucket, units]) => ({ bucket, units }));
+
+  let stripeUnits = null;
+  const dailyStripe = new Map();
+  let stale = false;
+  let lastReconciledAt = null;
+  let reconciliationError = null;
+  let reconciliationStatus =
+    events.length > 0 && syncedLocalUnits === localUnits ? 'reconciled' : 'local_only';
+
+  const meterId = process.env.STRIPE_METER_ID;
+  const canQueryStripe = Boolean(
+    state.customerId && meterId && (api !== stripeRequest || process.env.STRIPE_SECRET_KEY),
+  );
+  if (canQueryStripe) {
+    const cacheKey = `${id}:${meterId}:${window.cycle}`;
+    const cached = summaryCache.get(cacheKey);
+    const nowMs = Date.now();
+    if (!refresh && cached && nowMs - cached.cachedAt < SUMMARY_CACHE_TTL_MS) {
+      stripeUnits = cached.totalUnits;
+      lastReconciledAt = cached.fetchedAt;
+      reconciliationStatus = 'reconciled';
+      for (const [day, val] of cached.daily) dailyStripe.set(day, val);
+    } else {
+      try {
+        const qs = new URLSearchParams({
+          customer: state.customerId,
+          start_time: String(window.periodStart),
+          end_time: String(window.periodEnd),
+          value_grouping_window: 'day',
+        });
+        const resp = await api(
+          `billing/meters/${encodeURIComponent(meterId)}/event_summaries?${qs.toString()}`,
+        );
+        const data = Array.isArray(resp?.data) ? resp.data : [];
+        let total = 0;
+        const daily = new Map();
+        for (const item of data) {
+          const val = Math.max(0, Math.round(Number(item.aggregated_value || 0)));
+          total += val;
+          const day = new Date(Number(item.start_time || window.periodStart) * 1000)
+            .toISOString()
+            .slice(0, 10);
+          daily.set(day, (daily.get(day) || 0) + val);
+        }
+        const fetchedAt = Math.floor(nowMs / 1000);
+        if (summaryCache.size >= SUMMARY_CACHE_MAX && !summaryCache.has(cacheKey)) {
+          const firstKey = summaryCache.keys().next().value;
+          if (firstKey) summaryCache.delete(firstKey);
+        }
+        summaryCache.set(cacheKey, { totalUnits: total, daily, fetchedAt, cachedAt: nowMs });
+        stripeUnits = total;
+        lastReconciledAt = fetchedAt;
+        reconciliationStatus = 'reconciled';
+        for (const [day, val] of daily) dailyStripe.set(day, val);
+      } catch (err) {
+        stale = true;
+        reconciliationStatus = 'stale';
+        reconciliationError =
+          err?.message || 'Falha temporária na reconciliação com o Stripe.';
+        if (cached) {
+          stripeUnits = cached.totalUnits;
+          lastReconciledAt = cached.fetchedAt;
+          for (const [day, val] of cached.daily) dailyStripe.set(day, val);
+        }
+      }
+    }
+  } else if (events.length > 0) {
+    stripeUnits = syncedLocalUnits;
+    lastReconciledAt = Math.floor(Date.now() / 1000);
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const elapsedDays =
+    nowSec <= window.periodStart
+      ? 1
+      : nowSec >= window.periodEnd
+        ? window.totalDays
+        : Math.max(1, (nowSec - window.periodStart) / 86400);
+  const burnRatePerDay = Math.round(localUnits / elapsedDays);
+  const projectedUnits =
+    nowSec >= window.periodEnd
+      ? localUnits
+      : Math.round((localUnits / elapsedDays) * window.totalDays);
+  const overageUnits = Math.max(0, localUnits - plan.includedUnits);
+  const projectedOverageUnits = Math.max(0, projectedUnits - plan.includedUnits);
+  const overageCostMinor = overageUnits * plan.unitPriceMinor;
+  const estimatedCostMinor = plan.monthlyBaseMinor + overageCostMinor;
+  const projectedCostMinor = plan.monthlyBaseMinor + projectedOverageUnits * plan.unitPriceMinor;
+  const usagePercent =
+    plan.includedUnits > 0 ? Math.round((localUnits / plan.includedUnits) * 1000) / 10 : 0;
+  const quotaUtilizationPct =
+    plan.includedUnits > 0 ? Math.round((localUnits / plan.includedUnits) * 10000) / 100 : 0;
+  const divergenceUnits = stripeUnits === null ? 0 : localUnits - stripeUnits;
+  const syncLagSeconds = lastReconciledAt === null ? null : Math.max(0, nowSec - lastReconciledAt);
+
+  const allDays = Array.from(new Set([...dailyLocal.keys(), ...dailyStripe.keys()])).sort();
+  let cumLocal = 0;
+  let cumStripe = 0;
+  const hasStripeSeries = dailyStripe.size > 0;
+  const series = allDays.map(date => {
+    cumLocal += dailyLocal.get(date) || 0;
+    if (hasStripeSeries) cumStripe += dailyStripe.get(date) || 0;
+    return {
+      date,
+      localUnits: cumLocal,
+      stripeUnits: hasStripeSeries ? cumStripe : stripeUnits !== null ? cumLocal : null,
+    };
+  });
 
   return {
     schema: 'arkhe-billing-usage/v1',
     source: 'local',
     tenantId: id,
-    plan: state.plan,
-    planName: plan?.name ?? null,
+    cycle: window.cycle,
+    periodStart: window.periodStart,
+    periodEnd: window.periodEnd,
+    from: new Date(window.periodStart * 1000).toISOString(),
+    to: new Date(window.periodEnd * 1000).toISOString(),
+    granularity,
+    plan: state.plan || plan.planTier,
+    planName: plan.name,
     status: state.status,
     anchoringAllowed: state.anchoringAllowed,
     customerId: state.customerId,
-    granularity,
-    from: new Date(fromSec * 1000).toISOString(),
-    to: new Date(toSec * 1000).toISOString(),
-    currency: plan?.currency ?? 'USD',
-    totalUnits,
-    includedUnits,
+    currency: plan.currency,
+    includedUnits: plan.includedUnits,
+    totalUnits: localUnits,
+    localUnits,
     overageUnits,
+    stripeUnits,
+    divergenceUnits,
+    usagePercent,
     quotaUtilizationPct,
-    monthlyBaseMinor,
-    unitPriceMinor,
+    monthlyBaseMinor: plan.monthlyBaseMinor,
+    unitPriceMinor: plan.unitPriceMinor,
     overageCostMinor,
     estimatedCostMinor,
+    burnRatePerDay,
+    projectedUnits,
+    projectedCostMinor,
+    reconciliationStatus,
+    stale,
+    lastReconciledAt,
+    syncLagSeconds,
+    reconciliationError,
+    series,
     buckets,
   };
 }
 
 export async function billingInvoices(params = {}) {
-  const sp = params instanceof URLSearchParams ? params : new URLSearchParams(params);
+  const sp = normalizeParams(params);
   const rawLimit = sp.get('limit');
   let limit = 20;
   if (rawLimit !== null && rawLimit !== '') {
@@ -503,17 +1033,23 @@ export async function billingInvoices(params = {}) {
     const query = new URLSearchParams({ limit: String(limit) });
     if (cursor) query.set('cursor', cursor);
     const data = await cloudBillingGet('/v1/billing/invoices', query, id);
-    const invoices = Array.isArray(data.invoices) ? data.invoices.map(inv => ({
-      id: inv.stripe_invoice_id,
-      status: inv.status,
-      currency: String(inv.currency || 'USD').toUpperCase(),
-      totalMinor: Number(inv.total_minor || 0),
-      createdAt: inv.updated_at || inv.settled_at || null,
-      dueDate: null,
-      settledAt: inv.settled_at || null,
-      periodStart: null,
-      periodEnd: null,
-    })) : [];
+    const invoices = Array.isArray(data.invoices)
+      ? data.invoices.map(inv => ({
+          id: inv.stripe_invoice_id,
+          period: (inv.settled_at || inv.updated_at || '').slice(0, 7) || cycleKeyFor(),
+          status: inv.status,
+          currency: String(inv.currency || 'USD').toUpperCase(),
+          totalMinor: Number(inv.total_minor || 0),
+          created: inv.updated_at ? Math.floor(Date.parse(inv.updated_at) / 1000) : null,
+          createdAt: inv.updated_at || inv.settled_at || null,
+          dueDate: null,
+          settledAt: inv.settled_at || null,
+          periodStart: null,
+          periodEnd: null,
+          hostedInvoiceUrl: inv.hosted_invoice_url ?? null,
+          invoicePdfUrl: inv.invoice_pdf_url ?? null,
+        }))
+      : [];
     return {
       schema: data.schema || 'arkhe-billing-invoices/v1',
       source: 'cloud',
@@ -525,7 +1061,8 @@ export async function billingInvoices(params = {}) {
   }
 
   const sql = billingStore();
-  let cursorTs = null, cursorId = null;
+  let cursorTs = null;
+  let cursorId = null;
   if (cursor) {
     const sep = cursor.indexOf('|');
     check(sep > 0 && sep < cursor.length - 1, 400, 'Cursor de paginação inválido.');
@@ -535,22 +1072,29 @@ export async function billingInvoices(params = {}) {
     cursorTs = Number(rawTs);
   }
 
-  const rows = cursorTs !== null
-    ? sql.prepare(
-      `SELECT id, status, due_date, created, amount_minor, currency, settled_at, period_start, period_end
-       FROM billing_invoices
-       WHERE tenant_id=?
-         AND (COALESCE(settled_at, created) < ? OR (COALESCE(settled_at, created) = ? AND id < ?))
-       ORDER BY COALESCE(settled_at, created) DESC, id DESC
-       LIMIT ?`
-    ).all(id, cursorTs, cursorTs, cursorId, limit + 1)
-    : sql.prepare(
-      `SELECT id, status, due_date, created, amount_minor, currency, settled_at, period_start, period_end
-       FROM billing_invoices
-       WHERE tenant_id=?
-       ORDER BY COALESCE(settled_at, created) DESC, id DESC
-       LIMIT ?`
-    ).all(id, limit + 1);
+  const rows =
+    cursorTs !== null
+      ? sql
+          .prepare(
+            `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                    hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+             FROM billing_invoices
+             WHERE tenant_id=?
+               AND (COALESCE(settled_at, created) < ? OR (COALESCE(settled_at, created) = ? AND id < ?))
+             ORDER BY COALESCE(settled_at, created) DESC, id DESC
+             LIMIT ?`,
+          )
+          .all(id, cursorTs, cursorTs, cursorId, limit + 1)
+      : sql
+          .prepare(
+            `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                    hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+             FROM billing_invoices
+             WHERE tenant_id=?
+             ORDER BY COALESCE(settled_at, created) DESC, id DESC
+             LIMIT ?`,
+          )
+          .all(id, limit + 1);
 
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
@@ -563,16 +1107,155 @@ export async function billingInvoices(params = {}) {
     tenantId: id,
     invoices: page.map(row => ({
       id: row.id,
+      period: cycleKeyFor(new Date(Number(row.created) * 1000)),
       status: row.status,
       currency: String(row.currency || 'USD').toUpperCase(),
       totalMinor: Number(row.amount_minor || 0),
+      created: row.created,
       createdAt: row.created ? new Date(row.created * 1000).toISOString() : null,
       dueDate: row.due_date ? new Date(row.due_date * 1000).toISOString() : null,
+      validUntil: row.valid_until || 0,
       settledAt: row.settled_at ? new Date(row.settled_at * 1000).toISOString() : null,
       periodStart: row.period_start ? new Date(row.period_start * 1000).toISOString() : null,
       periodEnd: row.period_end ? new Date(row.period_end * 1000).toISOString() : null,
+      hostedInvoiceUrl: row.hosted_invoice_url ?? null,
+      invoicePdfUrl: row.invoice_pdf_url ?? null,
     })),
     nextCursor,
     hasMore,
   };
+}
+
+function validateAlertDestination(channel, destination) {
+  const dest = String(destination || '').trim();
+  if (channel === 'email') {
+    check(
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(dest) && dest.length <= 254,
+      400,
+      'Informe um e-mail válido para notificações de cota.',
+    );
+    return dest;
+  }
+  if (channel === 'webhook') {
+    let parsed;
+    try {
+      parsed = new URL(dest);
+    } catch {
+      check(false, 400, 'Informe uma URL HTTP(S) válida para webhook de cota.');
+    }
+    check(
+      ['http:', 'https:'].includes(parsed.protocol) && Boolean(parsed.hostname),
+      400,
+      'Webhook de cota deve usar HTTP ou HTTPS.',
+    );
+    return parsed.toString();
+  }
+  check(false, 400, 'Canal de alerta inválido; use email ou webhook.');
+}
+
+export function billingAlerts() {
+  const sql = billingStore();
+  const id = tenant();
+  const currentCycle = cycleKeyFor();
+  const rows = sql
+    .prepare(
+      'SELECT threshold_percent, enabled, channel, destination, last_triggered_cycle, last_triggered_at FROM billing_quota_alerts WHERE tenant_id=? ORDER BY threshold_percent ASC',
+    )
+    .all(id);
+  const thresholds =
+    rows.length > 0
+      ? rows.map(r => ({
+          thresholdPercent: r.threshold_percent,
+          enabled: Boolean(r.enabled),
+          channel: r.channel,
+          destination: r.destination,
+          triggered: r.last_triggered_cycle === currentCycle,
+          lastTriggeredCycle: r.last_triggered_cycle ?? null,
+          lastTriggeredAt: r.last_triggered_at ?? null,
+        }))
+      : [75, 90, 100].map(pct => ({
+          thresholdPercent: pct,
+          enabled: false,
+          channel: 'email',
+          destination: '',
+          triggered: false,
+          lastTriggeredCycle: null,
+          lastTriggeredAt: null,
+        }));
+  const primary = rows[0];
+  return {
+    tenantId: id,
+    cycle: currentCycle,
+    channel: primary?.channel || 'email',
+    destination: primary?.destination || '',
+    thresholds,
+  };
+}
+
+export function saveBillingAlerts(input, user) {
+  check(user?.role === 'owner', 403, 'Alertas de cota exigem o responsável pela governança.');
+  const id = tenant();
+  if (input.tenantId !== undefined) {
+    check(input.tenantId === id, 403, 'Não é permitido alterar alertas de outro tenant.');
+  }
+  check(
+    Array.isArray(input.thresholds) && input.thresholds.length <= 20,
+    400,
+    'Envie uma lista válida de limites de cota (até 20 regras).',
+  );
+  const defaultChannel =
+    typeof input.channel === 'string' ? input.channel.trim().toLowerCase() : 'email';
+  const defaultDestination = typeof input.destination === 'string' ? input.destination.trim() : '';
+  const seen = new Set();
+  const normalized = [];
+  for (const item of input.thresholds) {
+    check(item && typeof item === 'object', 400, 'Regra de alerta inválida.');
+    const pct = Number(item.thresholdPercent);
+    check(
+      Number.isInteger(pct) && pct >= 1 && pct <= 100,
+      400,
+      'O percentual de cota deve ser um inteiro entre 1 e 100.',
+    );
+    check(!seen.has(pct), 400, `Percentual de cota duplicado: ${pct}%.`);
+    seen.add(pct);
+    const enabled = Boolean(item.enabled);
+    const channel = String(item.channel || defaultChannel || 'email').trim().toLowerCase();
+    check(['email', 'webhook'].includes(channel), 400, 'Canal de alerta inválido; use email ou webhook.');
+    const rawDest =
+      item.destination !== undefined ? String(item.destination).trim() : defaultDestination;
+    const destination =
+      enabled || rawDest.length > 0 ? validateAlertDestination(channel, rawDest) : '';
+    normalized.push({ thresholdPercent: pct, enabled, channel, destination });
+  }
+  normalized.sort((a, b) => a.thresholdPercent - b.thresholdPercent);
+
+  const sql = billingStore();
+  const previous = new Map(
+    sql
+      .prepare(
+        'SELECT threshold_percent, last_triggered_cycle, last_triggered_at FROM billing_quota_alerts WHERE tenant_id=?',
+      )
+      .all(id)
+      .map(r => [r.threshold_percent, r]),
+  );
+  transaction(() => {
+    sql.prepare('DELETE FROM billing_quota_alerts WHERE tenant_id=?').run(id);
+    const insert = sql.prepare(`INSERT INTO billing_quota_alerts(
+      tenant_id, threshold_percent, enabled, channel, destination, last_triggered_cycle, last_triggered_at
+    ) VALUES(?,?,?,?,?,?,?)`);
+    for (const rule of normalized) {
+      const prev = previous.get(rule.thresholdPercent);
+      insert.run(
+        id,
+        rule.thresholdPercent,
+        rule.enabled ? 1 : 0,
+        rule.channel,
+        rule.destination,
+        prev?.last_triggered_cycle ?? null,
+        prev?.last_triggered_at ?? null,
+      );
+    }
+  });
+  evaluateQuotaAlerts(sql, id, cycleKeyFor());
+  return billingAlerts();
 }

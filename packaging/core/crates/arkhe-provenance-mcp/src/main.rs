@@ -467,6 +467,14 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 "absent"
             };
+            let stripe_meter_id = std::env::var("ARKHE_STRIPE_METER_ID")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let summary_cache =
+                std::sync::Arc::new(arkhe_provenance_mcp::StripeSummaryCache::default());
+            let quota_alerts =
+                std::sync::Arc::new(arkhe_provenance_mcp::QuotaAlertStore::new());
             let metrics = std::sync::Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
             let meter_worker = match (&stripe_billing, &stripe_client, &billing_ledger) {
                 (Some(cfg), Some(client), Some(ledger)) => {
@@ -527,6 +535,9 @@ async fn main() -> anyhow::Result<()> {
                         stripe_billing,
                         stripe_checkout,
                         stripe_client,
+                        stripe_meter_id,
+                        summary_cache,
+                        quota_alerts,
                         billing_ledger,
                         api_keys: std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new()),
                         metrics: std::sync::Arc::clone(&metrics),
@@ -537,6 +548,9 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             let _ = worker_shutdown_tx.send(true);
             if let Some(handle) = worker_handle {
+                let _ = handle.await;
+            }
+            if let Some(handle) = alert_eval_handle {
                 let _ = handle.await;
             }
             arkhe_platform::telemetry::shutdown(telemetry).await;

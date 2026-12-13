@@ -1982,6 +1982,7 @@ mod tests {
                 billing_ledger: None,
                 api_keys: Arc::new(ApiKeyStore::new()),
                 metrics: Arc::new(MetricsRegistry::default()),
+                ..CloudState::default()
             },
         };
 

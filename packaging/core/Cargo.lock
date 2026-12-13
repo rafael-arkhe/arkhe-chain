@@ -285,7 +285,6 @@ dependencies = [
  "fips204",
  "getrandom 0.2.17",
  "hex",
- "num-bigint",
  "p256",
  "p384",
  "rsa",
