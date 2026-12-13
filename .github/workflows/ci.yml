@@ -496,6 +496,7 @@ jobs:
           --health-retries 12
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+      ARKHE_TEST_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
       ARKHE_TEST_RUNTIME_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
       ARKHE_MEMO_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
       ARKHE_MEMO_TEST_ADMIN_URL: postgresql://postgres@127.0.0.1:5432/arkhe_ci
@@ -539,12 +540,19 @@ jobs:
           python scripts/record_gate.py wormgraph-custody-postgres -- cargo test --locked -p arkhe-wormgraph --test custody -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-fencing-postgres -- cargo test --locked -p arkhe-wormgraph --test fencing_postgres -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-memo-postgres -- cargo test --locked -p arkhe-wormgraph --test memo_postgres -- --ignored --nocapture
+          python scripts/record_gate.py wormgraph-batch-and-conflict-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_batch_and_conflict -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-regenerate-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_regenerate -- --ignored --nocapture
+      - name: Run arkhe-state PostgreSQL integration tests
+        run: |
+          python scripts/record_gate.py state-postgres-resume -- cargo test --locked -p arkhe-state --test postgres_resume -- --ignored --nocapture
       - name: Run arkhe-runtime PostgreSQL integration tests
         run: |
           python scripts/record_gate.py runtime-absence-postgres -- cargo test --locked -p arkhe-runtime --test absence_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-pg-broker-postgres -- cargo test --locked -p arkhe-runtime --test pg_broker_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-preview-postgres -- cargo test --locked -p arkhe-runtime --test preview_postgres -- --ignored --nocapture
+      - name: Run arkhe-state PostgreSQL integration tests
+        run: |
+          python scripts/record_gate.py state-resume-postgres -- cargo test --locked -p arkhe-state --test postgres_resume -- --ignored --nocapture
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

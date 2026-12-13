@@ -1,0 +1,36 @@
+{{- if .Values.healthSidecar.enabled }}
+{{- $name := .Release.Name -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-health-config" $name | quote }}
+data:
+  probes.toml: |
+{{- if .Values.healthSidecar.probeConfig }}
+{{ .Values.healthSidecar.probeConfig | indent 4 }}
+{{- else if .Values.healthSidecar.nonHttpService }}
+    service = {{ $name | quote }}
+    listen = {{ .Values.healthSidecar.listen | quote }}
+    probe_interval_ms = {{ .Values.healthSidecar.probeIntervalMs }}
+    shutdown_grace_ms = {{ .Values.healthSidecar.shutdownGraceMs }}
+
+    [[probes]]
+    name = "unix-ipc"
+    type = "unix"
+    scope = "both"
+    path = {{ printf "%s/%s.sock" .Values.healthSidecar.sharedRunMountPath $name | quote }}
+    timeout_ms = 1000
+{{- else }}
+    service = {{ $name | quote }}
+    listen = {{ .Values.healthSidecar.listen | quote }}
+    probe_interval_ms = {{ .Values.healthSidecar.probeIntervalMs }}
+    shutdown_grace_ms = {{ .Values.healthSidecar.shutdownGraceMs }}
+
+    [[probes]]
+    name = "service-http"
+    type = "http"
+    scope = "both"
+    url = {{ printf "http://127.0.0.1:%v%s" .Values.port .Values.healthPath | quote }}
+    timeout_ms = 1500
+{{- end }}
+{{- end }}
