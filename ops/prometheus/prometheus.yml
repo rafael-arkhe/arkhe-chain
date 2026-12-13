@@ -22,10 +22,13 @@ scrape_configs:
       - targets: ["otel-collector:8889"]
 
   - job_name: otel-collector-internal
+    metrics_path: /metrics
     static_configs:
       - targets: ["otel-collector:8888"]
+        labels:
+          service: otel-collector
 
-  # --- Serviços Tier-1 instrumentados (legacy direct scrape kept during migration) ---
+  # --- Serviços Tier-1 instrumentados (scrape direto canônico) ---
   - job_name: arkhe-verify
     metrics_path: /metrics
     static_configs:
@@ -56,7 +59,6 @@ scrape_configs:
         labels:
           service: arkhe-runtime
           tier: tier1
-    metric_relabel_configs: *axum_metric_relabel_configs
 
   - job_name: arkhe-billing-api
     metrics_path: /metrics
@@ -151,3 +153,27 @@ scrape_configs:
         labels:
           service: arkhe-evidence-service
     metric_relabel_configs: *axum_metric_relabel_configs
+
+  - job_name: arkhe-broker-daemon
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["arkhe-broker-daemon:9105"]
+        labels:
+          service: arkhe-broker-daemon
+          tier: tier1
+
+  - job_name: arkhe-safety-daemon
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["arkhe-safety-daemon:9106"]
+        labels:
+          service: arkhe-safety-daemon
+          tier: tier1
+
+  - job_name: governance-sidecar
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["governance-sidecar:9107"]
+        labels:
+          service: governance-sidecar
+          tier: tier1
