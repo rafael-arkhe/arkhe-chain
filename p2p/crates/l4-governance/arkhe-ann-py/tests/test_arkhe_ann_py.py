@@ -101,3 +101,45 @@ def test_tampered_accumulator_state_json_rejected():
     )
     with pytest.raises(arkhe_ann_py.ConvergenceViolationError):
         state.validate_with_policy(policy)
+
+
+def test_step_metrics_from_f64_round_ties_even():
+    m1 = arkhe_ann_py.StepMetrics.from_f64(5e-7, -5e-7, 1.5e-6)
+    assert m1.weight_norm_fp == 0
+    assert m1.loss_delta_fp == 0
+    assert m1.entropy_fp == 2
+
+    m2 = arkhe_ann_py.StepMetrics.from_f64(2.5e-6, -2.5e-6, 3.5e-6)
+    assert m2.weight_norm_fp == 2
+    assert m2.loss_delta_fp == -2
+    assert m2.entropy_fp == 4
+
+
+def test_missing_metrics_raises_type_error_fail_closed():
+    acc = arkhe_ann_py.WindingAccumulatorState(1000, 16)
+    h0 = acc.accumulator_hash_hex
+    metrics = arkhe_ann_py.StepMetrics(1_000_000, 0, 1_000_000)
+
+    with pytest.raises(TypeError):
+        acc.wind_step(b"delta1")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        acc.wind_step(b"delta1", None)  # type: ignore[arg-type]
+
+    h1 = acc.wind_step(b"delta1", metrics)
+    with pytest.raises(TypeError):
+        acc.verify_state_transition(h0, b"delta1", h1, 1)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        acc.verify_state_transition(h0, b"delta1", h1, 1, None)  # type: ignore[arg-type]
+
+
+def test_forged_loss_delta_inconsistent_rejected():
+    bundle = _load_fixture()
+    tampered = copy.deepcopy(bundle)
+    step2 = tampered["steps"][1]["payload"]
+    expected_delta = step2["loss_e6"] - tampered["steps"][0]["payload"]["loss_e6"]
+    step2["loss_delta_e6"] = expected_delta - 500
+    with pytest.raises(
+        arkhe_ann_py.ConvergenceViolationError, match=r"step=2: loss_delta_inconsistent"
+    ):
+        arkhe_ann_py.verify_rsi_evidence_bundle_json(json.dumps(tampered))
+

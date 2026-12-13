@@ -1,6 +1,9 @@
 use crate::gate::{GateAction, GateDecision};
 use arkhe_core::{hash_blake3, Digest32};
-use arkhe_openclaw::{ProposalVerdict, SelfImprovementProposal};
+use arkhe_openclaw::{
+    GovernanceExecutionGate, HumanQuorumAttestation, ProposalScope, ProposalVerdict,
+    SelfImprovementProposal,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -195,6 +198,8 @@ impl HumanQuorumSignature {
 
 #[derive(Serialize)]
 struct HumanQuorumCertPayload<'a> {
+    chain_id: &'a str,
+    epoch: u64,
     eval_verdict_hash: &'a str,
     evidence_hash: &'a str,
     issued_at: u64,
@@ -202,19 +207,23 @@ struct HumanQuorumCertPayload<'a> {
     new_weights_cid: &'a str,
     proposal_id: &'a str,
     quorum_threshold: usize,
+    scope: ProposalScope,
     signers: &'a [String],
 }
 
-/// Sidecar-verified human quorum certificate binding human Ed25519 approvals
-/// to a specific `SelfImprovementProposal` and evidence hash.
+/// Sidecar-verified human quorum certificate binding human Ed25519 attestations
+/// to a specific `SelfImprovementProposal`, chain, epoch, scope, and evidence hash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HumanQuorumCertificate {
+    pub chain_id: String,
+    pub epoch: u64,
+    pub scope: ProposalScope,
     pub proposal_id: String,
     pub new_weights_cid: String,
     pub eval_verdict_hash: String,
     pub evidence_hash: String,
     pub quorum_threshold: usize,
-    pub signatures: Vec<HumanQuorumSignature>,
+    pub attestations: Vec<HumanQuorumAttestation>,
     pub issued_at: u64,
     pub ledger_entry_hash: String,
     pub sidecar_pubkey_hex: String,
@@ -224,12 +233,14 @@ pub struct HumanQuorumCertificate {
 impl HumanQuorumCertificate {
     pub fn signing_digest(&self) -> Result<Digest32, LeaseError> {
         let mut signers: Vec<String> = self
-            .signatures
+            .attestations
             .iter()
-            .map(|s| s.operator_id.clone())
+            .map(|a| a.signer_id.clone())
             .collect();
         signers.sort();
         let payload = HumanQuorumCertPayload {
+            chain_id: &self.chain_id,
+            epoch: self.epoch,
             eval_verdict_hash: &self.eval_verdict_hash,
             evidence_hash: &self.evidence_hash,
             issued_at: self.issued_at,
@@ -237,6 +248,7 @@ impl HumanQuorumCertificate {
             new_weights_cid: &self.new_weights_cid,
             proposal_id: &self.proposal_id,
             quorum_threshold: self.quorum_threshold,
+            scope: self.scope,
             signers: &signers,
         };
         let canonical =
@@ -249,21 +261,26 @@ impl HumanQuorumCertificate {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_signed(
+        chain_id: String,
+        epoch: u64,
         proposal: &SelfImprovementProposal,
         evidence_hash: String,
         quorum_threshold: usize,
-        signatures: Vec<HumanQuorumSignature>,
+        attestations: Vec<HumanQuorumAttestation>,
         issued_at: u64,
         ledger_entry_hash: String,
         sidecar_signing_key: &SigningKey,
     ) -> Result<Self, LeaseError> {
         let mut cert = Self {
+            chain_id,
+            epoch,
+            scope: proposal.scope,
             proposal_id: proposal.proposal_id.to_hex(),
             new_weights_cid: proposal.new_weights_cid.clone(),
             eval_verdict_hash: proposal.eval_verdict_hash.to_hex(),
             evidence_hash,
             quorum_threshold,
-            signatures,
+            attestations,
             issued_at,
             ledger_entry_hash,
             sidecar_pubkey_hex: hex::encode(sidecar_signing_key.verifying_key().to_bytes()),
@@ -283,6 +300,8 @@ pub struct SidecarVerifier {
     sidecar_pubkey: VerifyingKey,
     human_operators: HashMap<String, VerifyingKey>,
     human_quorum_threshold: usize,
+    chain_id: String,
+    epoch: u64,
 }
 
 impl SidecarVerifier {
@@ -295,7 +314,15 @@ impl SidecarVerifier {
             sidecar_pubkey,
             human_operators,
             human_quorum_threshold,
+            chain_id: "arkhe-governance-sidecar".to_string(),
+            epoch: 1,
         }
+    }
+
+    pub fn with_chain_context(mut self, chain_id: impl Into<String>, epoch: u64) -> Self {
+        self.chain_id = chain_id.into();
+        self.epoch = epoch;
+        self
     }
 
     pub fn sidecar_pubkey_hex(&self) -> String {
@@ -350,18 +377,26 @@ impl SidecarVerifier {
         Ok(())
     }
 
-    /// Verifies a sidecar-issued `HumanQuorumCertificate` and all embedded human Ed25519 signatures.
+    /// Verifies a sidecar-issued `HumanQuorumCertificate` and all embedded human Ed25519
+    /// attestations via `GovernanceExecutionGate` invariants.
     pub fn verify_human_quorum_certificate(
         &self,
         proposal: &SelfImprovementProposal,
         cert: &HumanQuorumCertificate,
+        now_unix: u64,
     ) -> Result<(), LeaseError> {
+        if !proposal.verify_id() {
+            return Err(LeaseError::QuorumProposalMismatch);
+        }
         if cert.sidecar_pubkey_hex != self.sidecar_pubkey_hex() {
             return Err(LeaseError::UntrustedSidecarKey);
         }
         if cert.proposal_id != proposal.proposal_id.to_hex()
             || cert.new_weights_cid != proposal.new_weights_cid
             || cert.eval_verdict_hash != proposal.eval_verdict_hash.to_hex()
+            || cert.scope != proposal.scope
+            || cert.chain_id != self.chain_id
+            || cert.epoch != self.epoch
         {
             return Err(LeaseError::QuorumProposalMismatch);
         }
@@ -373,23 +408,55 @@ impl SidecarVerifier {
             &cert.sidecar_signature_hex,
         )?;
 
-        // Verify each human operator signature independently against pinned operator keys
-        let required = self.human_quorum_threshold.max(1);
+        // Rejeita chaves duplicadas e verifica cada atestado contra as chaves fixadas
+        let gate =
+            GovernanceExecutionGate::new(self.human_operators.clone(), self.human_quorum_threshold)
+                .map_err(|e| LeaseError::InvalidPublicKey(e.to_string()))?;
+
+        let required = gate.human_quorum_threshold();
         let mut seen_operators = HashSet::new();
-        for sig in &cert.signatures {
-            if !seen_operators.insert(sig.operator_id.clone()) {
-                return Err(LeaseError::DuplicateHumanOperator(sig.operator_id.clone()));
+        for att in &cert.attestations {
+            if !seen_operators.insert(att.signer_id.clone()) {
+                return Err(LeaseError::DuplicateHumanOperator(att.signer_id.clone()));
             }
             let operator_key = self
                 .human_operators
-                .get(&sig.operator_id)
-                .ok_or_else(|| LeaseError::UnregisteredHumanOperator(sig.operator_id.clone()))?;
-            let digest = HumanQuorumSignature::signing_digest(
-                &sig.operator_id,
-                proposal,
-                &cert.evidence_hash,
-            )?;
-            verify_ed25519_hex(operator_key, digest.as_bytes(), &sig.signature_hex)?;
+                .get(&att.signer_id)
+                .ok_or_else(|| LeaseError::UnregisteredHumanOperator(att.signer_id.clone()))?;
+            if att.chain_id != self.chain_id
+                || att.epoch != self.epoch
+                || att.scope != proposal.scope
+                || att.proposal_id != proposal.proposal_id
+                || att.eval_verdict_hash != proposal.eval_verdict_hash
+                || !att.approved
+            {
+                return Err(LeaseError::QuorumProposalMismatch);
+            }
+            if att.signed_at > now_unix.saturating_add(gate.max_future_skew_secs())
+                || now_unix.saturating_sub(att.signed_at) > gate.max_attestation_age_secs()
+            {
+                return Err(LeaseError::LeaseExpired {
+                    expires_at: att
+                        .signed_at
+                        .saturating_add(gate.max_attestation_age_secs()),
+                    now: now_unix,
+                });
+            }
+            if att.signature.len() != 64 {
+                return Err(LeaseError::MalformedSignature(format!(
+                    "esperado 64 bytes, obtido {}",
+                    att.signature.len()
+                )));
+            }
+            let mut sig_bytes = [0u8; 64];
+            sig_bytes.copy_from_slice(&att.signature);
+            let signature = Signature::from_bytes(&sig_bytes);
+            let digest = att
+                .signing_digest()
+                .map_err(|e| LeaseError::Serialization(e.to_string()))?;
+            operator_key
+                .verify_strict(digest.as_bytes(), &signature)
+                .map_err(|_| LeaseError::InvalidSignature)?;
         }
 
         if seen_operators.len() < required {
@@ -404,20 +471,20 @@ impl SidecarVerifier {
 
     /// Enforces lease + human quorum rules for a proposal update in `hyperspace-node` / `omninode`.
     ///
-    /// - Always requires a valid, non-expired, `allowed == true` sidecar lease bound to the proposal.
+    /// - Always verifies `proposal.verify_id()` and a valid, non-expired, `allowed == true` sidecar lease.
     /// - Rejects `ProposalVerdict::Pending` and `ProposalVerdict::Rejected`.
-    /// - If `verdict == ProposalVerdict::RequiresHumanQuorum` OR `is_protected_update == true`
-    ///   (including when `verdict == ProposalVerdict::ApprovedByBft` for a protected update),
-    ///   requires a valid `HumanQuorumCertificate`.
+    /// - Derives protected scope strictly from `proposal.scope.requires_human_quorum()`.
     pub fn verify_proposal_commit(
         &self,
         proposal: &SelfImprovementProposal,
         verdict: &ProposalVerdict,
-        is_protected_update: bool,
         lease: &GateDecisionLease,
         human_quorum_cert: Option<&HumanQuorumCertificate>,
         now_unix: u64,
     ) -> Result<(), LeaseError> {
+        if !proposal.verify_id() {
+            return Err(LeaseError::QuorumProposalMismatch);
+        }
         self.verify_lease(lease, Some(&proposal.proposal_id.to_hex()), now_unix)?;
 
         match verdict {
@@ -435,13 +502,13 @@ impl SidecarVerifier {
             }
             ProposalVerdict::RequiresHumanQuorum => {
                 let cert = human_quorum_cert.ok_or(LeaseError::MissingHumanQuorumCertificate)?;
-                self.verify_human_quorum_certificate(proposal, cert)?;
+                self.verify_human_quorum_certificate(proposal, cert, now_unix)?;
             }
             ProposalVerdict::ApprovedByBft => {
-                if is_protected_update {
+                if proposal.scope.requires_human_quorum() {
                     let cert =
                         human_quorum_cert.ok_or(LeaseError::ProtectedUpdateRequiresHumanQuorum)?;
-                    self.verify_human_quorum_certificate(proposal, cert)?;
+                    self.verify_human_quorum_certificate(proposal, cert, now_unix)?;
                 }
             }
         }

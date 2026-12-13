@@ -5,7 +5,7 @@ import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,su
 import { login, session, logout } from './auth.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
-import { billingAction, billingState, stripeWebhook } from './billing.mjs';
+import { billingAction, billingState, billingUsage, billingInvoices, stripeWebhook } from './billing.mjs';
 import { readDocument, readAudit, createDocument, updateDocument, challenge, transition, publish, reconcile, exportDocument, requireDocument, verifyDocument, summary, demand, Fault } from './documents.mjs';
 import { existsSync } from 'node:fs';
 import { readiness } from './store.mjs';
@@ -65,6 +65,14 @@ async function dispatch(request, segments = []) {
     if (path === 'billing' && method === 'GET') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');
       return json(billingState());
+    }
+    if (path === 'billing/usage' && method === 'GET') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      return json(await billingUsage(new URL(request.url).searchParams));
+    }
+    if (path === 'billing/invoices' && method === 'GET') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      return json(await billingInvoices(new URL(request.url).searchParams));
     }
     if (segments[0] === 'billing' && segments.length === 2 && method === 'POST') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');

@@ -7,7 +7,8 @@ use arkhe_pix_bcb_native::certificates::{
 };
 use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
 use arkhe_pix_bcb_native::psp::{
-    CobCalendario, CobRequest, CobStatus, CobValor, PspHttpRequest, PspTransport, TransportError,
+    CobCalendario, CobRequest, CobStatus, CobValor, OAuth2TokenConfig, PspHttpRequest,
+    PspTransport, TransportError,
 };
 use arkhe_pix_bcb_native::x509::{certificate_sha256, IcpBrasilPolicy, TrustAnchorStore};
 use arkhe_pix_bcb_native::NativeBcbClient as BcbClient;
@@ -296,6 +297,18 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
         tls.flush().unwrap();
     });
 
+    // Verify RustlsPspTransport::new rejects mismatched leaf certificate SHA-256.
+    assert!(matches!(
+        RustlsPspTransport::new(RustlsPspTransportConfig {
+            client_cert_chain_pem: client_pem.clone().into_bytes(),
+            client_private_key_pem: client_key_pem.clone(),
+            channel_certificate_sha256: [0xAB; 32],
+            server_ca_certs_pem: ca_pem.clone().into_bytes(),
+            timeout: Duration::from_secs(5),
+        }),
+        Err(TransportError::ChannelCredentialMismatch)
+    ));
+
     let transport = Arc::new(
         RustlsPspTransport::new(RustlsPspTransportConfig {
             client_cert_chain_pem: client_pem.into_bytes(),
@@ -314,6 +327,8 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
             url: format!("http://localhost:{port}/pix/v2/cob"),
             channel_certificate_sha256: client_fp,
             bearer_token: None,
+            content_type: None,
+            extra_headers: Vec::new(),
             body: Vec::new(),
         }),
         Err(TransportError::InsecureUrl)
@@ -324,6 +339,8 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
             url: format!("https://localhost:{port}/pix/v2/cob"),
             channel_certificate_sha256: [0xFF; 32],
             bearer_token: None,
+            content_type: None,
+            extra_headers: Vec::new(),
             body: Vec::new(),
         }),
         Err(TransportError::ChannelCredentialMismatch)
@@ -353,5 +370,320 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
     assert_eq!(resp.txid, "7978c0c97ea847e78e8849634473c1f1");
     assert_eq!(resp.status, CobStatus::Ativa);
     assert_eq!(resp.valor.original, "250.00");
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let not_before = now - 3_600;
+    let not_after = now + 86_400;
+
+    let ca_dn = "CN=AC Raiz ICP-Brasil Full Flow,O=ICP-Brasil,C=BR";
+    let ca_key = SigningKey::random(&mut OsRng);
+    let ca_cert = build_cert(
+        10,
+        ca_dn,
+        ca_dn,
+        &ca_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: true,
+                    path_len_constraint: Some(0),
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+            ),
+        ],
+    );
+
+    let server_key = SigningKey::random(&mut OsRng);
+    let server_cert = build_cert(
+        11,
+        "CN=localhost,O=PSP Teste,C=BR",
+        ca_dn,
+        &server_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
+            ),
+            ext(
+                ID_CE_EXT_KEY_USAGE,
+                false,
+                &ExtendedKeyUsage(vec![ID_KP_SERVER_AUTH]),
+            ),
+            ext(
+                ID_CE_SUBJECT_ALT_NAME,
+                false,
+                &SubjectAltName(vec![GeneralName::DnsName(
+                    Ia5String::new("localhost").unwrap(),
+                )]),
+            ),
+        ],
+    );
+
+    let client_key = SigningKey::random(&mut OsRng);
+    let client_cert = build_cert(
+        12,
+        "CN=certpic-full.pix.example.br,O=Participante Teste,C=BR",
+        ca_dn,
+        &client_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
+            ),
+            ext(
+                ID_CE_EXT_KEY_USAGE,
+                false,
+                &ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH]),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+        ],
+    );
+
+    let ca_der = ca_cert.to_der().unwrap();
+    let ca_pem = ca_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+    let client_der = client_cert.to_der().unwrap();
+    let client_pem = client_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+    let client_key_pem = client_key
+        .to_pkcs8_pem(der::pem::LineEnding::LF)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let client_fp = certificate_sha256(&client_der);
+
+    let mut anchors = TrustAnchorStore::new();
+    anchors.add_root_ca(&ca_der).unwrap();
+    let mut registry = CertificateRegistry::empty();
+    registry
+        .register_x509(
+            client_pem.as_bytes(),
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &anchors,
+            &IcpBrasilPolicy::default(),
+            &GoodRevocation(now + 3_600),
+            now,
+        )
+        .unwrap();
+
+    let mut client_roots = RootCertStore::empty();
+    client_roots
+        .add(CertificateDer::from(ca_der.clone()))
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
+            .build()
+            .unwrap();
+    let server_key_der =
+        PrivateKeyDer::try_from(server_key.to_pkcs8_der().unwrap().as_bytes().to_vec()).unwrap();
+    let server_config = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(
+                vec![CertificateDer::from(server_cert.to_der().unwrap())],
+                server_key_der,
+            )
+            .unwrap(),
+    );
+
+    let txid = "7978c0c97ea847e78e8849634473c1f1";
+    let e2eid = "E12345678202610231500abcdefghijk";
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_thread = thread::spawn(move || {
+        // Expect 4 mTLS requests: POST /oauth/token, PUT /cob/{txid}, GET /cob/{txid}, GET /pix/{e2eid}
+        for step in 0..4 {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = ServerConnection::new(server_config.clone()).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 8192];
+            let n = tls.read(&mut buf).unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            assert!(tls.conn.peer_certificates().is_some_and(|c| !c.is_empty()));
+
+            let (status_line, body) = match step {
+                0 => {
+                    assert!(req_text.starts_with("POST /oauth/token HTTP/1.1"));
+                    assert!(req_text
+                        .to_ascii_lowercase()
+                        .contains("content-type: application/x-www-form-urlencoded"));
+                    assert!(req_text
+                        .to_ascii_lowercase()
+                        .contains("authorization: basic "));
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "access_token": "live-mtls-bearer-token",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "scope": "cob.write cob.read pix.read"
+                        })
+                        .to_string(),
+                    )
+                }
+                1 => {
+                    assert!(req_text.starts_with(&format!("PUT /pix/v2/cob/{txid} HTTP/1.1")));
+                    assert!(req_text
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer live-mtls-bearer-token"));
+                    (
+                        "201 Created",
+                        serde_json::json!({
+                            "calendario": { "criacao": "2026-10-24T15:00:00Z", "expiracao": 3600 },
+                            "txid": txid,
+                            "revisao": 0,
+                            "status": "ATIVA",
+                            "valor": { "original": "150.00" },
+                            "chave": "7d9f0335-8dcc-4054-9bf9-0dbd61d36906"
+                        })
+                        .to_string(),
+                    )
+                }
+                2 => {
+                    assert!(req_text.starts_with(&format!("GET /pix/v2/cob/{txid} HTTP/1.1")));
+                    assert!(req_text
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer live-mtls-bearer-token"));
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "calendario": { "criacao": "2026-10-24T15:00:00Z", "expiracao": 3600 },
+                            "txid": txid,
+                            "revisao": 1,
+                            "status": "CONCLUIDA",
+                            "valor": { "original": "150.00" },
+                            "chave": "7d9f0335-8dcc-4054-9bf9-0dbd61d36906"
+                        })
+                        .to_string(),
+                    )
+                }
+                _ => {
+                    assert!(req_text.starts_with(&format!("GET /pix/v2/pix/{e2eid} HTTP/1.1")));
+                    assert!(req_text
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer live-mtls-bearer-token"));
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "endToEndId": e2eid,
+                            "txid": txid,
+                            "valor": "150.00",
+                            "horario": "2026-10-24T15:05:00Z",
+                            "chave": "7d9f0335-8dcc-4054-9bf9-0dbd61d36906"
+                        })
+                        .to_string(),
+                    )
+                }
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tls.write_all(response.as_bytes()).unwrap();
+            tls.flush().unwrap();
+        }
+    });
+
+    let transport = Arc::new(
+        RustlsPspTransport::new(RustlsPspTransportConfig {
+            client_cert_chain_pem: client_pem.into_bytes(),
+            client_private_key_pem: client_key_pem,
+            channel_certificate_sha256: client_fp,
+            server_ca_certs_pem: ca_pem.into_bytes(),
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    );
+
+    let client =
+        BcbClient::new(format!("https://localhost:{port}/pix/v2")).with_transport(transport);
+
+    let token = client
+        .authenticate_oauth2(
+            &registry,
+            &client_fp,
+            Environment::Pix,
+            now,
+            &OAuth2TokenConfig {
+                token_url: format!("https://localhost:{port}/oauth/token"),
+                client_id: "pix-client".into(),
+                client_secret: "pix-secret".into(),
+                scope: Some("cob.write cob.read pix.read".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(token.access_token, "live-mtls-bearer-token");
+
+    let put_resp = client
+        .create_cob_with_txid(
+            &registry,
+            &client_fp,
+            Environment::Pix,
+            now,
+            txid,
+            &CobRequest {
+                txid: None,
+                calendario: CobCalendario { expiracao: 3600 },
+                devedor: None,
+                valor: CobValor::from_cents(15_000).unwrap(),
+                chave: "7d9f0335-8dcc-4054-9bf9-0dbd61d36906".into(),
+                solicitacao_pagador: None,
+                info_adicionais: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(put_resp.txid, txid);
+    assert_eq!(put_resp.status, CobStatus::Ativa);
+
+    let get_resp = client
+        .get_cob(&registry, &client_fp, Environment::Pix, now, txid)
+        .unwrap();
+    assert_eq!(get_resp.status, CobStatus::Concluida);
+
+    let pix = client
+        .get_pix(&registry, &client_fp, Environment::Pix, now, e2eid)
+        .unwrap();
+    assert_eq!(pix.end_to_end_id, e2eid);
+    assert_eq!(pix.valor, "150.00");
+    assert_eq!(pix.txid.as_deref(), Some(txid));
+
     server_thread.join().unwrap();
 }
