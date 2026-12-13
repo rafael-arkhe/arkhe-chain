@@ -322,6 +322,10 @@ class PlanningCore:
                 transition_model=transition_model,
                 action_embeddings=action_embeddings,
             )
+            receipt_adj = compute_receipt_utility_adjustment(
+                action["name"],
+                recalled_receipts,
+            )
             plans.append(
                 {
                     "action": action["name"],

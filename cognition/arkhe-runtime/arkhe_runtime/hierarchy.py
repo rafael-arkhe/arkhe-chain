@@ -20,6 +20,7 @@ from arkhe_runtime.planning import (
     LEGAL_ACTIONS,
     PlanningCore,
 )
+from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
 DEFAULT_MAX_HTN_DEPTH = 4
 DEFAULT_MAX_HTN_BRANCHING = 6
@@ -55,10 +56,13 @@ class HTNMethod:
     """Método HTN que decompõe uma tarefa composta em subtarefas ordenadas sob pré-condição."""
 
     name: str
-    task: str
-    subtasks: tuple[str, ...]
-    precondition: Callable[[HTNState], bool]
+    task: str = ""
+    subtasks: tuple[str, ...] = ()
+    precondition: Callable[[HTNState], bool] = lambda _state: True
     priority: int = 0
+    goal: str = ""
+    anchor: str | None = None
+    preconditions: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -1,13 +1,12 @@
 import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
+import {ArkheFileUploadComponent, ArkheIconButtonComponent} from '@arkhe/preflight-a11y';
 import {ArkheLedger} from '../models/arkhe.types';
-import {AccessibleFileUploadComponent} from './accessible-file-upload.component';
-import {IconActionButtonComponent} from './icon-action-button.component';
 
 @Component({
   selector: 'app-audio-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, AccessibleFileUploadComponent, IconActionButtonComponent],
+  imports: [MatIconModule, ArkheFileUploadComponent, ArkheIconButtonComponent],
   template: `
     <div class="space-y-6">
       <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
@@ -116,27 +115,30 @@ import {IconActionButtonComponent} from './icon-action-button.component';
             </div>
 
             <div class="flex items-center gap-2">
-              <app-accessible-file-upload
+              <arkhe-file-upload
                 inputId="audio-a-upload-input"
                 label="Carregar"
                 srLabelSuffix="arquivo de áudio para Deck A"
                 tooltip="Arraste ou selecione um arquivo de áudio local"
                 accept="audio/*"
-                (filesSelected)="audioFilesDropped.emit({target: 'A', files: $event})" />
+                (filesSelected)="audioFilesDropped.emit({target: 'A', files: $event})">
+                <mat-icon arkheUploadIcon class="text-sm" aria-hidden="true" svgIcon="upload_file"></mat-icon>
+              </arkhe-file-upload>
               <button
                 type="button"
                 (click)="tamperAudio.emit('A')"
                 class="px-3 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/40 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                 title="Injetar ruído malicioso">
-                <mat-icon class="text-sm" svgIcon="bug_report"></mat-icon>
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="bug_report"></mat-icon>
                 <span>Adulterar</span>
               </button>
-              <app-icon-action-button
-                icon="restart_alt"
+              <arkhe-icon-button
                 ariaLabel="Restaurar áudio padrão do Deck A"
                 title="Restaurar padrão"
-                buttonClass="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer inline-flex items-center justify-center transition-colors"
-                (action)="restoreAudio.emit('A')" />
+                buttonClass="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
+                (pressed)="restoreAudio.emit('A')">
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
+              </arkhe-icon-button>
             </div>
           </div>
         </div>
@@ -225,27 +227,30 @@ import {IconActionButtonComponent} from './icon-action-button.component';
             </div>
 
             <div class="flex items-center gap-2">
-              <app-accessible-file-upload
+              <arkhe-file-upload
                 inputId="audio-b-upload-input"
                 label="Carregar"
                 srLabelSuffix="arquivo de áudio para Deck B"
                 tooltip="Arraste ou selecione um arquivo de áudio local"
                 accept="audio/*"
-                (filesSelected)="audioFilesDropped.emit({target: 'B', files: $event})" />
+                (filesSelected)="audioFilesDropped.emit({target: 'B', files: $event})">
+                <mat-icon arkheUploadIcon class="text-sm" aria-hidden="true" svgIcon="upload_file"></mat-icon>
+              </arkhe-file-upload>
               <button
                 type="button"
                 (click)="tamperAudio.emit('B')"
                 class="px-3 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/40 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                 title="Injetar ruído malicioso">
-                <mat-icon class="text-sm" svgIcon="bug_report"></mat-icon>
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="bug_report"></mat-icon>
                 <span>Adulterar</span>
               </button>
-              <app-icon-action-button
-                icon="restart_alt"
+              <arkhe-icon-button
                 ariaLabel="Restaurar áudio padrão do Deck B"
                 title="Restaurar padrão"
-                buttonClass="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer inline-flex items-center justify-center transition-colors"
-                (action)="restoreAudio.emit('B')" />
+                buttonClass="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
+                (pressed)="restoreAudio.emit('B')">
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
+              </arkhe-icon-button>
             </div>
           </div>
         </div>

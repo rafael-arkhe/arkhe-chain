@@ -7,32 +7,27 @@ Esta subárvore reutiliza integralmente os contratos canônicos da AGIEVM (`@agi
 ## Contratos Implementados (`contracts/agi-n1/`)
 
 - **`AgiN1Types.sol`**:
-  - Biblioteca `AgiN1ReasonCodes` com os códigos canônicos: `APPROVED`, `REJECTED_INVALID_SIGNATURE`, `REJECTED_SAFETY_VETO`, `REJECTED_POLICY_VIOLATION`, `REJECTED_INSUFFICIENT_EVIDENCE` e `REJECTED_INDETERMINATE`.
-  - Estruturas do Estágio 0 (`Proposal`, `SafetyDecision`, `SealedReceipt`, `GateDecision`, `IModelVersionRegistry`, `IAgiN1SafetyPlane`) e do Estágio 1 (`HumanDecisionType`, `HumanDecisionInput`, `HumanDecisionRecord`, `N1EpisodeRecord`, `IN1EpisodeAnchor`).
-- **`N1EpisodeAnchor.sol` (Estágio 1)**:
-  - Estende o esquema de ancoragem compondo `@agievm/WormGraphReceiptAnchor.sol` (sem duplicar a árvore MMR) para vincular hash de proposta N1, `consent_scope` e decisão humana assinada (`HumanDecision`) verificada via `ISignatureVerifier`.
-  - Rejeita fail-closed recibos não finalizados ou assinaturas humanas inválidas; dados pessoais brutos nunca entram on-chain.
-- **`ModelVersionRegistry.sol` (Estágio 0 + Estágio 3)**:
+  - Biblioteca `AgiN1ReasonCodes` com os códigos canônicos: `APPROVED`, `REJECTED_INVALID_SIGNATURE`, `REJECTED_SAFETY_VETO`, `REJECTED_POLICY_VIOLATION`, `REJECTED_INSUFFICIENT_EVIDENCE`, `REJECTED_INDETERMINATE`, `REJECTED_MODEL_NOT_PINNED` e `REJECTED_COMPLIANCE_VIOLATION`.
+  - Estruturas `Proposal`, `ComplianceContext` (LGPD + Decreto 13.135/2026), `SafetyDecision`, `SealedReceipt` (schema único N1 com `consent_scope`, `pii_commitment`, `regulatory_trail_hash` e `pinned_model_id`), `GateDecision`, `HumanDecisionRecord` e interfaces `IModelVersionRegistry`, `IAgiN1SafetyPlane` e `IAgiN1SafetyPlaneCompliance`.
+- **`ModelVersionRegistry.sol`**:
   - Adaptador de versionamento exato (`model_name` + `model_version`) que compõe o `ModelRegistry` canônico da AGIEVM como `gateAdapter`.
-  - Expõe `registerModel`, `pin`, `promote`, `resolve`, `resolvePinned`, `pinnedVersionOf`, `activeVersionOf` e consultas de histórico append-only (`versionHistoryCount`, `versionHistoryAt`), preservando integralmente o replay histórico.
-  - Rejeita strings vazias e aliases mutáveis (`latest`, `current`, `stable`, `prod`, `production`, `default`, `canary`, `staging`, `head`, `main`).
-- **`AgiN1SafetyPlane.sol` (`AgiN1SafetyPlane` e `AgiN1Stage3SafetyPlane` — Estágio 0 + Estágio 3)**:
-  - Contrato independente (portão **G2**) que expõe `evaluate(Proposal) returns (SafetyDecision)`.
-  - Emite veto assinado não sobrescrevível (`SAFETY_VETO` com `approved = false`, `veto_hash` determinístico e `signature`) quando:
-    1. `risk_score > maxRiskScore`,
-    2. `action_type` está fora da lista de permissão (`allowedActionTypes`), ou
-    3. `pii_exposed == true` sem `consent_scope` (`consent_scope == bytes32(0)`).
-  - No Estágio 3 (`strictPrivacyGuard = true` / `AgiN1Stage3SafetyPlane`), expande a proteção com guarda de PII bruto no payload (`containsRawPiiPattern`) e validação obrigatória de `consent_scope` (registro ativo, não expirado, não revogado, compatível com `action_type` e autorização explícita para PII).
+  - Expõe ciclo completo `registerModel(modelName, modelVersion, modelAddress)`, `pin(modelName, modelVersion)`, `unpin(modelName)`, `promote(modelName, modelVersion)`, `resolve(modelName, modelVersion)` e `resolveGovernance(modelName, modelVersion)`.
+  - Rejeita strings vazias, aliases mutáveis (`latest`, `current`, `stable`, `prod`, `production`, `default`, `canary`, `staging`, `head`, `main`) e drift para versões divergentes quando há `pin` ativo.
+- **`AgiN1SafetyPlane.sol` (`AgiN1SafetyPlane`)**:
+  - Contrato independente (portão **G2**) que expõe `evaluate(Proposal)` e `evaluateCompliance(Proposal, ComplianceContext)`.
+  - Emite veto assinado não sobrescrevível (`SAFETY_VETO` em modo *fail-closed*) para risco excedido, ação fora da lista de permissão, PII exposto sem consentimento, PII proibido ou não sanitizado, `consent_scope` revogado/expirado/não concedido e ausência de supervisão humana do Decreto 13.135/2026.
   - Suporta registro opcional de assinatura ECDSA do `safetySigner` validada via `ISignatureVerifier` (sem `ecrecover` direto).
 - **`AgiN1ActionGate.sol` (`AgiN1ActionGate`)**:
-  - Expõe `evaluate(Proposal, bytes signature) returns (GateDecision)` impondo os portões **G1 → G2 → G3 → G4** em ordem estrita e modo **fail-closed**:
-    - **G1:** Verificação de assinatura via `ISignatureVerifier` sobre `context_hash + payload` e resolução exata `model_name + model_version` em `IModelVersionRegistry` → falha retorna `REJECTED_INVALID_SIGNATURE` (ou `REJECTED_INDETERMINATE` se a dependência estiver indisponível ou reverter).
-    - **G2:** Avaliação não sobrescrevível em `SafetyPlane.evaluate(Proposal)` → veto retorna `REJECTED_SAFETY_VETO` (ou `REJECTED_INDETERMINATE` se o `SafetyPlane` estiver indisponível ou reverter).
-    - **G3:** Política de risco (`risk_score <= maxRiskScore`) e lista de permissão para ações de escrita (`is_write_action`) → violação retorna `REJECTED_POLICY_VIOLATION`.
-    - **G4:** Evidências obrigatórias (`evidence_refs` não vazio / mínimo da política e `evidence_coverage >= minEvidenceCoverage`) → falha retorna `REJECTED_INSUFFICIENT_EVIDENCE`.
-  - Emite o evento `ReceiptSealed` e retorna `SealedReceipt` contendo `model_name`, `model_version` exata (nunca alias), `policy_id`, `policy_version`, `context_hash`, `evidence_coverage`, `risk_score`, `safety_plane_decision` (incluindo `veto_hash`), `decision_code` e `receipt_hash`.
+  - Expõe `evaluate(Proposal, bytes signature)` e `evaluateWithCompliance(Proposal, ComplianceContext, bytes signature)` impondo **G1 → G2 → G3 → G4** em ordem estrita e modo *fail-closed*.
+  - Emite `ReceiptSealed` e `ReceiptComplianceSealed`, selando vínculo imutável a `consent_scope`, `pii_commitment`, `regulatory_trail_hash` e `pinned_model_id` já no Estágio 1 sem migração posterior.
+- **`WormGraphN1Anchor.sol`**:
+  - Compõe `@agievm/WormGraphReceiptAnchor.sol` sem duplicá-lo para ancorar recibos N1 aprovados e episódios `HumanDecision` assinados exclusivamente por atendentes humanos via `ISignatureVerifier`.
+  - Propostas vetadas (PII proibido ou consentimento revogado) nunca podem ser ancoradas nem gerar `HumanDecision`.
 
 ## Suítes de Testes (`test/agi-n1/`)
+
+- `test/agi-n1/AgiN1Stage0.t.sol` (13 testes do Stage 0 — M0 + M1)
+- `test/agi-n1/AgiN1GovernanceCompliance.t.sol` (7 testes de governança N1 `pin`/`promote`/`resolve`, guarda de PII *fail-closed*, `consent_scope`, conformidade M6 e ancoragem WormGraph N1 + `HumanDecision`)
 
 - **`test/agi-n1/AgiN1Stage0.t.sol`**: 13 testes de baseline do Estágio 0 (M1).
 - **`test/agi-n1/AgiN1Stage1To3.t.sol`**: testes Foundry cobrindo ancoragem MMR + `HumanDecision` (Estágio 1), guarda de PII e `consent_scope` (Estágio 3) e ciclo `pin`/`promote`/`resolve` com integridade de replay histórico (Estágio 3).
