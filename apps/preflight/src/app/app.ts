@@ -1,5 +1,4 @@
-import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild} from '@angular/core';
-import {CommonModule} from '@angular/common';
+import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild, viewChildren} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {
   ArkheLedger,
@@ -9,15 +8,32 @@ import {
   TrustPolicy,
   VerificationMode
 } from './models/arkhe.types';
+import {
+  C2paVerifiedStatus,
+  ClopperPearsonResult,
+  MmrEdgeVisual,
+  MmrMountainResult,
+  MmrNodeVisual,
+  MmrSvgVisual
+} from './models/tab-views.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, base58Encode} from './services/crypto-utils';
-import {AccessibleFileUploadComponent} from './components/accessible-file-upload.component';
-import {AccessibleDialogComponent} from './components/accessible-dialog.component';
 import {PREFLIGHT_VERSION} from './preflight-version';
+import {CockpitTabComponent} from './components/cockpit-tab.component';
+import {AudioTabComponent} from './components/audio-tab.component';
+import {MatrixTabComponent} from './components/matrix-tab.component';
+import {MmrTabComponent} from './components/mmr-tab.component';
+import {C2paTabComponent} from './components/c2pa-tab.component';
+import {SolanaTabComponent} from './components/solana-tab.component';
+import {CalibrationTabComponent} from './components/calibration-tab.component';
+import {SelftestTabComponent} from './components/selftest-tab.component';
+import {EditorTabComponent} from './components/editor-tab.component';
+
+export type {MmrEdgeVisual, MmrNodeVisual};
 
 export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
 
@@ -32,28 +48,21 @@ export type NavTab =
   | 'selftest' 
   | 'editor';
 
-export interface MmrNodeVisual {
-  id: string;
-  label: string;
-  x: number;
-  y: number;
-  height: number;
-  isPeak: boolean;
-  isInPath: boolean;
-  isTargetLeaf: boolean;
-}
-
-export interface MmrEdgeVisual {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-}
-
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
-  imports: [CommonModule, MatIconModule, AccessibleFileUploadComponent, AccessibleDialogComponent],
+  imports: [
+    MatIconModule,
+    CockpitTabComponent,
+    AudioTabComponent,
+    MatrixTabComponent,
+    MmrTabComponent,
+    C2paTabComponent,
+    SolanaTabComponent,
+    CalibrationTabComponent,
+    SelftestTabComponent,
+    EditorTabComponent
+  ],
   templateUrl: './app.html',
   styleUrl: './app.css',
   host: {
@@ -129,10 +138,10 @@ export class App {
   private playbackTimer: ReturnType<typeof setInterval> | null = null;
 
   // C2PA verified objects
-  readonly c2paAVerified = signal<{integrity: string; signature: string; hard_binding: string; trust: string}>(
+  readonly c2paAVerified = signal<C2paVerifiedStatus>(
     this.scenarios()[0].c2paAVerified
   );
-  readonly c2paBVerified = signal<{integrity: string; signature: string; hard_binding: string; trust: string}>(
+  readonly c2paBVerified = signal<C2paVerifiedStatus>(
     this.scenarios()[0].c2paBVerified
   );
 
@@ -146,6 +155,8 @@ export class App {
   // Detail Modal / Inspector for Check
   readonly selectedCheck = signal<PreflightCheck | null>(null);
   readonly checkModalDialog = viewChild<ElementRef<HTMLElement>>('checkModalDialog');
+  readonly groupTabButtons = viewChildren<ElementRef<HTMLButtonElement>>('groupTab');
+  readonly navGroups: readonly NavGroup[] = ['verification', 'proofs', 'solana', 'tools'];
   private lastFocusedElement: HTMLElement | null = null;
   private lastTabByGroup: Record<NavGroup, NavTab> = {
     verification: 'cockpit',
@@ -210,7 +221,7 @@ export class App {
   });
 
   // Clopper-Pearson live calculation
-  readonly cpUpperComputed = computed(() => {
+  readonly cpUpperComputed = computed<ClopperPearsonResult>(() => {
     const k = this.cpFailures();
     const n = this.cpTrials();
     const alpha = this.cpAlpha();
@@ -231,7 +242,7 @@ export class App {
   }
 
   // MMR Mountain Calculation & Visual Tree
-  readonly calcMountainResult = computed(() => {
+  readonly calcMountainResult = computed<MmrMountainResult>(() => {
     const idx = this.calcLeafIndex();
     const count = this.calcLeafCount();
     try {
@@ -267,7 +278,7 @@ export class App {
   });
 
   // Visual SVG Tree Nodes for MMR
-  readonly mmrSvgVisual = computed(() => {
+  readonly mmrSvgVisual = computed<MmrSvgVisual>(() => {
     const count = this.calcLeafCount();
     const targetLeaf = this.calcLeafIndex();
     const nodes: MmrNodeVisual[] = [];
@@ -362,6 +373,8 @@ export class App {
     return bytes ? (bytes.length / 1024).toFixed(1) : '0';
   });
 
+  readonly cliOutput = computed(() => this.generateCliOutput());
+
   constructor() {
     this.destroyRef.onDestroy(() => {
       this.clearJsonVerifyTimer();
@@ -374,6 +387,7 @@ export class App {
     });
     this.audioARegistration = this.registerAudioBuffer('A', this.audioABytes());
     this.audioBRegistration = this.registerAudioBuffer('B', this.audioBBytes());
+    void this.loadHealthMetadata();
     void this.executeVerification();
   }
 
@@ -398,6 +412,28 @@ export class App {
 
   setGroup(group: NavGroup) {
     this.activeTab.set(this.lastTabByGroup[group]);
+  }
+
+  onGroupTabKeydown(event: KeyboardEvent, currentGroup: NavGroup) {
+    const currentIndex = this.navGroups.indexOf(currentGroup);
+    if (currentIndex === -1) return;
+
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (currentIndex + 1) % this.navGroups.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (currentIndex - 1 + this.navGroups.length) % this.navGroups.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = this.navGroups.length - 1;
+    }
+
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextGroup = this.navGroups[nextIndex];
+    this.setGroup(nextGroup);
+    this.groupTabButtons()[nextIndex]?.nativeElement.focus();
   }
 
   setTab(tab: NavTab) {

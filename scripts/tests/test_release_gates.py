@@ -35,13 +35,23 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.ONPREM_PROFILE_REL,
         rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
         rg.WINDOWS_RELEASE_WORKFLOW_REL,
+        ".github/workflows/reusable-windows-build-and-sign.yml",
         rg.WINDOWS_MSI_WORKFLOW_REL,
+        rg.PODMAN_CONTAINMENT_WORKFLOW_REL,
+        rg.PODMAN_PREPARE_SCRIPT_REL,
+        rg.PODMAN_VERIFIER_SCRIPT_REL,
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
         "integration/arkhe-crm-bridge/Cargo.toml",
-        rg.ONPREM_PROFILE_REL,
+        "packaging/core/deploy/compose.yaml",
         rg.ONPREM_REHEARSAL_SCRIPT_REL,
+        rg.ONPREM_REHEARSAL_HARNESS_REL,
         rg.ONPREM_ALERTS_REL,
+        "packaging/core/deploy/compose.yaml",
+        rg.PODMAN_CONTRACT_REL,
+        rg.PODMAN_VECTORS_REL,
+        rg.PODMAN_VERIFIER_REL,
+        rg.PODMAN_RUNNER_REL,
         rg.STATUS_MD_REL,
         rg.CLOSEOUT_MD_REL,
         rg.MANIFEST_REL,
@@ -117,6 +127,7 @@ class ReleaseGatesTests(unittest.TestCase):
             "salesforce_crm_bridge",
             "onprem_operational_signoffs",
             "windows_signed_release",
+            "podman_runtime_qualification",
         ):
             self.assertEqual(gates[gate_id]["code_readiness"]["status"], "READY", msg=gate_id)
             self.assertEqual(gates[gate_id]["external_evidence"]["status"], "OPEN", msg=gate_id)
@@ -131,11 +142,13 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertTrue(tp["code_readiness"]["windows_workflows_sha_pinned"])
         self.assertTrue(tp["code_readiness"]["cosign_oidc_attestation_configured"])
         self.assertTrue(tp["code_readiness"]["windows_msi_marked_unsigned_preview"])
-        self.assertEqual(tp["external_evidence"]["blocking_gates"], ["M1"])
+        self.assertEqual(tp["external_evidence"]["blocking_gates"], ["M1", "windows_signed_release"])
         self.assertFalse(tp["eligible"])
         self.assertEqual(tp["status"], "OPEN")
 
         self.assertTrue(ga["claims_production_readiness"])
+        self.assertIn("podman_runtime_qualification", ga["required_gates"])
+        self.assertIn("podman_runtime_qualification", ga["external_evidence"]["blocking_gates"])
         self.assertEqual(ga["onprem_signoffs"]["required_count"], 6)
         self.assertEqual(ga["onprem_signoffs"]["completed_count"], 0)
         self.assertEqual(ga["onprem_signoffs"]["status"], "OPEN")

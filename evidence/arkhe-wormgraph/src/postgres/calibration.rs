@@ -421,6 +421,68 @@ impl PgWormGraph {
         }
     }
 
+    /// Constant-time O(1) lookup of only the latest snapshot metadata row for a
+    /// cohort (avoiding `work_objects` and `wormgraph_records` joins on write paths).
+    pub async fn load_latest_calibration_snapshot_summary(
+        &self,
+        cohort: Digest32,
+    ) -> Result<Option<CalibrationSnapshotRow>, String> {
+        let mut tx = self.begin("arkhe_read").await?;
+        let row = sqlx::query(
+            "SELECT cohort_digest, snapshot_sequence, report_digest, history_digest,
+                    worker_record_hash, sample_count, minimum_samples, status
+             FROM public.calibration_snapshots
+             WHERE tenant_id = $1 AND cohort_digest = $2
+             ORDER BY snapshot_sequence DESC
+             LIMIT 1",
+        )
+        .bind(&self.tenant)
+        .bind(cohort.0.as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        row.as_ref().map(snapshot_from_row).transpose()
+    }
+
+    /// List all cohorts in the current tenant whose append-only `calibration_pairs`
+    /// count exceeds their latest materialized `calibration_snapshots.sample_count`
+    /// (or that have no snapshot yet). Used for startup recovery after unclean shutdown.
+    pub async fn list_stale_calibration_cohorts(&self) -> Result<Vec<Digest32>, String> {
+        let mut tx = self.begin("arkhe_read").await?;
+        let rows = sqlx::query(
+            "SELECT p.cohort_digest
+             FROM (
+                 SELECT cohort_digest, COUNT(*)::bigint AS pair_count
+                 FROM public.calibration_pairs
+                 WHERE tenant_id = $1
+                 GROUP BY cohort_digest
+             ) p
+             LEFT JOIN LATERAL (
+                 SELECT s.sample_count
+                 FROM public.calibration_snapshots s
+                 WHERE s.tenant_id = $1 AND s.cohort_digest = p.cohort_digest
+                 ORDER BY s.snapshot_sequence DESC
+                 LIMIT 1
+             ) latest ON TRUE
+             WHERE latest.sample_count IS NULL OR p.pair_count > latest.sample_count
+             ORDER BY p.cohort_digest ASC",
+        )
+        .bind(&self.tenant)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        rows.iter()
+            .map(|row| {
+                let raw: Vec<u8> = row.try_get("cohort_digest").map_err(|e| e.to_string())?;
+                digest_from_bytes(&raw, "cohort_digest")
+            })
+            .collect()
+    }
+
     /// Return all historical snapshots for a cohort in append order for auditability.
     pub async fn list_calibration_snapshots(
         &self,

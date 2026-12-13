@@ -8,7 +8,6 @@ alerting:
         - targets: ["alertmanager:9093"]
 
 rule_files:
-  - slo-rules.yml
   - rules/slo-recording-rules.yml
   - rules/slo-burn-rate-alerts.yml
 
@@ -22,7 +21,14 @@ scrape_configs:
     static_configs:
       - targets: ["otel-collector:8889"]
 
-  # --- Serviços Tier-1 instrumentados (legacy direct scrape kept during migration) ---
+  - job_name: otel-collector-internal
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["otel-collector:8888"]
+        labels:
+          service: otel-collector
+
+  # --- Serviços Tier-1 instrumentados (scrape direto canônico) ---
   - job_name: arkhe-verify
     metrics_path: /metrics
     static_configs:
@@ -30,6 +36,21 @@ scrape_configs:
         labels:
           service: arkhe-verify
           tier: tier1
+    metric_relabel_configs: &axum_metric_relabel_configs
+      - source_labels: [__name__]
+        regex: axum_http_requests_total
+        target_label: __name__
+        replacement: http_requests_total
+      - source_labels: [__name__]
+        regex: axum_http_requests_duration_seconds_(bucket|count|sum)
+        target_label: __name__
+        replacement: http_request_duration_seconds_$1
+      - source_labels: [endpoint]
+        regex: (.+)
+        target_label: path
+        replacement: $1
+      - action: labeldrop
+        regex: endpoint
 
   - job_name: arkhe-runtime
     metrics_path: /metrics
@@ -39,10 +60,6 @@ scrape_configs:
           service: arkhe-runtime
           tier: tier1
 
-  - job_name: otel-collector
-    static_configs:
-      - targets: ["otel-collector:8888", "otel-collector:8889"]
-
   - job_name: arkhe-billing-api
     metrics_path: /metrics
     static_configs:
@@ -50,6 +67,7 @@ scrape_configs:
         labels:
           service: arkhe-billing-api
           tier: tier1
+    metric_relabel_configs: *axum_metric_relabel_configs
 
   - job_name: arkhe-ask
     metrics_path: /metrics
@@ -58,6 +76,7 @@ scrape_configs:
         labels:
           service: arkhe-ask
           tier: tier1
+    metric_relabel_configs: *axum_metric_relabel_configs
 
   - job_name: l4-governance-gateway
     metrics_path: /metrics
@@ -66,6 +85,7 @@ scrape_configs:
         labels:
           service: l4-governance-gateway
           tier: tier1
+    metric_relabel_configs: *axum_metric_relabel_configs
 
   - job_name: omninode
     metrics_path: /metrics
@@ -94,6 +114,7 @@ scrape_configs:
       - targets: ["arkhe-solana-provenance-mcp:8080"]
         labels:
           service: arkhe-solana-provenance-mcp
+    metric_relabel_configs: *axum_metric_relabel_configs
 
   - job_name: arkhe-preflight
     metrics_path: /metrics
@@ -115,6 +136,7 @@ scrape_configs:
       - targets: ["arkhe-os-core:8080"]
         labels:
           service: arkhe-os-core
+    metric_relabel_configs: *axum_metric_relabel_configs
 
   - job_name: arkhe-ai-mcp
     metrics_path: /metrics
@@ -122,6 +144,7 @@ scrape_configs:
       - targets: ["arkhe-ai-mcp:8081"]
         labels:
           service: arkhe-ai-mcp
+    metric_relabel_configs: *axum_metric_relabel_configs
 
   - job_name: arkhe-evidence-service
     metrics_path: /metrics
@@ -129,3 +152,28 @@ scrape_configs:
       - targets: ["arkhe-evidence-service:9103"]
         labels:
           service: arkhe-evidence-service
+    metric_relabel_configs: *axum_metric_relabel_configs
+
+  - job_name: arkhe-broker-daemon
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["arkhe-broker-daemon:9105"]
+        labels:
+          service: arkhe-broker-daemon
+          tier: tier1
+
+  - job_name: arkhe-safety-daemon
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["arkhe-safety-daemon:9106"]
+        labels:
+          service: arkhe-safety-daemon
+          tier: tier1
+
+  - job_name: governance-sidecar
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["governance-sidecar:9107"]
+        labels:
+          service: governance-sidecar
+          tier: tier1
