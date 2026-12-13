@@ -132,9 +132,18 @@ class AgenticCognitiveCycle:
         ethics = self.ethics.evaluate(action or "", anchor, saturation)
         vetoed_first = ethics["verdict"] == "VETO"
         if vetoed_first:
-            fallback = [name for name in legal if name != action]
-            action = fallback[0] if fallback else action
-            ethics = self.ethics.evaluate(action or "", anchor, saturation)
+            chosen_action = None
+            chosen_ethics = self.ethics.evaluate("", anchor, saturation)
+            for candidate in legal:
+                if candidate == action:
+                    continue
+                cand_ethics = self.ethics.evaluate(candidate, anchor, saturation)
+                if cand_ethics["verdict"] != "VETO":
+                    chosen_action = candidate
+                    chosen_ethics = cand_ethics
+                    break
+            action = chosen_action
+            ethics = chosen_ethics
         return {
             "anchor": anchor,
             "raw": raw,

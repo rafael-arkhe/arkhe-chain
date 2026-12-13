@@ -12,7 +12,7 @@ use arkhe_runtime::{
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::load_runtime_policy_from_env,
     server::{build_router, LiveDispatchPipeline, LiveState},
-    telemetry::{http_trace_middleware, init_json_logging},
+    telemetry::init_json_logging,
     Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
