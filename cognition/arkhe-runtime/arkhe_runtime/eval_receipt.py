@@ -125,10 +125,14 @@ def pubkey_hex_from_private_hex(private_key_hex: str) -> str:
             reason="invalid_private_key",
         )
     priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
-    return priv.public_key().public_bytes(
-        encoding=Encoding.Raw,
-        format=PublicFormat.Raw,
-    ).hex()
+    return (
+        priv.public_key()
+        .public_bytes(
+            encoding=Encoding.Raw,
+            format=PublicFormat.Raw,
+        )
+        .hex()
+    )
 
 
 class EvaluatorKeyRegistry:
@@ -223,12 +227,8 @@ class EvaluatorKeyRegistry:
                 "Arquivo de chaves do avaliador deve ser objeto JSON.",
                 reason="invalid_key_file",
             )
-        revoked = {
-            self._normalize_pubkey(pk) for pk in raw.get("revoked_pubkeys", ())
-        }
-        trusted = {
-            self._normalize_pubkey(pk) for pk in raw.get("trusted_pubkeys", ())
-        } - revoked
+        revoked = {self._normalize_pubkey(pk) for pk in raw.get("revoked_pubkeys", ())}
+        trusted = {self._normalize_pubkey(pk) for pk in raw.get("trusted_pubkeys", ())} - revoked
         self._revoked = revoked
         self._trusted = trusted
 
@@ -366,7 +366,9 @@ class ConstitutionalEnvelopeSummary:
         requested = data.get("requested_capability_scope")
         if not isinstance(allowed, (list, tuple)) or not all(isinstance(x, str) for x in allowed):
             raise EvaluationReceiptError("allowed_capability_scope inválido.")
-        if not isinstance(requested, (list, tuple)) or not all(isinstance(x, str) for x in requested):
+        if not isinstance(requested, (list, tuple)) or not all(
+            isinstance(x, str) for x in requested
+        ):
             raise EvaluationReceiptError("requested_capability_scope inválido.")
         if not _is_strict_non_neg_int(data.get("max_weight_delta_bps")):
             raise EvaluationReceiptError("max_weight_delta_bps inválido.")
@@ -434,9 +436,7 @@ class EvaluationReceipt:
             "issued_at": self.issued_at,
             "metacognitive_profile": {
                 "error_recovery": str(self.metacognitive_profile["error_recovery"]),
-                "metacognitive_accuracy": str(
-                    self.metacognitive_profile["metacognitive_accuracy"]
-                ),
+                "metacognitive_accuracy": str(self.metacognitive_profile["metacognitive_accuracy"]),
             },
             "parent_digest": self.parent_digest,
             "receipt_id": self.receipt_id,
@@ -488,7 +488,12 @@ class EvaluationReceipt:
                 "signature_hex deve ser assinatura Ed25519 hexadecimal de 128 caracteres.",
                 reason="invalid_signature_format",
             )
-        for metric_field in ("delta_norm_e6", "budget_ratio_e6", "forgetting_estimate_e6", "issued_at"):
+        for metric_field in (
+            "delta_norm_e6",
+            "budget_ratio_e6",
+            "forgetting_estimate_e6",
+            "issued_at",
+        ):
             if not _is_strict_non_neg_int(data.get(metric_field)):
                 raise EvaluationReceiptError(
                     f"Campo {metric_field} inválido: {data.get(metric_field)!r}",
@@ -577,10 +582,14 @@ def sign_evaluation_receipt(
             reason="invalid_private_key",
         )
     priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
-    pub_hex = priv.public_key().public_bytes(
-        encoding=Encoding.Raw,
-        format=PublicFormat.Raw,
-    ).hex()
+    pub_hex = (
+        priv.public_key()
+        .public_bytes(
+            encoding=Encoding.Raw,
+            format=PublicFormat.Raw,
+        )
+        .hex()
+    )
 
     unsigned = EvaluationReceipt(
         schema_version=RECEIPT_SCHEMA_VERSION,
@@ -602,7 +611,9 @@ def sign_evaluation_receipt(
         signature_hex="00" * 64,
     )
     signature = priv.sign(unsigned.signing_bytes()).hex()
-    return EvaluationReceipt.from_mapping({**unsigned.signing_payload(), "signature_hex": signature})
+    return EvaluationReceipt.from_mapping(
+        {**unsigned.signing_payload(), "signature_hex": signature}
+    )
 
 
 def verify_evaluation_receipt(

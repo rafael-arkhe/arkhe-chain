@@ -33,7 +33,9 @@ DEFAULT_RESULTS_MD = ROOT / PHASE_B_RESULTS_REL
 
 
 def _load_canonical_verifier() -> Any:
-    spec = importlib.util.spec_from_file_location("_arkhe_canonical_verify_gate0_report", CANONICAL_VERIFIER_PATH)
+    spec = importlib.util.spec_from_file_location(
+        "_arkhe_canonical_verify_gate0_report", CANONICAL_VERIFIER_PATH
+    )
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load canonical Gate 0 verifier: {CANONICAL_VERIFIER_PATH}")
     mod = importlib.util.module_from_spec(spec)
@@ -93,8 +95,12 @@ def _format_legacy_error(err: str) -> str:
         r"Section 3 row #\1: expected exit=\2, got \3",
         err,
     )
-    err = re.sub(r"Section 3: Row #(\d+) expected overall=", r"Section 3 row #\1: expected overall=", err)
-    err = re.sub(r"Section 3: Row #(\d+) expected exit_code=", r"Section 3 row #\1: expected exit=", err)
+    err = re.sub(
+        r"Section 3: Row #(\d+) expected overall=", r"Section 3 row #\1: expected overall=", err
+    )
+    err = re.sub(
+        r"Section 3: Row #(\d+) expected exit_code=", r"Section 3 row #\1: expected exit=", err
+    )
     return err
 
 
@@ -139,7 +145,9 @@ def main(argv: list[str] | None = None) -> int:
             "for validating a returned Gate 0 audit report."
         )
     )
-    parser.add_argument("report", type=Path, help="Path to the completed GATE0-REPORT-TEMPLATE.md file")
+    parser.add_argument(
+        "report", type=Path, help="Path to the completed GATE0-REPORT-TEMPLATE.md file"
+    )
     parser.add_argument(
         "--results-md",
         type=Path,

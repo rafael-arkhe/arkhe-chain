@@ -1,5 +1,7 @@
 """Encryption helpers for vaultlite."""
+
 import os
+
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 

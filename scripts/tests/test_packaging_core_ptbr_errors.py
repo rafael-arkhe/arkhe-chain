@@ -25,7 +25,9 @@ def _load_module(name: str, path: Path):
 
 
 ARKHE_SDK = _load_module("arkhe_sdk", CORE_ROOT / "sdk" / "arkhe_sdk.py")
-PACKAGE_BUYER_KIT = _load_module("package_buyer_kit", CORE_ROOT / "scripts" / "package_buyer_kit.py")
+PACKAGE_BUYER_KIT = _load_module(
+    "package_buyer_kit", CORE_ROOT / "scripts" / "package_buyer_kit.py"
+)
 VERIFY_RELEASE = _load_module("verify_release", CORE_ROOT / "scripts" / "verify_release.py")
 VERIFY_GATE0 = _load_module("verify_gate0_report", CORE_ROOT / "scripts" / "verify_gate0_report.py")
 AUDIT_RECEIPT = _load_module("audit_receipt", CORE_ROOT / "audit_receipt.py")
@@ -148,7 +150,9 @@ class PackagingCorePtBrErrorTests(unittest.TestCase):
             bad_att = root / "att.json"
             bad_att.write_text("{invalido", encoding="utf-8")
             errs = VERIFY_GATE0.verify_attestation_bundle(bad_att, "a.zip", "0" * 64)
-            self.assertTrue(any("Falha ao interpretar JSON de atestação Sigstore" in e for e in errs))
+            self.assertTrue(
+                any("Falha ao interpretar JSON de atestação Sigstore" in e for e in errs)
+            )
             for e in errs:
                 self._assert_pt_br(e)
 

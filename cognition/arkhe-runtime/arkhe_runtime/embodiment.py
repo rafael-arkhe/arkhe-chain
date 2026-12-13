@@ -188,6 +188,7 @@ class _RustEtherCatBridge:
     def __init__(
         self,
         library_path: Path,
+        socket_path: str | Path | None = None,
         *,
         authorization_json: str | bytes | dict | None = None,
     ):
@@ -251,7 +252,10 @@ class _RustEtherCatBridge:
             ]
             self._lib.arkhe_ethercat_repair_cable.restype = ctypes.c_int32
 
-        self._socket_path = str(socket_path)
+        resolved_socket = socket_path or os.environ.get(
+            "ARKHE_ETHERCAT_SOCKET", DEFAULT_ETHERCAT_SOCKET_PATH
+        )
+        self._socket_path = str(resolved_socket)
         encoded_path = self._socket_path.encode("utf-8")
         self._handle = self._lib.arkhe_ethercat_connect(encoded_path, len(encoded_path))
         if not self._handle:
@@ -290,7 +294,9 @@ class _RustEtherCatBridge:
             )
         rc = self._authorize_dev_fn(self._handle)
         if rc != 0:
-            raise RuntimeError(f"falha na concessão de desenvolvimento da arkhe-barrier (código {rc})")
+            raise RuntimeError(
+                f"falha na concessão de desenvolvimento da arkhe-barrier (código {rc})"
+            )
 
     def step_action(self, action: str) -> dict:
         encoded = action.encode("utf-8")
@@ -302,9 +308,7 @@ class _RustEtherCatBridge:
             self._BUFFER_CAPACITY,
         )
         if written < 0:
-            raise EtherCatTransportError(
-                f"erro no ciclo PDO da ponte EtherCAT (código {written})"
-            )
+            raise EtherCatTransportError(f"erro no ciclo PDO da ponte EtherCAT (código {written})")
         return json.loads(self._buf.raw[:written].decode("utf-8"))
 
     def snapshot(self) -> dict:
@@ -513,9 +517,11 @@ class EtherCatHumanoidBody:
     def __init__(
         self,
         library_path: str | Path | None = None,
+        socket_path: str | Path | None = None,
         *,
         allow_simulation_fallback: bool = False,
         authorization_json: str | bytes | dict | None = None,
+        transport: str = "ipc",
     ):
         self._legacy_projection = SimulatedBody()
         self.transport = transport
@@ -523,6 +529,7 @@ class EtherCatHumanoidBody:
         if discovered is not None:
             self._bridge: _RustEtherCatBridge | _InMemory33DofFallback = _RustEtherCatBridge(
                 discovered,
+                socket_path=socket_path,
                 authorization_json=authorization_json,
             )
             self.backend = "rust-ethercat-bridge"
