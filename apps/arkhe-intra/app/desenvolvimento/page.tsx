@@ -1,5 +1,5 @@
 'use client';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, Search, X } from 'lucide-react';
 import { api, signLocally, signHexLocally } from '@/lib/client';
@@ -11,6 +11,7 @@ import {
   type User,
 } from '@/lib/types';
 import { PageTitle, Notice, LoadingCards, Digest } from '@/components/ui';
+import { useAnnounce } from '@/components/providers';
 
 type NativeChallenge = {
   signing_payload_hex: string;
@@ -27,6 +28,7 @@ const boundaryLabel: Record<string, string> = {
 
 export default function Development() {
   const client = useQueryClient();
+  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const owner = user.data?.role === 'owner';
   const overview = useQuery({
@@ -59,6 +61,35 @@ export default function Development() {
     refetchInterval: 5000,
   });
   const [nativeChallenge, setNativeChallenge] = useState<NativeChallenge | null>(null);
+  const prevDetailRef = useRef<{ id: string; state: string } | null>(null);
+  const prevPreviewRef = useRef<{ id: string; state: string; attempts: number } | null>(null);
+
+  useEffect(() => {
+    const run = detail.data;
+    if (!run) {
+      prevDetailRef.current = null;
+      return;
+    }
+    const prev = prevDetailRef.current;
+    if (prev && prev.id === run.id && prev.state !== run.state) {
+      announce(`Execução ${run.moduleId}: ${labels[run.state] || run.state}.`);
+    }
+    prevDetailRef.current = { id: run.id, state: run.state };
+  }, [detail.data?.id, detail.data?.moduleId, detail.data?.state, announce]);
+
+  useEffect(() => {
+    if (!selected || !preview.data) {
+      prevPreviewRef.current = null;
+      return;
+    }
+    const nextState = preview.data.state || 'Consultando';
+    const nextAttempts = preview.data.attempts || 0;
+    const prev = prevPreviewRef.current;
+    if (prev && prev.id === selected && (prev.state !== nextState || prev.attempts !== nextAttempts)) {
+      announce(`Preview nativo: ${nextState}, ${nextAttempts} tentativa(s).`);
+    }
+    prevPreviewRef.current = { id: selected, state: nextState, attempts: nextAttempts };
+  }, [selected, preview.data?.state, preview.data?.attempts, announce]);
 
   const modules = overview.data?.modules ?? [];
   const module = modules.find(row => row.id === moduleId);
@@ -236,24 +267,44 @@ export default function Development() {
             </section>
           </div>
 
-          <div className={detail.data ? 'panel development-panel' : undefined}>
-            <div role="status" aria-live="polite">
-              {detail.data ? (
-                <>
-                  <h2>
-                    {detail.data.moduleId} · {labels[detail.data.state] || detail.data.state}
-                  </h2>
-                  <p>
-                    {detail.data.proposal?.summary ||
-                      detail.data.failure ||
-                      'Aguardando resultado do trabalhador local.'}
-                  </p>
-                </>
-              ) : null}
-            </div>
-            {detail.data && (
-              <>
-                {detail.data.proposal?.files.map(file => (
+          <LiveStatus
+            visuallyHidden
+            message={
+              detail.data
+                ? `${detail.data.moduleId} · ${labels[detail.data.state] || detail.data.state}. ${
+                    detail.data.proposal?.summary ||
+                    detail.data.failure ||
+                    'Aguardando resultado do trabalhador local.'
+                  }`
+                : ''
+            }
+          />
+          <LiveStatus
+            visuallyHidden
+            message={
+              selected && !preview.error
+                ? `Preview nativo protegido: ${preview.data?.state || 'Consultando'} · tentativas: ${
+                    preview.data?.attempts || 0
+                  }${
+                    preview.data?.operationId
+                      ? ` · operação ${preview.data.operationId}`
+                      : ''
+                  }`
+                : ''
+            }
+          />
+
+          {detail.data && (
+            <section className="panel development-panel">
+              <h2>
+                {detail.data.moduleId} · {labels[detail.data.state] || detail.data.state}
+              </h2>
+              <p>
+                {detail.data.proposal?.summary ||
+                  detail.data.failure ||
+                  'Aguardando resultado do trabalhador local.'}
+              </p>
+              {detail.data.proposal?.files.map(file => (
                 <details key={file.path}>
                   <summary>{file.path}</summary>
                   <pre>{file.content}</pre>

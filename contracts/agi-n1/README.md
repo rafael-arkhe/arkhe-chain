@@ -1,0 +1,70 @@
+# AGI-N1 Stage 0 — Subárvore Foundry (M0 + M1 — Verifiable Walking Skeleton)
+
+Subárvore Foundry isolada do **Stage 0 (M0 + M1)** da **AGI-N1** em `rafael-arkhe/arkhe-chain` (vinculada ao loop `yo_uKT58g84`).
+
+Esta subárvore reutiliza integralmente os contratos canônicos da AGIEVM (`@agievm/ISignatureVerifier.sol`, `@agievm/ECDSAVerifier.sol` baseado em OpenZeppelin `ECDSA` sem `ecrecover` direto, e `@agievm/ModelRegistry.sol`) e os submódulos Git fixados em `contracts/agievm/lib/`, sem duplicação.
+
+## Contratos Implementados (`contracts/agi-n1/`)
+
+- **`AgiN1Types.sol`**:
+  - Biblioteca `AgiN1ReasonCodes` com os códigos canônicos: `APPROVED`, `REJECTED_INVALID_SIGNATURE`, `REJECTED_SAFETY_VETO`, `REJECTED_POLICY_VIOLATION`, `REJECTED_INSUFFICIENT_EVIDENCE` e `REJECTED_INDETERMINATE`.
+  - Estruturas `Proposal`, `SafetyDecision`, `SealedReceipt`, `GateDecision` e interfaces `IModelVersionRegistry` e `IAgiN1SafetyPlane`.
+- **`ModelVersionRegistry.sol`**:
+  - Adaptador de versionamento exato (`model_name` + `model_version`) que compõe o `ModelRegistry` canônico da AGIEVM como `gateAdapter`.
+  - Expõe `registerModel(modelName, modelVersion, modelAddress)`, `promote(modelName, modelVersion)` e `resolve(modelName, modelVersion)`.
+  - Rejeita strings vazias e aliases mutáveis (`latest`, `current`, `stable`, `prod`, `production`, `default`, `canary`, `staging`, `head`, `main`).
+- **`SafetyPlane.sol` (`AgiN1SafetyPlane`)**:
+  - Contrato independente (portão **G2**) que expõe `evaluate(Proposal) returns (SafetyDecision)`.
+  - Emite veto assinado não sobrescrevível (`SAFETY_VETO` com `approved = false`, `veto_hash` determinístico e `signature`) quando:
+    1. `risk_score > maxRiskScore`,
+    2. `action_type` está fora da lista de permissão (`allowedActionTypes`), ou
+    3. `pii_exposed == true` sem `consent_scope` (`consent_scope == bytes32(0)`).
+  - Suporta registro opcional de assinatura ECDSA do `safetySigner` validada via `ISignatureVerifier` (sem `ecrecover` direto).
+- **`ActionGate.sol` (`AgiN1ActionGate`)**:
+  - Expõe `evaluate(Proposal, bytes signature) returns (GateDecision)` impondo os portões **G1 → G2 → G3 → G4** em ordem estrita e modo **fail-closed**:
+    - **G1:** Verificação de assinatura via `ISignatureVerifier` sobre `context_hash + payload` e resolução exata `model_name + model_version` em `IModelVersionRegistry` → falha retorna `REJECTED_INVALID_SIGNATURE` (ou `REJECTED_INDETERMINATE` se a dependência estiver indisponível ou reverter).
+    - **G2:** Avaliação não sobrescrevível em `SafetyPlane.evaluate(Proposal)` → veto retorna `REJECTED_SAFETY_VETO` (ou `REJECTED_INDETERMINATE` se o `SafetyPlane` estiver indisponível ou reverter).
+    - **G3:** Política de risco (`risk_score <= maxRiskScore`) e lista de permissão para ações de escrita (`is_write_action`) → violação retorna `REJECTED_POLICY_VIOLATION`.
+    - **G4:** Evidências obrigatórias (`evidence_refs` não vazio / mínimo da política e `evidence_coverage >= minEvidenceCoverage`) → falha retorna `REJECTED_INSUFFICIENT_EVIDENCE`.
+  - Emite o evento `ReceiptSealed` e retorna `SealedReceipt` contendo `model_name`, `model_version` exata (nunca alias), `policy_id`, `policy_version`, `context_hash`, `evidence_coverage`, `risk_score`, `safety_plane_decision` (incluindo `veto_hash`), `decision_code` e `receipt_hash`.
+
+## Suíte de Testes (`test/agi-n1/AgiN1Stage0.t.sol`)
+
+Inclui os 7 testes obrigatórios do M1 (além de testes complementares de cobertura de borda):
+
+1. `test_g1_invalid_signature_rejects`
+2. `test_g2_safety_veto_blocks_approval`
+3. `test_g3_policy_violation_rejects`
+4. `test_g4_empty_evidence_rejects`
+5. `test_indeterminate_on_unavailable_dependency`
+6. `test_receipt_contains_model_version`
+7. `test_safety_veto_hash_in_receipt`
+
+## Como Executar Localmente
+
+```bash
+# 1. Inicializar os submódulos Foundry fixados (compartilhados com contracts/agievm)
+git submodule update --init --recursive contracts/agievm/lib/openzeppelin-contracts contracts/agievm/lib/forge-std
+
+# 2. Compilar e executar toda a suíte AGI-N1 Stage 0
+cd contracts/agi-n1
+forge build --force
+forge test -vv
+```
+
+## Hashes Canônicos de ABI (`keccak256` e `SHA-256`)
+
+Calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8, `solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`):
+
+| Contrato | `keccak256` | `SHA-256` |
+| --- | --- | --- |
+| `AgiN1ActionGate` (`ActionGate.sol`) | `0xf95449087998275fe6daab5f2ff4126a83ca48b6bfcb180239b5487b2d838b24` | `4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a` |
+| `AgiN1SafetyPlane` (`SafetyPlane.sol`) | `0x60326ee07ebe7e61384825fe19e2e435cb73a36f52f7e889adf954837fa0edc8` | `d3d6590190f74a8eebd473bbd0d9fad3fcfe64bccfb38a18c819d2dc738e3b7e` |
+| `ModelVersionRegistry` (`ModelVersionRegistry.sol`) | `0x69e58de8eb9bbdcdf783e944c1799263e5a79b0732a431af866558785deef2a0` | `a8570b0ee94df85d7e360ce066b967639f581ec16266dc2c50122b316457b513` |
+
+## Fora de Escopo deste PR
+
+Os itens abaixo estão explicitamente **fora de escopo** desta entrega (Stage 0 M0 + M1):
+
+- **M2 (Cliente Python em `rafael-arkhe/quadratic-agi`):** integração off-chain consumindo as ABIs publicadas será entregue em PR separado no repositório `quadratic-agi`.
+- **M4 (Teste Fork na Arbitrum Sepolia):** verificação fork contra redes externas não faz parte deste PR.

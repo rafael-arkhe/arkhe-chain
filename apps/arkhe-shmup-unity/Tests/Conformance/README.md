@@ -1,11 +1,11 @@
-# Desktop NUnit conformance
+# Conformidade desktop NUnit
 
-This suite crosses C# P/Invoke into a native Rust `cdylib`, using caller-owned
-buffers and the real `arkhe-core` parser/encoder. It is a desktop conformance
-adapter, not an implementation of Unity's `ILocalMatchVerifier`, signatures,
-ticket checking, replay verification, or the browser WASM ABI.
+Esta suíte cruza P/Invoke C# para uma `cdylib` Rust nativa, usando buffers
+de propriedade do chamador e o parser/codificador real de `arkhe-core`. Trata-se de um adaptador
+de conformidade desktop, não de uma implementação do `ILocalMatchVerifier` do Unity, assinaturas,
+verificação de tickets, verificação de replay ou da ABI WASM de navegador.
 
-From the repository root in PowerShell:
+A partir da raiz do repositório no PowerShell:
 
 ```powershell
 cargo build --locked --manifest-path apps/arkhe-shmup-unity/Tests/Conformance/native/Cargo.toml --target-dir target/unity-conformance
@@ -15,32 +15,32 @@ $env:ARKHE_CONFORMANCE_LIBRARY = Join-Path $PWD "target/unity-conformance/debug/
 dotnet test apps/arkhe-shmup-unity/Tests/Conformance/Conformance.csproj --configuration Release --no-restore --logger "trx;LogFileName=desktop-conformance.trx" --results-directory TestResults/desktop-conformance
 ```
 
-The workflow `.github/workflows/unity-conformance.yml` runs the same suite on
-Windows and Linux on push, pull request, or manual dispatch. A test failure fails
-the job; TRX results are uploaded even on failure. Repository branch protection
-must require these jobs if merge blocking is desired; this file does not change
-GitHub repository settings.
+O workflow `.github/workflows/unity-conformance.yml` executa a mesma suíte no
+Windows e no Linux em push, pull request ou disparo manual. Uma falha de teste falha
+o job; resultados TRX são enviados mesmo em caso de falha. A proteção de branch do repositório
+precisa exigir esses jobs se o bloqueio de merge for desejado; este arquivo não altera
+configurações do repositório no GitHub.
 
-The 40 tests comprise 37 vector cases, an exact count/unique-ID/ACCEPT/REJECT
-corpus check, `LargePayload_NoMarshalingCorruption`, and a short-output-buffer
-check. Every accepted vector compares both canonical CBOR and `record_hash`
-against the independent reference; `record_hash` here is the core object digest.
-Rejection must return the explicit rejection code, not an ABI error or trap.
-All successful output writes use pinned buffers with 16-byte canaries on each
-side. The large-array test checks 10,000 digests, identical responses from two
-calls, and agreement with the reference. Short output must leave memory untouched.
+Os 40 testes compreendem 37 casos de vetor, uma verificação exata de contagem/ID único/ACCEPT/REJECT
+do corpus, `LargePayload_NoMarshalingCorruption` e uma verificação de buffer de saída curto.
+Todo vetor aceito compara tanto o CBOR canônico quanto `record_hash`
+contra a referência independente; `record_hash` aqui é o digest central do objeto.
+Rejeição deve retornar o código explícito de rejeição, não um erro de ABI ou trap.
+Todas as escritas de saída bem-sucedidas usam buffers fixados com canários de 16 bytes em cada
+lado. O teste de array grande verifica 10.000 digests, respostas idênticas de duas
+chamadas e concordância com a referência. Saída curta deve deixar a memória intocada.
 
-Input JSON is UTF-8 transferred as bytes, including Unicode and full-width
-integers without conversion through C# floating-point values. This does not
-exercise a Unity typed-object codec: the production codec remains unimplemented.
+O JSON de entrada é UTF-8 transferido como bytes, incluindo Unicode e inteiros de largura completa
+sem conversão por valores de ponto flutuante C#. Isso não
+exercita um codec de objetos tipados do Unity: o codec de produção permanece não implementado.
 
-## Local evidence — 2026-10-28
+## Evidência local — 2026-10-28
 
-Windows x64, .NET 8 test target, Rust 1.96.0: 40 passed, 0 failed, 0 skipped.
-The build completed with zero C# warnings/errors. TRX:
+Windows x64, alvo de teste .NET 8, Rust 1.96.0: 40 aprovados, 0 falhas, 0 ignorados.
+A compilação concluiu com zero avisos/erros de C#. TRX:
 `TestResults/desktop-conformance/desktop-conformance.trx`.
 
-No remote CI execution was triggered from this workspace: it has no `.git`
-directory or identified remote. The Windows local run does not establish Linux,
-Unity Mono/IL2CPP, Android, iOS, C#↔WASM, WebGL, or cross-build reproducibility.
-Those remain separate execution gates, not inferred successes.
+Nenhuma execução remota de CI foi disparada a partir deste workspace: ele não possui diretório `.git`
+ou remoto identificado. A execução local no Windows não estabelece Linux,
+Unity Mono/IL2CPP, Android, iOS, C#↔WASM, WebGL ou reprodutibilidade entre builds.
+Esses permanecem gates separados de execução, não sucessos inferidos.

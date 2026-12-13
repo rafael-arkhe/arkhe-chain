@@ -1,6 +1,6 @@
 'use client';
 import Link from 'next/link';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, CheckCircle2, PlayCircle, Send, StopCircle } from 'lucide-react';
 import { api } from '@/lib/client';
@@ -12,6 +12,7 @@ import {
   type User,
 } from '@/lib/types';
 import { Digest, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { useAnnounce } from '@/components/providers';
 import { BenchResult, boundaryTone } from '@/components/bench-result';
 import { groups, proposalError, runScreen, screens } from '@/lib/bench.mjs';
 
@@ -42,6 +43,7 @@ function runStatusBadgeLabel(state: string): string {
 
 export default function Bench() {
   const queryClient = useQueryClient();
+  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const owner = user.data?.role === 'owner';
 
@@ -102,6 +104,20 @@ export default function Bench() {
     : (eligibleModules[0]?.id ?? moduleId);
 
   const activeRun = detail.data ?? selectedSummary;
+  const prevRunStatusRef = useRef<{ id: string; state: string } | null>(null);
+
+  useEffect(() => {
+    if (!activeRun) {
+      prevRunStatusRef.current = null;
+      return;
+    }
+    const prev = prevRunStatusRef.current;
+    if (prev && prev.id === activeRun.id && prev.state !== activeRun.state) {
+      announce(`Execução ${activeRun.moduleId}: ${runStatusBadgeLabel(activeRun.state)}.`);
+    }
+    prevRunStatusRef.current = { id: activeRun.id, state: activeRun.state };
+  }, [activeRun?.id, activeRun?.moduleId, activeRun?.state, announce]);
+
   const benchContext = activeRun ? { run: activeRun, preview: preview.data ?? null } : null;
   const view = runScreen(pane, stopped, benchContext);
   const count = draft.trim().length;
@@ -217,7 +233,13 @@ export default function Bench() {
                   <h2>Proposta selecionada</h2>
                   {activeRun ? <span className="bench-module-chip">{activeRun.moduleId}</span> : null}
                 </div>
-                <div role="status" aria-live="polite">
+                <LiveStatus
+                  message={
+                    activeRun
+                      ? `Proposta ${activeRun.moduleId}: ${runStatusBadgeLabel(activeRun.state)}`
+                      : 'Proposta selecionada: Sem execução'
+                  }
+                >
                   {activeRun ? (
                     <span className="boundary-chip" data-state={activeRun.state}>
                       {activeRun.state === 'passed' || activeRun.state === 'approved' ? (
@@ -230,7 +252,7 @@ export default function Bench() {
                       Sem execução
                     </span>
                   )}
-                </div>
+                </LiveStatus>
               </div>
 
               {activeRun ? (

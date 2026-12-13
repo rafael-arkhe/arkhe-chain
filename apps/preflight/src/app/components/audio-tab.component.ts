@@ -132,10 +132,11 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
               </button>
               <button
                 type="button"
+                aria-label="Restaurar áudio padrão do Deck A"
                 (click)="restoreAudio.emit('A')"
                 class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
                 title="Restaurar padrão">
-                <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
               </button>
             </div>
           </div>
@@ -242,10 +243,11 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
               </button>
               <button
                 type="button"
+                aria-label="Restaurar áudio padrão do Deck B"
                 (click)="restoreAudio.emit('B')"
                 class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
                 title="Restaurar padrão">
-                <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
               </button>
             </div>
           </div>

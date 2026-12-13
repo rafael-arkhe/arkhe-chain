@@ -12,7 +12,7 @@ arkhe-l10n = { path = "../../../../kernel/arkhe-l10n" }
 arkhe-observability = { path = "../../../../probes/arkhe-observability" }
 arkhe-platform = { path = "../arkhe-platform", features = ["http"] }
 arkhe-flow = { path = "../arkhe-flow" }
-arkhe-telemetry = { workspace = true, features = ["axum"] }
+arkhe-telemetry = { workspace = true, features = ["http"] }
 arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", features = ["full"] }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392", features = ["ml-dsa-65", "ed25519-legacy"] }
 arkhe-wormgraph = { path = "../../../../evidence/arkhe-wormgraph" }

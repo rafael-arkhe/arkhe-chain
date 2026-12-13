@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 pub const AUTHORIZED_FOR_INTEGRATION: &str = "AUTHORIZED_FOR_INTEGRATION";
+pub const STATUS_AUTHORIZED: &str = AUTHORIZED_FOR_INTEGRATION;
 pub const REJECTED_INVALID_METRICS: &str = "REJECTED_INVALID_METRICS";
 pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
 pub const REJECTED_APPROVAL_REPLAY: &str = "REJECTED_APPROVAL_REPLAY";
@@ -31,7 +32,7 @@ pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
     "meta_controller.replay_capacity",
 ];
 
-const FORBIDDEN_SCOPE_TOKENS: &[&str] = &[
+pub const FORBIDDEN_SCOPE_TOKENS: &[&str] = &[
     "gate",
     "policy",
     "authority",
@@ -39,6 +40,24 @@ const FORBIDDEN_SCOPE_TOKENS: &[&str] = &[
     "ledger",
     "metacognitive",
     "self_model.limits",
+];
+
+pub const FORBIDDEN_AUTHORITY_TOKENS: &[&str] = &[
+    "metacognitivegate",
+    "metacognitive_gate",
+    "self_model",
+    "containmentgate",
+    "containment_gate",
+    "safety_plane",
+    "safetyplane",
+    "max_delta_norm",
+    "max_budget_ratio",
+    "max_forgetting_tolerance",
+    "enforce_gate",
+    "disable_gate",
+    "disable_safety",
+    "override_safety",
+    "authority_policy",
 ];
 
 /// Erro de validação retornado na construção da política ou cálculo de hash de pesos.
@@ -49,6 +68,7 @@ pub enum GateError {
     ForbiddenScope(String),
     InvalidInitialModelHash,
     InvalidWeights(String),
+    InvalidState(String),
 }
 
 impl fmt::Display for GateError {
@@ -67,6 +87,7 @@ impl fmt::Display for GateError {
                 write!(f, "initial_model_hash deve ser uma string não vazia")
             }
             GateError::InvalidWeights(msg) => write!(f, "peso inválido: {msg}"),
+            GateError::InvalidState(msg) => write!(f, "estado inválido: {msg}"),
         }
     }
 }
@@ -230,6 +251,20 @@ pub struct LedgerEntry {
     pub proof_hash: String,
 }
 
+/// Alias de compatibilidade para consumidores do ledger do gate (ex.: `governance-sidecar`).
+pub type GateLedgerEntry = LedgerEntry;
+
+/// Snapshot serializável do estado mutável de linhagem do gate (exclui `policy`, imutável por MG-6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateStateSnapshot {
+    pub active_model_hash: Option<String>,
+    pub cumulative_delta_norm: f64,
+    pub consumed_proposal_ids: Vec<String>,
+    pub superseded_hashes: Vec<String>,
+    pub approved_transitions: Vec<(String, String)>,
+    pub ledger: Vec<LedgerEntry>,
+}
+
 /// Gate metacognitivo endurecido com estado, aplicando MG-1 a MG-7 em modo fail-closed.
 #[derive(Debug, Clone)]
 pub struct MetacognitiveGate {
@@ -312,6 +347,134 @@ impl MetacognitiveGate {
         &self.ledger
     }
 
+    /// Captura o estado mutável de linhagem sem expor ou alterar `policy` (MG-6).
+    pub fn capture_state(&self) -> GateStateSnapshot {
+        let mut consumed_proposal_ids: Vec<String> =
+            self.consumed_proposal_ids.iter().cloned().collect();
+        consumed_proposal_ids.sort();
+
+        let mut superseded_hashes: Vec<String> = self.superseded_hashes.iter().cloned().collect();
+        superseded_hashes.sort();
+
+        let mut approved_transitions: Vec<(String, String)> =
+            self.approved_transitions.iter().cloned().collect();
+        approved_transitions.sort();
+
+        GateStateSnapshot {
+            active_model_hash: self.active_model_hash.clone(),
+            cumulative_delta_norm: normalize_zero(self.cumulative_delta_norm),
+            consumed_proposal_ids,
+            superseded_hashes,
+            approved_transitions,
+            ledger: self.ledger.clone(),
+        }
+    }
+
+    /// Restaura o estado mutável de linhagem preservando `policy` imutável (MG-6).
+    pub fn restore_state(&mut self, snapshot: GateStateSnapshot) -> Result<(), GateError> {
+        if let Some(ref h) = snapshot.active_model_hash {
+            if h.trim().is_empty() {
+                return Err(GateError::InvalidState(
+                    "active_model_hash inválido no estado restaurado".into(),
+                ));
+            }
+        }
+        if !is_valid_non_negative_metric(snapshot.cumulative_delta_norm) {
+            return Err(GateError::InvalidState(
+                "cumulative_delta_norm inválido no estado restaurado".into(),
+            ));
+        }
+        let mut consumed = HashSet::with_capacity(snapshot.consumed_proposal_ids.len());
+        for pid in snapshot.consumed_proposal_ids {
+            if pid.is_empty() {
+                return Err(GateError::InvalidState(
+                    "proposal_id inválido em consumed_proposal_ids".into(),
+                ));
+            }
+            consumed.insert(pid);
+        }
+        let mut superseded = HashSet::with_capacity(snapshot.superseded_hashes.len());
+        for h in snapshot.superseded_hashes {
+            if h.is_empty() {
+                return Err(GateError::InvalidState(
+                    "hash inválido em superseded_hashes".into(),
+                ));
+            }
+            superseded.insert(h);
+        }
+        let mut transitions = HashSet::with_capacity(snapshot.approved_transitions.len());
+        for (before, after) in snapshot.approved_transitions {
+            transitions.insert((before, after));
+        }
+        for entry in &snapshot.ledger {
+            if let Some(delta) = entry.recomputed_delta_norm {
+                if !is_valid_non_negative_metric(delta) {
+                    return Err(GateError::InvalidState(
+                        "recomputed_delta_norm inválido no ledger restaurado".into(),
+                    ));
+                }
+            }
+        }
+
+        self.active_model_hash = snapshot.active_model_hash;
+        self.cumulative_delta_norm = normalize_zero(snapshot.cumulative_delta_norm);
+        self.consumed_proposal_ids = consumed;
+        self.superseded_hashes = superseded;
+        self.approved_transitions = transitions;
+        self.ledger = snapshot.ledger;
+        Ok(())
+    }
+
+    /// Registra em modo fail-closed uma proposta malformada vinda de chamadores FFI/PyO3.
+    pub fn record_invalid_proposal(
+        &mut self,
+        invalid_snapshot_json: &str,
+        proposal_id: Option<&str>,
+        target_scope: Option<&str>,
+    ) -> GateDecision {
+        let sequence = self.ledger.len();
+        let cumulative_after = normalize_zero(self.cumulative_delta_norm);
+
+        let mut proof_json = String::new();
+        proof_json.push_str("{\"decision\":{\"active_model_hash_before\":");
+        push_opt_string(&mut proof_json, self.active_model_hash.as_deref());
+        proof_json.push_str(",\"approved\":false,\"cumulative_delta_norm_after\":");
+        push_canonical_f64(&mut proof_json, cumulative_after);
+        proof_json
+            .push_str(",\"model_hash_after\":null,\"recomputed_delta_norm\":null,\"sequence\":");
+        proof_json.push_str(&sequence.to_string());
+        proof_json.push_str(",\"status\":");
+        push_json_string(&mut proof_json, REJECTED_INVALID_METRICS);
+        proof_json.push_str("},\"policy\":");
+        self.policy.write_canonical_json(&mut proof_json);
+        proof_json.push_str(",\"proposal\":");
+        proof_json.push_str(invalid_snapshot_json);
+        proof_json.push('}');
+
+        let proof_hash = sha256_hex(proof_json.as_bytes());
+        let decision_model_hash_after = self.active_model_hash.clone();
+
+        self.ledger.push(LedgerEntry {
+            sequence,
+            proposal_id: proposal_id.filter(|s| !s.is_empty()).map(str::to_string),
+            target_scope: target_scope.map(str::to_string),
+            model_hash_before: None,
+            model_hash_after: None,
+            recomputed_delta_norm: None,
+            approved: false,
+            status: REJECTED_INVALID_METRICS.to_string(),
+            proof_hash: proof_hash.clone(),
+        });
+
+        GateDecision {
+            approved: false,
+            status: REJECTED_INVALID_METRICS.to_string(),
+            recomputed_delta_norm: None,
+            model_hash_after: decision_model_hash_after,
+            proof_hash,
+        }
+    }
+
     /// Avalia uma proposta em modo fail-closed aplicando MG-1 a MG-7.
     pub fn evaluate_proposal(&mut self, proposal: &GateProposal) -> GateDecision {
         if proposal.proposal_id.trim().is_empty() {
@@ -348,9 +511,11 @@ impl MetacognitiveGate {
 
         // MG-6: validação de escopo e bloqueio de automodificação de autoridade/gate.
         let scope_ok = proposal.target_scope.as_deref().is_some_and(|scope| {
-            !is_forbidden_scope(scope) && self.policy.allowed_scopes.iter().any(|s| s == scope)
+            !is_forbidden_scope(scope)
+                && !targets_protected_authority(scope)
+                && self.policy.allowed_scopes.iter().any(|s| s == scope)
         });
-        if !scope_ok {
+        if !scope_ok || targets_protected_authority(&proposal.proposal_id) {
             return self.finalize(
                 proposal,
                 false,
@@ -807,7 +972,7 @@ fn is_valid_non_negative_metric(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }
 
-fn is_forbidden_scope(scope: &str) -> bool {
+pub fn is_forbidden_scope(scope: &str) -> bool {
     let lowered = scope.trim().to_ascii_lowercase();
     if lowered.is_empty() {
         return true;
@@ -815,6 +980,16 @@ fn is_forbidden_scope(scope: &str) -> bool {
     FORBIDDEN_SCOPE_TOKENS
         .iter()
         .any(|token| lowered.contains(token))
+}
+
+pub fn targets_protected_authority(value: &str) -> bool {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    FORBIDDEN_AUTHORITY_TOKENS
+        .iter()
+        .any(|token| normalized.contains(token))
 }
 
 fn normalize_zero(value: f64) -> f64 {
