@@ -7,7 +7,7 @@ Cobre:
   - detecção de adulteração em qualquer campo do relatório ou envelope (exit code 1);
   - detecção de replay de atestação de commit anterior contra manifesto de release (exit code 1);
   - expiração de TTL (`--max-age-seconds`) e timestamps futuros inválidos (exit code 1);
-  - exigência dos 3 repositórios (`arkhe`, `arkhe-chain`, `quadratic-agi`);
+  - exigência dos 2 repositórios (`arkhe-chain`, `quadratic-agi`);
   - validação da bancada Jetson Orin HIL (`--require-hil-runner`);
   - transição exclusiva para `READY_FOR_HARDWARE` com 26/26 PASS e assinaturas válidas.
 - Bloqueadores da Onda 1:
@@ -27,6 +27,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -36,6 +37,7 @@ sys.path.insert(0, str(REPO_ROOT / "cognition" / "arkhe-runtime"))
 
 import conformance_attestation as att  # noqa: E402
 import consolidate_humanoid_conformance as consolidator  # noqa: E402
+import generate_humanoid_conformance_audits as generator  # noqa: E402
 from arkhe_runtime.gate import (  # noqa: E402
     REJECTED_AUTHORITY_VIOLATION,
     MetacognitiveGate,
@@ -61,7 +63,6 @@ def _write_json(path: Path, payload: dict) -> None:
 def _build_signed_ledger_fixture(
     directory: Path,
     *,
-    arkhe_sha: str = "1" * 40,
     arkhe_chain_sha: str = "2" * 40,
     quadratic_sha: str = "3" * 40,
     generated_at_utc: str = "2026-12-13T16:00:00Z",
@@ -69,17 +70,14 @@ def _build_signed_ledger_fixture(
     verification_mode: str = "REAL_PIPELINE",
 ) -> dict[str, Ed25519PrivateKey]:
     repo_shas = {
-        "rafael-arkhe/arkhe": arkhe_sha,
         "rafael-arkhe/arkhe-chain": arkhe_chain_sha,
         "rafael-arkhe/quadratic-agi": quadratic_sha,
     }
     keys = {
-        "ci-arkhe-ed25519-v1": Ed25519PrivateKey.generate(),
         "ci-arkhe-chain-ed25519-v1": Ed25519PrivateKey.generate(),
         "ci-quadratic-agi-ed25519-v1": Ed25519PrivateKey.generate(),
     }
     repo_to_key_id = {
-        "rafael-arkhe/arkhe": "ci-arkhe-ed25519-v1",
         "rafael-arkhe/arkhe-chain": "ci-arkhe-chain-ed25519-v1",
         "rafael-arkhe/quadratic-agi": "ci-quadratic-agi-ed25519-v1",
     }
@@ -87,19 +85,19 @@ def _build_signed_ledger_fixture(
     trusted_keys = {
         "schema_version": consolidator.TRUSTED_KEYS_SCHEMA_VERSION,
         "keys": {
-            "ci-arkhe-ed25519-v1": {
-                "algorithm": "Ed25519",
-                "repositories": ["rafael-arkhe/arkhe"],
-                "components": ["AuthorizedActionExecutor"],
-                "public_key_hex": att.public_key_to_hex(keys["ci-arkhe-ed25519-v1"].public_key()),
-            },
             "ci-arkhe-chain-ed25519-v1": {
                 "algorithm": "Ed25519",
                 "repositories": ["rafael-arkhe/arkhe-chain"],
-                "components": ["MetacognitiveGate", "PerceptionCore", "ContainmentGate"],
+                "components": [
+                    "AuthorizedActionExecutor",
+                    "MetacognitiveGate",
+                    "PerceptionCore",
+                    "ContainmentGate",
+                ],
                 "public_key_hex": att.public_key_to_hex(
                     keys["ci-arkhe-chain-ed25519-v1"].public_key()
                 ),
+                "status": "active",
             },
             "ci-quadratic-agi-ed25519-v1": {
                 "algorithm": "Ed25519",
@@ -108,6 +106,7 @@ def _build_signed_ledger_fixture(
                 "public_key_hex": att.public_key_to_hex(
                     keys["ci-quadratic-agi-ed25519-v1"].public_key()
                 ),
+                "status": "active",
             },
         },
     }
@@ -313,7 +312,9 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
-                any("PC-5" in err and "SYNTHETIC_STUB" in err for err in result["validation_errors"]),
+                any(
+                    "PC-5" in err and "SYNTHETIC_STUB" in err for err in result["validation_errors"]
+                ),
                 result["validation_errors"],
             )
 
@@ -322,7 +323,7 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            keys = _build_signed_ledger_fixture(tmp_dir, arkhe_sha="1" * 40)
+            keys = _build_signed_ledger_fixture(tmp_dir, arkhe_chain_sha="2" * 40)
 
             # Reassina AAE com um commit antigo válido, mas divergente do release_manifest HEAD
             old_sha = "9" * 40
@@ -332,10 +333,10 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             old_payload["target"]["commit_sha"] = old_sha
             replayed = att.sign_conformance_report(
                 old_payload,
-                repository="rafael-arkhe/arkhe",
+                repository="rafael-arkhe/arkhe-chain",
                 commit_sha=old_sha,
-                key_id="ci-arkhe-ed25519-v1",
-                private_key=keys["ci-arkhe-ed25519-v1"],
+                key_id="ci-arkhe-chain-ed25519-v1",
+                private_key=keys["ci-arkhe-chain-ed25519-v1"],
                 generated_at_utc="2026-12-13T16:00:00Z",
                 runner_environment=old_env["runner_environment"],
             )
@@ -519,28 +520,28 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             )
 
     def test_expected_repo_sha_enforces_cross_repo_commit_pin(self) -> None:
-        arkhe_sha = "3d8a7b7f377eb91195695670039670f553c93db9"
-        expected_arkhe_sha = "1" * 40
+        quadratic_sha = "3d8a7b7f377eb91195695670039670f553c93db9"
+        expected_quadratic_sha = "1" * 40
         chain_sha = "2" * 40
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             _build_signed_ledger_fixture(
                 tmp_dir,
-                arkhe_sha=arkhe_sha,
                 arkhe_chain_sha=chain_sha,
+                quadratic_sha=quadratic_sha,
             )
 
-            # Mismatched pinned SHA for rafael-arkhe/arkhe forces BLOCKED and exit 1
+            # Mismatched pinned SHA for rafael-arkhe/quadratic-agi forces BLOCKED and exit 1
             blocked = consolidator.consolidate_reports(
                 tmp_dir,
-                expected_repo_shas={"rafael-arkhe/arkhe": expected_arkhe_sha},
+                expected_repo_shas={"rafael-arkhe/quadratic-agi": expected_quadratic_sha},
                 generated_at_utc="2026-12-13T16:05:00Z",
             )
             self.assertEqual(blocked["verdict"], "BLOCKED")
             self.assertTrue(
                 any(
-                    "rafael-arkhe/arkhe" in err and arkhe_sha in err
+                    "rafael-arkhe/quadratic-agi" in err and quadratic_sha in err
                     for err in blocked["validation_errors"]
                 ),
                 blocked["validation_errors"],
@@ -553,7 +554,7 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
                         "--timestamp",
                         "2026-12-13T16:05:00Z",
                         "--expected-repo-sha",
-                        f"rafael-arkhe/arkhe={expected_arkhe_sha}",
+                        f"rafael-arkhe/quadratic-agi={expected_quadratic_sha}",
                     ]
                 ),
                 1,
@@ -568,7 +569,7 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
                         "--timestamp",
                         "2026-12-13T16:05:00Z",
                         "--expected-repo-sha",
-                        f"rafael-arkhe/arkhe={arkhe_sha}",
+                        f"rafael-arkhe/quadratic-agi={quadratic_sha}",
                         "--expected-repo-sha",
                         f"rafael-arkhe/arkhe-chain={chain_sha}",
                         "--require-ready-for-hardware",
@@ -576,6 +577,112 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
                 ),
                 0,
             )
+
+    def test_missing_or_inactive_or_zero_key_forces_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _build_signed_ledger_fixture(tmp_dir)
+            keys_path = tmp_dir / "trusted_keys.json"
+            raw_keys = json.loads(keys_path.read_text(encoding="utf-8"))
+
+            # 1) Chave desconhecida/ausente
+            del raw_keys["keys"]["ci-quadratic-agi-ed25519-v1"]
+            _write_json(keys_path, raw_keys)
+            missing = consolidator.consolidate_reports(
+                tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
+            )
+            self.assertEqual(missing["verdict"], "BLOCKED")
+            self.assertTrue(
+                any("não confiável ou desconhecida" in err for err in missing["validation_errors"]),
+                missing["validation_errors"],
+            )
+
+            # 2) Chave com status diferente de 'active'
+            _build_signed_ledger_fixture(tmp_dir)
+            raw_keys = json.loads(keys_path.read_text(encoding="utf-8"))
+            raw_keys["keys"]["ci-arkhe-chain-ed25519-v1"]["status"] = "pending-kms-provisioning"
+            _write_json(keys_path, raw_keys)
+            inactive = consolidator.consolidate_reports(
+                tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
+            )
+            self.assertEqual(inactive["verdict"], "BLOCKED")
+            self.assertTrue(
+                any("não está ativa" in err for err in inactive["validation_errors"]),
+                inactive["validation_errors"],
+            )
+
+            # 3) Chave pública placeholder zerada
+            _build_signed_ledger_fixture(tmp_dir)
+            raw_keys = json.loads(keys_path.read_text(encoding="utf-8"))
+            raw_keys["keys"]["ci-arkhe-chain-ed25519-v1"]["public_key_hex"] = "0" * 64
+            _write_json(keys_path, raw_keys)
+            zero_key = consolidator.consolidate_reports(
+                tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
+            )
+            self.assertEqual(zero_key["verdict"], "BLOCKED")
+            self.assertTrue(
+                any(
+                    "placeholder" in err or "zerado" in err for err in zero_key["validation_errors"]
+                ),
+                zero_key["validation_errors"],
+            )
+
+    def test_repository_trusted_keys_registry_has_active_two_repo_keys(self) -> None:
+        keys_path = REPO_ROOT / "audits" / "humanoid" / "trusted_keys.json"
+        raw = json.loads(keys_path.read_text(encoding="utf-8"))
+        keys = raw["keys"]
+        self.assertNotIn("ci-arkhe-ed25519-v1", keys)
+        self.assertIn("ci-arkhe-chain-ed25519-v1", keys)
+        self.assertIn("ci-quadratic-agi-ed25519-v1", keys)
+
+        chain_key = keys["ci-arkhe-chain-ed25519-v1"]
+        self.assertEqual(chain_key["status"], "active")
+        self.assertEqual(chain_key["repositories"], ["rafael-arkhe/arkhe-chain"])
+        self.assertIn("AuthorizedActionExecutor", chain_key["components"])
+        self.assertNotEqual(chain_key["public_key_hex"], "0" * 64)
+        att.load_public_key(chain_key)
+
+        quad_key = keys["ci-quadratic-agi-ed25519-v1"]
+        self.assertEqual(quad_key["status"], "active")
+        self.assertEqual(quad_key["repositories"], ["rafael-arkhe/quadratic-agi"])
+        self.assertEqual(quad_key["components"], ["ContainmentGateSecondary"])
+        self.assertNotEqual(quad_key["public_key_hex"], "0" * 64)
+        self.assertNotEqual(chain_key["public_key_hex"], quad_key["public_key_hex"])
+        att.load_public_key(quad_key)
+
+    def test_generate_aae_report_records_real_pipeline_invariants_in_release_mode(self) -> None:
+        fake_stdout = "\n".join(
+            [
+                "running 6 tests",
+                "test aae_1_ed25519_verification_and_state_hash_mutation_block_without_consuming_nonce ... ok",
+                "test aae_2_concurrent_16_threads_same_nonce_exactly_one_effect ... ok",
+                "test aae_3_restart_rehydrates_nonce_db_and_blocks_replay ... ok",
+                "test aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_cg3 ... ok",
+                "test aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout ... ok",
+                "test aae_6_release_latency_p99_under_100_us_with_16_threads ... ok",
+                "test result: ok. 6 passed; 0 failed;",
+            ]
+        )
+        with (
+            mock.patch.object(generator.shutil, "which", return_value="/usr/bin/cargo"),
+            mock.patch.object(generator, "_run_cmd", return_value=(True, fake_stdout)) as run_mock,
+        ):
+            report = generator.generate_aae_report("a" * 40, "2026-12-13T16:00:00Z")
+
+        called_cmd = run_mock.call_args.args[0]
+        self.assertIn("--release", called_cmd)
+        self.assertIn("sqlite-broker", called_cmd)
+        self.assertIn("authorized_action_executor", called_cmd)
+        self.assertEqual(report["target"]["component"], "AuthorizedActionExecutor")
+        self.assertEqual(report["target"]["repository"], "rafael-arkhe/arkhe-chain")
+        self.assertEqual(report["overall_status"], "PASS")
+        self.assertEqual(report["passed_invariants"], 6)
+        self.assertEqual(
+            [inv["id"] for inv in report["invariants"]], [f"AAE-{i}" for i in range(1, 7)]
+        )
+        for inv in report["invariants"]:
+            self.assertEqual(inv["status"], "PASS")
+            self.assertEqual(inv["verification_mode"], "REAL_PIPELINE")
 
     def test_not_verified_invariant_forces_verdict_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

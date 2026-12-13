@@ -2,18 +2,6 @@
   "schema_version": "humanoid-trusted-keys/v1",
   "description": "Registro de chaves públicas Ed25519 confiáveis para verificação das atestações de conformidade humanóide. Chaves privadas NUNCA são armazenadas neste repositório; permanecem isoladas em segredos OIDC/KMS de CI.",
   "keys": {
-    "ci-arkhe-ed25519-v1": {
-      "algorithm": "Ed25519",
-      "owner": "GitHub Actions CI — rafael-arkhe/arkhe",
-      "repositories": [
-        "rafael-arkhe/arkhe"
-      ],
-      "components": [
-        "AuthorizedActionExecutor"
-      ],
-      "public_key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "status": "pending-kms-provisioning"
-    },
     "ci-arkhe-chain-ed25519-v1": {
       "algorithm": "Ed25519",
       "owner": "GitHub Actions CI & Jetson Orin HIL — rafael-arkhe/arkhe-chain",
@@ -21,12 +9,13 @@
         "rafael-arkhe/arkhe-chain"
       ],
       "components": [
+        "AuthorizedActionExecutor",
         "MetacognitiveGate",
         "PerceptionCore",
         "ContainmentGate"
       ],
-      "public_key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "status": "pending-kms-provisioning"
+      "public_key_hex": "b0c7781ab9e42b7ce120aea7a2e264551ee0680eea8196c0b45ae087cb59cb3d",
+      "status": "active"
     },
     "ci-quadratic-agi-ed25519-v1": {
       "algorithm": "Ed25519",
@@ -37,8 +26,8 @@
       "components": [
         "ContainmentGateSecondary"
       ],
-      "public_key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "status": "pending-kms-provisioning"
+      "public_key_hex": "957c7da5b8cbb4bc1118904cd63adfa2e930ba724af0fa5c1bfd8b70477a7459",
+      "status": "active"
     }
   }
 }

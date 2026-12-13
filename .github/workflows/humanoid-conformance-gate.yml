@@ -50,6 +50,11 @@ on:
         required: false
         default: "86400"
         type: string
+      quadratic_agi_commit_sha:
+        description: "Commit SHA-1 de 40 caracteres fixado em rafael-arkhe/quadratic-agi para o manifesto de release"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -99,6 +104,9 @@ jobs:
       - name: Test Rust dual-tier perception & TensorRT backend contract (PC-1..PC-6)
         run: cargo test -p arkhe-perception -- --nocapture
 
+      - name: Test AuthorizedActionExecutor release suite (AAE-1..AAE-6, p99 <= 100 us)
+        run: cargo test --release -p arkhe-kernel --features sqlite-broker --test authorized_action_executor -- --nocapture
+
       - name: Generate live PerceptionCore audit report and verify HEAD freshness & PC-5 NOT_VERIFIED on CPU
         shell: bash
         env:
@@ -140,7 +148,7 @@ jobs:
       - name: Test signed Ed25519 consolidator, HEAD freshness, tamper/replay/TTL checks, and Wave 1 blockers
         run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
 
-      - name: Generate and sign arkhe-chain MG & CG attestations on main/tags/releases
+      - name: Generate and sign arkhe-chain MG, CG & AAE attestations on main/tags/releases
         if: github.event_name != 'pull_request'
         env:
           HUMANOID_CONFORMANCE_SIGNING_KEY_PEM: ${{ secrets.HUMANOID_CONFORMANCE_SIGNING_KEY_PEM }}
@@ -150,9 +158,9 @@ jobs:
           python3 scripts/generate_humanoid_conformance_audits.py \
             --output-dir /tmp/conformance-attestations \
             --key-id ci-arkhe-chain-ed25519-v1 \
-            --components mgate containment
+            --components mgate containment aae
 
-      - name: Upload signed MG & CG attestations
+      - name: Upload signed MG, CG & AAE attestations
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -227,6 +235,109 @@ jobs:
           name: humanoid-attestations-orin-hil-${{ github.sha }}
           path: /tmp/conformance-ledger
 
+      - name: Fetch pinned quadratic-agi secondary containment attestation and write release manifest
+        shell: bash
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+          INPUT_QUADRATIC_AGI_SHA: ${{ inputs.quadratic_agi_commit_sha }}
+          VAR_QUADRATIC_AGI_SHA: ${{ vars.QUADRATIC_AGI_CONFORMANCE_COMMIT_SHA }}
+          CROSS_REPO_TOKEN: ${{ secrets.CROSS_REPO_ATTESTATIONS_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/conformance-ledger
+          python3 - <<'PY'
+          import io
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+          import zipfile
+          from pathlib import Path
+
+          hex40 = re.compile(r"^[0-9a-f]{40}$")
+          ledger_dir = Path("/tmp/conformance-ledger")
+          chain_sha = os.environ["GITHUB_SHA"].strip().lower()
+          quadratic_sha = (
+              os.environ.get("INPUT_QUADRATIC_AGI_SHA", "").strip().lower()
+              or os.environ.get("VAR_QUADRATIC_AGI_SHA", "").strip().lower()
+          )
+
+          checked_in_manifest = Path("audits/humanoid/release_manifest.json")
+          if not quadratic_sha and checked_in_manifest.is_file():
+              raw = json.loads(checked_in_manifest.read_text(encoding="utf-8"))
+              quadratic_sha = (
+                  (raw.get("repositories") or {})
+                  .get("rafael-arkhe/quadratic-agi", "")
+                  .strip()
+                  .lower()
+              )
+
+          manifest = {
+              "schema_version": "humanoid-release-manifest/v1",
+              "repositories": {
+                  "rafael-arkhe/arkhe-chain": chain_sha,
+                  "rafael-arkhe/quadratic-agi": quadratic_sha,
+              },
+          }
+          (ledger_dir / "release_manifest.json").write_text(
+              json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+
+          if not hex40.match(quadratic_sha):
+              print(
+                  "Commit SHA de rafael-arkhe/quadratic-agi não informado ou inválido; "
+                  "consolidador permanecerá BLOCKED em modo fail-closed."
+              )
+              raise SystemExit(0)
+
+          token = os.environ.get("CROSS_REPO_TOKEN", "").strip() or os.environ.get("GITHUB_TOKEN", "").strip()
+          artifact_name = f"humanoid-attestations-quadratic-agi-{quadratic_sha}"
+          api_url = (
+              f"https://api.github.com/repos/rafael-arkhe/quadratic-agi/actions/artifacts"
+              f"?name={artifact_name}"
+          )
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          try:
+              req = urllib.request.Request(api_url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+              artifacts = [
+                  art for art in data.get("artifacts", [])
+                  if art.get("name") == artifact_name and not art.get("expired")
+              ]
+              if not artifacts:
+                  print(
+                      f"Artefato '{artifact_name}' não encontrado em rafael-arkhe/quadratic-agi; "
+                      "consolidador permanecerá BLOCKED."
+                  )
+                  raise SystemExit(0)
+              download_url = artifacts[0]["archive_download_url"]
+              dl_req = urllib.request.Request(download_url, headers=headers)
+              with urllib.request.urlopen(dl_req, timeout=60) as dl_resp:
+                  archive_bytes = dl_resp.read()
+              with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
+                  target_name = "containment_secondary_conformance_report.attestation.json"
+                  for member in zf.namelist():
+                      if Path(member).name == target_name:
+                          (ledger_dir / target_name).write_bytes(zf.read(member))
+                          print(f"Atestação secundária baixada de rafael-arkhe/quadratic-agi@{quadratic_sha[:12]}")
+                          break
+          except (urllib.error.URLError, KeyError, zipfile.BadZipFile) as exc:
+              print(
+                  f"Falha ao baixar atestação secundária de rafael-arkhe/quadratic-agi: {exc}; "
+                  "consolidador permanecerá BLOCKED."
+              )
+          PY
+
       - name: Consolidate signed attestations and enforce fail-closed hardware release gate
         env:
           GITHUB_SHA: ${{ github.sha }}
@@ -243,6 +354,7 @@ jobs:
           GATE_ARGS=(
             --audits-dir /tmp/conformance-ledger
             --trusted-keys audits/humanoid/trusted_keys.json
+            --release-manifest /tmp/conformance-ledger/release_manifest.json
             --max-age-seconds "$MAX_AGE_SECONDS"
             --require-head-sha
             --expected-repo-sha "rafael-arkhe/arkhe-chain=${GITHUB_SHA}"

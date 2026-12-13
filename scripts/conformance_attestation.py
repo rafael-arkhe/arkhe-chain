@@ -168,6 +168,10 @@ def load_public_key(entry: dict[str, Any]) -> Ed25519PublicKey:
         raw = bytes.fromhex(entry["public_key_hex"].strip())
         if len(raw) != 32:
             raise ValueError("public_key_hex deve conter exatamente 32 bytes")
+        if raw == bytes(32):
+            raise ValueError(
+                "public_key_hex zerado (placeholder não provisionado) é rejeitado em modo fail-closed"
+            )
         return Ed25519PublicKey.from_public_bytes(raw)
     if "public_key_pem" in entry and isinstance(entry["public_key_pem"], str):
         key = serialization.load_pem_public_key(entry["public_key_pem"].encode("utf-8"))
@@ -319,6 +323,12 @@ def verify_conformance_envelope(
     if not isinstance(key_entry, dict):
         errors.append(f"Chave de assinatura não confiável ou desconhecida: '{key_id}'")
         return errors
+
+    key_status = key_entry.get("status")
+    if key_status is not None and key_status != "active":
+        errors.append(
+            f"Chave '{key_id}' não está ativa para verificação (status={key_status!r}; esperado 'active')"
+        )
 
     allowed_repos = key_entry.get("repositories")
     if isinstance(allowed_repos, list) and repo not in allowed_repos:

@@ -2,13 +2,13 @@
 """Consolidador fail-closed de conformidade assinada da arquitetura humanóide Arkhe.
 
 Valida envelopes criptograficamente assinados (`humanoid-conformance-attestation/v1`)
-com Ed25519 abrangendo os três repositórios canônicos:
-  - `rafael-arkhe/arkhe`         -> aae_conformance_report.attestation.json (AAE-1..AAE-6)
-  - `rafael-arkhe/arkhe-chain`   -> mgate_conformance_report.attestation.json (MG-1..MG-7)
+com Ed25519 abrangendo os dois repositórios canônicos:
+  - `rafael-arkhe/arkhe-chain`   -> aae_conformance_report.attestation.json (AAE-1..AAE-6)
+                                 -> mgate_conformance_report.attestation.json (MG-1..MG-7)
                                  -> perception_conformance_report.attestation.json (PC-1..PC-6)
                                  -> containment_conformance_report.attestation.json (CG-1..CG-7)
   - `rafael-arkhe/quadratic-agi` -> containment_secondary_conformance_report.attestation.json
-                                    (verificação secundária de ContainmentGate)
+                                    (verificação secundária de ContainmentGate: CG-3, CG-7)
 
 Regras fail-closed:
   1. Relatórios estáticos não assinados são SEMPRE rejeitados (`BLOCKED`, código de saída 1).
@@ -17,7 +17,7 @@ Regras fail-closed:
   3. Toda atestação deve respeitar o TTL máximo (`--max-age-seconds`); atestações
      expiradas ou com timestamp futuro inválido produzem `BLOCKED`.
   4. Todos os `commit_sha` devem corresponder exatamente ao manifesto de release
-     (`--release-manifest`) nos três repositórios (`arkhe`, `arkhe-chain`, `quadratic-agi`).
+     (`--release-manifest`) nos dois repositórios (`arkhe-chain`, `quadratic-agi`).
   5. Quando `--require-hil-runner` estiver ativo, `PerceptionCore` (`PC-5`) deve ter sido
      executado em runner Jetson Orin HIL (`jetson-orin-hil`) com aceleração de hardware
      TensorRT YOLOv8 + GPU stereo verificada.
@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -53,7 +55,8 @@ RELEASE_MANIFEST_SCHEMA_VERSION = "humanoid-release-manifest/v1"
 TRUSTED_KEYS_SCHEMA_VERSION = "humanoid-trusted-keys/v1"
 SPEC_DOCUMENT_PATH = "docs/humanoid/architecture-spec-v1.md"
 PRIMARY_REPOSITORY = "rafael-arkhe/arkhe-chain"
-EXTERNAL_REPOSITORY = "rafael-arkhe/arkhe"
+SECONDARY_REPOSITORY = "rafael-arkhe/quadratic-agi"
+EXTERNAL_REPOSITORY = SECONDARY_REPOSITORY
 
 VALID_STATUSES = frozenset({"PASS", "FAIL", "NOT_VERIFIED"})
 VALID_VERIFICATION_MODES = frozenset({"REAL_PIPELINE", "SYNTHETIC_STUB"})
@@ -62,7 +65,6 @@ REAL_PIPELINE_REQUIRED_INVARIANTS = frozenset({"PC-5", "PC-4", "AAE-6"})
 RELEASE_BLOCKERS: tuple[str, ...] = ("MG-6", "PC-3", "PC-6", "CG-3", "CG-7")
 
 REQUIRED_REPOSITORIES: tuple[str, ...] = (
-    "rafael-arkhe/arkhe",
     "rafael-arkhe/arkhe-chain",
     "rafael-arkhe/quadratic-agi",
 )
@@ -72,7 +74,7 @@ COMPONENT_FILES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
         "aae_conformance_report.attestation.json",
         "AuthorizedActionExecutor",
-        "rafael-arkhe/arkhe",
+        "rafael-arkhe/arkhe-chain",
         ("AAE-1", "AAE-2", "AAE-3", "AAE-4", "AAE-5", "AAE-6"),
     ),
     (
@@ -474,7 +476,7 @@ def consolidate_reports(
                 )
         else:
             try:
-                resolved_head = _resolve_git_head_sha()
+                resolved_head = _resolve_git_head_sha(repo_root)
             except RuntimeError as exc:
                 validation_errors.append(f"Erro de frescor HEAD para '{primary_repository}': {exc}")
 
@@ -569,9 +571,7 @@ def consolidate_reports(
                 status = entry["status"]
                 title = entry.get("title", "")
                 raw_mode = entry.get("verification_mode")
-                verification_mode = (
-                    raw_mode if raw_mode in VALID_VERIFICATION_MODES else "UNKNOWN"
-                )
+                verification_mode = raw_mode if raw_mode in VALID_VERIFICATION_MODES else "UNKNOWN"
             if status == "PASS":
                 pass_count += 1
             elif status == "NOT_VERIFIED":
@@ -710,9 +710,7 @@ def consolidate_reports(
     ]
 
     synthetic_stub_invariants = [
-        item["id"]
-        for item in invariant_matrix
-        if item["verification_mode"] == "SYNTHETIC_STUB"
+        item["id"] for item in invariant_matrix if item["verification_mode"] == "SYNTHETIC_STUB"
     ]
     real_pipeline_invariants = sum(
         1 for item in invariant_matrix if item["verification_mode"] == "REAL_PIPELINE"
@@ -786,7 +784,7 @@ def render_markdown(consolidated: dict[str, Any]) -> str:
         f"- **Invariantes restantes (Onda 2)**: `{summary['wave2_remaining_count']}`",
         f"- **Erros de validação/assinatura**: `{summary['validation_errors_count']}`",
         "",
-        "## Commits verificados nos 3 repositórios",
+        "## Commits verificados nos 2 repositórios",
         "",
         "| Repositório | Commit SHA |",
         "|---|---|",
@@ -879,7 +877,7 @@ def main(argv: list[str] | None = None) -> int:
         "--release-manifest",
         type=Path,
         default=None,
-        help="Caminho para release_manifest.json com HEAD SHAs dos 3 repositórios.",
+        help="Caminho para release_manifest.json com HEAD SHAs dos 2 repositórios.",
     )
     parser.add_argument(
         "--max-age-seconds",
@@ -943,9 +941,9 @@ def main(argv: list[str] | None = None) -> int:
         help="SHA-1 hex esperado para rafael-arkhe/arkhe-chain (padrão: git rev-parse HEAD).",
     )
     parser.add_argument(
-        "--expected-arkhe-sha",
+        "--expected-quadratic-sha",
         default=None,
-        help="SHA-1 hex esperado para rafael-arkhe/arkhe (ou variável ARKHE_EXPECTED_COMMIT_SHA).",
+        help="SHA-1 hex esperado para rafael-arkhe/quadratic-agi (ou variável QUADRATIC_AGI_EXPECTED_COMMIT_SHA).",
     )
     parser.add_argument(
         "--repo-root",
@@ -977,9 +975,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.expected_chain_sha:
         expected_commits[PRIMARY_REPOSITORY] = args.expected_chain_sha.strip().lower()
 
-    arkhe_sha = args.expected_arkhe_sha or os.environ.get("ARKHE_EXPECTED_COMMIT_SHA")
-    if arkhe_sha and EXTERNAL_REPOSITORY not in expected_commits:
-        expected_commits[EXTERNAL_REPOSITORY] = arkhe_sha.strip().lower()
+    quadratic_sha = args.expected_quadratic_sha or os.environ.get(
+        "QUADRATIC_AGI_EXPECTED_COMMIT_SHA"
+    )
+    if quadratic_sha and SECONDARY_REPOSITORY not in expected_commits:
+        expected_commits[SECONDARY_REPOSITORY] = quadratic_sha.strip().lower()
 
     if parse_errors:
         for err in parse_errors:
@@ -1062,7 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_ready_for_hardware and consolidated["verdict"] != "READY_FOR_HARDWARE":
         print(
             f"GATE DE RELEASE DE HARDWARE BLOQUEADO: veredito={consolidated['verdict']} "
-            f"(exige READY_FOR_HARDWARE com 26/26 PASS e atestações Ed25519 válidas nos 3 repositórios).",
+            f"(exige READY_FOR_HARDWARE com 26/26 PASS e atestações Ed25519 válidas nos 2 repositórios).",
             file=sys.stderr,
         )
         return 1

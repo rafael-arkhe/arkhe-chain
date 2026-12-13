@@ -3,9 +3,10 @@
 
 Executa verificações vivas no HEAD atual de `rafael-arkhe/arkhe-chain` e emite envelopes
 assinados (`humanoid-conformance-attestation/v1`) para:
-  - MetacognitiveGate (`MG-1..MG-7`) -> `mgate_conformance_report.attestation.json`
-  - PerceptionCore (`PC-1..PC-6`)    -> `perception_conformance_report.attestation.json`
-  - ContainmentGate (`CG-1..CG-7`)   -> `containment_conformance_report.attestation.json`
+  - AuthorizedActionExecutor (`AAE-1..AAE-6`) -> `aae_conformance_report.attestation.json`
+  - MetacognitiveGate (`MG-1..MG-7`)          -> `mgate_conformance_report.attestation.json`
+  - PerceptionCore (`PC-1..PC-6`)             -> `perception_conformance_report.attestation.json`
+  - ContainmentGate (`CG-1..CG-7`)            -> `containment_conformance_report.attestation.json`
 
 A chave privada Ed25519 é lida exclusivamente de segredos de ambiente de CI
 (`HUMANOID_CONFORMANCE_SIGNING_KEY_PEM`, `HUMANOID_CONFORMANCE_SIGNING_KEY_SEED_HEX`
@@ -52,6 +53,122 @@ def _run_cmd(cmd: list[str], cwd: Path = REPO_ROOT) -> tuple[bool, str]:
         text=True,
     )
     return proc.returncode == 0, proc.stdout.strip()
+
+
+def generate_aae_report(commit_sha: str, generated_at_utc: str) -> dict[str, Any]:
+    """Executa verificações vivas em `--release` de `AuthorizedActionExecutor` (`AAE-1..AAE-6`)."""
+    cargo = shutil.which("cargo")
+    cmd_str = (
+        "cargo test --release -p arkhe-kernel --features sqlite-broker "
+        "--test authorized_action_executor -- --nocapture"
+    )
+    if cargo:
+        ok_aae, output = _run_cmd(
+            [
+                cargo,
+                "test",
+                "--release",
+                "-p",
+                "arkhe-kernel",
+                "--features",
+                "sqlite-broker",
+                "--test",
+                "authorized_action_executor",
+                "--",
+                "--nocapture",
+            ]
+        )
+    else:
+        ok_aae, output = False, "cargo indisponível"
+
+    definitions = [
+        (
+            "AAE-1",
+            "Autorização assinada Ed25519 pré-atuação",
+            "Toda atuação física exige token Ed25519 válido emitido pelo AuthorizedActionExecutor e verificado antes da aplicação de PWM.",
+            "aae_1_ed25519_verification_and_state_hash_mutation_block_without_consuming_nonce",
+        ),
+        (
+            "AAE-2",
+            "Consumo transacional imediato de nonce",
+            "O journal SQLite garante consumo atômico at-most-once de nonce sob concorrência de 16 threads.",
+            "aae_2_concurrent_16_threads_same_nonce_exactly_one_effect",
+        ),
+        (
+            "AAE-3",
+            "Replay idempotente e preservação de UNCERTAIN",
+            "Reabertura após reinício reidrata o journal de nonces e bloqueia replay sem redespacho físico duplicado.",
+            "aae_3_restart_rehydrates_nonce_db_and_blocks_replay",
+        ),
+        (
+            "AAE-4",
+            "Vinculação criptográfica intenção-política-parâmetros e precedência safety plane",
+            "Clamps físicos da safety plane executam antes da verificação de token e violações de autoridade CG-3 são rejeitadas fail-closed.",
+            "aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_cg3",
+        ),
+        (
+            "AAE-5",
+            "Isolamento fail-closed com kill switch, indisponibilidade de dependência e watchdog",
+            "Kill switch, falha de dependência, corrupção de banco ou timeout de watchdog bloqueiam atuação em modo fail-closed.",
+            "aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout",
+        ),
+        (
+            "AAE-6",
+            "Orçamento de latência <= 100 us p99 sob 16 threads em modo --release",
+            "O caminho crítico de verificação Ed25519 + SafetyPlane + WAL opera com latência p99 <= 100 us sob 16 threads.",
+            "aae_6_release_latency_p99_under_100_us_with_16_threads",
+        ),
+    ]
+
+    invariants = []
+    for inv_id, title, req, test_fn in definitions:
+        test_passed = ok_aae and f"test {test_fn} ... ok" in output
+        invariants.append(
+            {
+                "id": inv_id,
+                "title": title,
+                "requirement": req,
+                "status": "PASS" if test_passed else "FAIL",
+                "verification_mode": "REAL_PIPELINE",
+                "wave": 2,
+                "evidence": {
+                    "files": [
+                        "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+                        "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+                    ],
+                    "test_case": test_fn,
+                    "command": cmd_str,
+                    "output_excerpt": output[-600:],
+                },
+            }
+        )
+
+    passed = sum(1 for inv in invariants if inv["status"] == "PASS")
+    return {
+        "schema_version": "humanoid-conformance-report/v1",
+        "report_type": "component_conformance_audit",
+        "task_id": "ci-audit-aae",
+        "generated_at_utc": generated_at_utc,
+        "target": {
+            "component": "AuthorizedActionExecutor",
+            "repository": REPOSITORY,
+            "branch": os.environ.get("GITHUB_REF_NAME", "main"),
+            "commit_sha": commit_sha,
+            "primary_files": [
+                "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+                "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+            ],
+        },
+        "specification": {
+            "document_path": SPEC_PATH,
+            "document_status": "PUBLISHED",
+            "invariant_range": "AAE-1..AAE-6",
+        },
+        "overall_status": "PASS" if passed == len(invariants) else "FAIL",
+        "passed_invariants": passed,
+        "total_invariants": len(invariants),
+        "invariants": invariants,
+    }
 
 
 def generate_mgate_report(commit_sha: str, generated_at_utc: str) -> dict[str, Any]:
@@ -383,8 +500,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--components",
         nargs="+",
-        choices=("mgate", "perception", "containment"),
-        default=["mgate", "containment"],
+        choices=("mgate", "perception", "containment", "aae"),
+        default=["mgate", "containment", "aae"],
         help="Subsistemas a auditar e assinar.",
     )
     parser.add_argument("--hil-orin", action="store_true")
@@ -398,6 +515,21 @@ def main(argv: list[str] | None = None) -> int:
     generated_at = utc_now_iso()
     private_key = load_private_key_from_env()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    if "aae" in args.components:
+        aae_report = generate_aae_report(commit_sha, generated_at)
+        env = sign_conformance_report(
+            aae_report,
+            repository=REPOSITORY,
+            commit_sha=commit_sha,
+            key_id=args.key_id,
+            private_key=private_key,
+            generated_at_utc=generated_at,
+            runner_environment=collect_runner_environment(args.hardware_profile),
+        )
+        (args.output_dir / "aae_conformance_report.attestation.json").write_text(
+            json.dumps(env, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
 
     if "mgate" in args.components:
         mgate_report = generate_mgate_report(commit_sha, generated_at)
