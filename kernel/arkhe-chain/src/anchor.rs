@@ -15,6 +15,13 @@ pub const MAX_BITCOIN_TX_BYTES: usize = 100 * 1024;
 pub const MAX_MERKLE_BRANCH_DEPTH: usize = 32;
 /// Upper bound on Bitcoin header chain length to bound CPU and memory during verification.
 pub const MAX_HEADER_CHAIN_DEPTH: usize = 256;
+/// Bitcoin mainnet and testnet minimum proof-of-work limit (`nBits` difficulty 1: `0x1d00ffff`).
+pub const POW_LIMIT_BITS_MAINNET: u32 = 0x1d00_ffff;
+/// Bitcoin regtest proof-of-work limit (`0x207fffff`), forbidden in production policies.
+#[cfg(test)]
+const POW_LIMIT_BITS_REGTEST: u32 = 0x207f_ffff;
+/// Work contributed by a single difficulty-1 block (`floor(2^256 / (target(0x1d00ffff) + 1))`).
+const MIN_MAINNET_BLOCK_WORK: u128 = 0x1_0001_0001;
 
 pub fn btc_op_return(state_root: &[u8; 32]) -> [u8; 37] {
     let mut out = [0u8; BTC_OP_RETURN_LEN];
@@ -135,20 +142,214 @@ fn compact_bits_to_target_be(bits: u32) -> Result<[u8; 32], ChainError> {
     Ok(target)
 }
 
-fn verify_header_pow(header: &[u8; 80]) -> Result<[u8; 32], ChainError> {
+fn verify_header_pow(
+    header: &[u8; 80],
+    max_target_be: &[u8; 32],
+) -> Result<([u8; 32], [u64; 4]), ChainError> {
     let bits = u32::from_le_bytes(
         header[72..76]
             .try_into()
             .map_err(|_| ChainError::BitcoinProof("invalid_header"))?,
     );
     let target_be = compact_bits_to_target_be(bits)?;
+    if target_be > *max_target_be {
+        return Err(ChainError::BitcoinProof("pow_difficulty_below_floor"));
+    }
     let hash_le = double_sha256(header);
     let mut hash_be = hash_le;
     hash_be.reverse();
     if hash_be > target_be {
         return Err(ChainError::BitcoinProof("pow_target_not_met"));
     }
-    Ok(hash_le)
+    Ok((hash_le, block_work_u256(&target_be)))
+}
+
+fn be32_to_u256(bytes: &[u8; 32]) -> [u64; 4] {
+    [
+        u64::from_be_bytes(bytes[24..32].try_into().expect("8 bytes")),
+        u64::from_be_bytes(bytes[16..24].try_into().expect("8 bytes")),
+        u64::from_be_bytes(bytes[8..16].try_into().expect("8 bytes")),
+        u64::from_be_bytes(bytes[0..8].try_into().expect("8 bytes")),
+    ]
+}
+
+fn u128_to_u256(value: u128) -> [u64; 4] {
+    [value as u64, (value >> 64) as u64, 0, 0]
+}
+
+fn u256_add_saturating(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let sum = (a[i] as u128) + (b[i] as u128) + carry;
+        out[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    if carry != 0 {
+        [u64::MAX; 4]
+    } else {
+        out
+    }
+}
+
+fn u256_ge(a: [u64; 4], b: [u64; 4]) -> bool {
+    for i in (0..4).rev() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+fn u256_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u128;
+    for i in 0..4 {
+        let ai = a[i] as u128;
+        let bi = (b[i] as u128) + borrow;
+        if ai >= bi {
+            out[i] = (ai - bi) as u64;
+            borrow = 0;
+        } else {
+            out[i] = ((1u128 << 64) + ai - bi) as u64;
+            borrow = 1;
+        }
+    }
+    out
+}
+
+fn u256_div(num: [u64; 4], den: [u64; 4]) -> [u64; 4] {
+    let mut quot = [0u64; 4];
+    let mut rem = [0u64; 4];
+    for bit in (0..256).rev() {
+        // rem <<= 1
+        rem[3] = (rem[3] << 1) | (rem[2] >> 63);
+        rem[2] = (rem[2] << 1) | (rem[1] >> 63);
+        rem[1] = (rem[1] << 1) | (rem[0] >> 63);
+        rem[0] <<= 1;
+        let num_bit = (num[bit / 64] >> (bit % 64)) & 1;
+        rem[0] |= num_bit;
+        if u256_ge(rem, den) {
+            rem = u256_sub(rem, den);
+            quot[bit / 64] |= 1u64 << (bit % 64);
+        }
+    }
+    quot
+}
+
+/// Exact Bitcoin Core block work `floor(2^256 / (target + 1))` = `(~target / (target + 1)) + 1`.
+fn block_work_u256(target_be: &[u8; 32]) -> [u64; 4] {
+    let target = be32_to_u256(target_be);
+    let not_target = [!target[0], !target[1], !target[2], !target[3]];
+    let target_plus_one = u256_add_saturating(target, [1, 0, 0, 0]);
+    u256_add_saturating(u256_div(not_target, target_plus_one), [1, 0, 0, 0])
+}
+
+/// Consensus trust policy enforced during offline Bitcoin SPV verification.
+///
+/// Requires a pinned non-zero checkpoint block hash (`headers[0].prev_block_hash`),
+/// a maximum allowed compact `nBits` PoW target floor, a minimum cumulative chainwork
+/// threshold, and a minimum confirmation depth. Production constructors always reject
+/// regtest difficulty (`0x207fffff`) and unpinned zero checkpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitcoinChainPolicy {
+    /// Pinned trusted checkpoint block hash (internal byte order).
+    #[serde(with = "serde_hex32")]
+    pub checkpoint_hash: [u8; 32],
+    /// Maximum allowed compact `nBits` PoW target (higher target = lower difficulty).
+    pub max_target_bits: u32,
+    /// Minimum cumulative chainwork required across all verified headers.
+    pub min_chainwork: u128,
+    /// Minimum confirmation depth required for SPV verification.
+    pub min_confirmations: u32,
+    /// Internal test-only override allowing regtest difficulty (`0x207fffff`).
+    /// Never deserialized from external input; production binaries always keep this `false`.
+    #[serde(skip)]
+    allow_regtest: bool,
+}
+
+impl BitcoinChainPolicy {
+    /// Construct a validated production Bitcoin SPV policy.
+    /// Rejects zero checkpoints, regtest or above-limit targets (`> 0x1d00ffff`),
+    /// zero chainwork thresholds, and out-of-bounds confirmation depths.
+    pub fn new(
+        checkpoint_hash: [u8; 32],
+        max_target_bits: u32,
+        min_chainwork: u128,
+        min_confirmations: u32,
+    ) -> Result<Self, ChainError> {
+        let policy = Self {
+            checkpoint_hash,
+            max_target_bits,
+            min_chainwork,
+            min_confirmations,
+            allow_regtest: false,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Standard Bitcoin mainnet SPV policy anchored at `checkpoint_hash`.
+    pub fn mainnet(checkpoint_hash: [u8; 32], min_confirmations: u32) -> Result<Self, ChainError> {
+        Self::new(
+            checkpoint_hash,
+            POW_LIMIT_BITS_MAINNET,
+            MIN_MAINNET_BLOCK_WORK.saturating_mul(min_confirmations as u128),
+            min_confirmations,
+        )
+    }
+
+    /// Standard Bitcoin testnet SPV policy anchored at `checkpoint_hash`.
+    /// Rejects regtest difficulty (`0x207fffff`) and unpinned checkpoints.
+    pub fn testnet(checkpoint_hash: [u8; 32], min_confirmations: u32) -> Result<Self, ChainError> {
+        Self::new(
+            checkpoint_hash,
+            POW_LIMIT_BITS_MAINNET,
+            MIN_MAINNET_BLOCK_WORK.saturating_mul(min_confirmations as u128),
+            min_confirmations,
+        )
+    }
+
+    /// Test-only regtest SPV policy permitting `0x207fffff` headers while still enforcing
+    /// pinned checkpoint linkage and cumulative chainwork.
+    #[cfg(test)]
+    pub fn regtest_for_tests(
+        checkpoint_hash: [u8; 32],
+        min_confirmations: u32,
+        min_chainwork: u128,
+    ) -> Self {
+        Self {
+            checkpoint_hash,
+            max_target_bits: POW_LIMIT_BITS_REGTEST,
+            min_chainwork,
+            min_confirmations,
+            allow_regtest: true,
+        }
+    }
+
+    /// Validate policy invariants and return the decoded maximum allowed big-endian PoW target.
+    pub fn validate(&self) -> Result<[u8; 32], ChainError> {
+        if self.checkpoint_hash == [0u8; 32] {
+            return Err(ChainError::BitcoinProof("unpinned_checkpoint"));
+        }
+        if self.min_confirmations == 0 {
+            return Err(ChainError::BitcoinProof("min_confirmations_zero"));
+        }
+        if self.min_confirmations as usize > MAX_HEADER_CHAIN_DEPTH {
+            return Err(ChainError::BitcoinProof("header_chain_out_of_bounds"));
+        }
+        if self.min_chainwork == 0 {
+            return Err(ChainError::BitcoinProof("invalid_chainwork_threshold"));
+        }
+        let max_target_be = compact_bits_to_target_be(self.max_target_bits)?;
+        if !self.allow_regtest {
+            let pow_limit_be = compact_bits_to_target_be(POW_LIMIT_BITS_MAINNET)?;
+            if max_target_be > pow_limit_be {
+                return Err(ChainError::BitcoinProof("pow_difficulty_below_floor"));
+            }
+        }
+        Ok(max_target_be)
+    }
 }
 
 /// Environment variables carrying raw Bitcoin private keys or WIF strings that are
@@ -335,12 +536,15 @@ impl AnchorProof {
         display.reverse();
         hex::encode(display)
     }
-    /// Verify the `OP_RETURN` payload, transaction ID, Merkle inclusion branch, header chain
-    /// continuity, proof-of-work targets, and minimum confirmation depth offline.
-    pub fn verify(&self, state_root: &[u8; 32], min_confirmations: u32) -> Result<(), ChainError> {
-        if min_confirmations == 0 {
-            return Err(ChainError::BitcoinProof("min_confirmations_zero"));
-        }
+    /// Verify the `OP_RETURN` payload, transaction ID, Merkle inclusion branch, pinned
+    /// checkpoint linkage, header chain continuity, proof-of-work difficulty floor,
+    /// cumulative chainwork threshold, and minimum confirmation depth offline.
+    pub fn verify(
+        &self,
+        state_root: &[u8; 32],
+        policy: &BitcoinChainPolicy,
+    ) -> Result<(), ChainError> {
+        let max_target_be = policy.validate()?;
         if self.raw_tx.is_empty() || self.raw_tx.len() > MAX_BITCOIN_TX_BYTES {
             return Err(ChainError::BitcoinProof("tx_size_out_of_bounds"));
         }
@@ -350,8 +554,8 @@ impl AnchorProof {
         if self.headers.is_empty() || self.headers.len() > MAX_HEADER_CHAIN_DEPTH {
             return Err(ChainError::BitcoinProof("header_chain_out_of_bounds"));
         }
-        if self.confirmations < min_confirmations
-            || self.headers.len() < min_confirmations as usize
+        if self.confirmations < policy.min_confirmations
+            || self.headers.len() < policy.min_confirmations as usize
             || self.headers.len() as u32 != self.confirmations
         {
             return Err(ChainError::BitcoinProof("insufficient_confirmations"));
@@ -383,13 +587,26 @@ impl AnchorProof {
             return Err(ChainError::BitcoinProof("merkle_root_mismatch"));
         }
 
-        // Verify PoW target and prev_block_hash continuity across the entire header chain.
-        let mut prev_hash = verify_header_pow(&self.headers[0])?;
+        // Enforce pinned checkpoint linkage on the anchor block's parent hash (bytes 4..36).
+        if self.headers[0][4..36] != policy.checkpoint_hash {
+            return Err(ChainError::BitcoinProof("checkpoint_mismatch"));
+        }
+
+        // Verify PoW difficulty floor, target satisfaction, prev_block_hash continuity,
+        // and cumulative chainwork across the entire header chain.
+        let (mut prev_hash, mut total_work) = verify_header_pow(&self.headers[0], &max_target_be)?;
         for header in &self.headers[1..] {
             if header[4..36] != prev_hash {
                 return Err(ChainError::BitcoinProof("header_chain_broken"));
             }
-            prev_hash = verify_header_pow(header)?;
+            let (hash, work) = verify_header_pow(header, &max_target_be)?;
+            prev_hash = hash;
+            total_work = u256_add_saturating(total_work, work);
+        }
+
+        let required_work = u128_to_u256(policy.min_chainwork);
+        if !u256_ge(total_work, required_work) {
+            return Err(ChainError::BitcoinProof("insufficient_chainwork"));
         }
 
         Ok(())
@@ -938,16 +1155,18 @@ impl AnchorPublisher {
     }
 
     /// Submete o `OP_RETURN` via `BitcoinAnchorTransport` e verifica offline a prova SPV
-    /// (PoW + ramo de Merkle + confirmações mínimas) antes de marcar `broadcast: true`.
+    /// (checkpoint fixado + piso de dificuldade + chainwork + ramo de Merkle + confirmações)
+    /// antes de marcar `broadcast: true`.
     pub fn publish_bitcoin<T: BitcoinAnchorTransport>(
         &self,
         state_root: &[u8; 32],
-        min_confirmations: u32,
+        policy: &BitcoinChainPolicy,
         transport: &T,
     ) -> Result<AnchorPlan, ChainError> {
+        policy.validate()?;
         let mut plan = self.plan(state_root)?;
-        let proof = transport.broadcast_op_return(&plan.op_return, min_confirmations)?;
-        proof.verify(state_root, min_confirmations)?;
+        let proof = transport.broadcast_op_return(&plan.op_return, policy.min_confirmations)?;
+        proof.verify(state_root, policy)?;
         plan.broadcast = true;
         plan.proof = Some(proof);
         Ok(plan)
@@ -992,9 +1211,8 @@ fn evm_address(value: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn mine_header(prev_hash: [u8; 32], merkle_root: [u8; 32]) -> [u8; 80] {
-        // Regtest-like compact target (0x207fffff): ~50% of hashes satisfy PoW.
-        let bits: u32 = 0x207f_ffff;
+    fn mine_header_with_bits(prev_hash: [u8; 32], merkle_root: [u8; 32], bits: u32) -> [u8; 80] {
+        let max_target_be = compact_bits_to_target_be(bits).expect("valid compact bits");
         let mut header = [0u8; 80];
         header[0..4].copy_from_slice(&1u32.to_le_bytes());
         header[4..36].copy_from_slice(&prev_hash);
@@ -1003,11 +1221,16 @@ mod tests {
         header[72..76].copy_from_slice(&bits.to_le_bytes());
         for nonce in 0u32..100_000 {
             header[76..80].copy_from_slice(&nonce.to_le_bytes());
-            if verify_header_pow(&header).is_ok() {
+            if verify_header_pow(&header, &max_target_be).is_ok() {
                 return header;
             }
         }
-        panic!("failed to mine synthetic regtest header");
+        panic!("failed to mine synthetic header");
+    }
+
+    fn mine_header(prev_hash: [u8; 32], merkle_root: [u8; 32]) -> [u8; 80] {
+        // Regtest-like compact target (0x207fffff): ~50% of hashes satisfy PoW.
+        mine_header_with_bits(prev_hash, merkle_root, POW_LIMIT_BITS_REGTEST)
     }
 
     fn synthetic_raw_tx(op_return: &[u8; 37]) -> Vec<u8> {
@@ -1042,6 +1265,8 @@ mod tests {
         }
     }
 
+    const TEST_CHECKPOINT: [u8; 32] = [0x01; 32];
+
     fn build_valid_proof(state_root: &[u8; 32], confirmations: u32) -> AnchorProof {
         let op_return = btc_op_return(state_root);
         let raw_tx = synthetic_raw_tx(&op_return);
@@ -1052,7 +1277,7 @@ mod tests {
         let merkle_root = compute_btc_merkle_root(txid, &merkle_branch, 1).unwrap();
 
         let mut headers = Vec::new();
-        let mut prev = [0x01; 32];
+        let mut prev = TEST_CHECKPOINT;
         for i in 0..confirmations {
             let root = if i == 0 { merkle_root } else { [i as u8; 32] };
             let h = mine_header(prev, root);
@@ -1076,11 +1301,12 @@ mod tests {
         let publisher = AnchorPublisher {
             evm_contract_address: "0x1111111111111111111111111111111111111111".into(),
         };
+        let policy = BitcoinChainPolicy::regtest_for_tests(TEST_CHECKPOINT, 3, 6);
 
         // AbsentBitcoinTransport fails closed.
         assert_eq!(
             publisher
-                .publish_bitcoin(&state_root, 3, &AbsentBitcoinTransport)
+                .publish_bitcoin(&state_root, &policy, &AbsentBitcoinTransport)
                 .unwrap_err(),
             ChainError::RpcAbsent
         );
@@ -1089,7 +1315,7 @@ mod tests {
         let plan = publisher
             .publish_bitcoin(
                 &state_root,
-                3,
+                &policy,
                 &MockTransport {
                     proof: proof.clone(),
                 },
@@ -1100,17 +1326,64 @@ mod tests {
     }
 
     #[test]
+    fn spv_proof_rejects_regtest_under_mainnet_and_testnet_policies() {
+        let state_root = [0x42; 32];
+        let proof = build_valid_proof(&state_root, 2);
+
+        // Production mainnet and testnet policies reject 0x207fffff regtest headers.
+        let mainnet = BitcoinChainPolicy::mainnet(TEST_CHECKPOINT, 2).unwrap();
+        assert_eq!(
+            proof.verify(&state_root, &mainnet).unwrap_err(),
+            ChainError::BitcoinProof("pow_difficulty_below_floor")
+        );
+
+        let testnet = BitcoinChainPolicy::testnet(TEST_CHECKPOINT, 2).unwrap();
+        assert_eq!(
+            proof.verify(&state_root, &testnet).unwrap_err(),
+            ChainError::BitcoinProof("pow_difficulty_below_floor")
+        );
+
+        // Production constructors reject regtest nBits and unpinned zero checkpoints.
+        assert_eq!(
+            BitcoinChainPolicy::new(TEST_CHECKPOINT, POW_LIMIT_BITS_REGTEST, 4, 2).unwrap_err(),
+            ChainError::BitcoinProof("pow_difficulty_below_floor")
+        );
+        assert_eq!(
+            BitcoinChainPolicy::mainnet([0u8; 32], 2).unwrap_err(),
+            ChainError::BitcoinProof("unpinned_checkpoint")
+        );
+        assert_eq!(
+            BitcoinChainPolicy::testnet([0u8; 32], 2).unwrap_err(),
+            ChainError::BitcoinProof("unpinned_checkpoint")
+        );
+
+        // Deserializing a regtest policy JSON fails closed because allow_regtest is skipped.
+        let raw_json = serde_json::json!({
+            "checkpoint_hash": hex::encode(TEST_CHECKPOINT),
+            "max_target_bits": POW_LIMIT_BITS_REGTEST,
+            "min_chainwork": 4,
+            "min_confirmations": 2
+        });
+        let deserialized: BitcoinChainPolicy = serde_json::from_value(raw_json).unwrap();
+        assert_eq!(
+            proof.verify(&state_root, &deserialized).unwrap_err(),
+            ChainError::BitcoinProof("pow_difficulty_below_floor")
+        );
+    }
+
+    #[test]
     fn spv_proof_rejects_unconfirmed_malformed_or_tampered_inputs() {
         let state_root = [0x55; 32];
         let publisher = AnchorPublisher {
             evm_contract_address: "0x1111111111111111111111111111111111111111".into(),
         };
+        let policy = BitcoinChainPolicy::regtest_for_tests(TEST_CHECKPOINT, 2, 4);
 
         // Insufficient confirmations.
         let short_proof = build_valid_proof(&state_root, 1);
         assert_eq!(
             publisher
-                .publish_bitcoin(&state_root, 2, &MockTransport { proof: short_proof })
+                .publish_bitcoin(&state_root, &policy, &MockTransport { proof: short_proof })
                 .unwrap_err(),
             ChainError::BitcoinProof("insufficient_confirmations")
         );
@@ -1121,7 +1394,7 @@ mod tests {
             publisher
                 .publish_bitcoin(
                     &state_root,
-                    2,
+                    &policy,
                     &MockTransport {
                         proof: wrong_root_proof
                     }
@@ -1134,7 +1407,7 @@ mod tests {
         let mut bad_merkle = build_valid_proof(&state_root, 2);
         bad_merkle.merkle_branch[0][0] ^= 0xff;
         assert_eq!(
-            bad_merkle.verify(&state_root, 2).unwrap_err(),
+            bad_merkle.verify(&state_root, &policy).unwrap_err(),
             ChainError::BitcoinProof("merkle_root_mismatch")
         );
 
@@ -1142,8 +1415,25 @@ mod tests {
         let mut broken_chain = build_valid_proof(&state_root, 2);
         broken_chain.headers[1][4] ^= 0x01;
         assert_eq!(
-            broken_chain.verify(&state_root, 2).unwrap_err(),
+            broken_chain.verify(&state_root, &policy).unwrap_err(),
             ChainError::BitcoinProof("header_chain_broken")
+        );
+
+        // Wrong pinned checkpoint hash.
+        let wrong_checkpoint_policy = BitcoinChainPolicy::regtest_for_tests([0xfe; 32], 2, 4);
+        let valid = build_valid_proof(&state_root, 2);
+        assert_eq!(
+            valid
+                .verify(&state_root, &wrong_checkpoint_policy)
+                .unwrap_err(),
+            ChainError::BitcoinProof("checkpoint_mismatch")
+        );
+
+        // Insufficient cumulative chainwork.
+        let high_work_policy = BitcoinChainPolicy::regtest_for_tests(TEST_CHECKPOINT, 2, 100);
+        assert_eq!(
+            valid.verify(&state_root, &high_work_policy).unwrap_err(),
+            ChainError::BitcoinProof("insufficient_chainwork")
         );
     }
 
@@ -1221,11 +1511,12 @@ mod tests {
         let publisher = AnchorPublisher {
             evm_contract_address: "0x2222222222222222222222222222222222222222".into(),
         };
-        // Unauthenticated client rejected with GatewayAuth.
+        let chain_policy = BitcoinChainPolicy::regtest_for_tests(TEST_CHECKPOINT, 2, 4);
+        // Unauthenticated client rejected with RpcAuth.
         let unauth = HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}"));
         assert_eq!(
             publisher
-                .publish_bitcoin(&state_root, 2, &unauth)
+                .publish_bitcoin(&state_root, &chain_policy, &unauth)
                 .unwrap_err(),
             ChainError::RpcAuth
         );
@@ -1233,7 +1524,9 @@ mod tests {
         // Authenticated client succeeds and validates SPV proof.
         let authed =
             HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}")).with_bearer_token("btc-secret");
-        let plan = publisher.publish_bitcoin(&state_root, 2, &authed).unwrap();
+        let plan = publisher
+            .publish_bitcoin(&state_root, &chain_policy, &authed)
+            .unwrap();
         assert!(plan.broadcast);
         assert_eq!(plan.proof.as_ref().unwrap().confirmations, 2);
     }
@@ -1372,7 +1665,8 @@ mod tests {
         let verified = rpc
             .broadcast_op_return_with_policy(&op_return, &policy, &signer)
             .unwrap();
-        verified.verify(&state_root, 2).unwrap();
+        let chain_policy = BitcoinChainPolicy::regtest_for_tests(TEST_CHECKPOINT, 2, 4);
+        verified.verify(&state_root, &chain_policy).unwrap();
         assert_eq!(verified.txid_display_hex(), txid_hex);
 
         // 3. RBF fee bump enforces cap and succeeds within cap.

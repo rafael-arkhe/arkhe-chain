@@ -170,6 +170,7 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body["alive"], true);
         assert_eq!(body["status"], "ok");
+        assert_eq!(body["service"], "omninode");
 
         let (status, body) = get_probe(health_addr, "/readyz").await;
         assert_eq!(status, 503);
@@ -236,6 +237,7 @@ mod tests {
         let (status, body) = get_probe(health_addr, "/readyz").await;
         assert_eq!(status, 200);
         assert_eq!(body["ready"], true);
+        assert_eq!(body["service"], "omninode");
 
         tokio::time::sleep(Duration::from_millis(90)).await;
 

@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { local } from './paths.mjs';
-import { cloneAccount, indexOwners, replayAccountLifecycle } from './account-state.mjs';
+import { cloneAccount, indexOwners, initialRoleHistory, replayAccountLifecycle } from './account-state.mjs';
 import { db } from './store.mjs';
 import { verifySignature } from './crypto.mjs';
 
@@ -65,7 +65,7 @@ function loadAccountSnapshot() {
   try {
     const bootstrap = JSON.parse(readFileSync(accountsPath, 'utf8'));
     const owners = indexOwners(bootstrap);
-    const enrolled = connection.prepare("SELECT a.value,r.approval_statement,r.approval_signature FROM enrolled_accounts a JOIN credential_requests r ON r.id=a.id WHERE r.status='approved'").all().map(row => {
+    const enrolled = connection.prepare("SELECT a.value,r.approval_statement,r.approval_signature,r.reviewed_at,r.reviewed_by FROM enrolled_accounts a JOIN credential_requests r ON r.id=a.id WHERE r.status='approved'").all().map(row => {
       const account = JSON.parse(row.value), statement = JSON.parse(row.approval_statement);
       const authority = owners.get(statement.actorId);
       const valid = authority && statement.domain === 'arkhe-intra/credential-approval/v1' && ['author', 'reviewer'].includes(account.role)
@@ -73,10 +73,10 @@ function loadAccountSnapshot() {
         && statement.accessCommitment === hash(account.salt + ':' + account.passwordHash)
         && verifySignature(row.approval_statement, row.approval_signature, authority.publicKey);
       if (!valid) throw new Error('Invalid credential approval evidence.');
-      return account;
+      return { ...account, createdAt: row.reviewed_at || null, approvedBy: row.reviewed_by || statement.actorId || null };
     });
     const base = [...bootstrap, ...enrolled];
-    const initial = new Map(base.map(user => [user.id, { ...user, revision: 0, revoked: false, keyHistory: [] }]));
+    const initial = new Map(base.map(user => [user.id, { ...user, revision: 0, revoked: false, keyHistory: [], roleHistory: initialRoleHistory(user) }]));
     const rows = connection.prepare('SELECT * FROM account_lifecycle ORDER BY seq').all();
     const replayed = replayAccountLifecycle(initial, owners, rows);
     const snapshot = {

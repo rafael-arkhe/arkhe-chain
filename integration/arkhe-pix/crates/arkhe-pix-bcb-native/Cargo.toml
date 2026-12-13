@@ -21,6 +21,8 @@ x509 = [
     "dep:x509-ocsp",
 ]
 psp-http = [
+    "dep:base64",
+    "dep:hex",
     "dep:rustls",
     "dep:rustls-pemfile",
     "dep:rustls-pki-types",
@@ -31,6 +33,7 @@ hsm-pkcs11 = [
     "dep:cryptoki",
 ]
 kms-aws = [
+    "dep:base64",
     "dep:hex",
     "dep:hmac",
     "dep:rustls",
@@ -42,12 +45,12 @@ kms-aws = [
 
 [dependencies]
 arkhe-pix-bcb = { workspace = true }
-base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
-# Optional: shared crypto/encoding for psp-http and cloud-kms
+# Optional: psp-http / kms-aws (remote signer & AWS KMS SigV4 signing adapter)
+base64 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }
 

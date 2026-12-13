@@ -48,6 +48,7 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   assert.equal(shell.includes("'/govtech'"), false, 'GovTech moved to standalone app');
   assert.equal(shell.includes('gov-account-bar'), false, 'Legacy GovTech bypass must be removed');
 
+  assert.equal(existsSync(join(root, 'components/bench-modal.tsx')), false, 'bench-modal.tsx must be removed');
   assert.equal(existsSync(join(root, 'app/cockpit')), false, '/cockpit route must be removed from Core');
   assert.equal(existsSync(join(root, 'app/enterprise')), false, '/enterprise route must be removed from Core');
   assert.equal(existsSync(join(root, 'app/govtech')), false, '/govtech route must be removed from Core');

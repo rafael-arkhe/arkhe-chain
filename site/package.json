@@ -7,10 +7,13 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "check:offline-policy": "arkhe-offline-policy-check --root . --csp-source index.html"
   },
   "dependencies": {
     "@arkhe/i18n-pt-br": "file:../packages/i18n-pt-br",
+    "@arkhe/offline-web-policy": "file:../packages/offline-web-policy",
+    "@arkhe/tokens": "file:../packages/tokens",
     "@tailwindcss/vite": "^4.3.5",
     "clsx": "^2.1.1",
     "motion": "^14.14.0",
