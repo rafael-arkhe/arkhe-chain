@@ -16,6 +16,10 @@ use arkhe_core::{
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+pub use constitutional::{
+    default_constitutional_enforcer, AntiExpansionVerifier, ConfinementVerifier,
+    EpistemicEconomicVerifier, GovernanceGateVerifier, TcbEpistemicVerifier,
+};
 pub use constitutional_matrix::{
     ConstitutionalAuthorizationReceipt, ConstitutionalEnforcementMatrix, InvariantBinding,
     InvariantEvaluationRecord, MatrixCompletenessError, VerifierEngine,
@@ -277,6 +281,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     emergency_stop: bool,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
     agi_gate: agi_gate::AgiGateBinding,
+    constitutional_enforcer: ConstitutionalEnforcer,
     constitutional_matrix: ConstitutionalEnforcementMatrix,
     matrix_completeness: Result<(), MatrixCompletenessError>,
 }
@@ -330,6 +335,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
             agi_gate,
+            constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
         }
@@ -397,7 +403,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
+            agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
+            constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
         }
@@ -422,7 +429,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
+            agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
+            constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
         }
@@ -483,28 +491,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } => self
                 .capability_gate
                 .decide(&intent.requested_by, &action, "*", now),
-            other => other,
-        }
-    }
-
-    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` capability gate using
-    /// `policy.policy_id` scope first, falling back to `check_work_capability` on `NoCapability`.
-    pub fn check_work_capability_for_policy(
-        &self,
-        intent: &WorkIntent,
-        policy: &PolicyBinding,
-        now: u64,
-    ) -> GateDecision {
-        let action = intent_action_name(&intent.intent_type);
-        match self.capability_gate.decide(
-            intent.requested_by.as_str(),
-            action,
-            policy.policy_id.as_str(),
-            now,
-        ) {
-            GateDecision::Deny {
-                reason: DenyReason::NoCapability,
-            } => self.check_work_capability(intent, now),
             other => other,
         }
     }
@@ -1278,6 +1264,7 @@ pub mod authorized_action_executor;
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
+pub mod constitutional;
 pub mod constitutional_matrix;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;

@@ -1083,7 +1083,7 @@ async fn ap2_native_sd_jwt_rejects_tampered_disclosures_expired_mandates_and_con
 #[tokio::test]
 async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
     use arkhe_core::formal_proof::{
-        TeeCollateralPolicy, TeeLicenseConfig, TeeMeasurementPin,
+        SbomIssuerSignature, TeeCollateralPolicy, TeeLicenseConfig, TeeMeasurementPin,
     };
     use arkhe_governance::{
         license_policy::{adopted_obligation_table, sign_license_policy_bundle},
@@ -1092,6 +1092,58 @@ async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
     };
     use std::collections::BTreeMap;
 
+    fn hex_encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn build_synthetic_tdx_v4_quote(
+        mr_td: [u8; 48],
+        rtmrs: [[u8; 48]; 4],
+        report_data: [u8; 64],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&4u16.to_le_bytes()); // version 4
+        out.extend_from_slice(&2u16.to_le_bytes()); // att_key_type = ECDSA-256-with-P-256
+        out.extend_from_slice(&0x0000_0081u32.to_le_bytes()); // tee_type = TDX
+        out.extend_from_slice(&0u16.to_le_bytes()); // qe_svn
+        out.extend_from_slice(&0u16.to_le_bytes()); // pce_svn
+        out.extend_from_slice(&[0u8; 16]); // qe_vendor_id
+        out.extend_from_slice(&[0u8; 20]); // user_data
+                                           // TDReport10 (584 bytes)
+        out.extend_from_slice(&[0u8; 16]); // tee_tcb_svn
+        out.extend_from_slice(&[0u8; 48]); // mr_seam
+        out.extend_from_slice(&[0u8; 48]); // mr_signer_seam
+        out.extend_from_slice(&[0u8; 8]); // seam_attributes
+        out.extend_from_slice(&[0u8; 8]); // td_attributes
+        out.extend_from_slice(&[0u8; 8]); // xfam
+        out.extend_from_slice(&mr_td);
+        out.extend_from_slice(&[0x10u8; 48]); // mr_config_id
+        out.extend_from_slice(&[0x11u8; 48]); // mr_owner
+        out.extend_from_slice(&[0x12u8; 48]); // mr_owner_config
+        for r in rtmrs {
+            out.extend_from_slice(&r);
+        }
+        out.extend_from_slice(&report_data);
+        // AuthDataV4
+        let mut qe_cert = Vec::new();
+        qe_cert.extend_from_slice(&[0u8; 384]); // qe_report
+        qe_cert.extend_from_slice(&[0u8; 64]); // qe_report_signature
+        qe_cert.extend_from_slice(&0u16.to_le_bytes()); // qe_auth_data len = 0
+        qe_cert.extend_from_slice(&5u16.to_le_bytes()); // inner cert_type = 5
+        qe_cert.extend_from_slice(&0u32.to_le_bytes()); // inner cert body len = 0
+
+        let mut auth = Vec::new();
+        auth.extend_from_slice(&[0u8; 64]); // ecdsa_signature
+        auth.extend_from_slice(&[0u8; 64]); // ecdsa_attestation_key
+        auth.extend_from_slice(&6u16.to_le_bytes()); // cert_type = 6 (QE report cert data)
+        auth.extend_from_slice(&(qe_cert.len() as u32).to_le_bytes());
+        auth.extend_from_slice(&qe_cert);
+
+        out.extend_from_slice(&(auth.len() as u32).to_le_bytes());
+        out.extend_from_slice(&auth);
+        out
+    }
+
     struct SyntheticTdxProvider {
         mrtd: [u8; 48],
         rtmr0: [u8; 48],
@@ -1099,14 +1151,12 @@ async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
 
     impl TdxQuoteProvider for SyntheticTdxProvider {
         fn attest_report_data(&self, report_data: [u8; 64]) -> Result<TdxQuoteAttestation, String> {
-            let mut quote = vec![0u8; 600];
-            quote[0..2].copy_from_slice(&4u16.to_le_bytes()); // version 4
-            quote[4..8].copy_from_slice(&0x0000_0081u32.to_le_bytes()); // TDX TEE type
-            quote[48 + 136..48 + 184].copy_from_slice(&self.mrtd);
-            quote[48 + 328..48 + 376].copy_from_slice(&self.rtmr0);
-            quote[48 + 520..48 + 584].copy_from_slice(&report_data);
             Ok(TdxQuoteAttestation {
-                raw_quote: quote,
+                raw_quote: build_synthetic_tdx_v4_quote(
+                    self.mrtd,
+                    [self.rtmr0, [0u8; 48], [0u8; 48], [0u8; 48]],
+                    report_data,
+                ),
                 collateral: None,
             })
         }
@@ -1114,15 +1164,20 @@ async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
 
     let gov_key = SigningKey::from_bytes(&[0x51u8; 32]);
     let issuer_key = SigningKey::from_bytes(&[0x52u8; 32]);
-    let trust_store = TrustStore::single_key("gov-key-1", gov_key.verifying_key().to_bytes());
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert_signing("gov-key-1", &gov_key)
+        .expect("insert governance key");
 
     let (obligations, permitted) = adopted_obligation_table();
+    let mut trusted_issuers = BTreeMap::new();
+    trusted_issuers.insert("ci-issuer".into(), issuer_key.verifying_key().to_bytes());
     let gov_policy = LicensePolicy {
         version: 1,
         obligations: obligations.clone(),
         permitted_obligations: permitted.clone(),
         require_zk: false,
-        trusted_sbom_issuers: BTreeMap::new(),
+        trusted_sbom_issuers: trusted_issuers.clone(),
         sbom_issuer_threshold: 1,
         zk_config: None,
         require_tee: false,
@@ -1130,30 +1185,31 @@ async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
     };
     let policy_bundle = sign_license_policy_bundle(
         &gov_policy,
+        1,
+        1,
+        "arkhe-governance",
         "gov-key-1",
-        &gov_key,
         1_700_000_000,
-        None,
+        1_800_000_000,
+        &gov_key,
     )
     .expect("sign governance bundle");
 
     let artifact = b"confidential-kernel-release-artifact".to_vec();
     let spdx_json = format!(
-        r#"{{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT","packages":[{{"SPDXID":"SPDXRef-Pkg","name":"core","licenseConcluded":"MIT","checksums":[{{"algorithm":"SHA256","checksumValue":"{}"}}]}}]}}"#,
-        sha256(&artifact)
+        r#"{{"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"kernel-test","documentNamespace":"https://arkhe.example/spdx/kernel-test","creationInfo":{{"creators":["Tool: test"],"created":"2026-12-13T00:00:00Z"}},"documentDescribes":["SPDXRef-Pkg"],"packages":[{{"SPDXID":"SPDXRef-Pkg","name":"core","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":"MIT","licenseDeclared":"MIT","copyrightText":"NOASSERTION","checksums":[{{"algorithm":"SHA256","checksumValue":"{}"}}]}}]}}"#,
+        hex_encode(&sha256(&artifact))
     );
     let mut input = LicenseInput {
         spdx_json,
         artifact,
-        sbom_signatures: BTreeMap::new(),
+        sbom_signatures: Vec::new(),
     };
     let sig = issuer_key.sign(&input.sbom_origin_message());
-    input
-        .sbom_signatures
-        .insert("ci-issuer".into(), hex::encode(sig.to_bytes()));
-
-    let mut trusted_issuers = BTreeMap::new();
-    trusted_issuers.insert("ci-issuer".into(), issuer_key.verifying_key().to_bytes());
+    input.sbom_signatures.push(SbomIssuerSignature {
+        key_id: "ci-issuer".into(),
+        signature_hex: hex_encode(&sig.to_bytes()),
+    });
 
     let mrtd = [0x22u8; 48];
     let rtmr0 = [0x33u8; 48];
@@ -1167,17 +1223,17 @@ async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
         zk_config: None,
         require_tee: true,
         tee_config: Some(TeeLicenseConfig {
-            allowed_measurements: vec![TeeMeasurementPin {
-                mrtd: hex::encode(mrtd),
-                rtmr0: Some(hex::encode(rtmr0)),
-                rtmr1: None,
-                rtmr2: None,
-                rtmr3: None,
+            pinned_measurements: vec![TeeMeasurementPin {
+                mr_td_hex: hex_encode(&mrtd),
+                rtmrs_hex: [Some(hex_encode(&rtmr0)), None, None, None],
             }],
-            collateral_policy: TeeCollateralPolicy::Strict,
+            collateral_policy: TeeCollateralPolicy::StrictLivePccs,
+            max_collateral_ttl_secs: 86_400,
             governance_key_id: "gov-key-1".into(),
             governance_public_key: gov_key.verifying_key().to_bytes(),
             policy_bundle_digest: policy_bundle.digest(),
+            min_policy_version: 1,
+            allowed_tcb_statuses: vec!["UpToDate".into()],
         }),
     };
 
@@ -1238,7 +1294,8 @@ async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
 #[tokio::test]
 async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
     use arkhe_core::formal_proof::{
-        TeeCollateralPolicy, TeeLicenseConfig, TeeMeasurementPin, TeeSpdxCollateral,
+        SbomIssuerSignature, TeeCollateralPolicy, TeeLicenseConfig, TeeMeasurementPin,
+        TeeSpdxCollateral,
     };
     use arkhe_governance::{
         license_policy::{adopted_obligation_table, sign_license_policy_bundle},
@@ -1246,6 +1303,10 @@ async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
         tee_spdx_worker::{prove_spdx_in_tee, TdxQuoteAttestation, TdxQuoteProvider},
     };
     use std::collections::BTreeMap;
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
 
     let quote_path = std::env::var("ARKHE_TDX_QUOTE_PATH")
         .expect("set ARKHE_TDX_QUOTE_PATH to a hardware TDX DCAP quote file");
@@ -1266,7 +1327,10 @@ async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
         collateral: TeeSpdxCollateral,
     }
     impl TdxQuoteProvider for HardwareFixtureProvider {
-        fn attest_report_data(&self, _report_data: [u8; 64]) -> Result<TdxQuoteAttestation, String> {
+        fn attest_report_data(
+            &self,
+            _report_data: [u8; 64],
+        ) -> Result<TdxQuoteAttestation, String> {
             Ok(TdxQuoteAttestation {
                 raw_quote: self.raw_quote.clone(),
                 collateral: Some(self.collateral.clone()),
@@ -1276,14 +1340,19 @@ async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
 
     let gov_key = SigningKey::from_bytes(&[0x61u8; 32]);
     let issuer_key = SigningKey::from_bytes(&[0x62u8; 32]);
-    let trust_store = TrustStore::single_key("gov-hw-1", gov_key.verifying_key().to_bytes());
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert_signing("gov-hw-1", &gov_key)
+        .expect("insert governance key");
     let (obligations, permitted) = adopted_obligation_table();
+    let mut trusted_issuers = BTreeMap::new();
+    trusted_issuers.insert("ci-issuer".into(), issuer_key.verifying_key().to_bytes());
     let gov_policy = LicensePolicy {
         version: 1,
         obligations: obligations.clone(),
         permitted_obligations: permitted.clone(),
         require_zk: false,
-        trusted_sbom_issuers: BTreeMap::new(),
+        trusted_sbom_issuers: trusted_issuers.clone(),
         sbom_issuer_threshold: 1,
         zk_config: None,
         require_tee: false,
@@ -1291,30 +1360,31 @@ async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
     };
     let policy_bundle = sign_license_policy_bundle(
         &gov_policy,
+        1,
+        1,
+        "arkhe-governance",
         "gov-hw-1",
-        &gov_key,
         now_unix_secs as i64,
-        None,
+        (now_unix_secs + 86_400) as i64,
+        &gov_key,
     )
     .expect("sign governance bundle");
 
     let artifact = b"tdx-hardware-release-artifact".to_vec();
     let spdx_json = format!(
-        r#"{{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT","packages":[{{"SPDXID":"SPDXRef-Pkg","name":"core","licenseConcluded":"MIT","checksums":[{{"algorithm":"SHA256","checksumValue":"{}"}}]}}]}}"#,
-        sha256(&artifact)
+        r#"{{"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"tdx-hw-test","documentNamespace":"https://arkhe.example/spdx/tdx-hw-test","creationInfo":{{"creators":["Tool: test"],"created":"2026-12-13T00:00:00Z"}},"documentDescribes":["SPDXRef-Pkg"],"packages":[{{"SPDXID":"SPDXRef-Pkg","name":"core","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":"MIT","licenseDeclared":"MIT","copyrightText":"NOASSERTION","checksums":[{{"algorithm":"SHA256","checksumValue":"{}"}}]}}]}}"#,
+        hex_encode(&sha256(&artifact))
     );
     let mut input = LicenseInput {
         spdx_json,
         artifact,
-        sbom_signatures: BTreeMap::new(),
+        sbom_signatures: Vec::new(),
     };
     let sig = issuer_key.sign(&input.sbom_origin_message());
-    input
-        .sbom_signatures
-        .insert("ci-issuer".into(), hex::encode(sig.to_bytes()));
-
-    let mut trusted_issuers = BTreeMap::new();
-    trusted_issuers.insert("ci-issuer".into(), issuer_key.verifying_key().to_bytes());
+    input.sbom_signatures.push(SbomIssuerSignature {
+        key_id: "ci-issuer".into(),
+        signature_hex: hex_encode(&sig.to_bytes()),
+    });
 
     let spec = LicensePolicy {
         version: 1,
@@ -1326,25 +1396,26 @@ async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
         zk_config: None,
         require_tee: true,
         tee_config: Some(TeeLicenseConfig {
-            allowed_measurements: vec![TeeMeasurementPin {
-                mrtd: mrtd_hex,
-                rtmr0: None,
-                rtmr1: None,
-                rtmr2: None,
-                rtmr3: None,
+            pinned_measurements: vec![TeeMeasurementPin {
+                mr_td_hex: mrtd_hex,
+                rtmrs_hex: [None, None, None, None],
             }],
-            collateral_policy: TeeCollateralPolicy::Strict,
+            collateral_policy: TeeCollateralPolicy::StrictLivePccs,
+            max_collateral_ttl_secs: 86_400,
             governance_key_id: "gov-hw-1".into(),
             governance_public_key: gov_key.verifying_key().to_bytes(),
             policy_bundle_digest: policy_bundle.digest(),
+            min_policy_version: 1,
+            allowed_tcb_statuses: vec!["UpToDate".into()],
         }),
     };
 
     let provider = HardwareFixtureProvider {
         raw_quote,
         collateral: TeeSpdxCollateral {
-            quote_collateral_v3_json: collateral_json,
-            verified_at_unix_secs: now_unix_secs,
+            collateral_json,
+            fetched_at_unix_us: now_unix_secs * 1_000_000,
+            pccs_url: Some("https://api.trustedservices.intel.com".into()),
         },
     };
     let receipt = prove_spdx_in_tee(
@@ -1377,4 +1448,3 @@ async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
     };
     assert!(allowed(&i, &w, &p, &s).await);
 }
-
