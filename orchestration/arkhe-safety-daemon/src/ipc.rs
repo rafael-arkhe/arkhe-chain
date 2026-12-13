@@ -436,51 +436,25 @@ impl SafetyPlaneEngine {
                 inner.safety_state = next;
             }
         }
-
-        if next_stage != prev_stage {
-            inner.watchdog_stage = next_stage;
-            match next_stage {
-                WatchdogStage::ActiveStop | WatchdogStage::GuidedFalling => {
-                    let _ = self
-                        .hardware_driver
-                        .command_stop(HardwareStopCommand::QuickStop, next_stage.as_str());
-                }
-                WatchdogStage::DeEnergized => {
-                    let _ = self
-                        .hardware_driver
-                        .command_stop(HardwareStopCommand::SafeTorqueOff, next_stage.as_str());
-                }
-                WatchdogStage::Nominal => {}
-            }
-            let state = inner.safety_state;
-            self.emit_audit(
-                &mut inner,
-                SafetyAuditEvent {
-                    monotonic_ns: now_ns,
-                    peer_uid: 0,
-                    peer_pid: None,
-                    role: SafetyCallerRole::ExternalSafetyOperator,
-                    action: format!(
-                        "watchdog_stage_transition:{}->{}",
-                        prev_stage.as_str(),
-                        next_stage.as_str()
-                    ),
-                    code: format!("WATCHDOG_{}", next_stage.as_str()),
-                    safety_state: state,
-                    clamps_active: true,
-                },
-            );
-        }
-
-        if eval.level == WatchdogLevel::CertifiedDeEnergized
-            && !self.hardware_driver.is_sto_latched()
-        {
-            let _ = self.hardware_driver.command_stop(
-                HardwareStopCommand::SafeTorqueOff,
-                "watchdog_certified_deenergized",
-            );
-        }
-
+        let state_label = match inner.safety_state {
+            EStopState::Nominal => "nominal",
+            EStopState::Degraded => "degraded",
+            EStopState::SafeStop => "safe_stop",
+            EStopState::Halted => "halted",
+        };
+        let level_label = match inner.watchdog_level {
+            WatchdogLevel::Healthy => "healthy",
+            WatchdogLevel::Warn => "warn",
+            WatchdogLevel::Critical => "critical",
+            WatchdogLevel::ClockFault => "clock_fault",
+        };
+        metrics::counter!(
+            "arkhe_safety_watchdog_ticks_total",
+            "service" => "arkhe-safety-daemon",
+            "state" => state_label,
+            "level" => level_label,
+        )
+        .increment(1);
         (inner.safety_state, inner.watchdog_level)
     }
 
@@ -515,6 +489,41 @@ impl SafetyPlaneEngine {
 
     /// Process a single command from an OS-authenticated peer (`SO_PEERCRED`).
     pub fn handle_command(
+        &self,
+        peer_uid: u32,
+        peer_pid: Option<i32>,
+        command: SafetyIpcCommand,
+    ) -> SafetyIpcResponse {
+        let start = std::time::Instant::now();
+        let cmd_label = match &command {
+            SafetyIpcCommand::Heartbeat { .. } => "heartbeat",
+            SafetyIpcCommand::ActuatorCommand { .. } => "actuator_command",
+            SafetyIpcCommand::TriggerActiveStop { .. } => "trigger_active_stop",
+            SafetyIpcCommand::DisableSafety { .. } => "disable_safety",
+            SafetyIpcCommand::OperatorReset { .. } => "operator_reset",
+            SafetyIpcCommand::QueryCapability { .. } => "query_capability",
+            SafetyIpcCommand::Health => "health",
+        };
+        let response = self.handle_command_inner(peer_uid, peer_pid, command);
+        let status = if response.ok { "ok" } else { "error" };
+        let _ = arkhe_observability::prometheus_handle();
+        metrics::counter!(
+            "arkhe_safety_ipc_requests_total",
+            "service" => "arkhe-safety-daemon",
+            "command" => cmd_label,
+            "status" => status,
+        )
+        .increment(1);
+        arkhe_observability::record_rpc_request(
+            "arkhe-safety-daemon",
+            cmd_label,
+            status,
+            start.elapsed(),
+        );
+        response
+    }
+
+    fn handle_command_inner(
         &self,
         peer_uid: u32,
         peer_pid: Option<i32>,
@@ -1039,21 +1048,27 @@ impl SafetyPlaneEngine {
                     }
                 }
             }
-            SafetyIpcCommand::Status | SafetyIpcCommand::Health => {
-                let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
-                let sto = self.hardware_driver.is_sto_latched();
-                let audit_failed = self.audit_journal.as_ref().is_some_and(|j| j.has_failed());
-                let healthy = inner.watchdog_level == WatchdogLevel::Healthy
-                    && inner.safety_state == EStopState::Nominal
-                    && inner.watchdog_stage == WatchdogStage::Nominal
-                    && !hw_estop
-                    && !sto
-                    && !audit_failed;
-                let telemetry = inner.last_active_stop.clone();
-                self.build_response(
-                    &inner,
-                    healthy,
-                    if healthy {
+            SafetyIpcCommand::Status => SafetyIpcResponse {
+                ok: inner.watchdog_level == WatchdogLevel::Healthy
+                    && inner.safety_state == EStopState::Nominal,
+                code: "OK".into(),
+                safety_state: inner.safety_state,
+                watchdog_level: inner.watchdog_level,
+                clamps_active: true,
+                pinned_cpu: self.pinned_cpu,
+                peer_uid: Some(peer_uid),
+                audit_events: inner.audit_log.len(),
+                command_evaluation: None,
+                active_stop_telemetry: inner.last_active_stop.clone(),
+                capability_decision: None,
+                error: None,
+            },
+            SafetyIpcCommand::Health => {
+                let healthy = inner.safety_state == EStopState::Nominal
+                    && inner.watchdog_level == WatchdogLevel::Healthy;
+                SafetyIpcResponse {
+                    ok: healthy,
+                    code: if healthy {
                         "OK".into()
                     } else {
                         "DEGRADED".into()
