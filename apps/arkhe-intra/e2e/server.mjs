@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
- * Isolated E2E server launcher for Playwright cross-browser suites.
+ * Isolated dual-app E2E server launcher for Playwright cross-browser suites.
  * Creates a fresh temporary data directory, provisions isolated accounts/keys,
- * writes fixture metadata to ARKHE_E2E_FIXTURE_FILE, and runs Next.js.
+ * writes fixture metadata to ARKHE_E2E_FIXTURE_FILE, and runs both
+ * apps/arkhe-govtech and apps/arkhe-intra against the same data directory.
  */
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,8 +12,11 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const cwd = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const govtechDir = resolve(cwd, '..', 'arkhe-govtech');
 const port = Number(process.env.ARKHE_E2E_PORT || 3103);
+const govtechPort = Number(process.env.ARKHE_E2E_GOVTECH_PORT || 3012);
 const origin = `http://127.0.0.1:${port}`;
+const govtechOrigin = `http://127.0.0.1:${govtechPort}`;
 const fixtureFile = process.env.ARKHE_E2E_FIXTURE_FILE || resolve(cwd, '.e2e-fixture.json');
 const dataDir = mkdtempSync(join(tmpdir(), 'arkhe-intra-e2e-'));
 
@@ -20,41 +24,108 @@ const env = {
   ...process.env,
   ARKHE_INTRA_DATA_DIR: dataDir,
   ARKHE_INTRA_ORIGIN: origin,
+  ARKHE_GOVTECH_ORIGIN: govtechOrigin,
+  NEXT_PUBLIC_ARKHE_GOVTECH_URL: govtechOrigin,
   ARKHE_REKOR_URL: '',
   ARKHE_REKOR_PUBLIC_KEY_FILE: '',
   NEXT_TELEMETRY_DISABLED: '1',
 };
 
+function resolveNextBin(appDir) {
+  const localBin = join(appDir, 'node_modules/next/dist/bin/next');
+  return existsSync(localBin) ? localBin : resolve(cwd, '../../node_modules/next/dist/bin/next');
+}
+
+async function waitForHealth(healthUrl, child, label) {
+  for (let attempt = 0; attempt < 120; attempt++) {
+    try {
+      const response = await fetch(healthUrl);
+      if (response.ok) return;
+    } catch {
+      // Wait for server startup.
+    }
+    if (child.exitCode !== null) {
+      throw new Error(`${label} exited prematurely with code ${child.exitCode}`);
+    }
+    await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+  }
+  throw new Error(`Timed out waiting for ${label} at ${healthUrl}`);
+}
+
 if (!existsSync(join(cwd, '.next', 'BUILD_ID'))) {
   execFileSync(process.execPath, ['scripts/build.mjs'], { cwd, env, stdio: 'inherit' });
+}
+
+if (!existsSync(join(govtechDir, '.next', 'BUILD_ID'))) {
+  execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: govtechDir, env, stdio: 'inherit' });
 }
 
 execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env, stdio: 'pipe' });
 const credentials = JSON.parse(readFileSync(join(dataDir, 'credentials.json'), 'utf8'));
 writeFileSync(
   fixtureFile,
-  JSON.stringify({ origin, dataDir, credentials }, null, 2),
+  JSON.stringify({ origin, govtechOrigin, dataDir, credentials }, null, 2),
   'utf8',
 );
 
-const child = spawn(
-  process.execPath,
-  ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)],
-  { cwd, env, stdio: 'inherit' },
-);
-
+const children = [];
 let cleaned = false;
+
 function cleanup(signal) {
   if (cleaned) return;
   cleaned = true;
-  try { child.kill(signal || 'SIGTERM'); } catch {}
+  for (const child of children) {
+    if (child.exitCode === null) {
+      try { child.kill(signal || 'SIGTERM'); } catch {}
+    }
+  }
   try { rmSync(dataDir, { recursive: true, force: true }); } catch {}
   try { rmSync(fixtureFile, { force: true }); } catch {}
 }
 
 process.on('SIGINT', () => { cleanup('SIGINT'); process.exit(0); });
 process.on('SIGTERM', () => { cleanup('SIGTERM'); process.exit(0); });
-child.on('exit', (code) => {
-  cleanup();
-  process.exit(code ?? 0);
+
+const govtechChild = spawn(
+  process.execPath,
+  [resolveNextBin(govtechDir), 'start', '--hostname', '127.0.0.1', '--port', String(govtechPort)],
+  { cwd: govtechDir, env, stdio: 'inherit' },
+);
+children.push(govtechChild);
+
+govtechChild.on('exit', (code) => {
+  if (!cleaned) {
+    cleanup();
+    process.exit(code ?? 1);
+  }
 });
+
+try {
+  await waitForHealth(`${govtechOrigin}/api/health`, govtechChild, 'arkhe-govtech');
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  cleanup();
+  process.exit(1);
+}
+
+const intraChild = spawn(
+  process.execPath,
+  [resolveNextBin(cwd), 'start', '--hostname', '127.0.0.1', '--port', String(port)],
+  { cwd, env, stdio: 'inherit' },
+);
+children.push(intraChild);
+
+intraChild.on('exit', (code) => {
+  if (!cleaned) {
+    cleanup();
+    process.exit(code ?? 0);
+  }
+});
+
+try {
+  await waitForHealth(`${origin}/api/health`, intraChild, 'arkhe-intra');
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  cleanup();
+  process.exit(1);
+}

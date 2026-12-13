@@ -6,8 +6,9 @@ use arkhe_core::Digest32;
 pub use arkhe_tee::Digest48;
 #[cfg(not(target_arch = "wasm32"))]
 use arkhe_tee::{
-    derive_report_data, parse_tdx_quote, CollateralSource, CollateralValidity, QuoteVerification,
-    ReportData64, TdReportKind, TdxQuoteMetadata, TdxVerifier, TeeError,
+    derive_report_data, enforce_strict_collateral, parse_tdx_quote,
+    CollateralPolicy as ArkheTeeCollateralPolicy, CollateralSource, CollateralValidity,
+    QuoteVerification, ReportData64, TdReportKind, TdxQuoteMetadata, TdxVerifier, TeeError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

@@ -95,32 +95,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkhe-billing-api"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arkhe-platform",
- "axum",
- "chrono",
- "clap",
- "ed25519-dalek",
- "hex",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "tokio",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
 name = "arkhe-core"
 version = "0.1.0"
 dependencies = [
@@ -167,6 +141,8 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "hex",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -256,6 +232,8 @@ dependencies = [
  "const-oid 0.9.6",
  "der 0.7.10",
  "ed25519-dalek",
+ "fips204",
+ "getrandom 0.2.17",
  "hex",
  "p256",
  "serde",
@@ -2282,7 +2260,9 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",

@@ -11,6 +11,7 @@ interface RoleCredential {
 
 interface FixtureHandle {
   origin: string;
+  govtechOrigin: string;
   dataDir: string;
   trustPath: string;
   credentials: Record<'author' | 'reviewer' | 'owner', RoleCredential>;
@@ -25,13 +26,23 @@ async function maybeCapture(page: Page, filename: string) {
   await page.screenshot({ path: join(screenshotDir, filename), fullPage: true });
 }
 
-async function loginAs(page: Page, origin: string, cred: RoleCredential, nextPath?: string) {
+async function loginAs(
+  page: Page,
+  origin: string,
+  cred: RoleCredential,
+  nextPath?: string,
+  govtechOrigin?: string,
+) {
   const url = nextPath ? `${origin}/login?next=${encodeURIComponent(nextPath)}` : `${origin}/login`;
   await page.goto(url);
   await page.locator('input[name="email"]').fill(cred.email);
   await page.locator('input[name="password"]').fill(cred.password);
   await page.getByRole('button', { name: /Acessar ambiente/i }).click();
-  if (nextPath) {
+  if (nextPath && (nextPath === '/govtech' || nextPath.startsWith('/govtech/'))) {
+    const expectedOrigin = govtechOrigin || 'http://127.0.0.1:3012';
+    const expectedPath = nextPath.slice('/govtech'.length) || '/';
+    await page.waitForURL((targetUrl) => targetUrl.origin === expectedOrigin && targetUrl.pathname === expectedPath);
+  } else if (nextPath) {
     await page.waitForURL(new RegExp(`${nextPath.replace('/', '\\/')}$`));
   } else {
     await page.waitForURL(`${origin}/`);

@@ -433,6 +433,39 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self.enforce_capability_gate
     }
 
+    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate
+    /// across exact target digest scope, policy_id scope, or wildcard `"*"`.
+    pub fn check_work_capability_for_policy(
+        &self,
+        intent: &WorkIntent,
+        policy: &PolicyBinding,
+        now: u64,
+    ) -> GateDecision {
+        let action = intent_action_name(&intent.intent_type);
+        let target_scope = intent.target.to_hex();
+        match self
+            .capability_gate
+            .decide(&intent.requested_by, action, &target_scope, now)
+        {
+            GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            } => match self.capability_gate.decide(
+                &intent.requested_by,
+                action,
+                policy.policy_id.as_str(),
+                now,
+            ) {
+                GateDecision::Deny {
+                    reason: DenyReason::NoCapability,
+                } => self
+                    .capability_gate
+                    .decide(&intent.requested_by, action, "*", now),
+                other => other,
+            },
+            other => other,
+        }
+    }
+
     /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate.
     ///
     /// Checks exact target digest scope first; if denied as `NoCapability`, falls back
@@ -454,10 +487,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
     }
 
-    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate,
-    /// checking `policy.policy_id` scope first before falling back on `NoCapability` to
-    /// `intent.target` / `"*"` via [`Self::check_work_capability`]. An expired capability
-    /// in any checked scope always fails closed as `Expired`.
+    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` capability gate using
+    /// `policy.policy_id` scope first, falling back to `check_work_capability` on `NoCapability`.
     pub fn check_work_capability_for_policy(
         &self,
         intent: &WorkIntent,

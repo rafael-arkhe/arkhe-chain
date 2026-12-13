@@ -6,7 +6,6 @@ members = [
   "crates/arkhe-provenance-mcp",
   "crates/arkhe-platform",
   "crates/arkhe-anonymize",
-  "crates/arkhe-billing-api",
 ]
 
 [workspace.package]

@@ -8,16 +8,16 @@ pub const HALO2_PROOF_SYSTEM: &str = "Halo2-KZG";
 /// Identificador canônico do sistema de prova RISC0-STARK.
 pub const RISC0_PROOF_SYSTEM: &str = "RISC0-STARK";
 
-/// Optional ZKML proof (strong mathematical certainty, heavy ~1000x overhead).
-/// Used selectively for high-risk verification chunks.
+/// Prova ZKML opcional (certeza matemática forte, overhead elevado).
+/// Utilizada seletivamente em rotas críticas de verificação.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZkmlProof {
-    pub proof_system: String, // e.g., "Halo2-KZG" or "RISC0-STARK"
+    pub proof_system: String, // ex.: "Halo2-KZG" ou "RISC0-STARK"
     pub model_commitment: Digest32,
     pub proof_bytes: Vec<u8>,
 }
 
-/// Typed fail-closed errors returned by [`ZkmlVerifier`] and [`ZkmlBackend`].
+/// Erros tipados fail-closed retornados por [`ZkmlVerifier`] e [`ZkmlBackend`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ZkmlError {
     #[error("os bytes da prova ZKML estão vazios")]
@@ -32,7 +32,7 @@ pub enum ZkmlError {
     VerificationFailed { reason: String },
 }
 
-/// Pluggable cryptographic verifier backend for ZKML proof systems (e.g. Halo2, RISC0).
+/// Backend criptográfico plugável para verificação de sistemas de prova ZKML (ex.: Halo2, RISC0).
 pub trait ZkmlBackend: Send + Sync {
     fn verify(
         &self,
@@ -42,7 +42,7 @@ pub trait ZkmlBackend: Send + Sync {
     ) -> Result<(), ZkmlError>;
 }
 
-/// Default fail-closed backend used until a real SNARK/STARK verifier feature is enabled.
+/// Backend fail-closed padrão utilizado quando nenhum verificador ZKML com lista de permissões é configurado.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FailClosedZkmlBackend;
 
@@ -361,7 +361,6 @@ mod halo2_kzg {
             reason: format!("falha na verificação de emparelhamento KZG BN256: {e}"),
         })
     }
-}
 
 /// Backend plugável para verificação real de provas BN256 Halo2-KZG habilitado via feature `zkml-halo2`.
 ///
@@ -411,23 +410,33 @@ impl Halo2KzgZkmlProver {
             proof_bytes,
         })
     }
-}
 
-#[cfg(feature = "zkml-halo2")]
-impl ZkmlBackend for Halo2ZkmlBackend {
-    fn verify(
-        &self,
-        proof: &ZkmlProof,
-        input_digest: &Digest32,
-        output_digest: &Digest32,
-    ) -> Result<(), ZkmlError> {
-        if proof.proof_bytes.is_empty() {
-            return Err(ZkmlError::EmptyProof);
+    impl ZkmlInferenceBindingCircuit {
+        fn new(
+            model_commitment: &Digest32,
+            input_digest: &Digest32,
+            output_digest: &Digest32,
+        ) -> Self {
+            let [m_lo, m_hi, i_lo, i_hi, o_lo, o_hi] =
+                public_instances(model_commitment, input_digest, output_digest);
+            Self {
+                model_lo: Value::known(m_lo),
+                model_hi: Value::known(m_hi),
+                input_lo: Value::known(i_lo),
+                input_hi: Value::known(i_hi),
+                output_lo: Value::known(o_lo),
+                output_hi: Value::known(o_hi),
+            }
         }
-        if proof.proof_system != HALO2_PROOF_SYSTEM {
-            return Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: proof.proof_system.clone(),
-            });
+    }
+
+    impl Circuit<Fr> for ZkmlInferenceBindingCircuit {
+        type Config = BindingConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+        type Params = ();
+
+        fn without_witnesses(&self) -> Self {
+            Self::default()
         }
         if self.allowed_vk_digests.is_empty() {
             return Err(ZkmlError::VerificationFailed {
@@ -439,12 +448,21 @@ impl ZkmlBackend for Halo2ZkmlBackend {
             return Err(ZkmlError::VerificationFailed {
                 reason: "envelope de prova Halo2-KZG truncado".to_string(),
             });
+
+            BindingConfig {
+                a,
+                b,
+                c,
+                s_bind,
+                instance,
+            }
         }
         if &proof.proof_bytes[..halo2_kzg::MAGIC.len()] != halo2_kzg::MAGIC {
             return Err(ZkmlError::VerificationFailed {
                 reason: "cabeçalho de prova Halo2-KZG inválido".to_string(),
             });
         }
+    }
 
         let mut vk_arr = [0u8; 32];
         vk_arr.copy_from_slice(&proof.proof_bytes[halo2_kzg::MAGIC.len()..halo2_kzg::HEADER_LEN]);
@@ -466,7 +484,6 @@ impl ZkmlBackend for Halo2ZkmlBackend {
             output_digest,
         )
     }
-}
 
 /// Backend fail-closed para RISC0-STARK até que a verificação criptográfica real do guest seja implementada.
 #[cfg(feature = "zkml-risc0")]
@@ -500,7 +517,7 @@ impl ZkmlBackend for Risc0ZkmlBackend {
     }
 }
 
-/// Fail-closed ZKML verifier delegating to a configured [`ZkmlBackend`].
+/// Verificador ZKML fail-closed que delega para um [`ZkmlBackend`] explicitamente configurado.
 pub struct ZkmlVerifier {
     backend: Box<dyn ZkmlBackend>,
 }
@@ -515,7 +532,7 @@ impl ZkmlVerifier {
         Self::fail_closed()
     }
 
-    /// Creates a strictly fail-closed verifier backed by [`FailClosedZkmlBackend`].
+    /// Cria um verificador estritamente fail-closed respaldado por [`FailClosedZkmlBackend`].
     pub fn fail_closed() -> Self {
         Self {
             backend: Box::new(FailClosedZkmlBackend),
@@ -748,12 +765,19 @@ mod tests {
             pinned.verify(&forged_proof, &in_d, &out_d),
             Err(ZkmlError::VerificationFailed { .. })
         ));
+
+        let untrusted_vk = ZkmlVerifier::halo2_kzg(vec![arkhe_core::hash_blake3(b"other-vk")]);
+        assert!(matches!(
+            untrusted_vk.verify(&proof, &in_d, &out_d),
+            Err(ZkmlError::VerificationFailed { .. })
+        ));
     }
 
-    #[cfg(feature = "zkml-risc0")]
+    #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
     #[test]
     fn risc0_backend_fails_closed_as_unimplemented() {
         let image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
+        let risc0_id = Risc0Digest::from_bytes(*image_id.as_bytes());
         let model = arkhe_core::hash_blake3(b"llama3-weights");
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");

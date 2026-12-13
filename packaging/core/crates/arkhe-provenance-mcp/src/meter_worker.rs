@@ -1,11 +1,16 @@
-//! Background reconciliation and metering worker that flushes unsent
-//! `billing_meter_events` rows to Stripe Meter Events using
-//! `arkhe_platform::build_stripe_usage_payload` with exponential retry backoff.
+//! Background reconciliation and metering worker that discovers unsent
+//! `billing_meter_events` rows from PostgreSQL via `arkhe_discover_unsent_meter_tenants`
+//! (and in-memory `BillingLedger` for single-node/tests) and flushes them to
+//! Stripe Meter Events using `arkhe_platform::build_stripe_usage_payload` with
+//! exponential retry backoff.
 
-use crate::db;
-use crate::stripe_client::{StripeApiError, StripeClient};
-use crate::BillingMetrics;
-use arkhe_platform::{build_stripe_usage_payload, BillingLedger, LedgerMeterEvent, StripeBillingConfig};
+use crate::billing_api::{
+    self, StripeApiClient, StripeApiError,
+};
+use crate::cloud::MetricsRegistry;
+use arkhe_platform::{
+    build_stripe_usage_payload, BillingLedger, LedgerMeterEvent, StripeBillingConfig,
+};
 use sqlx::PgPool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -54,8 +59,8 @@ pub struct MeterSyncWorker {
     pub pool: Option<PgPool>,
     pub ledger: Arc<BillingLedger>,
     pub stripe_config: StripeBillingConfig,
-    pub stripe_client: Arc<dyn StripeClient>,
-    pub metrics: Arc<BillingMetrics>,
+    pub stripe_client: Arc<dyn StripeApiClient>,
+    pub metrics: Arc<MetricsRegistry>,
     pub retry_policy: RetryPolicy,
     pub batch_size: usize,
 }
@@ -65,8 +70,8 @@ impl MeterSyncWorker {
         pool: Option<PgPool>,
         ledger: Arc<BillingLedger>,
         stripe_config: StripeBillingConfig,
-        stripe_client: Arc<dyn StripeClient>,
-        metrics: Arc<BillingMetrics>,
+        stripe_client: Arc<dyn StripeApiClient>,
+        metrics: Arc<MetricsRegistry>,
     ) -> Self {
         Self {
             pool,
@@ -88,10 +93,59 @@ impl MeterSyncWorker {
     pub async fn flush_once(&self) -> SyncPassReport {
         let mut report = SyncPassReport::default();
 
-        // 1. Flush in-memory ledger events (used in tests and single-node mode).
+        // 1. When PostgreSQL is attached, discover tenants with unsent rows via the
+        //    controlled SQL discovery function (survives pod restarts with empty memory)
+        //    and flush each tenant's rows under `SET LOCAL app.tenant_id`.
+        if let Some(pool) = &self.pool {
+            match billing_api::pg_discover_unsent_meter_tenants(pool, self.batch_size as i32).await
+            {
+                Ok(tenants) => {
+                    for (tenant_id, stripe_customer_id) in tenants {
+                        match billing_api::pg_fetch_unsent_meter_events_for_tenant(
+                            pool,
+                            &tenant_id,
+                            self.batch_size as i64,
+                        )
+                        .await
+                        {
+                            Ok(rows) => {
+                                for ev in rows {
+                                    self.flush_event(&ev, &stripe_customer_id, true, &mut report)
+                                        .await;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    tenant_id = %tenant_id,
+                                    error = %err,
+                                    "failed to fetch unsent billing_meter_events under RLS"
+                                );
+                                report.failed += 1;
+                                self.metrics
+                                    .meter_sync_failed
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to discover unsent meter tenants from PostgreSQL"
+                    );
+                    report.failed += 1;
+                    self.metrics
+                        .meter_sync_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return report;
+        }
+
+        // 2. Fallback for in-memory single-node mode and unit tests without PostgreSQL.
         let mem_events = self.ledger.unsent_meter_events(self.batch_size);
         for ev in mem_events {
-            let Some(account) = self.resolve_account(&ev.tenant_id).await else {
+            let Some(account) = self.ledger.get_account(&ev.tenant_id) else {
                 report.skipped_no_account += 1;
                 continue;
             };
@@ -99,49 +153,7 @@ impl MeterSyncWorker {
                 .await;
         }
 
-        // 2. If PostgreSQL is attached, also flush unsent DB rows per known tenant under RLS.
-        if let Some(pool) = &self.pool {
-            let accounts = self.ledger.list_accounts();
-            for acc in accounts {
-                match db::fetch_unsent_meter_events_for_tenant(
-                    pool,
-                    &acc.tenant_id,
-                    self.batch_size as i64,
-                )
-                .await
-                {
-                    Ok(rows) => {
-                        for ev in rows {
-                            self.flush_event(&ev, &acc.stripe_customer_id, true, &mut report)
-                                .await;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            tenant_id = %acc.tenant_id,
-                            error = %err,
-                            "failed to fetch unsent billing_meter_events under RLS"
-                        );
-                        report.failed += 1;
-                    }
-                }
-            }
-        }
-
         report
-    }
-
-    async fn resolve_account(&self, tenant_id: &str) -> Option<arkhe_platform::TenantBillingAccount> {
-        if let Some(acc) = self.ledger.get_account(tenant_id) {
-            return Some(acc);
-        }
-        if let Some(pool) = &self.pool {
-            if let Ok(Some(acc)) = db::get_tenant_account(pool, tenant_id).await {
-                let _ = self.ledger.upsert_account(acc.clone());
-                return Some(acc);
-            }
-        }
-        None
     }
 
     async fn flush_event(
@@ -151,7 +163,8 @@ impl MeterSyncWorker {
         persist_db: bool,
         report: &mut SyncPassReport,
     ) {
-        let payload = match build_stripe_usage_payload(&self.stripe_config, stripe_customer_id, ev) {
+        let payload = match build_stripe_usage_payload(&self.stripe_config, stripe_customer_id, ev)
+        {
             Ok(p) => p,
             Err(err) => {
                 tracing::warn!(
@@ -161,7 +174,9 @@ impl MeterSyncWorker {
                     "failed to build stripe usage payload"
                 );
                 report.failed += 1;
-                self.metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .meter_sync_failed
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             }
         };
@@ -173,7 +188,7 @@ impl MeterSyncWorker {
                 Ok(record_id) => {
                     if persist_db {
                         if let Some(pool) = &self.pool {
-                            if let Err(err) = db::mark_meter_event_synced_db(
+                            if let Err(err) = billing_api::pg_mark_meter_event_synced(
                                 pool,
                                 &ev.tenant_id,
                                 &ev.idempotency_key,
@@ -188,10 +203,17 @@ impl MeterSyncWorker {
                                     "failed to persist stripe_usage_record_id in postgres"
                                 );
                                 report.failed += 1;
-                                self.metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                                self.metrics
+                                    .meter_sync_failed
+                                    .fetch_add(1, Ordering::Relaxed);
                                 return;
                             }
                         }
+                        let _ = self.ledger.mark_meter_event_synced(
+                            &ev.tenant_id,
+                            &ev.idempotency_key,
+                            &record_id,
+                        );
                     } else if let Err(err) = self.ledger.mark_meter_event_synced(
                         &ev.tenant_id,
                         &ev.idempotency_key,
@@ -204,11 +226,15 @@ impl MeterSyncWorker {
                             "failed to mark meter event synced in ledger"
                         );
                         report.failed += 1;
-                        self.metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .meter_sync_failed
+                            .fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                     report.flushed += 1;
-                    self.metrics.meter_sync_flushed.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .meter_sync_flushed
+                        .fetch_add(1, Ordering::Relaxed);
                     return;
                 }
                 Err(StripeApiError {
@@ -219,7 +245,9 @@ impl MeterSyncWorker {
                     let delay = self.retry_policy.delay_for_attempt(attempt);
                     attempt += 1;
                     report.retries += 1;
-                    self.metrics.meter_sync_retries.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .meter_sync_retries
+                        .fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         tenant_id = %ev.tenant_id,
                         idempotency_key = %ev.idempotency_key,
@@ -239,7 +267,9 @@ impl MeterSyncWorker {
                         "stripe meter event submission failed permanently or exhausted retries"
                     );
                     report.failed += 1;
-                    self.metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .meter_sync_failed
+                        .fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             }
