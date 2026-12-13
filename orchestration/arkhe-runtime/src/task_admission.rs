@@ -327,7 +327,7 @@ where
         )
     })?;
 
-    let explicit_agi_metrics = report
+    let agi_metrics = report
         .agi_metrics
         .map(TaskAgiMetrics::into_authorization_metrics)
         .ok_or_else(|| {
@@ -344,8 +344,8 @@ where
             )
         })?;
 
-    // Enforce the formal gate fail-closed before committing.
-    if let Err(err) = state.agi_gate.check(&explicit_agi_metrics) {
+    // Enforce the Lean 4 AGIKernel formal gate fail-closed before committing or authorizing.
+    if let Err(err) = state.agi_gate.check(&agi_metrics) {
         return Err(agi_gate_error_to_http(err, locale));
     }
 
@@ -394,8 +394,6 @@ where
             ));
         }
     };
-
-    let _agi_metrics = explicit_agi_metrics;
 
     let binding = e.profile.binding();
     let cap_expires = u64::try_from(admission.intent.claimed_created_at)

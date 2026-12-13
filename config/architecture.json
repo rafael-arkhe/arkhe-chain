@@ -357,13 +357,6 @@
       "layer": "p2p",
       "status": "active",
       "authority": false
-    },
-    {
-      "id": "os",
-      "path": "os",
-      "layer": "os",
-      "status": "active",
-      "authority": false
     }
   ],
   "services": {

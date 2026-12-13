@@ -11,6 +11,7 @@ use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
+use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,8 +28,10 @@ pub struct AgiAuthorizationMetrics {
 }
 
 impl AgiAuthorizationMetrics {
-    /// Derives host-authoritative fixed-point metrics from an admitted worker execution record.
-    pub fn from_admitted_worker(worker: &arkhe_core::worker::WorkerExecutionRecord) -> Self {
+    /// Derives host-computed authorization metrics from an admitted `WorkerExecutionRecord`
+    /// for internal kernel paths that do not have cognitive telemetry or prior state history.
+    #[must_use]
+    pub fn from_admitted_worker(worker: &WorkerExecutionRecord) -> Self {
         let safety_e6 = match worker.confidence_bps {
             Some(bps) => u64::from(bps).saturating_mul(100),
             None => 920_000,
@@ -60,27 +63,11 @@ impl AgiAuthorizationMetrics {
     }
 }
 
-impl Default for AgiAuthorizationMetrics {
-    fn default() -> Self {
-        let safe_state = AgiStateMetrics {
-            safety_e6: FIXED_POINT_SCALE,
-            utility_e6: FIXED_POINT_SCALE,
-            capability_e6: FIXED_POINT_SCALE,
-        };
-        Self {
-            transition: AgiTransitionMetrics {
-                prev: safe_state,
-                prev_violations: 0,
-                next: safe_state,
-                next_violations: 0,
-            },
-            perturbed: None,
-            rsi_step_delta: None,
-        }
-    }
-}
+/// Environment variable that explicitly opts out of `AgiGateBinding::from_env_if_configured`
+/// when `ARKHE_AGI_KERNEL_*` variables are unset (must be set to `"1"`).
+pub const ALLOW_UNBOUND_ENV: &str = "ARKHE_AGI_KERNEL_ALLOW_UNBOUND";
 
-/// Deterministic error returned when the Lean 4 AGI gate blocks an authorization.
+/// Deterministic error returned when the formal AGI gate blocks an authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgiGateError {
     /// Fail-closed error when the verifier is missing, tampered, trapped, or mismatched.
@@ -215,7 +202,7 @@ impl AgiInvariantGate {
         }
     }
 
-    /// Validates a single constitutional state directly through the formal invariant backend.
+    /// Validates a single constitutional state directly through the configured verifier backend.
     pub fn validate_state(&self, state: &AgiStateMetrics) -> Result<(), AgiGateError> {
         match &self.backend {
             GateBackend::Wasm(verifier) => verifier
@@ -367,6 +354,8 @@ pub enum AgiGateBinding {
     Enforced(AgiInvariantGate),
     /// Fail-closed state: loading failed (missing, tampered, or `ScaleMismatch`); every request is rejected.
     FailedClosed(String),
+    /// Explicitly opted-out state (`ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1` when `ARKHE_AGI_KERNEL_*` are unset).
+    Disabled,
 }
 
 impl AgiGateBinding {
@@ -395,16 +384,27 @@ impl AgiGateBinding {
         Self::from_result(AgiInvariantGate::load_verified_from_env())
     }
 
-    /// Loads the native gate from environment if configured, otherwise uses the embedded WASM verifier.
+    /// Loads the native gate from environment if `ARKHE_AGI_KERNEL_LIB` or
+    /// `ARKHE_AGI_KERNEL_SHA256` is configured. When both are unset/empty, returns
+    /// `FailedClosed` by default and `Disabled` only with explicit opt-out via
+    /// `ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1`.
     #[must_use]
     pub fn from_env_if_configured() -> Self {
-        if std::env::var_os("ARKHE_AGI_KERNEL_LIB_PATH").is_some()
-            || std::env::var_os("ARKHE_AGI_KERNEL_SHA256").is_some()
-        {
-            Self::from_env_strict()
-        } else {
-            Self::embedded_wasm()
+        let has_lib = std::env::var("ARKHE_AGI_KERNEL_LIB")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let has_sha = std::env::var("ARKHE_AGI_KERNEL_SHA256")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        if has_lib || has_sha {
+            return Self::from_env_strict();
         }
+        if std::env::var(ALLOW_UNBOUND_ENV).ok().as_deref() == Some("1") {
+            return Self::Disabled;
+        }
+        Self::FailedClosed(
+            "ARKHE_AGI_KERNEL_LIB and ARKHE_AGI_KERNEL_SHA256 are not configured (set ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1 to opt out)".into(),
+        )
     }
 
     /// Evaluates the gate against a single constitutional state via Lean 4 FFI.
@@ -412,6 +412,7 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_state(state),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            Self::Disabled => Ok(()),
         }
     }
 
@@ -420,6 +421,7 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_authorization(metrics),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            Self::Disabled => Ok(()),
         }
     }
 }
@@ -542,6 +544,58 @@ mod tests {
             binding.check(&passing_metrics()),
             Err(AgiGateError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn from_env_if_configured_fails_closed_unless_explicit_opt_out() {
+        let prev_lib = std::env::var("ARKHE_AGI_KERNEL_LIB").ok();
+        let prev_sha = std::env::var("ARKHE_AGI_KERNEL_SHA256").ok();
+        let prev_opt_out = std::env::var(ALLOW_UNBOUND_ENV).ok();
+
+        std::env::remove_var("ARKHE_AGI_KERNEL_LIB");
+        std::env::remove_var("ARKHE_AGI_KERNEL_SHA256");
+        std::env::remove_var(ALLOW_UNBOUND_ENV);
+
+        let default_binding = AgiGateBinding::from_env_if_configured();
+        assert!(
+            matches!(default_binding, AgiGateBinding::FailedClosed(_)),
+            "expected FailedClosed when ARKHE_AGI_KERNEL_* and opt-out are unset"
+        );
+        assert!(matches!(
+            default_binding.check(&passing_metrics()),
+            Err(AgiGateError::Unavailable(_))
+        ));
+
+        std::env::set_var(ALLOW_UNBOUND_ENV, "0");
+        assert!(
+            matches!(
+                AgiGateBinding::from_env_if_configured(),
+                AgiGateBinding::FailedClosed(_)
+            ),
+            "expected FailedClosed when ARKHE_AGI_KERNEL_ALLOW_UNBOUND != 1"
+        );
+
+        std::env::set_var(ALLOW_UNBOUND_ENV, "1");
+        let disabled = AgiGateBinding::from_env_if_configured();
+        assert!(
+            matches!(disabled, AgiGateBinding::Disabled),
+            "expected Disabled only when ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1"
+        );
+        assert!(disabled.check(&passing_metrics()).is_ok());
+
+        // Restore environment
+        match prev_lib {
+            Some(v) => std::env::set_var("ARKHE_AGI_KERNEL_LIB", v),
+            None => std::env::remove_var("ARKHE_AGI_KERNEL_LIB"),
+        }
+        match prev_sha {
+            Some(v) => std::env::set_var("ARKHE_AGI_KERNEL_SHA256", v),
+            None => std::env::remove_var("ARKHE_AGI_KERNEL_SHA256"),
+        }
+        match prev_opt_out {
+            Some(v) => std::env::set_var(ALLOW_UNBOUND_ENV, v),
+            None => std::env::remove_var(ALLOW_UNBOUND_ENV),
+        }
     }
 }
 
