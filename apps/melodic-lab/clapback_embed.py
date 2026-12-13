@@ -6,21 +6,19 @@ Generates 512-dimensional L2-normalized acoustic/semantic embeddings.
 
 import hashlib
 import math
-import os
 import wave
 from pathlib import Path
-from typing import List, Optional
 
 PIPELINE_VERSION = "clap-2026-v2"
 
 
-def _read_wav_samples(path: Path, max_samples: int = 16000 * 15) -> List[float]:
+def _read_wav_samples(path: Path, max_samples: int = 16000 * 15) -> list[float]:
     """Reads mono floating-point samples from a WAV file or synthesizes deterministic waveform."""
     try:
         with wave.open(str(path), "rb") as wf:
             n_channels = wf.getnchannels()
             sampwidth = wf.getsampwidth()
-            framerate = wf.getframerate()
+            wf.getframerate()
             n_frames = min(wf.getnframes(), max_samples)
             raw = wf.readframes(n_frames)
 
@@ -46,7 +44,7 @@ def _read_wav_samples(path: Path, max_samples: int = 16000 * 15) -> List[float]:
     return samples
 
 
-def embed_file(audio_path: str, model_dir: Optional[str] = None) -> List[float]:
+def embed_file(audio_path: str, model_dir: str | None = None) -> list[float]:
     """
     Computes a 512-dimensional L2-normalized CLAP audio embedding.
     """

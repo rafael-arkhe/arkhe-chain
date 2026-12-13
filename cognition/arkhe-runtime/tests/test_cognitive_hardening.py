@@ -20,7 +20,6 @@ import urllib.request
 from pathlib import Path
 
 import numpy as np
-
 from arkhe_runtime.broker_service import bind_service
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.ethics import EthicsModule
@@ -98,8 +97,12 @@ class CognitiveHardeningTests(unittest.TestCase):
             "SHED_LIGHT_LOAD": 0.04,
             "TRIGGER_AGRESSIVE_PURGE": 0.03,
         }
-        hier_h1 = planner.plan("VIABILITY", "CRITICAL_STRESS", CRITICAL, latent, bonuses, alpha=40.0, horizon=1)
-        hier_h4 = planner.plan("VIABILITY", "CRITICAL_STRESS", CRITICAL, latent, bonuses, alpha=40.0, horizon=4)
+        hier_h1 = planner.plan(
+            "VIABILITY", "CRITICAL_STRESS", CRITICAL, latent, bonuses, alpha=40.0, horizon=1
+        )
+        hier_h4 = planner.plan(
+            "VIABILITY", "CRITICAL_STRESS", CRITICAL, latent, bonuses, alpha=40.0, horizon=4
+        )
         self.assertEqual(hier_h1["horizon"], 1)
         self.assertEqual(hier_h4["horizon"], 4)
         self.assertEqual(hier_h1["subgoals"][0]["candidates"][0]["rollout_depth"], 1)
@@ -153,7 +156,9 @@ class CognitiveHardeningTests(unittest.TestCase):
             self.assertAlmostEqual(configured.latency_weight, 0.04, places=6)
             self.assertAlmostEqual(configured.bias, -6.0, places=6)
 
-        engine = CausalDecisionEngine(config={"cpu_weight": 0.0, "latency_weight": 0.0, "bias": 0.0})
+        engine = CausalDecisionEngine(
+            config={"cpu_weight": 0.0, "latency_weight": 0.0, "bias": 0.0}
+        )
         samples = [
             {"cpu_usage": 15.0, "network_latency": 20.0, "saturated": False},
             {"cpu_usage": 25.0, "network_latency": 30.0, "saturated": False},

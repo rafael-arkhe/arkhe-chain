@@ -83,6 +83,8 @@ impl PgWormGraph {
             tenant: tenant.into(),
             stream_id: DEFAULT_STREAM_ID.into(),
             writer_epoch: None,
+            calibration_full_scans: std::sync::atomic::AtomicU64::new(0),
+            calibration_delta_rows_loaded: std::sync::atomic::AtomicU64::new(0),
         })
     }
 

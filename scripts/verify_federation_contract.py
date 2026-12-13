@@ -32,8 +32,7 @@ def main() -> int:
         / "safe-core-monorepo/crates/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
     )
     chain_proto = (
-        chain_dir
-        / "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
+        chain_dir / "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
     )
 
     errors: list[str] = []
@@ -64,7 +63,9 @@ def main() -> int:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             for entry in manifest.get("files", []):
                 if str(entry.get("path", "")).startswith("runtime-reference/"):
-                    errors.append(f"stale runtime-reference entry in source-manifest.json: {entry['path']}")
+                    errors.append(
+                        f"stale runtime-reference entry in source-manifest.json: {entry['path']}"
+                    )
         except Exception as exc:
             errors.append(f"invalid source-manifest.json: {exc}")
 

@@ -25,6 +25,7 @@ inferencia, e tem de ser dita como tal.
 O tier restrito NAO carrega por default. Exige `tiers=("public","restricted")`
 explicito na chamada, uma decisao por conversa.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -45,6 +46,7 @@ WORD = re.compile(r"[0-9A-Za-zÀ-ÿ']+")
 # fallback avisa em vez de so funcionar pior.
 try:
     import patterns as _P
+
     _tokens = _P.index_tokens
     _TOKENIZER = "canonico"
 except Exception as _e:  # pragma: no cover
@@ -69,14 +71,13 @@ class CorvoMemory:
     # ---- carregamento preguicoso ------------------------------------------
     def _load(self, name):
         path = os.path.join(self.out, "memory", name)
-        return [json.loads(l) for l in open(path, encoding="utf-8")]
+        return [json.loads(line) for line in open(path, encoding="utf-8")]
 
     @property
     def atoms(self):
         if self._atoms is None:
             self._atoms = {
-                a["atom_id"]: a for a in self._load("atoms.jsonl")
-                if a["verdict"] == "Allow"
+                a["atom_id"]: a for a in self._load("atoms.jsonl") if a["verdict"] == "Allow"
             }
         return self._atoms
 
@@ -84,7 +85,8 @@ class CorvoMemory:
     def restricted(self):
         if self._restricted is None:
             self._restricted = {
-                a["atom_id"]: a for a in self._load("atoms.restricted.jsonl")
+                a["atom_id"]: a
+                for a in self._load("atoms.restricted.jsonl")
                 if a["verdict"] == "Allow"
             }
         return self._restricted
@@ -92,15 +94,22 @@ class CorvoMemory:
     @property
     def index(self):
         if self._index is None:
-            with open(os.path.join(self.out, "memory", "index.json"),
-                      encoding="utf-8") as fh:
+            with open(os.path.join(self.out, "memory", "index.json"), encoding="utf-8") as fh:
                 self._index = json.load(fh)["index"]
             self._df = {w: len(ids) for w, ids in self._index.items()}
         return self._index
 
     # ---- recuperacao -------------------------------------------------------
-    def recall(self, query, k=8, tiers=("public",), kinds=None, topics=None,
-               min_salience=0.0, prefer_recent=True):
+    def recall(
+        self,
+        query,
+        k=8,
+        tiers=("public",),
+        kinds=None,
+        topics=None,
+        min_salience=0.0,
+        prefer_recent=True,
+    ):
         """Busca atomos por relevancia lexical ponderada.
 
         score = soma(idf do termo casado)
@@ -128,9 +137,7 @@ class CorvoMemory:
             hit = qt & at
             if not hit:
                 continue
-            idf = sum(
-                math.log(1 + n_docs / (1 + self._df.get(w, 1))) for w in hit
-            )
+            idf = sum(math.log(1 + n_docs / (1 + self._df.get(w, 1))) for w in hit)
             s = idf
             s *= 1 + 0.35 * a["salience"]
             s *= 1 + 0.15 * math.log1p(a["support_n"])
@@ -147,19 +154,21 @@ class CorvoMemory:
                 continue
             if a["salience"] < min_salience:
                 continue
-            out.append({
-                "score": round(s, 4),
-                "atom_id": aid,
-                "kind": a["kind"],
-                "claim": a["claim"],
-                "topics": a["topics"],
-                "moves": a["moves"],
-                "epoch_last": a["epoch_last"],
-                "support": a["support"],
-                "support_n": a["support_n"],
-                "salience": a["salience"],
-                "tier": a["tier"],
-            })
+            out.append(
+                {
+                    "score": round(s, 4),
+                    "atom_id": aid,
+                    "kind": a["kind"],
+                    "claim": a["claim"],
+                    "topics": a["topics"],
+                    "moves": a["moves"],
+                    "epoch_last": a["epoch_last"],
+                    "support": a["support"],
+                    "support_n": a["support_n"],
+                    "salience": a["salience"],
+                    "tier": a["tier"],
+                }
+            )
             if len(out) >= k:
                 break
         return out
@@ -172,16 +181,20 @@ class CorvoMemory:
 
     # ---- persona -----------------------------------------------------------
     def persona(self, mode="advisor"):
-        name = {"mirror": "mode-mirror.md", "espelho": "mode-mirror.md",
-                "advisor": "mode-advisor.md", "assessor": "mode-advisor.md"}[mode]
+        name = {
+            "mirror": "mode-mirror.md",
+            "espelho": "mode-mirror.md",
+            "advisor": "mode-advisor.md",
+            "assessor": "mode-advisor.md",
+        }[mode]
         with open(os.path.join(self.out, "persona", name), encoding="utf-8") as fh:
             return fh.read()
 
     def exemplars(self, funcao=None, k=10):
         path = os.path.join(self.out, "persona", "exemplars.jsonl")
         out = []
-        for l in open(path, encoding="utf-8"):
-            e = json.loads(l)
+        for line in open(path, encoding="utf-8"):
+            e = json.loads(line)
             if funcao and e["funcao"] != funcao:
                 continue
             out.append(e)
@@ -190,21 +203,19 @@ class CorvoMemory:
         return out
 
     def reasoning_profile(self):
-        with open(os.path.join(self.out, "reasoning", "profile.md"),
-                  encoding="utf-8") as fh:
+        with open(os.path.join(self.out, "reasoning", "profile.md"), encoding="utf-8") as fh:
             return fh.read()
 
     # ---- integridade -------------------------------------------------------
     def verify(self):
         import attest
-        with open(os.path.join(self.out, "attest", "ovb.json"),
-                  encoding="utf-8") as fh:
+
+        with open(os.path.join(self.out, "attest", "ovb.json"), encoding="utf-8") as fh:
             ovb = json.load(fh)
         return attest.verify(ovb)
 
     def identity(self):
-        with open(os.path.join(self.out, "attest", "identity.json"),
-                  encoding="utf-8") as fh:
+        with open(os.path.join(self.out, "attest", "identity.json"), encoding="utf-8") as fh:
             return json.load(fh)
 
     def stats(self):
@@ -228,8 +239,9 @@ def main(argv=None):
     r.add_argument("--k", type=int, default=8)
     r.add_argument("--kind")
     r.add_argument("--topic")
-    r.add_argument("--restricted", action="store_true",
-                   help="inclui o tier sensivel (decisao explicita)")
+    r.add_argument(
+        "--restricted", action="store_true", help="inclui o tier sensivel (decisao explicita)"
+    )
 
     p = sub.add_parser("persona")
     p.add_argument("mode", choices=["mirror", "advisor", "espelho", "assessor"])
@@ -247,15 +259,21 @@ def main(argv=None):
 
     if a.cmd == "recall":
         tiers = ("public", "restricted") if a.restricted else ("public",)
-        hits = m.recall(a.query, k=a.k, tiers=tiers,
-                        kinds=[a.kind] if a.kind else None,
-                        topics=[a.topic] if a.topic else None)
+        hits = m.recall(
+            a.query,
+            k=a.k,
+            tiers=tiers,
+            kinds=[a.kind] if a.kind else None,
+            topics=[a.topic] if a.topic else None,
+        )
         if not hits:
             print("nada encontrado")
         for hhit in hits:
             marca = " [RESTRITO]" if hhit["tier"] == "restricted" else ""
-            print(f"{hhit['score']:7.3f} [{hhit['kind']:12s} e{hhit['epoch_last']} "
-                  f"n={hhit['support_n']}]{marca} {hhit['claim']}")
+            print(
+                f"{hhit['score']:7.3f} [{hhit['kind']:12s} e{hhit['epoch_last']} "
+                f"n={hhit['support_n']}]{marca} {hhit['claim']}"
+            )
             print(f"        L{hhit['support'][:6]}")
     elif a.cmd == "persona":
         print(m.persona(a.mode))

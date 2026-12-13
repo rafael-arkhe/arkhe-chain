@@ -3,14 +3,15 @@
 No mutable 'latest' pointer is trusted: the caller supplies an exact manifest key.
 The manifest describes the complete prefix; only missing objects are transferred.
 """
+
 import argparse
 import base64
 import hashlib
 import json
-from pathlib import Path
 import re
 import subprocess
 import tempfile
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -44,7 +45,8 @@ def load_manifest(raw, public_key, tenant, stream):
         raise ValueError("invalid envelope")
     m = envelope["manifest"]
     Ed25519PublicKey.from_public_bytes(public_key).verify(
-        base64.b64decode(envelope["signature"], validate=True), DOMAIN + canonical(m))
+        base64.b64decode(envelope["signature"], validate=True), DOMAIN + canonical(m)
+    )
     if set(m) != {"schema", "tenant", "stream", "sequence", "previous", "objects", "writer_epoch"}:
         raise ValueError("unknown manifest fields")
     if m["schema"] != "arkhe-replica-v2" or (m["tenant"], m["stream"]) != (tenant, stream):
@@ -75,6 +77,7 @@ def load_manifest(raw, public_key, tenant, stream):
 
 class FileStore:
     """Local protocol tests and operator rehearsal, not an object-lock emulator."""
+
     def __init__(self, root):
         self.root = Path(root)
 
@@ -107,11 +110,13 @@ class FileStore:
 class S3Store:
     def __init__(self, bucket):
         import boto3
+
         self.client = boto3.client("s3")
         self.bucket = bucket
 
     def get(self, key, limit):
         from botocore.exceptions import ClientError
+
         try:
             response = self.client.get_object(Bucket=self.bucket, Key=key)
         except ClientError as e:
@@ -126,9 +131,15 @@ class S3Store:
 
     def put_once(self, key, raw):
         from botocore.exceptions import ClientError
+
         try:
-            self.client.put_object(Bucket=self.bucket, Key=key, Body=raw,
-                                   IfNoneMatch="*", ServerSideEncryption="AES256")
+            self.client.put_object(
+                Bucket=self.bucket,
+                Key=key,
+                Body=raw,
+                IfNoneMatch="*",
+                ServerSideEncryption="AES256",
+            )
         except ClientError as e:
             if e.response["Error"]["Code"] not in {"PreconditionFailed", "412"}:
                 # A 409 is retryable, not proof that the intended object exists.
@@ -141,12 +152,14 @@ class BlobStore:
     def __init__(self, account_url, container):
         from azure.identity import DefaultAzureCredential
         from azure.storage.blob import ContainerClient
+
         if not account_url.startswith("https://"):
             raise ValueError("Blob endpoint requires HTTPS")
         self.client = ContainerClient(account_url, container, credential=DefaultAzureCredential())
 
     def get(self, key, limit):
         from azure.core.exceptions import ResourceNotFoundError
+
         try:
             blob = self.client.get_blob_client(key)
             props = blob.get_blob_properties()
@@ -161,6 +174,7 @@ class BlobStore:
 
     def put_once(self, key, raw):
         from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
+
         try:
             self.client.upload_blob(key, raw, overwrite=False)
         except (ResourceExistsError, ResourceModifiedError):
@@ -168,7 +182,9 @@ class BlobStore:
                 raise ValueError("immutable Blob collision")
 
 
-def replicate(source, target, manifest_key, public_key, tenant, stream, verifier, previous_key=None):
+def replicate(
+    source, target, manifest_key, public_key, tenant, stream, verifier, previous_key=None
+):
     """Publish readiness only after exact readback and independent verification.
 
     verifier(directory, manifest) must verify native SignedCheckpoint, local MMR
@@ -207,7 +223,7 @@ def replicate(source, target, manifest_key, public_key, tenant, stream, verifier
         if m["writer_epoch"] < old["writer_epoch"]:
             raise ValueError("replica epoch regressed")
         # First two objects are checkpoint and Rekor bundle; remaining are immutable blocks.
-        if m["objects"][2:2 + len(old["objects"][2:])] != old["objects"][2:]:
+        if m["objects"][2 : 2 + len(old["objects"][2:])] != old["objects"][2:]:
             raise ValueError("history prefix was rewritten")
     copied = 0
     with tempfile.TemporaryDirectory(prefix="arkhe-replica-") as directory:
@@ -230,8 +246,15 @@ def replicate(source, target, manifest_key, public_key, tenant, stream, verifier
         verifier(root, m)
     digest = sha(raw)
     target.put_once("manifests/" + digest + ".json", raw)
-    receipt = canonical({"schema": "arkhe-replica-receipt-v1", "manifest_sha256": digest,
-                         "tenant": tenant, "stream": stream, "sequence": m["sequence"]})
+    receipt = canonical(
+        {
+            "schema": "arkhe-replica-receipt-v1",
+            "manifest_sha256": digest,
+            "tenant": tenant,
+            "stream": stream,
+            "sequence": m["sequence"],
+        }
+    )
     receipt_key = prefix + str(m["sequence"]) + ".json"
     target.put_once(receipt_key, receipt)
     return {"receipt": receipt_key, "manifest_sha256": digest, "objects_copied": copied}
@@ -247,18 +270,34 @@ def main():
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--stream", required=True)
     parser.add_argument("--previous-receipt")
-    parser.add_argument("--verifier-config", required=True, type=Path,
-                        help="Trusted local JSON argv; directory appended as last argument")
+    parser.add_argument(
+        "--verifier-config",
+        required=True,
+        type=Path,
+        help="Trusted local JSON argv; directory appended as last argument",
+    )
     args = parser.parse_args()
     command = json.loads(args.verifier_config.read_text())
     if not isinstance(command, list) or not command or not all(isinstance(s, str) for s in command):
         raise ValueError("verifier configuration must be an argv array")
+
     def verify(root, _manifest):
         subprocess.run([*command, str(root)], check=True, timeout=300, stdin=subprocess.DEVNULL)
-    print(json.dumps(replicate(
-        S3Store(args.bucket), BlobStore(args.account_url, args.container),
-        args.manifest_key, bytes.fromhex(args.public_key_hex), args.tenant, args.stream,
-        verify, args.previous_receipt)))
+
+    print(
+        json.dumps(
+            replicate(
+                S3Store(args.bucket),
+                BlobStore(args.account_url, args.container),
+                args.manifest_key,
+                bytes.fromhex(args.public_key_hex),
+                args.tenant,
+                args.stream,
+                verify,
+                args.previous_receipt,
+            )
+        )
+    )
 
 
 if __name__ == "__main__":
