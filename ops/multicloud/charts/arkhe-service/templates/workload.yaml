@@ -55,10 +55,10 @@ spec:
                 name: {{ required "configSecret is required" .Values.configSecret }}
           {{- if not .Values.healthSidecar.enabled }}
           readinessProbe:
-            httpGet: { path: {{ .Values.readinessPath | default "/readyz" | quote }}, port: http }
+            httpGet: { path: {{ .Values.readinessPath | default .Values.healthPath | quote }}, port: http }
             periodSeconds: 5
           livenessProbe:
-            httpGet: { path: {{ .Values.livenessPath | default .Values.healthPath | default "/healthz" | quote }}, port: http }
+            httpGet: { path: {{ .Values.livenessPath | default .Values.healthPath | quote }}, port: http }
             initialDelaySeconds: 15
             periodSeconds: 15
           {{- end }}

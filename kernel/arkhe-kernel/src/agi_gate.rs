@@ -12,6 +12,7 @@ use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
+use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -409,7 +410,7 @@ impl AgiGateBinding {
         )
     }
 
-    /// Fails closed when the gate binding is in `FailedClosed` state.
+    /// Ensures the gate is available (rejecting fail-closed bindings).
     pub fn ensure_available(&self) -> Result<(), AgiGateError> {
         match self {
             Self::Enforced(_) | Self::Disabled => Ok(()),

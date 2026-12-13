@@ -24,8 +24,44 @@ use axum::{Json, Router};
 use pipeline::{AskError, AskPipeline, ChunkStore, LlmProvider};
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
 use tracing::Instrument;
+
+/// Timeout padrão aplicado às sondas de prontidão (`/readyz`).
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Estado das dependências monitoradas pelo endpoint `/readyz` do `arkhe-ask`.
+#[derive(Clone)]
+pub struct ReadinessState {
+    pool: Option<sqlx::PgPool>,
+    kafka_relay_ready: Option<Arc<AtomicBool>>,
+    probe_timeout: Duration,
+}
+
+impl ReadinessState {
+    pub fn new(pool: Option<sqlx::PgPool>, kafka_relay_ready: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            pool,
+            kafka_relay_ready,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
+    }
+}
+
+impl Default for ReadinessState {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -47,6 +83,38 @@ async fn ask(
     match state.pipeline.ask(&tenant, &req.query).await {
         Ok(mut response) => {
             metrics::counter!("arkhe_gate_decisions_total","decision"=>"accepted").increment(1);
+            if let Some(custody) = &state.custody {
+                let commit_req = match custody_client::build_custody_commit_request(
+                    &tenant, &req.query, &response,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracing::error!(error = %err, "custody commit request rejected");
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":"custody_commit_invalid","detail":err})),
+                        )
+                            .into_response();
+                    }
+                };
+                match custody
+                    .commit(&commit_req)
+                    .instrument(tracing::info_span!("arkhe.ask.custody.commit"))
+                    .await
+                {
+                    Ok(receipt) => {
+                        response.custody_receipt = Some(receipt);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "arkhe-custody commit failed");
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":"custody_service_unavailable"})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             if let Some(journal) = &state.journal {
                 match journal
                     .record_with_custody(&response.citation_proof)
@@ -168,14 +236,42 @@ impl IntoResponse for AskError {
     }
 }
 
+async fn get_proof(
+    State(state): State<AppState>,
+    Extension(Tenant(_tenant)): Extension<Tenant>,
+    Path(receipt_id): Path<String>,
+) -> Response {
+    let Some(custody) = &state.custody else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "custody_service_not_configured"})),
+        )
+            .into_response();
+    };
+    match custody.get_proof(&receipt_id).await {
+        Ok(Some(bundle)) => (StatusCode::OK, Json(bundle)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "proof_not_found"})),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "arkhe-custody proof lookup failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "custody_service_unavailable"})),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// Explicit development/test router using the X-Tenant-Id placeholder.
 pub fn router(store: Box<dyn ChunkStore>, llm: Box<dyn LlmProvider>) -> Router {
-    router_with_health(
-        store,
-        llm,
-        None,
-        None,
-        Arc::new(HealthRegistry::new("arkhe-ask")),
+    telemetry::instrument(
+        routes(store, llm, None, None)
+            .route_layer(middleware::from_fn(auth::dev_identity))
+            .merge(public_routes(ReadinessState::default())),
     )
 }
 
@@ -185,17 +281,74 @@ pub fn router_with_auth(
     llm: Box<dyn LlmProvider>,
     auth: KeycloakAuth,
 ) -> Router {
-    router_with_health(
-        store,
-        llm,
-        Some(auth),
-        None,
-        Arc::new(HealthRegistry::new("arkhe-ask")),
+    telemetry::instrument(
+        routes(store, llm, None, None)
+            .route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
+            .merge(public_routes(ReadinessState::default())),
     )
 }
 
-fn public_routes(health: Arc<HealthRegistry>) -> Router {
-    arkhe_health::axum::router(health)
+async fn healthz() -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "service": "arkhe-ask",
+        })),
+    )
+        .into_response()
+}
+
+async fn readyz(State(readiness): State<ReadinessState>) -> Response {
+    if let Some(pool) = &readiness.pool {
+        let probe = tokio::time::timeout(
+            readiness.probe_timeout,
+            sqlx::query("SELECT 1").execute(pool),
+        )
+        .await;
+        if !matches!(probe, Ok(Ok(_))) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ready": false,
+                    "service": "arkhe-ask",
+                    "postgres": "unavailable",
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(relay_ready) = &readiness.kafka_relay_ready {
+        if !relay_ready.load(Ordering::Acquire) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ready": false,
+                    "service": "arkhe-ask",
+                    "postgres": if readiness.pool.is_some() { "ready" } else { "absent" },
+                    "kafka_relay": "unavailable",
+                })),
+            )
+                .into_response();
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ready": true,
+            "service": "arkhe-ask",
+            "postgres": if readiness.pool.is_some() { "ready" } else { "absent" },
+            "kafka_relay": if readiness.kafka_relay_ready.is_some() { "ready" } else { "absent" },
+        })),
+    )
+        .into_response()
+}
+
+fn public_routes(readiness: ReadinessState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .with_state(readiness)
 }
 
 pub fn router_with_journal(
@@ -214,34 +367,33 @@ pub fn router_with_journal_and_snapshot_keys(
     journal: Arc<dyn events::ProofJournal>,
     pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
 ) -> Router {
-    router_with_health_and_snapshot_keys(
+    router_with_readiness_and_snapshot_keys(
         store,
         llm,
         auth,
         Some(journal),
         pinned_snapshot_keys,
-        Arc::new(HealthRegistry::new("arkhe-ask")),
+        ReadinessState::default(),
     )
 }
 
-/// Monta o router completo do `arkhe-ask` com registro customizado de sondas `/healthz` e `/readyz`.
-pub fn router_with_health(
+pub fn router_with_readiness(
     store: Box<dyn ChunkStore>,
     llm: Box<dyn LlmProvider>,
     auth: Option<KeycloakAuth>,
     journal: Option<Arc<dyn events::ProofJournal>>,
-    health: Arc<HealthRegistry>,
+    readiness: ReadinessState,
 ) -> Router {
-    router_with_health_and_snapshot_keys(store, llm, auth, journal, Vec::new(), health)
+    router_with_readiness_and_snapshot_keys(store, llm, auth, journal, Vec::new(), readiness)
 }
 
-pub fn router_with_health_and_snapshot_keys(
+pub fn router_with_readiness_and_snapshot_keys(
     store: Box<dyn ChunkStore>,
     llm: Box<dyn LlmProvider>,
     auth: Option<KeycloakAuth>,
     journal: Option<Arc<dyn events::ProofJournal>>,
     pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
-    health: Arc<HealthRegistry>,
+    readiness: ReadinessState,
 ) -> Router {
     let app = routes_with_snapshot_keys(store, llm, journal, pinned_snapshot_keys);
     let app = if let Some(auth) = auth {
@@ -249,7 +401,7 @@ pub fn router_with_health_and_snapshot_keys(
     } else {
         app.route_layer(middleware::from_fn(auth::dev_identity))
     };
-    telemetry::instrument(app.merge(public_routes(health)))
+    telemetry::instrument(app.merge(public_routes(readiness)))
 }
 
 fn routes(
@@ -267,6 +419,10 @@ fn routes_with_snapshot_keys(
     journal: Option<Arc<dyn events::ProofJournal>>,
     pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
 ) -> Router {
+    let mut pipeline = AskPipeline::new(store, llm);
+    if let Some(trust) = snapshot_trust {
+        pipeline = pipeline.with_snapshot_trust(trust);
+    }
     Router::new()
         .route("/v1/ask", post(ask))
         .route("/v1/ask/receipts/{receipt_id}", get(get_receipt))
@@ -279,62 +435,58 @@ fn routes_with_snapshot_keys(
 }
 
 #[cfg(test)]
-mod health_tests {
+mod probe_tests {
     use super::*;
-    use crate::providers::{EchoProvider, InMemoryStore};
-    use arkhe_health::heartbeat::{HeartbeatCheck, HeartbeatLease};
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use std::time::Duration;
     use tower::ServiceExt;
 
+    async fn get_json(app: Router, path: &str) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    }
+
     #[tokio::test]
-    async fn readyz_returns_503_when_kafka_relay_heartbeat_expires() {
-        let lease = HeartbeatLease::new(Duration::from_millis(40));
-        let registry = Arc::new(
-            HealthRegistry::new("arkhe-ask")
-                .with_check(HeartbeatCheck::new("kafka_relay", Arc::clone(&lease))),
-        );
-        let app = router_with_health(
-            Box::new(InMemoryStore { chunks: vec![] }),
-            Box::new(EchoProvider),
-            None,
-            None,
-            registry,
-        );
+    async fn healthz_and_readyz_cover_healthy_kafka_and_db_failure_states() {
+        let relay_ready = Arc::new(AtomicBool::new(true));
+        let app = public_routes(ReadinessState::new(None, Some(Arc::clone(&relay_ready))));
 
-        let healthz = app
-            .clone()
-            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(healthz.status(), StatusCode::OK);
+        let (status, body) = get_json(app.clone(), "/healthz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
 
-        let ready_ok = app
-            .clone()
-            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(ready_ok.status(), StatusCode::OK);
+        let (status, body) = get_json(app.clone(), "/readyz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["kafka_relay"], "ready");
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
-
-        let healthz_still_ok = app
-            .clone()
-            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(healthz_still_ok.status(), StatusCode::OK);
-
-        let ready_fail = app
-            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(ready_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let bytes = ready_fail.into_body().collect().await.unwrap().to_bytes();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // Kafka relay stall/disconnect flips /readyz to 503.
+        relay_ready.store(false, Ordering::Release);
+        let (status, body) = get_json(app, "/readyz").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["ready"], false);
-        assert_eq!(body["components"]["kafka_relay"], "unavailable");
+        assert_eq!(body["kafka_relay"], "unavailable");
+
+        // Unreachable PostgreSQL pool flips /readyz to 503 within bounded timeout.
+        let bad_pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(150))
+            .connect_lazy("postgres://postgres:secret@127.0.0.1:1/arkhe")
+            .unwrap();
+        let db_app = public_routes(
+            ReadinessState::new(Some(bad_pool), None).with_timeout(Duration::from_millis(300)),
+        );
+        let (status, body) = get_json(db_app, "/readyz").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["postgres"], "unavailable");
+        // Ensure no credentials or connection strings leak in the response body.
+        assert!(!body.to_string().contains("secret"));
     }
 }

@@ -1474,7 +1474,7 @@ pub struct PgKafkaOutboxBackend {
     journal: Arc<PgProofJournal>,
     brokers: Vec<String>,
     topic: String,
-    heartbeat: Option<Arc<arkhe_health::heartbeat::HeartbeatLease>>,
+    relay_ready: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl PgKafkaOutboxBackend {
@@ -1483,15 +1483,12 @@ impl PgKafkaOutboxBackend {
             journal,
             brokers,
             topic,
-            heartbeat: None,
+            relay_ready: None,
         }
     }
 
-    pub fn with_heartbeat(
-        mut self,
-        heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
-    ) -> Self {
-        self.heartbeat = Some(heartbeat);
+    pub fn with_readiness_flag(mut self, relay_ready: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.relay_ready = Some(relay_ready);
         self
     }
 }
@@ -1503,8 +1500,8 @@ impl OutboxWorkerBackend for PgKafkaOutboxBackend {
     async fn connect(&self) -> Result<Self::Connection, String> {
         let res = KafkaBus::connect(self.brokers.clone(), self.topic.clone()).await;
         if res.is_err() {
-            if let Some(ref lease) = self.heartbeat {
-                lease.mark_unhealthy();
+            if let Some(flag) = &self.relay_ready {
+                flag.store(false, std::sync::atomic::Ordering::Release);
             }
         }
         res
@@ -1521,11 +1518,8 @@ impl OutboxWorkerBackend for PgKafkaOutboxBackend {
             })
         }
         .await;
-        if let Some(ref lease) = self.heartbeat {
-            match &res {
-                Ok(_) => lease.beat(),
-                Err(_) => lease.mark_unhealthy(),
-            }
+        if let Some(flag) = &self.relay_ready {
+            flag.store(res.is_ok(), std::sync::atomic::Ordering::Release);
         }
         res
     }

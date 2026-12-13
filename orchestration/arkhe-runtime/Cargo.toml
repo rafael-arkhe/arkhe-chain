@@ -18,14 +18,17 @@ arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk", optional =
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
 arkhe-health = { path = "../arkhe-health", features = ["axum"] }
 arkhe-metacognition = { path = "../../cognition/arkhe-metacognition", optional = true }
+arkhe-observability.workspace = true
 arkhe-perception = { path = "../../cognition/arkhe-perception", optional = true }
 arkhe-rag = { path = "../../cognition/arkhe-rag", optional = true }
 arkhe-world-model = { path = "../../cognition/arkhe-world-model", optional = true }
 arkhe-learning = { path = "../../cognition/arkhe-learning", optional = true }
 arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
+arkhe-telemetry = { workspace = true, features = ["axum"] }
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal"] }
 tonic = { version = "0.12", features = ["transport", "tls"] }
+tracing.workspace = true
 
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 serde.workspace = true
@@ -39,9 +42,10 @@ sqlx.workspace = true
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 async-trait.workspace = true
 clap.workspace = true
+arkhe-telemetry = { workspace = true, features = ["http"] }
+tracing.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true
@@ -91,5 +95,6 @@ arkhe-perception = { path = "../../cognition/arkhe-perception" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
 arkhe-world-model = { path = "../../cognition/arkhe-world-model" }
 arkhe-learning = { path = "../../cognition/arkhe-learning" }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
 
 tower = { version = "0.5", features = ["util"] }

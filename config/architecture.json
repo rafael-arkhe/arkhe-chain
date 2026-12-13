@@ -4,6 +4,7 @@
   "rust_members": [
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
+    "kernel/arkhe-telemetry",
     "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
@@ -13,6 +14,7 @@
     "barrier/arkhe-barrier",
     "state/arkhe-state",
     "probes/arkhe-probes",
+    "probes/arkhe-observability",
     "evidence/arkhe-mmr",
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-memory",
@@ -55,6 +57,7 @@
     "integration/arkhe-federation-proto",
     "integrations/arkhe-python-runtime/bridge",
     "apps/arkhe-ask",
+    "apps/arkhe-custody",
     "formal/arkhe-tla-trace",
     "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
     "p2p/services/l4-governance-gateway",
