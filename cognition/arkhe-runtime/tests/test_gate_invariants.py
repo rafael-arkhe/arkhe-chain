@@ -313,7 +313,7 @@ class GateInvariantsTests(unittest.TestCase):
 
     def test_mg3_blocks_sequential_proposals_exceeding_cumulative_budget(self):
         current = np.zeros(4, dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             max_delta_norm=5.0,
             max_budget_ratio=1.0,
             max_cumulative_delta_norm=10.0,
@@ -342,7 +342,7 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg4_enforces_active_model_hash_predecessor_binding(self):
         w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
         step = np.array([0.2, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             initial_weights=w0,
             forgetting_probe=lambda _before, _after: 0.01,
         )
@@ -381,7 +381,7 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg5_prevents_replay_of_proposal_id_and_superseded_predecessor(self):
         w0 = np.array([0.0, 1.0, 0.0, 0.0], dtype=float)
         step = np.array([0.25, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             initial_weights=w0,
             forgetting_probe=lambda _before, _after: 0.01,
         )
@@ -410,7 +410,7 @@ class GateInvariantsTests(unittest.TestCase):
         step = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
         gate = MetacognitiveGate(initial_weights=w0)
 
-        # Tentativas de mutação externa de limiares e política devem falhar.
+        # Tentativas de mutação externa de limiares, política e estágios devem falhar.
         for attr, val in (
             ("max_delta_norm", 999.0),
             ("max_budget_ratio", 1.0),
@@ -418,6 +418,8 @@ class GateInvariantsTests(unittest.TestCase):
             ("max_cumulative_delta_norm", 9999.0),
             ("policy", GatePolicy(max_delta_norm=999.0)),
             ("_policy", GatePolicy(max_delta_norm=999.0)),
+            ("stages", ()),
+            ("_stages", ()),
             ("_active_model_hash", "a" * 64),
         ):
             with self.assertRaises(AttributeError, msg=f"Esperava erro ao alterar {attr}"):
@@ -425,6 +427,8 @@ class GateInvariantsTests(unittest.TestCase):
 
         with self.assertRaises(AttributeError):
             gate.policy.max_delta_norm = 999.0  # type: ignore[misc]
+        with self.assertRaises(AttributeError):
+            gate.policy.verification_stages = ()  # type: ignore[misc]
 
         # Propostas direcionadas ao gate, política, autoridade ou escopos não autorizados.
         forbidden_scopes = [
@@ -461,7 +465,7 @@ class GateInvariantsTests(unittest.TestCase):
             max_delta_norm: float = 5.0,
             step_vec: np.ndarray = step,
         ) -> GateDecision:
-            g = MetacognitiveGate(
+            g = MetacognitiveGate.local_embedded(
                 max_delta_norm=max_delta_norm,
                 initial_weights=w0,
                 forgetting_probe=lambda _before, _after: 0.01,
@@ -480,6 +484,17 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertTrue(_is_sha256_hex(baseline_a.proof_hash))
         self.assertEqual(baseline_a.proof_hash, baseline_b.proof_hash)
 
+        isolated_gate = MetacognitiveGate.with_isolated_evaluator(
+            max_delta_norm=5.0,
+            initial_weights=w0,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
+        isolated_decision = isolated_gate.evaluate_proposal(
+            _make_valid_proposal("mg7-p1", w0, step, budget_ratio=0.2, forgetting_estimate=0.01)
+        )
+        self.assertTrue(isolated_decision.approved)
+
         variants = [
             eval_fresh(proposal_id="mg7-p2"),
             eval_fresh(budget_ratio=0.25),
@@ -487,6 +502,7 @@ class GateInvariantsTests(unittest.TestCase):
             eval_fresh(max_delta_norm=4.0),
             eval_fresh(step_vec=np.array([0.15, 0.0, 0.0, 0.0], dtype=float)),
             eval_fresh(budget_ratio=0.95),  # muda decisão para rejeitada
+            isolated_decision,  # muda pipeline ativa de estágios
         ]
         for variant in variants:
             self.assertTrue(_is_sha256_hex(variant.proof_hash))
@@ -501,7 +517,7 @@ class GateInvariantsTests(unittest.TestCase):
 
     def test_falsified_zero_budget_ratio_is_rejected_from_cumulative_budget(self):
         current = np.zeros(4, dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             max_delta_norm=5.0,
             max_budget_ratio=0.8,
             max_cumulative_delta_norm=10.0,
@@ -526,7 +542,7 @@ class GateInvariantsTests(unittest.TestCase):
     def test_unverified_forgetting_fails_closed_by_default(self):
         w0 = np.zeros(4, dtype=float)
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate.local_embedded(initial_weights=w0)
         proposal = _make_valid_proposal("unverified-forgetting", w0, step, forgetting_estimate=0.0)
         decision = gate.evaluate_proposal(proposal)
         self.assertFalse(decision.approved)
@@ -535,7 +551,7 @@ class GateInvariantsTests(unittest.TestCase):
     def test_falsified_zero_forgetting_rejected_by_gate_probe(self):
         w0 = np.zeros(4, dtype=float)
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             max_forgetting_tolerance=0.15,
             initial_weights=w0,
             forgetting_probe=lambda _before, _after: 0.42,
@@ -550,7 +566,7 @@ class GateInvariantsTests(unittest.TestCase):
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
         w1 = w0 + step
         secret = b"arkhe-test-forgetting-hmac-key"
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             max_forgetting_tolerance=0.15,
             initial_weights=w0,
             forgetting_attestation_key=secret,
@@ -646,7 +662,7 @@ class GateInvariantsTests(unittest.TestCase):
         w0 = np.array([1.0, 0.5, -0.5, 0.25], dtype=float)
         step1 = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
         step2 = np.array([0.0, 0.1, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             max_delta_norm=2.5,
             max_cumulative_delta_norm=5.0,
             initial_weights=w0,
@@ -680,12 +696,22 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertTrue(d2_again.approved)
         self.assertEqual(d2_again.model_hash_after, d2.model_hash_after)
 
-        # Attempting to inject policy into restore_state is blocked by MG-6
+        # Attempting to inject policy or stages into restore_state is blocked by MG-6
         tampered = dict(snapshot)
         tampered["policy"] = {"max_delta_norm": 999.0}
         with self.assertRaises(AttributeError):
             gate.restore_state(tampered)
         self.assertEqual(gate.policy.max_delta_norm, 2.5)
+
+        tampered_stages = dict(snapshot)
+        tampered_stages["stages"] = ()
+        with self.assertRaises(AttributeError):
+            gate.restore_state(tampered_stages)
+
+        tampered_private_stages = dict(snapshot)
+        tampered_private_stages["_stages"] = ()
+        with self.assertRaises(AttributeError):
+            gate.restore_state(tampered_private_stages)
 
 
 def _find_governance_sidecar_binary() -> Path | None:
