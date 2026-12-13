@@ -28,6 +28,7 @@ class MetaController:
 
     TARGET_ERROR: float = 0.08
     TARGET_REGRET: float = 5.0
+    HIGH_ERROR_THRESHOLD: float = 0.25
 
     def __init__(
         self,
@@ -39,6 +40,7 @@ class MetaController:
         kp_lr_regret: float = 0.25,
         kp_horizon_regret: float = 0.75,
         kp_horizon_error: float = 0.65,
+        high_error_threshold: float = HIGH_ERROR_THRESHOLD,
     ):
         self.alpha = 40.0
         self.lr = 0.08
@@ -51,6 +53,7 @@ class MetaController:
         self.kp_lr_regret = float(kp_lr_regret)
         self.kp_horizon_regret = float(kp_horizon_regret)
         self.kp_horizon_error = float(kp_horizon_error)
+        self.high_error_threshold = float(high_error_threshold)
         self._high_error_streak = 0
         self._proposal_seq = 0
         self.gate = gate or MetacognitiveGate(initial_weights=self._state_vector())
@@ -175,7 +178,7 @@ class MetaController:
                 self._horizon_score = proposed_horizon_score
 
         structural = {"proposed": False, "status": "UNCHANGED", "applied": False}
-        if error_gate > 0.75:
+        if safe_error > self.high_error_threshold:
             self._high_error_streak += 1
         else:
             self._high_error_streak = 0
