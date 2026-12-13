@@ -1,13 +1,12 @@
 {
   "schema_version": 1,
-  "repository": "rafael-arkhe/arkhe-chain",
-  "updated_at": "2026-12-13T18:29:23.910481+00:00",
+  "repository": "arkhe-chain",
+  "updated_at": "2026-12-13T19:26:14.735581+00:00",
   "entries": [
     ".github/workflows/arkhe-verify-release.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:18:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
     ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'evidence/arkhe-wormgraph/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
     ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'kernel/arkhe-core/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
     ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'kernel/arkhe-l10n/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
-    ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'kernel/arkhe-telemetry/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
     ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'probes/arkhe-observability/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
     ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'storage/sql/crates/arkhe-sql/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
     ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'verification/crates/arkhe-spdx-eval/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
@@ -18,6 +17,7 @@
     ".github/workflows/monorepo-ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:21:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
     ".github/workflows/monorepo-ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:2:3: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
     ".github/workflows/podman-containment-verify.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:17:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
-    ".github/workflows/staging-promotion.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2153:info:13:19: Possible misspelling: SIGNED_IMAGE may not be assigned. Did you mean UNSIGNED_IMAGE?"
+    ".github/workflows/staging-promotion.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2153:info:13:19: Possible misspelling: SIGNED_IMAGE may not be assigned. Did you mean UNSIGNED_IMAGE?",
+    ".github/workflows/sync-architecture-registry.yml|missing-script|Job 'sync-consumer-repos' references missing local script 'source/scripts/check_architecture_registry.py'."
   ]
 }
