@@ -20,7 +20,6 @@ import {
   KeyRound,
   PanelsTopLeft,
   ReceiptText,
-  PanelsTopLeft,
   Users,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls } from '@arkhe/ui';
@@ -238,7 +237,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <LogOut size={18} />
         </button>
       </header>
-      <div className="status-banner">
+      <div className="status-banner" role="status" aria-live="polite">
         <Badge
           verdict={
             dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
