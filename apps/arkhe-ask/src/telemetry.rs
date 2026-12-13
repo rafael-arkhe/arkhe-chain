@@ -89,6 +89,14 @@ pub fn record_kafka_quarantine_rows(rows: u64) {
     metrics::gauge!("arkhe_kafka_quarantine_rows").set(rows as f64);
 }
 
+pub fn record_kafka_poison_pill(reason: &'static str) {
+    metrics::counter!("arkhe_kafka_poison_pills_total", "reason" => reason).increment(1);
+}
+
+pub fn record_kafka_quarantine_rows(rows: u64) {
+    metrics::gauge!("arkhe_kafka_quarantine_rows").set(rows as f64);
+}
+
 pub fn instrument(app: Router) -> Router {
     describe_ask_metrics();
     arkhe_telemetry::instrument(app)

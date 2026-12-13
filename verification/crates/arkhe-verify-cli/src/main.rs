@@ -107,30 +107,6 @@ enum Command {
         /// governance SignedPolicyBundle signature is still strictly verified).
         #[arg(long, default_value_t = false)]
         allow_unsigned_sbom: bool,
-        /// Verify only the governance-signed policy bundle against the trust store and exit.
-        #[arg(long, default_value_t = false)]
-        verify_bundle_only: bool,
-    },
-    /// Sign an SPDX-2.3 SBOM and bound artifact using an Ed25519 SBOM issuer key.
-    SignSbom {
-        /// Path to the SPDX-2.3 JSON SBOM file.
-        #[arg(long)]
-        spdx: String,
-        /// Path to the artifact bound by the SPDX root package.
-        #[arg(long)]
-        artifact: String,
-        /// SBOM issuer key identifier registered in the governance policy bundle.
-        #[arg(long)]
-        key_id: String,
-        /// Environment variable containing the 64-hex-char Ed25519 signing seed.
-        #[arg(long)]
-        signing_key_env: Option<String>,
-        /// File path containing the 64-hex-char Ed25519 signing seed.
-        #[arg(long)]
-        signing_key_file: Option<String>,
-        /// Output path for the JSON array of SbomIssuerSignature entries (stdout if omitted).
-        #[arg(long)]
-        out: Option<String>,
     },
     /// Sign an SPDX-2.3 SBOM and artifact binding with an Ed25519 SBOM issuer key.
     SignSbom {
@@ -359,7 +335,6 @@ fn main() -> anyhow::Result<()> {
             now,
             current_version,
             allow_unsigned_sbom,
-            verify_bundle_only,
         } => {
             let sigstore_opts = sigstore_bundle.as_deref().map(|bundle| SigstoreVerifyOpts {
                 bundle_path: bundle,
@@ -783,9 +758,6 @@ fn run_verify_spdx(
     use arkhe_verify_core::license::{
         evaluate, evaluate_spdx_document, CHECKER, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES,
     };
-    use arkhe_verify_core::license::{
-        evaluate, evaluate_spdx_document, CHECKER, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES,
-    };
 
     let now_ts = match now {
         Some(ts) => ts,
@@ -1173,6 +1145,7 @@ mod tests {
         let bundle_only = run_verify_spdx(
             bundle_path.to_str().unwrap(),
             trust_path.to_str().unwrap(),
+            None,
             None,
             None,
             None,

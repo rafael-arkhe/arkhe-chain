@@ -443,20 +443,8 @@ impl MysticetiConsensusEngine {
         &self,
         bind_addr: SocketAddr,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
-        let listener = TcpListener::bind(bind_addr).await?;
-        let local_addr = listener.local_addr()?;
-        let engine = self.clone();
-
-        let handle = tokio::spawn(async move {
-            while let Ok((stream, _remote)) = listener.accept().await {
-                let conn_engine = engine.clone();
-                let _ = engine.worker_pool.try_spawn(async move {
-                    let _ = conn_engine.handle_connection(stream).await;
-                });
-            }
-        });
-
-        Ok((local_addr, handle))
+        let health = HyperspaceHealthMonitor::new(self);
+        self.bind_and_serve_with_health(bind_addr, &health).await
     }
 
     /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado atualizando o [`HyperspaceHealthMonitor`].

@@ -1538,12 +1538,8 @@ name = "arkhe-ethercat-bus"
 version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
- "arkhe-core",
- "arkhe-governance",
- "arkhe-kernel",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
- "arkhe-wormgraph",
  "blake3",
  "clap",
  "ed25519-dalek 2.2.0",
