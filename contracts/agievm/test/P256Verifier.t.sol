@@ -83,13 +83,19 @@ contract P256VerifierTest {
         bytes memory pubkey = abi.encodePacked(bytes32(PUB_X), bytes32(PUB_Y));
 
         (bool valid1, bytes32 reason1) = verifier.verify(
-            HASH_1, abi.encodePacked(bytes32(R_1), bytes32(S_1)), pubkey, ReasonCodes.SCHEME_P256
+            HASH_1,
+            abi.encodePacked(bytes32(R_1), bytes32(S_1)),
+            pubkey,
+            ReasonCodes.SCHEME_P256_SECP256R1
         );
         assert(valid1);
         assert(reason1 == ReasonCodes.APPROVED);
 
         (bool valid2, bytes32 reason2) = verifier.verify(
-            HASH_2, abi.encodePacked(bytes32(R_2), bytes32(S_2)), pubkey, ReasonCodes.SCHEME_P256
+            HASH_2,
+            abi.encodePacked(bytes32(R_2), bytes32(S_2)),
+            pubkey,
+            ReasonCodes.SCHEME_P256_SECP256R1
         );
         assert(valid2);
         assert(reason2 == ReasonCodes.APPROVED);
@@ -106,7 +112,7 @@ contract P256VerifierTest {
             HASH_1,
             abi.encodePacked(bytes32(R_1), bytes32(S_1)),
             abi.encodePacked(bytes32(PUB_X), bytes32(PUB_Y)),
-            ReasonCodes.SCHEME_P256
+            ReasonCodes.SCHEME_P256_SECP256R1
         );
         assert(valid);
         assert(reason == ReasonCodes.APPROVED);
@@ -119,7 +125,7 @@ contract P256VerifierTest {
 
         // 1. Caminho de fallback (0x0100 ausente)
         (bool validFallback, bytes32 reasonFallback) =
-            verifier.verify(HASH_1, highSSig, pubkey, ReasonCodes.SCHEME_P256);
+            verifier.verify(HASH_1, highSSig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
         assert(!validFallback);
         assert(reasonFallback == ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
@@ -129,7 +135,7 @@ contract P256VerifierTest {
         vm.expectCall(address(0x0100), "", 0);
 
         (bool validPrecompile, bytes32 reasonPrecompile) =
-            verifier.verify(HASH_1, highSSig, pubkey, ReasonCodes.SCHEME_P256);
+            verifier.verify(HASH_1, highSSig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
         assert(!validPrecompile);
         assert(reasonPrecompile == ReasonCodes.REJECTED_INVALID_SIGNATURE);
     }
@@ -140,18 +146,18 @@ contract P256VerifierTest {
 
         // Hash alterado
         (bool vHash, bytes32 rHash) =
-            verifier.verify(HASH_2, sig, pubkey, ReasonCodes.SCHEME_P256);
+            verifier.verify(HASH_2, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
         assert(!vHash && rHash == ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // Ponto fora da curva secp256r1
         bytes memory badPubkey = abi.encodePacked(bytes32(PUB_X), bytes32(PUB_Y + 1));
         (bool vCurve, bytes32 rCurve) =
-            verifier.verify(HASH_1, sig, badPubkey, ReasonCodes.SCHEME_P256);
+            verifier.verify(HASH_1, sig, badPubkey, ReasonCodes.SCHEME_P256_SECP256R1);
         assert(!vCurve && rCurve == ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // Tamanho inválido de assinatura
         (bool vLen, bytes32 rLen) =
-            verifier.verify(HASH_1, hex"deadbeef", pubkey, ReasonCodes.SCHEME_P256);
+            verifier.verify(HASH_1, hex"deadbeef", pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
         assert(!vLen && rLen == ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // Esquema incorreto

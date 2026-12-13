@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -35,7 +36,13 @@ from arkhe_runtime.attestation_bridge import (
     DEFAULT_MODEL_ADDRESS,
     GateTransitionAttestation,
 )
-from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compute_weights_hash
+from arkhe_runtime.gate import (
+    SIDECAR_SOCKET_ENV,
+    GateProfile,
+    MetacognitiveGate,
+    SelfImprovementProposal,
+    compute_weights_hash,
+)
 from arkhe_runtime.perception import l2_normalize
 from arkhe_runtime.stylus_gate import (
     StylusGateClient,
@@ -508,9 +515,11 @@ class LifelongProjector:
         attestation_client: object | None = None,
         registry_client: object | None = None,
         model_address: str = DEFAULT_MODEL_ADDRESS,
+        *,
+        gate_profile: GateProfile | None = None,
         stylus_client: StylusGateClient | None = None,
-        stylus_signing_key: bytes | object | None = None,
-        target_model_address: str = "0x0000000000000000000000000000000000000001",
+        stylus_signing_key: Ed25519PrivateKey | None = None,
+        target_model_address: str = DEFAULT_MODEL_ADDRESS,
     ):
         if onchain_adapter is not None and attestation_client is not None:
             raise ValueError(
@@ -544,11 +553,19 @@ class LifelongProjector:
         self.b_r = 0.0
         self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
         self.b_x = np.zeros(4)
+        has_sidecar = authority_client is not None or bool(os.environ.get(SIDECAR_SOCKET_ENV))
+        effective_profile = (
+            gate_profile
+            if gate_profile is not None
+            else (GateProfile.PRODUCTION if has_sidecar else GateProfile.LOCAL_LAB)
+        )
         self.gate = (
             gate
             if (gate is not None or not enforce_gate or stylus_client is not None)
             else MetacognitiveGate(
                 initial_weights=self._encoder_weights(),
+                profile=effective_profile,
+                forgetting_probe=lambda _before, after: self.forgetting_of(after),
                 authority_client=authority_client,
             )
         )

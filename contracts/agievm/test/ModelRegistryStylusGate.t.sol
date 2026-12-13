@@ -231,8 +231,7 @@ contract ModelRegistryStylusGateTest {
         assert(ok2);
         assert(status2 == 0);
         assert(registry.activeModelId() == MODEL_ID_V2);
-        (, address activeModel2) = registry.resolveActive();
-        assert(activeModel2 == address(modelV2));
+        assert(registry.resolveActive() == address(modelV2));
         assert(registry.modelCount() == 2);
 
         // Transição v2 -> v3 via Stylus gate.
@@ -249,8 +248,7 @@ contract ModelRegistryStylusGateTest {
         assert(ok3);
         assert(status3 == 0);
         assert(registry.activeModelId() == MODEL_ID_V3);
-        (, address activeModel3) = registry.resolveActive();
-        assert(activeModel3 == address(modelV3));
+        assert(registry.resolveActive() == address(modelV3));
         assert(registry.modelCount() == 3);
         assert(registry.modelIdAt(0) == MODEL_ID_V1);
         assert(registry.modelIdAt(1) == MODEL_ID_V2);
@@ -280,9 +278,7 @@ contract ModelRegistryStylusGateTest {
     /// 3. Registro estritamente append-only impede sobrescrever um modelId já existente.
     function test_append_only_rejects_duplicate_model_id_even_from_stylus_gate() public {
         vm.prank(address(stylusGate));
-        vm.expectRevert(
-            abi.encodeWithSelector(ModelRegistry.ModelAlreadyRegistered.selector, MODEL_ID_V1)
-        );
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelAlreadyRegistered.selector, MODEL_ID_V1));
         registry.registerModel(MODEL_ID_V1, address(modelV2));
 
         // Mapeamento original de MODEL_ID_V1 permanece inalterado.
