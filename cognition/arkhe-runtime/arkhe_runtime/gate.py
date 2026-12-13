@@ -13,6 +13,8 @@ determinística, auditável e em modo fail-closed:
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -40,6 +42,10 @@ MAX_IPC_RESPONSE_BYTES = 4 * 1024 * 1024
 
 REJECTED_SIDECAR_UNAVAILABLE = "REJECTED_SIDECAR_UNAVAILABLE"
 REJECTED_PAYLOAD_TOO_LARGE = "REJECTED_PAYLOAD_TOO_LARGE"
+
+
+class AuthorityVerificationError(RuntimeError):
+    """Erro fail-closed quando a autoridade Rust está indisponível ou o lease Ed25519 é inválido."""
 
 
 DEFAULT_ALLOWED_SCOPES: tuple[str, ...] = (
@@ -492,6 +498,13 @@ class MetacognitiveGate:
         runtime_id: str = "arkhe-runtime",
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
+        require_evaluator_receipt: bool = True,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        trusted_evaluator_pubkeys: Iterable[Any] | None = None,
+        revoked_evaluator_pubkeys: Iterable[Any] | None = None,
+        forgetting_probe: Any = None,
+        forgetting_attestation_key: bytes | None = None,
+        allow_unverified_forgetting_for_lab: bool = False,
     ):
         policy = GatePolicy(
             max_delta_norm=max_delta_norm,
@@ -788,6 +801,7 @@ class MetacognitiveGate:
         record_proposal_id: bool = False,
         receipt_hash: str | None = None,
         benchmark_suite_digest: str | None = None,
+        lease: Mapping[str, Any] | None = None,
     ) -> GateDecision:
         if approved and lease is None:
             raise AuthorityVerificationError(
