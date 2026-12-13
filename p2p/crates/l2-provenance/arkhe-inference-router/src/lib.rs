@@ -109,17 +109,56 @@ impl SemanticInferenceRouter {
         }
     }
 
-    /// Creates a router configured with strict Intel TDX verification and the real Halo2-KZG SNARK backend
-    /// pinned to `allowed_vk_digests` (an empty list fails closed).
-    #[cfg(feature = "zkml-halo2")]
-    pub fn with_halo2_kzg(
+    /// Cria um roteador configurado com verificação estrita Intel TDX e o backend transparente
+    /// Halo2-IPA (curvas Pasta, sem trusted setup) fixado em `allowed_vk_digests`
+    /// (uma lista vazia falha de forma fechada).
+    #[cfg(feature = "zkml-halo2-ipa")]
+    pub fn with_halo2_ipa(
         tee_verifier: impl TeeVerifierBackend + 'static,
         allowed_vk_digests: Vec<Digest32>,
     ) -> Self {
         Self {
             chain: InferenceChain::new(),
             tee_verifier: Box::new(tee_verifier),
-            zkml_verifier: Arc::new(ZkmlVerifier::halo2_kzg(allowed_vk_digests)),
+            zkml_verifier: Arc::new(ZkmlVerifier::halo2_ipa(allowed_vk_digests)),
+            trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Arc::new(system_unix_secs),
+        }
+    }
+
+    /// Cria um roteador configurado com verificação TEE e o backend RISC0-STARK
+    /// fixado em `allowed_image_ids` (uma lista vazia falha de forma fechada).
+    #[cfg(feature = "zkml-risc0")]
+    pub fn with_risc0_stark(
+        tee_verifier: impl TeeVerifierBackend + 'static,
+        allowed_image_ids: Vec<Digest32>,
+    ) -> Self {
+        Self {
+            chain: InferenceChain::new(),
+            tee_verifier: Box::new(tee_verifier),
+            zkml_verifier: Arc::new(ZkmlVerifier::risc0_stark(allowed_image_ids)),
+            trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Arc::new(system_unix_secs),
+        }
+    }
+
+    /// Cria um roteador configurado com verificação TEE e o backend composto
+    /// Halo2-IPA + RISC0-STARK com listas de permissões explícitas.
+    #[cfg(all(feature = "zkml-halo2-ipa", feature = "zkml-risc0"))]
+    pub fn with_composite_zkml(
+        tee_verifier: impl TeeVerifierBackend + 'static,
+        allowed_vk_digests: Vec<Digest32>,
+        allowed_image_ids: Vec<Digest32>,
+    ) -> Self {
+        Self {
+            chain: InferenceChain::new(),
+            tee_verifier: Box::new(tee_verifier),
+            zkml_verifier: Arc::new(ZkmlVerifier::composite(
+                allowed_vk_digests,
+                allowed_image_ids,
+            )),
             trusted_afir_keys: Vec::new(),
             replay_guard: None,
             clock: Arc::new(system_unix_secs),
@@ -681,10 +720,8 @@ mod tests {
         assert_eq!(router.chain_len(), 1);
     }
 
-    #[cfg(any(feature = "zkml-halo2", feature = "zkml-risc0"))]
     struct TestVerifiedTdxBackend;
 
-    #[cfg(any(feature = "zkml-halo2", feature = "zkml-risc0"))]
     #[async_trait::async_trait]
     impl TeeVerifierBackend for TestVerifiedTdxBackend {
         fn verify_quote(
@@ -742,7 +779,7 @@ mod tests {
             payload.extend_from_slice(input_digest.as_bytes());
             payload.extend_from_slice(output_digest.as_bytes());
             ZkmlProof {
-                proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+                proof_system: arkhe_spice::HALO2_IPA_PROOF_SYSTEM.into(),
                 model_commitment: *model_commitment,
                 proof_bytes: payload,
             }
@@ -875,15 +912,36 @@ mod tests {
         assert_eq!(router.chain_len(), 1);
     }
 
-    #[cfg(feature = "zkml-halo2")]
+    #[cfg(feature = "zkml-halo2-ipa")]
+    fn test_quantized_weights() -> arkhe_spice::QuantizedMlpWeights {
+        arkhe_spice::QuantizedMlpWeights {
+            w1: [
+                [3, -2, 5, 1],
+                [-4, 6, -1, 2],
+                [2, 1, -3, -5],
+                [-1, -2, 4, 3],
+            ],
+            b1: [10, -5, 4, -8],
+            w2: [[2, -3, 1, 4], [-1, 5, -2, 3]],
+            b2: [7, -3],
+        }
+    }
+
+    #[cfg(feature = "zkml-halo2-ipa")]
     #[tokio::test]
     async fn dual_tee_zkml_enforces_both_layers_and_accepts_valid_composite_proof() {
-        let vk_digest = arkhe_spice::Halo2KzgZkmlProver::verifying_key_digest();
+        let vk_digest = arkhe_spice::Halo2IpaZkmlProver::verifying_key_digest(
+            arkhe_spice::QuantizedModelArchitecture::Mlp4x4x2,
+        );
         let mut router =
-            SemanticInferenceRouter::with_halo2_kzg(TestVerifiedTdxBackend, vec![vk_digest]);
-        let in_d = arkhe_core::hash_blake3(b"critical-prompt");
-        let out_d = arkhe_core::hash_blake3(b"critical-completion");
-        let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
+            SemanticInferenceRouter::with_halo2_ipa(TestVerifiedTdxBackend, vec![vk_digest]);
+        let weights = test_quantized_weights();
+        let input = [4, -7, 3, -2];
+        let proved = arkhe_spice::Halo2IpaZkmlProver::prove_quantized_mlp(&weights, &input)
+            .expect("prova transparente Halo2-IPA deve ser gerada");
+        let in_d = proved.input_digest;
+        let out_d = proved.output_digest;
+        let valid_zkml = proved.proof;
         let candidate_root = router.preview_next_root(in_d, out_d);
 
         let valid_tee = TeeQuote {
@@ -892,12 +950,10 @@ mod tests {
             report_data: candidate_root,
             raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
         };
-        let valid_zkml = arkhe_spice::Halo2KzgZkmlProver::prove(&model_commit, &in_d, &out_d)
-            .expect("Halo2-KZG proof must generate");
 
-        // Empty VK allowlist MUST fail closed even with valid TEE + valid Halo2-KZG proof
+        // Lista de permissões vazia DEVE falhar de forma fechada mesmo com TEE + Halo2-IPA válidos
         let mut empty_vk_router =
-            SemanticInferenceRouter::with_halo2_kzg(TestVerifiedTdxBackend, vec![]);
+            SemanticInferenceRouter::with_halo2_ipa(TestVerifiedTdxBackend, vec![]);
         assert!(matches!(
             empty_vk_router
                 .route_critical_inference_async(
@@ -915,6 +971,30 @@ mod tests {
             ))
         ));
         assert_eq!(empty_vk_router.chain_len(), 0);
+
+        // Envelopes legados Halo2-KZG DEVEM ser rejeitados com UnimplementedProofSystem
+        let legacy_kzg = ZkmlProof {
+            proof_system: arkhe_spice::LEGACY_HALO2_KZG_PROOF_SYSTEM.into(),
+            model_commitment: proved.model_commitment,
+            proof_bytes: b"ARKHE-HALO2-KZG-v2legacy".to_vec(),
+        };
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit-legacy",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: legacy_kzg,
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::UnimplementedProofSystem { .. }
+            ))
+        ));
+        assert_eq!(router.chain_len(), 0);
 
         // Single-layer TEE-only or ZKML-only MUST be rejected by critical route
         assert!(matches!(
@@ -981,7 +1061,7 @@ mod tests {
         assert_eq!(router.chain_len(), 0);
 
         // Untrusted VK allowlist MUST fail closed without mutating chain
-        let mut untrusted_vk_router = SemanticInferenceRouter::with_halo2_kzg(
+        let mut untrusted_vk_router = SemanticInferenceRouter::with_halo2_ipa(
             TestVerifiedTdxBackend,
             vec![arkhe_core::hash_blake3(b"untrusted-vk")],
         );
@@ -1003,7 +1083,7 @@ mod tests {
         ));
         assert_eq!(untrusted_vk_router.chain_len(), 0);
 
-        // Valid TEE + valid real Halo2-KZG ZKML MUST succeed and advance chain
+        // Valid TEE + valid real Halo2-IPA ZKML MUST succeed and advance chain
         let env = router
             .route_critical_inference_async(
                 "sess-crit",
@@ -1073,10 +1153,12 @@ mod tests {
         assert_eq!(router.chain_len(), 0);
     }
 
-    #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
+    #[cfg(all(feature = "zkml-halo2-ipa", feature = "zkml-risc0"))]
     #[tokio::test]
     async fn dual_tee_zkml_composite_router_enforces_both_proof_systems() {
-        let allowed_vk = arkhe_spice::Halo2KzgZkmlProver::verifying_key_digest();
+        let allowed_vk = arkhe_spice::Halo2IpaZkmlProver::verifying_key_digest(
+            arkhe_spice::QuantizedModelArchitecture::Mlp4x4x2,
+        );
         let allowed_image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
         let mut router = SemanticInferenceRouter::with_composite_zkml(
             TestVerifiedTdxBackend,
@@ -1084,9 +1166,13 @@ mod tests {
             vec![allowed_image_id],
         );
 
-        let in_d = arkhe_core::hash_blake3(b"composite-prompt");
-        let out_d = arkhe_core::hash_blake3(b"composite-completion");
-        let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
+        let weights = test_quantized_weights();
+        let input = [1, -2, 3, -4];
+        let proved = arkhe_spice::Halo2IpaZkmlProver::prove_quantized_mlp(&weights, &input)
+            .expect("prova Halo2-IPA transparente deve ser gerada");
+        let in_d = proved.input_digest;
+        let out_d = proved.output_digest;
+        let model_commit = proved.model_commitment;
         let candidate_root = router.preview_next_root(in_d, out_d);
 
         let valid_tee = TeeQuote {
@@ -1120,21 +1206,19 @@ mod tests {
         ));
         assert_eq!(router.chain_len(), 0);
 
-        // 2. Prova Halo2-KZG BN256 real com TEE válido é aceita e avança a cadeia.
-        let valid_halo2 = arkhe_spice::Halo2KzgZkmlProver::prove(&model_commit, &in_d, &out_d)
-            .expect("prova Halo2-KZG real deve ser gerada");
+        // 2. Prova Halo2-IPA transparente com TEE válido é aceita e avança a cadeia.
         let env = router
             .route_critical_inference_async(
-                "sess-comp-ok-halo2",
+                "sess-comp-ok-halo2-ipa",
                 in_d,
                 out_d,
                 AttestationProof::DualTeeZkml {
                     tee_quote: valid_tee,
-                    zkml_proof: valid_halo2,
+                    zkml_proof: proved.proof,
                 },
             )
             .await
-            .expect("roteador composto deve aceitar DualTeeZkml com Halo2-KZG real");
+            .expect("roteador composto deve aceitar DualTeeZkml com Halo2-IPA transparente");
         assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
         assert_eq!(env.inference_root, candidate_root);
         assert_eq!(router.chain_len(), 1);

@@ -22,5 +22,5 @@ getrandom.workspace = true
 
 [features]
 default = []
-zkml-halo2 = ["arkhe-spice/zkml-halo2"]
+zkml-halo2-ipa = ["arkhe-spice/zkml-halo2-ipa"]
 zkml-risc0 = ["arkhe-spice/zkml-risc0"]

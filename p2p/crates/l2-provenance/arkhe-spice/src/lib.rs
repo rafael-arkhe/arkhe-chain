@@ -17,16 +17,21 @@ pub use tee::{
     TeeVerifierBackend, TeeVerifierConfig, VerifiedTeeAttestation,
 };
 #[cfg(all(
-    feature = "zkml-halo2",
+    feature = "zkml-halo2-ipa",
     feature = "zkml-risc0",
     not(target_arch = "wasm32")
 ))]
 pub use zkml::CompositeZkmlBackend;
+#[cfg(feature = "zkml-halo2-ipa")]
 pub use zkml::{
-    FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier, HALO2_PROOF_SYSTEM,
-    RISC0_PROOF_SYSTEM,
+    commit_quantized_input, commit_quantized_model, commit_quantized_output,
+    evaluate_quantized_mlp, Halo2IpaZkmlBackend, Halo2IpaZkmlProver, QuantizedMlpWeights,
+    QuantizedModelArchitecture, VerifiedQuantizedInferenceProof, QUANTIZED_MLP_HIDDEN_DIM,
+    QUANTIZED_MLP_INPUT_DIM, QUANTIZED_MLP_OUTPUT_DIM,
 };
-#[cfg(feature = "zkml-halo2")]
-pub use zkml::{Halo2KzgZkmlProver, Halo2ZkmlBackend};
+pub use zkml::{
+    FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier, HALO2_IPA_PROOF_SYSTEM,
+    LEGACY_HALO2_KZG_PROOF_SYSTEM, RISC0_PROOF_SYSTEM,
+};
 #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
 pub use zkml::{Risc0ProofEnvelope, Risc0ZkmlBackend, Risc0ZkmlJournal};
