@@ -226,6 +226,6 @@ jobs:
           cargo install --locked kani-verifier
           cargo kani setup
       - name: Verify arkhe-gate Kani harnesses
-        run: RUSTFLAGS="" cargo kani -p arkhe-gate
+        run: RUSTFLAGS="--cap-lints=warn" cargo kani -p arkhe-gate
       - name: Verify arkhe-kernel kill-switch and AGI invariant Kani harnesses
-        run: RUSTFLAGS="" cargo kani -p arkhe-kernel
+        run: RUSTFLAGS="--cap-lints=warn" cargo kani -p arkhe-kernel
