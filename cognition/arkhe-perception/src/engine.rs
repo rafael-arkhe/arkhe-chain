@@ -8,8 +8,9 @@ use crate::proprioceptive::{
     FUSED_STATE_WORDS,
 };
 use crate::vision::{
-    camera_fault_worker_record, CameraFaultMode, StereoCameraCaptureAdapter, VisionPipeline,
-    VisionSnapshot, DEFAULT_VISION_STALE_THRESHOLD_NS, VISION_SNAPSHOT_WORDS,
+    camera_fault_worker_record, CameraCaptureError, CameraFaultMode, StereoCameraCaptureAdapter,
+    StereoFrameSource, VisionPipeline, VisionSnapshot, DEFAULT_VISION_STALE_THRESHOLD_NS,
+    VISION_SNAPSHOT_WORDS,
 };
 use arkhe_cognition_sdk::worker::WorkerExecutionRecord;
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,23 @@ struct VisionThreadReport {
 impl DualTierPerceptionEngine {
     /// Inicia as threads independentes dos tiers proprioceptivo (1 kHz) e de visão assíncrona.
     pub fn start(config: DualTierConfig, initial_fault: CameraFaultMode) -> Self {
+        let camera: Box<dyn StereoFrameSource> = Box::new(StereoCameraCaptureAdapter::new(
+            config.frame_width,
+            config.frame_height,
+            0.12,
+            320.0,
+        ));
+        Self::start_with_vision_pipeline(config, initial_fault, VisionPipeline::default(), camera)
+    }
+
+    /// Inicia o motor dual-tier com pipeline de visão explícito (ex.: TensorRT YOLOv8 + GPU stereo)
+    /// e fonte de quadros estéreo calibrados, mantendo o loop proprioceptivo de 1 kHz isolado.
+    pub fn start_with_vision_pipeline(
+        config: DualTierConfig,
+        initial_fault: CameraFaultMode,
+        pipeline: VisionPipeline,
+        frame_source: Box<dyn StereoFrameSource>,
+    ) -> Self {
         let (mode_code, delay_ms) = encode_fault_mode(initial_fault);
         let shared = Arc::new(SharedBusState {
             clock: MonotonicClock::new(),
@@ -138,7 +156,8 @@ impl DualTierPerceptionEngine {
         });
         let started_at_ns = shared.clock.now_ns();
 
-        // Thread dedicada do tier proprioceptivo (1 kHz): ZERO locks compartilhados, ZERO alocação por ciclo.
+        // Thread dedicada do tier proprioceptivo (1 kHz): ZERO locks compartilhados, ZERO alocação por ciclo,
+        // ZERO transferências GPU ou sincronização de stream CUDA.
         let proprio_shared = Arc::clone(&shared);
         let proprio_handle = std::thread::Builder::new()
             .name("arkhe-perception-proprio-1khz".into())
@@ -149,7 +168,7 @@ impl DualTierPerceptionEngine {
         let vision_shared = Arc::clone(&shared);
         let vision_handle = std::thread::Builder::new()
             .name("arkhe-perception-vision-async".into())
-            .spawn(move || run_vision_loop(vision_shared, config))
+            .spawn(move || run_vision_loop(vision_shared, config, pipeline, frame_source))
             .expect("falha ao iniciar thread de visão");
 
         Self {
@@ -367,10 +386,12 @@ fn run_proprioceptive_loop(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_vision_loop(shared: Arc<SharedBusState>, config: DualTierConfig) -> VisionThreadReport {
-    let mut camera =
-        StereoCameraCaptureAdapter::new(config.frame_width, config.frame_height, 0.12, 320.0);
-    let pipeline = VisionPipeline::default();
+fn run_vision_loop(
+    shared: Arc<SharedBusState>,
+    config: DualTierConfig,
+    pipeline: VisionPipeline,
+    mut camera: Box<dyn StereoFrameSource>,
+) -> VisionThreadReport {
     let mut capture_to_timestamp_ns = Vec::with_capacity(512);
     let mut pipeline_latencies_ns = Vec::with_capacity(512);
     let mut frames_processed = 0u64;
@@ -378,16 +399,35 @@ fn run_vision_loop(shared: Arc<SharedBusState>, config: DualTierConfig) -> Visio
 
     while shared.running.load(Ordering::Acquire) {
         let fault = decode_fault_mode(&shared);
-        match camera.capture_synthetic(&shared.clock, fault) {
+        match camera.next_frame(&shared.clock, fault) {
             Ok(frame) => {
                 if !shared.running.load(Ordering::Acquire) {
                     break;
                 }
-                let snapshot = pipeline.process_frame(&frame, &shared.clock);
-                shared.vision_bus.publish(&snapshot);
-                capture_to_timestamp_ns.push(frame.timing.capture_to_timestamp_ns);
-                pipeline_latencies_ns.push(snapshot.pipeline_latency_ns);
-                frames_processed += 1;
+                match pipeline.process_frame_checked(&frame, &shared.clock) {
+                    Ok(snapshot) => {
+                        shared.vision_bus.publish(&snapshot);
+                        capture_to_timestamp_ns.push(frame.timing.capture_to_timestamp_ns);
+                        pipeline_latencies_ns.push(snapshot.pipeline_latency_ns);
+                        frames_processed += 1;
+                    }
+                    Err(err) => {
+                        let now_ns = shared.clock.now_ns();
+                        shared.camera_fault_count.fetch_add(1, Ordering::Release);
+                        let cap_err = CameraCaptureError::DatasetIoError {
+                            frame_attempt: frame.frame_id,
+                            reason: err.to_string(),
+                        };
+                        let record = camera_fault_worker_record(&cap_err, now_ns);
+                        let mut records = shared
+                            .vision_fault_records
+                            .lock()
+                            .expect("lock de registros de falha de visão");
+                        if records.len() < 64 {
+                            records.push(record);
+                        }
+                    }
+                }
             }
             Err(err) => {
                 let now_ns = shared.clock.now_ns();

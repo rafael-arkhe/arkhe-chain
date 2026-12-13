@@ -3,10 +3,10 @@ use arkhe_pix_bcb_native::certificates::{
     RevocationChecker, RevocationDecision,
 };
 use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
-use arkhe_pix_bcb_native::psp::{CobCalendario, CobRequest, CobValor, OAuth2TokenConfig};
+use arkhe_pix_bcb_native::psp::{CobCalendario, CobRequest, CobValor, OAuth2Config};
 use arkhe_pix_bcb_native::x509::{
     certificate_sha256, parse_pem_certificates, verify_certificate_for_registration, verify_crl,
-    verify_ocsp, IcpBrasilPolicy, OcspWithCrlFallbackChecker, TrustAnchorStore,
+    verify_ocsp, HttpOcspCrlRevocationChecker, IcpBrasilPolicy, TrustAnchorStore,
 };
 use arkhe_pix_bcb_native::NativeBcbClient;
 use arkhe_pix_receipt::*;
@@ -214,7 +214,7 @@ fn build_revocation_checker(
     timeout_secs: u64,
 ) -> anyhow::Result<Box<dyn RevocationChecker>> {
     if crl_paths.is_empty() && ocsp_path.is_none() {
-        let checker = OcspWithCrlFallbackChecker::new(Duration::from_secs(timeout_secs))?;
+        let checker = HttpOcspCrlRevocationChecker::new(Duration::from_secs(timeout_secs))?;
         return Ok(Box::new(checker));
     }
     let mut crls = Vec::with_capacity(crl_paths.len());
@@ -285,18 +285,13 @@ fn setup_psp_client(
         let client_secret = channel.oauth_client_secret.clone().ok_or_else(|| {
             anyhow::anyhow!("--oauth-client-secret is required with --oauth-token-url")
         })?;
-        client.authenticate_oauth2(
-            &registry,
-            &leaf_fp,
-            Environment::Pix,
-            now,
-            &OAuth2TokenConfig {
-                token_url: token_url.clone(),
-                client_id,
-                client_secret,
-                scope: channel.oauth_scope.clone(),
-            },
-        )?;
+        client = client.with_oauth2(OAuth2Config {
+            token_url: token_url.clone(),
+            client_id,
+            client_secret,
+            scope: channel.oauth_scope.clone(),
+            refresh_margin_secs: 30,
+        });
     }
 
     Ok((client, registry, leaf_fp, now))
@@ -419,7 +414,8 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::VerifySettlement { e2eid, channel } => {
             let (client, registry, leaf_fp, now) = setup_psp_client(&channel)?;
-            let settlement = client.get_pix(&registry, &leaf_fp, Environment::Pix, now, &e2eid)?;
+            let settlement =
+                client.get_pix_settlement(&registry, &leaf_fp, Environment::Pix, now, &e2eid)?;
             let out = serde_json::json!({
                 "verdict": "psp_settlement_confirmed",
                 "source": "psp_api",
@@ -448,7 +444,7 @@ fn main() -> anyhow::Result<()> {
                 info_adicionais: None,
             };
             let cob = match txid.as_deref() {
-                Some(txid_str) => client.create_cob_with_txid(
+                Some(txid_str) => client.put_cob(
                     &registry,
                     &leaf_fp,
                     Environment::Pix,
