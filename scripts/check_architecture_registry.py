@@ -20,9 +20,10 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from collections import defaultdict
 from pathlib import Path
+
+import tomllib
 
 IGNORED_DIRS = {
     ".git",
