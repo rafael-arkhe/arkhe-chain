@@ -11,6 +11,7 @@ ed25519-dalek = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 arkhe-core = { path = "../arkhe-core" }
 arkhe-agi-lean-bridge = { version = "0.1.0", path = "../arkhe-agi-lean-bridge" }
+arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", optional = true }
 arkhe-gate = { path = "../arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
@@ -27,8 +28,9 @@ tokio = { workspace = true, features = ["net", "io-util", "time"] }
 default = ["std", "baremetal"]
 std = []
 baremetal = ["dep:sha3"]
-sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
+sqlite-broker = ["std", "dep:rusqlite", "dep:uuid", "dep:ed25519-dalek"]
 sqlite-activation = ["std", "dep:rusqlite", "dep:ed25519-dalek", "dep:hex"]
+ethercat-dispatch = ["std", "dep:arkhe-ethercat-bus", "dep:ed25519-dalek"]
 test-unbound-agi = []
 
 [dev-dependencies]
