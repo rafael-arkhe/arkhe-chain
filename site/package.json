@@ -12,9 +12,9 @@
     "check:offline-policy": "arkhe-offline-policy-check --root . --csp-source index.html"
   },
   "dependencies": {
-    "@arkhe/design-system": "file:../packages/design-system",
     "@arkhe/i18n-pt-br": "file:../packages/i18n-pt-br",
     "@arkhe/offline-web-policy": "file:../packages/offline-web-policy",
+    "@arkhe/tokens": "file:../packages/tokens",
     "@fontsource-variable/instrument-sans": "^5.3.1",
     "@fontsource-variable/syne": "^5.3.1",
     "@fontsource/ibm-plex-mono": "^5.3.2",
