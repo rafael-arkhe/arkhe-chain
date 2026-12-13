@@ -268,6 +268,15 @@ pub enum AuthorizationDecision {
     Reject { reason: String },
 }
 
+impl AuthorizationDecision {
+    fn into_authorization_ref(self) -> Result<Digest32, Self> {
+        match self {
+            Self::Allow { authorization_ref } => Ok(authorization_ref),
+            reject => Err(reject),
+        }
+    }
+}
+
 pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
     capability_gate: CapabilityGate,
@@ -437,6 +446,39 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self.enforce_capability_gate
     }
 
+    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate
+    /// across exact target digest scope, policy_id scope, or wildcard `"*"`.
+    pub fn check_work_capability_for_policy(
+        &self,
+        intent: &WorkIntent,
+        policy: &PolicyBinding,
+        now: u64,
+    ) -> GateDecision {
+        let action = intent_action_name(&intent.intent_type);
+        let target_scope = intent.target.to_hex();
+        match self
+            .capability_gate
+            .decide(&intent.requested_by, action, &target_scope, now)
+        {
+            GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            } => match self.capability_gate.decide(
+                &intent.requested_by,
+                action,
+                policy.policy_id.as_str(),
+                now,
+            ) {
+                GateDecision::Deny {
+                    reason: DenyReason::NoCapability,
+                } => self
+                    .capability_gate
+                    .decide(&intent.requested_by, action, "*", now),
+                other => other,
+            },
+            other => other,
+        }
+    }
+
     /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate.
     ///
     /// Checks exact target digest scope first; if denied as `NoCapability`, falls back
@@ -454,30 +496,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } => self
                 .capability_gate
                 .decide(&intent.requested_by, &action, "*", now),
-            other => other,
-        }
-    }
-
-    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate,
-    /// checking `policy.policy_id` scope first before falling back on `NoCapability` to
-    /// `intent.target` / `"*"` via [`Self::check_work_capability`]. An expired capability
-    /// in any checked scope always fails closed as `Expired`.
-    pub fn check_work_capability_for_policy(
-        &self,
-        intent: &WorkIntent,
-        policy: &PolicyBinding,
-        now: u64,
-    ) -> GateDecision {
-        let action = intent_action_name(&intent.intent_type);
-        match self.capability_gate.decide(
-            intent.requested_by.as_str(),
-            action,
-            policy.policy_id.as_str(),
-            now,
-        ) {
-            GateDecision::Deny {
-                reason: DenyReason::NoCapability,
-            } => self.check_work_capability(intent, now),
             other => other,
         }
     }
@@ -698,8 +716,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         override_outcomes: &[(arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome)],
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let authorization_ref = match decision {
-            AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             reject @ AuthorizationDecision::Reject { .. } => return Err(reject),
+            allow => allow.into_authorization_ref()?,
         };
         let mut outcomes: BTreeMap<arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome> =
             arkhe_core::ArkheInvariant::ALL

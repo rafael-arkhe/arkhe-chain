@@ -53,6 +53,7 @@
     "integration/arkhe-federation-proto",
     "integrations/arkhe-python-runtime/bridge",
     "apps/arkhe-ask",
+    "apps/arkhe-custody",
     "formal/arkhe-tla-trace",
     "p2p/crates/common/arkhe-p2p-core",
     "p2p/crates/common/arkhe-crypto",

@@ -3,7 +3,9 @@ use crate::lease::GateDecisionLease;
 use crate::ledger::AuditLedgerEntry;
 use crate::quorum::{GovernanceEngine, ProposalEvaluationResult};
 use arkhe_ann_spec::RsiEvidenceBundle;
-use arkhe_openclaw::{BftVote, HumanQuorumAttestation, SelfImprovementProposal};
+use arkhe_openclaw::{
+    BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -140,7 +142,7 @@ pub async fn dispatch_request(
             }
         }
         IpcRequest::SubmitProposal {
-            protocol_version,
+            protocol_version: _,
             runtime_id,
             proposal,
             round,

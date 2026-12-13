@@ -28,7 +28,11 @@ export async function loginAs(page, role, nextPath = null) {
   await page.locator('input[name="email"]').fill(cred.email);
   await page.locator('input[name="password"]').fill(cred.password);
   await page.getByRole('button', { name: /Acessar ambiente/i }).click();
-  if (nextPath) {
+  if (nextPath === '/govtech' || nextPath?.startsWith('/govtech/')) {
+    const { govtechOrigin = 'http://127.0.0.1:3012' } = loadFixture();
+    const expectedPath = nextPath.slice('/govtech'.length) || '/';
+    await page.waitForURL((url) => url.origin === govtechOrigin && url.pathname === expectedPath);
+  } else if (nextPath) {
     await page.waitForURL((url) => url.pathname === nextPath);
   } else {
     await page.waitForURL((url) => url.pathname === '/');

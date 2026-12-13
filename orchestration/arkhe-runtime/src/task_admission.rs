@@ -236,7 +236,6 @@ impl TaskAgiMetrics {
         }
     }
 }
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRunReport {

@@ -142,7 +142,7 @@ impl PgDispatchJournal {
             PgInitialKillSwitchMode::Open => (0i16, "", ""),
         };
         let inserted = sqlx::query(
-            "INSERT INTO broker_global_kill_switch
+            "INSERT INTO pg_broker_global_kill_switch
                (tenant_id, id, engaged, reason, updated_by, updated_at_ns, epoch)
              VALUES ($1, 1, $2, $3, $4, 0, 0)
              ON CONFLICT (tenant_id, id) DO NOTHING",
@@ -156,7 +156,7 @@ impl PgDispatchJournal {
         .map_err(|e| e.to_string())?;
         if inserted.rows_affected() == 1 && initial_mode == PgInitialKillSwitchMode::Halted {
             sqlx::query(
-                "INSERT INTO broker_kill_switch_audit
+                "INSERT INTO pg_broker_kill_switch_audit
                    (tenant_id, epoch, engaged, operator, reason, updated_at_ns)
                  VALUES ($1, 0, 1, 'system:init', 'initial_conservative_halt', 0)",
             )
@@ -175,7 +175,7 @@ impl PgDispatchJournal {
     ) -> Result<(ObservedKillSwitch, String), String> {
         let row = sqlx::query(
             "SELECT engaged, reason
-             FROM broker_global_kill_switch
+             FROM pg_broker_global_kill_switch
              WHERE tenant_id = $1 AND id = 1
              FOR SHARE",
         )
@@ -207,7 +207,7 @@ impl PgDispatchJournal {
         let mut tx = self.begin_broker_tx().await?;
         let row = sqlx::query(
             "SELECT engaged, reason, updated_by, updated_at_ns, epoch
-             FROM broker_global_kill_switch
+             FROM pg_broker_global_kill_switch
              WHERE tenant_id = $1 AND id = 1",
         )
         .bind(&self.tenant)
@@ -239,7 +239,7 @@ impl PgDispatchJournal {
         let mut tx = self.begin_broker_tx().await?;
         let rows = sqlx::query(
             "SELECT seq, epoch, engaged, operator, reason, updated_at_ns
-             FROM broker_kill_switch_audit
+             FROM pg_broker_kill_switch_audit
              WHERE tenant_id = $1
              ORDER BY seq ASC",
         )
@@ -286,7 +286,7 @@ impl PgDispatchJournal {
         let mut tx = self.begin_broker_tx().await?;
         let row = sqlx::query(
             "SELECT engaged, epoch
-             FROM broker_global_kill_switch
+             FROM pg_broker_global_kill_switch
              WHERE tenant_id = $1 AND id = 1
              FOR UPDATE",
         )
@@ -324,7 +324,7 @@ impl PgDispatchJournal {
             i64::try_from(next_epoch_u64).map_err(|_| "kill_switch_epoch_overflow".to_owned())?;
         let engaged_int = i16::from(next_engaged);
         let res = sqlx::query(
-            "UPDATE broker_global_kill_switch
+            "UPDATE pg_broker_global_kill_switch
              SET engaged = $2, reason = $3, updated_by = $4, updated_at_ns = $5, epoch = $6
              WHERE tenant_id = $1 AND id = 1",
         )
@@ -341,7 +341,7 @@ impl PgDispatchJournal {
             return Err("kill_switch_state_unavailable: singleton update failed".into());
         }
         sqlx::query(
-            "INSERT INTO broker_kill_switch_audit
+            "INSERT INTO pg_broker_kill_switch_audit
                (tenant_id, epoch, engaged, operator, reason, updated_at_ns)
              VALUES ($1, $2, $3, $4, $5, $6)",
         )

@@ -38,11 +38,11 @@ jobs:
       TESTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
       EVIDENCE: rag-v3-evidence
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.TESTED_COMMIT }}
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
       - name: Record checkout and runtime
@@ -72,7 +72,7 @@ jobs:
           python -B scripts/arkhe_rag_v3.py --output "$EVIDENCE/demo" | tee "$EVIDENCE/demo.log"
       - name: Preserve commit-linked evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: rag-v3-${{ matrix.os }}-${{ env.TESTED_COMMIT }}
           path: ${{ env.EVIDENCE }}

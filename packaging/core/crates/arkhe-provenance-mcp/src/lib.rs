@@ -602,6 +602,8 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 pub(crate) struct AuthenticatedCaller {
     pub seat: String,
     pub tenant: Option<String>,
+    pub roles: Vec<String>,
+    pub scopes: Vec<String>,
 }
 
 pub(crate) async fn authenticate_request(
@@ -721,6 +723,8 @@ pub(crate) async fn authenticate_request(
                 return Ok(Some(AuthenticatedCaller {
                     seat: claims.seat,
                     tenant: Some(claims.tenant),
+                    roles: claims.roles,
+                    scopes: Vec::new(),
                 }));
             }
         }
@@ -794,6 +798,8 @@ pub(crate) async fn authenticate_request(
     Ok(Some(AuthenticatedCaller {
         seat: token.seat,
         tenant: None,
+        roles: Vec::new(),
+        scopes: token.scopes,
     }))
 }
 
@@ -815,6 +821,25 @@ async fn verify_http(
             return err.with_header("traceparent", &traceparent).into_response();
         }
     };
+
+    if let Some(c) = &caller {
+        if !c.scopes.is_empty() && !c.scopes.iter().any(|s| s == "verify:read") {
+            let msg = match locale {
+                arkhe_l10n::Locale::EnUs => "Caller token is missing required scope 'verify:read'.",
+                arkhe_l10n::Locale::PtBr => {
+                    "O token do chamador não possui o escopo obrigatório 'verify:read'."
+                }
+            };
+            return http_error::HttpApiError::with_message(
+                StatusCode::FORBIDDEN,
+                locale,
+                "INSUFFICIENT_SCOPE",
+                msg,
+            )
+            .with_header("traceparent", &traceparent)
+            .into_response();
+        }
+    }
 
     // Enforce per-tenant token-bucket rate limiting BEFORE verdict or metering.
     let mut rate_limit_remaining: Option<u64> = None;
@@ -1831,6 +1856,7 @@ mod tests {
             cloud: CloudState {
                 oidc: Some(oidc.clone()),
                 kms_keyring: None,
+                caller_token_signing_seed: None,
                 revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
                 rate_limiter: Some(Arc::new(
                     arkhe_platform::TenantRateLimiter::new(2, 1).unwrap(),
@@ -2187,6 +2213,225 @@ mod tests {
             "{:?}",
             v_en.notes
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mint_caller_token_verifies_statelessly_and_revokes_immediately() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("arkhe-mint-http-{stamp}"));
+        emit_gate0(&dir).unwrap();
+
+        let idp_seed = [0x61u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let kms_seed = [0x72u8; 32];
+        let kms_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&kms_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-mint".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+        let keyring = arkhe_platform::KmsKeyRing {
+            schema: arkhe_platform::KMS_KEYRING_SCHEMA.into(),
+            custody_scope: "operator-auth-only".into(),
+            keys: vec![arkhe_platform::KmsKeyVersion {
+                kid: "kms-active-1".into(),
+                kms_key_arn: "arn:aws:kms:us-east-1:111122223333:key/active-1".into(),
+                public_key_hex: kms_pub,
+                status: arkhe_platform::KmsKeyStatus::Active,
+                created_at: now - 3600,
+                rotates_at: now + 86_400,
+                expires_at: now + 172_800,
+            }],
+        };
+        let state = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                kms_keyring: Some(keyring),
+                caller_token_signing_seed: Some(OperatorSigningSeed::from_bytes(kms_seed)),
+                revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
+                ..CloudState::default()
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let claims = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "dev-user".into(),
+            jti: "jti-dev-1".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "acme".into(),
+            seat: "prod-core-01".into(),
+            roles: vec!["developer".into()],
+        };
+        let oidc_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-mint", &claims, idp_seed).unwrap()
+        );
+
+        // 1. Unauthenticated mint fails with 401.
+        let mint_payload = serde_json::to_vec(&json!({
+            "seat": "prod-core-01",
+            "subject": "agent-verifier-ci",
+            "scopes": ["verify:read"],
+            "ttl_seconds": 3600
+        }))
+        .unwrap();
+        let (s_unauth, _) =
+            raw_http_request(addr, "POST", "/v1/auth/tokens", &[], &mint_payload).await;
+        assert_eq!(s_unauth, 401);
+
+        // 2. TTL > 24h fails with 400.
+        let bad_ttl_payload = serde_json::to_vec(&json!({
+            "seat": "prod-core-01",
+            "subject": "agent-verifier-ci",
+            "ttl_seconds": 90_000
+        }))
+        .unwrap();
+        let (s_ttl, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/tokens",
+            &[("Authorization", &oidc_bearer)],
+            &bad_ttl_payload,
+        )
+        .await;
+        assert_eq!(s_ttl, 400);
+
+        // 3. Valid OIDC caller mints a short-lived CallerToken -> 201 Created.
+        let (s_mint, raw_mint) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/tokens",
+            &[("Authorization", &oidc_bearer)],
+            &mint_payload,
+        )
+        .await;
+        assert_eq!(s_mint, 201, "{raw_mint}");
+        let minted: Value =
+            serde_json::from_str(raw_mint.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(minted["kid"], "kms-active-1");
+        assert_eq!(minted["seat"], "prod-core-01");
+        assert_eq!(minted["scopes"], json!(["verify:read"]));
+        let minted_bearer = format!("Bearer {}", minted["token"].as_str().unwrap());
+        let nonce = minted["nonce"].as_str().unwrap().to_string();
+        let expires_at = minted["expires_at"].as_i64().unwrap();
+
+        // 4. Minted CallerToken authenticates statelessly against POST /v1/verify -> 200 PASS.
+        let receipt: Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
+        let trust: Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
+        let verify_payload = serde_json::to_vec(&json!({
+            "receipt": receipt,
+            "trust": trust,
+            "expect_purpose": GATE0_PURPOSE,
+            "subject_sha256": sha256_hex(GATE0_SUBJECT),
+            "policy_sha256": sha256_hex(&policy_bytes()),
+        }))
+        .unwrap();
+        let (s_verify, raw_verify) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &minted_bearer)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(s_verify, 200, "{raw_verify}");
+        assert!(raw_verify.contains("\"overall\":\"PASS\""), "{raw_verify}");
+
+        // 5. Token with only billing:read scope is rejected on /v1/verify with 403 INSUFFICIENT_SCOPE.
+        let billing_only = serde_json::to_vec(&json!({
+            "seat": "prod-core-01",
+            "subject": "billing-reporter",
+            "scopes": ["billing:read"],
+            "ttl_seconds": 900
+        }))
+        .unwrap();
+        let (s_bm, raw_bm) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/tokens",
+            &[("Authorization", &oidc_bearer)],
+            &billing_only,
+        )
+        .await;
+        assert_eq!(s_bm, 201, "{raw_bm}");
+        let bm_json: Value =
+            serde_json::from_str(raw_bm.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let bm_bearer = format!("Bearer {}", bm_json["token"].as_str().unwrap());
+        let (s_forbid, raw_forbid) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &bm_bearer)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(s_forbid, 403, "{raw_forbid}");
+        assert!(raw_forbid.contains("INSUFFICIENT_SCOPE"), "{raw_forbid}");
+
+        // 6. Revoking minted token nonce causes subsequent /v1/verify to fail with 401 TOKEN_REVOKED.
+        let revoke_body = serde_json::to_vec(&json!({
+            "token_id": nonce,
+            "expires_at": expires_at,
+        }))
+        .unwrap();
+        let (s_rev, raw_rev) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/revoke",
+            &[("Authorization", &oidc_bearer)],
+            &revoke_body,
+        )
+        .await;
+        assert_eq!(s_rev, 200, "{raw_rev}");
+
+        let (s_after, raw_after) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &minted_bearer)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(s_after, 401, "{raw_after}");
+        assert!(raw_after.contains("TOKEN_REVOKED"), "{raw_after}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -573,6 +573,12 @@ pub struct ConstitutionalLeanVerifier {
     binding: AgiGateBinding,
 }
 
+impl Default for ConstitutionalLeanVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ConstitutionalLeanVerifier {
     /// Constrói um verificador usando o módulo WASM constitucional embarcado (`wasmi`).
     #[must_use]

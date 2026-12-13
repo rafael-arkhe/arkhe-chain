@@ -1,10 +1,30 @@
 //! Broker daemon configuration and OS UID / credential boundary enforcement.
 
-use arkhe_barrier::{BarrierQualification, ChannelPolicyBinding};
+pub use crate::providers::ProviderAdapterConfig;
+use crate::kms::KmsSignerConfig;
+use arkhe_barrier::{
+    parse_sealed_digest_hex, verify_sealed_qualification_digest, BarrierQualification,
+    ChannelPolicyBinding, HostIsolationPolicy,
+};
 use arkhe_gate::{Capability, Gate};
 use arkhe_state::Kind as StateKind;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// Compute the deterministic BLAKE3 evidence digest binding a sealed
+/// `runtime-unified-contract.json` rootless Podman + Seccomp profile to a
+/// signed [`BarrierQualification`].
+pub fn compute_runtime_contract_evidence_digest(
+    contract_bytes: &[u8],
+    seccomp_profile_sha256: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"AKG:BARRIER:RUNTIME_CONTRACT:v1\0");
+    hasher.update(seccomp_profile_sha256.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(contract_bytes);
+    *hasher.finalize().as_bytes()
+}
 
 /// Serializable capability entry converted into [`arkhe_gate::Capability`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +97,19 @@ pub struct BrokerDaemonConfig {
     /// Maximum reconciliation attempts before escalating to `manual_reconciliation_requests`.
     #[serde(default = "default_max_reconcile_attempts")]
     pub max_reconcile_attempts: u32,
+    /// Configured external provider adapters (action + scope -> execute & idempotency URLs).
+    /// Any action/scope not present in this list fails closed.
+    #[serde(default)]
+    pub providers: Vec<ProviderAdapterConfig>,
+    /// Required KMS/HSM receipt signer handle (non-exportable key custody).
+    #[serde(default)]
+    pub kms_signer: Option<KmsSignerConfig>,
+    /// Operator-pinned sealed BLAKE3 digest (64 hex chars) of `BarrierQualification`.
+    #[serde(default)]
+    pub sealed_qualification_digest_hex: Option<String>,
+    /// Host kernel isolation policy (Linux Landlock LSM or Firecracker microVM).
+    #[serde(default)]
+    pub host_isolation: Option<HostIsolationPolicy>,
 }
 
 fn default_true() -> bool {
@@ -101,6 +134,22 @@ impl BrokerDaemonConfig {
         Gate {
             capabilities: self.capabilities.iter().map(Capability::from).collect(),
         }
+    }
+
+    /// Verify the operator-pinned sealed [`BarrierQualification`] digest when configured.
+    pub fn verify_sealed_qualification(&self) -> Result<(), String> {
+        let Some(expected_hex) = self.sealed_qualification_digest_hex.as_deref() else {
+            return Ok(());
+        };
+        let expected = parse_sealed_digest_hex(expected_hex)?;
+        verify_sealed_qualification_digest(self.qualification.as_ref(), &expected).map_err(
+            |r| {
+                format!(
+                    "FAIL_CLOSED: sealed BarrierQualification digest verification failed: {r:?}"
+                )
+            },
+        )?;
+        Ok(())
     }
 
     /// Enforce OS process UID isolation and credential directory permissions.
