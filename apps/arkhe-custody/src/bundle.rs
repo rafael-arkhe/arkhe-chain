@@ -219,6 +219,15 @@ pub fn verify_custody_bundle_offline(
         .map_err(|_| CustodyError::Verification("KMS signature verification failed".into()))?;
 
     // 4. Verify RFC 3161 CMS TimeStampToken + embedded & collateral CRL revocation offline.
+    if !bundle
+        .revocation_collateral
+        .ocsp_responses_der_b64
+        .is_empty()
+    {
+        return Err(CustodyError::Verification(
+            "unsupported revocation collateral: offline OCSP response verification is not supported; supply CRL collateral only".into(),
+        ));
+    }
     let token_der = STANDARD
         .decode(&bundle.rfc3161_token_der_b64)
         .map_err(|e| CustodyError::Verification(format!("invalid RFC 3161 base64: {e}")))?;

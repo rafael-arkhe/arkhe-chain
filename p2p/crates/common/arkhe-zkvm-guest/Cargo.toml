@@ -9,12 +9,18 @@ description = "Deterministic zkVM guest program verifying ML-DSA-65 StreamingSet
 default = []
 zkvm-guest = []
 
+[[bin]]
+name = "arkhe-zkvm-guest"
+path = "src/main.rs"
+test = false
+
 [dependencies]
 blake3 = "1.5"
 ciborium = "0.2"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc"] }
 fips204 = "=0.4.6"
 serde = { version = "1.0", features = ["derive"] }
+sp1-zkvm = "5.2.4"
 thiserror = "2.0"
 
 [dev-dependencies]

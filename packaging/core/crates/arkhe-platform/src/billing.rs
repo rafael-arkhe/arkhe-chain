@@ -490,11 +490,11 @@ fn parse_invoice_webhook_data(
         .unwrap_or(0);
     let paid_at = obj
         .get("paid_at")
-        .and_then(parse_timestamp_value)
+        .and_then(json_datetime)
         .or_else(|| {
             obj.get("status_transitions")
                 .and_then(|st| st.get("paid_at"))
-                .and_then(parse_timestamp_value)
+                .and_then(json_datetime)
         });
     let hosted_invoice_url = json_str(obj, "hosted_invoice_url");
     let invoice_pdf_url = json_str(obj, "invoice_pdf_url").or_else(|| json_str(obj, "invoice_pdf"));

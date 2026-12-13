@@ -166,6 +166,10 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         self.snapshots.get(tenant).map(|s| s.root)
     }
 
+    pub fn snapshot_leaf_count(&self, tenant: &str) -> Option<usize> {
+        self.snapshots.get(tenant).map(|s| s.leaves.len())
+    }
+
     pub fn snapshot_checkpoint(&self, tenant: &str) -> Option<&SignedSnapshotCheckpoint> {
         self.snapshots
             .get(tenant)

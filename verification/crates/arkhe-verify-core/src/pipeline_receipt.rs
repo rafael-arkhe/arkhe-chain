@@ -65,13 +65,19 @@ pub fn verify_agi_pipeline_receipt(
     let e = &bundle.execution_receipt;
 
     if c.kind != KIND_COGNITIVE_PROPOSAL {
-        return Err(format!("expected {KIND_COGNITIVE_PROPOSAL}, got {}", c.kind));
+        return Err(format!(
+            "expected {KIND_COGNITIVE_PROPOSAL}, got {}",
+            c.kind
+        ));
     }
     if f.kind != KIND_FORMAL_VERDICT {
         return Err(format!("expected {KIND_FORMAL_VERDICT}, got {}", f.kind));
     }
     if a.kind != KIND_WORK_AUTHORIZATION {
-        return Err(format!("expected {KIND_WORK_AUTHORIZATION}, got {}", a.kind));
+        return Err(format!(
+            "expected {KIND_WORK_AUTHORIZATION}, got {}",
+            a.kind
+        ));
     }
     if e.kind != KIND_EXECUTION_RECEIPT {
         return Err(format!("expected {KIND_EXECUTION_RECEIPT}, got {}", e.kind));
@@ -90,7 +96,9 @@ pub fn verify_agi_pipeline_receipt(
             return Err(format!("{label} subject does not match intent_digest"));
         }
         if env.policy_digest != Some(bundle.policy_digest) {
-            return Err(format!("{label} policy_digest does not match bundle policy"));
+            return Err(format!(
+                "{label} policy_digest does not match bundle policy"
+            ));
         }
     }
 
