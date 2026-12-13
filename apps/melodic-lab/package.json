@@ -30,6 +30,7 @@
     "@angular/ssr": "^21.0.0",
     "@arkhe/design-system": "workspace:*",
     "@arkhe/i18n-pt-br": "workspace:*",
+    "@arkhe/preflight-a11y": "workspace:*",
     "@google/genai": "^2.4.0",
     "d3": "^7.9.0",
     "express": "^5.1.0",
