@@ -3,7 +3,7 @@
 pub mod attestation;
 pub mod constitutional;
 pub mod mcu_bridge;
-
+use std::collections::BTreeMap;
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -44,7 +44,6 @@ pub use safety_plane_client::{
     DEFAULT_SAFETY_PLANE_TIMEOUT_MS, SAFETY_PLANE_SOCKET_ENV, SAFETY_PLANE_TIMEOUT_MS_ENV,
 };
 use std::{
-    collections::BTreeMap,
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -1070,42 +1069,22 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         decision
     }
 
-    /// Autoriza uma intenção e emite um [`ConstitutionalAuthorizationReceipt`] estruturado
-    /// vinculando a versão/hash do manifesto constitucional e os resultados reais verificados
+    /// Autoriza uma intenção com métricas explícitas e emite um [`ConstitutionalAuthorizationReceipt`]
+    /// estruturado vinculando a versão/hash do manifesto constitucional e os resultados reais verificados
     /// pelo [`ConstitutionalEnforcer`] (sem pré-população padrão de `Pass`).
     ///
-    /// Falha fechado se a cobertura for inferior a 100% ou qualquer invariante retornar
-    /// veredito discreto diferente de `VerificationOutcome::Pass`.
+    /// Falha fechado se a cobertura for inferior a 100% ou qualquer invariante obrigatório
+    /// não tiver sido avaliado como `VerificationOutcome::Pass`.
     pub fn authorize_with_receipt(
         &self,
         intent: &WorkIntent,
         worker_record: Option<&WorkerExecutionRecord>,
         policy: &PolicyBinding,
-        signals: &ConstitutionalSignals,
-        now_epoch: i64,
+        metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
-        let decision = self.authorize(intent, worker_record, policy);
-        if matches!(decision, AuthorizationDecision::Reject { .. }) {
-            return Err(decision);
-        }
-        let ctx = ConstitutionalContext {
-            operation_class: OperationClass::from_intent_type(&intent.intent_type),
-            intent,
-            worker_record,
-            policy_id: policy.policy_id.as_str(),
-            policy_digest: policy.policy_digest,
-            evidence_admitted: false,
-            policy_allowed: matches!(self.resolver.resolve(intent, policy), PolicyVerdict::Allow),
-            emergency_stop_active: self.emergency_stop,
-            capability_granted: true,
-            now_epoch: Some(now_epoch),
-            signals: signals.clone(),
-        };
-        let (verdict, outcomes) = self.constitutional_enforcer.evaluate_outcomes(&ctx);
-        if let ConstitutionalVerdict::Denied { reason, .. } = verdict {
-            return Err(AuthorizationDecision::Reject { reason });
-        }
-        self.receipt_from_decision(decision, &outcomes)
+        let (decision, verified_outcomes) =
+            self.authorize_with_metrics_and_verdict(intent, worker_record, policy, metrics);
+        self.receipt_from_decision(decision, &verified_outcomes)
     }
 
     /// Constrói um recibo constitucional auditável a partir de uma decisão de autorização
@@ -1134,6 +1113,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         _evidence: &E,
     ) -> AuthorizationDecision {
+        let policy_allowed = matches!(self.resolver.resolve(intent, policy), PolicyVerdict::Allow);
         let ctx = ConstitutionalContext {
             operation_class: OperationClass::from_intent_type(&intent.intent_type),
             intent,
@@ -1141,7 +1121,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy_id: policy.policy_id.as_str(),
             policy_digest: policy.policy_digest,
             evidence_admitted: false,
-            policy_allowed: matches!(self.resolver.resolve(intent, policy), PolicyVerdict::Allow),
+            policy_allowed,
             emergency_stop_active: self.emergency_stop,
             capability_granted: false,
             now_epoch: None,
@@ -1885,6 +1865,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             formal_digest,
             now,
             true,
+            true,
             attestation,
         );
         if let (Some(client), AuthorizationDecision::Allow { authorization_ref }) =
@@ -1906,27 +1887,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         (decision, outcomes)
     }
 
-    fn authorize_checked(
-        &self,
-        intent: &WorkIntent,
-        worker_record: Option<&WorkerExecutionRecord>,
-        policy: &PolicyBinding,
-    ) -> AuthorizationDecision {
-        self.authorize_checked_with_proof(
-            intent,
-            worker_record,
-            policy,
-            None,
-            None,
-            None,
-            false,
-            None,
-        )
-        .0
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn authorize_checked_with_proof(
+    fn authorize_checked_with_proof_and_verdict(
         &self,
         intent: &WorkIntent,
         worker_record: Option<&WorkerExecutionRecord>,
@@ -1935,6 +1897,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         checked_formal: Option<(Digest32, Digest32)>,
         now: Option<i64>,
         evidence_admitted: bool,
+        agi_verified: bool,
         attestation: Option<&SignedConstitutionalAttestation>,
     ) -> (
         AuthorizationDecision,
@@ -2020,7 +1983,16 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 }
                 let signals = match attestation {
                     Some(att) => att.payload.signals.clone(),
-                    None => ConstitutionalSignals::from_context_entries(&intent.context),
+                    None => self.compute_constitutional_signals(
+                        intent,
+                        worker_record,
+                        policy,
+                        evidence_admitted,
+                        true,
+                        true,
+                        agi_verified,
+                        now,
+                    ),
                 };
                 let constitutional_ctx = ConstitutionalContext {
                     operation_class: OperationClass::from_intent_type(&intent.intent_type),
@@ -2303,16 +2275,27 @@ mod agi_gate_containment_tests {
                 rejected,
                 AuthorizationDecision::Reject { ref reason }
                     if reason.contains("AGI formal gate rejected")
-                        && reason.contains("confidence_bps")
             ),
-            "expected fail-closed rejection when confidence_bps is None, got {rejected:?}"
+            "expected fail-closed rejection without explicit metrics, got {rejected:?}"
         );
 
+        // Even with confidence_bps set, authorize() without explicit AgiAuthorizationMetrics fails closed.
         worker.confidence_bps = Some(9_500);
-        let allowed = gate.authorize(&intent, Some(&worker), &policy);
+        let rejected_without_metrics = gate.authorize(&intent, Some(&worker), &policy);
+        assert!(
+            matches!(
+                rejected_without_metrics,
+                AuthorizationDecision::Reject { ref reason }
+                    if reason.contains("AGI formal gate rejected")
+            ),
+            "expected fail-closed rejection without explicit metrics, got {rejected_without_metrics:?}"
+        );
+
+        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
+        let allowed = gate.authorize_with_metrics(&intent, Some(&worker), &policy, &metrics);
         assert!(
             matches!(allowed, AuthorizationDecision::Allow { .. }),
-            "expected Allow when confidence_bps is Some(9_500), got {allowed:?}"
+            "expected Allow with explicit AgiAuthorizationMetrics, got {allowed:?}"
         );
     }
 }
