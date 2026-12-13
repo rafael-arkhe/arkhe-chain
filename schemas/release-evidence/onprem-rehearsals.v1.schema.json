@@ -35,6 +35,10 @@
       "type": "string",
       "minLength": 3
     },
+    "environment_tier": {
+      "type": "string",
+      "enum": ["customer_production", "ephemeral_staging"]
+    },
     "rehearsals": {
       "type": "object",
       "additionalProperties": false,

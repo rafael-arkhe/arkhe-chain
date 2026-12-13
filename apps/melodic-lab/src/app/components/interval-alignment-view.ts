@@ -112,7 +112,7 @@ export class IntervalAlignmentView {
       case 'mismatch':
         return 'bg-rose-950/30 border-rose-500/40';
       default:
-        return 'bg-slate-950/60 border-slate-800 text-slate-500';
+        return 'bg-slate-950/60 border-slate-800 text-slate-400';
     }
   }
 }
