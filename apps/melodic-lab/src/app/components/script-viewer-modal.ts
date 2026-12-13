@@ -1,9 +1,23 @@
-import { ChangeDetectionStrategy, Component, inject, signal, afterNextRender } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  ElementRef,
+  afterNextRender,
+  computed,
+  inject,
+  signal,
+  viewChild,
+} from '@angular/core';
 import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 
 export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
+
+interface KeyFunctionChip {
+  name: string;
+  colorClass: string;
+}
 
 @Component({
   selector: 'app-script-viewer-modal',
@@ -55,17 +69,35 @@ export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
       <!-- Function Jump Navigator -->
       <div class="shrink-0 px-4 py-2 border-b border-slate-800/80 bg-slate-950/40 flex items-center gap-2 overflow-x-auto text-[11px] font-mono text-slate-400">
         <span class="text-slate-500 shrink-0">ALGORITMOS-CHAVE:</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">extract_skyline()</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">intervals_from_pitches()</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">smith_waterman()</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-purple-300 shrink-0">calibrate_threshold()</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-emerald-300 shrink-0">fingerprint_acoustid()</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-sky-300 shrink-0">clap_embed()</span>
+        @for (fn of keyFunctions; track fn.name) {
+          <button
+            type="button"
+            (click)="jumpToFunction(fn.name)"
+            [disabled]="!scriptLoaded()"
+            [attr.aria-pressed]="activeFunction() === fn.name"
+            class="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition"
+            [class]="fn.colorClass + (activeFunction() === fn.name ? ' ring-1 ring-amber-400/70 bg-slate-700' : '')"
+          >
+            {{ fn.name }}()
+          </button>
+        }
       </div>
 
       <!-- Code Block -->
-      <div class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed whitespace-pre">
-{{ pythonCode() }}
+      <div
+        #codeContainer
+        class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed"
+      >
+        @for (line of codeLines(); track $index) {
+          <div
+            [attr.data-line-number]="$index + 1"
+            class="whitespace-pre min-h-[1.5em] px-2 -mx-2 rounded transition-colors"
+            [class.bg-amber-500/20]="highlightedLine() === $index + 1"
+            [class.text-amber-100]="highlightedLine() === $index + 1"
+            [class.ring-1]="highlightedLine() === $index + 1"
+            [class.ring-amber-400/50]="highlightedLine() === $index + 1"
+          >{{ line }}</div>
+        }
       </div>
     </div>
   `,
@@ -75,6 +107,19 @@ export class ScriptViewerModal {
   readonly dialogRef = inject(NativeDialogRef<void>);
   readonly titleId = SCRIPT_VIEWER_DIALOG_TITLE_ID;
   readonly copied = signal<boolean>(false);
+  readonly scriptLoaded = signal<boolean>(false);
+  readonly highlightedLine = signal<number | null>(null);
+  readonly activeFunction = signal<string | null>(null);
+  readonly codeContainer = viewChild<ElementRef<HTMLElement>>('codeContainer');
+
+  readonly keyFunctions: readonly KeyFunctionChip[] = [
+    { name: 'extract_skyline', colorClass: 'text-amber-300' },
+    { name: 'intervals_from_pitches', colorClass: 'text-amber-300' },
+    { name: 'smith_waterman', colorClass: 'text-amber-300' },
+    { name: 'calibrate_threshold', colorClass: 'text-purple-300' },
+    { name: 'fingerprint_acoustid', colorClass: 'text-emerald-300' },
+    { name: 'clap_embed', colorClass: 'text-sky-300' },
+  ];
 
   activePreset() {
     return (
@@ -84,13 +129,36 @@ export class ScriptViewerModal {
   }
 
   readonly pythonCode = signal('Carregando o código do servidor…');
+  readonly codeLines = computed(() => this.pythonCode().split(/\r?\n/));
+
   constructor() {
     afterNextRender(() => {
       void fetch('/api/script').then(async response => {
         if (!response.ok) throw new Error();
         this.pythonCode.set(await response.text());
-      }).catch(() => this.pythonCode.set('Não foi possível carregar o script. Verifique o servidor e tente novamente.'));
+        this.scriptLoaded.set(true);
+      }).catch(() => {
+        this.scriptLoaded.set(false);
+        this.pythonCode.set('Não foi possível carregar o script. Verifique o servidor e tente novamente.');
+      });
     });
+  }
+
+  jumpToFunction(name: string): void {
+    if (!this.scriptLoaded()) return;
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`^\\s*def\\s+${escaped}\\s*\\(`);
+    const lineIndex = this.codeLines().findIndex((line) => pattern.test(line));
+    if (lineIndex === -1) return;
+
+    const lineNumber = lineIndex + 1;
+    this.highlightedLine.set(lineNumber);
+    this.activeFunction.set(name);
+
+    const lineEl = this.codeContainer()?.nativeElement.querySelector<HTMLElement>(
+      `[data-line-number="${lineNumber}"]`,
+    );
+    lineEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
   }
 
   copyCode(): void {
