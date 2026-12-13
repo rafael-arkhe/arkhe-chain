@@ -1378,7 +1378,7 @@ pub fn build_p256_tsa_leaf_cert_der(
             parameters: Some(curve_any),
         },
         subject_public_key: BitString::from_bytes(
-            subject_verifying_key.to_encoded_point(false).as_bytes(),
+            subject_verifying_key.to_sec1_point(false).as_bytes(),
         )
         .map_err(|_| "failed to encode P-256 SPKI".to_string())?,
     };
@@ -1702,7 +1702,7 @@ mod tests {
                 parameters: Some(curve_any),
             },
             subject_public_key: BitString::from_bytes(
-                subject_vk.to_encoded_point(false).as_bytes(),
+                subject_vk.to_sec1_point(false).as_bytes(),
             )
             .unwrap(),
         };

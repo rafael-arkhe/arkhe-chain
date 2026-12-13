@@ -312,7 +312,11 @@ impl HttpBitcoinRpc {
             &body,
             self.auth.as_ref(),
             self.custom_root_ca_pem.as_deref(),
-        )?;
+        )
+        .map_err(|err| match err {
+            ChainError::GatewayAuth => ChainError::RpcAuth,
+            other => other,
+        })?;
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| ChainError::RpcUnavailable)?;
         if value.get("error").is_some_and(|err| !err.is_null()) {
@@ -467,6 +471,8 @@ pub struct AnchorPlan {
     pub broadcast: bool,
     /// Atestação k-of-n verificada offline retornada pelo gateway de ancoragem.
     pub attestation: Option<AnchorAttestation>,
+    /// Prova SPV Bitcoin verificável offline quando transmitida via `BitcoinAnchorTransport`.
+    pub proof: Option<AnchorProof>,
 }
 
 /// Cliente do gateway unificado de ancoragem (`arkhe-anchor-gateway`).
@@ -537,7 +543,25 @@ impl AnchorPublisher {
             evm_contract_address: self.evm_contract_address.clone(),
             broadcast: false,
             attestation: None,
+            proof: None,
         })
+    }
+
+    /// Transmite o `OP_RETURN` `ARKHE` de 37 bytes via `BitcoinAnchorTransport`,
+    /// verifica offline a prova de inclusão SPV e a cadeia de cabeçalhos, e marca
+    /// `broadcast: true` somente após verificação bem-sucedida.
+    pub fn publish_bitcoin<T: BitcoinAnchorTransport>(
+        &self,
+        state_root: &[u8; 32],
+        min_confirmations: u32,
+        transport: &T,
+    ) -> Result<AnchorPlan, ChainError> {
+        let mut plan = self.plan(state_root)?;
+        let proof = transport.broadcast_op_return(&plan.op_return, min_confirmations)?;
+        proof.verify(state_root, min_confirmations)?;
+        plan.broadcast = true;
+        plan.proof = Some(proof);
+        Ok(plan)
     }
 
     /// Submete o `AnchorPlan` ao gateway de ancoragem e marca `broadcast: true`
@@ -667,14 +691,14 @@ mod tests {
         // AbsentBitcoinTransport fails closed.
         assert_eq!(
             publisher
-                .publish(&state_root, 3, &AbsentBitcoinTransport)
+                .publish_bitcoin(&state_root, 3, &AbsentBitcoinTransport)
                 .unwrap_err(),
             ChainError::RpcAbsent
         );
 
         let proof = build_valid_proof(&state_root, 3);
         let plan = publisher
-            .publish(
+            .publish_bitcoin(
                 &state_root,
                 3,
                 &MockTransport {
@@ -697,7 +721,7 @@ mod tests {
         let short_proof = build_valid_proof(&state_root, 1);
         assert_eq!(
             publisher
-                .publish(&state_root, 2, &MockTransport { proof: short_proof })
+                .publish_bitcoin(&state_root, 2, &MockTransport { proof: short_proof })
                 .unwrap_err(),
             ChainError::BitcoinProof("insufficient_confirmations")
         );
@@ -706,7 +730,7 @@ mod tests {
         let wrong_root_proof = build_valid_proof(&[0x99; 32], 2);
         assert_eq!(
             publisher
-                .publish(
+                .publish_bitcoin(
                     &state_root,
                     2,
                     &MockTransport {
@@ -811,14 +835,14 @@ mod tests {
         // Unauthenticated client rejected with RpcAuth.
         let unauth = HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}"));
         assert_eq!(
-            publisher.publish(&state_root, 2, &unauth).unwrap_err(),
+            publisher.publish_bitcoin(&state_root, 2, &unauth).unwrap_err(),
             ChainError::RpcAuth
         );
 
         // Authenticated client succeeds and validates SPV proof.
         let authed =
             HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}")).with_bearer_token("btc-secret");
-        let plan = publisher.publish(&state_root, 2, &authed).unwrap();
+        let plan = publisher.publish_bitcoin(&state_root, 2, &authed).unwrap();
         assert!(plan.broadcast);
         assert_eq!(plan.proof.as_ref().unwrap().confirmations, 2);
     }

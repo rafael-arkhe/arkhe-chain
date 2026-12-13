@@ -344,6 +344,12 @@ impl HttpExecutionRpc {
         }
     }
 
+    pub fn with_anchor_storage(mut self, contract: [u8; 20], storage_key: [u8; 32]) -> Self {
+        self.anchor_contract = Some(contract);
+        self.storage_key = Some(storage_key);
+        self
+    }
+
     /// Latest execution block number. A pruned node can refuse an old number
     /// and still answer this one. The number is not a finality signal.
     pub fn head_number(&self) -> Result<u64, ChainError> {
