@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-chain = { path = "../../kernel/arkhe-chain" }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
@@ -32,6 +33,7 @@ rskafka = { version = "0.6", default-features = false }
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 

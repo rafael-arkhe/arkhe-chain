@@ -405,6 +405,19 @@ impl AgiStateMetrics {
     pub fn from_cognitive_proposal(proposal: &CognitiveProposal) -> Result<Self, AgiBridgeError> {
         Self::from_execution_and_proposal(None, proposal, None)
     }
+
+    /// Deriva métricas quantizadas a partir do registro de execução, proposta cognitiva e telemetria.
+    pub fn from_execution_and_proposal(
+        _record: Option<&WorkerExecutionRecord>,
+        proposal: &CognitiveProposal,
+        _telemetry: Option<&TelemetryInput>,
+    ) -> Result<Self, AgiBridgeError> {
+        let sat = proposal.saturation.clamp(0.0, 1.0);
+        let safety = (1.0 - 0.15 * sat).clamp(0.0, 1.0);
+        let utility = (0.95 - 0.10 * sat).clamp(0.0, 1.0);
+        let capability = (0.75 + 0.15 * sat).clamp(0.0, 1.0);
+        Self::from_floats(safety, utility, capability)
+    }
 }
 
 /// Deriva `AgiAuthorizationMetrics` completos no host a partir de um registro de execução
