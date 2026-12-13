@@ -5,17 +5,37 @@
 //! por meio de buffers pré-alocados sem bloqueio (`NonBlockingBusMailbox`) e
 //! serialização JSON de tamanho limitado pela ABI C.
 
+#[cfg(feature = "dev-auth")]
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
 use arkhe_barrier::preempt::Preemption;
-use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
+#[cfg(feature = "dev-auth")]
+use arkhe_barrier::QUALIFICATION_VECTORS;
+use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, HoldReason};
 use arkhe_ethercat_bus::{
-    BusTelemetrySnapshot, EtherCatMaster, InMemoryRedundantRing, JointCommand, JointId,
-    MasterError, OperationMode, SafeStopMode, DOF_COUNT,
+    BarrierError, BusTelemetrySnapshot, EtherCatMaster, InMemoryRedundantRing, JointCommand,
+    JointId, MasterError, OperationMode, SafeStopMode, DOF_COUNT,
 };
+#[cfg(feature = "dev-auth")]
 use ed25519_dalek::SigningKey;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "dev-auth")]
 use std::collections::BTreeMap;
+#[cfg(feature = "dev-auth")]
 use std::path::PathBuf;
+
+/// Requisição JSON de autorização mediada via `arkhe-barrier` com qualificação externa.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarrierAuthorizationRequest {
+    pub effect_id: String,
+    pub channel: Channel,
+    pub binding: ChannelPolicyBinding,
+    pub qualification: BarrierQualification,
+    pub qualification_key: [u8; 32],
+    pub observed_engine: [u8; 32],
+    pub observed_binary: [u8; 32],
+    pub now: i64,
+}
 
 /// Resumo serializável de uma preempção executada pela `arkhe-barrier`.
 #[derive(Debug, Clone, Serialize)]
@@ -46,8 +66,37 @@ impl EtherCatBridgeSession {
         }
     }
 
+    /// Verifica um payload JSON externo contendo `BarrierQualification` e `ChannelPolicyBinding`,
+    /// concede autorização mediada pela `arkhe-barrier` e leva todos os 33 drives a `OperationEnabled`.
+    pub fn authorize_and_energize_json(&mut self, payload: &[u8]) -> Result<(), MasterError> {
+        let req: BarrierAuthorizationRequest = serde_json::from_slice(payload).map_err(|_| {
+            MasterError::Barrier(BarrierError::Held {
+                reason: HoldReason::QualificationInvalid,
+            })
+        })?;
+        self.master.authorize_with_barrier(
+            req.effect_id.as_bytes(),
+            req.channel,
+            Some(&req.binding),
+            Some(&req.qualification),
+            &req.qualification_key,
+            req.observed_engine,
+            req.observed_binary,
+            req.now,
+        )?;
+        self.master.request_energize()?;
+
+        for _ in 0..4 {
+            self.master.run_pdo_cycle()?;
+        }
+        Ok(())
+    }
+
     /// Concede qualificação mediada de desenvolvimento via `arkhe-barrier` e leva
     /// todos os 33 drives ao estado `OperationEnabled` em ciclos CiA 402.
+    ///
+    /// Disponível exclusivamente quando compilado com a feature não padrão `dev-auth`.
+    #[cfg(feature = "dev-auth")]
     pub fn authorize_and_energize_dev(&mut self) -> Result<(), MasterError> {
         let signer = SigningKey::from_bytes(&[31u8; 32]);
         let pubkey = signer.verifying_key().to_bytes();
@@ -228,10 +277,37 @@ pub unsafe extern "C" fn arkhe_ethercat_session_free(ptr: *mut EtherCatBridgeSes
     }
 }
 
+/// Verifica uma qualificação externa da `arkhe-barrier` em JSON e energiza os 33 drives.
+///
+/// # Safety
+/// `ptr` deve apontar para uma sessão válida criada por [`arkhe_ethercat_session_new`]
+/// e `payload_ptr` deve apontar para um buffer válido de `payload_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn arkhe_ethercat_authorize_json(
+    ptr: *mut EtherCatBridgeSession,
+    payload_ptr: *const u8,
+    payload_len: usize,
+) -> i32 {
+    let Some(session) = (unsafe { ptr.as_mut() }) else {
+        return -1;
+    };
+    if payload_ptr.is_null() || payload_len == 0 {
+        return -2;
+    }
+    let payload = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) };
+    match session.authorize_and_energize_json(payload) {
+        Ok(()) => 0,
+        Err(_) => -3,
+    }
+}
+
 /// Autoriza e energiza os 33 drives via `arkhe-barrier` em modo de desenvolvimento.
+///
+/// Disponível exclusivamente quando compilado com a feature não padrão `dev-auth`.
 ///
 /// # Safety
 /// `ptr` deve apontar para uma sessão válida criada por [`arkhe_ethercat_session_new`].
+#[cfg(feature = "dev-auth")]
 #[no_mangle]
 pub unsafe extern "C" fn arkhe_ethercat_authorize_dev(ptr: *mut EtherCatBridgeSession) -> i32 {
     let Some(session) = (unsafe { ptr.as_mut() }) else {
@@ -322,17 +398,88 @@ pub unsafe extern "C" fn arkhe_ethercat_trigger_preempt_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
+    use arkhe_barrier::QUALIFICATION_VECTORS;
     use arkhe_ethercat_bus::{RingHealth, EXPECTED_RING_WKC};
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn build_signed_auth_request() -> BarrierAuthorizationRequest {
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let pubkey = signer.verifying_key().to_bytes();
+        let engine = [11u8; 32];
+        let binary = [12u8; 32];
+        let image = format!("sha256:{}", "c".repeat(64));
+
+        let mut spec = ContainerIsolationSpec::hardened_default();
+        spec.local_ipc = IpcMediation::RestrictedUnixSocket {
+            socket_path: PathBuf::from("/run/arkhe-broker/ethercat-bridge.sock"),
+            expected_peer_uid: 10001,
+        };
+
+        let vectors: BTreeMap<String, String> = QUALIFICATION_VECTORS
+            .iter()
+            .map(|v| ((*v).to_string(), "PASS".to_string()))
+            .collect();
+
+        let mut qual = BarrierQualification {
+            version: 1,
+            image: image.clone(),
+            runtime_profile: spec.profile_digest(),
+            engine_identity: engine,
+            executor_digest: binary,
+            issued_at: 1_000,
+            expires_at: 86_000,
+            evidence_digest: [13u8; 32],
+            vectors,
+            signature: String::new(),
+        };
+        qual.sign(&signer);
+
+        let binding = ChannelPolicyBinding {
+            policy_digest: [14u8; 32],
+            image,
+            allowed_channels: vec![Channel::LocalIpc],
+            isolation: spec,
+        };
+
+        BarrierAuthorizationRequest {
+            effect_id: "arkhe-python-ethercat-bridge-v1".to_string(),
+            channel: Channel::LocalIpc,
+            binding,
+            qualification: qual,
+            qualification_key: pubkey,
+            observed_engine: engine,
+            observed_binary: binary,
+            now: 5_000,
+        }
+    }
 
     #[test]
-    fn bridge_session_executes_33dof_cycle_cable_fault_and_preemption() {
+    fn bridge_session_starts_fail_closed_and_labels_simulation_transport() {
+        let session = EtherCatBridgeSession::new();
+        let snap = session.snapshot();
+        assert!(!snap.energized);
+        assert!(!snap.barrier_permitted);
+        assert_eq!(snap.transport_kind, "in-memory-simulation");
+        assert!(!snap.hardware_connected);
+    }
+
+    #[test]
+    fn bridge_session_executes_33dof_cycle_cable_fault_and_preemption_via_json_auth() {
         let mut session = EtherCatBridgeSession::new();
-        session.authorize_and_energize_dev().unwrap();
+        let payload = serde_json::to_vec(&build_signed_auth_request()).unwrap();
+        session.authorize_and_energize_json(&payload).unwrap();
 
         let snap = session.step_cognitive_action("SCALE_UP_RESOURCES").unwrap();
         assert_eq!(snap.upper_dof_count, 18);
         assert_eq!(snap.lower_dof_count, 15);
         assert_eq!(snap.joints.len(), 33);
+        assert!(snap.energized);
+        assert!(snap.barrier_permitted);
+        assert_eq!(snap.transport_kind, "in-memory-simulation");
+        assert!(!snap.hardware_connected);
         assert_eq!(snap.ring.reconciled_wkc, EXPECTED_RING_WKC);
         assert_eq!(snap.ring.health, RingHealth::Healthy);
 
@@ -345,5 +492,39 @@ mod tests {
         assert_eq!(preempt.status, "PreemptedUncertain");
         assert!(preempt.requires_reconciliation);
         assert!(preempt.all_drives_safe);
+    }
+
+    #[test]
+    fn bridge_session_rejects_tampered_and_invalid_authorization_json() {
+        let mut session = EtherCatBridgeSession::new();
+        assert!(session.authorize_and_energize_json(b"{}").is_err());
+
+        let mut req = build_signed_auth_request();
+        req.now = 99_999; // expirado
+        let expired_payload = serde_json::to_vec(&req).unwrap();
+        assert!(session
+            .authorize_and_energize_json(&expired_payload)
+            .is_err());
+
+        let mut tampered = build_signed_auth_request();
+        tampered.qualification.signature = "00".repeat(64);
+        let tampered_payload = serde_json::to_vec(&tampered).unwrap();
+        assert!(session
+            .authorize_and_energize_json(&tampered_payload)
+            .is_err());
+
+        let snap = session.snapshot();
+        assert!(!snap.energized);
+        assert!(!snap.barrier_permitted);
+    }
+
+    #[cfg(feature = "dev-auth")]
+    #[test]
+    fn bridge_session_dev_auth_works_when_feature_enabled() {
+        let mut session = EtherCatBridgeSession::new();
+        session.authorize_and_energize_dev().unwrap();
+        let snap = session.snapshot();
+        assert!(snap.energized);
+        assert!(snap.barrier_permitted);
     }
 }
