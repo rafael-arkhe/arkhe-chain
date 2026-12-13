@@ -3,7 +3,7 @@ import { requireBillingAccess } from './billing.mjs';
 import { db, documents, getDocument, saveDocument, transaction, appendEvent, events, eventCount, auditIntegrity, documentCounts, documentSummaries, pendingTaskSummaries } from './store.mjs';
 import { digest, contentBytes, statement, verifySignature } from './crypto.mjs';
 import { anchor, checkReceipt, rekorConfig } from './rekor.mjs';
-import { trustAccounts } from './account-state.mjs';
+import { trustAccountsV2 } from './account-state.mjs';
 import { accounts } from './auth.mjs';
 import { verifyBundle } from '../public/offline/verify.mjs';
 export class Fault extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -110,7 +110,7 @@ function teamReadiness() {
   }
   const connection = db();
   const pendingInvitations = connection.prepare(
-    'SELECT COUNT(*) AS count FROM credential_invitations WHERE consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?'
+    "SELECT COUNT(*) AS count FROM credential_invitations WHERE status='pending' AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?"
   ).get(Date.now()).count;
   const pendingRequests = connection.prepare(
     "SELECT COUNT(*) AS count FROM credential_requests WHERE status='pending'"
@@ -163,7 +163,7 @@ export function summary(user, options = {}) {
 }
 export async function verifyDocument(id) {
   const bundle = exportDocument(id);
-  const result = await verifyBundle(bundle, { accounts: trustAccounts(accounts()) }, { blake3_hex: digest });
+  const result = await verifyBundle(bundle, { format: 'arkhe-intra/trust/v2', accounts: trustAccountsV2(accounts()) }, { blake3_hex: digest });
   const config = rekorConfig();
   if (bundle.document.receipt && config) result.anchor = checkReceipt(bundle.document.receipt, bundle.document.signatures.at(-1), config.key) ? 'PASS' : 'FAIL';
   result.verdict = [result.integrity, result.state, result.signatures, result.anchor].includes('FAIL') ? 'FAIL' : [result.integrity, result.state, result.signatures, result.anchor].every(value => value === 'PASS') ? 'PASS' : 'INCONCLUSIVE';

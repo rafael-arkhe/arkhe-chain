@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, createHash, createPublicKey, scryptSync } from 'node:crypto';
-import { trustAccounts } from './account-state.mjs';
+import { trustAccounts, trustAccountsV2 } from './account-state.mjs';
 import { accounts, publicUser } from './auth.mjs';
 import { db, transaction, appendEvent } from './store.mjs';
 import { digest, verifySignature } from './crypto.mjs';
@@ -31,9 +31,9 @@ function rateLimit() {
 function invitation(token) {
   check(typeof token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(token), 400, 'Convite inválido ou indisponível.');
   const row = db().prepare('SELECT * FROM credential_invitations WHERE token_hash=?').get(sha256(token));
-  check(row && !row.consumed_at, 400, 'Convite inválido ou indisponível.');
-  check(!row.revoked_at, 410, 'Este convite foi revogado pela governança.');
-  check(row.expires_at > Date.now(), 410, 'Este convite expirou. Solicite outro à governança.');
+  check(row && !row.consumed_at && row.status !== 'consumed', 400, 'Convite inválido ou indisponível.');
+  check(!row.revoked_at && row.status !== 'revoked', 410, 'Este convite foi revogado pela governança.');
+  check(row.expires_at > Date.now() && row.status !== 'expired', 410, 'Este convite expirou. Solicite outro à governança.');
   return row;
 }
 function available(email, publicKey) {
@@ -51,8 +51,8 @@ export function createInvitation(user, input) {
     const token = randomBytes(32).toString('base64url'), id = randomUUID(), createdAt = new Date().toISOString();
     const expiresAt = Date.now() + 48 * 3600000;
     // Replace older unused invitations for this identity; raw tokens are never persisted.
-    db().prepare('UPDATE credential_invitations SET expires_at=0 WHERE email=? AND consumed_at IS NULL').run(email);
-    db().prepare('INSERT INTO credential_invitations(id,token_hash,email,role,challenge,created_by,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)')
+    db().prepare("UPDATE credential_invitations SET expires_at=0, status='revoked', revoked_at=?, revoked_by=? WHERE email=? AND consumed_at IS NULL AND status='pending'").run(createdAt, user.id, email);
+    db().prepare("INSERT INTO credential_invitations(id,token_hash,email,role,challenge,created_by,created_at,expires_at,status) VALUES(?,?,?,?,?,?,?,?,'pending')")
       .run(id, sha256(token), email, input.role, randomBytes(32).toString('base64url'), user.id, createdAt, expiresAt);
     appendEvent(user.id, 'credential-invited', resource(id), { email, role: input.role, expiresAt });
     return { id, token, email, role: input.role, expiresAt: new Date(expiresAt).toISOString() };
@@ -79,7 +79,7 @@ export function requestCredential(input) {
     const statement = possessionStatement(row, name, publicKey);
     db().prepare("INSERT INTO credential_requests(id,invitation_id,email,name,role,public_key,salt,password_hash,possession_statement,possession_signature,created_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending')")
       .run(id, row.id, row.email, name, row.role, publicKey, salt, passwordHash, statement, input.signature, createdAt);
-    db().prepare('UPDATE credential_invitations SET consumed_at=? WHERE id=?').run(createdAt, row.id);
+    db().prepare("UPDATE credential_invitations SET consumed_at=?, status='consumed' WHERE id=?").run(createdAt, row.id);
     appendEvent(id, 'credential-requested', resource(id), { email: row.email, role: row.role, fingerprint: keyFingerprint(publicKey), statement, signature: input.signature });
     return { id, status: 'pending', email: row.email, role: row.role, fingerprint: keyFingerprint(publicKey) };
   });
@@ -92,27 +92,24 @@ export function revokeInvitation(user, id) {
   return transaction(() => {
     const row = db().prepare('SELECT * FROM credential_invitations WHERE id=?').get(id);
     check(row, 404, 'Convite não encontrado.');
-    check(!row.consumed_at, 409, 'Este convite já foi utilizado.');
-    check(!row.revoked_at, 409, 'Este convite já foi revogado.');
-    check(row.expires_at > Date.now(), 409, 'Este convite já expirou.');
+    check(!row.consumed_at && row.status !== 'consumed', 409, 'Este convite já foi utilizado.');
+    check(!row.revoked_at && row.status !== 'revoked', 409, 'Este convite já foi revogado.');
+    check(row.expires_at > Date.now() && row.status !== 'expired', 409, 'Este convite já expirou.');
     const revokedAt = new Date().toISOString();
-    db().prepare('UPDATE credential_invitations SET expires_at=0, revoked_at=? WHERE id=?').run(revokedAt, id);
-    appendEvent(user.id, 'credential-invitation-revoked', resource(id), { email: row.email, role: row.role, revokedAt });
-    return { id: row.id, email: row.email, role: row.role, status: 'revoked', revokedAt };
+    db().prepare("UPDATE credential_invitations SET status='revoked', expires_at=0, revoked_at=?, revoked_by=? WHERE id=?").run(revokedAt, user.id, id);
+    appendEvent(user.id, 'credential-invitation-revoked', resource(id), { email: row.email, role: row.role, revokedAt, revokedBy: user.id });
+    return { id: row.id, email: row.email, role: row.role, status: 'revoked', revokedAt, revokedBy: user.id };
   });
 }
 export function credentialOverview(user) {
   owner(user);
   const now = Date.now();
-  const invitations = db().prepare(
-    'SELECT id,email,role,created_at AS createdAt,expires_at AS expiresAt,consumed_at AS consumedAt,revoked_at AS revokedAt FROM credential_invitations ORDER BY created_at DESC LIMIT 100'
-  ).all().map(row => ({
-    ...row,
-    status: row.consumedAt ? 'consumed' : row.revokedAt ? 'revoked' : row.expiresAt > now ? 'pending' : 'expired',
-  }));
   return {
     requests: db().prepare('SELECT * FROM credential_requests ORDER BY created_at DESC LIMIT 200').all().map(publicRequest),
-    invitations,
+    invitations: db().prepare('SELECT id,email,role,status,created_by AS createdBy,created_at AS createdAt,expires_at AS expiresAt,consumed_at AS consumedAt,revoked_at AS revokedAt,revoked_by AS revokedBy FROM credential_invitations ORDER BY created_at DESC LIMIT 100').all().map(row => ({
+      ...row,
+      status: row.consumedAt ? 'consumed' : (row.revokedAt || row.status === 'revoked') ? 'revoked' : row.status === 'pending' && row.expiresAt <= now ? 'expired' : row.status,
+    })),
   };
 }
 function pending(id, verifyPossession = true) {
@@ -155,7 +152,10 @@ export function rejectCredential(user, id) {
     return { status: 'rejected' };
   });
 }
-export function exportTrust(user) {
+export function exportTrust(user, version = 'v2') {
   owner(user);
-  return { format: 'arkhe-intra/trust/v1', accounts: trustAccounts(accounts()) };
+  if (version === 'v1') {
+    return { format: 'arkhe-intra/trust/v1', accounts: trustAccounts(accounts()) };
+  }
+  return { format: 'arkhe-intra/trust/v2', exportedAt: new Date().toISOString(), accounts: trustAccountsV2(accounts()) };
 }
