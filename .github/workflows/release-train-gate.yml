@@ -45,14 +45,13 @@ jobs:
   windows-release:
     name: windows-signed-release-and-cosign
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/windows-release.yml
+    uses: ./.github/workflows/reusable-windows-build-and-sign.yml
     with:
       version: ${{ inputs.release_tag || github.ref_name }}
       signing_provider: ${{ inputs.signing_provider || 'azure-trusted-signing' }}
-      publish_release: false
     secrets: inherit
 
   evidence-ledger-gate:
