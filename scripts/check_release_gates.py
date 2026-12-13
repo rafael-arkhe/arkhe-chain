@@ -775,7 +775,6 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                 "code_readiness": {
                     "status": "READY" if sf_code_ready else "NOT_READY",
                     "root_workflow": SALESFORCE_ROOT_WORKFLOW_REL,
-                    "nested_workflow_reference": SALESFORCE_NESTED_WORKFLOW_REL,
                     "operations_runbook": SALESFORCE_OPERATIONS_REL,
                 },
                 "external_evidence": {
@@ -1170,6 +1169,13 @@ def main(argv: list[str] | None = None) -> int:
         "--base-ref",
         default=None,
         help="Optional git base ref to verify docs/STATUS.md changed alongside release workflows or config/release-gates.json.",
+    )
+    parser.add_argument(
+        "--sync-status",
+        "--sync",
+        dest="sync_status",
+        action="store_true",
+        help="Write config/release-gates.json and synchronize the generated release gate summary block and fingerprint in docs/STATUS.md.",
     )
     parser.add_argument(
         "--check",

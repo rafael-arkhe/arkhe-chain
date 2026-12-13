@@ -15,6 +15,10 @@ const requiredPackages = [
     dir: join(packagesDir, 'tokens'),
     distEntry: join(packagesDir, 'tokens', 'dist', 'tokens.css'),
   },
+  {
+    dir: join(packagesDir, 'design-system'),
+    distEntry: join(packagesDir, 'design-system', 'dist', 'index.js'),
+  },
 ];
 
 for (const pkg of requiredPackages) {

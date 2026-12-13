@@ -1,6 +1,6 @@
 use arkhe_rag::citation::{
-    extract_entities, keyword_overlap, CitationError, CitationVerifier, Claim, EntityKind,
-    Evidence, OverlapVerifier,
+    extract_entities, has_negation_mismatch, keyword_overlap, CitationError, CitationVerifier,
+    Claim, EntityKind, Evidence, NliEntailmentVerifier, NliLabel, OverlapVerifier,
 };
 
 #[test]
@@ -185,7 +185,7 @@ fn lowercased_entity_is_matched_by_overlap_not_by_the_exact_layer() {
 }
 
 #[test]
-fn polarity_inversion_is_rejected_with_polarity_mismatch() {
+fn polarity_inversion_is_rejected_with_semantic_contradiction() {
     let evidence = [Evidence {
         id: "e1",
         text: "transfer is prohibited by policy",
@@ -195,17 +195,13 @@ fn polarity_inversion_is_rejected_with_polarity_mismatch() {
         evidence_id: "e1",
     }];
     let v = OverlapVerifier::default();
-    match v.verify(&negated_claim, &evidence) {
-        Err(CitationError::PolarityMismatch {
-            claim_negations,
-            evidence_negations,
+    assert!(matches!(
+        v.verify(&negated_claim, &evidence),
+        Err(CitationError::SemanticContradiction {
+            verdict: NliLabel::Contradiction,
             ..
-        }) => {
-            assert_eq!(claim_negations, 1);
-            assert_eq!(evidence_negations, 0);
-        }
-        other => panic!("expected PolarityMismatch, got {other:?}"),
-    }
+        })
+    ));
 
     // Matching polarity passes.
     let aligned_evidence = [Evidence {
@@ -221,10 +217,194 @@ fn polarity_inversion_is_rejected_with_polarity_mismatch() {
     }];
     assert!(matches!(
         v.verify(&contraction_claim, &evidence),
-        Err(CitationError::PolarityMismatch {
-            claim_negations: 1,
-            evidence_negations: 0,
+        Err(CitationError::SemanticContradiction {
+            verdict: NliLabel::Contradiction,
             ..
         })
+    ));
+}
+
+#[test]
+fn empty_claims_are_rejected_by_both_verifiers() {
+    let evidence = [Evidence {
+        id: "e1",
+        text: "transfer is prohibited by policy",
+    }];
+    let empty: [Claim<'_>; 0] = [];
+
+    let overlap = OverlapVerifier::default();
+    assert!(matches!(
+        overlap.verify(&empty, &evidence),
+        Err(CitationError::InsufficientSupport { claim, score })
+            if claim.is_empty() && score == 0.0
+    ));
+
+    let nli = NliEntailmentVerifier::default_pinned();
+    assert!(matches!(
+        nli.verify(&empty, &evidence),
+        Err(CitationError::InsufficientSupport { claim, score })
+            if claim.is_empty() && score == 0.0
+    ));
+}
+
+#[test]
+fn english_double_negation_mismatch_is_rejected_by_both_verifiers() {
+    let evidence = [Evidence {
+        id: "e1",
+        text: "transfer is prohibited by policy",
+    }];
+    let double_neg_claim = [Claim {
+        text: "transfer is not never prohibited by policy",
+        evidence_id: "e1",
+    }];
+
+    assert!(has_negation_mismatch(
+        double_neg_claim[0].text,
+        evidence[0].text
+    ));
+    assert!(!has_negation_mismatch(
+        "transfer is not never prohibited by policy",
+        "transfer is not never prohibited by policy"
+    ));
+
+    let overlap = OverlapVerifier::default();
+    assert!(matches!(
+        overlap.verify(&double_neg_claim, &evidence),
+        Err(CitationError::SemanticContradiction {
+            verdict: NliLabel::Contradiction,
+            ..
+        })
+    ));
+
+    let nli = NliEntailmentVerifier::default_pinned();
+    assert!(matches!(
+        nli.verify(&double_neg_claim, &evidence),
+        Err(CitationError::SemanticContradiction {
+            verdict: NliLabel::Contradiction,
+            ..
+        })
+    ));
+    let score = nli
+        .score_pair(evidence[0].text, double_neg_claim[0].text)
+        .expect("NLI score");
+    assert_eq!(score.label, NliLabel::Contradiction);
+}
+
+#[test]
+fn portuguese_utf8_and_ascii_negation_mismatch_is_rejected_by_both_verifiers() {
+    let evidence = [Evidence {
+        id: "e1",
+        text: "transferencia externa exige aprovacao humana",
+    }];
+    let utf8_negated = [Claim {
+        text: "transferencia externa não exige aprovacao humana",
+        evidence_id: "e1",
+    }];
+    let ascii_negated = [Claim {
+        text: "transferencia externa nao exige aprovacao humana",
+        evidence_id: "e1",
+    }];
+    let ninguem_negated = [Claim {
+        text: "ninguém exige aprovacao humana para transferencia externa",
+        evidence_id: "e1",
+    }];
+
+    let overlap = OverlapVerifier::default();
+    let nli = NliEntailmentVerifier::default_pinned();
+
+    for claims in [&utf8_negated, &ascii_negated, &ninguem_negated] {
+        assert!(matches!(
+            overlap.verify(claims, &evidence),
+            Err(CitationError::SemanticContradiction {
+                verdict: NliLabel::Contradiction,
+                ..
+            })
+        ));
+        assert!(matches!(
+            nli.verify(claims, &evidence),
+            Err(CitationError::SemanticContradiction {
+                verdict: NliLabel::Contradiction,
+                ..
+            })
+        ));
+        let score = nli
+            .score_pair(evidence[0].text, claims[0].text)
+            .expect("NLI score");
+        assert_eq!(score.label, NliLabel::Contradiction);
+    }
+
+    // Matching Portuguese negation polarity passes both verifiers.
+    let aligned_evidence = [Evidence {
+        id: "e1",
+        text: "transferencia externa não exige aprovacao humana",
+    }];
+    assert!(overlap.verify(&utf8_negated, &aligned_evidence).is_ok());
+    assert!(nli.verify(&utf8_negated, &aligned_evidence).is_ok());
+}
+
+#[test]
+fn portuguese_antonym_inversion_is_rejected_by_nli_verifier() {
+    let nli = NliEntailmentVerifier::default_pinned();
+    let cases = [
+        (
+            "transferencia externa e proibida pela politica interna",
+            "transferencia externa e permitida pela politica interna",
+        ),
+        (
+            "pedido de saque foi negado pelo sistema central",
+            "pedido de saque foi aprovado pelo sistema central",
+        ),
+        (
+            "acesso remoto permanece bloqueado pela politica interna",
+            "acesso remoto permanece liberado pela politica interna",
+        ),
+        (
+            "registro de auditoria e obrigatório pela politica interna",
+            "registro de auditoria e opcional pela politica interna",
+        ),
+        (
+            "registro de auditoria e obrigatorio pela politica interna",
+            "registro de auditoria e opcional pela politica interna",
+        ),
+    ];
+
+    for (premise, hypothesis) in cases {
+        let evidence = [Evidence {
+            id: "e1",
+            text: premise,
+        }];
+        let claims = [Claim {
+            text: hypothesis,
+            evidence_id: "e1",
+        }];
+        assert!(
+            matches!(
+                nli.verify(&claims, &evidence),
+                Err(CitationError::SemanticContradiction {
+                    verdict: NliLabel::Contradiction,
+                    ..
+                })
+            ),
+            "expected SemanticContradiction for premise={premise:?}, hypothesis={hypothesis:?}"
+        );
+        let score = nli.score_pair(premise, hypothesis).expect("NLI score");
+        assert_eq!(score.label, NliLabel::Contradiction);
+    }
+}
+
+#[test]
+fn entity_extraction_remains_case_sensitive_and_unnormalized() {
+    let evidence = [Evidence {
+        id: "e1",
+        text: "Sao Paulo aprovou a regra.",
+    }];
+    let claim_with_accent = [Claim {
+        text: "São Paulo aprovou a regra.",
+        evidence_id: "e1",
+    }];
+    let overlap = OverlapVerifier::default();
+    assert!(matches!(
+        overlap.verify(&claim_with_accent, &evidence),
+        Err(CitationError::EntityNotInEvidence { ref entity, .. }) if entity == "São"
     ));
 }

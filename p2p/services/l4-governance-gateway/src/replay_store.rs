@@ -1,8 +1,5 @@
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use arkhe_governance_journal::{GovernanceReplayJournal, ReplayJournalError};
+use std::path::Path;
 use thiserror::Error;
 
 #[derive(Error, Debug, PartialEq, Eq)]
@@ -11,6 +8,13 @@ pub enum ReplayError {
     DuplicateEventId(String),
     #[error("ataque de repetição detectado: final_accumulator_hash já registrado ({0})")]
     DuplicateAccumulatorCheckpoint(String),
+    #[error("ataque de repetição detectado: proposta já consumida para chain_id='{chain_id}', proposal_id='{proposal_id}'")]
+    DuplicateProposal {
+        chain_id: String,
+        proposal_id: String,
+    },
+    #[error("ataque de repetição detectado: envelope_hash já consumido ({0})")]
+    DuplicateEnvelopeHash(String),
     #[error(
         "marca d'água temporal não monotônica para publicador {publisher}: created_at ({created_at}) <= watermark ({watermark})"
     )]
@@ -23,62 +27,114 @@ pub enum ReplayError {
     Persistence(String),
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct PersistedReplayState {
-    verified_event_ids: BTreeSet<String>,
-    final_accumulator_hashes: BTreeSet<String>,
-    publisher_watermarks: BTreeMap<String, u64>,
+impl From<ReplayJournalError> for ReplayError {
+    fn from(err: ReplayJournalError) -> Self {
+        match err {
+            ReplayJournalError::DuplicateEventId(id) => Self::DuplicateEventId(id),
+            ReplayJournalError::DuplicateAccumulatorCheckpoint(acc) => {
+                Self::DuplicateAccumulatorCheckpoint(acc)
+            }
+            ReplayJournalError::DuplicateProposal {
+                chain_id,
+                proposal_id,
+            } => Self::DuplicateProposal {
+                chain_id,
+                proposal_id,
+            },
+            ReplayJournalError::DuplicateEnvelopeHash(hash) => Self::DuplicateEnvelopeHash(hash),
+            ReplayJournalError::StaleTimestampWatermark {
+                publisher,
+                created_at,
+                watermark,
+            } => Self::StaleTimestampWatermark {
+                publisher,
+                created_at,
+                watermark,
+            },
+            ReplayJournalError::InvalidInput(field) => {
+                Self::Persistence(format!("campo obrigatório inválido: {field}"))
+            }
+            ReplayJournalError::Persistence(msg) => Self::Persistence(msg),
+        }
+    }
 }
 
-/// Crash-safe persistent replay protection store backed by atomic temp-file + rename.
-///
-/// Tracks verified NIP-01 event IDs, `final_accumulator_hash` checkpoints, and strictly
-/// monotonic `created_at` watermarks per publisher pubkey across gateway restarts.
+/// Armazenamento persistente de proteção contra repetição apoiado pelo diário
+/// transacional SQLite WAL (`arkhe-governance-journal`), seguro contra falhas e
+/// acesso concorrente multi-processo.
 pub struct PersistentReplayStore {
-    path: PathBuf,
-    state: PersistedReplayState,
+    journal: GovernanceReplayJournal,
 }
 
 impl PersistentReplayStore {
-    /// Opens an existing replay store from `path`, or initializes an empty store if absent.
+    /// Abre (ou cria) o diário SQLite WAL em `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ReplayError> {
-        let path = path.as_ref().to_path_buf();
-        if path.exists() {
-            let raw =
-                fs::read_to_string(&path).map_err(|e| ReplayError::Persistence(e.to_string()))?;
-            let state: PersistedReplayState =
-                serde_json::from_str(&raw).map_err(|e| ReplayError::Persistence(e.to_string()))?;
-            Ok(Self { path, state })
-        } else {
-            Ok(Self {
-                path,
-                state: PersistedReplayState::default(),
-            })
-        }
+        let journal = GovernanceReplayJournal::open(path)?;
+        Ok(Self { journal })
+    }
+
+    /// Cria um armazenamento SQLite em memória (útil para testes efêmeros).
+    pub fn in_memory() -> Result<Self, ReplayError> {
+        let journal = GovernanceReplayJournal::in_memory()?;
+        Ok(Self { journal })
+    }
+
+    /// Verifica a prontidão operacional do banco SQLite WAL.
+    pub fn health_check(&self) -> Result<(), ReplayError> {
+        self.journal.health_check()?;
+        Ok(())
     }
 
     pub fn verified_event_count(&self) -> usize {
-        self.state.verified_event_ids.len()
+        self.journal.verified_event_count().unwrap_or(0)
     }
 
     pub fn has_event_id(&self, event_id: &str) -> bool {
-        self.state.verified_event_ids.contains(event_id)
+        self.journal.has_event_id(event_id).unwrap_or(false)
     }
 
     pub fn has_accumulator_hash(&self, final_accumulator_hash: &str) -> bool {
-        self.state
-            .final_accumulator_hashes
-            .contains(final_accumulator_hash)
+        self.journal
+            .has_accumulator_hash(final_accumulator_hash)
+            .unwrap_or(false)
     }
 
     pub fn publisher_watermark(&self, publisher_pubkey: &str) -> Option<u64> {
-        self.state
-            .publisher_watermarks
-            .get(publisher_pubkey)
-            .copied()
+        self.journal
+            .publisher_watermark(publisher_pubkey)
+            .ok()
+            .flatten()
     }
 
-    /// Atomically verifies replay invariants and persists the newly accepted checkpoint.
+    /// Verifica e persiste atomicamente os invariantes de repetição de um evento RSI
+    /// do gateway (`event_id`, `final_accumulator_hash`, `(chain_id, proposal_id)`,
+    /// `envelope_hash` opcional e monotonicidade estrita de `created_at`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_and_record_gateway_event(
+        &mut self,
+        event_id: &str,
+        final_accumulator_hash: &str,
+        publisher_pubkey: &str,
+        created_at: u64,
+        chain_id: &str,
+        proposal_id: &str,
+        envelope_hash: Option<&str>,
+        recorded_at: u64,
+    ) -> Result<(), ReplayError> {
+        self.journal.record_gateway_rsi_event(
+            event_id,
+            final_accumulator_hash,
+            publisher_pubkey,
+            created_at,
+            chain_id,
+            proposal_id,
+            envelope_hash,
+            recorded_at,
+        )?;
+        Ok(())
+    }
+
+    /// Alias compatível para registros sem envelope explícito.
     pub fn check_and_record(
         &mut self,
         event_id: &str,
@@ -86,57 +142,37 @@ impl PersistentReplayStore {
         publisher_pubkey: &str,
         created_at: u64,
     ) -> Result<(), ReplayError> {
-        if self.state.verified_event_ids.contains(event_id) {
-            return Err(ReplayError::DuplicateEventId(event_id.to_string()));
-        }
-        if self
-            .state
-            .final_accumulator_hashes
-            .contains(final_accumulator_hash)
-        {
-            return Err(ReplayError::DuplicateAccumulatorCheckpoint(
-                final_accumulator_hash.to_string(),
-            ));
-        }
-        if let Some(&watermark) = self.state.publisher_watermarks.get(publisher_pubkey) {
-            if created_at <= watermark {
-                return Err(ReplayError::StaleTimestampWatermark {
-                    publisher: publisher_pubkey.to_string(),
-                    created_at,
-                    watermark,
-                });
-            }
-        }
-
-        // Prepare next state and persist atomically before committing in memory.
-        let mut next = self.state.clone();
-        next.verified_event_ids.insert(event_id.to_string());
-        next.final_accumulator_hashes
-            .insert(final_accumulator_hash.to_string());
-        next.publisher_watermarks
-            .insert(publisher_pubkey.to_string(), created_at);
-
-        self.persist_atomic(&next)?;
-        self.state = next;
-        Ok(())
+        self.check_and_record_gateway_event(
+            event_id,
+            final_accumulator_hash,
+            publisher_pubkey,
+            created_at,
+            "l4-governance-gateway",
+            event_id,
+            None,
+            created_at,
+        )
     }
 
-    fn persist_atomic(&self, state: &PersistedReplayState) -> Result<(), ReplayError> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| ReplayError::Persistence(e.to_string()))?;
-            }
-        }
-        let encoded = serde_json::to_vec_pretty(state)
-            .map_err(|e| ReplayError::Persistence(e.to_string()))?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        let mut file =
-            File::create(&tmp_path).map_err(|e| ReplayError::Persistence(e.to_string()))?;
-        file.write_all(&encoded)
-            .map_err(|e| ReplayError::Persistence(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| ReplayError::Persistence(e.to_string()))?;
-        fs::rename(&tmp_path, &self.path).map_err(|e| ReplayError::Persistence(e.to_string()))?;
+    /// Registra atomicamente `(chain_id, proposal_id, envelope_hash)` no diário
+    /// compartilhado de permissões de execução.
+    pub fn record_execution_permit(
+        &mut self,
+        chain_id: &str,
+        proposal_id: &str,
+        envelope_hash: &str,
+        epoch: u64,
+        recorded_at: u64,
+        issuer: &str,
+    ) -> Result<(), ReplayError> {
+        self.journal.record_execution_permit(
+            chain_id,
+            proposal_id,
+            envelope_hash,
+            epoch,
+            recorded_at,
+            issuer,
+        )?;
         Ok(())
     }
 }

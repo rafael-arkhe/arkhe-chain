@@ -7,7 +7,7 @@
   --color-primary: var(--arkhe-primary);
   --color-accent: var(--arkhe-focus-ring);
   --color-background: var(--arkhe-bg);
-  --color-surface: var(--arkhe-surface-lowest);
+  --color-surface: var(--arkhe-surface);
   --color-text-primary: var(--arkhe-on-surface);
   --color-text-secondary: var(--arkhe-on-surface-variant);
   --color-border: var(--arkhe-border);
