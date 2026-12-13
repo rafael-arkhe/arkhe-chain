@@ -38,21 +38,29 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   assert.doesNotMatch(layout, /cockpit\.css/);
 
   const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
-  for (const route of ['/desenvolvimento', '/bancada', '/avaliacoes']) {
+  for (const route of ['/desenvolvimento', '/avaliacoes']) {
     assert.ok(shell.includes(`'${route}'`), `Shell navigation missing ${route}`);
   }
   assert.match(shell, /AppLauncher/);
   assert.match(shell, /Escape/);
+  assert.equal(shell.includes("'/bancada'"), false, 'Bancada stub must not be in Core nav');
+  assert.equal(shell.includes('Bancada Arkhe'), false, 'Bancada Arkhe label must not be in Core nav');
   assert.equal(shell.includes("'/cockpit'"), false, 'Cockpit showcase must not be in Core nav');
   assert.equal(shell.includes("'/enterprise'"), false, 'Enterprise moved to standalone app');
   assert.equal(shell.includes("'/govtech'"), false, 'GovTech moved to standalone app');
   assert.equal(shell.includes('gov-account-bar'), false, 'Legacy GovTech bypass must be removed');
 
+  assert.equal(existsSync(join(root, 'app/bancada')), false, '/bancada route must be removed from Core');
+  assert.equal(existsSync(join(root, 'components/bench-modal.tsx')), false, 'bench-modal.tsx must be removed');
+  assert.equal(existsSync(join(root, 'components/bench-result.tsx')), false, 'bench-result.tsx must be removed');
+  assert.equal(existsSync(join(root, 'lib/bench.mjs')), false, 'lib/bench.mjs must be removed');
   assert.equal(existsSync(join(root, 'app/cockpit')), false, '/cockpit route must be removed from Core');
   assert.equal(existsSync(join(root, 'app/enterprise')), false, '/enterprise route must be removed from Core');
   assert.equal(existsSync(join(root, 'app/govtech')), false, '/govtech route must be removed from Core');
 
   const nextConfig = readFileSync(join(root, 'next.config.mjs'), 'utf8');
+  assert.match(nextConfig, /source:\s*'\/bancada',\s*destination:\s*'\/desenvolvimento',\s*permanent:\s*false/);
+  assert.match(nextConfig, /source:\s*'\/bancada\/:path\*',\s*destination:\s*'\/desenvolvimento',\s*permanent:\s*false/);
   assert.match(nextConfig, /source:\s*'\/enterprise'/);
   assert.match(nextConfig, /source:\s*'\/govtech'/);
 
@@ -70,9 +78,6 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
   assert.ok(pixPage.includes('PublicMain'), '/verificar/pix must wrap content in PublicMain');
   assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must remain a section to avoid nested <main> landmarks');
-
-  const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
-  assert.equal(benchResult.includes("'pass'"), false, 'Bancada must not define a pass tone');
 
   const offlineGov = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
   assert.ok(offlineGov.includes("connect-src 'none'"));

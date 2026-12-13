@@ -23,6 +23,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(feature = "dev-auth")]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Código de erro retornado pela ABI C quando operações de injeção de falha
+/// simulada (`inject_cable_break` / `repair_cable`) são invocadas em sessão de hardware.
+pub const ERR_UNSUPPORTED_ON_HARDWARE: i32 = -10;
+/// Timeout padrão do watchdog RT (em ms) antes de acionar STO por ausência de comandos Python.
+pub const DEFAULT_WATCHDOG_TIMEOUT_MS: u64 = 100;
 
 /// Requisição JSON de autorização mediada via `arkhe-barrier` com qualificação externa.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,9 +49,9 @@ pub struct BarrierAuthorizationRequest {
 }
 
 /// Resumo serializável de uma preempção executada pela `arkhe-barrier`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreemptionSummary {
-    pub status: &'static str,
+    pub status: String,
     pub requires_reconciliation: bool,
     pub all_drives_safe: bool,
     pub target_id: String,
@@ -322,6 +332,7 @@ pub unsafe extern "C" fn arkhe_ethercat_authorize_json(
 }
 
 /// Autoriza e energiza os 33 drives via `arkhe-barrier` em modo de desenvolvimento.
+/// Disponível apenas quando compilado explicitamente com a feature não-padrão `dev-auth`.
 ///
 /// Disponível exclusivamente quando compilado com a feature não padrão `dev-auth`.
 ///
@@ -596,13 +607,38 @@ mod tests {
         assert!(!snap.hardware_connected);
     }
 
+        AuthorizeRequest {
+            effect_id: "arkhe-python-ethercat-bridge-test".into(),
+            channel: Channel::LocalIpc,
+            binding: Some(binding),
+            qualification: Some(qual),
+            qualification_key: pubkey,
+            observed_engine: engine,
+            observed_binary: binary,
+            now: 5_000,
+        }
+    }
+
+    #[cfg(feature = "simulation")]
     #[test]
     fn bridge_session_executes_33dof_cycle_cable_fault_and_preemption_via_json_auth() {
         let mut session = EtherCatBridgeSession::new();
         let payload = serde_json::to_vec(&build_signed_auth_request()).unwrap();
         session.authorize_and_energize_json(&payload).unwrap();
 
+        // Credencial com chave pública inválida deve ser rejeitada
+        let mut bad_req = make_signed_authorize_request();
+        bad_req.qualification_key = [99u8; 32];
+        assert!(session.authorize_with_credentials(bad_req).is_err());
+
+        // Credencial assinada válida autoriza e energiza os 33 drives
+        session
+            .authorize_with_credentials(make_signed_authorize_request())
+            .unwrap();
         let snap = session.step_cognitive_action("SCALE_UP_RESOURCES").unwrap();
+        assert!(snap.energized);
+        assert!(snap.barrier_permitted);
+        assert_eq!(snap.transport_mode, TransportMode::Simulation);
         assert_eq!(snap.upper_dof_count, 18);
         assert_eq!(snap.lower_dof_count, 15);
         assert_eq!(snap.joints.len(), 33);
@@ -676,5 +712,74 @@ mod tests {
         let snap = session.snapshot();
         assert!(snap.energized);
         assert!(snap.barrier_permitted);
+    }
+
+    #[cfg(feature = "simulation")]
+    #[test]
+    fn c_abi_authorize_json_energizes_session_without_dev_key() {
+        let ptr = arkhe_ethercat_session_new();
+        assert!(!ptr.is_null());
+
+        let payload = serde_json::to_vec(&make_signed_authorize_request()).unwrap();
+        let rc = unsafe { arkhe_ethercat_authorize_json(ptr, payload.as_ptr(), payload.len()) };
+        assert_eq!(rc, 0);
+
+        let mut buf = vec![0u8; 262_144];
+        let action = b"SCALE_UP_RESOURCES";
+        let written = unsafe {
+            arkhe_ethercat_step_action_json(
+                ptr,
+                action.as_ptr(),
+                action.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(written > 0);
+        let snap: BusTelemetrySnapshot = serde_json::from_slice(&buf[..written as usize]).unwrap();
+        assert!(snap.energized);
+        assert!(snap.barrier_permitted);
+        assert_eq!(snap.transport_mode, TransportMode::Simulation);
+
+        unsafe { arkhe_ethercat_session_free(ptr) };
+    }
+
+    #[cfg(feature = "simulation")]
+    #[test]
+    fn rt_worker_thread_enforces_watchdog_sto_and_clean_shutdown() {
+        let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+        let rt =
+            RtWorkerSession::spawn(master, Duration::from_millis(2), Duration::from_millis(25))
+                .unwrap();
+
+        let mut session = EtherCatBridgeSession {
+            transport: SessionTransport::Hardware(rt),
+        };
+
+        // Injeção/reparo de cabo deve retornar erro explícito em sessão RT/hardware
+        assert_eq!(
+            session.inject_cable_break(10),
+            Err(ERR_UNSUPPORTED_ON_HARDWARE)
+        );
+        assert_eq!(session.repair_cable(10), Err(ERR_UNSUPPORTED_ON_HARDWARE));
+
+        // Autoriza e energiza na thread RT
+        session
+            .authorize_with_credentials(make_signed_authorize_request())
+            .unwrap();
+        let active = session.step_cognitive_action("SCALE_UP_RESOURCES").unwrap();
+        assert!(active.energized);
+
+        // Para de enviar comandos -> watchdog deve comandar STO automaticamente
+        thread::sleep(Duration::from_millis(80));
+        let stopped = session.snapshot();
+        assert!(
+            !stopped.energized,
+            "watchdog RT deve desenergizar os drives via STO após timeout"
+        );
+        assert!(stopped.pending_reconciliations >= 1);
+
+        // Drop encerra a thread RT limpa sem deadlock
+        drop(session);
     }
 }

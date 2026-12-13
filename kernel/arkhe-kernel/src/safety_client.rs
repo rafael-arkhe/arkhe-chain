@@ -1,0 +1,354 @@
+//! Fail-closed Unix IPC client for `arkhe-safety-daemon` (`CG-1`, `CG-5`).
+//!
+//! Extends the `SO_PEERCRED` Unix domain socket channel with:
+//! - Live watchdog and E-stop state queries (`fetch_status`).
+//! - Pre-dispatch deterministic clamp checks (`check_pre_dispatch_clamp`).
+//! - Post-execution Ed25519 + BLAKE3 signed receipt verification (`verify_signed_receipt`).
+
+use crate::{kill_switch_model::EStopState, CapabilityChecker, UnixSocketCapabilityChecker};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Canonical domain separator for BLAKE3 digests of [`SignedSafetyReceipt`].
+pub const SAFETY_RECEIPT_DOMAIN: &[u8] = b"ARKHE:SAFETY:RECEIPT:v1\0";
+
+/// Errors returned by [`SafetyPlaneClient`] operations (always fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SafetyClientError {
+    #[error("safety daemon socket is not configured")]
+    Unconfigured,
+    #[error("safety daemon IPC unsupported on this platform")]
+    UnsupportedPlatform,
+    #[error("safety daemon IPC transport failed: {0}")]
+    Transport(String),
+    #[error("safety daemon IPC timed out")]
+    Timeout,
+    #[error("safety daemon returned invalid IPC payload: {0}")]
+    InvalidResponse(String),
+    #[error("safety receipt verifying key is not configured")]
+    VerifierUnavailable,
+    #[error("safety receipt digest mismatch")]
+    ReceiptDigestMismatch,
+    #[error("safety receipt signature invalid: {0}")]
+    InvalidSignature(String),
+    #[error("safety plane rejected actuation: {0}")]
+    Rejected(String),
+}
+
+/// Live status snapshot returned by `arkhe-safety-daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyPlaneStatus {
+    pub ok: bool,
+    pub code: String,
+    pub safety_state: EStopState,
+    pub watchdog_level: String,
+    #[serde(default)]
+    pub watchdog_stage: Option<String>,
+    #[serde(default)]
+    pub hardware_estop_active: bool,
+    #[serde(default)]
+    pub sto_latched: bool,
+    #[serde(default)]
+    pub quick_stop_latched: bool,
+    #[serde(default)]
+    pub audit_events: usize,
+}
+
+impl SafetyPlaneStatus {
+    /// Returns `true` iff the safety plane is healthy, in `Nominal` state, with no
+    /// hardware E-stop, no STO latch, and a healthy/nominal watchdog.
+    pub fn is_nominal_for_actuation(&self) -> bool {
+        let stage_nominal = match self.watchdog_stage.as_deref() {
+            Some(stage) => stage == "NOMINAL",
+            None => true,
+        };
+        self.ok
+            && self.safety_state == EStopState::Nominal
+            && self.watchdog_level == "HEALTHY"
+            && stage_nominal
+            && !self.hardware_estop_active
+            && !self.sto_latched
+    }
+}
+
+/// Pre-dispatch actuator command submitted to `arkhe-safety-daemon` for deterministic clamping
+/// and cryptographic token verification (`CG-1`, `CG-2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreDispatchActuatorCommand {
+    pub joint_id: String,
+    pub torque_nm: f64,
+    pub velocity_rad_s: f64,
+    pub position_rad: f64,
+    pub payload_nonce: u64,
+    pub auth_token_hex: Option<String>,
+}
+
+/// Ed25519-signed, BLAKE3-bound receipt emitted by `arkhe-safety-daemon` for pre-dispatch
+/// clamp checks and post-execution verification (`CG-1`, `CG-5`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignedSafetyReceipt {
+    pub phase: String,
+    pub monotonic_ns: u64,
+    pub joint_id: String,
+    pub payload_nonce: u64,
+    pub applied_torque_nm: f64,
+    pub released_to_wbc: bool,
+    pub safety_state: EStopState,
+    pub watchdog_stage: String,
+    pub hardware_estop_active: bool,
+    pub receipt_digest_hex: String,
+    pub signature_hex: String,
+    pub verifying_key_hex: String,
+}
+
+impl SignedSafetyReceipt {
+    /// Computes the canonical BLAKE3 digest over all semantic receipt fields.
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(SAFETY_RECEIPT_DOMAIN);
+        hasher.update(self.phase.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&self.monotonic_ns.to_le_bytes());
+        hasher.update(self.joint_id.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&self.payload_nonce.to_le_bytes());
+        hasher.update(&self.applied_torque_nm.to_bits().to_le_bytes());
+        hasher.update(&[u8::from(self.released_to_wbc)]);
+        let state_tag = match self.safety_state {
+            EStopState::Nominal => 0u8,
+            EStopState::ActiveStop => 1u8,
+            EStopState::StablePosture => 2u8,
+            EStopState::DeEnergized => 3u8,
+        };
+        hasher.update(&[state_tag]);
+        hasher.update(self.watchdog_stage.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&[u8::from(self.hardware_estop_active)]);
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Verifies both the BLAKE3 canonical digest and the Ed25519 signature against `expected_vk`.
+    pub fn verify(&self, expected_vk: &VerifyingKey) -> Result<(), SafetyClientError> {
+        let expected_digest = self.canonical_digest();
+        let expected_digest_hex = hex::encode(expected_digest);
+        if self.receipt_digest_hex != expected_digest_hex {
+            return Err(SafetyClientError::ReceiptDigestMismatch);
+        }
+        let expected_vk_hex = hex::encode(expected_vk.as_bytes());
+        if self.verifying_key_hex != expected_vk_hex {
+            return Err(SafetyClientError::InvalidSignature(
+                "verifying_key_mismatch".into(),
+            ));
+        }
+        let sig_bytes = hex::decode(self.signature_hex.trim())
+            .map_err(|_| SafetyClientError::InvalidSignature("invalid_hex".into()))?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| SafetyClientError::InvalidSignature("invalid_length".into()))?;
+        let signature = Signature::from_bytes(&sig_arr);
+        expected_vk
+            .verify(&expected_digest, &signature)
+            .map_err(|e| SafetyClientError::InvalidSignature(e.to_string()))
+    }
+}
+
+/// Result of a pre-dispatch clamp check against `arkhe-safety-daemon`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreDispatchClampResult {
+    pub ok: bool,
+    pub code: String,
+    pub safety_state: EStopState,
+    pub watchdog_level: String,
+    pub watchdog_stage: Option<String>,
+    pub hardware_estop_active: bool,
+    pub released_to_wbc: bool,
+    pub applied_torque_nm: f64,
+    pub pre_token_clamp_applied: bool,
+    pub receipt: Option<SignedSafetyReceipt>,
+}
+
+/// Async client trait for live `arkhe-safety-daemon` supervision (`CG-1`, `CG-5`).
+#[async_trait::async_trait]
+pub trait SafetyPlaneClient: CapabilityChecker + Send + Sync {
+    /// Fetches live watchdog, E-stop, and hardware E-stop status over `SO_PEERCRED` Unix IPC.
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError>;
+
+    /// Submits a pre-dispatch actuator command for deterministic clamping and token checks.
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError>;
+
+    /// Verifies a signed pre-dispatch or post-execution safety receipt fail-closed.
+    fn verify_signed_receipt(&self, receipt: &SignedSafetyReceipt)
+        -> Result<(), SafetyClientError>;
+}
+
+/// Backwards-compatible alias highlighting the unified `SafetyPlaneClient` role.
+pub type UnixSocketSafetyPlaneClient = UnixSocketCapabilityChecker;
+
+#[derive(Serialize)]
+struct IpcStatusRequest {
+    command: &'static str,
+}
+
+#[derive(Serialize)]
+struct IpcActuatorRequest<'a> {
+    command: &'static str,
+    payload: &'a PreDispatchActuatorCommand,
+}
+
+#[derive(Deserialize)]
+struct IpcCommandEvaluationWire {
+    pre_token_clamp_applied: bool,
+    released_to_wbc: bool,
+    applied_torque_nm: f64,
+}
+
+#[derive(Deserialize)]
+struct IpcActuatorResponseWire {
+    ok: bool,
+    code: String,
+    safety_state: EStopState,
+    watchdog_level: String,
+    #[serde(default)]
+    watchdog_stage: Option<String>,
+    #[serde(default)]
+    hardware_estop_active: bool,
+    #[serde(default)]
+    command_evaluation: Option<IpcCommandEvaluationWire>,
+    #[serde(default)]
+    receipt: Option<SignedSafetyReceipt>,
+}
+
+#[async_trait::async_trait]
+impl SafetyPlaneClient for UnixSocketCapabilityChecker {
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        #[cfg(not(unix))]
+        {
+            return Err(SafetyClientError::UnsupportedPlatform);
+        }
+
+        #[cfg(unix)]
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::UnixStream;
+
+            let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
+
+            let mut payload = serde_json::to_vec(&IpcStatusRequest { command: "status" })
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            payload.push(b'\n');
+
+            let fut = async {
+                let mut stream = UnixStream::connect(socket_path)
+                    .await
+                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+                stream
+                    .write_all(&payload)
+                    .await
+                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let read = reader
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+                if read == 0 {
+                    return Err(SafetyClientError::InvalidResponse("empty_response".into()));
+                }
+                serde_json::from_str::<SafetyPlaneStatus>(line.trim())
+                    .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
+            };
+
+            tokio::time::timeout(self.timeout(), fut)
+                .await
+                .map_err(|_| SafetyClientError::Timeout)?
+        }
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        #[cfg(not(unix))]
+        {
+            let _ = cmd;
+            return Err(SafetyClientError::UnsupportedPlatform);
+        }
+
+        #[cfg(unix)]
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::UnixStream;
+
+            let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
+
+            let mut payload = serde_json::to_vec(&IpcActuatorRequest {
+                command: "actuator_command",
+                payload: cmd,
+            })
+            .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            payload.push(b'\n');
+
+            let fut = async {
+                let mut stream = UnixStream::connect(socket_path)
+                    .await
+                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+                stream
+                    .write_all(&payload)
+                    .await
+                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let read = reader
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+                if read == 0 {
+                    return Err(SafetyClientError::InvalidResponse("empty_response".into()));
+                }
+                serde_json::from_str::<IpcActuatorResponseWire>(line.trim())
+                    .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
+            };
+
+            let wire = tokio::time::timeout(self.timeout(), fut)
+                .await
+                .map_err(|_| SafetyClientError::Timeout)??;
+
+            let (pre_token_clamp_applied, released_to_wbc, applied_torque_nm) =
+                match wire.command_evaluation {
+                    Some(eval) => (
+                        eval.pre_token_clamp_applied,
+                        eval.released_to_wbc,
+                        eval.applied_torque_nm,
+                    ),
+                    None => (false, false, 0.0),
+                };
+
+            Ok(PreDispatchClampResult {
+                ok: wire.ok,
+                code: wire.code,
+                safety_state: wire.safety_state,
+                watchdog_level: wire.watchdog_level,
+                watchdog_stage: wire.watchdog_stage,
+                hardware_estop_active: wire.hardware_estop_active,
+                released_to_wbc,
+                applied_torque_nm,
+                pre_token_clamp_applied,
+                receipt: wire.receipt,
+            })
+        }
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), SafetyClientError> {
+        let vk = self
+            .verifying_key()
+            .ok_or(SafetyClientError::VerifierUnavailable)?;
+        receipt.verify(vk)
+    }
+}
