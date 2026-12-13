@@ -37,7 +37,7 @@ jobs:
         with:
           dotnet-version: "8.0.x"
       - name: Install wasm-pack
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # v2
         with:
           tool: wasm-pack@0.14.0
       - name: Install WiX 5.0.2

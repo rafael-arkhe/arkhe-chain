@@ -34,6 +34,9 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
         "integration/arkhe-crm-bridge/Cargo.toml",
+        rg.ONPREM_PROFILE_REL,
+        rg.ONPREM_REHEARSAL_SCRIPT_REL,
+        rg.ONPREM_ALERTS_REL,
         rg.STATUS_MD_REL,
         rg.CLOSEOUT_MD_REL,
         rg.MANIFEST_REL,
@@ -103,10 +106,26 @@ class ReleaseGatesTests(unittest.TestCase):
 
         # All external gates remain OPEN while code readiness is READY
         gates = manifest["gates"]
-        for gate_id in ("M1", "M4", "salesforce_crm_bridge"):
+        for gate_id in ("M1", "M4", "salesforce_crm_bridge", "onprem_production_profile"):
             self.assertEqual(gates[gate_id]["code_readiness"]["status"], "READY", msg=gate_id)
             self.assertEqual(gates[gate_id]["external_evidence"]["status"], "OPEN", msg=gate_id)
             self.assertEqual(gates[gate_id]["overall_status"], "OPEN", msg=gate_id)
+
+    def test_drift_checker_rejects_manual_edit_in_generated_status_gate_block(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            status_path = repo / rg.STATUS_MD_REL
+            text = status_path.read_text(encoding="utf-8")
+            tampered = text.replace("| `READY` | `OPEN` | `OPEN` |", "| `READY` | `CLOSED` | `CLOSED` |", 1)
+            status_path.write_text(tampered, encoding="utf-8")
+            _, errors = rg.run_all_checks(repo)
+            self.assertTrue(any("Manual edit or drift detected" in e for e in errors), msg=errors)
+
+            # Syncing regenerates the block cleanly and passes --check
+            manifest = rg.build_release_gate_manifest(repo)
+            status_path.write_text(rg.sync_status_md_text(tampered, manifest), encoding="utf-8")
+            _, post_sync_errors = rg.run_all_checks(repo)
+            self.assertEqual(post_sync_errors, [], msg=post_sync_errors)
 
     def test_drift_checker_fails_when_status_md_contradicts_bill_commercial(self) -> None:
         with tempfile.TemporaryDirectory() as td:

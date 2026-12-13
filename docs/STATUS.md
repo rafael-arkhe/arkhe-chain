@@ -1,5 +1,21 @@
 # Status
 
+<!-- BEGIN GENERATED:release-gates -->
+## Painel de Portões de Release (gerado automaticamente do ledger de evidências)
+
+> Bloco gerado automaticamente por `python scripts/check_release_gates.py --sync` a partir de [`config/release-gates.json`](../config/release-gates.json) e do verificador offline [`scripts/verify_release_evidence.py`](../scripts/verify_release_evidence.py). Edições manuais neste bloco são rejeitadas pelo CI.
+
+| Portão | Prontidão de Código | Evidência Externa | Status Geral | Evidências Verificadas |
+|---|---|---|---|---|
+| **M1 / Gate 0** — Auditoria independente | `READY` | `OPEN` | `OPEN` | `0` relatórios válidos · `0` bundles assinados |
+| **M4 / Gate 1** — Primeiro cliente pagante | `READY` | `OPEN` | `OPEN` | `0/10` entrevistas · `0` integrações de parceiros · `0` clientes pagantes · `0` bundles assinados |
+| **Salesforce CRM Bridge** — Sandbox real | `READY` | `OPEN` | `OPEN` | `org_compilation_verified=false` · `0` bundles assinados |
+| **Perfil On-Prem** — 6 ensaios operacionais | `READY` | `OPEN` | `OPEN` | `0/6` ensaios verificados · `0` bundles assinados |
+
+- **Verificador canônico Gate 0:** [`packaging/core/scripts/verify_gate0_report.py`](../packaging/core/scripts/verify_gate0_report.py) · **Workflow agregador:** [`.github/workflows/release-train-gate.yml`](../.github/workflows/release-train-gate.yml)
+- **Faturamento comercial (`M4`):** `bill_commercial` (`status: "issued"`, `collects_payment: true`) em `packaging/core/crates/arkhe-platform/src/lib.rs` e `BillingLedger::build_invoice` em `packaging/core/crates/arkhe-platform/src/billing.rs` (prontidão de código não substitui pagamento externo).
+<!-- END GENERATED:release-gates -->
+
 ## Automated Cosign, kind admission, and native C2PA CI gates — 2026-12-11
 
 - **Native C2PA COSE_Sign1 + X.509 (`A02`)**: Implemented deterministic, offline RFC 9052 `COSE_Sign1` (`ES256`/`EdDSA`) and RFC 5280 X.509 certificate chain validation under versioned profile `c2pa-cose-sign1-x509-v1` in `arkhe-verify-core` (retaining `arkhe-c2pa-claim-signature-v1` for backward compatibility and `authority: false` always). Exposed across `arkhe-verify-wasm`, `arkhe-verify-cli` (`verify-c2pa-signature`), and `integrations/verify-mcp`. Promoted `C2PA-001` to `READY` in `verification/vectors/c2pa/valid-minimal.json` and `verification/tests/golden_vectors.json`, enforced by `verification/scripts/verify-vectors.py`.
