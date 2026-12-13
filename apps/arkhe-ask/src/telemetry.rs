@@ -35,8 +35,32 @@ fn metrics() -> &'static PrometheusHandle {
             "arkhe_gate_decisions_total",
             "Citation support gate outcomes, independent of HTTP journal success"
         );
+        metrics::describe_gauge!(
+            "arkhe_outbox_pending_rows",
+            "Number of unrelayed rows currently pending in ask_verified_outbox"
+        );
+        metrics::describe_counter!(
+            "arkhe_outbox_worker_retries_total",
+            "Total Kafka outbox worker retry attempts by stage"
+        );
+        metrics::describe_gauge!(
+            "arkhe_kafka_consumer_offset_lag",
+            "Kafka consumer offset lag between partition high watermark and durable cursor"
+        );
         handle
     })
+}
+
+pub fn record_outbox_pending_rows(pending: u64) {
+    metrics::gauge!("arkhe_outbox_pending_rows").set(pending as f64);
+}
+
+pub fn record_outbox_worker_retry(stage: &'static str) {
+    metrics::counter!("arkhe_outbox_worker_retries_total", "stage" => stage).increment(1);
+}
+
+pub fn record_kafka_consumer_offset_lag(lag: u64) {
+    metrics::gauge!("arkhe_kafka_consumer_offset_lag").set(lag as f64);
 }
 pub fn instrument(app: Router) -> Router {
     let handle = metrics().clone();
@@ -193,17 +217,7 @@ pub async fn init() -> Result<Option<SdkTracerProvider>, String> {
     }
 }
 pub async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("SIGTERM handler");
-        tokio::select! {_=tokio::signal::ctrl_c()=>{},_=terminate.recv()=>{}}
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    arkhe_supervisor::shutdown_signal().await;
 }
 
 /// Whitelisted W3C metadata only; it is persisted independently of proof commitments.

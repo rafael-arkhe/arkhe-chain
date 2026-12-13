@@ -23,9 +23,16 @@ async fn broker_daemon_ipc_health_and_check_health_cli() {
     let controller =
         Arc::new(KillSwitchController::open(&db_path, InitialKillSwitchMode::Halted).unwrap());
     let driver = Arc::new(OsPreemptionDriver);
-    let server = serve_unix_socket(&socket_path, vec![current_uid], controller, driver)
-        .await
-        .unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server = serve_unix_socket(
+        &socket_path,
+        vec![current_uid],
+        controller,
+        driver,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
 
     let resp = send_unix_command(&socket_path, &KillSwitchCommand::Health)
         .await

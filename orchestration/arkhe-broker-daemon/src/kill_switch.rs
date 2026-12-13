@@ -181,7 +181,61 @@ pub async fn serve_unix_socket(
     allowed_operator_uids: Vec<u32>,
     controller: Arc<KillSwitchController>,
     driver: Arc<dyn PreemptionDriver>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
+    let listener = bind_unix_socket(socket_path)?;
+    let handle = tokio::spawn(async move {
+        let mut peer_tasks = tokio::task::JoinSet::new();
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            while peer_tasks.try_join_next().is_some() {}
+            tokio::select! {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _addr)) = accepted else {
+                        break;
+                    };
+                    let allowed = allowed_operator_uids.clone();
+                    let ctrl = controller.clone();
+                    let drv = driver.clone();
+                    peer_tasks.spawn(async move {
+                        let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
+                    });
+                }
+            }
+        }
+        drop(listener);
+        while peer_tasks.join_next().await.is_some() {}
+    });
+    Ok(handle)
+}
+
+/// Bind and serve the restricted Unix domain socket under an [`arkhe_supervisor::ShutdownToken`],
+/// stopping accepts on shutdown and draining active peer connections before returning.
+pub async fn serve_unix_socket_with_shutdown(
+    socket_path: &Path,
+    allowed_operator_uids: Vec<u32>,
+    controller: Arc<KillSwitchController>,
+    driver: Arc<dyn PreemptionDriver>,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    serve_unix_socket(
+        socket_path,
+        allowed_operator_uids,
+        controller,
+        driver,
+        shutdown.subscribe(),
+    )
+    .await
+}
+
+fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -204,20 +258,7 @@ pub async fn serve_unix_socket(
             .map_err(|e| format!("failed to restrict kill-switch socket permissions: {e}"))?;
     }
 
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _addr)) = listener.accept().await else {
-                break;
-            };
-            let allowed = allowed_operator_uids.clone();
-            let ctrl = controller.clone();
-            let drv = driver.clone();
-            tokio::spawn(async move {
-                let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
-            });
-        }
-    });
-    Ok(handle)
+    Ok(listener)
 }
 
 async fn handle_peer(

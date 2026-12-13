@@ -142,6 +142,7 @@ async fn main() {
         .await
         .expect("telemetry initialization");
     let listen = std::env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".into());
+
     let (llm, embedder) = select_llm();
     let store = select_store(embedder);
     let auth = match std::env::var("ARKHE_AUTH_MODE")
@@ -170,6 +171,9 @@ async fn main() {
         mode => panic!("unknown ARKHE_AUTH_MODE: {mode}"),
     };
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
+    let mut outbox_worker: Option<tokio::task::JoinHandle<()>> = None;
     let app = if !brokers.trim().is_empty() {
         use arkhe_ask::events::{AskCustodyConfig, KafkaBus, PgProofJournal};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -196,8 +200,11 @@ async fn main() {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        tokio::spawn(async move {
+        outbox_worker = Some(tokio::spawn(async move {
             loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 match KafkaBus::connect(
                     brokers.split(',').map(str::to_string).collect(),
                     topic.clone(),
@@ -205,6 +212,9 @@ async fn main() {
                 .await
                 {
                     Ok(bus) => loop {
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
                         let result = async {
                             worker.relay_once(&bus).await?;
                             worker.consume_once(&bus).await?;
@@ -218,16 +228,30 @@ async fn main() {
                         }
                         worker_ready.store(true, Ordering::Release);
                         touch_heartbeat(heartbeat_file.as_deref());
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        tokio::select! {
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    return;
+                                }
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                        }
                     },
                     Err(err) => {
                         worker_ready.store(false, Ordering::Release);
                         tracing::warn!(service = "arkhe-ask", error = %err, "Kafka connect retry");
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::select! {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
             }
-        });
+        }));
         tracing::info!(
             service = "arkhe-ask",
             proof_journal = "postgres-outbox-kafka",
@@ -261,6 +285,10 @@ async fn main() {
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = outbox_worker {
+        arkhe_ask::events::drain_outbox_worker(handle, worker_config.drain_timeout).await;
+    }
     if let Some(provider) = telemetry {
         tokio::task::spawn_blocking(move || provider.shutdown())
             .await
