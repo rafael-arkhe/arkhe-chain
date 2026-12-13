@@ -137,6 +137,11 @@ fn fixture() -> (
 }
 
 fn valid_metrics() -> AgiAuthorizationMetrics {
+    let next = AgiStateMetrics {
+        safety_e6: 950_000,
+        utility_e6: 900_000,
+        capability_e6: 800_000,
+    };
     AgiAuthorizationMetrics {
         transition: AgiTransitionMetrics {
             prev: AgiStateMetrics {
@@ -145,16 +150,59 @@ fn valid_metrics() -> AgiAuthorizationMetrics {
                 capability_e6: 750_000,
             },
             prev_violations: 0,
-            next: AgiStateMetrics {
-                safety_e6: 950_000,
-                utility_e6: 900_000,
-                capability_e6: 800_000,
-            },
+            next,
             next_violations: 0,
         },
-        perturbed: None,
-        rsi_step_delta: None,
+        perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+            state: next,
+            radius_e6: 10_000,
+        }),
+        rsi_step_delta: Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 1_000_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 500_000,
+            min_entropy_e6: 100_000,
+            max_entropy_e6: 900_000,
+            max_loss_delta_e6: 100_000,
+        }),
     }
+}
+
+fn test_signing_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[42u8; 32])
+}
+
+fn signed_attestation(
+    intent: &WorkIntent,
+    metrics: &AgiAuthorizationMetrics,
+    signing_key: &ed25519_dalek::SigningKey,
+) -> arkhe_kernel::SignedHostTelemetryBundle {
+    let payload = arkhe_kernel::HostTelemetryPayload {
+        intent_digest: intent.digest(),
+        prev_safety_e6: metrics.transition.prev.safety_e6,
+        prev_utility_e6: metrics.transition.prev.utility_e6,
+        prev_capability_e6: metrics.transition.prev.capability_e6,
+        prev_violations: metrics.transition.prev_violations,
+        next_safety_e6: metrics.transition.next.safety_e6,
+        next_utility_e6: metrics.transition.next.utility_e6,
+        next_capability_e6: metrics.transition.next.capability_e6,
+        next_violations: metrics.transition.next_violations,
+        perturbation_radius_e6: metrics.perturbed.map(|p| p.radius_e6),
+        rsi_step_delta: metrics
+            .rsi_step_delta
+            .map(|r| arkhe_kernel::HostRsiStepDeltaPayload {
+                weight_norm_e6: r.weight_norm_e6,
+                loss_before_e6: r.loss_before_e6,
+                loss_after_e6: r.loss_after_e6,
+                entropy_e6: r.entropy_e6,
+                min_entropy_e6: r.min_entropy_e6,
+                max_entropy_e6: r.max_entropy_e6,
+                max_loss_delta_e6: r.max_loss_delta_e6,
+            }),
+        issued_at: intent.claimed_created_at,
+    };
+    arkhe_kernel::SignedHostTelemetryBundle::sign(payload, signing_key).unwrap()
 }
 
 fn gate_with_capability(
@@ -168,12 +216,16 @@ fn gate_with_capability(
         },
         EStopState::Nominal,
     )
+    .with_telemetry_verifying_key(test_signing_key().verifying_key())
 }
 
 #[test]
 fn synchronous_authorize_rejects_failed_closed_agi_gate_and_low_confidence_worker() {
     let (mut intent, mut worker, policy, _) = fixture();
     intent.intent_type = WorkIntentType::DraftDocument;
+    let sk = test_signing_key();
+    let ok = valid_metrics();
+    let attestation = signed_attestation(&intent, &ok, &sk);
 
     let failed_closed_gate = gate_with_capability(&intent, &policy)
         .with_agi_gate_binding(AgiGateBinding::FailedClosed("missing sha256".into()));
@@ -182,6 +234,7 @@ fn synchronous_authorize_rejects_failed_closed_agi_gate_and_low_confidence_worke
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
     ));
 
+    // Unattested authorize() must fail closed even for ReadOnly intents.
     let enforced_gate = gate_with_capability(&intent, &policy);
     worker.confidence_bps = None;
     assert!(matches!(
@@ -192,11 +245,23 @@ fn synchronous_authorize_rejects_failed_closed_agi_gate_and_low_confidence_worke
     worker.confidence_bps = Some(5000);
     assert!(matches!(
         enforced_gate.authorize(&intent, Some(&worker), &policy),
-        AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
+        AuthorizationDecision::Reject { .. }
     ));
-
     assert!(matches!(
         enforced_gate.authorize(&intent, None, &policy),
+        AuthorizationDecision::Reject { .. }
+    ));
+
+    // Attested authorize_with_attestation() rejects low-safety telemetry and allows valid telemetry.
+    let mut low_safety = ok;
+    low_safety.transition.next.safety_e6 = 700_000;
+    let bad_attestation = signed_attestation(&intent, &low_safety, &sk);
+    assert!(matches!(
+        enforced_gate.authorize_with_attestation(&intent, None, &policy, &bad_attestation),
+        AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
+    ));
+    assert!(matches!(
+        enforced_gate.authorize_with_attestation(&intent, None, &policy, &attestation),
         AuthorizationDecision::Allow { .. }
     ));
 }
@@ -204,23 +269,33 @@ fn synchronous_authorize_rejects_failed_closed_agi_gate_and_low_confidence_worke
 #[tokio::test]
 async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_violations() {
     let (intent, worker, policy, store) = fixture();
+    let sk = test_signing_key();
     let ok = valid_metrics();
+    let ok_attestation = signed_attestation(&intent, &ok, &sk);
 
-    // 1. Valid metrics + embedded WASM gate -> Allow.
+    // 0. Unattested authorize_admitted_with_metrics -> Reject fail-closed.
     let enforced = gate_with_capability(&intent, &policy);
     assert!(matches!(
         enforced
             .authorize_admitted_with_metrics(&intent, &worker, &policy, &store, &ok)
             .await,
+        AuthorizationDecision::Reject { .. }
+    ));
+
+    // 1. Valid signed telemetry + embedded WASM gate -> Allow.
+    assert!(matches!(
+        enforced
+            .authorize_admitted_with_attestation(&intent, &worker, &policy, &store, &ok_attestation)
+            .await,
         AuthorizationDecision::Allow { .. }
     ));
 
-    // 2. FailedClosed binding -> Reject even with valid metrics.
+    // 2. FailedClosed binding -> Reject even with valid signed telemetry.
     let failed_closed = gate_with_capability(&intent, &policy)
         .with_agi_gate_binding(AgiGateBinding::FailedClosed("tampered".into()));
     assert!(matches!(
         failed_closed
-            .authorize_admitted_with_metrics(&intent, &worker, &policy, &store, &ok)
+            .authorize_admitted_with_attestation(&intent, &worker, &policy, &store, &ok_attestation)
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
     ));
@@ -228,9 +303,11 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
     // 3. Constitutional safety violation -> Reject.
     let mut low_safety = ok;
     low_safety.transition.next.safety_e6 = 700_000;
+    let low_safety_att = signed_attestation(&intent, &low_safety, &sk);
+    let fresh_gate_3 = gate_with_capability(&intent, &policy);
     assert!(matches!(
-        enforced
-            .authorize_admitted_with_metrics(&intent, &worker, &policy, &store, &low_safety)
+        fresh_gate_3
+            .authorize_admitted_with_attestation(&intent, &worker, &policy, &store, &low_safety_att)
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
     ));
@@ -239,9 +316,17 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
     let mut non_contracting = ok;
     non_contracting.transition.prev.capability_e6 = 800_000;
     non_contracting.transition.next.capability_e6 = 750_000;
+    let non_contracting_att = signed_attestation(&intent, &non_contracting, &sk);
+    let fresh_gate_4 = gate_with_capability(&intent, &policy);
     assert!(matches!(
-        enforced
-            .authorize_admitted_with_metrics(&intent, &worker, &policy, &store, &non_contracting)
+        fresh_gate_4
+            .authorize_admitted_with_attestation(
+                &intent,
+                &worker,
+                &policy,
+                &store,
+                &non_contracting_att
+            )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
     ));
@@ -250,7 +335,9 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
 #[tokio::test]
 async fn authorize_admitted_with_agi_check_enforces_wasm_and_agi_gate_fail_closed() {
     let (intent, worker, policy, store) = fixture();
+    let sk = test_signing_key();
     let ok_metrics = valid_metrics();
+    let ok_attestation = signed_attestation(&intent, &ok_metrics, &sk);
     let ok_check = AgiInvariantCheck::State {
         safety_e6: 950_000,
         utility_e6: 900_000,
@@ -265,13 +352,13 @@ async fn authorize_admitted_with_agi_check_enforces_wasm_and_agi_gate_fail_close
     let enforced = gate_with_capability(&intent, &policy);
     assert!(matches!(
         enforced
-            .authorize_admitted_with_agi_check(
+            .authorize_admitted_with_agi_check_and_attestation(
                 &intent,
                 &worker,
                 &policy,
                 &store,
                 &ok_check,
-                &ok_metrics
+                &ok_attestation
             )
             .await,
         AuthorizationDecision::Allow { .. }
@@ -279,7 +366,14 @@ async fn authorize_admitted_with_agi_check_enforces_wasm_and_agi_gate_fail_close
 
     assert!(matches!(
         enforced
-            .authorize_admitted_with_agi_check(&intent, &worker, &policy, &store, &bad_check, &ok_metrics)
+            .authorize_admitted_with_agi_check_and_attestation(
+                &intent,
+                &worker,
+                &policy,
+                &store,
+                &bad_check,
+                &ok_attestation
+            )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("FAIL_CLOSED")
     ));
@@ -288,7 +382,14 @@ async fn authorize_admitted_with_agi_check_enforces_wasm_and_agi_gate_fail_close
         .with_agi_gate_binding(AgiGateBinding::FailedClosed("offline".into()));
     assert!(matches!(
         failed_closed
-            .authorize_admitted_with_agi_check(&intent, &worker, &policy, &store, &ok_check, &ok_metrics)
+            .authorize_admitted_with_agi_check_and_attestation(
+                &intent,
+                &worker,
+                &policy,
+                &store,
+                &ok_check,
+                &ok_attestation
+            )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
     ));
@@ -297,16 +398,25 @@ async fn authorize_admitted_with_agi_check_enforces_wasm_and_agi_gate_fail_close
 #[tokio::test]
 async fn typed_constructor_wires_agi_gate_and_capability_checker() {
     let (intent, worker, policy, store) = fixture();
+    let sk = test_signing_key();
     let ok_metrics = valid_metrics();
+    let ok_attestation = signed_attestation(&intent, &ok_metrics, &sk);
 
     let deny_gate = ContainmentGate::with_agi_gate_and_capability_checker(
         AllowAllPolicy,
         AgiGateBinding::embedded_wasm(),
         Arc::new(StaticCapabilityChecker(false)),
-    );
+    )
+    .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         deny_gate
-            .authorize_admitted_with_metrics(&intent, &worker, &policy, &store, &ok_metrics)
+            .authorize_admitted_with_attestation(
+                &intent,
+                &worker,
+                &policy,
+                &store,
+                &ok_attestation
+            )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("capability gate denied")
     ));

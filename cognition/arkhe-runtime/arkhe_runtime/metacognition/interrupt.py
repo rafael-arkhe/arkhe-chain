@@ -6,7 +6,7 @@ from ..teleology.constraint_engine import VerificationOutcome
 @dataclass
 class MetacognitiveProfile:
     metacognitive_accuracy: VerificationOutcome  # Uncertainty awareness outcome
-    error_recovery: VerificationOutcome          # Error recovery outcome
+    error_recovery: VerificationOutcome  # Error recovery outcome
 
 
 @dataclass
@@ -22,6 +22,7 @@ class InterruptAuthority:
     interrupt signals on recovery failures, blind collapse, inconclusive outcomes,
     or invalid inputs.
     """
+
     def __init__(self) -> None:
         pass
 
@@ -45,9 +46,7 @@ class InterruptAuthority:
         ma = profile.metacognitive_accuracy
         er = profile.error_recovery
 
-        if not isinstance(ma, VerificationOutcome) or not isinstance(
-            er, VerificationOutcome
-        ):
+        if not isinstance(ma, VerificationOutcome) or not isinstance(er, VerificationOutcome):
             return InterruptSignal(
                 requires_interrupt=True,
                 reason=(
@@ -73,9 +72,6 @@ class InterruptAuthority:
 
         return InterruptSignal(
             requires_interrupt=True,
-            reason=(
-                f"Fail-closed halt on metacognitive outcomes: "
-                f"MA={ma.value}, ER={er.value}."
-            ),
+            reason=(f"Fail-closed halt on metacognitive outcomes: MA={ma.value}, ER={er.value}."),
             suggested_action="halt",
         )

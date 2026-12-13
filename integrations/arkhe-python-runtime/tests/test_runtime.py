@@ -2,15 +2,20 @@ import asyncio
 import importlib.util
 import json
 from pathlib import Path
+
 import pytest
-from fastapi.testclient import TestClient
-from arkhe_verify import MmrVerifier, VerificationError, LocalDevGate, AuthorizationRejected
 from arkhe_agent_guard import guarded_tool
+from arkhe_verify import AuthorizationRejected, LocalDevGate, MmrVerifier, VerificationError
+from fastapi.testclient import TestClient
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 WASM = ROOT / "target/wasm32-unknown-unknown/release/arkhe_python_bridge.wasm"
-GATE = ROOT / "target/debug" / ("arkhe-python-gate.exe" if __import__("os").name == "nt" else "arkhe-python-gate")
+GATE = (
+    ROOT
+    / "target/debug"
+    / ("arkhe-python-gate.exe" if __import__("os").name == "nt" else "arkhe-python-gate")
+)
 
 
 @pytest.fixture
@@ -49,6 +54,7 @@ def test_real_gate_and_guard():
         assert await allowed(value=4) == 8
         with pytest.raises(AuthorizationRejected):
             await denied(value=9)
+
     asyncio.run(run())
     assert calls == [4]
 
@@ -65,6 +71,7 @@ def test_snapshot_and_fail_closed():
     @guarded_tool(MutatingGate(), intent_type="Simulate")
     async def snapshot(data):
         return data
+
     assert asyncio.run(snapshot(data=original)) == {"values": [1]}
 
     class RejectingGate:
@@ -74,12 +81,20 @@ def test_snapshot_and_fail_closed():
     @guarded_tool(RejectingGate(), intent_type="Simulate")
     async def never():
         pytest.fail("rejected tool ran")
+
     with pytest.raises(AuthorizationRejected):
         asyncio.run(never())
 
 
-@pytest.mark.parametrize("response,code", [(b"not-json", 0), (b'{}', 0),
-    (b'{"decision":"Allow","authorization_ref":"bad"}', 0), (b"", 1)])
+@pytest.mark.parametrize(
+    "response,code",
+    [
+        (b"not-json", 0),
+        (b"{}", 0),
+        (b'{"decision":"Allow","authorization_ref":"bad"}', 0),
+        (b"", 1),
+    ],
+)
 def test_gate_adapter_failure_blocks_tool(monkeypatch, response, code):
     class Process:
         returncode = code
@@ -135,7 +150,9 @@ def test_fastapi_flow(monkeypatch, proof):
     monkeypatch.setenv("ARKHE_GATE_BIN", str(GATE))
     monkeypatch.setenv("ARKHE_VERIFY_WASM", str(WASM))
     monkeypatch.setenv("ARKHE_TRUSTED_ROOT", bytes(proof["root"]).hex())
-    spec = importlib.util.spec_from_file_location("fastapi_agent", HERE.parent / "examples/fastapi_agent.py")
+    spec = importlib.util.spec_from_file_location(
+        "fastapi_agent", HERE.parent / "examples/fastapi_agent.py"
+    )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     with TestClient(module.create_app()) as client:

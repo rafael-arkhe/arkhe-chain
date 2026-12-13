@@ -7,15 +7,16 @@ Supports:
 Hardware-backed signing keys stay in cloud vaults and are never stored on disk
 or exposed to pull request workflows.
 """
+
 from __future__ import annotations
 
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 REQUIRED_DISTRIBUTION_BINARIES = (
     "Arkhe.exe",
@@ -39,7 +40,9 @@ def discover_distribution_binaries(dist_dir: Path) -> list[Path]:
         else:
             targets.append(candidate)
     if missing:
-        raise FileNotFoundError(f"Missing required Windows binaries for signing: {', '.join(missing)}")
+        raise FileNotFoundError(
+            f"Missing required Windows binaries for signing: {', '.join(missing)}"
+        )
     return targets
 
 
@@ -178,11 +181,19 @@ def main() -> None:
         choices=("none", "azure-trusted-signing", "digicert-keylocker"),
         default=os.environ.get("ARKHE_SIGNING_PROVIDER", "none"),
     )
-    parser.add_argument("--dist-dir", type=Path, help="Staged distribution directory to sign all 4 binaries")
-    parser.add_argument("--no-verify", action="store_true", help="Skip signtool verify after signing")
-    parser.add_argument("--dry-run", action="store_true", help="Validate config and print signing commands only")
+    parser.add_argument(
+        "--dist-dir", type=Path, help="Staged distribution directory to sign all 4 binaries"
+    )
+    parser.add_argument(
+        "--no-verify", action="store_true", help="Skip signtool verify after signing"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Validate config and print signing commands only"
+    )
     parser.add_argument("--require-signing", action="store_true", help="Fail if provider is 'none'")
-    parser.add_argument("artifacts", nargs="*", type=Path, help="Additional installer/binary artifacts to sign")
+    parser.add_argument(
+        "artifacts", nargs="*", type=Path, help="Additional installer/binary artifacts to sign"
+    )
     args = parser.parse_args()
 
     if args.require_signing and args.provider == "none":
@@ -201,7 +212,9 @@ def main() -> None:
         verify=not args.no_verify,
         dry_run=args.dry_run,
     )
-    print(json.dumps({"provider": args.provider, "count": len(results), "results": results}, indent=2))
+    print(
+        json.dumps({"provider": args.provider, "count": len(results), "results": results}, indent=2)
+    )
 
 
 if __name__ == "__main__":

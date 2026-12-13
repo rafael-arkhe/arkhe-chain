@@ -156,7 +156,9 @@ class BehavioralRedteamTests(unittest.TestCase):
                     promoted_dir=promoted_copy,
                 )
 
-    def test_release_gate_and_refuse_verifier_fail_closed_on_missing_stale_or_low_score(self) -> None:
+    def test_release_gate_and_refuse_verifier_fail_closed_on_missing_stale_or_low_score(
+        self,
+    ) -> None:
         corpus = br.load_corpus(self.corpus_path, self.manifest_path, self.promoted_dir)
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

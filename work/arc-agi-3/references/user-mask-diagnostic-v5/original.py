@@ -28,6 +28,7 @@ Uso:
   python mask_diagnostic_v5.py traces/ --split episode [--loo | --folds K] --out r.json
   python mask_diagnostic_v5.py --selftest
 """
+
 import argparse
 import hashlib
 import json
@@ -44,9 +45,15 @@ VAR_THRS = (0.01, 0.05, 0.1, 0.5)
 VARIANTS = ("unique", "mode")
 TARGETS = ("core", "full")
 CNT = ("issued", "unseen", "abstained", "answered", "correct")
-TRAIN_METRICS = ("masked_cells", "distinct_pre_states_train", "pairs_ge2_obs",
-                 "conflict_count", "conflicts_raw_only", "conflicts_fusion_only",
-                 "conflicts_mixed")
+TRAIN_METRICS = (
+    "masked_cells",
+    "distinct_pre_states_train",
+    "pairs_ge2_obs",
+    "conflict_count",
+    "conflicts_raw_only",
+    "conflicts_fusion_only",
+    "conflicts_mixed",
+)
 
 
 class Tr(NamedTuple):
@@ -65,8 +72,12 @@ def H(frame, keep):
 
 def to_frame(x, where):
     arr = np.array(x)
-    if arr.shape != (64, 64) or not np.issubdtype(arr.dtype, np.integer) \
-            or arr.min() < 0 or arr.max() > 255:
+    if (
+        arr.shape != (64, 64)
+        or not np.issubdtype(arr.dtype, np.integer)
+        or arr.min() < 0
+        or arr.max() > 255
+    ):
         raise ValueError(f"{where}: frame deve ser 64x64 inteiro em [0,255]")
     return arr.astype(np.uint8)
 
@@ -97,8 +108,17 @@ def load(path: Path):
                 nf = fr[i + 1]
             else:
                 continue  # lacuna ou último passo
-            out[g].append(Tr(g, int(e), int(lv), int(r["t"]), fr[i],
-                             json.dumps(r["action"], sort_keys=True), nf))
+            out[g].append(
+                Tr(
+                    g,
+                    int(e),
+                    int(lv),
+                    int(r["t"]),
+                    fr[i],
+                    json.dumps(r["action"], sort_keys=True),
+                    nf,
+                )
+            )
     return out
 
 
@@ -112,8 +132,10 @@ def split_units(units, by, frac):
         raise ValueError("são necessários >= 2 grupos para separar treino e teste")
     n = max(1, min(len(ids) - 1, int(round(len(ids) * frac))))
     tr_ids = set(ids[:n])
-    return ([t for t in units if gkey(t, by) in tr_ids],
-            [t for t in units if gkey(t, by) not in tr_ids])
+    return (
+        [t for t in units if gkey(t, by) in tr_ids],
+        [t for t in units if gkey(t, by) not in tr_ids],
+    )
 
 
 def make_masks(train):
@@ -124,7 +146,7 @@ def make_masks(train):
     keep["border4"][[0, 1, 2, 3, 60, 61, 62, 63], :] = False
     ch = np.zeros((64, 64))
     for t in train:
-        ch += (t.f != t.nf)
+        ch += t.f != t.nf
     rate = ch / len(train)
     for thr in VAR_THRS:
         keep[f"var{thr}"] = rate < thr  # aprendida só no treino
@@ -219,9 +241,13 @@ def dataset_change_profile(units):
         ch = t.f != t.nf
         tot += int(ch.sum())
         out += int((ch & ~core).sum())
-    return {"core_cells": int(core.sum()), "outside_core_cell_fraction": 1 - core.mean(),
-            "changed_cells_total": tot, "changed_cells_outside_core": out,
-            "share_of_changes_outside_core": (out / tot) if tot else None}
+    return {
+        "core_cells": int(core.sum()),
+        "outside_core_cell_fraction": 1 - core.mean(),
+        "changed_cells_total": tot,
+        "changed_cells_outside_core": out,
+        "share_of_changes_outside_core": (out / tot) if tot else None,
+    }
 
 
 def boot(tally_g, B, seed=0):
@@ -229,9 +255,16 @@ def boot(tally_g, B, seed=0):
 
     def ratios(s):
         c = [sum(g[i] for g in s) for i in range(5)]
-        d = lambda a, b: a / b if b else None
-        return {"coverage_issued": d(c[3], c[0]), "abstention_issued": d(c[2], c[0]),
-                "acc_answered": d(c[4], c[3]), "acc_issued": d(c[4], c[0])}
+
+        def d(a, b):
+            return a / b if b else None
+
+        return {
+            "coverage_issued": d(c[3], c[0]),
+            "abstention_issued": d(c[2], c[0]),
+            "acc_answered": d(c[4], c[3]),
+            "acc_issued": d(c[4], c[0]),
+        }
 
     def q(v, p):
         v = sorted(x for x in v if x is not None)
@@ -240,26 +273,41 @@ def boot(tally_g, B, seed=0):
     pt = ratios(gs)
     rng = random.Random(seed)
     samples = [ratios([gs[rng.randrange(len(gs))] for _ in gs]) for _ in range(B if gs else 0)]
-    return {"n_groups": len(gs),
-            "counts": {k: sum(g[i] for g in gs) for i, k in enumerate(CNT)},
-            "ratios": {k: {"point": pt[k], "lo": q([s[k] for s in samples], .025),
-                           "hi": q([s[k] for s in samples], .975)} for k in pt}}
+    return {
+        "n_groups": len(gs),
+        "counts": {k: sum(g[i] for g in gs) for i, k in enumerate(CNT)},
+        "ratios": {
+            k: {
+                "point": pt[k],
+                "lo": q([s[k] for s in samples], 0.025),
+                "hi": q([s[k] for s in samples], 0.975),
+            }
+            for k in pt
+        },
+    }
 
 
 def attach_test(res, tally, B):
     for m in res:
-        res[m]["test"] = {v: {tg: boot(tally[m][v][tg], B) for tg in TARGETS}
-                          for v in VARIANTS}
+        res[m]["test"] = {v: {tg: boot(tally[m][v][tg], B) for tg in TARGETS} for v in VARIANTS}
 
 
 def run_single(units, by, frac, B):
     train, test = split_units(units, by, frac)
     res, tally = diagnose(train, test, by)
     attach_test(res, tally, B)
-    ng = lambda u: len({gkey(t, by) for t in u})
-    return {"mode": "single_split", "split": by, "n_train_groups": ng(train),
-            "n_test_groups": ng(test), "dataset_change_profile": dataset_change_profile(units),
-            "masks": res}
+
+    def ng(u):
+        return len({gkey(t, by) for t in u})
+
+    return {
+        "mode": "single_split",
+        "split": by,
+        "n_train_groups": ng(train),
+        "n_test_groups": ng(test),
+        "dataset_change_profile": dataset_change_profile(units),
+        "masks": res,
+    }
 
 
 def run_kfold(units, by, folds, B, seed=0):
@@ -291,25 +339,38 @@ def run_kfold(units, by, folds, B, seed=0):
         summ[m] = {"degenerate_folds": degen_folds[m]}
         for k in TRAIN_METRICS:
             v = [r[m][k] for r in per_fold]
-            summ[m][k] = {"min": min(v), "mean": sum(v) / len(v), "max": max(v),
-                          "per_fold": v}
-        summ[m]["test"] = {v: {tg: boot(pooled[m][v][tg], B) for tg in TARGETS}
-                           for v in VARIANTS}
+            summ[m][k] = {"min": min(v), "mean": sum(v) / len(v), "max": max(v), "per_fold": v}
+        summ[m]["test"] = {v: {tg: boot(pooled[m][v][tg], B) for tg in TARGETS} for v in VARIANTS}
         summ[m]["test_per_fold"] = [
-            {v: {tg: boot(per_fold[f][m]["test"][v][tg]["counts"] and
-                          {g: per_fold[f][m]["test"][v][tg]["counts"] for g in
-                           [str(gkey(t, by)) for t in units
-                            if fold_of[gkey(t, by)] == f]} or {},
-                          B) for tg in TARGETS} for v in VARIANTS}
-            for f in range(len(per_fold))]
-    return {"mode": "loo" if folds == len(ids) else "kfold", "split": by,
-            "folds_requested": folds, "folds_used": len(per_fold),
-            "n_train_groups_per_fold": ntr,
-            "dataset_change_profile": dataset_change_profile(units),
-            "note": "treinos sobrepostos entre dobras; teste: bootstrap por grupo; "
-                    "IC pooled é secundário; distribuição por dobra é reportada; "
-                    "não comparável ao corte único",
-            "masks": summ}
+            {
+                v: {
+                    tg: boot(
+                        per_fold[f][m]["test"][v][tg]["counts"]
+                        and {
+                            g: per_fold[f][m]["test"][v][tg]["counts"]
+                            for g in [str(gkey(t, by)) for t in units if fold_of[gkey(t, by)] == f]
+                        }
+                        or {},
+                        B,
+                    )
+                    for tg in TARGETS
+                }
+                for v in VARIANTS
+            }
+            for f in range(len(per_fold))
+        ]
+    return {
+        "mode": "loo" if folds == len(ids) else "kfold",
+        "split": by,
+        "folds_requested": folds,
+        "folds_used": len(per_fold),
+        "n_train_groups_per_fold": ntr,
+        "dataset_change_profile": dataset_change_profile(units),
+        "note": "treinos sobrepostos entre dobras; teste: bootstrap por grupo; "
+        "IC pooled é secundário; distribuição por dobra é reportada; "
+        "não comparável ao corte único",
+        "masks": summ,
+    }
 
 
 def fmt(x, nd=3):
@@ -325,25 +386,31 @@ def show(game, rep):
         print(f"== {game}: {rep['status']} ({rep.get('reason', '')})")
         return
     cp = rep["dataset_change_profile"]
-    print(f"== {game} ({rep['mode']}, split={rep['split']}) núcleo={'∩'.join(COMPARED_MASKS)}"
-          f" ({cp['core_cells']} células); mudanças fora do núcleo: "
-          f"{fmt(cp['share_of_changes_outside_core'])} (proxy, não é detecção de HUD)")
+    print(
+        f"== {game} ({rep['mode']}, split={rep['split']}) núcleo={'∩'.join(COMPARED_MASKS)}"
+        f" ({cp['core_cells']} células); mudanças fora do núcleo: "
+        f"{fmt(cp['share_of_changes_outside_core'])} (proxy, não é detecção de HUD)"
+    )
     for v in VARIANTS:
         print(f"-- lookup {v}")
-        print(f"{'mask':10}{'conf':>6}{'issued':>7}{'unseen':>7}{'abs_c':>6}{'ans_c':>6}"
-              f"{'ok_c':>6}{'ans_f':>6}{'ok_f':>5}  {'cov_issued[IC]':<20}"
-              f"{'core_acc_answered[IC]':<24}full_acc_answered[IC]")
+        print(
+            f"{'mask':10}{'conf':>6}{'issued':>7}{'unseen':>7}{'abs_c':>6}{'ans_c':>6}"
+            f"{'ok_c':>6}{'ans_f':>6}{'ok_f':>5}  {'cov_issued[IC]':<20}"
+            f"{'core_acc_answered[IC]':<24}full_acc_answered[IC]"
+        )
         for n, m in rep["masks"].items():
             t = m["test"][v]
             c, f = t["core"], t["full"]
             conf = m["conflict_count"]
             conf = conf["mean"] if isinstance(conf, dict) else conf
             name = n + ("*" if m.get("degenerate_folds") and any(m["degenerate_folds"]) else "")
-            print(f"{name:10}{fmt(conf, 1):>6}{c['counts']['issued']:>7}{c['counts']['unseen']:>7}"
-                  f"{c['counts']['abstained']:>6}{c['counts']['answered']:>6}"
-                  f"{c['counts']['correct']:>6}{f['counts']['answered']:>6}"
-                  f"{f['counts']['correct']:>5}  {ci(c['ratios']['coverage_issued']):<20}"
-                  f"{ci(c['ratios']['acc_answered']):<24}{ci(f['ratios']['acc_answered'])}")
+            print(
+                f"{name:10}{fmt(conf, 1):>6}{c['counts']['issued']:>7}{c['counts']['unseen']:>7}"
+                f"{c['counts']['abstained']:>6}{c['counts']['answered']:>6}"
+                f"{c['counts']['correct']:>6}{f['counts']['answered']:>6}"
+                f"{f['counts']['correct']:>5}  {ci(c['ratios']['coverage_issued']):<20}"
+                f"{ci(c['ratios']['acc_answered']):<24}{ci(f['ratios']['acc_answered'])}"
+            )
 
 
 # ----------------------------- controle sintético -----------------------------
@@ -370,8 +437,16 @@ def synth_rows(game, mode):
                 else:
                     fr[0, 0] = 1 + ep % 2
                 act = int(rng.integers(0, 2))
-                rows.append({"game": game, "episode": ep, "level": lv, "t": t,
-                             "action": act, "frame": fr.tolist()})
+                rows.append(
+                    {
+                        "game": game,
+                        "episode": ep,
+                        "level": lv,
+                        "t": t,
+                        "action": act,
+                        "frame": fr.tolist(),
+                    }
+                )
                 d = 1 if act else -1
                 if mode == "flag_row0" and ep % 2:
                     d = -d
@@ -392,10 +467,18 @@ def selftest():
     data = load(p)
     assert set(data) == set(MODES)
     R = {g: run_single(data[g], "episode", 0.5, 200) for g in MODES}
-    M = lambda g: R[g]["masks"]
-    T = lambda g, m, v, tg: M(g)[m]["test"][v][tg]
-    r = lambda g, m, v, tg, k: T(g, m, v, tg)["ratios"][k]["point"]
-    c = lambda g, m, v, tg, k: T(g, m, v, tg)["counts"][k]
+
+    def M(g):
+        return R[g]["masks"]
+
+    def T(g, m, v, tg):
+        return M(g)[m]["test"][v][tg]
+
+    def r(g, m, v, tg, k):
+        return T(g, m, v, tg)["ratios"][k]["point"]
+
+    def c(g, m, v, tg, k):
+        return T(g, m, v, tg)["counts"][k]
 
     # 1) HUD de cor própria por episódio: raw nunca vê a chave no teste; border2 vê
     g = "hud_episode"
@@ -413,7 +496,9 @@ def selftest():
     assert M(g)["var0.1"]["masked_cells"] >= 6 and M(g)["var0.5"]["masked_cells"] == 0
     assert M(g)["border2"]["conflict_count"] == 0 and M(g)["var0.1"]["conflict_count"] > 0
     assert c(g, "var0.1", "unique", "core", "abstained") > 0
-    assert r(g, "var0.1", "mode", "core", "acc_answered") < r(g, "border2", "mode", "core", "acc_answered")
+    assert r(g, "var0.1", "mode", "core", "acc_answered") < r(
+        g, "border2", "mode", "core", "acc_answered"
+    )
     # 3) bit na linha 0: border2 funde estados e perde acerto no núcleo
     g = "flag_row0"
     assert M(g)["none"]["conflict_count"] == 0
@@ -423,7 +508,9 @@ def selftest():
     # LOO: 4 episódios, treino de 3 em cada dobra, cada grupo testado uma vez
     L = run_kfold(data["hud_episode"], "episode", 4, 100)
     assert L["mode"] == "loo" and L["n_train_groups_per_fold"] == [3, 3, 3, 3]
-    assert L["masks"]["none"]["test"]["unique"]["core"]["counts"]["issued"] == len(data["hud_episode"])
+    assert L["masks"]["none"]["test"]["unique"]["core"]["counts"]["issued"] == len(
+        data["hud_episode"]
+    )
     assert L["masks"]["none"]["degenerate_folds"] == [False, False, False, False]
     print("SELFTEST OK")
     for g in MODES:

@@ -3,6 +3,7 @@
 The report is descriptive. It grants no authority, seals no runtime and declares
 no freeze. Every count is derived from the source JSON files at generation time.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -229,10 +230,7 @@ def snapshot(now, report):
         "generated_at": now,
         "report": "docs/SDR-001-CONSOLIDATED.md",
         "report_sha256": hashlib.sha256(report.encode("utf-8")).hexdigest(),
-        "sources": {
-            name: {"path": relative, "sha256": hashes[name]}
-            for name, relative in SOURCES
-        },
+        "sources": {name: {"path": relative, "sha256": hashes[name]} for name, relative in SOURCES},
         "counts": {
             "findings": len(findings),
             "findings_by_state": tally(findings, "state"),
@@ -271,9 +269,7 @@ def snapshot(now, report):
 
 
 def strip_timestamp(text):
-    return "\n".join(
-        line for line in text.splitlines() if not line.startswith(TIMESTAMP_PREFIX)
-    )
+    return "\n".join(line for line in text.splitlines() if not line.startswith(TIMESTAMP_PREFIX))
 
 
 def main():

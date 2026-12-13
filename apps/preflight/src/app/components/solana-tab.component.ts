@@ -103,7 +103,7 @@ import {
             <div class="bg-slate-950/80 px-4 py-2 rounded-xl border border-slate-800 text-right font-mono">
               <span class="text-[10px] text-slate-400 block uppercase tracking-wider">Saldo em Carteira</span>
               <span class="text-base font-bold text-emerald-400">{{ solanaWallet().balanceSol.toFixed(4) }} SOL</span>
-              <span class="text-[10px] text-slate-500 block">({{ solanaWallet().balanceLamports.toLocaleString() }} lamports)</span>
+              <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)] block">({{ solanaWallet().balanceLamports.toLocaleString() }} lamports)</span>
             </div>
 
             <div class="flex items-center gap-2">
@@ -174,19 +174,19 @@ import {
         <!-- Anchor Calculation Summary Cards -->
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono">
           <div class="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-500 text-[10px] block">1. Content Hash (RFC 8785)</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">1. Content Hash (RFC 8785)</span>
             <span class="text-slate-200 font-bold break-all block mt-1">{{ currentLedger().content_hash?.slice(0, 24) || '—' }}…</span>
             <span class="text-[10px] text-cyan-400 mt-1 block">Derivado dos alvos A e B</span>
           </div>
 
           <div class="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-500 text-[10px] block">2. Raiz MMR (Mountain Range)</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">2. Raiz MMR (Mountain Range)</span>
             <span class="text-slate-200 font-bold break-all block mt-1">{{ currentLedger().anchor?.mmr_root?.slice(0, 24) || '—' }}…</span>
             <span class="text-[10px] text-purple-400 mt-1 block">Árvore de Merkle incremental</span>
           </div>
 
           <div class="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-500 text-[10px] block">3. Compromisso Criptográfico Base58</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">3. Compromisso Criptográfico Base58</span>
             <span class="text-emerald-400 font-bold break-all block mt-1">{{ currentLedger().anchor?.anchor_commitment || '—' }}</span>
             <span class="text-[10px] text-slate-400 mt-1 block">H(ARKHE:v1 || content || mmr)</span>
           </div>
@@ -293,7 +293,7 @@ import {
 
           <!-- Quick Prefill Buttons -->
           <div class="flex items-center gap-2 text-xs">
-            <span class="text-slate-500 text-[11px]">Exemplos rápidos:</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] text-[11px]">Exemplos rápidos:</span>
             <button
               type="button"
               (click)="prefillInspector.emit(currentLedger().anchor?.tx_signature || '')"
@@ -313,7 +313,7 @@ import {
         <div class="flex items-center gap-2">
           <div class="relative flex-1">
             <label for="solana-tx-signature-input" class="sr-only">Assinatura base58 da transação Solana</label>
-            <mat-icon class="absolute left-3 top-2.5 text-slate-500 text-sm" aria-hidden="true" svgIcon="search"></mat-icon>
+            <mat-icon class="absolute left-3 top-2.5 text-[color:var(--arkhe-dark-text-muted)] text-sm" aria-hidden="true" svgIcon="search"></mat-icon>
             <input
               id="solana-tx-signature-input"
               type="text"
@@ -446,22 +446,22 @@ import {
 
               <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div>
-                  <span class="text-slate-500 text-[10px] block">Slot do Bloco</span>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Slot do Bloco</span>
                   <span class="text-slate-200 font-bold">{{ tx.slot || '—' }}</span>
                 </div>
                 <div>
-                  <span class="text-slate-500 text-[10px] block">Data do Bloco (Block Time)</span>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Data do Bloco (Block Time)</span>
                   <span class="text-slate-200 font-bold">{{ tx.blockTimeIso || '—' }}</span>
                 </div>
                 <div>
-                  <span class="text-slate-500 text-[10px] block">Taxa Paga pelos Validadores</span>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Taxa Paga pelos Validadores</span>
                   <span class="text-emerald-400 font-bold">{{ tx.feeSol !== null ? tx.feeSol.toFixed(6) + ' SOL' : '—' }}</span>
                 </div>
               </div>
 
               <!-- Extracted Memo Display -->
               <div class="pt-2">
-                <span class="text-slate-500 text-[10px] block">Memos Extraídos das Instruções SPL:</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Memos Extraídos das Instruções SPL:</span>
                 @if (tx.extractedMemos.length > 0) {
                   <div class="space-y-1 mt-1">
                     @for (memo of tx.extractedMemos; track $index) {
@@ -471,14 +471,14 @@ import {
                     }
                   </div>
                 } @else {
-                  <div class="text-slate-500 italic mt-1">Nenhum memo encontrado na transação.</div>
+                  <div class="text-[color:var(--arkhe-dark-text-muted)] italic mt-1">Nenhum memo encontrado na transação.</div>
                 }
               </div>
 
               <!-- Program Execution Logs -->
               @if (tx.programLogs.length > 0) {
                 <div class="pt-2">
-                  <span class="text-slate-500 text-[10px] block">Logs de Execução da VM Solana (BFP):</span>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Logs de Execução da VM Solana (BFP):</span>
                   <div class="bg-black/60 p-2.5 rounded-lg border border-slate-800/80 text-[10px] text-slate-400 space-y-0.5 max-h-32 overflow-y-auto">
                     @for (log of tx.programLogs; track $index) {
                       <div>{{ log }}</div>

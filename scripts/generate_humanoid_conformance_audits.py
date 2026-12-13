@@ -17,11 +17,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -72,13 +72,41 @@ def generate_mgate_report(commit_sha: str, generated_at_utc: str) -> dict[str, A
     )
     status = "PASS" if ok_tests else "FAIL"
     definitions = [
-        ("MG-1", "Recálculo independente de delta_norm a partir dos pesos reais", "delta_norm recalculado sobre pesos reais antes/depois rejeitando divergências com REJECTED_FALSIFIED_METRICS."),
-        ("MG-2", "Rejeição de NaN, +-inf e valores negativos nos 3 limites", "Entradas não finitas ou negativas rejeitadas com REJECTED_INVALID_METRICS."),
-        ("MG-3", "Orçamento cumulativo de delta_norm por janela", "Acumulador auditável de delta_norm rejeitando excessos com REJECTED_CUMULATIVE_BUDGET_EXCEEDED."),
-        ("MG-4", "Vinculação de model_hash_before ao predecessor ativo", "Verificação exata do predecessor ativo rejeitando divergência com REJECTED_STALE_PREDECESSOR."),
-        ("MG-5", "Prevenção de replay de aprovação para o mesmo predecessor", "Ledger append-only bloqueando replay com REJECTED_APPROVAL_REPLAY."),
-        ("MG-6", "Política imutável e bloqueio de automodificação do gate", "Limiares congelados e automodificação rejeitada com REJECTED_AUTHORITY_VIOLATION."),
-        ("MG-7", "Decisão imutável GateDecision com proof_hash SHA-256 canônico", "Toda decisão emite registro imutável com proof_hash verificável."),
+        (
+            "MG-1",
+            "Recálculo independente de delta_norm a partir dos pesos reais",
+            "delta_norm recalculado sobre pesos reais antes/depois rejeitando divergências com REJECTED_FALSIFIED_METRICS.",
+        ),
+        (
+            "MG-2",
+            "Rejeição de NaN, +-inf e valores negativos nos 3 limites",
+            "Entradas não finitas ou negativas rejeitadas com REJECTED_INVALID_METRICS.",
+        ),
+        (
+            "MG-3",
+            "Orçamento cumulativo de delta_norm por janela",
+            "Acumulador auditável de delta_norm rejeitando excessos com REJECTED_CUMULATIVE_BUDGET_EXCEEDED.",
+        ),
+        (
+            "MG-4",
+            "Vinculação de model_hash_before ao predecessor ativo",
+            "Verificação exata do predecessor ativo rejeitando divergência com REJECTED_STALE_PREDECESSOR.",
+        ),
+        (
+            "MG-5",
+            "Prevenção de replay de aprovação para o mesmo predecessor",
+            "Ledger append-only bloqueando replay com REJECTED_APPROVAL_REPLAY.",
+        ),
+        (
+            "MG-6",
+            "Política imutável e bloqueio de automodificação do gate",
+            "Limiares congelados e automodificação rejeitada com REJECTED_AUTHORITY_VIOLATION.",
+        ),
+        (
+            "MG-7",
+            "Decisão imutável GateDecision com proof_hash SHA-256 canônico",
+            "Toda decisão emite registro imutável com proof_hash verificável.",
+        ),
     ]
     invariants = [
         {

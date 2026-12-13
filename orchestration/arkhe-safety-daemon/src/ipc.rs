@@ -421,12 +421,13 @@ impl SafetyPlaneEngine {
         }
 
         let eval = inner.watchdog.evaluate(now_ns);
-        let prev_stage = inner.watchdog_stage;
+        let _prev_stage = inner.watchdog_stage;
         let next_stage = if eval.level == WatchdogLevel::ClockFault {
             WatchdogStage::ActiveStop
         } else {
             WatchdogStage::from_elapsed_ms(eval.elapsed_ns / 1_000_000)
         };
+        inner.watchdog_stage = next_stage;
 
         inner.watchdog_level = eval.level;
         if let Some(event) = eval.recommended_event {
@@ -438,14 +439,15 @@ impl SafetyPlaneEngine {
         }
         let state_label = match inner.safety_state {
             EStopState::Nominal => "nominal",
-            EStopState::Degraded => "degraded",
-            EStopState::SafeStop => "safe_stop",
-            EStopState::Halted => "halted",
+            EStopState::ActiveStop => "active_stop",
+            EStopState::StablePosture => "stable_posture",
+            EStopState::DeEnergized => "de_energized",
         };
         let level_label = match inner.watchdog_level {
             WatchdogLevel::Healthy => "healthy",
-            WatchdogLevel::Warn => "warn",
-            WatchdogLevel::Critical => "critical",
+            WatchdogLevel::TickWarning => "tick_warning",
+            WatchdogLevel::ActiveStopEscalated => "active_stop_escalated",
+            WatchdogLevel::CertifiedDeEnergized => "certified_de_energized",
             WatchdogLevel::ClockFault => "clock_fault",
         };
         metrics::counter!(
@@ -498,10 +500,12 @@ impl SafetyPlaneEngine {
         let cmd_label = match &command {
             SafetyIpcCommand::Heartbeat { .. } => "heartbeat",
             SafetyIpcCommand::ActuatorCommand { .. } => "actuator_command",
-            SafetyIpcCommand::TriggerActiveStop { .. } => "trigger_active_stop",
+            SafetyIpcCommand::TriggerEStop { .. } => "trigger_estop",
             SafetyIpcCommand::DisableSafety { .. } => "disable_safety",
+            SafetyIpcCommand::ModifyLimits { .. } => "modify_limits",
             SafetyIpcCommand::OperatorReset { .. } => "operator_reset",
-            SafetyIpcCommand::QueryCapability { .. } => "query_capability",
+            SafetyIpcCommand::CheckCapability { .. } => "check_capability",
+            SafetyIpcCommand::Status => "status",
             SafetyIpcCommand::Health => "health",
         };
         let response = self.handle_command_inner(peer_uid, peer_pid, command);
@@ -1048,27 +1052,29 @@ impl SafetyPlaneEngine {
                     }
                 }
             }
-            SafetyIpcCommand::Status => SafetyIpcResponse {
-                ok: inner.watchdog_level == WatchdogLevel::Healthy
-                    && inner.safety_state == EStopState::Nominal,
-                code: "OK".into(),
-                safety_state: inner.safety_state,
-                watchdog_level: inner.watchdog_level,
-                clamps_active: true,
-                pinned_cpu: self.pinned_cpu,
-                peer_uid: Some(peer_uid),
-                audit_events: inner.audit_log.len(),
-                command_evaluation: None,
-                active_stop_telemetry: inner.last_active_stop.clone(),
-                capability_decision: None,
-                error: None,
-            },
+            SafetyIpcCommand::Status => {
+                let telemetry = inner.last_active_stop.clone();
+                self.build_response(
+                    &inner,
+                    inner.watchdog_level == WatchdogLevel::Healthy
+                        && inner.safety_state == EStopState::Nominal,
+                    "OK".into(),
+                    Some(peer_uid),
+                    None,
+                    telemetry,
+                    None,
+                    None,
+                    None,
+                )
+            }
             SafetyIpcCommand::Health => {
                 let healthy = inner.safety_state == EStopState::Nominal
                     && inner.watchdog_level == WatchdogLevel::Healthy;
-                SafetyIpcResponse {
-                    ok: healthy,
-                    code: if healthy {
+                let telemetry = inner.last_active_stop.clone();
+                self.build_response(
+                    &inner,
+                    healthy,
+                    if healthy {
                         "OK".into()
                     } else {
                         "DEGRADED".into()

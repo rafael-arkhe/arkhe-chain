@@ -16,10 +16,8 @@ Cobre:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -27,6 +25,8 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -37,13 +37,13 @@ sys.path.insert(0, str(REPO_ROOT / "cognition" / "arkhe-runtime"))
 import conformance_attestation as att  # noqa: E402
 import consolidate_humanoid_conformance as consolidator  # noqa: E402
 from arkhe_runtime.gate import (  # noqa: E402
-    MetacognitiveGate,
     REJECTED_AUTHORITY_VIOLATION,
+    MetacognitiveGate,
     SelfImprovementProposal,
 )
 from arkhe_runtime.perception import (  # noqa: E402
-    AsyncVisionTier,
     CONTROL_LOOP_BUDGET_US,
+    AsyncVisionTier,
     DecoupledPerceptionPipeline,
     ProprioceptiveEkfLoop,
     ProprioceptiveSample,
@@ -346,7 +346,10 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
-                any("diverge do HEAD do manifesto de release" in err for err in result["validation_errors"]),
+                any(
+                    "diverge do HEAD do manifesto de release" in err
+                    for err in result["validation_errors"]
+                ),
                 result["validation_errors"],
             )
             self.assertEqual(
@@ -406,7 +409,10 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
-                any("quadratic-agi" in err or "containment_secondary" in err for err in result["validation_errors"]),
+                any(
+                    "quadratic-agi" in err or "containment_secondary" in err
+                    for err in result["validation_errors"]
+                ),
                 result["validation_errors"],
             )
 
@@ -713,8 +719,7 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
             proc_build = subprocess.run(
                 [cargo, "build", "-p", "arkhe-gate", "--bin", "safety_plane_daemon"],
                 cwd=REPO_ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
             )
             if proc_build.returncode != 0:

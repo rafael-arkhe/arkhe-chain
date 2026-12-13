@@ -19,8 +19,9 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 SKIP_DIRS = frozenset(
     {
@@ -175,9 +176,7 @@ def check_manifests(repo_root: Path) -> tuple[list[str], int, int]:
                     continue
             pkg = member_data.get("package")
             if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
-                errors.append(
-                    f"{rel_ws}: workspace member {rel_member} has no [package].name"
-                )
+                errors.append(f"{rel_ws}: workspace member {rel_member} has no [package].name")
                 continue
             pkg_name = pkg["name"]
             if pkg_name in pkg_owners and pkg_owners[pkg_name] != rel_member:
@@ -258,9 +257,7 @@ def check_conflict_markers(repo_root: Path) -> tuple[list[str], int]:
                     f"{rel}:{lineno}: unresolved git conflict base marker ({_BASE_MARKER})"
                 )
             elif in_conflict and _CONFLICT_MID_RE.match(line):
-                errors.append(
-                    f"{rel}:{lineno}: unresolved git conflict separator ({_MID_MARKER})"
-                )
+                errors.append(f"{rel}:{lineno}: unresolved git conflict separator ({_MID_MARKER})")
             elif _CONFLICT_END_RE.match(line):
                 in_conflict = False
                 errors.append(

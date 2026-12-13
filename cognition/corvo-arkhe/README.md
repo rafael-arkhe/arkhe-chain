@@ -174,9 +174,9 @@ from corvo_memory import CorvoMemory
 
 m = CorvoMemory("out")
 for hit in m.recall("auditoria de modelo de IA", k=5):
-    print(hit["claim"], "->", hit["support"])   # L487251
+    print(hit["claim"], "->", hit["support"])  # L487251
 
-system_prompt = m.persona("advisor")            # ou "mirror"
+system_prompt = m.persona("advisor")  # ou "mirror"
 assert m.verify()["ok"]
 ```
 

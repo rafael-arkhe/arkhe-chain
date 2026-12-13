@@ -29,13 +29,11 @@ Regras fail-closed:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
-from datetime import datetime, timezone
 import json
-import os
-from pathlib import Path
 import subprocess
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -46,7 +44,6 @@ from conformance_attestation import (  # noqa: E402
     DEFAULT_MAX_ATTESTATION_AGE_SECONDS,
     HEX40_RE,
     parse_utc_iso,
-    utc_now_iso,
     verify_conformance_envelope,
 )
 
@@ -411,9 +408,7 @@ def _parse_expected_repo_shas(entries: list[str] | None) -> dict[str, str]:
             )
         existing = parsed.get(repo)
         if existing is not None and existing != sha:
-            raise ValueError(
-                f"--expected-repo-sha conflitante para '{repo}': {existing} != {sha}"
-            )
+            raise ValueError(f"--expected-repo-sha conflitante para '{repo}': {existing} != {sha}")
         parsed[repo] = sha
     return parsed
 
@@ -478,11 +473,10 @@ def consolidate_reports(
                     f"HEAD SHA fornecido inválido para '{primary_repository}': {head_sha!r}"
                 )
         else:
-            resolved_head = resolve_git_head(repo_root)
-            if resolved_head is None:
-                validation_errors.append(
-                    f"Não foi possível resolver git rev-parse HEAD para '{primary_repository}'"
-                )
+            try:
+                resolved_head = _resolve_git_head_sha()
+            except RuntimeError as exc:
+                validation_errors.append(f"Erro de frescor HEAD para '{primary_repository}': {exc}")
 
         if resolved_head is not None:
             pinned = resolved_expected_shas.get(primary_repository)
@@ -712,9 +706,7 @@ def consolidate_reports(
         if invariants_by_id.get(blocker_id, {}).get("status") == "PASS"
     ]
     wave2_remaining = [
-        item["id"]
-        for item in invariant_matrix
-        if item["wave"] == 2 and item["status"] != "PASS"
+        item["id"] for item in invariant_matrix if item["wave"] == 2 and item["status"] != "PASS"
     ]
 
     synthetic_stub_invariants = [

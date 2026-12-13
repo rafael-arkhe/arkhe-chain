@@ -2368,6 +2368,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-perception",
  "arkhe-rag",
+ "arkhe-runtime-client",
  "arkhe-safety-daemon",
  "arkhe-sql",
  "arkhe-telemetry",
@@ -2397,8 +2398,23 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower 0.5.3",
+ "tracing",
  "tracing-opentelemetry",
  "uuid",
+]
+
+[[package]]
+name = "arkhe-runtime-client"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "axum 0.8.9",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
