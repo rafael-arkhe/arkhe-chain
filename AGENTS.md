@@ -107,3 +107,30 @@ A suíte completa em modelo de thread única (`chain-suite`) executa de forma es
 ```bash
 cargo test --locked -p arkhe-chain -- --test-threads=1
 ```
+
+## Detecção Dinâmica de Crates Cargo Afetados (`cargo-affected-changes`)
+
+Os workflows `.github/workflows/arkhe-chain-gate.yml` (jobs `changes` e `arkhe-chain-gate-status`) e `.github/workflows/e02-m3-m20.yml` (jobs `changes` e `e02-m3-m20-gate`) utilizam a ação composta compartilhada `rafael-arkhe/arkhe/.github/actions/cargo-affected-changes` fixada por SHA de commit de 40 caracteres para resolver automaticamente dependências locais transitivas a partir dos manifestos `Cargo.toml`.
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de enviar alterações:
+
+```bash
+python3 ../arkhe/.github/actions/cargo-affected-changes/cargo_affected_changes.py \
+  --manifest kernel/arkhe-chain/Cargo.toml \
+  --extra-path '.github/workflows/arkhe-chain-gate.yml' \
+  --base-ref origin/main \
+  --head-ref HEAD
+
+python3 ../arkhe/.github/actions/cargo-affected-changes/cargo_affected_changes.py \
+  --manifest verification/crates/arkhe-verify-wasm/Cargo.toml \
+  --manifest verification/crates/arkhe-verify-core/Cargo.toml \
+  --extra-path 'apps/arkhe-intra/**' \
+  --extra-path 'verification/vectors/mmr/**' \
+  --extra-path 'scripts/build_verifier.py' \
+  --extra-path 'scripts/verify_e02_delivery.py' \
+  --extra-path 'scripts/e02_*.mjs' \
+  --extra-path 'specs/mmr/**' \
+  --extra-path '.github/workflows/e02-m3-m20.yml' \
+  --base-ref origin/main \
+  --head-ref HEAD
+```
