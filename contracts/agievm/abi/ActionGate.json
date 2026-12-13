@@ -275,16 +275,6 @@
           "type": "bytes"
         },
         {
-          "internalType": "bytes32",
-          "name": "skillId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillHash",
-          "type": "bytes32"
-        },
-        {
           "internalType": "bytes",
           "name": "signature",
           "type": "bytes"
@@ -297,6 +287,16 @@
         {
           "internalType": "bytes32",
           "name": "signatureScheme",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillHash",
           "type": "bytes32"
         }
       ],
@@ -465,6 +465,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "governance",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -598,6 +611,19 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "newGovernance",
+          "type": "address"
+        }
+      ],
+      "name": "setGovernance",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -794,6 +820,25 @@
         {
           "indexed": true,
           "internalType": "address",
+          "name": "previousGovernance",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newGovernance",
+          "type": "address"
+        }
+      ],
+      "name": "GovernanceUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
           "name": "previousVerifier",
           "type": "address"
         },
@@ -966,7 +1011,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "2abfdd0ee2907ff425d20c30f6e8fac490fb853bf06cbd311693f4cba04e0460",
+  "abi_sha256": "b173ee9270cd7acc250546f3cb147a4c2bfa8554e4cb702474db11ce05a3eab2",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
