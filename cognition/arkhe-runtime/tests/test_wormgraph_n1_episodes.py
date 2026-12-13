@@ -7,9 +7,11 @@ import sys
 import unittest
 from pathlib import Path
 
-WORMGRAPH_CLIENT_PATH = (
-    Path(__file__).resolve().parents[1] / "arkhe_runtime" / "wormgraph_client.py"
-)
+RUNTIME_ROOT = Path(__file__).resolve().parents[1]
+if str(RUNTIME_ROOT) not in sys.path:
+    sys.path.insert(0, str(RUNTIME_ROOT))
+
+WORMGRAPH_CLIENT_PATH = RUNTIME_ROOT / "arkhe_runtime" / "wormgraph_client.py"
 _SPEC = importlib.util.spec_from_file_location("arkhe_wormgraph_client", WORMGRAPH_CLIENT_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 _MOD = importlib.util.module_from_spec(_SPEC)

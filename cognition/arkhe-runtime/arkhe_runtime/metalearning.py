@@ -8,9 +8,17 @@ still passes through the metacognitive gate.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
-from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compute_weights_hash
+from arkhe_runtime.gate import (
+    SIDECAR_SOCKET_ENV,
+    GateProfile,
+    MetacognitiveGate,
+    SelfImprovementProposal,
+    compute_weights_hash,
+)
 
 
 class MetaController:
@@ -37,6 +45,7 @@ class MetaController:
         gate: MetacognitiveGate | None = None,
         *,
         authority_client: object | None = None,
+        gate_profile: GateProfile | None = None,
         kp_alpha_error: float = 18.0,
         kp_alpha_regret: float = 8.0,
         kp_lr_error: float = 0.35,
@@ -59,9 +68,17 @@ class MetaController:
         self.high_error_threshold = float(high_error_threshold)
         self._high_error_streak = 0
         self._proposal_seq = 0
+        has_sidecar = authority_client is not None or bool(os.environ.get(SIDECAR_SOCKET_ENV))
+        effective_profile = (
+            gate_profile
+            if gate_profile is not None
+            else (GateProfile.PRODUCTION if has_sidecar else GateProfile.LOCAL_LAB)
+        )
         self.gate = gate or MetacognitiveGate(
             initial_weights=self._state_vector(),
+            profile=effective_profile,
             forgetting_probe=lambda _before, _after: 0.0,
+            authority_client=authority_client,
         )
 
     def _state_vector(
