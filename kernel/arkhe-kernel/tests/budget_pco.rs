@@ -238,22 +238,23 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     );
+    let metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics::from_admitted_worker(&w);
     assert!(matches!(
-        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, Some(&human), 20)
+        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, Some(&human), 20, &metrics)
             .await,
         AuthorizationDecision::Allow { .. }
     ));
     rejected(
-        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, None, 20)
+        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, None, 20, &metrics)
             .await,
     );
     rejected(
-        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, Some(&human), 30)
+        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, Some(&human), 30, &metrics)
             .await,
     );
     s.proof = None;
     rejected(
-        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, Some(&human), 20)
+        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, Some(&human), 20, &metrics)
             .await,
     );
 }
@@ -400,8 +401,9 @@ async fn all_gate_entry_points_reject_proof_bypass_and_review_still_applies() {
         reasons: vec![],
         review_policy_digest: p.binding.policy_digest,
     };
+    let metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics::from_admitted_worker(&w);
     rejected(
-        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, None, 0)
+        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, None, 0, &metrics)
             .await,
     );
 }

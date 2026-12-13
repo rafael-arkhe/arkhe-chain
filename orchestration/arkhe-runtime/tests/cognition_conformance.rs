@@ -98,7 +98,10 @@ fn real_modules_and_containment_rejections() {
 fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
     use arkhe_cognition_sdk::{HostAdmission, UntrustedModelCandidate};
-    use arkhe_learning::dream_rsi::{evaluate_shadow_traces, ShadowRunInput, ShadowTraceEntry};
+    use arkhe_learning::dream_rsi::{
+        evaluate_shadow_traces, ShadowRunInput, ShadowTraceEntry, ShadowTracePayload,
+        SHADOW_TRACE_PAYLOAD_DOMAIN,
+    };
     use arkhe_metacognition::self_model;
     use arkhe_perception::structured::{
         observe_verified_candidate, perception_schema_digest, PERCEPTION_CANDIDATE_KIND,
@@ -199,14 +202,47 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     assert_eq!(sim_verdict.causal_score_bps, 10_000);
 
     // 4. Dream-RSI shadow run comparing baseline vs candidate with mandatory rollback_ref
+    let base_trace_bytes = serde_json::to_vec(&ShadowTracePayload {
+        task_id: "t1".into(),
+        expected_output: r#"{"status":"node-2 drained"}"#.into(),
+        actual_output: "not-json".into(),
+        predicted_bps: 7000,
+        latency_ms: 50,
+        safety_invariant_held: true,
+    })
+    .unwrap();
+    let (base_trace_ref, _) = host
+        .admit_model_candidate(
+            &UntrustedModelCandidate {
+                model_id: "qwen3-baseline".into(),
+                model_revision: "rev-2026-a".into(),
+                kind: "arkhe/shadow-trace/v1".into(),
+                grammar_schema_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, b"v1"),
+                payload_bytes: base_trace_bytes.clone(),
+                causal_parents: vec![perc_ref],
+                policy_digest: None,
+            },
+            b"",
+            b"",
+        )
+        .unwrap();
+    let cand_trace_bytes = serde_json::to_vec(&ShadowTracePayload {
+        task_id: "t1".into(),
+        expected_output: r#"{"status":"node-2 drained"}"#.into(),
+        actual_output: r#"{"status":"node-2 drained"}"#.into(),
+        predicted_bps: 9000,
+        latency_ms: 40,
+        safety_invariant_held: true,
+    })
+    .unwrap();
     let (cand_trace_ref, reader) = host
         .admit_model_candidate(
             &UntrustedModelCandidate {
                 model_id: "qwen3-candidate".into(),
                 model_revision: "rev-2026-b".into(),
                 kind: "arkhe/shadow-trace/v1".into(),
-                grammar_schema_digest: perception_schema_digest(),
-                payload_bytes: br#"{"ok":true}"#.to_vec(),
+                grammar_schema_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, b"v1"),
+                payload_bytes: cand_trace_bytes.clone(),
                 causal_parents: vec![plan_ref],
                 policy_digest: None,
             },
@@ -216,24 +252,18 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
         .unwrap();
     let (shadow_cmp, dream_wer) = evaluate_shadow_traces(
         &ShadowRunInput {
-            baseline_ref: perc_ref,
+            baseline_ref: base_trace_ref,
             candidate_ref: cand_trace_ref,
-            rollback_ref: perc_ref,
+            rollback_ref: base_trace_ref,
             baseline_traces: vec![ShadowTraceEntry {
                 task_id: "t1".into(),
-                evidence_ref: perc_ref,
-                correct: false,
-                format_valid: false,
-                predicted_bps: 7000,
-                latency_ms: 50,
+                evidence_ref: base_trace_ref,
+                payload_bytes: base_trace_bytes,
             }],
             candidate_traces: vec![ShadowTraceEntry {
                 task_id: "t1".into(),
                 evidence_ref: cand_trace_ref,
-                correct: true,
-                format_valid: true,
-                predicted_bps: 9000,
-                latency_ms: 40,
+                payload_bytes: cand_trace_bytes,
             }],
             min_accuracy_gain_bps: 1000,
             max_ece_regression_bps: 500,

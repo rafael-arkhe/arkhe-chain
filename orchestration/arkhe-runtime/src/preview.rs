@@ -439,6 +439,7 @@ async fn verify_preview<E: EvidenceReader>(
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     );
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(w);
     match gate
         .authorize_routed_admitted(
             i,
@@ -448,6 +449,7 @@ async fn verify_preview<E: EvidenceReader>(
             &PreviewRequest::route(trust.policy_digest),
             Some(&human),
             now,
+            &agi_metrics,
         )
         .await
     {

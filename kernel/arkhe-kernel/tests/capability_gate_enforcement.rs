@@ -354,13 +354,24 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
 async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() {
     let (intent, worker, pol, evidence, route, human) = admitted_fixture(100, true);
 
+    let metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics::from_admitted_worker(&worker);
+
     // No capability -> reject.
     let no_cap_gate = ContainmentGate::new(AllowPolicy {
         routing_required: true,
     });
     assert!(matches!(
         no_cap_gate
-            .authorize_routed_admitted(&intent, &worker, &pol, &evidence, &route, Some(&human), 150)
+            .authorize_routed_admitted(
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &route,
+                Some(&human),
+                150,
+                &metrics,
+            )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
     ));
@@ -377,7 +388,16 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
     );
     assert!(matches!(
         expiring_gate
-            .authorize_routed_admitted(&intent, &worker, &pol, &evidence, &route, Some(&human), 150)
+            .authorize_routed_admitted(
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &route,
+                Some(&human),
+                150,
+                &metrics,
+            )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("Expired")
     ));
@@ -385,7 +405,16 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
     // Same capability at now=149 succeeds because expires_at (150) > now (149).
     assert!(matches!(
         expiring_gate
-            .authorize_routed_admitted(&intent, &worker, &pol, &evidence, &route, Some(&human), 149)
+            .authorize_routed_admitted(
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &route,
+                Some(&human),
+                149,
+                &metrics,
+            )
             .await,
         AuthorizationDecision::Allow { .. }
     ));

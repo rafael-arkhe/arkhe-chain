@@ -898,6 +898,25 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
     };
     let executor = AllowlistedCapabilityExecutor::new(cfg).unwrap();
 
+    let verified_metrics = arkhe_kernel::AgiAuthorizationMetrics {
+        transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {
+            prev: arkhe_agi_lean_bridge::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 850_000,
+                capability_e6: 800_000,
+            },
+            prev_violations: 0,
+            next: arkhe_agi_lean_bridge::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 850_000,
+                capability_e6: 850_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
+
     // Unallowlisted intent is rejected with 0 upstream calls.
     let denied_intent = WorkIntent {
         requested_by: ACTOR.into(),
@@ -910,10 +929,16 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
         claimed_created_at: 1_795_270_000,
     };
     let err = executor
-        .execute_with_input(&denied_intent, b"payload")
+        .execute_with_agi_metrics(&denied_intent, b"payload", &verified_metrics)
         .unwrap_err();
     assert!(err.contains("not in host allowlist"));
     assert!(observed_headers.lock().unwrap().is_empty());
+
+    // Calling execute_with_input without explicit AGI metrics fails closed.
+    let fail_closed_err = executor
+        .execute_with_input(&denied_intent, b"payload")
+        .unwrap_err();
+    assert!(fail_closed_err.contains("FAIL_CLOSED"));
 
     // Allowlisted intent sends deterministic intent.operation_id() idempotency key upstream.
     let allowed_intent = WorkIntent {
@@ -928,7 +953,7 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
     };
     let expected_op_id = allowed_intent.operation_id().to_hex();
     let out = executor
-        .execute_with_input(&allowed_intent, b"hello-webhook")
+        .execute_with_agi_metrics(&allowed_intent, b"hello-webhook", &verified_metrics)
         .unwrap();
     assert_eq!(out, b"provider-accepted");
 

@@ -2,14 +2,13 @@
 //! `PgWormGraph`, `ContainmentGate::authorize_admitted` / `authorize_routed_admitted`,
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
-#[cfg(feature = "cognition-full")]
-use crate::calibration::{
-    self, CalibrationEndpoint, CalibrationProjectionService, DEFAULT_MINIMUM_SAMPLES,
-};
 use crate::{
     http_error::{resolve_locale, HttpApiError},
     http_routes,
-    lean_bridge::{AgiStateMetrics, FormalKernelVerifier, FormalVerdictRecord},
+    lean_bridge::{
+        derive_authorization_metrics, CommittedFormalState, FormalKernelVerifier,
+        FormalVerdictRecord,
+    },
     pg_broker::PgDispatchJournal,
     policy::RuntimePolicyResolver,
     run_report::{self, RunEndpoint},
@@ -45,7 +44,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -66,6 +65,7 @@ pub struct LiveState {
     pub dispatch: Option<Arc<LiveDispatchPipeline>>,
     pub cognition_bridge: Option<PythonCognitionBridge>,
     pub formal_verifier: Option<Arc<dyn FormalKernelVerifier>>,
+    pub latest_formal_state: Arc<Mutex<Option<CommittedFormalState>>>,
 }
 
 type ApiError = HttpApiError;
@@ -165,8 +165,6 @@ pub struct ProposedWork {
     #[serde(default)]
     pub telemetry: Option<TelemetryInput>,
     #[serde(default)]
-    pub formal_state: Option<AgiStateMetrics>,
-    #[serde(default)]
     pub review_decision: Option<ReviewDecision>,
     #[serde(default)]
     pub human_review: Option<HumanReviewEvidence>,
@@ -188,9 +186,15 @@ async fn commit(
         ));
     }
 
-    // Layer 1: Optional bounded cognitive proposal via PythonCognitionBridge.
+    let prior_formal_state = s
+        .latest_formal_state
+        .lock()
+        .ok()
+        .and_then(|guard| *guard);
+
+    // Layer 1: Bounded cognitive proposal via PythonCognitionBridge (required for Protected work).
     let mut cognitive_proposal_hash: Option<Digest32> = None;
-    let mut derived_formal_state: Option<AgiStateMetrics> = work.formal_state;
+    let mut derived_agi_metrics: Option<arkhe_kernel::AgiAuthorizationMetrics> = None;
     let worker_record = if let Some(telemetry) = work.telemetry {
         let Some(bridge) = s.cognition_bridge.clone() else {
             return Err(HttpApiError::new(
@@ -200,6 +204,7 @@ async fn commit(
                 "http.error.COGNITION_BRIDGE_UNAVAILABLE",
             ));
         };
+        let telemetry_for_metrics = telemetry.clone();
         let eval = s
             .runtime
             .evaluate_cognitive_proposal_async(
@@ -229,18 +234,23 @@ async fn commit(
                 )
             })?;
         cognitive_proposal_hash = Some(cog_hash);
-        if derived_formal_state.is_none() {
-            derived_formal_state =
-                Some(AgiStateMetrics::from_cognitive_proposal(&eval.proposal).map_err(|_| {
-                    HttpApiError::new(
-                        StatusCode::FORBIDDEN,
-                        locale,
-                        "FORMAL_VERIFICATION_REJECTED",
-                        "http.error.FORMAL_VERIFICATION_REJECTED",
-                    )
-                })?);
-        }
-        work.worker_record.unwrap_or(eval.record)
+        let record = work.worker_record.unwrap_or(eval.record);
+        let agi_metrics = derive_authorization_metrics(
+            &record,
+            &eval.proposal,
+            Some(&telemetry_for_metrics),
+            prior_formal_state.as_ref(),
+        )
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "FORMAL_VERIFICATION_REJECTED",
+                "http.error.FORMAL_VERIFICATION_REJECTED",
+            )
+        })?;
+        derived_agi_metrics = Some(agi_metrics);
+        record
     } else {
         work.worker_record.ok_or_else(|| {
             HttpApiError::new(
@@ -255,71 +265,81 @@ async fn commit(
     if classify(&work.intent.intent_type) == Classification::Protected {
         let now = current_unix_secs(locale)?;
 
-        // Layer 2: Lean 4 formal verification before ContainmentGate authorization.
-        let mut formal_verdict_hash: Option<Digest32> = None;
-        let mut formal_verdict_str: Option<String> = None;
-        if let Some(state) = derived_formal_state {
-            let Some(verifier) = &s.formal_verifier else {
-                return Err(HttpApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "FORMAL_VERIFIER_UNAVAILABLE",
-                    "http.error.FORMAL_VERIFIER_UNAVAILABLE",
-                ));
-            };
-            let verdict = verifier.verify_state(&state).map_err(|_| {
+        // Layer 2: Mandatory embedded WASM / Lean 4 formal verification before ContainmentGate.
+        // Never allow caller-supplied formal metrics or unverified Protected work to bypass Layer 2.
+        let Some(agi_metrics) = derived_agi_metrics else {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "FORMAL_VERIFICATION_REJECTED",
+                "http.error.FORMAL_VERIFICATION_REJECTED",
+            ));
+        };
+        let Some(verifier) = &s.formal_verifier else {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "FORMAL_VERIFIER_UNAVAILABLE",
+                "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+            ));
+        };
+        let verdict = verifier.verify_authorization(&agi_metrics).map_err(|_| {
+            HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "FORMAL_VERIFIER_UNAVAILABLE",
+                "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+            )
+        })?;
+        let state = crate::lean_bridge::AgiStateMetrics {
+            safety_e6: agi_metrics.transition.next.safety_e6,
+            utility_e6: agi_metrics.transition.next.utility_e6,
+            capability_e6: agi_metrics.transition.next.capability_e6,
+        };
+        let proposal_ref = cognitive_proposal_hash.unwrap_or_else(|| worker_record.digest());
+        let formal_record = FormalVerdictRecord {
+            intent_digest: work.intent.digest(),
+            proposal_digest: proposal_ref,
+            state,
+            verdict,
+        };
+        let f_hash = formal_record.digest();
+        let mut f_parents = Vec::new();
+        if let Some(c_hash) = cognitive_proposal_hash {
+            f_parents.push(c_hash);
+        }
+        s.store
+            .append_verified(EvidenceEnvelope {
+                record_hash: f_hash,
+                kind: KIND_FORMAL_VERDICT.into(),
+                subject: work.intent.digest(),
+                payload_digest: f_hash,
+                policy_digest: Some(s.policy.policy_digest),
+                causal_parents: f_parents,
+            })
+            .await
+            .map_err(|_| {
                 HttpApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     locale,
-                    "FORMAL_VERIFIER_UNAVAILABLE",
-                    "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+                    "EVIDENCE_COMMIT_FAILED",
+                    "http.error.EVIDENCE_COMMIT_FAILED",
                 )
             })?;
-            let proposal_ref = cognitive_proposal_hash.unwrap_or_else(|| worker_record.digest());
-            let formal_record = FormalVerdictRecord {
-                intent_digest: work.intent.digest(),
-                proposal_digest: proposal_ref,
-                state,
-                verdict,
-            };
-            let f_hash = formal_record.digest();
-            let mut f_parents = Vec::new();
-            if let Some(c_hash) = cognitive_proposal_hash {
-                f_parents.push(c_hash);
-            }
-            s.store
-                .append_verified(EvidenceEnvelope {
-                    record_hash: f_hash,
-                    kind: KIND_FORMAL_VERDICT.into(),
-                    subject: work.intent.digest(),
-                    payload_digest: f_hash,
-                    policy_digest: Some(s.policy.policy_digest),
-                    causal_parents: f_parents,
-                })
-                .await
-                .map_err(|_| {
-                    HttpApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        locale,
-                        "EVIDENCE_COMMIT_FAILED",
-                        "http.error.EVIDENCE_COMMIT_FAILED",
-                    )
-                })?;
-            if !verdict.is_ok() {
-                return Err(HttpApiError::new(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "FORMAL_VERIFICATION_REJECTED",
-                    "http.error.FORMAL_VERIFICATION_REJECTED",
-                )
-                .with_field("formal_verdict", Value::String(verdict.to_string()))
-                .with_field("formal_verdict_hash", Value::String(f_hash.to_hex())));
-            }
-            formal_verdict_hash = Some(f_hash);
-            formal_verdict_str = Some(verdict.to_string());
+        if !verdict.is_ok() {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "FORMAL_VERIFICATION_REJECTED",
+                "http.error.FORMAL_VERIFICATION_REJECTED",
+            )
+            .with_field("formal_verdict", Value::String(verdict.to_string()))
+            .with_field("formal_verdict_hash", Value::String(f_hash.to_hex())));
         }
+        let formal_verdict_hash = Some(f_hash);
+        let formal_verdict_str = Some(verdict.to_string());
 
-        // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
+        // Layer 3: Containment (`Gate::decide` + `ContainmentGate` with embedded WASM gate).
         let authorization_ref = match s
             .runtime
             .authorize_protected_work(
@@ -330,6 +350,7 @@ async fn commit(
                 work.review_decision.as_ref(),
                 work.human_review.as_ref(),
                 now,
+                &agi_metrics,
             )
             .await
         {
@@ -398,6 +419,13 @@ async fn commit(
                     "http.error.EVIDENCE_COMMIT_FAILED",
                 )
             })?;
+
+        if let Ok(mut guard) = s.latest_formal_state.lock() {
+            *guard = Some(CommittedFormalState {
+                state,
+                violations: agi_metrics.transition.next_violations,
+            });
+        }
 
         let mut response = json!({
             "record_hash": receipt.to_hex(),
@@ -620,141 +648,6 @@ async fn object(
         })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FederatedWorkPayload {
-    pub protocol_version: String,
-    pub requested_by: String,
-    pub intent_type: String,
-    pub target_digest_hex: String,
-    pub parameters_digest_hex: String,
-    #[serde(default)]
-    pub context_refs_hex: Vec<String>,
-    pub request_identity_hex: String,
-    pub claimed_created_at: i64,
-    pub prompt: String,
-    pub canonical_digest_hex: String,
-    pub signer_public_key_hex: String,
-    pub signature_hex: String,
-}
-
-struct NoopCapabilityExecutor;
-
-#[async_trait::async_trait]
-impl AsyncCapabilityExecutor for NoopCapabilityExecutor {
-    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-        Ok(intent.digest().0.to_vec())
-    }
-}
-
-async fn federated_work(
-    State(s): State<Arc<LiveState>>,
-    headers: HeaderMap,
-    Json(payload): Json<FederatedWorkPayload>,
-) -> Result<Json<Value>, ApiError> {
-    let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
-    if payload.requested_by != s.actor {
-        return Err(HttpApiError::new(
-            StatusCode::FORBIDDEN,
-            locale,
-            "ACTOR_MISMATCH",
-            "http.error.ACTOR_MISMATCH",
-        ));
-    }
-    let Some(coordinator) = &s.federation else {
-        return Err(HttpApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "FEDERATION_NOT_CONFIGURED",
-            "http.error.EVIDENCE_STORE_UNAVAILABLE",
-        ));
-    };
-    let decode_hex = |v: &str| {
-        hex::decode(v).map_err(|_| {
-            HttpApiError::new(
-                StatusCode::BAD_REQUEST,
-                locale,
-                "INVALID_DIGEST",
-                "http.error.INVALID_DIGEST",
-            )
-        })
-    };
-    let mut context_refs = Vec::with_capacity(payload.context_refs_hex.len());
-    for h in &payload.context_refs_hex {
-        context_refs.push(decode_hex(h)?);
-    }
-    let proto_intent = arkhe_federation_proto::WorkIntent {
-        protocol_version: payload.protocol_version,
-        requested_by: payload.requested_by,
-        intent_type: payload.intent_type,
-        target_digest: decode_hex(&payload.target_digest_hex)?,
-        parameters_digest: decode_hex(&payload.parameters_digest_hex)?,
-        context_refs,
-        request_identity: decode_hex(&payload.request_identity_hex)?,
-        claimed_created_at: payload.claimed_created_at,
-        prompt: payload.prompt,
-        canonical_digest: decode_hex(&payload.canonical_digest_hex)?,
-        signer_public_key: decode_hex(&payload.signer_public_key_hex)?,
-        signature: decode_hex(&payload.signature_hex)?,
-    };
-    let outcome = match &s.dispatch {
-        Some(dispatch) => {
-            coordinator
-                .execute_federated_work(
-                    &s.runtime.gate,
-                    s.store.as_ref(),
-                    dispatch.executor.as_ref(),
-                    &s.policy,
-                    proto_intent,
-                )
-                .await
-        }
-        None => {
-            let noop = NoopCapabilityExecutor;
-            coordinator
-                .execute_federated_work(
-                    &s.runtime.gate,
-                    s.store.as_ref(),
-                    &noop,
-                    &s.policy,
-                    proto_intent,
-                )
-                .await
-        }
-    }
-    .map_err(|err| {
-        let status = match err {
-            FederationError::ProtocolVersionMismatch { .. }
-            | FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,
-            FederationError::FormalVerdictRejected { .. }
-            | FederationError::ContainmentRejected(_) => StatusCode::FORBIDDEN,
-            FederationError::ServiceUnavailable { .. }
-            | FederationError::EvidenceCommitFailed(_)
-            | FederationError::ExecutionFailed(_)
-            | FederationError::ReceiptVerificationFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
-        };
-        HttpApiError::new(
-            status,
-            locale,
-            err.error_code(),
-            "http.error.AUTHORIZATION_REJECTED",
-        )
-    })?;
-
-    Ok(Json(json!({
-        "status": "EXECUTED",
-        "latency_ms": outcome.latency_ms,
-        "intent_digest": hex::encode(outcome.verified.intent_digest),
-        "proposal_digest": hex::encode(outcome.verified.proposal_digest),
-        "verdict_digest": hex::encode(outcome.verified.verdict_digest),
-        "evidence_digest": hex::encode(outcome.verified.evidence_digest),
-        "receipt_digest": hex::encode(outcome.verified.receipt_digest),
-        "evidence_anchor_digest": outcome.evidence_anchor_digest.map(hex::encode),
-        "bundle": outcome.bundle,
-    })))
-}
-
 pub fn build_router(state: Arc<LiveState>) -> Router {
     let runs = run_report::router(Arc::new(RunEndpoint {
         store: state.store.clone(),
@@ -775,14 +668,13 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             )],
         },
     }));
-    let router = http_routes::versioned_routes(
+    http_routes::versioned_routes(
         get(health),
         post(commit),
         get(read),
         get(object),
         get(retention),
     )
-    .route("/v1/federated/work", post(federated_work))
     .with_state(state)
     .merge(runs)
     .merge(tasks)

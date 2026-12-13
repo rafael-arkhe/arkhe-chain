@@ -1,6 +1,6 @@
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
-use arkhe_kernel::{kill_switch_model::EStopState, ContainmentGate};
+use arkhe_kernel::ContainmentGate;
 use arkhe_runtime::{
     ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
@@ -95,7 +95,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (policy_resolver, policy) =
         load_runtime_policy_from_env().map_err(std::io::Error::other)?;
-    let capability_gate = load_capability_gate_from_env().map_err(std::io::Error::other)?;
     let tenant_id = env::var("ARKHE_TENANT_ID")?;
     let db_url = env::var("DATABASE_URL")?;
     let store = Arc::new(
@@ -172,6 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
     });
     let app = build_router(state).merge(control_plane_routes);
 

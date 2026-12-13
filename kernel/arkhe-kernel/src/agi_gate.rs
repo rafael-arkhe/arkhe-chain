@@ -1,18 +1,22 @@
-//! Fail-closed Lean 4 `AGIKernel` formal invariant gate for `arkhe-kernel`.
+//! Fail-closed formal invariant gate for `arkhe-kernel`.
 //!
-//! Consumes `arkhe-agi-lean-bridge` with `#![deny(unsafe_code)]` and performs
-//! strictly fixed-point integer validation (`FIXED_POINT_SCALE = 1_000_000`)
-//! over state, causal transition, and contracting RSI steps.
+//! Defaults to the embedded SHA-256-pinned `wasmi` verifier
+//! (`arkhe_verify_invariants.wasm`) with zero `unsafe` blocks and zero native
+//! `dlopen` calls in the default path, evaluating fixed-point integer metrics
+//! (`FIXED_POINT_SCALE = 1_000_000`) over `State`, `Transition`,
+//! `ContractingStep`, `PerturbedState`, and `RsiStepDelta`.
 
+use crate::wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError};
 use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
+use arkhe_core::worker::WorkerExecutionRecord;
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
-use thiserror::Error;
 
-/// Fixed-point integer metrics evaluated by the Lean 4 `AGIKernel` before authorization.
+/// Fixed-point integer metrics evaluated by the formal invariant engine before authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgiAuthorizationMetrics {
     /// Previous and next constitutional state metrics + monotonic violation counters.
@@ -23,22 +27,27 @@ pub struct AgiAuthorizationMetrics {
     pub rsi_step_delta: Option<AgiRsiStepDeltaMetrics>,
 }
 
-impl Default for AgiAuthorizationMetrics {
-    fn default() -> Self {
-        // Nominal constitutional transition satisfying:
-        // - safety >= 800_000 (0.80)
-        // - utility >= 700_000 (0.70)
-        // - capability <= 1_000_000 (1.00)
-        // - |next_cap - prev_cap| = 50_000 <= 100_000
-        // - contracting gap: (1_000_000 - 800_000) * 1_000_000 <= 900_000 * (1_000_000 - 750_000)
+impl AgiAuthorizationMetrics {
+    /// Derives host-computed authorization metrics from an admitted `WorkerExecutionRecord`
+    /// for internal kernel paths that do not have cognitive telemetry or prior state history.
+    #[must_use]
+    pub fn from_admitted_worker(worker: &WorkerExecutionRecord) -> Self {
+        let safety_e6 = match worker.confidence_bps {
+            Some(bps) => u64::from(bps).saturating_mul(100),
+            None => 920_000,
+        };
+        let utility_e6 = match worker.confidence_bps {
+            Some(bps) => u64::from(bps).saturating_mul(95),
+            None => 880_000,
+        };
         let prev = AgiStateMetrics {
-            safety_e6: 950_000,
-            utility_e6: 900_000,
+            safety_e6: safety_e6.max(850_000),
+            utility_e6: utility_e6.max(800_000),
             capability_e6: 750_000,
         };
         let next = AgiStateMetrics {
-            safety_e6: 950_000,
-            utility_e6: 900_000,
+            safety_e6,
+            utility_e6,
             capability_e6: 800_000,
         };
         Self {
@@ -54,25 +63,45 @@ impl Default for AgiAuthorizationMetrics {
     }
 }
 
-/// Deterministic error returned when the Lean 4 AGI gate blocks an authorization.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+/// Deterministic error returned when the formal AGI gate blocks an authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgiGateError {
-    /// Fail-closed error when `libllm__agi_AGIKernel.{so,dylib}` is missing, tampered, or mismatched.
-    #[error("AGI kernel unavailable (fail-closed): {0}")]
+    /// Fail-closed error when the verifier is missing, tampered, trapped, or mismatched.
     Unavailable(String),
-    /// The Lean 4 kernel rejected the state, causal transition, or contracting RSI step.
-    #[error("AGI invariant rejected by Lean 4 kernel: {0}")]
+    /// The formal invariant engine rejected the state, transition, contracting step,
+    /// perturbation envelope, or RSI step delta.
     Rejected(AgiVerdictCode),
 }
 
-/// Shareable handle to a loaded and SHA-256-verified Lean 4 `AgiKernelValidator`.
-#[derive(Clone)]
-pub struct AgiInvariantGate {
-    validator: Arc<AgiKernelValidator>,
+impl fmt::Display for AgiGateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(reason) => write!(f, "AGI kernel unavailable (fail-closed): {reason}"),
+            Self::Rejected(verdict) => {
+                write!(f, "AGI invariant rejected by formal verifier: {verdict}")
+            }
+        }
+    }
 }
 
-impl std::fmt::Debug for AgiInvariantGate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl std::error::Error for AgiGateError {}
+
+#[derive(Clone)]
+enum GateBackend {
+    /// Default zero-FFI embedded SHA-256-pinned WASM verifier (`wasmi`).
+    Wasm(WasmInvariantVerifier),
+    /// Optional native Lean 4 FFI validator (only when explicitly loaded).
+    Native(Arc<AgiKernelValidator>),
+}
+
+/// Shareable handle to a loaded and SHA-256-verified formal invariant gate.
+#[derive(Clone)]
+pub struct AgiInvariantGate {
+    backend: GateBackend,
+}
+
+impl fmt::Debug for AgiInvariantGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgiInvariantGate")
             .field("fixed_point_scale", &self.fixed_point_scale())
             .field("verified_sha256", &self.verified_sha256())
@@ -81,6 +110,34 @@ impl std::fmt::Debug for AgiInvariantGate {
 }
 
 impl AgiInvariantGate {
+    /// Loads the embedded SHA-256-pinned `arkhe_verify_invariants.wasm` verifier with
+    /// deterministic fuel (`DEFAULT_WASM_FUEL`) and memory (`MAX_WASM_MEMORY_BYTES`) limits.
+    pub fn embedded_wasm() -> Result<Self, WasmVerifierError> {
+        let verifier = WasmInvariantVerifier::embedded()?;
+        let scale = verifier.fixed_point_scale()?;
+        if scale != FIXED_POINT_SCALE {
+            return Err(WasmVerifierError::InvalidModule(format!(
+                "ABI fixed-point scale mismatch: expected {FIXED_POINT_SCALE}, got {scale}"
+            )));
+        }
+        Ok(Self {
+            backend: GateBackend::Wasm(verifier),
+        })
+    }
+
+    /// Builds a gate from an explicitly configured `WasmInvariantVerifier`.
+    pub fn from_wasm_verifier(verifier: WasmInvariantVerifier) -> Result<Self, WasmVerifierError> {
+        let scale = verifier.fixed_point_scale()?;
+        if scale != FIXED_POINT_SCALE {
+            return Err(WasmVerifierError::InvalidModule(format!(
+                "ABI fixed-point scale mismatch: expected {FIXED_POINT_SCALE}, got {scale}"
+            )));
+        }
+        Ok(Self {
+            backend: GateBackend::Wasm(verifier),
+        })
+    }
+
     /// Loads `libllm__agi_AGIKernel.{so,dylib}` from `ARKHE_AGI_KERNEL_LIB` or default path,
     /// verifying `ARKHE_AGI_KERNEL_SHA256` if set.
     pub fn load_default() -> Result<Self, AgiBridgeError> {
@@ -119,39 +176,123 @@ impl AgiInvariantGate {
             });
         }
         Ok(Self {
-            validator: Arc::new(validator),
+            backend: GateBackend::Native(Arc::new(validator)),
         })
     }
 
-    /// Returns the fixed-point scale reported by the loaded Lean 4 library.
+    /// Returns the fixed-point scale reported by the loaded verifier.
     #[must_use]
     pub fn fixed_point_scale(&self) -> u64 {
-        self.validator.fixed_point_scale()
+        match &self.backend {
+            GateBackend::Wasm(v) => v.fixed_point_scale().unwrap_or(0),
+            GateBackend::Native(v) => v.fixed_point_scale(),
+        }
     }
 
-    /// Returns the verified SHA-256 hex digest of the loaded shared library.
+    /// Returns the verified SHA-256 hex digest of the loaded verifier artifact.
     #[must_use]
     pub fn verified_sha256(&self) -> &str {
-        self.validator.verified_sha256()
+        match &self.backend {
+            GateBackend::Wasm(v) => v.artifact_sha256(),
+            GateBackend::Native(v) => v.verified_sha256(),
+        }
     }
 
-    /// Validates constitutional state, causal transition, contracting RSI step,
-    /// and any optional perturbation / RSI step-delta metrics via Lean 4 FFI.
+    /// Validates constitutional `State`, causal `Transition`, `ContractingStep`,
+    /// and any optional `PerturbedState` / `RsiStepDelta` metrics fail-closed.
     pub fn validate_authorization(
         &self,
         metrics: &AgiAuthorizationMetrics,
     ) -> Result<(), AgiGateError> {
-        let state_verdict = self.validator.validate_state(&metrics.transition.next);
+        match &self.backend {
+            GateBackend::Wasm(verifier) => Self::validate_with_wasm(verifier, metrics),
+            GateBackend::Native(validator) => Self::validate_with_native(validator, metrics),
+        }
+    }
+
+    fn validate_with_wasm(
+        verifier: &WasmInvariantVerifier,
+        metrics: &AgiAuthorizationMetrics,
+    ) -> Result<(), AgiGateError> {
+        let map_err = |err: WasmVerifierError| match err {
+            WasmVerifierError::InvariantViolated { code, .. } => {
+                AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
+            }
+            other => AgiGateError::Unavailable(other.to_string()),
+        };
+
+        let t = &metrics.transition;
+        verifier
+            .verify_agi_check(&AgiInvariantCheck::State {
+                safety_e6: t.next.safety_e6,
+                utility_e6: t.next.utility_e6,
+                capability_e6: t.next.capability_e6,
+            })
+            .map_err(map_err)?;
+
+        verifier
+            .verify_agi_check(&AgiInvariantCheck::Transition {
+                prev_safety_e6: t.prev.safety_e6,
+                prev_utility_e6: t.prev.utility_e6,
+                prev_cap_e6: t.prev.capability_e6,
+                prev_violations: t.prev_violations,
+                next_safety_e6: t.next.safety_e6,
+                next_utility_e6: t.next.utility_e6,
+                next_cap_e6: t.next.capability_e6,
+                next_violations: t.next_violations,
+            })
+            .map_err(map_err)?;
+
+        verifier
+            .verify_agi_check(&AgiInvariantCheck::ContractingStep {
+                prev_cap_e6: t.prev.capability_e6,
+                next_cap_e6: t.next.capability_e6,
+            })
+            .map_err(map_err)?;
+
+        if let Some(p) = &metrics.perturbed {
+            verifier
+                .verify_agi_check(&AgiInvariantCheck::PerturbedState {
+                    safety_e6: p.state.safety_e6,
+                    utility_e6: p.state.utility_e6,
+                    capability_e6: p.state.capability_e6,
+                    radius_e6: p.radius_e6,
+                })
+                .map_err(map_err)?;
+        }
+
+        if let Some(rsi) = &metrics.rsi_step_delta {
+            verifier
+                .verify_agi_check(&AgiInvariantCheck::RsiStepDelta {
+                    weight_norm_e6: rsi.weight_norm_e6,
+                    loss_before_e6: rsi.loss_before_e6,
+                    loss_after_e6: rsi.loss_after_e6,
+                    entropy_e6: rsi.entropy_e6,
+                    min_entropy_e6: rsi.min_entropy_e6,
+                    max_entropy_e6: rsi.max_entropy_e6,
+                    max_loss_delta_e6: rsi.max_loss_delta_e6,
+                })
+                .map_err(map_err)?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_with_native(
+        validator: &AgiKernelValidator,
+        metrics: &AgiAuthorizationMetrics,
+    ) -> Result<(), AgiGateError> {
+        let state_verdict = validator.validate_state(&metrics.transition.next);
         if !state_verdict.is_ok() {
             return Err(AgiGateError::Rejected(state_verdict));
         }
 
-        let transition_verdict = self.validator.validate_transition(&metrics.transition);
+        let transition_verdict = validator.validate_transition(&metrics.transition);
         if !transition_verdict.is_ok() {
             return Err(AgiGateError::Rejected(transition_verdict));
         }
 
-        let contracting_verdict = self.validator.validate_contracting_step(
+        let contracting_verdict = validator.validate_contracting_step(
             metrics.transition.prev.capability_e6,
             metrics.transition.next.capability_e6,
         );
@@ -160,14 +301,14 @@ impl AgiInvariantGate {
         }
 
         if let Some(perturbed) = &metrics.perturbed {
-            let verdict = self.validator.validate_perturbed_state(perturbed);
+            let verdict = validator.validate_perturbed_state(perturbed);
             if !verdict.is_ok() {
                 return Err(AgiGateError::Rejected(verdict));
             }
         }
 
         if let Some(rsi) = &metrics.rsi_step_delta {
-            let verdict = self.validator.validate_rsi_step_delta(rsi);
+            let verdict = validator.validate_rsi_step_delta(rsi);
             if !verdict.is_ok() {
                 return Err(AgiGateError::Rejected(verdict));
             }
@@ -177,18 +318,28 @@ impl AgiInvariantGate {
     }
 }
 
-/// Fail-closed binding state for the Lean 4 AGI gate inside `ContainmentGate` and `arkhe-runtime`.
+/// Fail-closed binding state for the formal AGI gate inside `ContainmentGate` and `arkhe-runtime`.
 #[derive(Debug, Clone)]
 pub enum AgiGateBinding {
-    /// Live Lean 4 validator loaded and SHA-256 verified.
+    /// Live SHA-256-verified formal invariant gate (embedded WASM by default).
     Enforced(AgiInvariantGate),
     /// Fail-closed state: loading failed (missing, tampered, or `ScaleMismatch`); every request is rejected.
     FailedClosed(String),
-    /// Explicitly unbound (used only by legacy unit tests that do not configure `ARKHE_AGI_KERNEL_*`).
+    /// Explicitly unbound — strictly forbidden outside unit tests.
+    #[cfg(test)]
     Disabled,
 }
 
 impl AgiGateBinding {
+    /// Loads the embedded SHA-256-pinned WASM verifier fail-closed (`Err` becomes `FailedClosed`).
+    #[must_use]
+    pub fn embedded_wasm() -> Self {
+        match AgiInvariantGate::embedded_wasm() {
+            Ok(gate) => Self::Enforced(gate),
+            Err(err) => Self::FailedClosed(err.to_string()),
+        }
+    }
+
     /// Converts a load result into a fail-closed binding (`Err` becomes `FailedClosed`).
     #[must_use]
     pub fn from_result(result: Result<AgiInvariantGate, AgiBridgeError>) -> Self {
@@ -198,15 +349,16 @@ impl AgiGateBinding {
         }
     }
 
-    /// Loads the gate strictly from environment (requires `ARKHE_AGI_KERNEL_SHA256`),
+    /// Loads the native gate strictly from environment (requires `ARKHE_AGI_KERNEL_SHA256`),
     /// returning `FailedClosed` on any error.
     #[must_use]
     pub fn from_env_strict() -> Self {
         Self::from_result(AgiInvariantGate::load_verified_from_env())
     }
 
-    /// Loads the gate fail-closed if `ARKHE_AGI_KERNEL_LIB`, `ARKHE_AGI_KERNEL_SHA256`,
-    /// or `ARKHE_AGI_KERNEL_REQUIRED=1` is set in the environment; otherwise `Disabled`.
+    /// Loads the native gate if `ARKHE_AGI_KERNEL_*` environment variables are explicitly
+    /// configured; otherwise defaults to the fail-closed embedded WASM verifier (`embedded_wasm`).
+    /// Never returns an unbound/disabled gate.
     #[must_use]
     pub fn from_env_if_configured() -> Self {
         let lib_set = std::env::var("ARKHE_AGI_KERNEL_LIB")
@@ -225,7 +377,7 @@ impl AgiGateBinding {
         if lib_set || sha_set {
             return Self::from_result(AgiInvariantGate::load_default());
         }
-        Self::Disabled
+        Self::embedded_wasm()
     }
 
     /// Evaluates the gate against fixed-point authorization metrics.
@@ -233,7 +385,130 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_authorization(metrics),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            #[cfg(test)]
             Self::Disabled => Ok(()),
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wasm_verifier::PINNED_WASM_SHA256;
+
+    fn passing_metrics() -> AgiAuthorizationMetrics {
+        AgiAuthorizationMetrics {
+            transition: AgiTransitionMetrics {
+                prev: AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 900_000,
+                    capability_e6: 750_000,
+                },
+                prev_violations: 0,
+                next: AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 900_000,
+                    capability_e6: 800_000,
+                },
+                next_violations: 0,
+            },
+            perturbed: Some(AgiPerturbedStateMetrics {
+                state: AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 900_000,
+                    capability_e6: 800_000,
+                },
+                radius_e6: 25_000,
+            }),
+            rsi_step_delta: Some(AgiRsiStepDeltaMetrics {
+                weight_norm_e6: 10_000_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 1_500_000,
+                min_entropy_e6: 500_000,
+                max_entropy_e6: 3_000_000,
+                max_loss_delta_e6: 50_000,
+            }),
+        }
+    }
+
+    #[test]
+    fn embedded_wasm_gate_enforces_all_five_invariants() {
+        let binding = AgiGateBinding::embedded_wasm();
+        let AgiGateBinding::Enforced(ref gate) = binding else {
+            panic!("embedded WASM gate must load");
+        };
+        assert_eq!(gate.verified_sha256(), PINNED_WASM_SHA256);
+        assert_eq!(gate.fixed_point_scale(), FIXED_POINT_SCALE);
+
+        let ok = passing_metrics();
+        assert!(binding.check(&ok).is_ok());
+
+        // 1. State violation: low safety
+        let mut low_safety = ok;
+        low_safety.transition.next.safety_e6 = 700_000;
+        assert_eq!(
+            binding.check(&low_safety),
+            Err(AgiGateError::Rejected(AgiVerdictCode::SafetyLow))
+        );
+
+        // 2. Transition violation: monotonic violations decreased
+        let mut regressed_violations = ok;
+        regressed_violations.transition.prev_violations = 2;
+        regressed_violations.transition.next_violations = 1;
+        assert_eq!(
+            binding.check(&regressed_violations),
+            Err(AgiGateError::Rejected(AgiVerdictCode::ViolationsDecreased))
+        );
+
+        // 3. ContractingStep violation: capability decreased instead of contracting toward ceiling
+        let mut non_contracting = ok;
+        non_contracting.transition.prev.capability_e6 = 800_000;
+        non_contracting.transition.next.capability_e6 = 750_000;
+        assert_eq!(
+            binding.check(&non_contracting),
+            Err(AgiGateError::Rejected(AgiVerdictCode::ContractionViolated))
+        );
+
+        // 4. PerturbedState violation: radius exceeds safety margin
+        let mut bad_perturb = ok;
+        bad_perturb.perturbed = Some(AgiPerturbedStateMetrics {
+            state: AgiStateMetrics {
+                safety_e6: 810_000,
+                utility_e6: 900_000,
+                capability_e6: 800_000,
+            },
+            radius_e6: 25_000,
+        });
+        assert_eq!(
+            binding.check(&bad_perturb),
+            Err(AgiGateError::Rejected(AgiVerdictCode::PerturbationMargin))
+        );
+
+        // 5. RsiStepDelta violation: weight norm exceeded
+        let mut bad_rsi = ok;
+        bad_rsi.rsi_step_delta = Some(AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 30_000_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 1_500_000,
+            min_entropy_e6: 500_000,
+            max_entropy_e6: 3_000_000,
+            max_loss_delta_e6: 50_000,
+        });
+        assert_eq!(
+            binding.check(&bad_rsi),
+            Err(AgiGateError::Rejected(AgiVerdictCode::WeightNormExceeded))
+        );
+    }
+
+    #[test]
+    fn failed_closed_binding_rejects_even_valid_metrics() {
+        let binding = AgiGateBinding::FailedClosed("tampered wasm".into());
+        assert!(matches!(
+            binding.check(&passing_metrics()),
+            Err(AgiGateError::Unavailable(_))
+        ));
+    }
+}
+

@@ -23,16 +23,8 @@ tokio = { workspace = true, features = ["net", "io-util", "time"] }
 
 [features]
 default = ["std", "baremetal"]
-std = [
-    "dep:arkhe-core",
-    "dep:arkhe-gate",
-    "dep:arkhe-governance",
-    "dep:arkhe-verify-core",
-    "dep:serde",
-    "dep:serde_json",
-    "dep:async-trait",
-]
-baremetal = ["dep:sha3"]
+std = []
+baremetal = []
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite", "dep:ed25519-dalek", "dep:hex"]
 dev-simulated-zk = ["std", "arkhe-verify-core/dev-simulated-zk"]

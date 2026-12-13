@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use arkhe_cognition_bridge::{CognitiveProposal, PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
@@ -9,7 +11,8 @@ use arkhe_core::{
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{
     broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
-    classify, AuthorizationDecision, Classification, ContainmentGate, GateDecision,
+    classify, AgiAuthorizationMetrics, AuthorizationDecision, Classification, ContainmentGate,
+    GateDecision,
 };
 use arkhe_verify_core::pipeline_receipt::{
     AgiPipelineReceiptBundle, EXECUTION_RECEIPT_ENVELOPE_DOMAIN, KIND_COGNITIVE_PROPOSAL,
@@ -83,14 +86,39 @@ impl<R: PolicyResolver> Runtime<R> {
         }
     }
 
+    /// Evaluates the full embedded WASM / Lean 4 formal authorization contract
+    /// (`State`, `Transition`, `ContractingStep`, `PerturbedState`, `RsiStepDelta`).
+    /// Always fails closed if the verifier is missing, errors, or returns a non-`Ok` verdict.
+    pub fn verify_authorization(
+        &self,
+        verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
+        metrics: &AgiAuthorizationMetrics,
+    ) -> Result<lean_bridge::AgiVerdictCode, AuthorizationDecision> {
+        let Some(verifier) = verifier else {
+            return Err(AuthorizationDecision::Reject {
+                reason: "formal verifier unavailable (fail-closed)".into(),
+            });
+        };
+        match verifier.verify_authorization(metrics) {
+            Ok(verdict) if verdict.is_ok() => Ok(verdict),
+            Ok(verdict) => Err(AuthorizationDecision::Reject {
+                reason: format!("lean 4 formal verdict rejected: {verdict}"),
+            }),
+            Err(err) => Err(AuthorizationDecision::Reject {
+                reason: format!("formal verifier unavailable: {err}"),
+            }),
+        }
+    }
+
     /// Evaluates the fail-closed `Gate::decide` capability check attached to `ContainmentGate`.
     pub fn check_capability_gate(&self, intent: &WorkIntent, now: i64) -> GateDecision {
         let now_u64 = u64::try_from(now).unwrap_or(u64::MAX);
         self.gate.check_work_capability(intent, now_u64)
     }
 
-    /// Authorize a protected intent with Lean 4 formal verification (`AgiVerdictCode::Ok`)
-    /// and fail-closed `Gate::decide` capability check before `ContainmentGate` admission.
+    /// Authorize a protected intent with embedded WASM / Lean 4 formal verification
+    /// (`AgiVerdictCode::Ok`) and fail-closed `Gate::decide` capability check before
+    /// `ContainmentGate` admission.
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_protected_work_with_formal<E: EvidenceReader>(
         &self,
@@ -104,7 +132,8 @@ impl<R: PolicyResolver> Runtime<R> {
         human_review: Option<&HumanReviewEvidence>,
         now: i64,
     ) -> AuthorizationDecision {
-        if let Err(rejection) = self.verify_formal_state(formal_verifier, formal_state) {
+        let agi_metrics = lean_bridge::authorization_metrics_from_state(*formal_state, None);
+        if let Err(rejection) = self.verify_authorization(formal_verifier, &agi_metrics) {
             return rejection;
         }
         self.authorize_protected_work(
@@ -115,13 +144,45 @@ impl<R: PolicyResolver> Runtime<R> {
             review_decision,
             human_review,
             now,
+            &agi_metrics,
+        )
+        .await
+    }
+
+    /// Authorize a protected intent with explicit runtime-derived `AgiAuthorizationMetrics`
+    /// verified by both the formal verifier and `ContainmentGate`'s embedded WASM gate.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_protected_work_with_metrics<E: EvidenceReader>(
+        &self,
+        evidence: &E,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        formal_verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
+        agi_metrics: &AgiAuthorizationMetrics,
+        review_decision: Option<&ReviewDecision>,
+        human_review: Option<&HumanReviewEvidence>,
+        now: i64,
+    ) -> AuthorizationDecision {
+        if let Err(rejection) = self.verify_authorization(formal_verifier, agi_metrics) {
+            return rejection;
+        }
+        self.authorize_protected_work(
+            evidence,
+            intent,
+            record,
+            policy,
+            review_decision,
+            human_review,
+            now,
+            agi_metrics,
         )
         .await
     }
 
     /// Authorize a protected intent using admitted evidence (and optional review routing).
     /// Enforces `Gate::decide` fail-closed when capability gate enforcement is active, and
-    /// always routes through `ContainmentGate::authorize_admitted` or
+    /// always routes through `ContainmentGate::authorize_admitted_with_metrics` or
     /// `ContainmentGate::authorize_routed_admitted` instead of synchronous `authorize`.
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_protected_work<E: EvidenceReader>(
@@ -133,6 +194,7 @@ impl<R: PolicyResolver> Runtime<R> {
         review_decision: Option<&ReviewDecision>,
         human_review: Option<&HumanReviewEvidence>,
         now: i64,
+        agi_metrics: &AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
         if self.gate.capability_gate_enforced() {
             let now_u64 = match u64::try_from(now) {
@@ -161,12 +223,13 @@ impl<R: PolicyResolver> Runtime<R> {
                         decision,
                         human_review,
                         now,
+                        agi_metrics,
                     )
                     .await
             }
             None => {
                 self.gate
-                    .authorize_admitted(intent, record, policy, evidence)
+                    .authorize_admitted_with_metrics(intent, record, policy, evidence, agi_metrics)
                     .await
             }
         }
@@ -219,7 +282,7 @@ impl<R: PolicyResolver> Runtime<R> {
             .map_err(WorkCommitError::Storage)
     }
 
-    /// Authorize and commit a protected intent via `authorize_admitted` or
+    /// Authorize and commit a protected intent via `authorize_admitted_with_metrics` or
     /// `authorize_routed_admitted`, persisting the authorization envelope after
     /// verifying admitted analysis and optional human review evidence.
     #[allow(clippy::too_many_arguments)]
@@ -238,6 +301,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 "admitted authorization path is for protected intents".into(),
             ));
         }
+        let agi_metrics = AgiAuthorizationMetrics::from_admitted_worker(record);
         let authorization_ref = match self
             .authorize_protected_work(
                 store,
@@ -247,6 +311,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 review_decision,
                 human_review,
                 now,
+                &agi_metrics,
             )
             .await
         {
@@ -308,6 +373,7 @@ impl<R: PolicyResolver> Runtime<R> {
         X: AsyncCapabilityExecutor,
     {
         // Layer 1: Bounded cognitive proposal (never holds execution authority).
+        let telemetry_for_metrics = telemetry.clone();
         let evaluation = self
             .evaluate_cognitive_proposal_async(bridge, intent.clone(), telemetry, policy.clone())
             .await;
@@ -325,11 +391,21 @@ impl<R: PolicyResolver> Runtime<R> {
             .await
             .map_err(GovernedPipelineError::Storage)?;
 
-        // Layer 2: Lean 4 formal verification (fail-closed; AgiVerdictCode::Ok required).
-        let state = match formal_state_override {
-            Some(s) => s,
-            None => lean_bridge::AgiStateMetrics::from_cognitive_proposal(&evaluation.proposal)
-                .map_err(|e| GovernedPipelineError::FormalVerifierUnavailable(e.to_string()))?,
+        // Layer 2: Embedded WASM / Lean 4 formal verification (fail-closed; AgiVerdictCode::Ok required).
+        let agi_metrics = match formal_state_override {
+            Some(s) => lean_bridge::authorization_metrics_from_state(s, None),
+            None => lean_bridge::derive_authorization_metrics(
+                admitted_analysis,
+                &evaluation.proposal,
+                Some(&telemetry_for_metrics),
+                None,
+            )
+            .map_err(|e| GovernedPipelineError::FormalVerifierUnavailable(e.to_string()))?,
+        };
+        let state = lean_bridge::AgiStateMetrics {
+            safety_e6: agi_metrics.transition.next.safety_e6,
+            utility_e6: agi_metrics.transition.next.utility_e6,
+            capability_e6: agi_metrics.transition.next.capability_e6,
         };
         let Some(verifier) = formal_verifier else {
             return Err(GovernedPipelineError::FormalVerifierUnavailable(
@@ -337,7 +413,7 @@ impl<R: PolicyResolver> Runtime<R> {
             ));
         };
         let verdict = verifier
-            .verify_state(&state)
+            .verify_authorization(&agi_metrics)
             .map_err(|e| GovernedPipelineError::FormalVerifierUnavailable(e.to_string()))?;
 
         let formal_record = lean_bridge::FormalVerdictRecord {
@@ -369,13 +445,13 @@ impl<R: PolicyResolver> Runtime<R> {
 
         // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
         let authorization_ref = match self
-            .authorize_protected_work_with_formal(
+            .authorize_protected_work_with_metrics(
                 store,
                 intent,
                 admitted_analysis,
                 policy,
                 Some(verifier),
-                &state,
+                &agi_metrics,
                 review_decision,
                 human_review,
                 now,

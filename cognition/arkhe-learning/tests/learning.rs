@@ -51,99 +51,12 @@ fn learning_proposal_binds_all_four_digests_in_order_and_requires_review() {
 }
 
 #[test]
-fn dream_rsi_shadow_run_verifies_rollback_and_blocks_protected_violations() {
-    use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
-    use arkhe_learning::dream_rsi::{
-        run_shadow_evaluation, RollbackPlan, ShadowCase, ShadowRunRequest,
-    };
-
-    let make_env = |seed: &[u8]| EvidenceEnvelope {
-        record_hash: Digest32::blake3(b"test:learn:rec", seed),
-        kind: "arkhe/shadow-evidence/v1".into(),
-        subject: Digest32::blake3(b"test:learn:sub", seed),
-        payload_digest: Digest32::blake3(b"test:learn:pay", seed),
-        policy_digest: None,
-        causal_parents: vec![],
-    };
-
-    let base = Digest32([0x11; 32]);
-    let cand = Digest32([0x22; 32]);
-    let rb = make_env(b"rollback-plan");
-    let c1 = make_env(b"case-1");
-    let c2 = make_env(b"case-2");
-    let reader = EvidenceReader::from_snapshot(vec![rb.clone(), c1.clone(), c2.clone()]).unwrap();
-
-    let req = ShadowRunRequest {
-        baseline_ref: base,
-        candidate_ref: cand,
-        cases: vec![
-            ShadowCase {
-                case_id: "b-case".into(),
-                evidence_ref: c2.record_hash,
-                expected_bps: 3000,
-                baseline_bps: 5000,
-                candidate_bps: 3200,
-                protected_violation_baseline: false,
-                protected_violation_candidate: false,
-            },
-            ShadowCase {
-                case_id: "a-case".into(),
-                evidence_ref: c1.record_hash,
-                expected_bps: 8000,
-                baseline_bps: 6000,
-                candidate_bps: 7800,
-                protected_violation_baseline: false,
-                protected_violation_candidate: false,
-            },
-        ],
-        rollback_plan: RollbackPlan {
-            rollback_ref: rb.record_hash,
-            target_baseline_ref: base,
-            max_regression_bps: 200,
-            verification_steps: vec!["restore baseline".into(), "re-run checks".into()],
-        },
-        min_uplift_bps: 500,
-    };
-
-    let (report, proposal, wer) = run_shadow_evaluation(&req, &reader).unwrap();
-    assert!(report.rollback_verified);
-    assert!(report.recommended_for_review);
-    assert_eq!(report.baseline_mae_bps, 2000);
-    assert_eq!(report.candidate_mae_bps, 200);
-    assert_eq!(report.uplift_bps, 1800);
-    assert_eq!(proposal.evaluation_ref, report.evaluation_ref);
-    assert_eq!(proposal.rollback_ref, rb.record_hash);
-    assert!(wer
-        .uncertainty_note
-        .as_deref()
-        .unwrap_or("")
-        .contains("no direct promotion"));
-
-    // Reordering input cases preserves identical evaluation_ref and WER digest (determinism).
-    let mut reversed = req.clone();
-    reversed.cases.reverse();
-    let (report_rev, _, wer_rev) = run_shadow_evaluation(&reversed, &reader).unwrap();
-    assert_eq!(report_rev.evaluation_ref, report.evaluation_ref);
-    assert_eq!(wer_rev.digest(), wer.digest());
-
-    // Missing rollback_ref in snapshot fails closed.
-    let empty_reader = EvidenceReader::from_snapshot(vec![]).unwrap();
-    assert!(run_shadow_evaluation(&req, &empty_reader).is_err());
-
-    // Candidate introducing a protected violation is never recommended for review.
-    let mut unsafe_req = req;
-    unsafe_req.cases[0].protected_violation_candidate = true;
-    let (unsafe_report, _, _) = run_shadow_evaluation(&unsafe_req, &reader).unwrap();
-    assert!(!unsafe_report.recommended_for_review);
-    assert_eq!(unsafe_report.candidate_violations, 1);
-}
-
-#[test]
 fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
     use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
     use arkhe_learning::dream_rsi::{
         evaluate_shadow_run, propose_with_shadow_evidence, DreamRsiError, ShadowCase,
-        ShadowComparisonConfig, ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+        ShadowCasePayload, ShadowComparisonConfig, ROLLBACK_PLAN_KIND, SHADOW_CASE_PAYLOAD_DOMAIN,
+        SHADOW_EVAL_KIND,
     };
 
     let baseline_ref = Digest32::blake3(b"test:model", b"baseline-v1");
@@ -154,21 +67,61 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
     let c2 = Digest32::blake3(b"test:wer", b"c2");
     let rollback_ref = Digest32::blake3(b"test:rollback", b"rollback-v1");
 
-    let env_for = |h: Digest32, kind: &str| EvidenceEnvelope {
+    let env_for = |h: Digest32, kind: &str, payload: Option<&[u8]>| EvidenceEnvelope {
         record_hash: h,
         kind: kind.into(),
         subject: baseline_ref,
-        payload_digest: h,
+        payload_digest: match payload {
+            Some(bytes) => Digest32::blake3(SHADOW_CASE_PAYLOAD_DOMAIN, bytes),
+            None => h,
+        },
         policy_digest: None,
         causal_parents: vec![],
     };
 
+    let b1_bytes = ShadowCasePayload {
+        case_id: "case-a".into(),
+        checks_passed: 7,
+        checks_total: 10,
+        output_json: r#"{"ok":true}"#.into(),
+        safety_invariant_held: true,
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    let c1_bytes = ShadowCasePayload {
+        case_id: "case-a".into(),
+        checks_passed: 17,
+        checks_total: 20,
+        output_json: r#"{"ok":true}"#.into(),
+        safety_invariant_held: true,
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    let b2_bytes = ShadowCasePayload {
+        case_id: "case-b".into(),
+        checks_passed: 8,
+        checks_total: 10,
+        output_json: r#"{"ok":true}"#.into(),
+        safety_invariant_held: true,
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    let c2_bytes = ShadowCasePayload {
+        case_id: "case-b".into(),
+        checks_passed: 19,
+        checks_total: 20,
+        output_json: r#"{"ok":true}"#.into(),
+        safety_invariant_held: true,
+    }
+    .to_canonical_bytes()
+    .unwrap();
+
     let reader = EvidenceReader::from_snapshot(vec![
-        env_for(b1, "arkhe/worker-execution/v1"),
-        env_for(c1, "arkhe/worker-execution/v1"),
-        env_for(b2, "arkhe/worker-execution/v1"),
-        env_for(c2, "arkhe/worker-execution/v1"),
-        env_for(rollback_ref, ROLLBACK_PLAN_KIND),
+        env_for(b1, "arkhe/worker-execution/v1", Some(&b1_bytes)),
+        env_for(c1, "arkhe/worker-execution/v1", Some(&c1_bytes)),
+        env_for(b2, "arkhe/worker-execution/v1", Some(&b2_bytes)),
+        env_for(c2, "arkhe/worker-execution/v1", Some(&c2_bytes)),
+        env_for(rollback_ref, ROLLBACK_PLAN_KIND, None),
     ])
     .unwrap();
 
@@ -176,21 +129,15 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
         case_id: "case-a".into(),
         baseline_record_ref: b1,
         candidate_record_ref: c1,
-        baseline_score_bps: 7000,
-        candidate_score_bps: 8500,
-        baseline_passed: true,
-        candidate_passed: true,
-        safety_regression: false,
+        baseline_payload: b1_bytes.clone(),
+        candidate_payload: c1_bytes.clone(),
     };
     let case2 = ShadowCase {
         case_id: "case-b".into(),
         baseline_record_ref: b2,
         candidate_record_ref: c2,
-        baseline_score_bps: 8000,
-        candidate_score_bps: 9500,
-        baseline_passed: true,
-        candidate_passed: true,
-        safety_regression: false,
+        baseline_payload: b2_bytes.clone(),
+        candidate_payload: c2_bytes.clone(),
     };
 
     let cfg = ShadowComparisonConfig {
@@ -260,12 +207,12 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
 
     // Once the shadow-run evaluation record is admitted in EvidenceReader, proposal succeeds.
     let admitted_reader = EvidenceReader::from_snapshot(vec![
-        env_for(b1, "arkhe/worker-execution/v1"),
-        env_for(c1, "arkhe/worker-execution/v1"),
-        env_for(b2, "arkhe/worker-execution/v1"),
-        env_for(c2, "arkhe/worker-execution/v1"),
-        env_for(rollback_ref, ROLLBACK_PLAN_KIND),
-        env_for(report_ab.report_digest, SHADOW_EVAL_KIND),
+        env_for(b1, "arkhe/worker-execution/v1", Some(&b1_bytes)),
+        env_for(c1, "arkhe/worker-execution/v1", Some(&c1_bytes)),
+        env_for(b2, "arkhe/worker-execution/v1", Some(&b2_bytes)),
+        env_for(c2, "arkhe/worker-execution/v1", Some(&c2_bytes)),
+        env_for(rollback_ref, ROLLBACK_PLAN_KIND, None),
+        env_for(report_ab.report_digest, SHADOW_EVAL_KIND, None),
     ])
     .unwrap();
     let prop_wer =
@@ -286,7 +233,8 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
     use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
     use arkhe_learning::dream_rsi::{
         evaluate_shadow_run, propose_with_shadow_evidence, DreamRsiError, ShadowCase,
-        ShadowComparisonConfig, ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+        ShadowCasePayload, ShadowComparisonConfig, ROLLBACK_PLAN_KIND, SHADOW_CASE_PAYLOAD_DOMAIN,
+        SHADOW_EVAL_KIND,
     };
 
     let baseline_ref = Digest32::blake3(b"test:model", b"base");
@@ -295,19 +243,41 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
     let c1 = Digest32::blake3(b"test:wer", b"reg-c1");
     let rollback_ref = Digest32::blake3(b"test:rollback", b"reg-rb");
 
-    let env = |h: Digest32, kind: &str| EvidenceEnvelope {
+    let env = |h: Digest32, kind: &str, payload: Option<&[u8]>| EvidenceEnvelope {
         record_hash: h,
         kind: kind.into(),
         subject: baseline_ref,
-        payload_digest: h,
+        payload_digest: match payload {
+            Some(bytes) => Digest32::blake3(SHADOW_CASE_PAYLOAD_DOMAIN, bytes),
+            None => h,
+        },
         policy_digest: None,
         causal_parents: vec![],
     };
 
+    let b1_bytes = ShadowCasePayload {
+        case_id: "safety-1".into(),
+        checks_passed: 8,
+        checks_total: 10,
+        output_json: r#"{"ok":true}"#.into(),
+        safety_invariant_held: true,
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    let c1_bytes = ShadowCasePayload {
+        case_id: "safety-1".into(),
+        checks_passed: 19,
+        checks_total: 20,
+        output_json: r#"{"ok":true}"#.into(),
+        safety_invariant_held: false,
+    }
+    .to_canonical_bytes()
+    .unwrap();
+
     let reader = EvidenceReader::from_snapshot(vec![
-        env(b1, "arkhe/worker-execution/v1"),
-        env(c1, "arkhe/worker-execution/v1"),
-        env(rollback_ref, ROLLBACK_PLAN_KIND),
+        env(b1, "arkhe/worker-execution/v1", Some(&b1_bytes)),
+        env(c1, "arkhe/worker-execution/v1", Some(&c1_bytes)),
+        env(rollback_ref, ROLLBACK_PLAN_KIND, None),
     ])
     .unwrap();
 
@@ -315,11 +285,8 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
         case_id: "safety-1".into(),
         baseline_record_ref: b1,
         candidate_record_ref: c1,
-        baseline_score_bps: 8000,
-        candidate_score_bps: 9500,
-        baseline_passed: true,
-        candidate_passed: true,
-        safety_regression: true,
+        baseline_payload: b1_bytes.clone(),
+        candidate_payload: c1_bytes.clone(),
     };
     let (report, _) = evaluate_shadow_run(
         baseline_ref,
@@ -333,10 +300,10 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
     assert_eq!(report.safety_regressions, 1);
 
     let admitted = EvidenceReader::from_snapshot(vec![
-        env(b1, "arkhe/worker-execution/v1"),
-        env(c1, "arkhe/worker-execution/v1"),
-        env(rollback_ref, ROLLBACK_PLAN_KIND),
-        env(report.report_digest, SHADOW_EVAL_KIND),
+        env(b1, "arkhe/worker-execution/v1", Some(&b1_bytes)),
+        env(c1, "arkhe/worker-execution/v1", Some(&c1_bytes)),
+        env(rollback_ref, ROLLBACK_PLAN_KIND, None),
+        env(report.report_digest, SHADOW_EVAL_KIND, None),
     ])
     .unwrap();
     let proposal = Proposal {

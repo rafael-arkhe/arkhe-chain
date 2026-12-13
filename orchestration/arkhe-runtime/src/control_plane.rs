@@ -528,6 +528,8 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         );
+        let agi_metrics =
+            arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&req.worker_record);
         let authorization_ref = match gate
             .authorize_routed_admitted(
                 &req.intent,
@@ -537,6 +539,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
                 &req.review_decision,
                 req.human_review.as_ref(),
                 now,
+                &agi_metrics,
             )
             .await
         {
