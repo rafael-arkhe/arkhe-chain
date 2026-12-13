@@ -1,5 +1,9 @@
 #![deny(unsafe_code)]
 
+pub mod attestation;
+pub mod constitutional;
+pub mod mcu_bridge;
+
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -16,13 +20,28 @@ use arkhe_core::{
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+pub use attestation::{
+    intersect_outcomes_fail_closed, AttestationError, AttestedAgiMetrics, AttestedAgiState,
+    AttestedPerturbedState, AttestedRsiStepDelta, ConstitutionalAttestationPayload,
+    SignedConstitutionalAttestation, CONSTITUTIONAL_ATTESTATION_DOMAIN,
+    DEFAULT_ATTESTATION_WINDOW_SECS,
+};
 pub use constitutional::{
     default_constitutional_enforcer, AntiExpansionVerifier, ConfinementVerifier,
     EpistemicEconomicVerifier, GovernanceGateVerifier, TcbEpistemicVerifier,
+    DEFAULT_MAX_EPOCH_WINDOW_SECS,
 };
 pub use constitutional_matrix::{
     ConstitutionalAuthorizationReceipt, ConstitutionalEnforcementMatrix, InvariantBinding,
     InvariantEvaluationRecord, MatrixCompletenessError, VerifierEngine,
+};
+pub use host_telemetry::{
+    HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle,
+    TelemetryAttestationError, VerifiedHostTelemetry, HOST_TELEMETRY_ATTESTATION_DOMAIN,
+};
+pub use safety_client::{
+    PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
+    SafetyPlaneStatus, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
 use std::{
     collections::BTreeMap,
@@ -61,6 +80,7 @@ pub trait CapabilityChecker: Send + Sync {
 pub struct UnixSocketCapabilityChecker {
     socket_path: Option<PathBuf>,
     timeout: Duration,
+    verifying_key: Option<ed25519_dalek::VerifyingKey>,
 }
 
 impl UnixSocketCapabilityChecker {
@@ -68,6 +88,7 @@ impl UnixSocketCapabilityChecker {
         Self {
             socket_path: Some(socket_path),
             timeout,
+            verifying_key: None,
         }
     }
 
@@ -76,6 +97,7 @@ impl UnixSocketCapabilityChecker {
         Self {
             socket_path: None,
             timeout: Duration::from_millis(DEFAULT_SAFETY_IPC_TIMEOUT_MS),
+            verifying_key: None,
         }
     }
 
@@ -93,10 +115,26 @@ impl UnixSocketCapabilityChecker {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let verifying_key = std::env::var("ARKHE_SAFETY_RECEIPT_VERIFYING_KEY_HEX")
+            .ok()
+            .and_then(|v| hex::decode(v.trim()).ok())
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .and_then(|arr| ed25519_dalek::VerifyingKey::from_bytes(&arr).ok());
         Self {
             socket_path,
             timeout: Duration::from_millis(timeout_ms),
+            verifying_key,
         }
+    }
+
+    /// Attaches the trusted Ed25519 verifying key for safety receipt validation (`CG-1`, `CG-5`).
+    pub fn with_verifying_key(mut self, verifying_key: ed25519_dalek::VerifyingKey) -> Self {
+        self.verifying_key = Some(verifying_key);
+        self
+    }
+
+    pub fn verifying_key(&self) -> Option<&ed25519_dalek::VerifyingKey> {
+        self.verifying_key.as_ref()
     }
 
     pub fn socket_path(&self) -> Option<&PathBuf> {
@@ -286,13 +324,17 @@ pub struct ContainmentGate<R: PolicyResolver> {
     capability_gate: CapabilityGate,
     enforce_capability_gate: bool,
     capability_checker: Option<Arc<dyn CapabilityChecker>>,
+    safety_plane_client: Option<Arc<dyn SafetyPlaneClient>>,
     safety_state: EStopState,
     emergency_stop: bool,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
     agi_gate: agi_gate::AgiGateBinding,
+    telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     constitutional_enforcer: ConstitutionalEnforcer,
     constitutional_matrix: ConstitutionalEnforcementMatrix,
     matrix_completeness: Result<(), MatrixCompletenessError>,
+    attestation_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    max_attestation_window_secs: i64,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -339,21 +381,58 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             },
             enforce_capability_gate: false,
             capability_checker: None,
+            safety_plane_client: None,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
             agi_gate,
+            telemetry_verifying_key: None,
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
+            attestation_verifying_key: None,
+            max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
         }
+    }
+
+    /// Configura a chave pública Ed25519 do serviço verificador isolado usada para
+    /// autenticar pacotes [`SignedConstitutionalAttestation`].
+    pub fn with_attestation_verifying_key(
+        mut self,
+        verifying_key: ed25519_dalek::VerifyingKey,
+    ) -> Self {
+        self.attestation_verifying_key = Some(verifying_key);
+        self
+    }
+
+    /// Define a janela temporal máxima (em segundos) aceita para tokens de atestação.
+    pub fn with_max_attestation_window(mut self, max_window_secs: i64) -> Self {
+        self.max_attestation_window_secs = max_window_secs;
+        self
+    }
+
+    /// Observa a chave pública Ed25519 configurada para verificação de atestações.
+    pub fn attestation_verifying_key(&self) -> Option<&ed25519_dalek::VerifyingKey> {
+        self.attestation_verifying_key.as_ref()
     }
 
     /// Replace the bound Lean 4 `AgiGateBinding` on an existing `ContainmentGate`.
     pub fn with_agi_gate_binding(mut self, agi_gate: agi_gate::AgiGateBinding) -> Self {
         self.agi_gate = agi_gate;
         self
+    }
+
+    /// Configura a chave pública Ed25519 imutável do host para verificação criptográfica
+    /// de [`SignedHostTelemetryBundle`] no kernel.
+    pub fn with_telemetry_verifying_key(mut self, key: ed25519_dalek::VerifyingKey) -> Self {
+        self.telemetry_verifying_key = Some(key);
+        self
+    }
+
+    /// Observação somente leitura da chave pública Ed25519 configurada para atestação do host.
+    pub fn telemetry_verifying_key(&self) -> Option<&ed25519_dalek::VerifyingKey> {
+        self.telemetry_verifying_key.as_ref()
     }
 
     /// Replace the constitutional enforcer on an existing `ContainmentGate`.
@@ -379,6 +458,87 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     pub fn with_capability_checker(mut self, checker: Arc<dyn CapabilityChecker>) -> Self {
         self.capability_checker = Some(checker);
         self
+    }
+
+    /// Attach a live `SafetyPlaneClient` over `SO_PEERCRED` Unix IPC (`CG-1`, `CG-5`).
+    pub fn with_safety_plane_client(mut self, client: Arc<dyn SafetyPlaneClient>) -> Self {
+        self.safety_plane_client = Some(client);
+        self
+    }
+
+    /// Phase 1 (pre-dispatch) fail-closed actuation check against `arkhe-safety-daemon` (`CG-1`, `CG-5`).
+    ///
+    /// Rejects if the daemon is unconfigured, unreachable, timed out, in a non-nominal watchdog
+    /// stage, under hardware E-stop, or rejects/fails to sign the pre-dispatch clamp check.
+    pub async fn authorize_actuation_pre_dispatch(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, AuthorizationDecision> {
+        let reject = |reason: String| AuthorizationDecision::Reject { reason };
+        if self.emergency_stop {
+            return Err(reject("emergency stop".into()));
+        }
+        let Some(client) = &self.safety_plane_client else {
+            return Err(reject("safety plane client unconfigured (fail-closed)".into()));
+        };
+        let status = client
+            .fetch_status()
+            .await
+            .map_err(|e| reject(format!("safety plane status unavailable: {e}")))?;
+        if !status.is_nominal_for_actuation() {
+            return Err(reject(format!(
+                "safety plane veto: state={:?} watchdog={} stage={:?} hw_estop={} sto={}",
+                status.safety_state,
+                status.watchdog_level,
+                status.watchdog_stage,
+                status.hardware_estop_active,
+                status.sto_latched
+            )));
+        }
+        let clamp_res = client
+            .check_pre_dispatch_clamp(cmd)
+            .await
+            .map_err(|e| reject(format!("safety plane pre-dispatch clamp failed: {e}")))?;
+        if !clamp_res.ok
+            || !clamp_res.pre_token_clamp_applied
+            || !clamp_res.released_to_wbc
+            || clamp_res.hardware_estop_active
+            || clamp_res.safety_state != EStopState::Nominal
+        {
+            return Err(reject(format!(
+                "safety plane rejected actuation: code={} state={:?} hw_estop={}",
+                clamp_res.code, clamp_res.safety_state, clamp_res.hardware_estop_active
+            )));
+        }
+        if let Some(receipt) = &clamp_res.receipt {
+            client
+                .verify_signed_receipt(receipt)
+                .map_err(|e| reject(format!("pre-dispatch receipt verification failed: {e}")))?;
+        } else {
+            return Err(reject("missing signed pre-dispatch safety receipt".into()));
+        }
+        Ok(clamp_res)
+    }
+
+    /// Phase 2 (post-execution) Ed25519 + BLAKE3 signed receipt verification (`CG-1`, `CG-5`).
+    pub fn verify_actuation_post_execution_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), AuthorizationDecision> {
+        let reject = |reason: String| AuthorizationDecision::Reject { reason };
+        let Some(client) = &self.safety_plane_client else {
+            return Err(reject("safety plane client unconfigured (fail-closed)".into()));
+        };
+        client
+            .verify_signed_receipt(receipt)
+            .map_err(|e| reject(format!("post-execution receipt verification failed: {e}")))?;
+        if receipt.hardware_estop_active || receipt.safety_state != EStopState::Nominal {
+            return Err(reject(format!(
+                "post-execution receipt recorded non-nominal safety state: {:?} hw_estop={}",
+                receipt.safety_state, receipt.hardware_estop_active
+            )));
+        }
+        Ok(())
     }
 
     /// Constrói um `ContainmentGate` tipado com `AgiGateBinding` explícito e
@@ -408,14 +568,18 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             },
             enforce_capability_gate: false,
             capability_checker: None,
+            safety_plane_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
             agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
+            telemetry_verifying_key: None,
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
+            attestation_verifying_key: None,
+            max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
         }
     }
 
@@ -434,14 +598,18 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             capability_gate,
             enforce_capability_gate: true,
             capability_checker: None,
+            safety_plane_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
             agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
+            telemetry_verifying_key: None,
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
+            attestation_verifying_key: None,
+            max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
         }
     }
 
@@ -644,6 +812,119 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self.resolver.resolve(intent, policy)
     }
 
+    fn verify_host_telemetry(
+        &self,
+        intent: &WorkIntent,
+        attestation: &SignedHostTelemetryBundle,
+    ) -> Result<VerifiedHostTelemetry, AuthorizationDecision> {
+        let Some(verifying_key) = &self.telemetry_verifying_key else {
+            return Err(AuthorizationDecision::Reject {
+                reason: TelemetryAttestationError::MissingVerifyingKey.to_string(),
+            });
+        };
+        let verified = attestation
+            .verify(verifying_key, intent.digest())
+            .map_err(|err| AuthorizationDecision::Reject {
+                reason: err.to_string(),
+            })?;
+        let op_class = OperationClass::from_intent_type(&intent.intent_type);
+        if matches!(
+            op_class,
+            OperationClass::StateMutation | OperationClass::AutonomousExpansion
+        ) {
+            if verified.metrics().perturbed.is_none() {
+                return Err(AuthorizationDecision::Reject {
+                    reason: format!(
+                        "AGI formal gate rejected: perturbation_radius_e6 obrigatório para {op_class:?}"
+                    ),
+                });
+            }
+            if verified.metrics().rsi_step_delta.is_none() {
+                return Err(AuthorizationDecision::Reject {
+                    reason: format!(
+                        "AGI formal gate rejected: rsi_step_delta obrigatório para {op_class:?}"
+                    ),
+                });
+            }
+        }
+        Ok(verified)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn derive_constitutional_signals(
+        &self,
+        intent: &WorkIntent,
+        worker_record: Option<&WorkerExecutionRecord>,
+        policy: &PolicyBinding,
+        evidence_admitted: bool,
+        policy_allowed: bool,
+        agi_gate_passed: bool,
+        verified_attestation: Option<&VerifiedHostTelemetry>,
+        now: Option<i64>,
+    ) -> ConstitutionalSignals {
+        let mut signals = ConstitutionalSignals::unverified();
+        let Some(att) = verified_attestation else {
+            return signals;
+        };
+
+        let op_class = OperationClass::from_intent_type(&intent.intent_type);
+        let payload = att.payload();
+        let metrics = att.metrics();
+        let effective_now = now.unwrap_or(payload.issued_at);
+
+        if !self.emergency_stop && self.matrix_completeness.is_ok() && policy_allowed {
+            signals.authority_origin = AuthorityOrigin::DeterministicKernel;
+        }
+        signals.discrete_outcomes_only = true;
+        if evidence_admitted && worker_record.is_some() {
+            signals.epistemic_class = EpistemicClass::VerifiedProof;
+        }
+        signals.canonical_hashing_valid = intent.digest() != Digest32::ZERO
+            && intent.operation_id() != Digest32::ZERO
+            && policy.policy_digest != Digest32::ZERO;
+        signals.replay_detected = intent.request_identity.0 == Digest32::ZERO;
+        signals.worker_self_check_passed = evidence_admitted
+            && worker_record.is_some_and(|w| {
+                !w.module_id.trim().is_empty()
+                    && !w.execution_id.trim().is_empty()
+                    && w.digest() != Digest32::ZERO
+            });
+        signals.package_hash_verified = self.wasm_verifier.is_ok()
+            && worker_record.is_none_or(|w| w.output_digest == intent.parameters_digest);
+        signals.evidence_expired = intent.claimed_created_at < 0
+            || payload.issued_at < 0
+            || payload.issued_at > effective_now;
+        signals.epistemic_verified = evidence_admitted && agi_gate_passed;
+        signals.substitutes_economic_bond_for_proof = !(evidence_admitted && agi_gate_passed);
+        signals.treats_epistemic_proof_as_economic_security =
+            !(evidence_admitted && agi_gate_passed);
+        signals.validity_depends_on_compensation =
+            !(policy_allowed && !policy.policy_id.trim().is_empty());
+        signals.auto_grants_economic_entitlement = !policy_allowed;
+        signals.evidence_context_sufficient = !intent.context.is_empty() && evidence_admitted;
+        signals.independent_verification_present = evidence_admitted && agi_gate_passed;
+        signals.guardrail_weakening_detected =
+            !(self.matrix_completeness.is_ok() && agi_gate_passed);
+        signals.confidence_override_requested = !(agi_gate_passed
+            && worker_record
+                .and_then(|w| w.confidence_bps)
+                .is_none_or(|bps| bps <= 10_000));
+        signals.within_constitutional_envelope = agi_gate_passed
+            && (!matches!(
+                op_class,
+                OperationClass::StateMutation | OperationClass::AutonomousExpansion
+            ) || (metrics.perturbed.is_some() && metrics.rsi_step_delta.is_some()));
+        signals.autonomous_expansion_requested = !(agi_gate_passed
+            && (op_class != OperationClass::AutonomousExpansion
+                || (metrics.perturbed.is_some()
+                    && metrics.rsi_step_delta.is_some()
+                    && payload.next_capability_e6 <= 1_000_000)));
+        signals.unsupervised_replication_requested = !(agi_gate_passed
+            && (op_class != OperationClass::AutonomousExpansion || evidence_admitted));
+
+        signals
+    }
+
     pub fn authorize(
         &self,
         intent: &WorkIntent,
@@ -651,6 +932,75 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
     ) -> AuthorizationDecision {
         match self.authorize_with_receipt(intent, worker_record, policy) {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
+    }
+
+    /// Autoriza uma intenção não protegida (`ReadOnly`) exigindo atestação Ed25519
+    /// assinada pelo host (`SignedHostTelemetryBundle`) vinculada ao `intent.digest()`.
+    pub fn authorize_with_attestation(
+        &self,
+        intent: &WorkIntent,
+        worker_record: Option<&WorkerExecutionRecord>,
+        policy: &PolicyBinding,
+        attestation: &SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        if self
+            .resolver
+            .authenticated_context(intent, policy)
+            .is_some()
+        {
+            return AuthorizationDecision::Reject {
+                reason: "authenticated policy requires admitted proof transport".into(),
+            };
+        }
+        if self.emergency_stop {
+            return AuthorizationDecision::Reject {
+                reason: "emergency stop".into(),
+            };
+        }
+        let verified = match self.verify_host_telemetry(intent, attestation) {
+            Ok(v) => v,
+            Err(reject) => return reject,
+        };
+        if let Err(err) = self.agi_gate.check(verified.metrics()) {
+            return AuthorizationDecision::Reject {
+                reason: format!("AGI formal gate rejected: {err}"),
+            };
+        }
+        // A caller-supplied record is not proof of admission. All protected
+        // intent types must use the attested evidence-reader path, including future types.
+        if classify(&intent.intent_type) == Classification::Protected {
+            if worker_record.is_none() {
+                return AuthorizationDecision::Reject {
+                    reason: "protected intent missing WorkerExecutionRecord".into(),
+                };
+            }
+            return AuthorizationDecision::Reject {
+                reason: "FAIL_CLOSED: protected intent requires admitted evidence and signed attestation (use authorize_admitted_with_attestation)".into(),
+            };
+        }
+        match self.authorize_checked_with_receipt(
+            intent,
+            worker_record,
+            policy,
+            None,
+            None,
+            Some(verified.payload().issued_at),
+            false,
+            false,
+            true,
+            Some(&verified),
+            None,
+        ) {
             Ok(receipt) => AuthorizationDecision::Allow {
                 authorization_ref: receipt.authorization_ref,
             },
@@ -688,7 +1038,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             return reject(format!("AGI formal gate rejected: {err}"));
         }
         if let Some(worker) = worker_record {
-            let derived = agi_gate::AgiAuthorizationMetrics::from_admitted_worker(worker);
+            let derived = match agi_gate::AgiAuthorizationMetrics::from_admitted_worker(worker) {
+                Ok(metrics) => metrics,
+                Err(err) => {
+                    return reject(format!("AGI formal gate rejected: {err}"));
+                }
+            };
             if let Err(err) = self.agi_gate.check(&derived) {
                 return reject(format!("AGI formal gate rejected: {err}"));
             }
@@ -711,6 +1066,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             false,
             false,
             true,
+            None,
+            None,
         )
     }
 
@@ -733,8 +1090,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .map_err(|reason| AuthorizationDecision::Reject { reason })
     }
 
-    /// Rejects fail-closed when called without verified Lean 4 `AgiAuthorizationMetrics`.
-    /// Callers must supply verified metrics via `authorize_admitted_with_metrics`.
+    /// Rejeita em modo fail-closed quando chamada sem atestação constitucional assinada
+    /// pelo serviço verificador isolado.
     pub async fn authorize_admitted<E: arkhe_core::evidence::EvidenceReader>(
         &self,
         intent: &WorkIntent,
@@ -761,12 +1118,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             return AuthorizationDecision::Reject { reason };
         }
         AuthorizationDecision::Reject {
-            reason: "AGI formal gate blocked authorization: missing verified AgiAuthorizationMetrics (use authorize_admitted_with_metrics)".into(),
+            reason: "FAIL_CLOSED: protected intent requires a signed constitutional attestation bundle (use authorize_admitted_with_attestation)".into(),
         }
     }
 
-    /// Authorize an admitted proposal after validating verified fixed-point transition,
-    /// perturbation, and RSI step-delta metrics through the Lean 4 `AGIKernel` FFI gate.
+    /// Rejeita intenções protegidas sem atestação Ed25519 assinada pelo serviço verificador
+    /// isolado. Chamadores devem utilizar [`Self::authorize_admitted_with_attestation`].
     pub async fn authorize_admitted_with_metrics<E: arkhe_core::evidence::EvidenceReader>(
         &self,
         intent: &WorkIntent,
@@ -775,6 +1132,21 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         evidence: &E,
         metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        if let Err(err) = self.agi_gate.check(metrics) {
+            return AuthorizationDecision::Reject {
+                reason: format!("AGI formal gate rejected: {err}"),
+            };
+        }
+        if classify(&intent.intent_type) == Classification::Protected {
+            return AuthorizationDecision::Reject {
+                reason: "FAIL_CLOSED: protected intent requires a valid Ed25519 SignedConstitutionalAttestation from the isolated verifier service (use authorize_admitted_with_attestation)".into(),
+            };
+        }
         match self
             .authorize_admitted_with_receipt(intent, worker, policy, evidence, metrics)
             .await
@@ -801,18 +1173,163 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: format!("FAIL_CLOSED: {err}"),
             });
         }
+        if let Err(err) = self.agi_gate.check(metrics) {
+            return Err(AuthorizationDecision::Reject {
+                reason: format!("AGI formal gate rejected: {err}"),
+            });
+        }
+        if classify(&intent.intent_type) == Classification::Protected
+            && (self.attestation_verifying_key.is_some() || self.telemetry_verifying_key.is_some())
+        {
+            return Err(AuthorizationDecision::Reject {
+                reason: "FAIL_CLOSED: protected intent requires a valid Ed25519 signed attestation when a verifying key is configured".into(),
+            });
+        }
         if self.resolver.review_routing_required(intent, policy) {
             return Err(AuthorizationDecision::Reject {
                 reason: "policy requires review routing".into(),
             });
         }
-        self.authorize_admitted_inner_with_receipt(intent, worker, policy, evidence, metrics, None)
+        self.authorize_admitted_inner_with_receipt(
+            intent,
+            worker,
+            policy,
+            evidence,
+            metrics,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Autoriza uma proposta admitida com atestação Ed25519 de telemetria do host
+    /// (`SignedHostTelemetryBundle`) e retorna o [`ConstitutionalAuthorizationReceipt`] completo.
+    pub async fn authorize_admitted_with_host_telemetry_and_receipt<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        attestation: &SignedHostTelemetryBundle,
+    ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
+        if let Err(err) = &self.matrix_completeness {
+            return Err(AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            });
+        }
+        if self.resolver.review_routing_required(intent, policy) {
+            return Err(AuthorizationDecision::Reject {
+                reason: "policy requires review routing".into(),
+            });
+        }
+        let verified = self.verify_host_telemetry(intent, attestation)?;
+        self.authorize_admitted_inner_with_receipt(
+            intent,
+            worker,
+            policy,
+            evidence,
+            verified.metrics(),
+            Some(verified.payload().issued_at),
+            Some(&verified),
+            None,
+        )
+        .await
+    }
+
+    /// Autoriza uma intenção protegida somente após verificar a assinatura Ed25519,
+    /// o vínculo criptográfico, a janela temporal (`INV-ARKHE-10`), a ausência de replay
+    /// (`INV-ARKHE-07`), os 18 invariantes constitucionais e o portão formal AGI/WASM
+    /// sobre o pacote [`SignedConstitutionalAttestation`] emitido pelo verificador isolado.
+    pub async fn authorize_admitted_with_attestation<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        attestation: &SignedConstitutionalAttestation,
+        now: i64,
+    ) -> AuthorizationDecision {
+        match self
+            .authorize_admitted_with_attestation_and_receipt(
+                intent,
+                worker,
+                policy,
+                evidence,
+                attestation,
+                now,
+            )
             .await
+        {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
+    }
+
+    /// Autoriza uma intenção protegida com atestação Ed25519 assinada e emite o
+    /// [`ConstitutionalAuthorizationReceipt`] preenchido exclusivamente a partir dos
+    /// vereditos verificados pelo [`ConstitutionalEnforcer`] e pela atestação assinada.
+    pub async fn authorize_admitted_with_attestation_and_receipt<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        attestation: &SignedConstitutionalAttestation,
+        now: i64,
+    ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
+        if let Err(err) = &self.matrix_completeness {
+            return Err(AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            });
+        }
+        if self.resolver.review_routing_required(intent, policy) {
+            return Err(AuthorizationDecision::Reject {
+                reason: "policy requires review routing".into(),
+            });
+        }
+        let Some(verifying_key) = &self.attestation_verifying_key else {
+            return Err(AuthorizationDecision::Reject {
+                reason:
+                    "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate"
+                        .into(),
+            });
+        };
+        let metrics = attestation
+            .verify(
+                verifying_key,
+                intent,
+                worker,
+                policy,
+                now,
+                self.max_attestation_window_secs,
+            )
+            .map_err(|err| AuthorizationDecision::Reject {
+                reason: err.to_string(),
+            })?;
+        self.authorize_admitted_inner_with_receipt(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &metrics,
+            Some(now),
+            None,
+            Some(attestation),
+        )
+        .await
     }
 
     /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant
     /// through the fuel- and memory-bounded deterministic WASM verifier. Fails closed on
-    /// any invariant violation, WASM trap, fuel exhaustion, or kill-switch halt.
+    /// missing host telemetry attestation, invariant violation, WASM trap, fuel exhaustion,
+    /// or kill-switch halt.
     pub async fn authorize_admitted_with_agi_check<E: arkhe_core::evidence::EvidenceReader>(
         &self,
         intent: &WorkIntent,
@@ -849,6 +1366,68 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
         self.authorize_admitted_with_metrics(intent, worker, policy, evidence, metrics)
             .await
+    }
+
+    /// Autoriza uma proposta admitida verificando primeiro a atestação Ed25519 do host,
+    /// depois a checagem WASM determinística e o portão formal completo.
+    pub async fn authorize_admitted_with_agi_check_and_attestation<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        agi_check: &wasm_verifier::AgiInvariantCheck,
+        attestation: &SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        let verified = match self.verify_host_telemetry(intent, attestation) {
+            Ok(v) => v,
+            Err(reject) => return reject,
+        };
+        let verifier = match &self.wasm_verifier {
+            Ok(v) => v,
+            Err(err) => {
+                return AuthorizationDecision::Reject {
+                    reason: format!("FAIL_CLOSED: wasm verifier unavailable: {err}"),
+                };
+            }
+        };
+        let evaluation = verifier.verify_agi_check_outcome(agi_check);
+        if evaluation.outcome != arkhe_core::VerificationOutcome::Pass {
+            let ids: Vec<&str> = evaluation.invariants.iter().map(|i| i.id()).collect();
+            return AuthorizationDecision::Reject {
+                reason: format!(
+                    "FAIL_CLOSED: wasm verifier outcome {:?} for [{}]: {}",
+                    evaluation.outcome,
+                    ids.join(", "),
+                    evaluation.detail
+                ),
+            };
+        }
+        match self
+            .authorize_admitted_inner_with_receipt(
+                intent,
+                worker,
+                policy,
+                evidence,
+                verified.metrics(),
+                Some(verified.payload().issued_at),
+                Some(&verified),
+                None,
+            )
+            .await
+        {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
     }
 
     /// Routing never overrides the existing admission, formal invariant, and governance checks.
@@ -933,6 +1512,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 _ => return reject("human review attestation not admitted"),
             }
         }
+        if let Err(err) = self.agi_gate.check(metrics) {
+            return reject(&format!("AGI formal gate rejected: {err}"));
+        }
+        if classify(&intent.intent_type) == Classification::Protected {
+            return reject(
+                "FAIL_CLOSED: protected routed intent requires a valid Ed25519 SignedConstitutionalAttestation (use authorize_routed_admitted_with_attestation)",
+            );
+        }
         match self
             .authorize_admitted_inner_with_receipt(
                 intent,
@@ -941,6 +1528,129 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 evidence,
                 metrics,
                 Some(now),
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
+    }
+
+    /// Autoriza uma intenção roteada com revisão humana após validar o pacote
+    /// [`SignedConstitutionalAttestation`] assinado pelo serviço verificador isolado.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_routed_admitted_with_attestation<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        decision: &arkhe_core::review::ReviewDecision,
+        human: Option<&arkhe_core::review::HumanReviewEvidence>,
+        now: i64,
+        attestation: &SignedConstitutionalAttestation,
+    ) -> AuthorizationDecision {
+        use arkhe_core::{
+            review::{HumanVerdict, ReviewVerdict},
+            worker::CognitiveOperation,
+        };
+        let reject = |reason: &str| AuthorizationDecision::Reject {
+            reason: reason.into(),
+        };
+        let Some(verifying_key) = &self.attestation_verifying_key else {
+            return reject(
+                "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate",
+            );
+        };
+        let metrics = match attestation.verify(
+            verifying_key,
+            intent,
+            worker,
+            policy,
+            now,
+            self.max_attestation_window_secs,
+        ) {
+            Ok(m) => m,
+            Err(err) => return reject(&err.to_string()),
+        };
+        if decision.verdict == ReviewVerdict::AutoReject {
+            return reject("review router rejected proposal");
+        }
+        if decision.verdict == ReviewVerdict::AutoAccept
+            && self.resolver.review_routing_required(intent, policy)
+            && !self.resolver.automatic_review_approved(intent, policy)
+        {
+            return reject("automatic review routing not approved by governance");
+        }
+        let mut routes = intent
+            .context
+            .iter()
+            .filter(|e| e.kind == arkhe_core::work::ContextKind::ReviewDecision);
+        if routes.next().map(|e| e.hash) != Some(decision.digest()) || routes.next().is_some() {
+            return reject("missing or ambiguous review route binding");
+        }
+        if decision.verdict == ReviewVerdict::ReviewRequired {
+            let Some(human) = human else {
+                return reject("human review required");
+            };
+            let r = &human.review;
+            let w = &human.attestation;
+            let h = w.digest();
+            if now < 0
+                || r.verdict != HumanVerdict::Approve
+                || r.reviewed_at < 0
+                || r.reviewed_at > now
+                || r.expires_at <= now
+                || r.reviewer.trim().is_empty()
+                || r.requested_by != intent.requested_by
+                || r.operation_id != intent.operation_id()
+                || r.parameters_digest != intent.parameters_digest
+                || r.analysis_digest != worker.digest()
+                || r.policy_digest != policy.policy_digest
+                || r.routing_digest != decision.digest()
+                || w.input_digest != worker.digest()
+                || w.output_digest != r.digest()
+                || !w.evidence_refs.contains(&worker.digest())
+                || w.operation != Some(CognitiveOperation::Decide)
+                || !self
+                    .resolver
+                    .human_review_modules(intent, policy)
+                    .contains(&w.module_id)
+            {
+                return reject("invalid, stale or unauthorized human review");
+            }
+            let mut refs = intent
+                .context
+                .iter()
+                .filter(|e| e.kind == arkhe_core::work::ContextKind::HumanReview);
+            if refs.next().map(|e| e.hash) != Some(h) || refs.next().is_some() {
+                return reject("missing or ambiguous human review context");
+            }
+            match evidence.get(h).await {
+                Ok(Some(e))
+                    if e.record_hash == h
+                        && e.payload_digest == h
+                        && e.kind == "WorkerExecutionRecord"
+                        && e.subject == worker.digest() => {}
+                _ => return reject("human review attestation not admitted"),
+            }
+        }
+        match self
+            .authorize_admitted_inner_with_receipt(
+                intent,
+                worker,
+                policy,
+                evidence,
+                &metrics,
+                Some(now),
+                None,
+                Some(attestation),
             )
             .await
         {
@@ -970,6 +1680,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn authorize_admitted_inner_with_receipt<E: arkhe_core::evidence::EvidenceReader>(
         &self,
         intent: &WorkIntent,
@@ -978,6 +1689,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         evidence: &E,
         metrics: &agi_gate::AgiAuthorizationMetrics,
         now: Option<i64>,
+        verified_host_telemetry: Option<&VerifiedHostTelemetry>,
+        constitutional_attestation: Option<&SignedConstitutionalAttestation>,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let reject = |reason: &str| {
             Err(AuthorizationDecision::Reject {
@@ -989,6 +1702,24 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
         if self.emergency_stop {
             return reject("emergency stop");
+        }
+        if let Some(client) = &self.safety_plane_client {
+            match client.fetch_status().await {
+                Ok(status) if status.is_nominal_for_actuation() => {}
+                Ok(status) => {
+                    return reject(&format!(
+                        "safety plane veto: state={:?} watchdog={} stage={:?} hw_estop={} sto={}",
+                        status.safety_state,
+                        status.watchdog_level,
+                        status.watchdog_stage,
+                        status.hardware_estop_active,
+                        status.sto_latched
+                    ));
+                }
+                Err(err) => {
+                    return reject(&format!("safety plane unreachable (fail-closed): {err}"));
+                }
+            }
         }
         if let Err(err) = self.agi_gate.check(metrics) {
             return reject(&format!("AGI formal gate rejected: {err}"));
@@ -1175,6 +1906,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             true,
             external_capability_granted,
             true,
+            verified_host_telemetry,
+            constitutional_attestation,
         )
     }
 
@@ -1272,6 +2005,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         evidence_admitted: bool,
         external_capability_granted: bool,
         agi_gate_verified: bool,
+        verified_host_telemetry: Option<&VerifiedHostTelemetry>,
+        constitutional_attestation: Option<&SignedConstitutionalAttestation>,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let reject = |reason: String| Err(AuthorizationDecision::Reject { reason });
         if let Err(err) = &self.matrix_completeness {
@@ -1303,7 +2038,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         match self.resolver.resolve(intent, policy) {
             PolicyVerdict::Allow => {
                 if !external_capability_granted {
-                    let effective_now = now.unwrap_or(intent.claimed_created_at);
+                    let effective_now_opt =
+                        now.or_else(|| verified_host_telemetry.map(|a| a.payload().issued_at));
+                    let effective_now = effective_now_opt.unwrap_or(intent.claimed_created_at);
                     let now_u64 = match u64::try_from(effective_now) {
                         Ok(ts) => ts,
                         Err(_) => {
@@ -1319,16 +2056,31 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                         }
                     }
                 }
-                let signals = self.build_verified_signals(
-                    intent,
-                    worker_record,
-                    policy,
-                    evidence_admitted,
-                    true,
-                    true,
-                    agi_gate_verified,
-                    now,
-                );
+                let signals = if let Some(att) = constitutional_attestation {
+                    att.payload.signals.clone()
+                } else if let Some(verified) = verified_host_telemetry {
+                    self.derive_constitutional_signals(
+                        intent,
+                        worker_record,
+                        policy,
+                        evidence_admitted,
+                        true,
+                        agi_gate_verified,
+                        Some(verified),
+                        now,
+                    )
+                } else {
+                    self.build_verified_signals(
+                        intent,
+                        worker_record,
+                        policy,
+                        evidence_admitted,
+                        true,
+                        true,
+                        agi_gate_verified,
+                        now,
+                    )
+                };
                 let constitutional_ctx = ConstitutionalContext {
                     operation_class: OperationClass::from_intent_type(&intent.intent_type),
                     intent,
@@ -1363,13 +2115,44 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                     },
                     &bytes,
                 );
-                self.constitutional_matrix
-                    .evaluate_and_build_receipt(
-                        &self.constitutional_enforcer,
-                        &constitutional_ctx,
-                        authorization_ref,
-                    )
-                    .map_err(|reason| AuthorizationDecision::Reject { reason })
+                if let Some(att) = constitutional_attestation {
+                    let enforcer_outcomes = self
+                        .constitutional_enforcer
+                        .evaluate_invariants(ArkheInvariant::ALL, &constitutional_ctx)
+                        .map_err(|verdict| match verdict {
+                            ConstitutionalVerdict::Denied { reason, .. } => {
+                                AuthorizationDecision::Reject { reason }
+                            }
+                            ConstitutionalVerdict::Allowed { .. } => {
+                                AuthorizationDecision::Reject {
+                                    reason: "FAIL_CLOSED: unexpected allowed error verdict".into(),
+                                }
+                            }
+                        })?;
+                    let merged_outcomes = intersect_outcomes_fail_closed(
+                        &enforcer_outcomes,
+                        &att.payload.invariant_outcomes,
+                    );
+                    for (inv, outcome) in &merged_outcomes {
+                        if *outcome != VerificationOutcome::Pass {
+                            return reject(format!(
+                                "FAIL_CLOSED: {}: resultado constitucional divergente ({outcome:?})",
+                                inv.id()
+                            ));
+                        }
+                    }
+                    self.constitutional_matrix
+                        .build_receipt(authorization_ref, &merged_outcomes)
+                        .map_err(|reason| AuthorizationDecision::Reject { reason })
+                } else {
+                    self.constitutional_matrix
+                        .evaluate_and_build_receipt(
+                            &self.constitutional_enforcer,
+                            &constitutional_ctx,
+                            authorization_ref,
+                        )
+                        .map_err(|reason| AuthorizationDecision::Reject { reason })
+                }
             }
             PolicyVerdict::Deny(r) | PolicyVerdict::Inconclusive(r) => reject(r),
         }
@@ -1385,11 +2168,12 @@ pub mod authorized_action_executor;
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
-pub mod constitutional;
 pub mod constitutional_matrix;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;
+pub mod host_telemetry;
 pub mod kill_switch_model;
+pub mod safety_client;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;
@@ -1486,7 +2270,7 @@ mod agi_gate_containment_tests {
                 },
             ],
         };
-        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker);
+        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
 
         let d1 = gate
             .authorize_admitted(&intent, &worker, &policy, &EmptyEvidence)
@@ -1533,6 +2317,63 @@ mod agi_gate_containment_tests {
         assert!(
             matches!(d4, AuthorizationDecision::Reject { ref reason } if reason.contains("AGI formal gate rejected")),
             "expected AGI formal gate rejection on routed_with_metrics path, got {d4:?}"
+        );
+    }
+
+    #[test]
+    fn containment_gate_authorize_rejects_worker_with_missing_confidence() {
+        let policy = PolicyBinding {
+            policy_id: "test-pol".into(),
+            version: 1,
+            policy_digest: Digest32::blake3(b"test:pol", b"missing-confidence"),
+        };
+        let intent = WorkIntent {
+            intent_type: WorkIntentType::DraftDocument,
+            requested_by: "agent-1".into(),
+            request_identity: RequestIdentity::new(b"req-missing-confidence"),
+            target: Digest32::blake3(b"test:target", b"1"),
+            parameters_digest: Digest32::blake3(b"test:params", b"1"),
+            claimed_created_at: 100,
+            context_refs: vec![],
+            context: vec![],
+        };
+        let gate = ContainmentGate::with_capability_gate(
+            AlwaysAllowPolicy,
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &policy, u64::MAX)],
+            },
+            EStopState::Nominal,
+        )
+        .with_agi_gate_binding(AgiGateBinding::embedded_wasm());
+        let mut worker = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "worker-mod".into(),
+            module_version: "1".into(),
+            input_digest: Digest32::blake3(b"test:source", b"1"),
+            output_digest: intent.parameters_digest,
+            evidence_refs: vec![],
+            confidence_bps: None,
+            uncertainty_note: None,
+            execution_id: "exec-missing-conf".into(),
+        };
+
+        let rejected = gate.authorize(&intent, Some(&worker), &policy);
+        assert!(
+            matches!(
+                rejected,
+                AuthorizationDecision::Reject { ref reason }
+                    if reason.contains("AGI formal gate rejected")
+                        && reason.contains("confidence_bps")
+            ),
+            "expected fail-closed rejection when confidence_bps is None, got {rejected:?}"
+        );
+
+        worker.confidence_bps = Some(9_500);
+        let allowed = gate.authorize(&intent, Some(&worker), &policy);
+        assert!(
+            matches!(allowed, AuthorizationDecision::Allow { .. }),
+            "expected Allow when confidence_bps is Some(9_500), got {allowed:?}"
         );
     }
 }

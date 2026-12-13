@@ -182,7 +182,10 @@ async fn an_unusable_target_or_output_is_a_bad_request() {
     let (status, text) = post(store.clone(), Some(&auth), &short).await;
     assert_eq!(
         (status, text.as_str()),
-        (StatusCode::BAD_REQUEST, "target não é um digest de 32 bytes")
+        (
+            StatusCode::BAD_REQUEST,
+            "target não é um digest de 32 bytes"
+        )
     );
 
     let payload = body(RELEASED, INVARIANT, "Publish");
@@ -190,7 +193,10 @@ async fn an_unusable_target_or_output_is_a_bad_request() {
     let (status, text) = post(store.clone(), Some(&auth), &not_hex).await;
     assert_eq!(
         (status, text.as_str()),
-        (StatusCode::BAD_REQUEST, "output não está em hexadecimal válido")
+        (
+            StatusCode::BAD_REQUEST,
+            "output não está em hexadecimal válido"
+        )
     );
 
     let empty = payload.replace(&hex::encode(RELEASED), "");

@@ -12,7 +12,8 @@ use arkhe_chain::{
     RekorEntrySigner, RekorInclusionWitness,
 };
 use arkhe_verify_core::rfc3161::{
-    build_timestamp_req_der, parse_timestamp_resp_der, verify_rfc3161_cms_token_with_crls,
+    build_timestamp_req_der, parse_timestamp_resp_der, verify_cms_ocsp_responses_offline,
+    verify_rfc3161_cms_token_with_crls,
 };
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use async_trait::async_trait;
@@ -362,15 +363,33 @@ impl CustodyService {
             embed_revocation_collateral_into_token(&raw_token_der, &revocation_collateral)?;
 
         // 5. Verify RFC 3161 token + embedded CRLs offline before accepting the seal.
-        if self.verify_tsa_on_commit && !self.tsa_trust_anchors_der.is_empty() {
+        if self.verify_tsa_on_commit {
+            if self.tsa_trust_anchors_der.is_empty() {
+                return Err(CustodyError::Tsa(
+                    "verify_tsa_on_commit is enabled but tsa_trust_anchors_der is empty".into(),
+                ));
+            }
             let extra_crls = revocation_collateral.decode_crls()?;
-            verify_rfc3161_cms_token_with_crls(
+            let verified_tsa = verify_rfc3161_cms_token_with_crls(
                 &sealed_token_der,
                 &commitment,
                 &self.tsa_trust_anchors_der,
                 &extra_crls,
             )
             .map_err(|e| CustodyError::Tsa(format!("sealed RFC 3161 self-check failed: {e}")))?;
+
+            let ocsp_responses = revocation_collateral.decode_ocsp_responses()?;
+            if !ocsp_responses.is_empty() {
+                verify_cms_ocsp_responses_offline(
+                    &sealed_token_der,
+                    &self.tsa_trust_anchors_der,
+                    &ocsp_responses,
+                    verified_tsa.gen_time,
+                )
+                .map_err(|e| {
+                    CustodyError::Tsa(format!("sealed RFC 6960 OCSP self-check failed: {e}"))
+                })?;
+            }
         }
 
         // 6. Optional eager external anchoring (Rekor + Bitcoin OP_RETURN).

@@ -7,7 +7,7 @@ use k256::ecdsa::{RecoveryId, Signature as Secp256k1Signature, SigningKey, Verif
 use serde::{Deserialize, Serialize};
 use sha3::{Digest as Sha3Digest, Keccak256};
 
-const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v1";
+pub const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v2";
 const EIP191_PREFIX_32: &[u8] = b"\x19Ethereum Signed Message:\n32";
 
 /// Vinculação do canal de pagamento ao contrato EVM `PaymentChannel.sol`.

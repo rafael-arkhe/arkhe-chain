@@ -6,7 +6,7 @@ pub mod mandate;
 pub mod policy_bundle;
 pub mod tee_spdx_worker;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PolicyBinding {
     pub policy_id: String,
     pub version: u64,

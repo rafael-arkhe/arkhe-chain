@@ -1,0 +1,173 @@
+name: podman-containment-verify
+
+# Dedicated self-hosted Linux rootless Podman + crun runner executing the full
+# 22-vector containment suite and signing runtime_verified: true bundles via Cosign OIDC.
+# SECURITY GUARDRAIL: NEVER run on pull_request or pull_request_target events to prevent
+# untrusted fork code from executing on the self-hosted Podman runner.
+on:
+  push:
+    tags:
+      - "v*"
+      - "arkhe-verify-v*"
+      - "intra-v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Candidate release tag being qualified (e.g. v0.2.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+      podman_image_id:
+        description: "Immutable sha256:<64-hex> container image ID configured on the runner"
+        required: false
+        default: ""
+        type: string
+      podman_connection:
+        description: "Dedicated Podman connection name on the self-hosted runner"
+        required: false
+        default: "arkhe-runtime"
+        type: string
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "Candidate release tag being qualified"
+        required: false
+        default: "v0.1.0"
+        type: string
+      podman_image_id:
+        description: "Optional immutable sha256:<64-hex> container image ID"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: podman-containment-runner
+  cancel-in-progress: false
+
+jobs:
+  podman-22-vector-verify:
+    name: podman-22-vector-crun-qualification
+    runs-on: [self-hosted, linux, x64, podman-crun]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Reject pull_request execution (defense in depth)
+        if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+        run: |
+          echo "::error::Self-hosted Podman containment runner is strictly isolated from pull requests."
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify rootless Podman, crun OCI runtime, and pinned seccomp profile digest
+        id: preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v podman >/dev/null
+          command -v crun >/dev/null
+          PODMAN_VER="$(podman --version | awk '{print $3}')"
+          OCI_RT="$(podman info --format '{{.Host.OCIRuntime.Name}}')"
+          ROOTLESS="$(podman info --format '{{.Host.Security.Rootless}}')"
+          if [ "$OCI_RT" != "crun" ]; then
+            echo "::error::Expected OCI runtime crun, got: $OCI_RT"
+            exit 1
+          fi
+          if [ "$ROOTLESS" != "true" ]; then
+            echo "::error::Rootless Podman is required, got rootless=$ROOTLESS"
+            exit 1
+          fi
+          EXPECTED_SECCOMP="fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
+          printf '%s  config/seccomp/arkhe-unified-x86_64-v1/profile.json\n' "$EXPECTED_SECCOMP" | sha256sum -c -
+          echo "podman_version=${PODMAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "oci_runtime=${OCI_RT}" >> "$GITHUB_OUTPUT"
+          echo "runner_os=$(uname -srm)" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare frozen 22-vector orchestration plan and execute live verification
+        id: verify
+        shell: bash
+        env:
+          PODMAN_IMAGE_ID: ${{ inputs.podman_image_id }}
+          PODMAN_CONNECTION: ${{ inputs.podman_connection || 'arkhe-runtime' }}
+        run: |
+          set -euo pipefail
+          STAMP="$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID}"
+          PREP_DIR="docs/evidence/${STAMP}-podman-prep"
+          OUT_DIR="docs/evidence/${STAMP}-podman-verify"
+          python scripts/prepare_unified_runner.py --output "$PREP_DIR"
+          VERIFY_ARGS=(
+            verify
+            --output "$OUT_DIR"
+            --connection "$PODMAN_CONNECTION"
+          )
+          if [ -n "$PODMAN_IMAGE_ID" ]; then
+            VERIFY_ARGS+=(--image "$PODMAN_IMAGE_ID")
+          fi
+          python scripts/runtime_containment.py "${VERIFY_ARGS[@]}"
+          echo "report_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Cosign for keyless OIDC signing of Podman containment bundle
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v2.4.1"
+
+      - name: Build, Cosign-sign, and verify arkhe-evidence-podman-containment/v1 ledger bundle
+        shell: bash
+        env:
+          CANDIDATE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          REPORT_DIR: ${{ steps.verify.outputs.report_dir }}
+          RUNNER_OS_INFO: ${{ steps.preflight.outputs.runner_os }}
+          PODMAN_VER: ${{ steps.preflight.outputs.podman_version }}
+          OCI_RT: ${{ steps.preflight.outputs.oci_runtime }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/podman-ledger"
+          REPORT_JSON="${REPORT_DIR}/verification.json"
+          if [ ! -f "$REPORT_JSON" ]; then
+            REPORT_JSON="${REPORT_DIR}/results.json"
+          fi
+          test -s "$REPORT_JSON"
+          BUNDLE_OUT="$RUNNER_TEMP/podman-ledger/podman-${CANDIDATE_TAG}-${GITHUB_RUN_ID}.json"
+          CERT_ID="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/podman-containment-verify.yml@${GITHUB_REF}"
+          python scripts/intake_release_evidence.py build-podman \
+            --report-json "$REPORT_JSON" \
+            --release-tag "$CANDIDATE_TAG" \
+            --commit-sha "$GITHUB_SHA" \
+            --ci-run-id "$GITHUB_RUN_ID" \
+            --runner-os "$RUNNER_OS_INFO" \
+            --podman-version "$PODMAN_VER" \
+            --oci-runtime "$OCI_RT" \
+            --signer-identity "github-actions[bot]@users.noreply.github.com" \
+            --certificate-identity "$CERT_ID" \
+            --out "$BUNDLE_OUT"
+          cosign initialize
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle "${BUNDLE_OUT}.sigstore.json" \
+            "$BUNDLE_OUT"
+          python scripts/verify_release_evidence.py --bundle "$BUNDLE_OUT" --json
+
+      - name: Attest Podman 22-vector evidence bundle via Sigstore OIDC
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/podman-ledger/*.json
+          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Upload signed Podman 22-vector containment ledger bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: podman-containment-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/podman-ledger/
+          if-no-files-found: error
+          retention-days: 30
