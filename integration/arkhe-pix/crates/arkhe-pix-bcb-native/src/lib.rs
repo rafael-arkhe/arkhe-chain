@@ -5,7 +5,9 @@
 //! Per `ADR-001-receipt-not-settlement.md`, synthetic Ed25519 receipts produced by
 //! `arkhe-pix-receipt` remain strictly distinct from PSP settlement proofs.
 
-use std::sync::Arc;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 pub mod certificates;
@@ -18,6 +20,7 @@ pub use arkhe_pix_bcb::cob::{
     CobCalendario, CobCalendarioResponse, CobDevedor, CobInfoAdicional, CobRequest, CobResponse,
     CobStatus, CobValor,
 };
+pub use psp::{OAuth2TokenConfig, OAuth2TokenResponse, PixDevolucao, PixSettlementResponse};
 
 #[derive(Debug, Error)]
 pub enum NativeBcbError {
@@ -37,13 +40,19 @@ pub enum NativeBcbError {
     NoCredentials,
 }
 
+#[derive(Debug, Clone)]
+struct CachedBearerToken {
+    token: String,
+    expires_at: Option<u64>,
+}
+
 /// Operator-managed native BCB Pix client combining HSM/KMS message signing
 /// (`Purpose::CertpiaMessage`) and mTLS PSP transport (`Purpose::CertpicChannel`).
 pub struct NativeBcbClient {
     pub base_url: String,
     signer: Option<Arc<dyn signer::MessageSigner>>,
     transport: Option<Arc<dyn psp::PspTransport>>,
-    bearer_token: Option<String>,
+    bearer_token: RwLock<Option<CachedBearerToken>>,
 }
 
 impl NativeBcbClient {
@@ -52,7 +61,7 @@ impl NativeBcbClient {
             base_url: base_url.into(),
             signer: None,
             transport: None,
-            bearer_token: None,
+            bearer_token: RwLock::new(None),
         }
     }
 
@@ -66,9 +75,103 @@ impl NativeBcbClient {
         self
     }
 
-    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.bearer_token = Some(token.into());
+    pub fn with_bearer_token(self, token: impl Into<String>) -> Self {
+        if let Ok(mut guard) = self.bearer_token.write() {
+            *guard = Some(CachedBearerToken {
+                token: token.into(),
+                expires_at: None,
+            });
+        }
         self
+    }
+
+    fn resolve_bearer_token(&self, now: u64) -> Result<Option<String>, NativeBcbError> {
+        let guard = self
+            .bearer_token
+            .read()
+            .map_err(|_| NativeBcbError::InvalidRequest("bearer token lock poisoned".into()))?;
+        match guard.as_ref() {
+            None => Ok(None),
+            Some(cached) => {
+                if let Some(expires_at) = cached.expires_at {
+                    if now >= expires_at {
+                        return Err(NativeBcbError::NoCredentials);
+                    }
+                }
+                Ok(Some(cached.token.clone()))
+            }
+        }
+    }
+
+    /// Acquires an OAuth2 `client_credentials` bearer token over the mTLS `CERTPIC` channel
+    /// and caches it inside this client with its `expires_in` expiry window.
+    pub fn authenticate_oauth2(
+        &self,
+        registry: &certificates::NativeCertificateRegistry,
+        channel_fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        config: &OAuth2TokenConfig,
+    ) -> Result<OAuth2TokenResponse, NativeBcbError> {
+        registry.authorize(
+            channel_fingerprint,
+            certificates::Purpose::CertpicChannel,
+            environment,
+            now,
+        )?;
+        let transport = self
+            .transport
+            .as_ref()
+            .ok_or(NativeBcbError::NoCredentials)?;
+        if config.client_id.trim().is_empty() || config.client_secret.trim().is_empty() {
+            return Err(NativeBcbError::InvalidRequest(
+                "OAuth2 client_id and client_secret must not be empty".into(),
+            ));
+        }
+
+        let basic =
+            BASE64_STANDARD.encode(format!("{}:{}", config.client_id, config.client_secret));
+        let mut form = String::from("grant_type=client_credentials");
+        if let Some(scope) = &config.scope {
+            let trimmed = scope.trim();
+            if !trimmed.is_empty() {
+                form.push_str("&scope=");
+                form.push_str(&percent_encode_form_component(trimmed));
+            }
+        }
+
+        let http_request = psp::PspHttpRequest {
+            method: "POST".to_string(),
+            url: config.token_url.clone(),
+            channel_certificate_sha256: *channel_fingerprint,
+            bearer_token: None,
+            content_type: Some("application/x-www-form-urlencoded".to_string()),
+            extra_headers: vec![("Authorization".to_string(), format!("Basic {basic}"))],
+            body: form.into_bytes(),
+        };
+
+        let response = transport.send(&http_request)?;
+        if !(200..300).contains(&response.status) {
+            return Err(NativeBcbError::Transport(psp::TransportError::HttpStatus {
+                status: response.status,
+                body: String::from_utf8_lossy(&response.body).into_owned(),
+            }));
+        }
+
+        let parsed: OAuth2TokenResponse =
+            serde_json::from_slice(&response.body).map_err(|err| {
+                NativeBcbError::InvalidResponse(format!("parse OAuth2 token response: {err}"))
+            })?;
+        parsed.validate().map_err(NativeBcbError::InvalidResponse)?;
+
+        let expires_at = now.saturating_add(parsed.expires_in);
+        if let Ok(mut guard) = self.bearer_token.write() {
+            *guard = Some(CachedBearerToken {
+                token: parsed.access_token.clone(),
+                expires_at: Some(expires_at),
+            });
+        }
+        Ok(parsed)
     }
 
     /// Enforces `Purpose::CertpiaMessage` and `Environment::Pix` authorization
@@ -148,7 +251,9 @@ impl NativeBcbClient {
             method: "POST".to_string(),
             url,
             channel_certificate_sha256: *channel_fingerprint,
-            bearer_token: self.bearer_token.clone(),
+            bearer_token: self.resolve_bearer_token(now)?,
+            content_type: Some("application/json".to_string()),
+            extra_headers: Vec::new(),
             body,
         };
 
@@ -168,4 +273,195 @@ impl NativeBcbClient {
             .map_err(|err| NativeBcbError::InvalidResponse(err.to_string()))?;
         Ok(parsed)
     }
+
+    /// Creates an immediate Pix charge with a caller-specified `txid` via
+    /// BCB Pix API v2.10.0 `PUT /cob/{txid}`.
+    pub fn create_cob_with_txid(
+        &self,
+        registry: &certificates::NativeCertificateRegistry,
+        channel_fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        txid: &str,
+        request: &CobRequest,
+    ) -> Result<CobResponse, NativeBcbError> {
+        registry.authorize(
+            channel_fingerprint,
+            certificates::Purpose::CertpicChannel,
+            environment,
+            now,
+        )?;
+        psp::validate_txid(txid).map_err(NativeBcbError::InvalidRequest)?;
+        let transport = self
+            .transport
+            .as_ref()
+            .ok_or(NativeBcbError::NoCredentials)?;
+        request
+            .validate()
+            .map_err(|err| NativeBcbError::InvalidRequest(err.to_string()))?;
+
+        let body = serde_json::to_vec(request).map_err(|err| {
+            NativeBcbError::InvalidRequest(format!("serialize CobRequest: {err}"))
+        })?;
+        let url = format!("{}/cob/{txid}", self.base_url.trim_end_matches('/'));
+        let http_request = psp::PspHttpRequest {
+            method: "PUT".to_string(),
+            url,
+            channel_certificate_sha256: *channel_fingerprint,
+            bearer_token: self.resolve_bearer_token(now)?,
+            content_type: Some("application/json".to_string()),
+            extra_headers: Vec::new(),
+            body,
+        };
+
+        let response = transport.send(&http_request)?;
+        if !(200..300).contains(&response.status) {
+            return Err(NativeBcbError::Transport(psp::TransportError::HttpStatus {
+                status: response.status,
+                body: String::from_utf8_lossy(&response.body).into_owned(),
+            }));
+        }
+
+        let parsed: CobResponse = serde_json::from_slice(&response.body).map_err(|err| {
+            NativeBcbError::InvalidResponse(format!(
+                "parse BCB Pix PUT /cob/{txid} response: {err}"
+            ))
+        })?;
+        parsed
+            .validate()
+            .map_err(|err| NativeBcbError::InvalidResponse(err.to_string()))?;
+        if parsed.txid != txid {
+            return Err(NativeBcbError::InvalidResponse(format!(
+                "response txid {} does not match requested {txid}",
+                parsed.txid
+            )));
+        }
+        Ok(parsed)
+    }
+
+    /// Queries an immediate Pix charge by `txid` via BCB Pix API v2.10.0 `GET /cob/{txid}`.
+    pub fn get_cob(
+        &self,
+        registry: &certificates::NativeCertificateRegistry,
+        channel_fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        txid: &str,
+    ) -> Result<CobResponse, NativeBcbError> {
+        registry.authorize(
+            channel_fingerprint,
+            certificates::Purpose::CertpicChannel,
+            environment,
+            now,
+        )?;
+        psp::validate_txid(txid).map_err(NativeBcbError::InvalidRequest)?;
+        let transport = self
+            .transport
+            .as_ref()
+            .ok_or(NativeBcbError::NoCredentials)?;
+
+        let url = format!("{}/cob/{txid}", self.base_url.trim_end_matches('/'));
+        let http_request = psp::PspHttpRequest {
+            method: "GET".to_string(),
+            url,
+            channel_certificate_sha256: *channel_fingerprint,
+            bearer_token: self.resolve_bearer_token(now)?,
+            content_type: None,
+            extra_headers: Vec::new(),
+            body: Vec::new(),
+        };
+
+        let response = transport.send(&http_request)?;
+        if !(200..300).contains(&response.status) {
+            return Err(NativeBcbError::Transport(psp::TransportError::HttpStatus {
+                status: response.status,
+                body: String::from_utf8_lossy(&response.body).into_owned(),
+            }));
+        }
+
+        let parsed: CobResponse = serde_json::from_slice(&response.body).map_err(|err| {
+            NativeBcbError::InvalidResponse(format!(
+                "parse BCB Pix GET /cob/{txid} response: {err}"
+            ))
+        })?;
+        parsed
+            .validate()
+            .map_err(|err| NativeBcbError::InvalidResponse(err.to_string()))?;
+        if parsed.txid != txid {
+            return Err(NativeBcbError::InvalidResponse(format!(
+                "response txid {} does not match requested {txid}",
+                parsed.txid
+            )));
+        }
+        Ok(parsed)
+    }
+
+    /// Queries a settled Pix transaction by `e2eid` via BCB Pix API v2.10.0 `GET /pix/{e2eid}`.
+    pub fn get_pix(
+        &self,
+        registry: &certificates::NativeCertificateRegistry,
+        channel_fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        e2eid: &str,
+    ) -> Result<PixSettlementResponse, NativeBcbError> {
+        registry.authorize(
+            channel_fingerprint,
+            certificates::Purpose::CertpicChannel,
+            environment,
+            now,
+        )?;
+        psp::validate_e2eid(e2eid).map_err(NativeBcbError::InvalidRequest)?;
+        let transport = self
+            .transport
+            .as_ref()
+            .ok_or(NativeBcbError::NoCredentials)?;
+
+        let url = format!("{}/pix/{e2eid}", self.base_url.trim_end_matches('/'));
+        let http_request = psp::PspHttpRequest {
+            method: "GET".to_string(),
+            url,
+            channel_certificate_sha256: *channel_fingerprint,
+            bearer_token: self.resolve_bearer_token(now)?,
+            content_type: None,
+            extra_headers: Vec::new(),
+            body: Vec::new(),
+        };
+
+        let response = transport.send(&http_request)?;
+        if !(200..300).contains(&response.status) {
+            return Err(NativeBcbError::Transport(psp::TransportError::HttpStatus {
+                status: response.status,
+                body: String::from_utf8_lossy(&response.body).into_owned(),
+            }));
+        }
+
+        let parsed: PixSettlementResponse =
+            serde_json::from_slice(&response.body).map_err(|err| {
+                NativeBcbError::InvalidResponse(format!(
+                    "parse BCB Pix GET /pix/{e2eid} response: {err}"
+                ))
+            })?;
+        parsed
+            .validate(Some(e2eid))
+            .map_err(NativeBcbError::InvalidResponse)?;
+        Ok(parsed)
+    }
+}
+
+fn percent_encode_form_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{other:02X}");
+            }
+        }
+    }
+    out
 }
