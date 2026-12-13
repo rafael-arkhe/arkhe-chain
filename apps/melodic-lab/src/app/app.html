@@ -21,10 +21,15 @@
     <div class="flex items-center justify-between border-b border-slate-800 pb-2 overflow-x-auto text-xs font-mono">
       <div class="flex items-center space-x-1 sm:space-x-2" role="tablist" [attr.aria-label]="i18n.t('tabs.ariaLabel')">
         <button
+          #tabButton
           type="button"
           role="tab"
+          id="melodic-tab-workbench"
+          aria-controls="melodic-tabpanel-workbench"
           [attr.aria-selected]="activeTab() === 'workbench'"
+          [attr.tabindex]="activeTab() === 'workbench' ? 0 : -1"
           (click)="activeTab.set('workbench')"
+          (keydown)="onTabKeydown($event, 'workbench')"
           class="flex items-center space-x-2 px-3.5 py-2 rounded-xl transition cursor-pointer font-bold"
           [class]="activeTab() === 'workbench' ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
         >
@@ -33,10 +38,15 @@
         </button>
 
         <button
+          #tabButton
           type="button"
           role="tab"
+          id="melodic-tab-calibration"
+          aria-controls="melodic-tabpanel-calibration"
           [attr.aria-selected]="activeTab() === 'calibration'"
+          [attr.tabindex]="activeTab() === 'calibration' ? 0 : -1"
           (click)="activeTab.set('calibration')"
+          (keydown)="onTabKeydown($event, 'calibration')"
           class="flex items-center space-x-2 px-3.5 py-2 rounded-xl transition cursor-pointer font-bold"
           [class]="activeTab() === 'calibration' ? 'bg-purple-500/15 text-purple-300 border border-purple-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
         >
@@ -45,10 +55,15 @@
         </button>
 
         <button
+          #tabButton
           type="button"
           role="tab"
+          id="melodic-tab-report"
+          aria-controls="melodic-tabpanel-report"
           [attr.aria-selected]="activeTab() === 'report'"
+          [attr.tabindex]="activeTab() === 'report' ? 0 : -1"
           (click)="activeTab.set('report')"
+          (keydown)="onTabKeydown($event, 'report')"
           class="flex items-center space-x-2 px-3.5 py-2 rounded-xl transition cursor-pointer font-bold"
           [class]="activeTab() === 'report' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
         >
@@ -57,10 +72,15 @@
         </button>
 
         <button
+          #tabButton
           type="button"
           role="tab"
+          id="melodic-tab-cases"
+          aria-controls="melodic-tabpanel-cases"
           [attr.aria-selected]="activeTab() === 'cases'"
+          [attr.tabindex]="activeTab() === 'cases' ? 0 : -1"
           (click)="activeTab.set('cases')"
+          (keydown)="onTabKeydown($event, 'cases')"
           class="flex items-center space-x-2 px-3.5 py-2 rounded-xl transition cursor-pointer font-bold"
           [class]="activeTab() === 'cases' ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
         >
@@ -69,10 +89,15 @@
         </button>
 
         <button
+          #tabButton
           type="button"
           role="tab"
+          id="melodic-tab-youtube"
+          aria-controls="melodic-tabpanel-youtube"
           [attr.aria-selected]="activeTab() === 'youtube'"
+          [attr.tabindex]="activeTab() === 'youtube' ? 0 : -1"
           (click)="activeTab.set('youtube')"
+          (keydown)="onTabKeydown($event, 'youtube')"
           class="flex items-center space-x-2 px-3.5 py-2 rounded-xl transition cursor-pointer font-bold"
           [class]="activeTab() === 'youtube' ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
         >
@@ -95,7 +120,7 @@
 
     <!-- Tab 1: Forensic Workbench -->
     @if (activeTab() === 'workbench') {
-      <div class="space-y-6">
+      <div role="tabpanel" id="melodic-tabpanel-workbench" aria-labelledby="melodic-tab-workbench" class="space-y-6">
         <!-- Stages 1–5 Multi-stage Architecture -->
         <app-pipeline-stepper />
 
@@ -130,7 +155,7 @@
 
     <!-- Tab 2: Conformal Calibration -->
     @if (activeTab() === 'calibration') {
-      <div class="space-y-6">
+      <div role="tabpanel" id="melodic-tabpanel-calibration" aria-labelledby="melodic-tab-calibration" class="space-y-6">
         @defer {
           <app-calibration-view />
         } @placeholder {
@@ -172,7 +197,7 @@
                   <span class="font-bold text-sm block" [class]="pair.score > pipeline.calibrationResult().threshold ? 'text-rose-400' : 'text-emerald-400'">
                     {{ (pair.score * 100).toFixed(1) }}%
                   </span>
-                  <span class="text-[10px] text-slate-500">
+                  <span class="text-[10px] text-slate-400">
                     {{ pair.score > pipeline.calibrationResult().threshold ? 'Acima de &tau;' : 'Abaixo de &tau;' }}
                   </span>
                 </div>
@@ -185,7 +210,7 @@
 
     <!-- Tab 3: Cryptographic Report & Hashes -->
     @if (activeTab() === 'report') {
-      <div class="space-y-6">
+      <div role="tabpanel" id="melodic-tabpanel-report" aria-labelledby="melodic-tab-report" class="space-y-6">
         @defer {
           <app-report-export-view />
         } @placeholder {
@@ -198,7 +223,7 @@
 
     <!-- Tab 4: Benchmark Case Library -->
     @if (activeTab() === 'cases') {
-      <div class="space-y-4">
+      <div role="tabpanel" id="melodic-tabpanel-cases" aria-labelledby="melodic-tab-cases" class="space-y-4">
         <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
           <div>
             <h3 class="text-base font-bold text-white flex items-center gap-2">
@@ -245,7 +270,7 @@
 
     <!-- Tab 5: YouTube Music Audio Proof -->
     @if (activeTab() === 'youtube') {
-      <div class="space-y-6">
+      <div role="tabpanel" id="melodic-tabpanel-youtube" aria-labelledby="melodic-tab-youtube" class="space-y-6">
         @defer {
           <app-youtube-music-explorer />
         } @placeholder {
@@ -258,7 +283,7 @@
   </main>
 
   <!-- Footer -->
-  <footer class="border-t border-slate-900 bg-slate-950 py-6 text-center text-xs text-slate-500 font-mono">
+  <footer class="border-t border-slate-900 bg-slate-950 py-6 text-center text-xs text-slate-400 font-mono">
     <div class="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
       <p>
         Pipeline Melódico Arkhe v11 &bull; Caso Ativo: {{ activePreset().name }} (2026)

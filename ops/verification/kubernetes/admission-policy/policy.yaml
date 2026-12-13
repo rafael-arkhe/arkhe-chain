@@ -21,6 +21,6 @@ spec:
         url: "https://fulcio.sigstore.dev"
         identities:
           - issuer: "https://token.actions.githubusercontent.com"
-            subject: "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml@refs/heads/main"
+            subject: "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml@refs/tags/arkhe-verify-v0.1.0-alpha.1"
       ctlog:
         url: "https://rekor.sigstore.dev"

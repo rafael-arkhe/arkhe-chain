@@ -68,7 +68,7 @@ interface KeyFunctionChip {
 
       <!-- Function Jump Navigator -->
       <div class="shrink-0 px-4 py-2 border-b border-slate-800/80 bg-slate-950/40 flex items-center gap-2 overflow-x-auto text-[11px] font-mono text-slate-400">
-        <span class="text-slate-500 shrink-0">ALGORITMOS-CHAVE:</span>
+        <span class="text-slate-400 shrink-0">ALGORITMOS-CHAVE:</span>
         @for (fn of keyFunctions; track fn.name) {
           <button
             type="button"
