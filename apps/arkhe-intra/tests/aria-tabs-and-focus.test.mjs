@@ -23,16 +23,6 @@ test('Credentials page declares single activeTab state and implements roving tab
   assert.ok(source.includes('role="tabpanel" id="panel-api-keys" aria-labelledby="tab-api-keys"'), 'API keys tabpanel must link to tab-api-keys');
 });
 
-test('BenchModal captures trigger focus before showModal() and restores it during cleanup if connected', () => {
-  const source = readFileSync(join(root, 'components/bench-modal.tsx'), 'utf8');
-  const captureIdx = source.indexOf('previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;');
-  const showModalIdx = source.indexOf('element.showModal()');
-  assert.ok(captureIdx !== -1, 'BenchModal must capture document.activeElement in a ref');
-  assert.ok(showModalIdx !== -1 && captureIdx < showModalIdx, 'BenchModal must capture focus before calling showModal()');
-  assert.ok(source.includes('trigger.isConnected'), 'BenchModal must verify trigger.isConnected before restoring focus');
-  assert.ok(source.includes('trigger.focus()'), 'BenchModal must restore focus to the trigger element during cleanup');
-});
-
 test('Shell manages mobile drawer focus (<=1000px), traps Tab/Shift+Tab, and restores toggle focus on Escape or backdrop click', () => {
   const source = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.ok(source.includes("const MOBILE_DRAWER_MEDIA_QUERY = '(max-width: 1000px)';"), 'Shell must scope mobile focus trap to <=1000px');

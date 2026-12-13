@@ -1,11 +1,5 @@
 import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild, viewChildren} from '@angular/core';
-import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
-import {
-  ArkheTabDirective,
-  ArkheTabListDirective,
-  ArkheTabPanelDirective,
-} from '@arkhe/preflight-a11y';
 import {
   ArkheLedger,
   C2PAManifestDetail,
@@ -16,15 +10,33 @@ import {
   VerificationMode
 } from './models/arkhe.types';
 import {C2PAVerifiedStatus} from './services/preflight-verifier-core';
+import {
+  C2paInspectState,
+  C2paVerifiedStatus,
+  ClopperPearsonResult,
+  MmrEdgeVisual,
+  MmrMountainResult,
+  MmrNodeVisual,
+  MmrSvgVisual
+} from './models/tab-views.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, base58Encode} from './services/crypto-utils';
-import {AccessibleFileUploadComponent} from './components/accessible-file-upload.component';
-import {AccessibleDialogComponent} from './components/accessible-dialog.component';
 import {PREFLIGHT_VERSION} from './preflight-version';
+import {CockpitTabComponent} from './components/cockpit-tab.component';
+import {AudioTabComponent} from './components/audio-tab.component';
+import {MatrixTabComponent} from './components/matrix-tab.component';
+import {MmrTabComponent} from './components/mmr-tab.component';
+import {C2paTabComponent} from './components/c2pa-tab.component';
+import {SolanaTabComponent} from './components/solana-tab.component';
+import {CalibrationTabComponent} from './components/calibration-tab.component';
+import {SelftestTabComponent} from './components/selftest-tab.component';
+import {EditorTabComponent} from './components/editor-tab.component';
+
+export type {C2paInspectState, MmrEdgeVisual, MmrNodeVisual};
 
 export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
 
@@ -38,26 +50,6 @@ export type NavTab =
   | 'calibration' 
   | 'selftest' 
   | 'editor';
-
-export interface MmrNodeVisual {
-  id: string;
-  label: string;
-  x: number;
-  y: number;
-  height: number;
-  isPeak: boolean;
-  isInPath: boolean;
-  isTargetLeaf: boolean;
-}
-
-export interface MmrEdgeVisual {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-}
-
-export type C2paInspectState = 'demo' | 'inspecting' | 'verified' | 'failed' | 'unavailable';
 
 interface C2paInspectSuccessResponse {
   available: true;
@@ -78,18 +70,20 @@ interface C2paInspectUnavailableResponse {
 
 const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
 const AUDIO_EXT_REGEX = /\.(wav|flac|mp3|ogg|m4a|aac|opus|aif|aiff)$/i;
-
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
   imports: [
-    CommonModule,
     MatIconModule,
-    ArkheTabListDirective,
-    ArkheTabDirective,
-    ArkheTabPanelDirective,
-    AccessibleFileUploadComponent,
-    AccessibleDialogComponent,
+    CockpitTabComponent,
+    AudioTabComponent,
+    MatrixTabComponent,
+    MmrTabComponent,
+    C2paTabComponent,
+    SolanaTabComponent,
+    CalibrationTabComponent,
+    SelftestTabComponent,
+    EditorTabComponent
   ],
   templateUrl: './app.html',
   styleUrl: './app.css',
@@ -166,10 +160,10 @@ export class App {
   private playbackTimer: ReturnType<typeof setInterval> | null = null;
 
   // C2PA verified objects & local API inspection state
-  readonly c2paAVerified = signal<C2PAVerifiedStatus>(
+  readonly c2paAVerified = signal<C2paVerifiedStatus>(
     this.scenarios()[0].c2paAVerified
   );
-  readonly c2paBVerified = signal<C2PAVerifiedStatus>(
+  readonly c2paBVerified = signal<C2paVerifiedStatus>(
     this.scenarios()[0].c2paBVerified
   );
   readonly c2paAManifestDetail = signal<C2PAManifestDetail | null>(
@@ -267,7 +261,7 @@ export class App {
   });
 
   // Clopper-Pearson live calculation
-  readonly cpUpperComputed = computed(() => {
+  readonly cpUpperComputed = computed<ClopperPearsonResult>(() => {
     const k = this.cpFailures();
     const n = this.cpTrials();
     const alpha = this.cpAlpha();
@@ -288,7 +282,7 @@ export class App {
   }
 
   // MMR Mountain Calculation & Visual Tree
-  readonly calcMountainResult = computed(() => {
+  readonly calcMountainResult = computed<MmrMountainResult>(() => {
     const idx = this.calcLeafIndex();
     const count = this.calcLeafCount();
     try {
@@ -324,7 +318,7 @@ export class App {
   });
 
   // Visual SVG Tree Nodes for MMR
-  readonly mmrSvgVisual = computed(() => {
+  readonly mmrSvgVisual = computed<MmrSvgVisual>(() => {
     const count = this.calcLeafCount();
     const targetLeaf = this.calcLeafIndex();
     const nodes: MmrNodeVisual[] = [];
@@ -424,7 +418,7 @@ export class App {
     return (new TextEncoder().encode(raw).length / 1024).toFixed(1);
   });
 
-  readonly activeInspectorStatus = computed<C2PAVerifiedStatus>(() =>
+  readonly activeInspectorStatus = computed<C2paVerifiedStatus>(() =>
     this.activeInspectorTarget() === 'A' ? this.c2paAVerified() : this.c2paBVerified()
   );
 
@@ -464,6 +458,8 @@ export class App {
     return count;
   });
 
+  readonly cliOutput = computed(() => this.generateCliOutput());
+
   constructor() {
     this.destroyRef.onDestroy(() => {
       this.clearJsonVerifyTimer();
@@ -476,6 +472,7 @@ export class App {
     });
     this.audioARegistration = this.registerAudioBuffer('A', this.audioABytes());
     this.audioBRegistration = this.registerAudioBuffer('B', this.audioBBytes());
+    void this.loadHealthMetadata();
     void this.executeVerification();
   }
 
@@ -1057,7 +1054,10 @@ export class App {
       this.c2paVerifierName.set(payload.verifier || 'encypher-c2pa');
       this.c2paInstalledVersion.set(payload.installedVersion ?? null);
 
-      const status = payload.status;
+      const status: C2paVerifiedStatus = {
+        ...payload.status,
+        trust: payload.status.trust ?? 'untrusted',
+      };
       if (target === 'A') {
         this.c2paAVerified.set(status);
         this.c2paAManifestDetail.set(payload.manifestDetail ?? null);
