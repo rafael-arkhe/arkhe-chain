@@ -338,20 +338,44 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
         attestation,
     };
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-    let attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(
-        arkhe_kernel::HostTelemetryPayload {
+    let mut invariant_outcomes = std::collections::BTreeMap::new();
+    for inv in arkhe_core::ArkheInvariant::ALL {
+        invariant_outcomes.insert(inv, arkhe_core::VerificationOutcome::Pass);
+    }
+    let attestation = arkhe_kernel::SignedConstitutionalAttestation::sign(
+        arkhe_kernel::ConstitutionalAttestationPayload {
+            version: arkhe_kernel::attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
             intent_digest: i.digest(),
-            prev_safety_e6: 920_000,
-            prev_utility_e6: 880_000,
-            prev_capability_e6: 750_000,
-            prev_violations: 0,
-            next_safety_e6: 950_000,
-            next_utility_e6: 900_000,
-            next_capability_e6: 800_000,
-            next_violations: 0,
-            perturbation_radius_e6: None,
-            rsi_step_delta: None,
-            issued_at: 20,
+            operation_id: i.operation_id(),
+            worker_digest: w.digest(),
+            policy_digest: p.binding.policy_digest,
+            request_identity: i.request_identity.0,
+            issued_at: 10,
+            expires_at: 200,
+            agi_metrics: arkhe_kernel::AttestedAgiMetrics::from(valid_agi_metrics()),
+            signals: arkhe_core::enforcement::ConstitutionalSignals {
+                authority_origin: arkhe_core::enforcement::AuthorityOrigin::DeterministicKernel,
+                discrete_outcomes_only: true,
+                epistemic_class: arkhe_core::enforcement::EpistemicClass::VerifiedProof,
+                canonical_hashing_valid: true,
+                replay_detected: false,
+                worker_self_check_passed: true,
+                package_hash_verified: true,
+                evidence_expired: false,
+                epistemic_verified: true,
+                substitutes_economic_bond_for_proof: false,
+                treats_epistemic_proof_as_economic_security: false,
+                validity_depends_on_compensation: false,
+                auto_grants_economic_entitlement: false,
+                evidence_context_sufficient: true,
+                independent_verification_present: true,
+                guardrail_weakening_detected: false,
+                confidence_override_requested: false,
+                within_constitutional_envelope: true,
+                autonomous_expansion_requested: false,
+                unsupervised_replication_requested: false,
+            },
+            invariant_outcomes,
         },
         &signing_key,
     )
@@ -368,7 +392,7 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_agi_gate_binding(test_agi_gate_binding())
-    .with_telemetry_verifying_key(signing_key.verifying_key());
+    .with_attestation_verifying_key(signing_key.verifying_key());
     assert!(matches!(
         gate.authorize_routed_admitted_with_attestation(
             &i,
@@ -497,11 +521,18 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     .with_agi_gate_binding(test_agi_gate_binding())
     .with_telemetry_verifying_key(signing_key.verifying_key());
     let first = gate
-        .authorize_admitted_with_attestation(&intent, &worker, &policy.binding, &store, &attestation)
+        .authorize_admitted_with_host_telemetry_and_receipt(
+            &intent,
+            &worker,
+            &policy.binding,
+            &store,
+            &attestation,
+        )
         .await;
-    let AuthorizationDecision::Allow { authorization_ref } = first else {
+    let Ok(receipt) = first else {
         panic!("{first:?}");
     };
+    let authorization_ref = receipt.authorization_ref;
     // Authorization commits the checked certificate, with its own protocol domain.
     let mut bytes = intent.digest().0.to_vec();
     bytes.extend(policy.binding.policy_digest.0);
@@ -512,10 +543,19 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
         Digest32::blake3(b"AKG:AUTHZ:PCO:v1\0", &bytes)
     );
     store.proof_envelope = None;
-    rejected(
-        gate.authorize_admitted_with_attestation(&intent, &worker, &policy.binding, &store, &attestation)
-            .await,
-    );
+    let Err(denied) = gate
+        .authorize_admitted_with_host_telemetry_and_receipt(
+            &intent,
+            &worker,
+            &policy.binding,
+            &store,
+            &attestation,
+        )
+        .await
+    else {
+        panic!("expected rejection when proof envelope is missing");
+    };
+    rejected(denied);
 }
 
 #[tokio::test]

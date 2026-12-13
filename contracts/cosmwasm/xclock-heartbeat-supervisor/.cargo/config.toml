@@ -1,5 +1,2 @@
 [target.wasm32-unknown-unknown]
-rustflags = [
-  "-C", "link-arg=--allow-undefined",
-  "-C", "target-feature=-bulk-memory,-sign-ext,-reference-types,-multivalue",
-]
+rustflags = ["-Dwarnings", "-C", "link-arg=--allow-undefined", "-C", "target-cpu=mvp"]

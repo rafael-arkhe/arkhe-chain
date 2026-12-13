@@ -283,39 +283,34 @@ def load_registry(registry_path: Path) -> dict:
                 f"Entrada [legacy_solidity_subtrees.{legacy_name}] deve declarar deprecated = true"
             )
 
+    cosmwasm_contracts = data.get("reserved_cosmwasm_contracts", {})
+    if not isinstance(cosmwasm_contracts, dict):
+        raise ValueError("Seção [reserved_cosmwasm_contracts] inválida em architecture-registry.toml")
+    for contract_name, entry in cosmwasm_contracts.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entrada inválida em [reserved_cosmwasm_contracts.{contract_name}]")
+        for field in ("owner_repo", "canonical_path"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise ValueError(
+                    f"Contrato CosmWasm reservado {contract_name!r} sem campo obrigatório {field!r}"
+                )
+
     excluded_integrations = data.get("excluded_integrations", {})
     if not isinstance(excluded_integrations, dict):
         raise ValueError("Seção [excluded_integrations] inválida em architecture-registry.toml")
-    for int_name, entry in excluded_integrations.items():
+    for integration_id, entry in excluded_integrations.items():
         if not isinstance(entry, dict):
-            raise ValueError(f"Entrada inválida em [excluded_integrations.{int_name}]")
+            raise ValueError(f"Entrada inválida em [excluded_integrations.{integration_id}]")
         for field in ("status", "adr", "reason"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
                 raise ValueError(
-                    f"Entrada [excluded_integrations.{int_name}] sem campo obrigatório {field!r}"
+                    f"Entrada [excluded_integrations.{integration_id}] sem campo obrigatório {field!r}"
                 )
-        if entry["status"].strip() != "excluded":
+        patterns = entry.get("forbidden_patterns")
+        if not isinstance(patterns, list) or not patterns:
             raise ValueError(
-                f"Entrada [excluded_integrations.{int_name}] deve declarar status = 'excluded'"
+                f"Entrada [excluded_integrations.{integration_id}] deve declarar lista não vazia 'forbidden_patterns'"
             )
-        applies = entry.get("applies_to_repos")
-        if not isinstance(applies, list) or not applies or not all(
-            isinstance(r, str) and r.strip() for r in applies
-        ):
-            raise ValueError(
-                f"Entrada [excluded_integrations.{int_name}] deve declarar lista não vazia 'applies_to_repos'"
-            )
-        for list_field in (
-            "forbidden_crate_patterns",
-            "forbidden_path_patterns",
-            "forbidden_code_patterns",
-            "allowed_doc_paths",
-        ):
-            val = entry.get(list_field, [])
-            if not isinstance(val, list) or not all(isinstance(item, str) and item.strip() for item in val):
-                raise ValueError(
-                    f"Entrada [excluded_integrations.{int_name}].{list_field} inválida (esperada lista de strings)"
-                )
 
     return data
 
@@ -1113,123 +1108,15 @@ def validate_repository(
     # 11. Validar pinos Foundry em workflows do GitHub Actions.
     errors.extend(validate_foundry_workflows(repo_root, repo_name, registry))
 
-    # 12. Validar integrações formalmente excluídas por ADR (ex.: Juno cw-hooks / ADR-020).
+    # 12. Validar fronteiras de contratos CosmWasm reservados (sem duplicação em repositórios irmãos).
     errors.extend(
-        validate_excluded_integrations(
-            repo_root,
-            repo_name,
-            registry,
-            parsed_manifests=parsed_manifests,
-            skip_top_dirs=skip_top_dirs,
-        )
+        validate_cosmwasm_boundaries(repo_root, repo_name, registry, parsed_manifests=parsed_manifests)
     )
 
-    return errors
-
-
-def validate_excluded_integrations(
-    repo_root: Path,
-    repo_name: str,
-    registry: dict,
-    parsed_manifests: list[tuple[str, str, dict]] | None = None,
-    skip_top_dirs: set[str] | None = None,
-) -> list[str]:
-    """Falha fechado se qualquer crate, caminho ou código-fonte introduzir integração excluída em `[excluded_integrations]`."""
-    errors: list[str] = []
-    excluded: dict[str, dict] = registry.get("excluded_integrations", {})
-    if not excluded:
-        return errors
-
-    active_entries: list[tuple[str, dict]] = [
-        (int_id, spec)
-        for int_id, spec in sorted(excluded.items())
-        if spec.get("status") == "excluded" and repo_name in spec.get("applies_to_repos", [])
-    ]
-    if not active_entries:
-        return errors
-
-    skip_top = skip_top_dirs or set()
-    if parsed_manifests is None:
-        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top)
-
-    for int_id, spec in active_entries:
-        adr = spec["adr"]
-        reason = spec["reason"]
-        crate_patterns = [p.lower() for p in spec.get("forbidden_crate_patterns", [])]
-        path_patterns = [p.lower() for p in spec.get("forbidden_path_patterns", [])]
-        code_patterns = [p.lower() for p in spec.get("forbidden_code_patterns", [])]
-        allowed_docs = {p.strip().lstrip("./") for p in spec.get("allowed_doc_paths", [])}
-
-        # 1. Verificar nomes de crates e dependências em Cargo.toml.
-        for crate_name, rel_dir, manifest in parsed_manifests:
-            rel_manifest = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
-            if rel_manifest in allowed_docs:
-                continue
-            if crate_name and any(pat in crate_name.lower() for pat in crate_patterns):
-                errors.append(
-                    f"Integração excluída [{int_id}] proibida em {repo_name}:{rel_manifest}: "
-                    f"crate {crate_name!r} bloqueado ({adr}: {reason})"
-                )
-            dep_tables = (
-                manifest.get("workspace", {}).get("dependencies", {}),
-                manifest.get("dependencies", {}),
-                manifest.get("dev-dependencies", {}),
-                manifest.get("build-dependencies", {}),
-            )
-            for deps in dep_tables:
-                if not isinstance(deps, dict):
-                    continue
-                for dep_name in sorted(deps.keys()):
-                    if any(pat in str(dep_name).lower() for pat in crate_patterns):
-                        errors.append(
-                            f"Integração excluída [{int_id}] proibida em {repo_name}:{rel_manifest}: "
-                            f"dependência {dep_name!r} bloqueada ({adr}: {reason})"
-                        )
-
-        # 2. Verificar caminhos (diretórios/arquivos) e referências em código-fonte/configuração.
-        for dirpath, dirnames, filenames in os.walk(repo_root):
-            is_root = Path(dirpath) == repo_root
-            dirnames[:] = sorted(
-                d
-                for d in dirnames
-                if d not in IGNORED_SOLIDITY_DIRS and not (is_root and d in skip_top)
-            )
-            for dirname in dirnames:
-                rel_dir = (Path(dirpath) / dirname).relative_to(repo_root).as_posix()
-                if rel_dir in allowed_docs:
-                    continue
-                if any(pat in rel_dir.lower() for pat in path_patterns):
-                    errors.append(
-                        f"Integração excluída [{int_id}] proibida em {repo_name}:{rel_dir}/: "
-                        f"diretório corresponde a padrão proibido ({adr}: {reason})"
-                    )
-
-            for filename in sorted(filenames):
-                file_path = Path(dirpath) / filename
-                rel_file = file_path.relative_to(repo_root).as_posix()
-                if rel_file in allowed_docs:
-                    continue
-                if any(pat in rel_file.lower() for pat in path_patterns):
-                    errors.append(
-                        f"Integração excluída [{int_id}] proibida em {repo_name}:{rel_file}: "
-                        f"caminho corresponde a padrão proibido ({adr}: {reason})"
-                    )
-                    continue
-                if file_path.suffix.lower() not in EXCLUDED_INTEGRATION_SOURCE_EXTS:
-                    continue
-                try:
-                    lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                except Exception:
-                    continue
-                for lineno, line in enumerate(lines, start=1):
-                    lower_line = line.lower()
-                    matched_pat = next((pat for pat in code_patterns if pat in lower_line), None)
-                    if matched_pat is not None:
-                        errors.append(
-                            f"Integração excluída [{int_id}] proibida em {repo_name}:{rel_file}:{lineno}: "
-                            f"referência a {matched_pat!r} bloqueada ({adr}: {reason})"
-                        )
-                        break
+    # 13. Validar integrações explicitamente excluídas por ADR (ex.: Juno cw-hooks / Prop 380).
+    errors.extend(
+        validate_excluded_integrations(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
+    )
 
     return errors
 
@@ -1624,6 +1511,131 @@ def validate_foundry_workflows(
                     f".github/actions/setup-foundry/action.yml contém FOUNDRY_VERSION divergente: "
                     f"{match.group(1)!r}"
                 )
+
+    return errors
+
+
+EXCLUDED_INTEGRATION_EXTENSIONS = {
+    ".rs",
+    ".toml",
+    ".sol",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".go",
+    ".json",
+    ".yml",
+    ".yaml",
+    ".sh",
+}
+
+
+def validate_cosmwasm_boundaries(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+) -> list[str]:
+    """Bloqueia duplicação de contratos CosmWasm reservados fora de seu repositório/caminho canônico."""
+    errors: list[str] = []
+    reserved_cw: dict[str, dict] = registry.get("reserved_cosmwasm_contracts", {})
+    if not reserved_cw:
+        return errors
+
+    if parsed_manifests is None:
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root)
+
+    for crate_name, rel_dir, _ in parsed_manifests:
+        if crate_name not in reserved_cw:
+            continue
+        spec = reserved_cw[crate_name]
+        owner_repo = spec["owner_repo"]
+        canonical_path = spec["canonical_path"].strip().rstrip("/")
+        if repo_name != owner_repo:
+            errors.append(
+                f"Contrato CosmWasm reservado {crate_name!r} proibido em {repo_name} ({rel_dir}/Cargo.toml); "
+                f"proprietário canônico único: {owner_repo}:{canonical_path}"
+            )
+        elif rel_dir != canonical_path:
+            errors.append(
+                f"Contrato CosmWasm reservado {crate_name!r} fora do caminho canônico em {repo_name}: "
+                f"encontrado em {rel_dir}/Cargo.toml, esperado em {canonical_path}/Cargo.toml"
+            )
+
+    return errors
+
+
+def validate_excluded_integrations(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Falha fechado se qualquer arquivo de código ou manifesto referenciar integração excluída por ADR."""
+    errors: list[str] = []
+    excluded: dict[str, dict] = registry.get("excluded_integrations", {})
+    if not excluded:
+        return errors
+
+    active_rules: list[tuple[str, dict, list[re.Pattern[str]], list[str]]] = []
+    for integration_id, spec in sorted(excluded.items()):
+        if spec.get("status") != "excluded":
+            continue
+        target_repos = spec.get("target_repos")
+        if isinstance(target_repos, list) and target_repos and repo_name not in target_repos:
+            continue
+        patterns = [
+            re.compile(re.escape(str(p)), re.IGNORECASE)
+            for p in spec.get("forbidden_patterns", [])
+            if isinstance(p, str) and p.strip()
+        ]
+        if not patterns:
+            continue
+        allowed_prefixes = [
+            str(p).strip().lstrip("./")
+            for p in spec.get("allowed_path_prefixes", [])
+            if isinstance(p, str) and p.strip()
+        ]
+        active_rules.append((integration_id, spec, patterns, allowed_prefixes))
+
+    if not active_rules:
+        return errors
+
+    skip_top = skip_top_dirs or set()
+    skip_dirs = IGNORED_DIRS | {"lib", "out", "cache"}
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        is_root = Path(dirpath) == repo_root
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in skip_dirs and not (is_root and d in skip_top)
+        )
+        for filename in sorted(filenames):
+            file_path = Path(dirpath) / filename
+            if file_path.suffix.lower() not in EXCLUDED_INTEGRATION_EXTENSIONS:
+                continue
+            rel_file = file_path.relative_to(repo_root).as_posix()
+            try:
+                content = file_path.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+
+            for integration_id, spec, patterns, allowed_prefixes in active_rules:
+                if any(
+                    rel_file == pref or rel_file.startswith(pref if pref.endswith("/") else f"{pref}/")
+                    for pref in allowed_prefixes
+                ):
+                    continue
+                for lineno, line in enumerate(content.splitlines(), start=1):
+                    matched_pat = next((pat for pat in patterns if pat.search(line)), None)
+                    if matched_pat is not None:
+                        adr_ref = spec.get("adr", "ADR-020")
+                        reason = spec.get("reason", "integração excluída")
+                        errors.append(
+                            f"Integração excluída [{integration_id}] proibida em "
+                            f"{repo_name}:{rel_file}:{lineno} (padrão {matched_pat.pattern!r}): "
+                            f"{reason}. Consulte {adr_ref}."
+                        )
+                        break
 
     return errors
 

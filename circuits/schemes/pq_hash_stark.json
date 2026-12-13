@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "proof_scheme_id": "PROOF_SCHEME_PQ_STARK_HASH",
+  "primitive": "hash-based-fri-stark",
+  "security_bits_estimate": 128,
+  "post_quantum": true,
+  "image_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "status": "ACTIVE",
+  "requires_tee_co_attestation": true,
+  "target_runtime": {
+    "evm_adapter": "PqStarkVerifierAdapter",
+    "cosmwasm_backend": "blake3-fri-stark",
+    "min_fri_layers": 2,
+    "gas_envelope": 650000
+  },
+  "deprecation_reason_code": "REJECTED_DEPRECATED_PROOF_SCHEME"
+}

@@ -38,8 +38,9 @@ pub enum ContractError {
     #[error("REJECTED_UNKNOWN_EMITTER: emissor '{emitter_address}' não está autorizado em emitter_addresses")]
     UnknownEmitter { emitter_address: String },
 
-    /// Rejeita assinaturas secp256k1 maleáveis com componente `s` alto (`s > n / 2`).
-    #[error("REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do emissor '{emitter_address}' possui componente s fora do intervalo low-s canônico")]
+    /// Rejeita explicitamente assinaturas secp256k1 com componente `s > SECP256K1_HALF_N`
+    /// estritamente antes da chamada `deps.api.secp256k1_verify`.
+    #[error("REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do emissor '{emitter_address}' possui s > SECP256K1_HALF_N")]
     HighSSignature { emitter_address: String },
 
     /// Rejeita recibos cuja assinatura secp256k1 seja inválida ou malformada (fail-closed).
@@ -49,7 +50,7 @@ pub enum ContractError {
         reason: String,
     },
 
-    /// Rejeita ancoragem quando o emissor atinge o limite configurado por bloco ou por dia UTC.
+    /// Rejeita ancoragem quando o emissor atinge o limite configurado por época, bloco ou dia UTC.
     #[error("REJECTED_RATE_LIMIT_EXCEEDED: emissor '{emitter_address}' atingiu o limite de {limit} ancoragens por {window}")]
     RateLimitExceeded {
         emitter_address: String,
@@ -57,21 +58,43 @@ pub enum ContractError {
         limit: u64,
     },
 
-    /// Rejeita ações administrativas executadas por remetente diferente de `config.admin`.
-    #[error("REJECTED_UNAUTHORIZED_ADMIN: remetente '{sender}' não é o administrador do contrato")]
-    UnauthorizedAdmin { sender: String },
+    /// Rejeita configuração inválida de limite de taxa.
+    #[error("REJECTED_INVALID_RATE_LIMIT: configuração de rate limit inválida ({reason})")]
+    InvalidRateLimit { reason: String },
 
-    /// Rejeita instanciação sem ao menos um relayer autorizado (fail-closed).
+    /// Rejeita chamada Axelar GMP quando a ponte não foi configurada no contrato.
+    #[error("REJECTED_AXELAR_NOT_CONFIGURED: configuração Axelar GMP ausente no contrato")]
+    AxelarNotConfigured {},
+
+    /// Rejeita cadeia ou contrato de origem fora da allowlist Axelar GMP.
+    #[error("REJECTED_UNAUTHORIZED_AXELAR_SOURCE: origem Axelar '{source_chain}:{source_address}' não está na allowlist")]
+    UnauthorizedAxelarSource {
+        source_chain: String,
+        source_address: String,
+    },
+
+    /// Rejeita declaração de confiança Axelar fora dos invariantes de segurança
+    /// (50 validadores, quadratic_voting, quórum 2/3 e cw_hooks desabilitado).
+    #[error(
+        "REJECTED_INVALID_TRUST_DECLARATION: declaração de confiança Axelar inválida ({reason})"
+    )]
+    InvalidTrustDeclaration { reason: String },
+
+    /// Rejeita payload Axelar GMP malformado ou inválido.
+    #[error("REJECTED_INVALID_AXELAR_PAYLOAD: payload Axelar GMP inválido ({reason})")]
+    InvalidAxelarPayload { reason: String },
+
+    /// Rejeita instanciação ou atualização sem ao menos um relayer autorizado (fail-closed).
     #[error(
         "REJECTED_EMPTY_ALLOWLIST: allowed_relayers deve conter ao menos um endereço de relayer"
     )]
     EmptyAllowlist {},
 
-    /// Rejeita instanciação sem ao menos um emissor autorizado (fail-closed).
+    /// Rejeita instanciação ou atualização sem ao menos um emissor autorizado (fail-closed).
     #[error("REJECTED_EMPTY_EMITTER_ALLOWLIST: emitter_addresses deve conter ao menos uma chave pública secp256k1")]
     EmptyEmitterAllowlist {},
 
-    /// Rejeita chave pública secp256k1 malformada em `emitter_addresses` durante a instanciação.
+    /// Rejeita chave pública secp256k1 malformada em `emitter_addresses`.
     #[error("REJECTED_INVALID_EMITTER_PUBKEY: chave pública secp256k1 '{emitter_address}' inválida ({reason})")]
     InvalidEmitterPubkey {
         emitter_address: String,

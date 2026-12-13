@@ -53,26 +53,8 @@ jobs:
             --foundry-only \
             --foundry-subtree "${FOUNDRY_SUBTREE}"
 
-      - name: Instalar Foundry fixado a partir de architecture-registry.toml com verificação SHA-256
-        run: |
-          set -euo pipefail
-          read -r FOUNDRY_VERSION FOUNDRY_SHA256 < <(
-            python3 - "architecture-registry.toml" <<'PY'
-          import sys, tomllib
-          from pathlib import Path
-          data = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          sol = data["toolchain"]["solidity"]
-          print(sol["foundry_version"], sol["foundry_linux_amd64_sha256"])
-          PY
-          )
-
-          curl --fail --location --silent --show-error --retry 3 \
-            "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" \
-            -o /tmp/foundry.tar.gz
-          echo "${FOUNDRY_SHA256}  /tmp/foundry.tar.gz" | sha256sum -c -
-          mkdir -p "$HOME/.local/bin"
-          tar -xzf /tmp/foundry.tar.gz -C "$HOME/.local/bin" forge cast anvil
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
 
       - name: Executar forge build
         if: inputs.run_build

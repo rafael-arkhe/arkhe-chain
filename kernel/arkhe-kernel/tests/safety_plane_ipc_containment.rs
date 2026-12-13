@@ -12,9 +12,10 @@ use arkhe_core::{
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
-    attestation::CONSTITUTIONAL_ATTESTATION_VERSION, AgiAuthorizationMetrics, AgiGateBinding,
-    AttestedAgiMetrics, AuthorizationDecision, Capability, CapabilityGate,
-    ConstitutionalAttestationPayload, ContainmentGate, SafetyPlaneIpcClient,
+    agi_gate::{AgiStateMetrics, AgiTransitionMetrics},
+    attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
+    AgiAuthorizationMetrics, AgiGateBinding, AttestedAgiMetrics, AuthorizationDecision, Capability,
+    CapabilityGate, ConstitutionalAttestationPayload, ContainmentGate, SafetyPlaneIpcClient,
     SignedConstitutionalAttestation,
 };
 use ed25519_dalek::SigningKey;
@@ -327,6 +328,27 @@ fn build_fixtures() -> (
     )
 }
 
+fn nominal_agi_metrics() -> AgiAuthorizationMetrics {
+    AgiAuthorizationMetrics {
+        transition: AgiTransitionMetrics {
+            prev: AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 902_500,
+                capability_e6: 750_000,
+            },
+            prev_violations: 0,
+            next: AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 902_500,
+                capability_e6: 800_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    }
+}
+
 #[tokio::test]
 async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts() {
     let sock = unique_socket_path("nominal");
@@ -343,8 +365,7 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
     .await;
 
     let (unprotected, protected, worker, policy, evidence, cap_gate) = build_fixtures();
-    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker)
-        .expect("valid worker metrics");
+    let metrics = nominal_agi_metrics();
     let attestation = sign_attestation(&protected, &worker, &policy, &metrics);
 
     let gate = ContainmentGate::with_capability_gate(
@@ -357,15 +378,16 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
     .with_attestation_verifying_key(test_signing_key().verifying_key())
     .with_safety_plane_socket(sock.clone(), Duration::from_millis(300));
 
-    // Sync authorize path runs blocking UnixStream IPC; run on spawn_blocking so tokio runtime stays free.
+    // Sync authorize_with_metrics path runs blocking UnixStream IPC; run on spawn_blocking so tokio runtime stays free.
     let gate_arc = Arc::new(gate);
     let g_sync = Arc::clone(&gate_arc);
     let u_clone = unprotected.clone();
     let p_clone = policy.clone();
-    let sync_decision =
-        tokio::task::spawn_blocking(move || g_sync.authorize(&u_clone, None, &p_clone))
-            .await
-            .unwrap();
+    let sync_decision = tokio::task::spawn_blocking(move || {
+        g_sync.authorize_with_metrics(&u_clone, None, &p_clone, &metrics)
+    })
+    .await
+    .unwrap();
     assert!(
         matches!(sync_decision, AuthorizationDecision::Allow { .. }),
         "expected Allow on nominal sync authorize, got {sync_decision:?}"
@@ -400,8 +422,7 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
 async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     let missing_sock = unique_socket_path("stopped");
     let (unprotected, protected, worker, policy, evidence, cap_gate) = build_fixtures();
-    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker)
-        .expect("valid worker metrics");
+    let metrics = nominal_agi_metrics();
     let attestation = sign_attestation(&protected, &worker, &policy, &metrics);
 
     // 1. Stopped / unreachable daemon.
@@ -483,8 +504,7 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
 #[tokio::test]
 async fn containment_gate_fails_closed_on_estop_and_watchdog_fault() {
     let (unprotected, protected, worker, policy, evidence, cap_gate) = build_fixtures();
-    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker)
-        .expect("valid worker metrics");
+    let metrics = nominal_agi_metrics();
     let attestation = sign_attestation(&protected, &worker, &policy, &metrics);
 
     for (label, stage, estop_active) in [

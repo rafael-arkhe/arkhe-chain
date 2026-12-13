@@ -1,21 +1,18 @@
 use cosmwasm_std::StdError;
 use thiserror::Error;
 
-/// Erros determinísticos (fail-closed) do contrato `xclock-heartbeat-supervisor`.
+/// Erros do contrato supervisor Juno `x/clock` v2.
 #[derive(Error, Debug, PartialEq)]
 pub enum ContractError {
     #[error("{0}")]
     Std(#[from] StdError),
 
-    #[error("REJECTED_UNEXPECTED_FUNDS: este contrato não aceita fundos nativos")]
-    UnexpectedFunds,
-
-    #[error("REJECTED_INVALID_GAS_BUDGET: max_gas_budget deve estar em [1, {max}]")]
-    InvalidGasBudget { max: u64 },
-
-    #[error("REJECTED_INVALID_BLOCK_HASH: hash de bloco vazio ou acima de {max_len} bytes")]
+    #[error("hash de bloco inválido: vazio ou excede o limite de {max_len} bytes")]
     InvalidBlockHash { max_len: usize },
 
-    #[error("REJECTED_COUNTER_OVERFLOW: estouro aritmético no contador monotônico")]
-    CounterOverflow,
+    #[error("altura de bloco não monotônica: recebida {provided}, última registrada {last}")]
+    NonMonotonicBlockHeight { provided: u64, last: u64 },
+
+    #[error("limite de gás EndBlocker inválido: deve estar entre 1 e {cap} (recebido {provided})")]
+    InvalidEndBlockerGasCap { provided: u64, cap: u64 },
 }

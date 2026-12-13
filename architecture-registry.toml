@@ -42,9 +42,11 @@ evm_version = "cancun"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e dos contratos AGIEVM"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, dos contratos EVM AGIEVM/Juno (ActionGate, PinnedSkillRegistry.sol) e dos contratos CosmWasm Juno (ReceiptAnchor, futuro MetacognitiveGate)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 agievm_contracts_path = "contracts/agievm"
+juno_onchain_evm_contracts = ["ActionGate", "PinnedSkillRegistry.sol"]
+juno_onchain_cosmwasm_contracts = ["ReceiptAnchor", "MetacognitiveGate"]
 
 [repositories.arkhe]
 repo = "rafael-arkhe/arkhe"
@@ -60,21 +62,30 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa, especificações de protocolo e o workspace P2P arkhe-agi-p2p (crates e serviços P2P)"
+role = "Fonte canônica para pesquisa, especificações de protocolo, o workspace P2P arkhe-agi-p2p (crates e serviços P2P) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
 min_rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32"
 p2p_workspace = "arkhe-agi-p2p"
+juno_offchain_components = [
+    "anchor_relayer.py",
+    "mcp-skill-registry-client",
+    "agent-registry-reader",
+]
 
 [repositories.arkhe-os]
 repo = "rafael-arkhe/arkhe-os"
 license = "AGPL-3.0-only"
-role = "Consumidor de sistema operacional integrado aos contratos canônicos de arkhe-chain"
+role = "Consumidor de sistema operacional integrado aos contratos canônicos de arkhe-chain (sem propriedade de contratos Solidity ou CosmWasm)"
 min_rev = "484a096409bc3b242061fd405c623249b563f61a"
+solidity_contract_ownership = false
+cosmwasm_contract_ownership = false
 
 [repositories.arkhe-solana]
 repo = "rafael-arkhe/arkhe-solana"
 license = "Apache-2.0 OR MIT"
-role = "Integração Solana e faturamento Stripe Connect (arkhe-solana-billing)"
+role = "Integração Solana e faturamento Stripe Connect (arkhe-solana-billing; sem propriedade de contratos Solidity ou CosmWasm)"
 min_rev = "eed05f6adb137d0f6e90915d34e31574a86f9a7c"
+solidity_contract_ownership = false
+cosmwasm_contract_ownership = false
 
 [reserved_crates.arkhe-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -659,18 +670,35 @@ sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
 has_foundry_toml = false
 description = "Teste Solidity legado não-AGIEVM em rafael-arkhe/arkhe"
 
-# --- Integrações formalmente excluídas por ADR (guarda fail-closed em CI) ---
+# --- Contratos CosmWasm canônicos (rafael-arkhe/arkhe-chain) ---
+
+[reserved_cosmwasm_contracts.xclock-heartbeat-supervisor]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
+isolated_from_rust_workspace = true
+sudo_unjail_required = true
+max_endblocker_gas = 100000
+adr = "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md"
+description = "Supervisor CosmWasm Juno x/clock v2 com ClockEndBlock O(1) (<100k gas) e recuperacao Sudo(unjail)"
+
+# --- Integrações explicitamente excluídas por ADR (guarda CI fail-closed) ---
 
 [excluded_integrations.juno-cw-hooks]
 status = "excluded"
 adr = "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md"
-reason = "Excluído no curto prazo sob Juno Governance Proposal 380 (gas=1, failure=1, max=1); usar x/clock v2 (xclock-heartbeat-supervisor) conforme ADR-020."
-applies_to_repos = ["rafael-arkhe/arkhe-chain", "rafael-arkhe/quadratic-agi"]
-forbidden_crate_patterns = ["cw-hooks", "cw_hooks", "juno-cw-hooks"]
-forbidden_path_patterns = ["cw-hooks", "cw_hooks"]
-forbidden_code_patterns = ["cw-hooks", "cw_hooks", "juno.cwhooks", "x/cwhooks"]
-allowed_doc_paths = [
-    "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md",
+reason = "Juno Prop 380 neutralizou cw-hooks com parametros gas=1, failure=1, max=1; integracao proibida no curto prazo"
+target_repos = [
+    "rafael-arkhe/arkhe-chain",
+    "rafael-arkhe/quadratic-agi",
+]
+forbidden_patterns = [
+    "cw-hooks",
+    "cw_hooks",
+    "cwhooks",
+    "juno-cw-hooks",
+]
+allowed_path_prefixes = [
+    "docs/adr/",
     "docs/ARCHITECTURE.md",
     "architecture-registry.toml",
     "scripts/check_architecture_registry.py",

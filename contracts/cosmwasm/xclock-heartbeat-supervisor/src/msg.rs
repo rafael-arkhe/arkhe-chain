@@ -1,67 +1,57 @@
 use cosmwasm_schema::{cw_serde, QueryResponses};
 use cosmwasm_std::Addr;
 
-/// Mensagem de instanciação do contrato `xclock-heartbeat-supervisor`.
+/// Mensagem de instanciação do supervisor `x/clock` v2.
 #[cw_serde]
 pub struct InstantiateMsg {
-    /// Endereço administrativo validado na instanciação.
-    pub admin: String,
-    /// Orçamento máximo esperado de gás por tick (padrão: 100_000; exige 1..=100_000).
-    pub max_gas_budget: Option<u64>,
+    /// Endereço administrativo opcional (padrão: `info.sender`).
+    pub admin: Option<String>,
+    /// Teto configurado de gás por contrato no EndBlocker (padrão: 100_000, máximo Juno x/clock v2).
+    pub max_endblocker_gas: Option<u64>,
 }
 
-/// Mensagens `sudo` invocadas exclusivamente pelo módulo nativo Juno `x/clock` v2.
+/// Mensagens Sudo invocadas pelo módulo Juno `x/clock` v2.
 #[cw_serde]
 pub enum SudoMsg {
-    /// Tick EndBlocker enviado a cada bloco pelo `x/clock` v2.
+    /// EndBlocker `x/clock` v2: gravação única `O(1)` de estado de heartbeat.
     ClockEndBlock { hash: String },
-    /// Recuperação de contrato preso (jailed) via `junod tx clock unjail`.
+    /// Recuperação obrigatória `Sudo(unjail)` exigida antes de `junod tx clock register-contract`.
     Unjail {},
 }
 
-/// Consultas somente leitura do supervisor de heartbeat e suas capacidades.
+/// Mensagens de consulta somente leitura do supervisor `x/clock` v2.
 #[cw_serde]
 #[derive(QueryResponses)]
 pub enum QueryMsg {
     /// Retorna o estado atual do heartbeat monotônico.
-    #[returns(HeartbeatResponse)]
-    GetHeartbeat {},
-
-    /// Retorna capacidades declaradas (incluindo suporte a `SudoMsg::ClockEndBlock` e `SudoMsg::Unjail`)
-    /// e contadores de recuperação para validação pré-registro.
-    #[returns(CapabilitiesResponse)]
-    GetCapabilities {},
-
-    /// Retorna a configuração administrativa e o teto de gás configurado.
-    #[returns(ConfigResponse)]
-    GetConfig {},
+    #[returns(HeartbeatStateResponse)]
+    HeartbeatState {},
+    /// Retorna metadados comprovando suporte a `Sudo(unjail)` para verificação pré-registro.
+    #[returns(JailRecoveryCapabilityResponse)]
+    JailRecoveryCapability {},
 }
 
-/// Resposta da consulta `GetHeartbeat`.
+/// Resposta da consulta `HeartbeatState`.
 #[cw_serde]
-pub struct HeartbeatResponse {
+pub struct HeartbeatStateResponse {
     pub tick_count: u64,
     pub last_block_height: u64,
     pub last_block_time: u64,
     pub last_hash: String,
-}
-
-/// Resposta da consulta `GetCapabilities`.
-#[cw_serde]
-pub struct CapabilitiesResponse {
-    pub contract_name: String,
-    pub contract_version: String,
-    pub supports_clock_end_block: bool,
-    pub supports_unjail: bool,
-    pub max_gas_budget: u64,
     pub unjail_count: u64,
     pub last_unjail_height: u64,
     pub last_unjail_time: u64,
 }
 
-/// Resposta da consulta `GetConfig`.
+/// Resposta da consulta `JailRecoveryCapability`.
 #[cw_serde]
-pub struct ConfigResponse {
+pub struct JailRecoveryCapabilityResponse {
+    pub sudo_unjail_supported: bool,
+    pub contract_name: String,
+    pub contract_version: String,
     pub admin: Addr,
-    pub max_gas_budget: u64,
+    pub max_endblocker_gas: u64,
+    pub unjail_count: u64,
+    pub last_unjail_height: u64,
+    pub last_unjail_time: u64,
 }

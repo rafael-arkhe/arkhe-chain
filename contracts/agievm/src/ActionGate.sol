@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IChatModel} from "./IChatModel.sol";
+import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
+import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
@@ -66,6 +69,20 @@ contract ActionGate {
         bytes32 skillHash;
     }
 
+    struct HighValueActionRequest {
+        bytes32 proposalHash;
+        bytes32 modelId;
+        uint256 nonce;
+        bytes prompt;
+        bytes signature;
+        bytes pubkey;
+        bytes32 signatureScheme;
+        bytes32 proofSchemeId;
+        bytes proofEnvelope;
+        bytes32[] proofPublicInputs;
+        bytes teeAttestation;
+    }
+
     struct TrustAttestation {
         uint256 trustScore;
         uint64 lastVerifiedAt;
@@ -76,6 +93,16 @@ contract ActionGate {
     event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
     event PinnedSkillRegistryUpdated(
         address indexed previousRegistry, address indexed newRegistry
+    );
+    event ProofSchemeRouterUpdated(address indexed previousRouter, address indexed newRouter);
+    event TeeAttestationVerifierUpdated(
+        address indexed previousVerifier, address indexed newVerifier
+    );
+    event HighValueActionVerified(
+        bytes32 indexed receiptHash,
+        bytes32 indexed modelId,
+        bytes32 indexed proofSchemeId,
+        bytes32 proofDigest
     );
     event PolicyRegistryUpdated(address indexed previousRegistry, address indexed newRegistry);
 
@@ -118,6 +145,7 @@ contract ActionGate {
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
     uint256 internal constant P256_STYLUS_GAS_CAP = 250_000;
     address internal constant RIP7212_PRECOMPILE = address(0x0100);
+    uint64 public constant MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 30;
 
     // Parâmetros canônicos da curva NIST P-256 (secp256r1) para defesa em profundidade.
     uint256 internal constant P256_P =
@@ -136,13 +164,29 @@ contract ActionGate {
     bytes32 public immutable policyId;
     WormGraphReceiptAnchor public receiptAnchor;
     PinnedSkillRegistry public pinnedSkillRegistry;
+    IProofSchemeVerifier public proofSchemeRouter;
+    ITeeAttestationVerifier public teeAttestationVerifier;
     AegisPolicyRegistry public policyRegistry;
 
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
     bool public rip7212Enabled;
+    address public zkVerifier;
+    address public teeVerifier;
+
+    // Supervisão de vivacidade Juno x/clock v2 (ADR-020).
+    bool public heartbeatEnforced;
+    uint64 public heartbeatTtlSeconds;
+    uint64 public lastHeartbeatTimestamp;
+    uint64 public lastHeartbeatBlockHeight;
+    bytes32 public lastHeartbeatProofHash;
+    address public heartbeatRelayer;
 
     mapping(bytes32 => uint256) public lastNonce;
+    mapping(bytes32 => TrustRecord) public signerTrustRecords;
+    bool public trustDecayEnabled;
+    uint256 public trustDecayLambda;
+    uint256 public minEffectiveTrust;
 
     uint256 public trustDecayLambdaWad;
     uint256 public minEffectiveTrust;
@@ -235,6 +279,22 @@ contract ActionGate {
         emit PinnedSkillRegistryUpdated(previous, address(pinnedSkillRegistry_));
     }
 
+    /// @notice Configura o roteador plugável `IProofSchemeVerifier` para ações de alto valor.
+    function setProofSchemeRouter(IProofSchemeVerifier router_) external onlyDeployer {
+        if (address(router_) == address(0)) revert ZeroAddress();
+        address previous = address(proofSchemeRouter);
+        proofSchemeRouter = router_;
+        emit ProofSchemeRouterUpdated(previous, address(router_));
+    }
+
+    /// @notice Configura o verificador de co-atestação TEE WAVS/SGX (`ITeeAttestationVerifier`).
+    function setTeeAttestationVerifier(ITeeAttestationVerifier teeVerifier_) external onlyDeployer {
+        if (address(teeVerifier_) == address(0)) revert ZeroAddress();
+        address previous = address(teeAttestationVerifier);
+        teeAttestationVerifier = teeVerifier_;
+        emit TeeAttestationVerifierUpdated(previous, address(teeVerifier_));
+    }
+
     /// @notice Configura explicitamente o contrato `AegisPolicyRegistry` para verificação fail-closed de skills.
     function setPolicyRegistry(AegisPolicyRegistry policyRegistry_) external onlyDeployer {
         if (address(policyRegistry_) == address(0)) revert ZeroAddress();
@@ -255,6 +315,123 @@ contract ActionGate {
         } catch {
             return AegisPolicyRegistry(address(0));
         }
+    }
+
+    /// @notice Configura os parâmetros de decaimento monotônico de confiança em ponto fixo (escala 1e18).
+    /// @dev O decaimento de confiança somente endurece a execução e nunca relaxa o `SafetyPlane`.
+    function setTrustDecayConfig(
+        uint256 lambdaWad_,
+        uint256 minEffectiveTrust_,
+        bool enabled_
+    ) external onlyDeployer {
+        if (enabled_ && lambdaWad_ == 0) {
+            revert InvalidTrustConfig();
+        }
+        trustDecayLambdaWad = lambdaWad_;
+        minEffectiveTrust = minEffectiveTrust_;
+        trustEnforcementEnabled = enabled_;
+        emit TrustDecayConfigUpdated(lambdaWad_, minEffectiveTrust_, enabled_);
+    }
+
+    /// @notice Registra metadados atestados de confiança (`trustScore`, `lastVerifiedAt`) para um signatário.
+    function setAgentTrustAttestation(
+        bytes32 signerKey,
+        uint256 trustScore,
+        uint64 lastVerifiedAt
+    ) external onlyDeployer {
+        if (signerKey == bytes32(0) || lastVerifiedAt == 0 || lastVerifiedAt > block.timestamp) {
+            revert InvalidTrustAttestation();
+        }
+        agentTrust[signerKey] = TrustAttestation({
+            trustScore: trustScore,
+            lastVerifiedAt: lastVerifiedAt,
+            attested: true
+        });
+        emit AgentTrustAttested(signerKey, trustScore, lastVerifiedAt);
+    }
+
+    /// @notice Calcula `exp(-x)` em aritmética determinística de ponto fixo (escala 1e18).
+    /// @dev Usa redução de intervalo `x = k * ln(2) + r` e série de Taylor positiva de `exp(r)`,
+    ///      garantindo monotonicidade não crescente em todo o domínio sem overflow ou underflow.
+    function expNegWad(uint256 x) public pure returns (uint256) {
+        if (x == 0) {
+            return TRUST_DECAY_SCALE;
+        }
+        if (x >= MAX_DECAY_X) {
+            return 0;
+        }
+        uint256 k = x / LN2_WAD;
+        uint256 r = x % LN2_WAD;
+
+        uint256 sum = TRUST_DECAY_SCALE;
+        uint256 term = TRUST_DECAY_SCALE;
+        for (uint256 i = 1; i <= 15; i++) {
+            term = (term * r) / (i * TRUST_DECAY_SCALE);
+            if (term == 0) {
+                break;
+            }
+            sum += term;
+        }
+
+        uint256 expNegR = (TRUST_DECAY_SCALE * TRUST_DECAY_SCALE) / sum;
+        return expNegR >> k;
+    }
+
+    /// @notice Calcula `effective_trust = trust_score * exp(-lambda * days)` em ponto fixo determinístico.
+    /// @dev Sempre satisfaz `effective_trust <= trust_score`, retorna exatamente `trust_score` para `elapsedDays == 0`,
+    ///      e decresce monotonicamente conforme `elapsedDays` cresce para `lambdaWad > 0`.
+    function computeEffectiveTrust(uint256 trustScore, uint256 lambdaWad, uint256 elapsedDays)
+        public
+        pure
+        returns (uint256)
+    {
+        if (trustScore == 0) {
+            return 0;
+        }
+        if (elapsedDays == 0 || lambdaWad == 0) {
+            return trustScore;
+        }
+        if (lambdaWad > MAX_DECAY_X / elapsedDays) {
+            return 0;
+        }
+        uint256 x = lambdaWad * elapsedDays;
+        uint256 factor = expNegWad(x);
+        return Math.mulDiv(trustScore, factor, TRUST_DECAY_SCALE);
+    }
+
+    /// @notice Retorna a confiança efetiva atual de um agente atestado no instante `block.timestamp`.
+    function getEffectiveTrust(bytes32 signerKey) external view returns (uint256) {
+        TrustAttestation storage att = agentTrust[signerKey];
+        if (!att.attested || att.lastVerifiedAt == 0 || att.lastVerifiedAt > block.timestamp) {
+            return 0;
+        }
+        uint256 elapsedDays = (block.timestamp - att.lastVerifiedAt) / 1 days;
+        return computeEffectiveTrust(att.trustScore, trustDecayLambdaWad, elapsedDays);
+    }
+
+    /// @notice Calcula o digest canônico separado por domínio para assinatura com metadados de confiança explícitos.
+    function computeMessageHashWithTrust(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        uint256 trustScore,
+        uint64 lastVerifiedAt
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                block.chainid,
+                address(this),
+                gateVersion,
+                policyId,
+                proposalHash,
+                modelId,
+                nonce,
+                keccak256(prompt),
+                trustScore,
+                lastVerifiedAt
+            )
+        );
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de ação tipada (inclui `actionType`, `dappName` e `skillHash`).
@@ -341,6 +518,11 @@ contract ActionGate {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external returns (GateResult memory result) {
+        // 0. Guarda fail-closed de vivacidade por heartbeat Juno x/clock v2 (antes do SafetyPlane)
+        if (!isHeartbeatFresh()) {
+            return _rejected(ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
         bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
 
         // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
@@ -375,10 +557,24 @@ contract ActionGate {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
 
+        // 3b. Verificação de decaimento monotônico de confiança (somente aumenta rigor, nunca relaxa SafetyPlane)
+        if (trustDecayEnabled) {
+            (bool trustOk, bytes32 trustReason) = _verifyTrustDecay(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
         // 4. Resolução do modelo via ModelRegistry
         address modelAddr = modelRegistry.resolve(modelId);
         if (modelAddr == address(0)) {
             return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+        {
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(modelId, false);
+            if (!schemeOk) {
+                return _rejected(schemeReason);
+            }
         }
 
         // 5. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
@@ -539,6 +735,114 @@ contract ActionGate {
         });
     }
 
+    /// @notice Executa uma ação condicionada ao pipeline M1 e à verificação fail-closed de `(skillId, skillHash)` no `AegisPolicyRegistry`.
+    /// @dev Valida o skill antes de atualizar `lastNonce` ou invocar `IChatModel.chat(prompt)`.
+    function executeAction(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        bytes32 skillId,
+        bytes32 skillHash,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme
+    ) external returns (GateResult memory result) {
+        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
+
+        // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
+        {
+            (bool allowed, bytes32 safetyReason) =
+                safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
+            if (!allowed) {
+                return _rejected(safetyReason);
+            }
+        }
+
+        // 2. Verificação de assinatura vinculada a (skillId, skillHash)
+        {
+            bytes32 messageHash =
+                computeMessageHash(proposalHash, modelId, nonce, prompt, skillId, skillHash);
+            (bool validSig, bytes32 verifyReason) =
+                _verifySignature(messageHash, signature, pubkey, signatureScheme);
+            if (!validSig) {
+                return _rejected(verifyReason);
+            }
+        }
+
+        // 3. Verificação monotônica de nonce por signatário + esquema
+        if (nonce <= lastNonce[signerKey]) {
+            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
+        }
+
+        // 4. Verificação fail-closed de skill no AegisPolicyRegistry antes de atualizar lastNonce ou chamar chat()
+        {
+            (bool skillAllowed, bytes32 skillReason) = _verifyAegisSkill(skillId, skillHash);
+            if (!skillAllowed) {
+                return _rejected(skillReason);
+            }
+        }
+
+        // 5. Resolução do modelo via ModelRegistry
+        address modelAddr = modelRegistry.resolve(modelId);
+        if (modelAddr == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+
+        // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
+        lastNonce[signerKey] = nonce;
+        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(prompt);
+
+        // 7. Ancoragem do recibo vinculando skillId e skillHash
+        bytes32 replyHash = keccak256(answer.reply);
+        bytes32 receiptHash = keccak256(
+            abi.encode(
+                proposalHash,
+                modelId,
+                nonce,
+                answer.seed,
+                replyHash,
+                gateVersion,
+                policyId,
+                signatureScheme,
+                skillId,
+                skillHash
+            )
+        );
+
+        // O evento ReceiptAnchored depende de answer.seed e answer.reply retornados por IChatModel.chat (view),
+        // e lastNonce já foi atualizado antes da chamada externa.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ReceiptAnchored(
+            receiptHash,
+            proposalHash,
+            modelId,
+            answer.seed,
+            replyHash,
+            gateVersion,
+            policyId,
+            signatureScheme
+        );
+
+        if (address(receiptAnchor) != address(0)) {
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, modelId, answer.seed);
+            assert(
+                anchoredSeq > 0 && newMmrRoot != bytes32(0)
+                    && (anchoredSeq == 1 || parentHash != bytes32(0))
+            );
+        }
+
+        return GateResult({
+            approved: true,
+            reasonCode: ReasonCodes.APPROVED,
+            receiptHash: receiptHash,
+            chatSeed: answer.seed,
+            replyHash: replyHash,
+            reply: answer.reply
+        });
+    }
+
     /// @notice Executa uma ação tipada (`CHAT` ou `TOOL_CALL`) aplicando verificação fail-closed de skill pinado para `TOOL_CALL`.
     /// @dev Para `ActionType.TOOL_CALL`, exige `skillHash != bytes32(0)` e `pinnedSkillRegistry.isPinned(dappName, skillHash)`;
     ///      caso contrário retorna `REJECTED_UNPINNED_SKILL` sem consumir nonce nem invocar `IChatModel.chat()`.
@@ -546,6 +850,11 @@ contract ActionGate {
         external
         returns (TypedGateResult memory result)
     {
+        // 0. Guarda fail-closed de vivacidade por heartbeat Juno x/clock v2 (antes do SafetyPlane)
+        if (!isHeartbeatFresh()) {
+            return _rejectedTyped(ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
         bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
 
         // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
@@ -588,6 +897,14 @@ contract ActionGate {
             return _rejectedTyped(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
 
+        // 3b. Verificação de decaimento monotônico de confiança (somente aumenta rigor, nunca relaxa SafetyPlane)
+        if (trustDecayEnabled) {
+            (bool trustOk, bytes32 trustReason) = _verifyTrustDecay(signerKey);
+            if (!trustOk) {
+                return _rejectedTyped(trustReason);
+            }
+        }
+
         // 4. Verificação fail-closed de pin de skill para ActionType.TOOL_CALL
         {
             (bool skillValid, bytes32 skillReason) =
@@ -597,10 +914,16 @@ contract ActionGate {
             }
         }
 
-        // 5. Resolução do modelo via ModelRegistry
+        // 5. Resolução do modelo via ModelRegistry e verificação de ciclo de vida do esquema de prova
         address modelAddr = modelRegistry.resolve(req.modelId);
         if (modelAddr == address(0)) {
             return _rejectedTyped(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+        {
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(req.modelId, false);
+            if (!schemeOk) {
+                return _rejectedTyped(schemeReason);
+            }
         }
 
         // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
@@ -672,6 +995,284 @@ contract ActionGate {
             reply: answer.reply,
             skillHash: req.skillHash
         });
+    }
+
+    /// @notice Executa uma ação de alto valor exigindo simultaneamente prova ZK/PQ válida via
+    ///         `IProofSchemeVerifier` e co-atestação TEE WAVS/SGX via `ITeeAttestationVerifier`.
+    /// @dev Falha fechado se o esquema estiver depreciado, revogado, expirado (`block.timestamp >= sunsetTimestamp`),
+    ///      desconhecido, ou se faltar/falhar a prova ZK ou a co-atestação TEE.
+    function executeHighValueAction(HighValueActionRequest calldata req)
+        external
+        returns (GateResult memory result)
+    {
+        bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
+
+        // 1. Verificação única do plano de segurança
+        {
+            (bool allowed, bytes32 safetyReason) =
+                safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
+            if (!allowed) {
+                return _rejected(safetyReason);
+            }
+        }
+
+        // 2. Verificação de assinatura sobre digest canônico
+        bytes32 messageHash = computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
+        {
+            (bool validSig, bytes32 verifyReason) =
+                _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
+            if (!validSig) {
+                return _rejected(verifyReason);
+            }
+        }
+
+        // 3. Verificação monotônica de nonce
+        if (req.nonce <= lastNonce[signerKey]) {
+            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
+        }
+
+        // 4. Resolução do modelo e validação de política/sunset do esquema de prova
+        address modelAddr = modelRegistry.resolve(req.modelId);
+        if (modelAddr == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+
+        {
+            bytes32 boundScheme = modelRegistry.modelProofScheme(req.modelId);
+            if (boundScheme != bytes32(0) && boundScheme != req.proofSchemeId) {
+                return _rejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+            }
+            (bool schemeActive, bytes32 schemeReason,) =
+                modelRegistry.evaluateProofScheme(req.proofSchemeId);
+            if (!schemeActive) {
+                return _rejected(schemeReason);
+            }
+        }
+
+        // 5. Verificação simultânea obrigatória: prova ZK/PQ + co-atestação TEE WAVS/SGX
+        if (address(proofSchemeRouter) == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        }
+        if (req.teeAttestation.length == 0) {
+            return _rejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        if (address(teeAttestationVerifier) == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        }
+
+        {
+            (bool proofOk, bytes32 proofReason) = proofSchemeRouter.verifyProofEnvelope(
+                req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs
+            );
+            if (!proofOk) {
+                return _rejected(
+                    proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason
+                );
+            }
+        }
+
+        bytes32 proofDigest = keccak256(req.proofEnvelope);
+        {
+            (bool teeOk, bytes32 teeReason) = teeAttestationVerifier.verifyTeeAttestation(
+                req.proofSchemeId, messageHash, proofDigest, req.teeAttestation
+            );
+            if (!teeOk) {
+                return _rejected(
+                    teeReason == bytes32(0)
+                        ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION
+                        : teeReason
+                );
+            }
+        }
+
+        // 6. Atualização monotônica de nonce e execução do modelo
+        lastNonce[signerKey] = req.nonce;
+        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
+
+        bytes32 replyHash = keccak256(answer.reply);
+        bytes32 receiptHash = keccak256(
+            abi.encode(
+                req.proposalHash,
+                req.modelId,
+                req.nonce,
+                answer.seed,
+                replyHash,
+                gateVersion,
+                policyId,
+                req.signatureScheme,
+                req.proofSchemeId,
+                proofDigest
+            )
+        );
+
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ReceiptAnchored(
+            receiptHash,
+            req.proposalHash,
+            req.modelId,
+            answer.seed,
+            replyHash,
+            gateVersion,
+            policyId,
+            req.signatureScheme
+        );
+
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit HighValueActionVerified(receiptHash, req.modelId, req.proofSchemeId, proofDigest);
+
+        if (address(receiptAnchor) != address(0)) {
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, req.modelId, answer.seed);
+            assert(
+                anchoredSeq > 0 && newMmrRoot != bytes32(0)
+                    && (anchoredSeq == 1 || parentHash != bytes32(0))
+            );
+        }
+
+        return GateResult({
+            approved: true,
+            reasonCode: ReasonCodes.APPROVED,
+            receiptHash: receiptHash,
+            chatSeed: answer.seed,
+            replyHash: replyHash,
+            reply: answer.reply
+        });
+    }
+
+    /// @notice Executa uma ação com metadados explícitos de confiança atestada (`trustScore`, `lastVerifiedAt`).
+    /// @dev Preserva rigorosamente a ordem M1: `SafetyPlane.evaluateAction` -> assinatura -> decaimento de confiança
+    ///      -> nonce monotônico -> `ModelRegistry.resolve` -> `IChatModel.chat`.
+    function executeActionWithTrust(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme,
+        uint256 trustScore,
+        uint64 lastVerifiedAt
+    ) external returns (GateResult memory result) {
+        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
+
+        // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador, decaimento ou chat())
+        {
+            (bool allowed, bytes32 safetyReason) =
+                safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
+            if (!allowed) {
+                return _rejected(safetyReason);
+            }
+        }
+
+        // 2. Verificação de assinatura sobre digest que vincula trustScore e lastVerifiedAt
+        {
+            bytes32 messageHash = computeMessageHashWithTrust(
+                proposalHash, modelId, nonce, prompt, trustScore, lastVerifiedAt
+            );
+            (bool validSig, bytes32 verifyReason) =
+                _verifySignature(messageHash, signature, pubkey, signatureScheme);
+            if (!validSig) {
+                return _rejected(verifyReason);
+            }
+        }
+
+        // 3. Verificação fail-closed do decaimento monotônico de confiança
+        {
+            (bool trustOk, bytes32 trustReason) = _evaluateTrustScore(trustScore, lastVerifiedAt);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
+        // 4. Verificação monotônica de nonce por signatário + esquema
+        if (nonce <= lastNonce[signerKey]) {
+            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
+        }
+
+        // 5. Resolução do modelo via ModelRegistry
+        address modelAddr = modelRegistry.resolve(modelId);
+        if (modelAddr == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+
+        // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
+        lastNonce[signerKey] = nonce;
+        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(prompt);
+
+        bytes32 replyHash = keccak256(answer.reply);
+        bytes32 receiptHash = keccak256(
+            abi.encode(
+                proposalHash,
+                modelId,
+                nonce,
+                answer.seed,
+                replyHash,
+                gateVersion,
+                policyId,
+                signatureScheme
+            )
+        );
+
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ReceiptAnchored(
+            receiptHash,
+            proposalHash,
+            modelId,
+            answer.seed,
+            replyHash,
+            gateVersion,
+            policyId,
+            signatureScheme
+        );
+
+        if (address(receiptAnchor) != address(0)) {
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, modelId, answer.seed);
+            assert(
+                anchoredSeq > 0 && newMmrRoot != bytes32(0)
+                    && (anchoredSeq == 1 || parentHash != bytes32(0))
+            );
+        }
+
+        return GateResult({
+            approved: true,
+            reasonCode: ReasonCodes.APPROVED,
+            receiptHash: receiptHash,
+            chatSeed: answer.seed,
+            replyHash: replyHash,
+            reply: answer.reply
+        });
+    }
+
+    function _verifyAttestedTrust(bytes32 signerKey)
+        internal
+        view
+        returns (bool ok, bytes32 reasonCode)
+    {
+        if (!trustEnforcementEnabled) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        TrustAttestation storage att = agentTrust[signerKey];
+        if (!att.attested) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        return _evaluateTrustScore(att.trustScore, att.lastVerifiedAt);
+    }
+
+    function _evaluateTrustScore(uint256 trustScore, uint64 lastVerifiedAt)
+        internal
+        view
+        returns (bool ok, bytes32 reasonCode)
+    {
+        if (lastVerifiedAt == 0 || lastVerifiedAt > block.timestamp || trustDecayLambdaWad == 0) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        uint256 elapsedDays = (block.timestamp - lastVerifiedAt) / 1 days;
+        uint256 effectiveTrust = computeEffectiveTrust(trustScore, trustDecayLambdaWad, elapsedDays);
+        if (effectiveTrust < minEffectiveTrust) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        return (true, ReasonCodes.APPROVED);
     }
 
     /// @dev Verifica em modo fail-closed o pin de skill para ações `ActionType.TOOL_CALL`.
@@ -914,6 +1515,68 @@ contract ActionGate {
 
         if (!stylusOk || stylusRetSize != 32 || stylusWord != 1) {
             return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        }
+
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Verifica o ciclo de vida do `proofSchemeId` do modelo em modo fail-closed.
+    ///      Se o esquema estiver `DEPRECATED` ou `REVOKED` (não `ACTIVE`), retorna `REJECTED_DEPRECATED_PROOF_SCHEME`.
+    ///      Se o esquema exigir duplo fator e a chamada não fornecer prova dupla (`hasDualFactor == false`),
+    ///      retorna `REJECTED_MISSING_TEE_ATTESTATION`.
+    function _checkModelProofScheme(bytes32 modelId, bool hasDualFactor)
+        internal
+        view
+        returns (bool valid, bytes32 reasonCode)
+    {
+        bytes32 schemeId = modelRegistry.proofSchemeOf(modelId);
+        if (schemeId == bytes32(0)) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        if (modelRegistry.proofSchemeStatus(schemeId) != ModelRegistry.ProofSchemeStatus.ACTIVE) {
+            return (false, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        }
+        if (!hasDualFactor && modelRegistry.proofSchemeRequiresDualFactor(schemeId)) {
+            return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Exige verificação simultânea de prova BN254 Groth16 e atestação TEE WAVS/SGX
+    ///      vinculadas ao mesmo digest `messageHash`. Falha fechada em qualquer erro.
+    function _verifyDualFactor(
+        bytes32 messageHash,
+        bytes32 modelId,
+        DualFactorProof calldata dualFactor
+    ) internal view returns (bool valid, bytes32 reasonCode) {
+        if (dualFactor.teeAttestation.length == 0 || teeVerifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        if (zkVerifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+
+        uint256 expectedMsgField = uint256(messageHash) % BN254_SCALAR_FIELD;
+        uint256 expectedModelField = uint256(modelId) % BN254_SCALAR_FIELD;
+        if (
+            dualFactor.publicInputs[0] != expectedMsgField
+                || dualFactor.publicInputs[1] != expectedModelField
+        ) {
+            return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+
+        bool zkOk = IDualFactorGroth16Verifier(zkVerifier).verifyProof(
+            dualFactor.a, dualFactor.b, dualFactor.c, dualFactor.publicInputs
+        );
+        if (!zkOk) {
+            return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+
+        bool teeOk = IDualFactorTeeVerifier(teeVerifier).verifyAttestation(
+            messageHash, dualFactor.teeAttestation
+        );
+        if (!teeOk) {
+            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
         return (true, ReasonCodes.APPROVED);
