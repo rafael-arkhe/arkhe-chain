@@ -100,7 +100,7 @@ services:
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
     volumes:
-      - ./ops/prometheus/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+      - ./ops/otel/collector-config.yaml:/etc/otelcol/config.yaml:ro
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
     ports:
       - "127.0.0.1:4317:4317"
@@ -132,7 +132,6 @@ services:
     ports: ["127.0.0.1:9090:9090"]
     volumes:
       - "./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
-      - "./ops/prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro"
       - "./ops/prometheus/rules:/etc/prometheus/rules:ro"
     depends_on:
       otel-collector:

@@ -6,6 +6,8 @@ Validates versioned JSON evidence bundles against:
 - schemas/release-evidence/m4-commercial-payment.v1.schema.json
 - schemas/release-evidence/salesforce-sandbox-run.v1.schema.json
 - schemas/release-evidence/onprem-rehearsals.v1.schema.json
+- schemas/release-evidence/windows-signed-release.v1.schema.json
+- schemas/release-evidence/podman-runtime-qualification.v1.schema.json
 - schemas/release-evidence/signature-envelope.v1.schema.json
 
 Operates 100% offline using Python standard library only (no DATABASE_URL, no private keys).
@@ -46,12 +48,31 @@ SUPPORTED_SCHEMAS = {
     SCHEMA_PODMAN: "podman_runtime_containment",
 }
 
-REQUIRED_RELEASE_GATES = (
-    "M1",
-    "M4",
-    "salesforce_crm_bridge",
-    "onprem_production_profile",
-)
+TIER_TECHNICAL_PREVIEW = "technical_preview"
+TIER_COMMERCIAL_GA = "commercial_ga"
+
+TIER_REQUIRED_GATES: dict[str, tuple[str, ...]] = {
+    TIER_TECHNICAL_PREVIEW: (
+        "M1",
+        "windows_signed_release",
+    ),
+    TIER_COMMERCIAL_GA: (
+        "M1",
+        "M4",
+        "salesforce_crm_bridge",
+        "onprem_production_profile",
+        "windows_signed_release",
+        "podman_runtime_qualification",
+    ),
+}
+
+REQUIRED_RELEASE_GATES = TIER_REQUIRED_GATES[TIER_COMMERCIAL_GA]
+
+PODMAN_CONTRACT_REF = "config/runtime-executor-contract.json"
+PODMAN_VECTORS_CATALOG_REF = "config/runtime-containment-vectors.json"
+PODMAN_REQUIRED_VECTORS = 22
+PODMAN_PINNED_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
 
 TECHNICAL_PREVIEW_GATES = ("M1",)
 
@@ -979,6 +1000,8 @@ def evaluate_release_train(
     return {
         "schema": EVALUATION_SCHEMA,
         "authority": False,
+        "tier": tier,
+        "required_gates": list(required_gates),
         "release_tag": release_tag,
         "tier": tier or "default",
         "ledger_dir": str(resolved_ledger),
