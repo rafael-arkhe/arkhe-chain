@@ -1,18 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-  "work/arkhe-twin",
-  "integration/arkhe-crm-bridge",
-  "integration/arkhe-depin",
-  "integration/arkhe-p2p",
-  "integration/arkhe-network",
-  "integration/auth-md",
-  "integration/orkut",
-  "integration/arkhe-ollama",
-  "integration/arkhe-bugbounty",
-  "integration/arkhe-exec-adapter",
-  "integration/arkhe-ethercat-bus",
-  "integration/arkhe-federation-proto",
+  # Kernel & Core Contracts
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
   "kernel/arkhe-agi-lean-bridge",
@@ -57,7 +46,8 @@ members = [
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
-  "verification/crates/arkhe-mmr",
+
+  # Verification
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
@@ -75,6 +65,7 @@ members = [
   "integration/arkhe-bugbounty",
   "integration/arkhe-exec-adapter",
   "integration/arkhe-ethercat-bus",
+  "integration/arkhe-federation-proto",
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
   "formal/arkhe-tla-trace",
@@ -88,20 +79,21 @@ version = "0.1.0"
 [workspace.dependencies]
 # Internal canonical & layer crates
 arkhe-mmr = { path = "evidence/arkhe-mmr" }
-arkhe-crypto = { path = "p2p/crates/common/arkhe-crypto" }
-arkhe-test-utils = { path = "p2p/crates/common/arkhe-test-utils" }
-arkhe-omninode-client = { path = "p2p/crates/l1-distribution/arkhe-omninode-client" }
-arkhe-hyperspace-sdk = { path = "p2p/crates/l1-distribution/arkhe-hyperspace-sdk" }
-arkhe-petals-adapter = { path = "p2p/crates/l1-distribution/arkhe-petals-adapter" }
-arkhe-spice = { path = "p2p/crates/l2-provenance/arkhe-spice" }
-arkhe-afir = { path = "p2p/crates/l2-provenance/arkhe-afir" }
-arkhe-inference-router = { path = "p2p/crates/l2-provenance/arkhe-inference-router" }
-arkhe-mobile-wer = { path = "p2p/crates/l3-evidence/arkhe-mobile-wer" }
-arkhe-mobile-mmr = { path = "p2p/crates/l3-evidence/arkhe-mobile-mmr" }
-arkhe-mobile-verify = { path = "p2p/crates/l3-evidence/arkhe-mobile-verify" }
-arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
-arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
-arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
+arkhe-p2p-core = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-crypto = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-test-utils = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-omninode-client = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-hyperspace-sdk = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-petals-adapter = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-spice = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-afir = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-inference-router = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-mobile-wer = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-mobile-mmr = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-mobile-verify = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-openclaw = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-ann-spec = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "6fb43665cd3acf796888efdf3d5a683345006230", default-features = false }
 
 # Unified shared external dependencies
 anyhow = "1"
@@ -113,7 +105,7 @@ ciborium = "0.2"
 cid = { version = "0.11", default-features = false, features = ["alloc", "serde-codec"] }
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
-fips204 = "0.4"
+fips204 = "=0.4.6"
 getrandom = { version = "0.2", features = ["js"] }
 hex = "0.4"
 k256 = { version = "0.13", features = ["schnorr"] }

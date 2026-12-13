@@ -358,9 +358,9 @@
     },
     {
       "id": "p2p",
-      "path": "p2p",
+      "path": "integration/arkhe-p2p",
       "layer": "p2p",
-      "status": "active",
+      "status": "external-canonical",
       "authority": false
     },
     {

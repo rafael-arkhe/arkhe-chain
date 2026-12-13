@@ -36,8 +36,9 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa, especificações de protocolo e arkhe-mmr"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+role = "Fonte canônica para pesquisa, especificações de protocolo, arkhe-mmr e o workspace P2P arkhe-agi-p2p (crates e serviços P2P)"
+min_rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32"
+p2p_workspace = "arkhe-agi-p2p"
 
 [repositories.arkhe-os]
 repo = "rafael-arkhe/arkhe-os"
@@ -108,8 +109,15 @@ description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-ker
 [domain_crates.arkhe-mmr]
 owner_repo = "rafael-arkhe/quadratic-agi"
 canonical_path = "crates/arkhe-mmr"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+min_rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32"
 description = "Implementação normativa no_std AKG-MMR-v2"
+
+[domain_crates.arkhe-p2p-core]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe-agi-p2p/crates/common/arkhe-p2p-core"
+min_rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32"
+license = "MIT"
+description = "Primitivas P2P canônicas (Digest32, hash_blake3 e serialização canônica) do workspace arkhe-agi-p2p, desambiguadas de arkhe-core"
 
 [domain_crates.arkhe-solana-billing]
 owner_repo = "rafael-arkhe/arkhe-solana"
