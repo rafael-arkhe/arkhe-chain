@@ -21,6 +21,7 @@ x509 = [
     "dep:x509-ocsp",
 ]
 psp-http = [
+    "dep:hex",
     "dep:rustls",
     "dep:rustls-pemfile",
     "dep:rustls-pki-types",
@@ -47,7 +48,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
-# Optional: shared crypto/encoding for psp-http and cloud-kms
+# Optional: shared crypto/encoding for psp-http and kms-aws
 hex = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }
 
@@ -66,15 +67,13 @@ x509-cert = { version = "0.2", features = ["std", "pem"], optional = true }
 x509-ocsp = { version = "0.2", optional = true }
 
 # Optional: psp-http (rustls mTLS HTTP client for BCB Pix API v2.10.0)
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 rustls-pki-types = { version = "1", optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider"], optional = true }
 
 # Optional: hsm-pkcs11 (PKCS#11 HSM signing adapter)
 cryptoki = { version = "0.10", optional = true }
-
-# Optional: kms-aws (AWS KMS SigV4 signing adapter) uses hex and hmac above.
 
 [dev-dependencies]
 rand_core = { version = "0.6", features = ["getrandom"] }

@@ -44,7 +44,6 @@ async-trait.workspace = true
 clap.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
-tracing-subscriber.workspace = true
 tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
@@ -85,7 +84,7 @@ path = "src/bin/arkhe-ap2-role.rs"
 [dev-dependencies]
 uuid.workspace = true
 rcgen = "0.14"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio-rustls = "0.26"
 tokio-stream = { version = "0.1", features = ["net"] }
 
