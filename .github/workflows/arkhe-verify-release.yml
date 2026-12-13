@@ -6,6 +6,9 @@ on:
       - "feat/native-control-lab-l1-l2-l3"
     paths:
       - "packaging/core/**"
+      - "firmware/arkhe-safety-mcu/**"
+      - "kernel/arkhe-safety-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
       - ".github/workflows/arkhe-verify-release.yml"
       - "LICENSE-APACHE"
       - "LICENSE-MIT"

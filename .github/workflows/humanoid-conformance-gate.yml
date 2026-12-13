@@ -15,6 +15,7 @@ on:
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
       - "cognition/arkhe-perception/**"
+      - "barrier/arkhe-barrier/**"
       - "kernel/arkhe-core/**"
       - "kernel/arkhe-gate/**"
       - "kernel/arkhe-safety-core/**"

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repository": "rafael-arkhe/arkhe-chain",
-  "updated_at": "2026-12-13T17:47:44.249462+00:00",
+  "updated_at": "2026-12-13T18:29:23.910481+00:00",
   "entries": [
     ".github/workflows/arkhe-verify-release.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:18:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
     ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'evidence/arkhe-wormgraph/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
@@ -15,7 +15,7 @@
     ".github/workflows/audit-gate.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2086:info:8:51: Double quote to prevent globbing and word splitting",
     ".github/workflows/ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:1:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
     ".github/workflows/ci.yml|missing-working-directory|Step in job 'adversarial-attest' working-directory does not exist: 'adversarial-evidence'.",
-    ".github/workflows/monorepo-ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:20:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
+    ".github/workflows/monorepo-ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:21:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
     ".github/workflows/monorepo-ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:2:3: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
     ".github/workflows/podman-containment-verify.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:17:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
     ".github/workflows/staging-promotion.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2153:info:13:19: Possible misspelling: SIGNED_IMAGE may not be assigned. Did you mean UNSIGNED_IMAGE?"
