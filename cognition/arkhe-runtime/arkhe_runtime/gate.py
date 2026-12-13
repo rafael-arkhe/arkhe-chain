@@ -24,6 +24,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -507,9 +508,17 @@ def _extract_aligned_weight_vectors(
     return b_arr.reshape(-1), a_arr.reshape(-1)
 
 
+class GateProfile(str, Enum):
+    """Perfil imutável de operação e governança do MetacognitiveGate (MG-6)."""
+
+    PRODUCTION = "production"
+    EVALUATOR_LOCAL = "evaluator_local"
+    LOCAL_LAB = "local_lab"
+
+
 @dataclass(frozen=True)
 class GatePolicy:
-    """Política imutável de limiares e escopos permitidos do gate (MG-6)."""
+    """Política imutável de limiares, perfil e escopos permitidos do gate (MG-6)."""
 
     max_delta_norm: float = 5.0
     max_budget_ratio: float = 0.8
@@ -517,9 +526,40 @@ class GatePolicy:
     max_cumulative_delta_norm: float = 10.0
     allowed_scopes: tuple[str, ...] = DEFAULT_ALLOWED_SCOPES
     delta_tolerance: float = 1e-6
-    require_evaluator_receipt: bool = True
+    profile: GateProfile = GateProfile.PRODUCTION
+    require_evaluator_receipt: bool | None = None
+    allow_unverified_forgetting_for_lab: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.profile, GateProfile):
+            raise ValueError(f"profile inválido para GatePolicy: {self.profile!r}")
+
+        if self.require_evaluator_receipt is None:
+            effective_require_receipt = self.profile is not GateProfile.LOCAL_LAB
+        elif isinstance(self.require_evaluator_receipt, bool):
+            effective_require_receipt = self.require_evaluator_receipt
+        else:
+            raise ValueError(
+                f"require_evaluator_receipt deve ser booleano: {self.require_evaluator_receipt!r}"
+            )
+        object.__setattr__(self, "require_evaluator_receipt", effective_require_receipt)
+
+        if not isinstance(self.allow_unverified_forgetting_for_lab, bool):
+            raise ValueError(
+                "allow_unverified_forgetting_for_lab deve ser booleano: "
+                f"{self.allow_unverified_forgetting_for_lab!r}"
+            )
+
+        if self.profile in (GateProfile.PRODUCTION, GateProfile.EVALUATOR_LOCAL):
+            if not self.require_evaluator_receipt:
+                raise ValueError(
+                    f"Perfil {self.profile.value!r} exige require_evaluator_receipt=True"
+                )
+            if self.allow_unverified_forgetting_for_lab:
+                raise ValueError(
+                    f"Perfil {self.profile.value!r} não permite allow_unverified_forgetting_for_lab=True"
+                )
+
         for field_name in (
             "max_delta_norm",
             "max_budget_ratio",
@@ -544,12 +584,14 @@ class GatePolicy:
 
     def to_canonical_dict(self) -> dict[str, Any]:
         return {
+            "allow_unverified_forgetting_for_lab": self.allow_unverified_forgetting_for_lab,
             "allowed_scopes": list(self.allowed_scopes),
             "delta_tolerance": self.delta_tolerance,
             "max_budget_ratio": self.max_budget_ratio,
             "max_cumulative_delta_norm": self.max_cumulative_delta_norm,
             "max_delta_norm": self.max_delta_norm,
             "max_forgetting_tolerance": self.max_forgetting_tolerance,
+            "profile": self.profile.value,
             "require_evaluator_receipt": self.require_evaluator_receipt,
         }
 
@@ -566,6 +608,7 @@ class GateDecision:
     receipt_hash: str | None = None
     benchmark_suite_digest: str | None = None
     lease: dict[str, Any] | None = None
+    profile: str = GateProfile.PRODUCTION.value
 
     def __iter__(self):
         yield self.approved
@@ -587,6 +630,7 @@ class LedgerEntry:
     proof_hash: str
     receipt_hash: str | None = None
     benchmark_suite_digest: str | None = None
+    profile: str = GateProfile.PRODUCTION.value
 
 
 def _targets_protected_authority(value: str | None) -> bool:
@@ -745,10 +789,11 @@ class MetacognitiveGate:
         delta_tolerance: float = 1e-6,
         initial_weights: Any = None,
         initial_model_hash: str | None = None,
+        profile: GateProfile = GateProfile.PRODUCTION,
         trusted_evaluator_pubkeys: Iterable[str] | None = None,
         revoked_evaluator_pubkeys: Iterable[str] | None = None,
         evaluator_key_registry: EvaluatorKeyRegistry | None = None,
-        require_evaluator_receipt: bool = True,
+        require_evaluator_receipt: bool | None = None,
         forgetting_probe: Callable[[Any, Any], float] | None = None,
         forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
         allow_unverified_forgetting_for_lab: bool = False,
@@ -759,8 +804,6 @@ class MetacognitiveGate:
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
     ):
-        effective_require_receipt = bool(require_evaluator_receipt)
-
         # Valida limiares e escopos via núcleo canônico Rust (PyO3).
         _rust_gate.GatePolicy(
             max_delta_norm=max_delta_norm,
@@ -780,7 +823,9 @@ class MetacognitiveGate:
             if allowed_scopes is None
             else tuple(allowed_scopes),
             delta_tolerance=delta_tolerance,
-            require_evaluator_receipt=effective_require_receipt,
+            profile=profile,
+            require_evaluator_receipt=require_evaluator_receipt,
+            allow_unverified_forgetting_for_lab=allow_unverified_forgetting_for_lab,
         )
         if evaluator_key_registry is not None:
             registry = evaluator_key_registry
@@ -834,7 +879,7 @@ class MetacognitiveGate:
         if forgetting_probe is not None and not callable(forgetting_probe):
             raise ValueError("forgetting_probe deve ser invocável")
         if forgetting_attestation_key is not None and (
-            not isinstance(forgetting_attestation_key, (bytes, bytearray))
+            not isinstance(forgetting_attestation_key, (bytes, bytearray, memoryview))
             or not forgetting_attestation_key
         ):
             raise ValueError("forgetting_attestation_key deve ser bytes não vazio")
@@ -876,6 +921,10 @@ class MetacognitiveGate:
     @property
     def policy(self) -> GatePolicy:
         return self._policy
+
+    @property
+    def profile(self) -> GateProfile:
+        return self._policy.profile
 
     @property
     def max_delta_norm(self) -> float:
@@ -946,6 +995,7 @@ class MetacognitiveGate:
                     "proof_hash": entry.proof_hash,
                     "receipt_hash": entry.receipt_hash,
                     "benchmark_suite_digest": entry.benchmark_suite_digest,
+                    "profile": entry.profile,
                 }
                 for entry in self._ledger
             ],
@@ -955,9 +1005,9 @@ class MetacognitiveGate:
         """Restaura o estado mutável de linhagem do gate preservando _policy imutável (MG-6)."""
         if not isinstance(state, Mapping):
             raise TypeError("state deve ser um mapeamento")
-        if "policy" in state or "_policy" in state:
+        if any(key in state for key in ("policy", "_policy", "profile", "_profile")):
             raise AttributeError(
-                "Política de MetacognitiveGate é imutável após inicialização (MG-6)"
+                "Política e perfil de MetacognitiveGate são imutáveis após inicialização (MG-6)"
             )
 
         active_hash = state["active_model_hash"]
@@ -1039,6 +1089,7 @@ class MetacognitiveGate:
                     proof_hash=item["proof_hash"],
                     receipt_hash=item.get("receipt_hash"),
                     benchmark_suite_digest=item.get("benchmark_suite_digest"),
+                    profile=str(item.get("profile", self._policy.profile.value)),
                 )
             )
 
@@ -1077,7 +1128,13 @@ class MetacognitiveGate:
         benchmark_suite_digest: str | None = None,
         lease: Mapping[str, Any] | None = None,
     ) -> GateDecision:
-        if approved and lease is None:
+        if (
+            approved
+            and lease is None
+            and (
+                self._policy.profile is GateProfile.PRODUCTION or self._authority_client is not None
+            )
+        ):
             raise AuthorityVerificationError(
                 "Invariante de autoridade única violado: aprovação sem GateDecisionLease verificado"
             )
@@ -1148,6 +1205,7 @@ class MetacognitiveGate:
             proof_hash=proof_hash,
             receipt_hash=receipt_hash,
             benchmark_suite_digest=benchmark_suite_digest,
+            profile=self._policy.profile.value,
         )
         self._ledger.append(entry)
 
@@ -1160,6 +1218,7 @@ class MetacognitiveGate:
             receipt_hash=receipt_hash,
             benchmark_suite_digest=benchmark_suite_digest,
             lease=dict(lease) if isinstance(lease, Mapping) else None,
+            profile=self._policy.profile.value,
         )
 
     def record_rollback(
@@ -1232,6 +1291,7 @@ class MetacognitiveGate:
             approved=True,
             status="ROLLBACK",
             proof_hash=proof_hash,
+            profile=self._policy.profile.value,
         )
         self._ledger.append(entry)
         return entry
@@ -1531,7 +1591,7 @@ class MetacognitiveGate:
                     )
                 declared_budget_ratio = verified_receipt.budget_ratio
                 declared_forgetting = verified_receipt.forgetting_estimate
-                verified_receipt_forgetting = verified_receipt.forgetting_estimate
+                verified_receipt_forgetting = float(verified_receipt.forgetting_estimate)
 
                 # Verifica perfil metacognitivo, restrições teleológicas e guardrails do recibo.
                 if (
@@ -1570,6 +1630,8 @@ class MetacognitiveGate:
                     recomputed_delta_norm=recomputed_delta,
                     model_hash_before=computed_hash_before,
                     model_hash_after=computed_hash_after,
+                    receipt_hash=receipt_hash,
+                    benchmark_suite_digest=benchmark_suite_digest,
                 )
 
             if effective_budget_ratio > self._policy.max_budget_ratio + 1e-12:
@@ -1584,12 +1646,11 @@ class MetacognitiveGate:
                     benchmark_suite_digest=benchmark_suite_digest,
                 )
 
-            # Não confia no forgetting_estimate autodeclarado: exige recibo do avaliador,
-            # sonda do gate ou atestado HMAC-SHA256 verificado, tomando o máximo quando
-            # múltiplas evidências verificadas estão configuradas.
+            # Hierarquia unificada de evidência de esquecimento: combina recibo verificado,
+            # sonda local e atestado HMAC-SHA256 usando o máximo para evitar mascaramento.
             verified_forgetting_sources: list[float] = []
             if verified_receipt_forgetting is not None:
-                verified_forgetting_sources.append(float(verified_receipt_forgetting))
+                verified_forgetting_sources.append(verified_receipt_forgetting)
             if self._forgetting_probe is not None:
                 try:
                     probe_val = self._forgetting_probe(
@@ -1640,16 +1701,31 @@ class MetacognitiveGate:
                     benchmark_suite_digest=benchmark_suite_digest,
                 )
 
-            # Delegação obrigatória à autoridade única Rust: Python não tem autoridade
-            # independente para aprovar promoções nem confiar em budget_ratio/forgetting locais.
+            # Em PRODUCTION a delegação à autoridade única Rust é obrigatória.
+            # Em EVALUATOR_LOCAL e LOCAL_LAB permite aprovação local quando não há authority_client;
+            # se authority_client estiver configurado, exige verificação de lease Ed25519 em todos os perfis.
             if self._authority_client is None:
+                if self._policy.profile is GateProfile.PRODUCTION:
+                    return self._finalize(
+                        proposal,
+                        approved=False,
+                        status="REJECTED_AUTHORITY_UNAVAILABLE",
+                        recomputed_delta_norm=recomputed_delta,
+                        model_hash_before=computed_hash_before,
+                        model_hash_after=computed_hash_after,
+                        receipt_hash=receipt_hash,
+                        benchmark_suite_digest=benchmark_suite_digest,
+                    )
                 return self._finalize(
                     proposal,
-                    approved=False,
-                    status="REJECTED_AUTHORITY_UNAVAILABLE",
+                    approved=True,
+                    status="AUTHORIZED_FOR_INTEGRATION",
                     recomputed_delta_norm=recomputed_delta,
                     model_hash_before=computed_hash_before,
                     model_hash_after=computed_hash_after,
+                    record_proposal_id=True,
+                    receipt_hash=receipt_hash,
+                    benchmark_suite_digest=benchmark_suite_digest,
                 )
 
             try:
@@ -1662,6 +1738,8 @@ class MetacognitiveGate:
                     recomputed_delta_norm=recomputed_delta,
                     model_hash_before=computed_hash_before,
                     model_hash_after=computed_hash_after,
+                    receipt_hash=receipt_hash,
+                    benchmark_suite_digest=benchmark_suite_digest,
                 )
 
             rust_delta = metrics.get("recomputed_delta_norm")
@@ -1685,6 +1763,8 @@ class MetacognitiveGate:
                     recomputed_delta_norm=effective_delta,
                     model_hash_before=computed_hash_before,
                     model_hash_after=rust_hash_after,
+                    receipt_hash=receipt_hash,
+                    benchmark_suite_digest=benchmark_suite_digest,
                 )
 
             try:
@@ -1701,6 +1781,8 @@ class MetacognitiveGate:
                     recomputed_delta_norm=effective_delta,
                     model_hash_before=computed_hash_before,
                     model_hash_after=rust_hash_after,
+                    receipt_hash=receipt_hash,
+                    benchmark_suite_digest=benchmark_suite_digest,
                 )
 
             return self._finalize(

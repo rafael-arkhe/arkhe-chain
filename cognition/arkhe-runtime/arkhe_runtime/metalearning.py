@@ -8,6 +8,7 @@ still passes through the metacognitive gate.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from typing import Any
 
@@ -15,7 +16,9 @@ import numpy as np
 
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.gate import (
+    SIDECAR_SOCKET_ENV,
     AuthorityProvider,
+    GateProfile,
     MetacognitiveGate,
     SelfImprovementProposal,
     compute_weights_hash,
@@ -46,6 +49,7 @@ class MetaController:
         gate: MetacognitiveGate | None = None,
         *,
         authority_client: AuthorityProvider | None = None,
+        gate_profile: GateProfile | None = None,
         receipt_issuer: Any | None = None,
         evaluator_key_registry: EvaluatorKeyRegistry | None = None,
         trusted_evaluator_pubkeys: Iterable[str] | None = None,
@@ -80,8 +84,15 @@ class MetaController:
             and hasattr(receipt_issuer, "pubkey_hex")
         ):
             resolved_trusted_pubkeys = (receipt_issuer.pubkey_hex,)
+        has_sidecar = authority_client is not None or bool(os.environ.get(SIDECAR_SOCKET_ENV))
+        effective_profile = (
+            gate_profile
+            if gate_profile is not None
+            else (GateProfile.PRODUCTION if has_sidecar else GateProfile.LOCAL_LAB)
+        )
         self.gate = gate or MetacognitiveGate(
             initial_weights=self._state_vector(),
+            profile=effective_profile,
             forgetting_probe=lambda _before, _after: 0.0,
             authority_client=authority_client,
             evaluator_key_registry=evaluator_key_registry,

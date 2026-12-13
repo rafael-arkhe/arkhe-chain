@@ -38,7 +38,7 @@ contract SignatureVerifierRouter is ISignatureVerifier {
         if (signatureScheme == ReasonCodes.SCHEME_EIP1271) {
             return address(eip1271Verifier);
         }
-        if (signatureScheme == ReasonCodes.SCHEME_P256) {
+        if (signatureScheme == ReasonCodes.SCHEME_P256_SECP256R1) {
             return address(p256Verifier);
         }
         return address(0);

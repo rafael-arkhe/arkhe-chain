@@ -130,6 +130,7 @@ class LocalAuthorityAdapter:
             clean_runtime_id = f"{LOCAL_RUNTIME_ID_PREFIX}{clean_runtime_id}"
         self.runtime_id = clean_runtime_id
         self._lease_ttl_secs = lease_ttl_secs
+        self._forge_signature = bool(forge_signature)
         self._expired = bool(expired)
         self._seq = 0
 
@@ -491,13 +492,14 @@ class LocalAuthorityAdapter:
                 status="REJECTED_CATASTROPHIC_FORGETTING_RISK",
             )
 
-        # Atualiza linhagem local após aprovação MG-1..MG-7
-        self._cumulative_delta_norm = projected_cumulative
-        self._consumed_proposal_ids.add(pid)
-        if hash_before != hash_after:
-            self._superseded_hashes.add(hash_before)
-            self._approved_transitions.add((hash_before, hash_after))
-        self._active_model_hash = hash_after
+        # Atualiza linhagem local após aprovação MG-1..MG-7 (exceto em modo de falha simulada)
+        if not self._forge_signature and not self._expired:
+            self._cumulative_delta_norm = projected_cumulative
+            self._consumed_proposal_ids.add(pid)
+            if hash_before != hash_after:
+                self._superseded_hashes.add(hash_before)
+                self._approved_transitions.add((hash_before, hash_after))
+            self._active_model_hash = hash_after
 
         return self._build_lease(
             allowed=True,
