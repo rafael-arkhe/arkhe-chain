@@ -15,7 +15,7 @@ export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
       <div class="p-4 sm:p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
         <div class="flex items-center space-x-3">
           <div class="p-2 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20">
-            <mat-icon class="text-xl" aria-hidden="true">code</mat-icon>
+            <mat-icon class="text-xl" aria-hidden="true" svgIcon="code"></mat-icon>
           </div>
           <div>
             <div class="flex items-center space-x-2">
@@ -36,7 +36,7 @@ export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
             (click)="copyCode()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition"
           >
-            <mat-icon class="text-sm" aria-hidden="true">{{ copied() ? 'check' : 'content_copy' }}</mat-icon>
+            <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="copied() ? 'check' : 'content_copy'"></mat-icon>
             <span>{{ copied() ? 'Copiado' : 'Copiar Script' }}</span>
           </button>
 
@@ -47,7 +47,7 @@ export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
             class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
             title="Fechar modal"
           >
-            <mat-icon class="text-lg" aria-hidden="true">close</mat-icon>
+            <mat-icon class="text-lg" aria-hidden="true" svgIcon="close"></mat-icon>
           </button>
         </div>
       </div>

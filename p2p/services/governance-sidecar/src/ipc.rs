@@ -1,9 +1,9 @@
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
-use crate::lease::{GateDecisionLease, HumanQuorumSignature};
+use crate::lease::GateDecisionLease;
 use crate::ledger::AuditLedgerEntry;
 use crate::quorum::{GovernanceEngine, ProposalEvaluationResult};
 use arkhe_ann_spec::RsiEvidenceBundle;
-use arkhe_openclaw::{BftVote, ProposalVerdict, SelfImprovementProposal};
+use arkhe_openclaw::{BftVote, HumanQuorumAttestation, SelfImprovementProposal};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,18 +37,15 @@ pub enum IpcRequest {
         runtime_id: String,
         proposal: SelfImprovementProposal,
         round: u64,
-        is_protected: bool,
         #[serde(default)]
         evidence_bundle: Option<RsiEvidenceBundle>,
         #[serde(default)]
         bft_votes: Vec<BftVote>,
-        #[serde(default)]
-        requested_verdict: Option<ProposalVerdict>,
     },
     SubmitHumanQuorumSignatures {
         runtime_id: String,
         proposal_id: String,
-        signatures: Vec<HumanQuorumSignature>,
+        attestations: Vec<HumanQuorumAttestation>,
     },
     GetAuditLedger,
 }
@@ -160,18 +157,14 @@ pub async fn dispatch_request(
             runtime_id,
             proposal,
             round,
-            is_protected,
             evidence_bundle,
             bft_votes,
-            requested_verdict,
         } => match guard.submit_proposal(
             &runtime_id,
             proposal,
             round,
-            is_protected,
             evidence_bundle.as_ref(),
             bft_votes,
-            requested_verdict,
         ) {
             Ok(result) => IpcResponse::ProposalEvaluated { result },
             Err(err) => IpcResponse::Error {
@@ -181,8 +174,8 @@ pub async fn dispatch_request(
         IpcRequest::SubmitHumanQuorumSignatures {
             runtime_id,
             proposal_id,
-            signatures,
-        } => match guard.submit_human_quorum_signatures(&runtime_id, &proposal_id, signatures) {
+            attestations,
+        } => match guard.submit_human_quorum_signatures(&runtime_id, &proposal_id, attestations) {
             Ok(result) => IpcResponse::ProposalEvaluated { result },
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),

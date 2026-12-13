@@ -6,7 +6,7 @@ use arkhe_ann_spec::{
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
-use arkhe_openclaw::SelfImprovementProposal;
+use arkhe_openclaw::{ProposalScope, SelfImprovementProposal};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
@@ -165,6 +165,7 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             req.new_weights_cid,
             final_accumulator_hash,
             created_at,
+            ProposalScope::ProtectedWeights,
         );
 
         // 4. Issue domain-separated DistributedHybridSignature admission certificate
