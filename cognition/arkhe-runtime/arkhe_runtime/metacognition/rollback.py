@@ -25,7 +25,6 @@ from types import MappingProxyType
 from typing import Any, Callable, Dict, Optional
 
 from ..registry import Registry, RestorableLayer
-
 try:
     import blake3 as _blake3  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - stdlib-only environments
@@ -527,8 +526,8 @@ class RollbackManager:
         self,
         restore_hooks: Optional[Dict[str, Callable[[Any], None]]] = None,
         registry: Optional[Registry] = None,
-        *,
         capture_hooks: Optional[Dict[str, Callable[[], Any]]] = None,
+        *,
         db_path: Optional[str | Path] = None,
     ):
         self._backend = _SqliteWalCheckpointBackend(Path(db_path) if db_path is not None else None)
@@ -583,10 +582,27 @@ class RollbackManager:
             raise TypeError(f"Capture hook for layer '{layer_name}' must be callable.")
         self._capture_hooks[layer_name] = callback
 
+    def register_layer_hooks(
+        self,
+        layer_name: str,
+        capture: Callable[[], Any],
+        restore: Callable[[Any], None],
+    ) -> None:
+        """Registers both capture and restore hooks for a specific layer."""
+        self.register_capture_hook(layer_name, capture)
+        self.register_restore_hook(layer_name, restore)
+
     def save_checkpoint(
         self, state_id: str, layer_states: Mapping[str, Any]
     ) -> CheckpointHandle:
         """Persists an immutable checkpoint in SQLite WAL and returns a read-only handle."""
+        if not isinstance(state_id, str) or not state_id.strip():
+            raise ValueError("state_id must be a non-empty string.")
+        if not isinstance(layer_states, Mapping):
+            raise TypeError("layer_states must be a mapping.")
+        if not layer_states:
+            raise ValueError("layer_states must not be empty.")
+        self._resolve_layer_handlers(tuple(sorted(layer_states.keys())))
         return self._backend.save_checkpoint(state_id, layer_states)
 
     def _resolve_layer_handlers(
@@ -616,8 +632,9 @@ class RollbackManager:
                 missing.append(layer_name)
 
         if missing:
-            raise KeyError(
-                f"Cannot restore checkpoint: missing RestorableLayer or restore hook for layers {sorted(missing)}"
+            raise RollbackVerificationError(
+                f"Cannot restore checkpoint: layer(s) {sorted(missing)} missing from Registry "
+                "(as RestorableLayer) and lack restore hooks."
             )
         return registry_targets, hook_targets
 
@@ -653,12 +670,8 @@ class RollbackManager:
                 plugin = self._registry.resolve(lname)
                 if isinstance(plugin, RestorableLayer):
                     available_layers.add(lname)
-                else:
-                    # Defer to _resolve_layer_handlers for explicit TypeError if referenced
-                    pass
 
-        # If registry contains a non-RestorableLayer plugin referenced by the checkpoint,
-        # surface TypeError deterministically before any mutation.
+        # Validate coverage and RestorableLayer conformance deterministically before mutation.
         handles = self._backend.list_handles()
         if state_id in handles:
             self._resolve_layer_handlers(handles[state_id].layer_names)
@@ -724,7 +737,7 @@ class RollbackManager:
             observed_digest = _compute_live_digest(post_live)
             if not hmac.compare_digest(observed_digest, expected_live_digest):
                 _compensate(
-                    f"post-restore digest mismatch: expected {expected_live_digest}, "
+                    f"Post-restore digest verification failed: expected {expected_live_digest}, "
                     f"observed {observed_digest}"
                 )
             self._backend.commit_rollback(rollback_id, handle, observed_digest)

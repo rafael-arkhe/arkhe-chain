@@ -28,7 +28,7 @@ ADVISORY_SCHEMA_VERSION = "v1"
 ADVISORY_SCHEMA_VERSION_V2 = "v2"
 ADVISORY_HMAC_HEADER = "X-Arkhe-Signature"
 ADVISORY_TIMESTAMP_HEADER = "X-Arkhe-Timestamp"
-ADVISORY_HMAC_MAX_SKEW_SECONDS = 300
+ADVISORY_HMAC_MAX_SKEW_SECONDS = 60
 GOAL_TOKEN_ENV = "ARKHE_BROKER_GOAL_TOKEN"
 
 DEFAULT_TELEMETRY = {
@@ -168,13 +168,16 @@ class _Handler(BaseHTTPRequestHandler):
         if parsed.path == "/telemetry":
             with self.server._lock:
                 decision = self.server.cycle.decide(self.server.telemetry, mutate=False)
+                l4_gate = self.server.cycle.evaluate_l4_gate_readonly(decision)
+            action = decision["action"] if l4_gate["allowed"] else None
             self._send(
                 {
                     "mode": "read-only",
                     "telemetry": self.server.telemetry,
                     "anchor": decision["anchor"],
-                    "action": decision["action"],
+                    "action": action,
                     "saturation": decision["saturation"],
+                    "l4_gate": l4_gate,
                 }
             )
             return
@@ -199,9 +202,11 @@ class _Handler(BaseHTTPRequestHandler):
                     external_goal=external_goal,
                     mutate=False,
                 )
+                l4_gate = self.server.cycle.evaluate_l4_gate_readonly(decision)
             ethics = decision["ethics"]
             plan = decision["plan"]
-            action = canonicalize_v2_action(decision["action"]) if is_v2 else decision["action"]
+            raw_action = decision["action"] if l4_gate["allowed"] else None
+            action = canonicalize_v2_action(raw_action) if is_v2 else raw_action
             self._send(
                 {
                     "schema_version": ADVISORY_SCHEMA_VERSION_V2 if is_v2 else ADVISORY_SCHEMA_VERSION,
@@ -217,6 +222,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "penalty": float(ethics["penalty"]),
                         "reasons": list(ethics.get("reasons", [])),
                     },
+                    "l4_gate": l4_gate,
                     "ranked_actions": _build_ranked_actions(plan, canonical_v2=is_v2),
                 }
             )

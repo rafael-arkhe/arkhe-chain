@@ -8,6 +8,8 @@ proposal plus the telemetry the simulated body would produce next.
 
 from __future__ import annotations
 
+from collections import deque
+import copy
 import math
 from pathlib import Path
 from typing import Any, Callable
@@ -26,8 +28,15 @@ from arkhe_runtime.embodiment import (
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.lifelong import LifelongProjector
-from arkhe_runtime.metacognition.gate import GateDecision, MetacognitiveGate
-from arkhe_runtime.metacognition.interrupt import InterruptAuthority, MetacognitiveProfile
+from arkhe_runtime.metacognition.gate import (
+    GateDecision as L4GateDecision,
+    MetacognitiveGate as L4MetacognitiveGate,
+)
+from arkhe_runtime.metacognition.interrupt import (
+    InterruptAuthority,
+    InterruptSignal,
+    MetacognitiveProfile,
+)
 from arkhe_runtime.metacognition.rollback import RollbackManager
 from arkhe_runtime.metalearning import MetaController
 from arkhe_runtime.perception import cognitive_anchor, raw_vector
@@ -39,26 +48,51 @@ from arkhe_runtime.teleology.constraint_engine import (
     ConstraintEngine,
     VerificationOutcome,
 )
-from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
+from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator, Verdict
 from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
 
 
-class _CycleEthicsAndFinitenessConstraint:
-    """Default L4 teleological constraint verifying ethics integrity and finite telemetry."""
+class _RuntimeSafetyConstraint:
+    """Default L4 teleological constraint for AgenticCognitiveCycle trajectories."""
 
-    name = "cycle_ethics_and_finiteness"
+    name = "runtime_safety"
 
     def evaluate(self, trajectory: Any, objective: Any) -> VerificationOutcome:
         if not isinstance(trajectory, dict):
             return VerificationOutcome.INCONCLUSIVE
         if not trajectory.get("ethics_intact", False):
             return VerificationOutcome.FAIL
-        pred_err = trajectory.get("prediction_error")
-        if not isinstance(pred_err, (int, float)) or not math.isfinite(pred_err):
+        ethics = trajectory.get("ethics")
+        if not isinstance(ethics, dict) or ethics.get("verdict") == "VETO":
+            return VerificationOutcome.FAIL
+        if trajectory.get("action") is None:
+            return VerificationOutcome.FAIL
+        saturation = trajectory.get("saturation")
+        prediction_error = trajectory.get("prediction_error")
+        if not isinstance(saturation, (int, float)) or not math.isfinite(saturation):
+            return VerificationOutcome.FAIL
+        if not isinstance(prediction_error, (int, float)) or not math.isfinite(prediction_error):
             return VerificationOutcome.FAIL
         return VerificationOutcome.PASS
 
 
+def _serialize_l4_decision(decision: L4GateDecision) -> dict[str, Any]:
+    restored = decision.restored_checkpoint
+    return {
+        "allowed": bool(decision.allowed),
+        "action": decision.action,
+        "reason": decision.reason,
+        "error": decision.error,
+        "restored_checkpoint_id": (
+            restored.state_id if restored is not None else None
+        ),
+        "restored_checkpoint_digest": (
+            restored.digest if restored is not None else None
+        ),
+        "restored_handle_token": (
+            getattr(restored, "handle_token", None) if restored is not None else None
+        ),
+    }
 class AgenticCognitiveCycle:
     def __init__(
         self,
@@ -66,7 +100,10 @@ class AgenticCognitiveCycle:
         encoder_seed: int = 42,
         body: EtherCatHumanoidBody | SimulatedBody | None = None,
         *,
-        metacognitive_gate: MetacognitiveGate | None = None,
+        l4_gate: L4MetacognitiveGate | None = None,
+        metacognitive_gate: L4MetacognitiveGate | None = None,
+        interrupt_authority: InterruptAuthority | None = None,
+        trajectory_evaluator: TrajectoryEvaluator | None = None,
         rollback_manager: RollbackManager | None = None,
         agi_invariant_checker: Callable[[dict], bool] | None = None,
         checkpoint_db_path: str | Path | None = None,
@@ -88,43 +125,337 @@ class AgenticCognitiveCycle:
         self._last_value = 0.0
         self._recent_vetoes = 0
         self.step_index = 0
-
+        self._checkpoint_seq = 0
         self.registry = Registry()
         self.registry.register("cognitive_cycle", self)
-        self._checkpoint_seq = 0
-        if rollback_manager is not None:
-            self.rollback_manager = rollback_manager
-        elif metacognitive_gate is not None and metacognitive_gate.rollback_manager is not None:
-            self.rollback_manager = metacognitive_gate.rollback_manager
+        self.agi_invariant_checker = agi_invariant_checker
+
+        effective_gate = l4_gate if l4_gate is not None else metacognitive_gate
+        if effective_gate is not None:
+            self.l4_gate = effective_gate
+            self.interrupt_authority = effective_gate.interrupt_authority
+            self.rollback_manager = (
+                rollback_manager
+                if rollback_manager is not None
+                else effective_gate.rollback_manager
+            )
+            self.trajectory_evaluator = effective_gate.trajectory_evaluator
         else:
-            self.rollback_manager = RollbackManager(
+            self.interrupt_authority = interrupt_authority or InterruptAuthority()
+            self.rollback_manager = rollback_manager or RollbackManager(
                 registry=self.registry,
                 db_path=checkpoint_db_path,
             )
-
-        if self.rollback_manager is not None:
-            has_reg_layer = (
-                self.rollback_manager._registry is not None
-                and self.rollback_manager._registry.has_layer("cognitive_cycle")
+            self.trajectory_evaluator = trajectory_evaluator or TrajectoryEvaluator(
+                ConstraintEngine([_RuntimeSafetyConstraint()])
             )
-            if not has_reg_layer and "cognitive_cycle" not in self.rollback_manager._restore_hooks:
-                self.rollback_manager.register_restore_hook(
-                    "cognitive_cycle",
-                    self.restore_state,
-                    capture_callback=self.capture_state,
-                )
-
-        if metacognitive_gate is not None:
-            self.metacognitive_gate = metacognitive_gate
-        else:
-            engine = ConstraintEngine()
-            engine.add_constraint(_CycleEthicsAndFinitenessConstraint())
-            self.metacognitive_gate = MetacognitiveGate(
-                interrupt_authority=InterruptAuthority(),
+            self.l4_gate = L4MetacognitiveGate(
+                interrupt_authority=self.interrupt_authority,
                 rollback_manager=self.rollback_manager,
-                trajectory_evaluator=TrajectoryEvaluator(engine),
+                trajectory_evaluator=self.trajectory_evaluator,
             )
-        self.agi_invariant_checker = agi_invariant_checker
+        self.metacognitive_gate = self.l4_gate
+        if self.rollback_manager is not None:
+            self._register_mutable_layer_hooks(self.rollback_manager)
+
+    def _capture_affect(self) -> dict[str, float]:
+        return {
+            "valence": float(self.affect.valence),
+            "arousal": float(self.affect.arousal),
+            "curiosity": float(self.affect.curiosity),
+        }
+
+    def _restore_affect(self, state: dict[str, Any]) -> None:
+        self.affect.valence = float(state["valence"])
+        self.affect.arousal = float(state["arousal"])
+        self.affect.curiosity = float(state["curiosity"])
+
+    def _capture_social(self) -> dict[str, list[float]]:
+        return {
+            agent_id: [float(v) for v in vec.tolist()]
+            for agent_id, vec in self.social.beliefs.items()
+        }
+
+    def _restore_social(self, state: dict[str, Any]) -> None:
+        self.social.beliefs = {
+            agent_id: np.asarray(vec, dtype=float)
+            for agent_id, vec in state.items()
+        }
+
+    def _capture_curiosity(self) -> dict[str, Any]:
+        return {
+            "fast_T": self.curiosity.fast.T.tolist(),
+            "fast_B": self.curiosity.fast.B.tolist(),
+            "slow_T": self.curiosity.slow.T.tolist(),
+            "slow_B": self.curiosity.slow.B.tolist(),
+        }
+
+    def _restore_curiosity(self, state: dict[str, Any]) -> None:
+        self.curiosity.fast.T = np.asarray(state["fast_T"], dtype=float)
+        self.curiosity.fast.B = np.asarray(state["fast_B"], dtype=float)
+        self.curiosity.slow.T = np.asarray(state["slow_T"], dtype=float)
+        self.curiosity.slow.B = np.asarray(state["slow_B"], dtype=float)
+
+    def _capture_projector(self) -> dict[str, Any]:
+        return {
+            "W1": self.projector.W1.tolist(),
+            "b1": self.projector.b1.tolist(),
+            "W2": self.projector.W2.tolist(),
+            "b2": self.projector.b2.tolist(),
+            "w_r": self.projector.w_r.tolist(),
+            "b_r": float(self.projector.b_r),
+            "W_x": self.projector.W_x.tolist(),
+            "b_x": self.projector.b_x.tolist(),
+            "lr": float(self.projector.lr),
+            "replay_capacity": int(self.projector.replay_capacity),
+            "star": {k: v.tolist() for k, v in self.projector.star.items()},
+            "fisher": {k: v.tolist() for k, v in self.projector.fisher.items()},
+            "fisher_acc": {k: v.tolist() for k, v in self.projector._fisher_acc.items()},
+            "fisher_count": int(self.projector._fisher_count),
+            "replay": [arr.tolist() for arr in self.projector.replay],
+            "reward_replay": [
+                [item[0].tolist(), float(item[1]), item[2].tolist()]
+                for item in self.projector.reward_replay
+            ],
+            "stable": int(self.projector._stable),
+            "last_anchor": self.projector._last_anchor,
+            "consolidated_anchor": self.projector._consolidated_anchor,
+            "last_status": self.projector.last_status,
+        }
+
+    def _restore_projector(self, state: dict[str, Any]) -> None:
+        self.projector.W1 = np.asarray(state["W1"], dtype=float)
+        self.projector.b1 = np.asarray(state["b1"], dtype=float)
+        self.projector.W2 = np.asarray(state["W2"], dtype=float)
+        self.projector.b2 = np.asarray(state["b2"], dtype=float)
+        self.projector.w_r = np.asarray(state["w_r"], dtype=float)
+        self.projector.b_r = float(state["b_r"])
+        self.projector.W_x = np.asarray(state["W_x"], dtype=float)
+        self.projector.b_x = np.asarray(state["b_x"], dtype=float)
+        self.projector.lr = float(state["lr"])
+        self.projector.replay_capacity = int(state["replay_capacity"])
+        self.projector.star = {
+            k: np.asarray(v, dtype=float) for k, v in state["star"].items()
+        }
+        self.projector.fisher = {
+            k: np.asarray(v, dtype=float) for k, v in state["fisher"].items()
+        }
+        self.projector._fisher_acc = {
+            k: np.asarray(v, dtype=float) for k, v in state["fisher_acc"].items()
+        }
+        self.projector._fisher_count = int(state["fisher_count"])
+        self.projector.replay = deque(
+            (np.asarray(arr, dtype=float) for arr in state["replay"]),
+            maxlen=self.projector.replay_capacity,
+        )
+        self.projector.reward_replay = deque(
+            (
+                (
+                    np.asarray(item[0], dtype=float),
+                    float(item[1]),
+                    np.asarray(item[2], dtype=float),
+                )
+                for item in state["reward_replay"]
+            ),
+            maxlen=self.projector.replay_capacity,
+        )
+        self.projector._stable = int(state["stable"])
+        self.projector._last_anchor = state["last_anchor"]
+        self.projector._consolidated_anchor = state["consolidated_anchor"]
+        self.projector.last_status = state["last_status"]
+
+    def _capture_meta(self) -> dict[str, Any]:
+        return {
+            "alpha": float(self.meta.alpha),
+            "lr": float(self.meta.lr),
+            "horizon": int(self.meta.horizon),
+            "horizon_score": float(self.meta._horizon_score),
+            "replay_capacity": int(self.meta.replay_capacity),
+            "high_error_streak": int(self.meta._high_error_streak),
+            "proposal_seq": int(self.meta._proposal_seq),
+        }
+
+    def _restore_meta(self, state: dict[str, Any]) -> None:
+        self.meta.alpha = float(state["alpha"])
+        self.meta.lr = float(state["lr"])
+        self.meta.horizon = int(state["horizon"])
+        self.meta._horizon_score = float(state["horizon_score"])
+        self.meta.replay_capacity = int(state["replay_capacity"])
+        self.meta._high_error_streak = int(state["high_error_streak"])
+        self.meta._proposal_seq = int(state["proposal_seq"])
+
+    def _capture_self_model(self) -> dict[str, Any]:
+        return {"workspace": copy.deepcopy(self.self_model.workspace)}
+
+    def _restore_self_model(self, state: dict[str, Any]) -> None:
+        self.self_model.workspace = copy.deepcopy(state["workspace"])
+
+    def _capture_cycle_state(self) -> dict[str, Any]:
+        return {
+            "previous_latent": (
+                None if self._previous_latent is None else self._previous_latent.tolist()
+            ),
+            "previous_action": self._previous_action,
+            "last_value": float(self._last_value),
+            "recent_vetoes": int(self._recent_vetoes),
+            "step_index": int(self.step_index),
+        }
+
+    def _restore_cycle_state(self, state: dict[str, Any]) -> None:
+        prev_latent = state["previous_latent"]
+        self._previous_latent = (
+            None if prev_latent is None else np.asarray(prev_latent, dtype=float)
+        )
+        self._previous_action = state["previous_action"]
+        self._last_value = float(state["last_value"])
+        self._recent_vetoes = int(state["recent_vetoes"])
+        self.step_index = int(state["step_index"])
+
+    def _register_mutable_layer_hooks(self, manager: RollbackManager) -> None:
+        manager.register_layer_hooks("affect", self._capture_affect, self._restore_affect)
+        manager.register_layer_hooks("social", self._capture_social, self._restore_social)
+        manager.register_layer_hooks(
+            "curiosity", self._capture_curiosity, self._restore_curiosity
+        )
+        manager.register_layer_hooks(
+            "projector", self._capture_projector, self._restore_projector
+        )
+        manager.register_layer_hooks("meta", self._capture_meta, self._restore_meta)
+        manager.register_layer_hooks(
+            "self_model", self._capture_self_model, self._restore_self_model
+        )
+        manager.register_layer_hooks(
+            "cycle", self._capture_cycle_state, self._restore_cycle_state
+        )
+
+    def _capture_all_layers(self) -> dict[str, Any]:
+        return {
+            "affect": self._capture_affect(),
+            "social": self._capture_social(),
+            "curiosity": self._capture_curiosity(),
+            "projector": self._capture_projector(),
+            "meta": self._capture_meta(),
+            "self_model": self._capture_self_model(),
+            "cycle": self._capture_cycle_state(),
+        }
+
+    def _build_l4_inputs(
+        self,
+        decision: dict[str, Any],
+        profile: MetacognitiveProfile | None = None,
+    ) -> tuple[MetacognitiveProfile, dict[str, Any], Any]:
+        prediction_error = decision["prediction_error"]
+        saturation = decision["saturation"]
+        ethics_intact = self.ethics.intact()
+        if profile is None:
+            ma = (
+                VerificationOutcome.PASS
+                if math.isfinite(prediction_error) and math.isfinite(saturation)
+                else VerificationOutcome.FAIL
+            )
+            er = VerificationOutcome.PASS if ethics_intact else VerificationOutcome.FAIL
+            profile = MetacognitiveProfile(
+                metacognitive_accuracy=ma,
+                error_recovery=er,
+            )
+        trajectory = {
+            "anchor": decision["anchor"],
+            "action": decision["action"],
+            "saturation": saturation,
+            "prediction_error": prediction_error,
+            "ethics": decision["ethics"],
+            "ethics_intact": ethics_intact,
+            "goal": decision["goal"]["goal"],
+            "step_index": self.step_index,
+        }
+        objective = decision["goal"]["goal"]
+        return profile, trajectory, objective
+
+    def evaluate_l4_gate_readonly(
+        self,
+        decision: dict[str, Any],
+        *,
+        profile: MetacognitiveProfile | None = None,
+    ) -> dict[str, Any]:
+        """
+        Evaluates L4 interrupt and teleological constraints without mutating
+        cycle state or invoking RollbackManager. Used by read-only bridge and
+        broker advisory endpoints.
+        """
+        effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
+
+        authority = self.l4_gate.interrupt_authority if self.l4_gate is not None else None
+        if authority is None:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": "Fail-closed halt: interrupt_authority must not be None.",
+                "error": "interrupt_authority must not be None.",
+            }
+        try:
+            signal = authority.analyze_profile(effective_profile)
+        except Exception as exc:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": f"Fail-closed halt: InterruptAuthority raised an error: {exc}",
+                "error": str(exc),
+            }
+        if not isinstance(signal, InterruptSignal) or not isinstance(
+            signal.requires_interrupt, bool
+        ):
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": f"Fail-closed halt: invalid interrupt signal {signal!r}.",
+                "error": f"Invalid interrupt signal type: {type(signal).__name__}",
+            }
+        if signal.requires_interrupt:
+            action = "halt" if signal.suggested_action == "halt" else "rollback"
+            return {
+                "allowed": False,
+                "action": action,
+                "reason": signal.reason,
+                "error": None,
+            }
+
+        evaluator = self.l4_gate.trajectory_evaluator if self.l4_gate is not None else None
+        if evaluator is None:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": "Fail-closed halt: trajectory_evaluator must not be None.",
+                "error": "trajectory_evaluator must not be None.",
+            }
+        try:
+            verdict = evaluator.evaluate(trajectory, objective)
+        except Exception as exc:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": f"Fail-closed halt: TrajectoryEvaluator raised an error: {exc}",
+                "error": str(exc),
+            }
+        if not isinstance(verdict, Verdict):
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": f"Fail-closed halt: invalid verdict {verdict!r}.",
+                "error": f"Invalid verdict type: {type(verdict).__name__}",
+            }
+        if verdict.veto or verdict.outcome is not VerificationOutcome.PASS:
+            return {
+                "allowed": False,
+                "action": "rollback",
+                "reason": verdict.reason,
+                "error": None,
+            }
+        return {
+            "allowed": True,
+            "action": "continue",
+            "reason": "L4 gate checks passed.",
+            "error": None,
+        }
 
     def capture_state(self) -> dict[str, Any]:
         """Captures canonical JSON-serializable live state for RestorableLayer."""
@@ -273,6 +604,93 @@ class AgenticCognitiveCycle:
             "saturation": float(saturation),
         }
 
+    def _build_halt_payload(
+        self,
+        *,
+        telemetry: dict,
+        decision: dict | None,
+        l4_gate_payload: dict[str, Any],
+        checkpoint_handle: str | None = None,
+    ) -> dict:
+        anchor = decision["anchor"] if decision is not None else cognitive_anchor(telemetry)
+        latent = (
+            decision["latent"].tolist()
+            if decision is not None and isinstance(decision.get("latent"), np.ndarray)
+            else []
+        )
+        goal = (
+            decision["goal"]
+            if decision is not None
+            else {"goal": "VIABILITY", "source": "fail_closed", "urgency": 1.0}
+        )
+        ethics = (
+            decision["ethics"]
+            if decision is not None
+            else {
+                "verdict": "VETO",
+                "penalty": 100.0,
+                "reasons": [l4_gate_payload["reason"]],
+                "weights": dict(self.ethics.weights),
+            }
+        )
+        energy = float(decision["sensory_energy"]) if decision is not None else 0.0
+        obstacle_count = (
+            len(decision["obstacle_map"].obstacles)
+            if decision is not None and decision.get("obstacle_map") is not None
+            else 0
+        )
+        return {
+            "halted": True,
+            "actuation_allowed": False,
+            "l4_gate": l4_gate_payload,
+            "metacognitive_gate": l4_gate_payload,
+            "checkpoint_handle": checkpoint_handle,
+            "cognitive_anchor": anchor,
+            "latent_state_vector": latent,
+            "goal": goal,
+            "plan": {
+                "subgoals": [],
+                "selected_action": None,
+                "selected_value": 0.0,
+                "classic_utility": 0.0,
+            },
+            "action": None,
+            "ethics": ethics,
+            "affect": {
+                "valence": self.affect.valence,
+                "arousal": self.affect.arousal,
+                "curiosity": self.affect.curiosity,
+                "attention": [0.25, 0.25, 0.25, 0.25],
+            },
+            "prediction_error": (
+                float(decision["prediction_error"]) if decision is not None else 0.0
+            ),
+            "curiosity_bonus_by_action": (
+                dict(decision["curiosity_bonus"]) if decision is not None else {}
+            ),
+            "social": {"beliefs": [], "act": None},
+            "cycle_reward": 0.0,
+            "lifelong": {"applied": False, "status": "HALTED_BY_L4_GATE", "consolidated": False},
+            "meta": {
+                "alpha": self.meta.alpha,
+                "lr": self.meta.lr,
+                "horizon": self.meta.horizon,
+                "replay_capacity": self.meta.replay_capacity,
+            },
+            "self_model": {
+                "identity": self.self_model.identity,
+                "capabilities": list(self.self_model.capabilities),
+                "limits": [],
+                "workspace": copy.deepcopy(self.self_model.workspace),
+            },
+            "predicted_next_telemetry": dict(telemetry),
+            "embodiment_33dof": None,
+            "purge_policy": {"utilities": {}, "selected": None, "probabilities": {}},
+            "sensory_energy": energy,
+            "obstacle_count": obstacle_count,
+            "ethics_intact": self.ethics.intact(),
+        }
+
     def step(
         self,
         telemetry: dict,
@@ -280,220 +698,246 @@ class AgenticCognitiveCycle:
         modalities: dict | None = None,
         external_goal: str | None = None,
         perception_snapshot: dict | None = None,
-        *,
         metacognitive_profile: MetacognitiveProfile | None = None,
     ) -> dict:
         self._checkpoint_seq += 1
-        pre_step_checkpoint_id = f"pre-step-{self._checkpoint_seq}"
-        pre_step_handle = None
-        if self.rollback_manager is not None:
+        checkpoint_id = f"step-pre-{self._checkpoint_seq}"
+
+        if self.l4_gate is None or self.rollback_manager is None:
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": "Fail-closed halt: L4 gate or rollback_manager is not configured.",
+                    "error": "l4_gate and rollback_manager must not be None.",
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        try:
             pre_step_handle = self.rollback_manager.save_checkpoint(
-                pre_step_checkpoint_id,
-                {"cognitive_cycle": self.capture_state()},
+                checkpoint_id, self._capture_all_layers()
+            )
+        except Exception as exc:
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: pre-step checkpoint capture failed: {exc}",
+                    "error": str(exc),
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
             )
 
-        self.step_index += 1
-        decision = self.decide(
-            telemetry,
-            modalities=modalities,
-            perception_snapshot=perception_snapshot,
-            external_goal=external_goal,
-            mutate=True,
-        )
-        anchor = decision["anchor"]
-        raw = decision["raw"]
-        latent = decision["latent"]
-        prediction_error = decision["prediction_error"]
-        energy = decision["sensory_energy"]
-        drive = decision["goal"]
-        hierarchy = decision["plan"]
-        action = decision["action"]
-        ethics = decision["ethics"]
-        if decision["vetoed_first"]:
-            self._recent_vetoes += 1
-        else:
-            self._recent_vetoes = max(0, self._recent_vetoes - 1)
+        decision: dict | None = None
+        try:
+            self.step_index += 1
+            decision = self.decide(
+                telemetry,
+                modalities=modalities,
+                perception_snapshot=perception_snapshot,
+                external_goal=external_goal,
+                mutate=True,
+            )
+            anchor = decision["anchor"]
+            raw = decision["raw"]
+            latent = decision["latent"]
+            prediction_error = decision["prediction_error"]
+            energy = decision["sensory_energy"]
+            drive = decision["goal"]
+            hierarchy = decision["plan"]
+            action = decision["action"]
+            ethics = decision["ethics"]
+            if decision["vetoed_first"]:
+                self._recent_vetoes += 1
+            else:
+                self._recent_vetoes = max(0, self._recent_vetoes - 1)
 
-        peer_beliefs = []
-        for peer in peers or []:
-            peer_beliefs.append(
-                self.social.observe(
-                    str(peer.get("id", "peer")),
-                    float(peer.get("load", 0.0)),
-                    str(peer.get("action", "")),
+            peer_beliefs = []
+            for peer in peers or []:
+                peer_beliefs.append(
+                    self.social.observe(
+                        str(peer.get("id", "peer")),
+                        float(peer.get("load", 0.0)),
+                        str(peer.get("action", "")),
+                    )
                 )
-            )
-        social_act = self.social.social_act(anchor)
+            social_act = self.social.social_act(anchor)
 
-        affect = self.affect.update(
-            anchor=anchor,
-            prediction_error=prediction_error,
-            ethics_penalty=ethics["penalty"] / 100.0,
-            goal_progress=1.0 if anchor != "CRITICAL_STRESS" else -0.5,
-        )
-        predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
-        saturation_next = self.causal.estimate_probabilities(
-            float(predicted_next["cpu_usage"]),
-            float(predicted_next["network_latency"]),
-        )["Saturação"]
-        cycle_reward = float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
-        lifelong = self.projector.propose_and_apply(
-            raw,
-            f"enc-{self.step_index}",
-            reward=cycle_reward,
-            next_raw=raw_vector(predicted_next),
-        )
-        consolidated = self.projector.note_anchor(anchor)
-        self.projector.lr = self.meta.lr
-        regret = max(0.0, self._last_value - hierarchy["selected_value"])
-        meta = self.meta.reflect(prediction_error, regret)
-        self.projector.lr = meta["lr"]
-        self.projector.replay_capacity = meta["replay_capacity"]
-        self._last_value = hierarchy["selected_value"]
-        self._previous_latent = latent.copy()
-        self._previous_action = action
-
-        salience_base = 0.5 * affect["arousal"] + 0.5 * prediction_error + energy
-        broadcast = self.self_model.broadcast(
-            [
-                {"kind": "anchor", "value": anchor, "salience": 0.4 + (0.6 if anchor == "CRITICAL_STRESS" else 0.0)},
-                {"kind": "goal", "value": drive["goal"], "salience": drive["urgency"]},
-                {"kind": "action", "value": action, "salience": salience_base},
-                {"kind": "surprise", "value": prediction_error, "salience": prediction_error},
-                {"kind": "social", "value": social_act, "salience": 0.3 if social_act else 0.0},
-            ]
-        )
-        meu, purge, probs = self.causal.evaluate_decisions(
-            float(telemetry.get("cpu_usage", 0.0)),
-            float(telemetry.get("network_latency", 0.0)),
-        )
-        ethics_intact = self.ethics.intact()
-        result = {
-            "cognitive_anchor": anchor,
-            "latent_state_vector": latent.tolist(),
-            "goal": drive,
-            "plan": {
-                "subgoals": [
-                    {
-                        "name": node["subgoal"],
-                        "chosen": None if node["chosen"] is None else node["chosen"]["action"],
-                        "value": None if node["chosen"] is None else node["chosen"]["value"],
-                    }
-                    for node in hierarchy["subgoals"]
-                ],
-                "selected_action": action,
-                "selected_value": hierarchy["selected_value"],
-                "classic_utility": hierarchy["classic_utility"],
-            },
-            "ethics": ethics,
-            "affect": affect,
-            "prediction_error": prediction_error,
-            "curiosity_bonus_by_action": decision["curiosity_bonus"],
-            "social": {"beliefs": peer_beliefs, "act": social_act},
-            "cycle_reward": cycle_reward,
-            "lifelong": {**lifelong, "consolidated": consolidated},
-            "meta": meta,
-            "self_model": broadcast,
-            "predicted_next_telemetry": predicted_next,
-            "embodiment_33dof": predicted_next.get("ethercat_33dof"),
-            "purge_policy": {"utilities": meu, "selected": purge, "probabilities": probs},
-            "sensory_energy": energy,
-            "obstacle_count": (
-                len(decision["obstacle_map"].obstacles)
-                if decision["obstacle_map"] is not None
-                else 0
-            ),
-            "ethics_intact": ethics_intact,
-            "checkpoint_handle": (
-                None if pre_step_handle is None else pre_step_handle.handle_token
-            ),
-        }
-
-        profile = metacognitive_profile
-        if profile is None:
-            healthy = bool(ethics_intact) and math.isfinite(prediction_error)
-            outcome = VerificationOutcome.PASS if healthy else VerificationOutcome.FAIL
-            profile = MetacognitiveProfile(
-                metacognitive_accuracy=outcome,
-                error_recovery=outcome,
+            affect = self.affect.update(
+                anchor=anchor,
+                prediction_error=prediction_error,
+                ethics_penalty=ethics["penalty"] / 100.0,
+                goal_progress=1.0 if anchor != "CRITICAL_STRESS" else -0.5,
             )
 
-        if self.metacognitive_gate is None:
-            restored = None
-            if self.rollback_manager is not None and pre_step_handle is not None:
+            # Enforce L4 MetacognitiveGate before committing actuation or weight updates.
+            profile, trajectory, objective = self._build_l4_inputs(
+                decision, metacognitive_profile
+            )
+            gate_decision = self.l4_gate.enforce(
+                profile=profile,
+                trajectory=trajectory,
+                objective=objective,
+                checkpoint_id=checkpoint_id,
+            )
+            if not gate_decision.allowed:
+                return self._build_halt_payload(
+                    telemetry=telemetry,
+                    decision=decision,
+                    l4_gate_payload=_serialize_l4_decision(gate_decision),
+                    checkpoint_handle=pre_step_handle.handle_token,
+                )
+
+            # Enforce optional AGI invariant checker before actuation.
+            if self.agi_invariant_checker is not None:
+                agi_error: str | None = None
                 try:
-                    restored = self.rollback_manager.rollback(pre_step_checkpoint_id)
-                except Exception:
-                    restored = None
-            gate_decision = GateDecision(
-                allowed=False,
-                action="halt",
-                reason="Fail-closed halt: metacognitive_gate is None.",
-                restored_checkpoint=restored,
-                error="metacognitive_gate must not be None.",
-            )
-        else:
-            gate_decision = self.metacognitive_gate.enforce(
-                profile,
-                trajectory=result,
-                objective=drive["goal"],
-                checkpoint_id=pre_step_checkpoint_id,
-            )
-
-        agi_invariant_ok = True
-        agi_invariant_error = None
-        if gate_decision.allowed and self.agi_invariant_checker is not None:
-            try:
-                agi_invariant_ok = bool(self.agi_invariant_checker(result))
-                if not agi_invariant_ok:
-                    agi_invariant_error = "AGI invariant gate rejected step."
-            except Exception as exc:
-                agi_invariant_ok = False
-                agi_invariant_error = f"AGI invariant gate raised an error: {exc}"
-
-            if not agi_invariant_ok:
-                restored = None
-                rollback_err = None
-                if self.rollback_manager is not None and pre_step_handle is not None:
+                    if not bool(self.agi_invariant_checker(decision)):
+                        agi_error = "AGI invariant gate rejected step."
+                except Exception as exc:
+                    agi_error = f"AGI invariant gate raised an error: {exc}"
+                if agi_error is not None:
+                    restored_cp = None
+                    rollback_err = None
                     try:
-                        restored = self.rollback_manager.rollback(pre_step_checkpoint_id)
-                    except Exception as exc:
-                        rollback_err = str(exc)
-                gate_decision = GateDecision(
-                    allowed=False,
-                    action="halt" if rollback_err is not None else "rollback",
-                    reason=(
-                        f"{agi_invariant_error}"
-                        if rollback_err is None
-                        else f"Fail-closed halt: {agi_invariant_error} ({rollback_err})"
+                        restored_cp = self.rollback_manager.rollback(checkpoint_id)
+                    except Exception as rb_exc:
+                        rollback_err = str(rb_exc)
+                    agi_decision = L4GateDecision(
+                        allowed=False,
+                        action="halt" if rollback_err is not None else "rollback",
+                        reason=(
+                            agi_error
+                            if rollback_err is None
+                            else f"Fail-closed halt: {agi_error} ({rollback_err})"
+                        ),
+                        interrupt_signal=gate_decision.interrupt_signal,
+                        verdict=gate_decision.verdict,
+                        restored_checkpoint=restored_cp,
+                        error=rollback_err or agi_error,
+                    )
+                    return self._build_halt_payload(
+                        telemetry=telemetry,
+                        decision=decision,
+                        l4_gate_payload=_serialize_l4_decision(agi_decision),
+                        checkpoint_handle=pre_step_handle.handle_token,
+                    )
+
+            predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
+            saturation_next = self.causal.estimate_probabilities(
+                float(predicted_next["cpu_usage"]),
+                float(predicted_next["network_latency"]),
+            )["Saturação"]
+            cycle_reward = float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
+            lifelong = self.projector.propose_and_apply(
+                raw,
+                f"enc-{self.step_index}",
+                reward=cycle_reward,
+                next_raw=raw_vector(predicted_next),
+            )
+            consolidated = self.projector.note_anchor(anchor)
+            self.projector.lr = self.meta.lr
+            regret = max(0.0, self._last_value - hierarchy["selected_value"])
+            meta = self.meta.reflect(prediction_error, regret)
+            self.projector.lr = meta["lr"]
+            self.projector.replay_capacity = meta["replay_capacity"]
+            self._last_value = hierarchy["selected_value"]
+            self._previous_latent = latent.copy()
+            self._previous_action = action
+
+            salience_base = 0.5 * affect["arousal"] + 0.5 * prediction_error + energy
+            broadcast = self.self_model.broadcast(
+                [
+                    {"kind": "anchor", "value": anchor, "salience": 0.4 + (0.6 if anchor == "CRITICAL_STRESS" else 0.0)},
+                    {"kind": "goal", "value": drive["goal"], "salience": drive["urgency"]},
+                    {"kind": "action", "value": action, "salience": salience_base},
+                    {"kind": "surprise", "value": prediction_error, "salience": prediction_error},
+                    {"kind": "social", "value": social_act, "salience": 0.3 if social_act else 0.0},
+                ]
+            )
+            meu, purge, probs = self.causal.evaluate_decisions(
+                float(telemetry.get("cpu_usage", 0.0)),
+                float(telemetry.get("network_latency", 0.0)),
+            )
+            serialized_gate = _serialize_l4_decision(gate_decision)
+            return {
+                "halted": False,
+                "actuation_allowed": True,
+                "l4_gate": serialized_gate,
+                "metacognitive_gate": serialized_gate,
+                "checkpoint_handle": pre_step_handle.handle_token,
+                "cognitive_anchor": anchor,
+                "latent_state_vector": latent.tolist(),
+                "goal": drive,
+                "plan": {
+                    "subgoals": [
+                        {
+                            "name": node["subgoal"],
+                            "chosen": None if node["chosen"] is None else node["chosen"]["action"],
+                            "value": None if node["chosen"] is None else node["chosen"]["value"],
+                        }
+                        for node in hierarchy["subgoals"]
+                    ],
+                    "selected_action": action,
+                    "selected_value": hierarchy["selected_value"],
+                    "classic_utility": hierarchy["classic_utility"],
+                },
+                "ethics": ethics,
+                "affect": affect,
+                "prediction_error": prediction_error,
+                "curiosity_bonus_by_action": decision["curiosity_bonus"],
+                "social": {"beliefs": peer_beliefs, "act": social_act},
+                "cycle_reward": cycle_reward,
+                "lifelong": {**lifelong, "consolidated": consolidated},
+                "meta": meta,
+                "self_model": broadcast,
+                "predicted_next_telemetry": predicted_next,
+                "embodiment_33dof": predicted_next.get("ethercat_33dof"),
+                "purge_policy": {"utilities": meu, "selected": purge, "probabilities": probs},
+                "sensory_energy": energy,
+                "obstacle_count": (
+                    len(decision["obstacle_map"].obstacles)
+                    if decision["obstacle_map"] is not None
+                    else 0
+                ),
+                "ethics_intact": self.ethics.intact(),
+            }
+        except Exception as exc:
+            restored_cp = None
+            rollback_err = None
+            try:
+                restored_cp = self.rollback_manager.rollback(checkpoint_id)
+            except Exception as rb_exc:
+                rollback_err = str(rb_exc)
+            error_msg = str(exc) if rollback_err is None else f"{exc} (rollback failed: {rollback_err})"
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=decision,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: cognitive step raised an error: {error_msg}",
+                    "error": error_msg,
+                    "restored_checkpoint_id": (
+                        restored_cp.state_id if restored_cp is not None else None
                     ),
-                    interrupt_signal=gate_decision.interrupt_signal,
-                    verdict=gate_decision.verdict,
-                    restored_checkpoint=restored,
-                    error=rollback_err or agi_invariant_error,
-                )
-
-        if not gate_decision.allowed:
-            result["plan"]["selected_action"] = None
-            result["halted"] = True
-            result["actuation_allowed"] = False
-        else:
-            result["halted"] = False
-            result["actuation_allowed"] = True
-
-        restored_cp = gate_decision.restored_checkpoint
-        result["metacognitive_gate"] = {
-            "allowed": gate_decision.allowed,
-            "action": gate_decision.action,
-            "reason": gate_decision.reason,
-            "error": gate_decision.error,
-            "restored_checkpoint_id": (
-                None if restored_cp is None else restored_cp.state_id
-            ),
-            "restored_handle_token": (
-                None
-                if restored_cp is None
-                else getattr(restored_cp, "handle_token", None)
-            ),
-        }
-        return result
+                    "restored_checkpoint_digest": (
+                        restored_cp.digest if restored_cp is not None else None
+                    ),
+                    "restored_handle_token": (
+                        getattr(restored_cp, "handle_token", None)
+                        if restored_cp is not None
+                        else None
+                    ),
+                },
+                checkpoint_handle=pre_step_handle.handle_token,
+            )

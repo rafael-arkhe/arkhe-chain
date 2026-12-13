@@ -1,3 +1,4 @@
+import copy
 from types import MappingProxyType
 import pytest
 from arkhe_runtime.registry import Registry, RestorableLayer
@@ -13,7 +14,7 @@ class StatefulLayer:
         self.restore_calls = 0
 
     def capture_state(self):
-        return self.state
+        return copy.deepcopy(self.state)
 
     def restore_state(self, state) -> None:
         self.restore_calls += 1
