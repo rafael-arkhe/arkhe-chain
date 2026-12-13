@@ -69,6 +69,12 @@ const WCAG_PAIRS = [
   ['border-control-strong', 'surface', UI_MIN],
   ['border-control-strong', 'panel', UI_MIN],
   ['border-control-strong', 'control', UI_MIN],
+  ['chart-tick-text', 'surface', TEXT_MIN],
+  ['chart-tick-text', 'panel', TEXT_MIN],
+  ['chart-axis-stroke', 'surface', UI_MIN],
+  ['chart-axis-stroke', 'panel', UI_MIN],
+  ['badge-accent-fg', 'badge-accent-bg', TEXT_MIN],
+  ['note-target-b-fg', 'note-target-b-bg', TEXT_MIN],
 ];
 
 test('WCAG AA contrast passes for every foreground/background pair in both dark and light themes', () => {

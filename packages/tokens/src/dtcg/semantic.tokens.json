@@ -34,7 +34,13 @@
       "status-pending-border": { "$type": "color", "$value": "{palette.tint.neutral-dark}" },
       "status-error-bg": { "$type": "color", "$value": "{palette.tint.rose-dark}" },
       "status-error-fg": { "$type": "color", "$value": "{palette.rose.400}" },
-      "status-error-border": { "$type": "color", "$value": "{palette.tint.rose-dark}" }
+      "status-error-border": { "$type": "color", "$value": "{palette.tint.rose-dark}" },
+      "chart-tick-text": { "$type": "color", "$value": "{palette.slate.400}" },
+      "chart-axis-stroke": { "$type": "color", "$value": "{palette.neutral.500}" },
+      "badge-accent-bg": { "$type": "color", "$value": "{palette.violet.700}" },
+      "badge-accent-fg": { "$type": "color", "$value": "{palette.neutral.0}" },
+      "note-target-b-bg": { "$type": "color", "$value": "{palette.rose.400}" },
+      "note-target-b-fg": { "$type": "color", "$value": "{palette.neutral.950}" }
     },
     "light": {
       "surface": { "$type": "color", "$value": "{palette.neutral.50}" },
@@ -69,7 +75,13 @@
       "status-pending-border": { "$type": "color", "$value": "{palette.tint.neutral-light}" },
       "status-error-bg": { "$type": "color", "$value": "{palette.tint.rose-light}" },
       "status-error-fg": { "$type": "color", "$value": "{palette.rose.700}" },
-      "status-error-border": { "$type": "color", "$value": "{palette.tint.rose-light}" }
+      "status-error-border": { "$type": "color", "$value": "{palette.tint.rose-light}" },
+      "chart-tick-text": { "$type": "color", "$value": "{palette.neutral.600}" },
+      "chart-axis-stroke": { "$type": "color", "$value": "{palette.neutral.500}" },
+      "badge-accent-bg": { "$type": "color", "$value": "{palette.violet.700}" },
+      "badge-accent-fg": { "$type": "color", "$value": "{palette.neutral.0}" },
+      "note-target-b-bg": { "$type": "color", "$value": "{palette.rose.700}" },
+      "note-target-b-fg": { "$type": "color", "$value": "{palette.neutral.0}" }
     }
   },
   "arkheAliases": {
@@ -130,6 +142,12 @@
     "arkhe-sidebar-surface-hover": "var(--palette-sidebar-surface-hover)",
     "arkhe-sidebar-border": "var(--palette-sidebar-border)",
     "arkhe-sidebar-text": "var(--palette-sidebar-text)",
-    "arkhe-sidebar-muted": "var(--palette-sidebar-muted)"
+    "arkhe-sidebar-muted": "var(--palette-sidebar-muted)",
+    "arkhe-chart-tick-text": "var(--chart-tick-text)",
+    "arkhe-chart-axis-stroke": "var(--chart-axis-stroke)",
+    "arkhe-badge-accent-bg": "var(--badge-accent-bg)",
+    "arkhe-badge-accent-fg": "var(--badge-accent-fg)",
+    "arkhe-note-target-b-bg": "var(--note-target-b-bg)",
+    "arkhe-note-target-b-fg": "var(--note-target-b-fg)"
   }
 }

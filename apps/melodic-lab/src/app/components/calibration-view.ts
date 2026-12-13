@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
+import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
@@ -139,7 +139,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Threshold Line -->
           <div class="absolute inset-y-0 w-0.5 bg-purple-400 z-10 shadow-lg shadow-purple-500" [style.left.%]="cal().threshold * 100">
-            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-purple-500 text-white text-[9px] font-mono font-bold">
+            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--arkhe-badge-accent-bg,#6d28d9)] text-[color:var(--arkhe-badge-accent-fg,#ffffff)] text-[9px] font-mono font-bold">
               &tau; {{ (cal().threshold * 100).toFixed(0) }}%
             </span>
           </div>
@@ -157,12 +157,16 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Scatter points of benchmark scores -->
           @for (item of cal().val_scores; track $index) {
-            <div
-              class="absolute rounded-full transition-transform hover:scale-150 cursor-pointer"
+            <button
+              type="button"
+              class="absolute rounded-full transition-transform hover:scale-150 focus-visible:scale-150 cursor-pointer"
               [class]="item.label === 'positive' ? 'w-3 h-3 bg-rose-400 border border-rose-200 z-10 bottom-4' : 'w-2.5 h-2.5 bg-slate-500 border border-slate-300 bottom-3'"
               [style.left.%]="item.score * 100"
-              [title]="(item.name || item.label) + ': ' + (item.score * 100).toFixed(1) + '%'"
-            ></div>
+              [attr.aria-label]="getScatterPointLabel(item)"
+              [attr.aria-pressed]="selectedPoint() === item ? 'true' : 'false'"
+              [title]="getScatterPointLabel(item)"
+              (click)="selectScatterPoint(item)"
+            ></button>
           }
         </div>
 
@@ -171,15 +175,32 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <span class="text-purple-400 font-bold">&larr; Faixa Sem Infração | Domínio de Infração &rarr;</span>
           <span>100,0% (Motivo Idêntico)</span>
         </div>
+
+        @if (selectedPoint(); as point) {
+          <p role="status" aria-live="polite" class="text-[11px] font-mono text-slate-300">
+            Ponto selecionado: {{ getScatterPointLabel(point) }}
+          </p>
+        }
       </div>
     </div>
   `,
 })
 export class CalibrationView {
   readonly pipeline = inject(PipelineService);
+  readonly selectedPoint = signal<{ name?: string; label: string; score: number } | null>(null);
 
   cal() {
     return this.pipeline.calibrationResult();
+  }
+
+  getScatterPointLabel(item: { name?: string; label: string; score: number }): string {
+    const kind = item.label === 'positive' ? 'Precedente positivo' : 'Par negativo nulo';
+    const name = item.name ? `${item.name} (${kind})` : kind;
+    return `${name}: ${(item.score * 100).toFixed(1)}%`;
+  }
+
+  selectScatterPoint(item: { name?: string; label: string; score: number }): void {
+    this.selectedPoint.set(item);
   }
 
   onAlphaChange(val: number): void {
