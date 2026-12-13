@@ -580,8 +580,8 @@ pub fn propose_with_shadow_evidence(
         &report_attestation.evaluator_signature,
     )
     .map_err(DreamRsiError::InvalidEvaluatorSignature)?;
-    let attested_report: ShadowRunReport = serde_json::from_slice(&report_attestation.payload_bytes)
-        .map_err(|_| {
+    let attested_report: ShadowRunReport =
+        serde_json::from_slice(&report_attestation.payload_bytes).map_err(|_| {
             DreamRsiError::MalformedAttestationPayload(
                 "failed to decode ShadowRunReport attestation payload JSON",
             )
@@ -859,7 +859,11 @@ mod tests {
     use super::*;
     use arkhe_cognition_sdk::EvidenceEnvelope;
 
-    fn env_with_payload(tag: &[u8], payload_domain: &[u8], payload: &[u8]) -> (Digest32, EvidenceEnvelope) {
+    fn env_with_payload(
+        tag: &[u8],
+        payload_domain: &[u8],
+        payload: &[u8],
+    ) -> (Digest32, EvidenceEnvelope) {
         let h = Digest32::blake3(b"AKG:DREAM:TEST:REC:v1\0", tag);
         let e = EvidenceEnvelope {
             record_hash: h,

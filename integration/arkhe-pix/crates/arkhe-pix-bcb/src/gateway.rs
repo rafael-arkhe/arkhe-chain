@@ -10,7 +10,8 @@
 //! distinct from synthetic Ed25519 receipts (`arkhe-pix-receipt`) and do not by
 //! themselves constitute final settlement proofs.
 
-use crate::certificates::{Environment, TrustBrokerKeySet};
+use crate::certificates::{Environment, TrustAttestation, TrustBrokerKeySet};
+use crate::pix::PixSettlementResponse;
 use crate::BcbError;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -82,12 +83,85 @@ pub struct GatewayCobRequest {
     pub cob: CobRequest,
 }
 
+/// Authenticated gateway request for `PUT /cob/{txid}` with a caller-chosen `txid`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayPutCobRequest {
+    pub certificate_sha256: String,
+    pub environment: Environment,
+    pub txid: String,
+    pub cob: CobRequest,
+}
+
+/// Authenticated gateway request for `GET /cob/{txid}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayCobLookupRequest {
+    pub certificate_sha256: String,
+    pub environment: Environment,
+    pub txid: String,
+}
+
+/// Authenticated gateway request for `GET /pix/{e2eid}` settlement verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySettlementRequest {
+    pub certificate_sha256: String,
+    pub environment: Environment,
+    pub end_to_end_id: String,
+}
+
+/// Authenticated gateway request to fetch signed trust-broker attestations for registered
+/// `CERTPIC` and `CERTPIA` credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayAttestationsRequest {
+    pub environment: Environment,
+}
+
+/// Bundle of signed trust-broker attestations returned by the operator gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayAttestationsResponse {
+    pub attestations: Vec<TrustAttestation>,
+}
+
 /// Transport boundary between `BcbClient` and the operator-managed signing / PSP gateway.
 pub trait PixGatewayClient {
     fn sign_message(&self, request: &SignMessageRequest)
         -> Result<SignedMessageResponse, BcbError>;
 
     fn create_cob(&self, request: &GatewayCobRequest) -> Result<CobResponse, BcbError>;
+
+    fn put_cob(&self, _request: &GatewayPutCobRequest) -> Result<CobResponse, BcbError> {
+        Err(BcbError::GatewayTransport(
+            "gateway client does not implement put_cob".into(),
+        ))
+    }
+
+    fn get_cob(&self, _request: &GatewayCobLookupRequest) -> Result<CobResponse, BcbError> {
+        Err(BcbError::GatewayTransport(
+            "gateway client does not implement get_cob".into(),
+        ))
+    }
+
+    fn get_pix_settlement(
+        &self,
+        _request: &GatewaySettlementRequest,
+    ) -> Result<PixSettlementResponse, BcbError> {
+        Err(BcbError::GatewayTransport(
+            "gateway client does not implement get_pix_settlement".into(),
+        ))
+    }
+
+    fn get_attestations(
+        &self,
+        _request: &GatewayAttestationsRequest,
+    ) -> Result<GatewayAttestationsResponse, BcbError> {
+        Err(BcbError::GatewayTransport(
+            "gateway client does not implement get_attestations".into(),
+        ))
+    }
 }
 
 /// Internal gateway endpoint address (Unix domain socket or TCP socket).
@@ -298,6 +372,28 @@ impl PixGatewayClient for GatewayHttpClient {
 
     fn create_cob(&self, request: &GatewayCobRequest) -> Result<CobResponse, BcbError> {
         self.post_json("/v1/cob", request)
+    }
+
+    fn put_cob(&self, request: &GatewayPutCobRequest) -> Result<CobResponse, BcbError> {
+        self.post_json("/v1/cob/put", request)
+    }
+
+    fn get_cob(&self, request: &GatewayCobLookupRequest) -> Result<CobResponse, BcbError> {
+        self.post_json("/v1/cob/get", request)
+    }
+
+    fn get_pix_settlement(
+        &self,
+        request: &GatewaySettlementRequest,
+    ) -> Result<PixSettlementResponse, BcbError> {
+        self.post_json("/v1/pix/settlement", request)
+    }
+
+    fn get_attestations(
+        &self,
+        request: &GatewayAttestationsRequest,
+    ) -> Result<GatewayAttestationsResponse, BcbError> {
+        self.post_json("/v1/attestations", request)
     }
 }
 

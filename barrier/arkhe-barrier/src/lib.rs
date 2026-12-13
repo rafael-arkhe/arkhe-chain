@@ -5,7 +5,13 @@
 //! [`admit_mediated`].
 
 pub mod container;
+pub mod host_isolation;
 pub mod preempt;
+
+pub use host_isolation::{
+    enforce_host_isolation, parse_sealed_digest_hex, verify_sealed_qualification_digest,
+    FirecrackerPolicy, HostIsolationAttestation, HostIsolationPolicy, LandlockPolicy,
+};
 
 use container::ContainerIsolationSpec;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};

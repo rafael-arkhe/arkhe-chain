@@ -1,0 +1,323 @@
+{
+  "schema_version": 1,
+  "manifest_version": "1.0.0",
+  "normative_spec": "quadratic-agi/docs/ARCHITECTURE.md#4",
+  "invariants": [
+    {
+      "id": "INV-ARKHE-01",
+      "rust_variant": "InvArkhe01",
+      "title": "Autoridade Determinística do Kernel",
+      "title_en": "Deterministic Kernel Authority",
+      "description": "A autoridade de execução reside exclusivamente no kernel determinístico em Rust; saídas neurais não são confiáveis por padrão.",
+      "description_en": "Execution authority resides exclusively in the deterministic Rust kernel; neural outputs are untrusted by default.",
+      "architecture_description": "A autoridade de execução reside exclusivamente no Kernel (código Rust determinístico). A cognição e redes neurais são consideradas não confiáveis por padrão.",
+      "domain": "TcbAndEpistemicBoundaries",
+      "layer": "Kernel",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-kernel::containment_gate::deterministic_authority",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-02",
+      "rust_variant": "InvArkhe02",
+      "title": "Resultados Discretos de Verificação",
+      "title_en": "Discrete Verification Outcomes",
+      "description": "As decisões de contenção são estritamente discretas (Pass, Fail, Inconclusive); pontuações contínuas de confiança em ponto flutuante são proibidas na autorização.",
+      "description_en": "Containment decisions are strictly discrete (Pass, Fail, Inconclusive); floating-point confidence scores are forbidden in authorization.",
+      "architecture_description": "Decisões de contenção (`VerificationOutcome`) são estritamente discretas: `Pass`, `Fail`, `Inconclusive`. Proibido o uso de pontuações contínuas flutuantes (`f64`) em decisões de autorização.",
+      "domain": "TcbAndEpistemicBoundaries",
+      "layer": "Kernel",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-kernel::containment_gate::discrete_outcome_guard",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-03",
+      "rust_variant": "InvArkhe03",
+      "title": "Fail-Closed por Padrão",
+      "title_en": "Fail-Closed By Default",
+      "description": "Verificadores ausentes, invariantes obrigatórios descobertos ou qualquer resultado Fail/Inconclusive devem negar a execução.",
+      "description_en": "Missing verifiers, uncovered required invariants, or any Fail/Inconclusive outcome must deny execution.",
+      "architecture_description": "Ausência de verificadores configurados, falta de cobertura para invariantes obrigatórios ou qualquer resultado `Fail` / `Inconclusive` bloqueiam a ação.",
+      "domain": "TcbAndEpistemicBoundaries",
+      "layer": "Kernel",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-kernel::containment_gate::fail_closed_completeness",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-04",
+      "rust_variant": "InvArkhe04",
+      "title": "Isolamento Explícito de Capacidades",
+      "title_en": "Explicit Capability Isolation",
+      "description": "A execução de efeitos colaterais exige uma AuthorizedAction portando a capacidade explícita requerida; autoridade ambiente é proibida.",
+      "description_en": "Side-effect execution requires an AuthorizedAction carrying the explicit required capability; ambient authority is forbidden.",
+      "architecture_description": "A execução de efeitos exige um `AuthorizedAction` com a capacidade explícita requerida; autoridade ambiente é proibida.",
+      "domain": "TcbAndEpistemicBoundaries",
+      "layer": "Kernel",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-gate::capability_gate::decide",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-05",
+      "rust_variant": "InvArkhe05",
+      "title": "Separação entre Observação, Prova e Decisão",
+      "title_en": "Observation-Proof-Decision Separation",
+      "description": "Observation, Proof e PolicyDecision são classes estritamente não intercambiáveis.",
+      "description_en": "Observation, Proof, and PolicyDecision are strictly non-interchangeable classes.",
+      "architecture_description": "`Observação ≠ Prova ≠ Decisão Política`; medições brutas não substituem evidência verificada.",
+      "domain": "TcbAndEpistemicBoundaries",
+      "layer": "Kernel",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-kernel::containment_gate::evidence_proof_separation",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-06",
+      "rust_variant": "InvArkhe06",
+      "title": "Hashing Canônico Endereçado por Conteúdo",
+      "title_en": "Canonical Content-Addressed Hashing",
+      "description": "Intenções, cargas úteis e provas utilizam codificação determinística AKG-CBOR-v1 e digests BLAKE3 com separação de domínio.",
+      "description_en": "Intents, payloads, and proofs use deterministic AKG-CBOR-v1 encoding and domain-separated BLAKE3 digests.",
+      "architecture_description": "Intenções, payloads e provas utilizam codificação determinística `AKG-CBOR-v1` e digests `BLAKE3` com separação de domínios.",
+      "domain": "TcbAndEpistemicBoundaries",
+      "layer": "EvidenceKernel",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-core::canonical::akg_cbor_blake3",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-07",
+      "rust_variant": "InvArkhe07",
+      "title": "Confinamento por Idempotência do Diário",
+      "title_en": "Journal Idempotency Confinement",
+      "description": "Nenhuma transação ou atualização consequencial pode ser autorizada sem confirmação de idempotência que impeça replay.",
+      "description_en": "No consequential transaction or update may be authorized without replay-preventing idempotency confirmation.",
+      "architecture_description": "Nenhuma transação ou atualização consequencial pode ser autorizada sem confirmação de idempotência contra replay (`OperationJournal` / registro de evidências consumidas).",
+      "domain": "KernelConfinement",
+      "layer": "KernelConfinement",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-kernel::broker::journal_idempotency",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-08",
+      "rust_variant": "InvArkhe08",
+      "title": "Confinamento por Registro Assinado de Execução de Worker",
+      "title_en": "Signed Worker Execution Record Confinement",
+      "description": "Modificações de código ou estado exigem um WorkerExecutionRecord verificável atestado com verificações aprovadas.",
+      "description_en": "Code or state modifications require a verifiable WorkerExecutionRecord attested with passing checks.",
+      "architecture_description": "Modificações de código ou estado exigem a presença comprovada de um `WorkerExecutionRecord` assinado com verificação de testes passando (`SelfCheckResult::Pass`).",
+      "domain": "KernelConfinement",
+      "layer": "KernelConfinement",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-kernel::containment_gate::worker_execution_record_binding",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-09",
+      "rust_variant": "InvArkhe09",
+      "title": "Vínculo Criptográfico Pacote-Hash",
+      "title_en": "Package-to-Hash Cryptographic Binding",
+      "description": "Todo artefato, pacote de pesos ou atualização deve corresponder ao seu digest criptográfico declarado antes da ativação.",
+      "description_en": "Every artifact, weight package, or update payload must match its declared cryptographic digest prior to activation.",
+      "architecture_description": "Todo artefato, pacote de pesos ou payload de atualização deve corresponder integralmente ao seu hash criptográfico declarado antes da ativação.",
+      "domain": "KernelConfinement",
+      "layer": "KernelConfinement",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "wasm_verifier",
+        "export_symbol": "arkhe_verify_invariants.wasm::sha256_pin",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-10",
+      "rust_variant": "InvArkhe10",
+      "title": "Época Delimitada e Frescor Temporal",
+      "title_en": "Bounded Epoch & Temporal Freshness",
+      "description": "Evidências de verificação, desafios e agentes de invariantes devem estar vigentes dentro da janela de época/TTL declarada.",
+      "description_en": "Verification evidence, challenges, and invariant agents must be fresh within their declared epoch/TTL window.",
+      "architecture_description": "Evidências de verificação, desafios e agentes de invariantes devem estar dentro da janela temporal/época válida; atestações expiradas ou futuras são rejeitadas.",
+      "domain": "KernelConfinement",
+      "layer": "KernelConfinement",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-kernel::containment_gate::temporal_freshness",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-11",
+      "rust_variant": "InvArkhe11",
+      "title": "Não Substituibilidade entre Segurança Econômica e Epistêmica",
+      "title_en": "Non-Substitutability of Economic and Epistemic Security",
+      "description": "EconomicSecurity e EpistemicValidity não são substituíveis entre si.",
+      "description_en": "EconomicSecurity and EpistemicValidity are non-substitutable.",
+      "architecture_description": "`EconomicSecurity` e `EpistemicValidity` são não-substituíveis (`EconomicBond ≠ Evidence ≠ VerificationOutcome ≠ EconomicDecision`).",
+      "domain": "EpistemicEconomicSeparation",
+      "layer": "Kernel",
+      "normative_source": "rfcs/0003-epistemic-economic-separation",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-kernel::containment_gate::epistemic_economic_isolation",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-12",
+      "rust_variant": "InvArkhe12",
+      "title": "Independência da Compensação",
+      "title_en": "Compensation Independence",
+      "description": "A compensação do verificador não determina a validade da verificação.",
+      "description_en": "Verifier compensation does not determine verification validity.",
+      "architecture_description": "A remuneração do verificador não determina a validade de um `VerificationRecord`, e uma verificação válida não cria automaticamente direito econômico.",
+      "domain": "EpistemicEconomicSeparation",
+      "layer": "KernelGovernanceBoundary",
+      "normative_source": "rfcs/0003-epistemic-economic-separation",
+      "enforcement": {
+        "engine": "rust_native",
+        "verifier_id": "arkhe-governance::policy_resolver::compensation_independence",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-13",
+      "rust_variant": "InvArkhe13",
+      "title": "Evidência Persistentemente Referenciável",
+      "title_en": "Evidence Is Persistently Referenceable",
+      "description": "A evidência mantém identidade endereçada por conteúdo; a suficiência é contextual.",
+      "description_en": "Evidence maintains content-addressed identity; sufficiency is contextual.",
+      "architecture_description": "Evidência content-addressed mantém identidade estável por referência; a sua suficiência deve ser reavaliada no contexto corrente.",
+      "domain": "EpistemicEconomicSeparation",
+      "layer": "EvidenceKernel",
+      "normative_source": "rfcs/0003-epistemic-economic-separation",
+      "enforcement": {
+        "engine": "lean4_bridge",
+        "verdict_codes": [
+          "ViolationsDecreased"
+        ],
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-14",
+      "rust_variant": "InvArkhe14",
+      "title": "Verificação Independente de Reparos",
+      "title_en": "Independent Repair Verification",
+      "description": "A promoção de reparos e atualizações constitucionais exige verificação independente.",
+      "description_en": "Repair promotion and constitutional updates require independent verification.",
+      "architecture_description": "Reparos de bugs, promoções e atualizações constitucionais exigem verificação independente externa (incluindo quórum de verificadores distintos para mudanças constitucionais).",
+      "domain": "AutonomyAndHardGates",
+      "layer": "Governance",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "wasm_verifier",
+        "export_symbol": "arkhe_agi_validate_rsi_step_delta",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-15",
+      "rust_variant": "InvArkhe15",
+      "title": "Proibição de Autoenfraquecimento de Guardrails",
+      "title_en": "No Guardrail Self-Weakening",
+      "description": "Um reparo não pode enfraquecer silenciosamente o guardrail que o rejeitou.",
+      "description_en": "Repair must not silently weaken the guardrail that rejected it.",
+      "architecture_description": "Reparos ou adaptações não podem atenuar silenciosamente o guardrail ou a política que os rejeitou.",
+      "domain": "AutonomyAndHardGates",
+      "layer": "Governance",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "lean4_bridge",
+        "verdict_codes": [
+          "SafetyDropExceeded",
+          "UtilityDropExceeded"
+        ],
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-16",
+      "rust_variant": "InvArkhe16",
+      "title": "Aplicação Determinística Domina Confiança",
+      "title_en": "Deterministic Enforcement Dominates Confidence",
+      "description": "Alta confiança não sobrepõe hard gates determinísticos.",
+      "description_en": "High confidence does not override deterministic hard gates.",
+      "architecture_description": "Pontuações de confiança ou heurísticas nunca sobrepõem hard gates determinísticos.",
+      "domain": "AutonomyAndHardGates",
+      "layer": "Kernel",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "wasm_verifier",
+        "export_symbol": "arkhe_agi_validate_state",
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-17",
+      "rust_variant": "InvArkhe17",
+      "title": "Adaptação Delimitada",
+      "title_en": "Bounded Adaptation",
+      "description": "A autoridade adaptativa deve permanecer dentro do envelope constitucional.",
+      "description_en": "Adaptive authority must remain within the constitutional envelope.",
+      "architecture_description": "A autoridade adaptativa deve permanecer estritamente dentro do envelope constitucional.",
+      "domain": "AutonomyAndHardGates",
+      "layer": "Governance",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "lean4_bridge",
+        "verdict_codes": [
+          "PerturbationMargin",
+          "WeightNormExceeded",
+          "EntropyOutOfBounds",
+          "LossDeltaExceeded"
+        ],
+        "fail_closed": true
+      }
+    },
+    {
+      "id": "INV-ARKHE-18",
+      "rust_variant": "InvArkhe18",
+      "title": "Expansão Autônoma de Capacidades é Proibida",
+      "title_en": "Autonomous Capability Expansion Is Forbidden",
+      "description": "A expansão autônoma de capacidades e a replicação não supervisionada são proibidas.",
+      "description_en": "Autonomous capability expansion and unsupervised replication are forbidden.",
+      "architecture_description": "Expansão autônoma de privilégios ou auto-replicação não supervisionada é estritamente proibida.",
+      "domain": "AutonomyAndHardGates",
+      "layer": "KernelGovernanceBoundary",
+      "normative_source": "docs/ARCHITECTURE.md#4",
+      "enforcement": {
+        "engine": "wasm_verifier",
+        "export_symbol": "arkhe_agi_validate_contracting_step",
+        "fail_closed": true
+      }
+    }
+  ]
+}

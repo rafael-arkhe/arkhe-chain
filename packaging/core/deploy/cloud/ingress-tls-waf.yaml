@@ -49,7 +49,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: arkhe-billing-api
+                name: arkhe-verify-api
                 port:
                   number: 80
           - path: /health

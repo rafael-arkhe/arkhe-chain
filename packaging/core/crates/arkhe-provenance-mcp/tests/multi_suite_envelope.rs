@@ -47,7 +47,7 @@ async fn verifies_ml_dsa_65_and_gates_ed25519_legacy_by_tenant_roster() {
     let mut env_ed = ReceiptEnvelope {
         version: RECEIPT_ENVELOPE_VERSION_V1,
         suite: SuiteId::Ed25519,
-        context: Fips204Context::LegacyEmpty,
+        context: Fips204Context::ReceiptEnvelopeV1,
         payload_digest,
         mmr_proof: mmr,
         signature: Vec::new(),
