@@ -17,6 +17,11 @@ on:
         required: true
         default: "v0.1.0"
         type: string
+      tier:
+        description: "Release tier to evaluate (technical_preview requires M1 + signed builds; commercial_ga requires all commercial and operational gates)"
+        type: choice
+        options: [technical_preview, commercial_ga]
+        default: commercial_ga
       signing_provider:
         description: "Hardware-backed Windows signing provider"
         type: choice
@@ -37,6 +42,7 @@ jobs:
 
   salesforce-crm-bridge:
     name: salesforce-live-sandbox-gate
+    if: ${{ (inputs.tier || 'commercial_ga') == 'commercial_ga' }}
     uses: ./.github/workflows/salesforce-crm-bridge.yml
     with:
       release_train: true
@@ -64,12 +70,14 @@ jobs:
           python-version: "3.12"
       - name: Verify zero drift on config/release-gates.json and docs/STATUS.md
         run: python scripts/check_release_gates.py --check
-      - name: Evaluate signed release evidence ledger (M1, M4, Salesforce, 6 On-Prem rehearsals)
+      - name: Evaluate signed release evidence ledger for selected tier
         env:
           CANDIDATE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          RELEASE_TIER: ${{ inputs.tier || 'commercial_ga' }}
         run: |
           python scripts/verify_release_evidence.py \
             --evaluate-release-train \
+            --tier "$RELEASE_TIER" \
             --tag "$CANDIDATE_TAG" \
             --json \
             --report-out release-train-gate-report.json
@@ -89,6 +97,13 @@ jobs:
       - salesforce-crm-bridge
       - windows-release
       - evidence-ledger-gate
+    if: >-
+      always() &&
+      needs.gate0-report-verify.result == 'success' &&
+      needs.windows-release.result == 'success' &&
+      needs.evidence-ledger-gate.result == 'success' &&
+      (((inputs.tier || 'commercial_ga') == 'technical_preview' && needs.salesforce-crm-bridge.result == 'skipped') ||
+       ((inputs.tier || 'commercial_ga') == 'commercial_ga' && needs.salesforce-crm-bridge.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: production
@@ -96,14 +111,22 @@ jobs:
       - name: Emit verified release-train promotion summary
         env:
           CANDIDATE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          RELEASE_TIER: ${{ inputs.tier || 'commercial_ga' }}
         run: |
-          echo "PASS: All release-train technical, signing, Salesforce sandbox, and external evidence gates verified for ${CANDIDATE_TAG}."
+          echo "PASS: Release-train gates verified for ${CANDIDATE_TAG} (tier=${RELEASE_TIER})."
           {
-            echo "### Release Train Gate Verdict: PASS"
+            echo "### Release Train Gate Verdict: PASS (\`${RELEASE_TIER}\`)"
             echo ""
             echo "- Candidate tag: \`${CANDIDATE_TAG}\`"
+            echo "- Release tier: \`${RELEASE_TIER}\`"
             echo "- Gate 0 & manifest governance: **PASS**"
-            echo "- Salesforce live sandbox & Cosign attestation: **PASS**"
             echo "- Windows Authenticode & Cosign OIDC release: **PASS**"
-            echo "- Cryptographic evidence ledger (M1, M4, Salesforce, 6 On-Prem rehearsals): **PASS**"
+            if [ "$RELEASE_TIER" = "commercial_ga" ]; then
+              echo "- Salesforce live sandbox & Cosign attestation: **PASS**"
+              echo "- Cryptographic evidence ledger (M1, M4, Salesforce, 6 On-Prem rehearsals, Windows, Podman 22-vector): **PASS**"
+            else
+              echo "- Salesforce live sandbox: **DEFERRED (commercial_ga only)**"
+              echo "- Cryptographic evidence ledger (M1, Windows signed release): **PASS**"
+              echo "- Note: \`commercial_ga\` remains **BLOCKED** until M4, Salesforce, On-Prem rehearsals, and Podman 22-vector gates close."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"

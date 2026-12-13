@@ -174,7 +174,7 @@ jobs:
               if step_summary:
                   with open(step_summary, "a", encoding="utf-8") as fh:
                       fh.write("### Salesforce Live Sandbox Gate: UNVERIFIED (Unprovisioned `validation-qa` Secrets)\n\n")
-                      fh.write(f"- Missing `validation-qa` configuration: `{missing_str}`\n")
+                      fh.write(f"- Missing `validation-qa` configuration: `{', '.join(missing)}`\n")
                       fh.write("- Live org compilation and Apex coverage are **UNVERIFIED / OPEN** (offline checks only).\n")
                       fh.write("- Release tags, scheduled audits, and manual runs fail closed until secrets are provisioned.\n")
                       fh.write("- Required reviewer protections on `integration-qa` and `production` remain untouched.\n")
@@ -220,11 +220,32 @@ jobs:
           cosign sign-blob --yes --new-bundle-format \
             --bundle evidence/validation.json.sigstore.json \
             evidence/validation.json
+      - name: Export and sign release-ledger bundle (arkhe-evidence-salesforce-sandbox/v1)
+        if: steps.creds.outputs.configured == 'true'
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          CI_RUN_ID: ${{ github.run_id }}
+          CERT_IDENTITY: ${{ format('https://github.com/{0}/.github/workflows/salesforce-crm-bridge.yml@{1}', github.repository, github.ref) }}
+        run: |
+          set -euo pipefail
+          python scripts/export_ledger_bundle.py salesforce \
+            --validation-json integration/arkhe-crm-bridge/salesforce/evidence/validation.json \
+            --commit-sha "$COMMIT_SHA" \
+            --ci-run-id "$CI_RUN_ID" \
+            --signer-identity "github-actions@arkhe-chain" \
+            --certificate-identity "$CERT_IDENTITY" \
+            --cosign-bundle-path "ledger-salesforce-sandbox.json.sigstore.json" \
+            --out integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json.sigstore.json \
+            integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json
       - name: Attest Salesforce sandbox validation evidence via Sigstore OIDC
         if: steps.creds.outputs.configured == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
-          subject-path: integration/arkhe-crm-bridge/salesforce/evidence/validation.json
+          subject-path: |
+            integration/arkhe-crm-bridge/salesforce/evidence/validation.json
+            integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json
           create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.creds.outputs.configured == 'true'

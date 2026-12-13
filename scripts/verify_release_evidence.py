@@ -6,6 +6,8 @@ Validates versioned JSON evidence bundles against:
 - schemas/release-evidence/m4-commercial-payment.v1.schema.json
 - schemas/release-evidence/salesforce-sandbox-run.v1.schema.json
 - schemas/release-evidence/onprem-rehearsals.v1.schema.json
+- schemas/release-evidence/windows-signed-release.v1.schema.json
+- schemas/release-evidence/podman-runtime-qualification.v1.schema.json
 - schemas/release-evidence/signature-envelope.v1.schema.json
 
 Operates 100% offline using Python standard library only (no DATABASE_URL, no private keys).
@@ -32,20 +34,43 @@ SCHEMA_M1 = "arkhe-evidence-m1-audit/v1"
 SCHEMA_M4 = "arkhe-evidence-m4-payment/v1"
 SCHEMA_SALESFORCE = "arkhe-evidence-salesforce-sandbox/v1"
 SCHEMA_ONPREM = "arkhe-evidence-onprem-rehearsals/v1"
+SCHEMA_WINDOWS = "arkhe-evidence-windows-release/v1"
+SCHEMA_PODMAN = "arkhe-evidence-podman-runtime/v1"
 
 SUPPORTED_SCHEMAS = {
     SCHEMA_M1: "M1",
     SCHEMA_M4: "M4",
     SCHEMA_SALESFORCE: "salesforce_crm_bridge",
     SCHEMA_ONPREM: "onprem_production_profile",
+    SCHEMA_WINDOWS: "windows_signed_release",
+    SCHEMA_PODMAN: "podman_runtime_qualification",
 }
 
-REQUIRED_RELEASE_GATES = (
-    "M1",
-    "M4",
-    "salesforce_crm_bridge",
-    "onprem_production_profile",
-)
+TIER_TECHNICAL_PREVIEW = "technical_preview"
+TIER_COMMERCIAL_GA = "commercial_ga"
+
+TIER_REQUIRED_GATES: dict[str, tuple[str, ...]] = {
+    TIER_TECHNICAL_PREVIEW: (
+        "M1",
+        "windows_signed_release",
+    ),
+    TIER_COMMERCIAL_GA: (
+        "M1",
+        "M4",
+        "salesforce_crm_bridge",
+        "onprem_production_profile",
+        "windows_signed_release",
+        "podman_runtime_qualification",
+    ),
+}
+
+REQUIRED_RELEASE_GATES = TIER_REQUIRED_GATES[TIER_COMMERCIAL_GA]
+
+PODMAN_CONTRACT_REF = "config/runtime-executor-contract.json"
+PODMAN_VECTORS_CATALOG_REF = "config/runtime-containment-vectors.json"
+PODMAN_REQUIRED_VECTORS = 22
+PODMAN_PINNED_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
 
 REQUIRED_ONPREM_REHEARSALS = (
     "ci_postgres_tests",
@@ -634,6 +659,161 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
                 )
 
 
+def _validate_windows_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+    if bundle.get("gate") != "windows_signed_release":
+        _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='windows_signed_release'")
+    release_tag = bundle.get("release_tag")
+    if not isinstance(release_tag, str) or len(release_tag.strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
+    else:
+        tok = _contains_forbidden_token(release_tag)
+        if tok is not None:
+            _add_error(
+                errors,
+                "EVIDENCE_INDEPENDENCE_VIOLATION",
+                "release_tag",
+                f"Forbidden token {tok!r} in release_tag",
+            )
+    version = bundle.get("version")
+    if not isinstance(version, str) or not SEMVER_RE.match(version):
+        _add_error(errors, "EVIDENCE_VERSION_INVALID", "version", "version must be semantic version (e.g. 0.2.0)")
+    if bundle.get("channel") not in ("stable", "beta"):
+        _add_error(errors, "EVIDENCE_CHANNEL_INVALID", "channel", "channel must be 'stable' or 'beta'")
+    if bundle.get("signing_provider") not in ("azure-trusted-signing", "digicert-keylocker"):
+        _add_error(
+            errors,
+            "EVIDENCE_SIGNING_PROVIDER_INVALID",
+            "signing_provider",
+            "signing_provider must be 'azure-trusted-signing' or 'digicert-keylocker'",
+        )
+    if bundle.get("authenticode_verified") is not True:
+        _add_error(
+            errors,
+            "EVIDENCE_AUTHENTICODE_UNVERIFIED",
+            "authenticode_verified",
+            "authenticode_verified must be true",
+        )
+    if bundle.get("cosign_attestation_verified") is not True:
+        _add_error(
+            errors,
+            "EVIDENCE_COSIGN_ATTESTATION_UNVERIFIED",
+            "cosign_attestation_verified",
+            "cosign_attestation_verified must be true",
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic must be false for signed Windows release evidence",
+        )
+    if not isinstance(bundle.get("sha256sums_sha256"), str) or not HEX64_RE.match(bundle["sha256sums_sha256"]):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            "sha256sums_sha256",
+            "sha256sums_sha256 must be 64-char lowercase hex",
+        )
+    msi_sha = bundle.get("msi_sha256")
+    if msi_sha is not None and (not isinstance(msi_sha, str) or not HEX64_RE.match(msi_sha)):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            "msi_sha256",
+            "msi_sha256 must be 64-char lowercase hex when provided",
+        )
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(errors, "EVIDENCE_COMMIT_SHA_INVALID", "commit_sha", "commit_sha must be 40-char lowercase hex")
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string")
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(errors, "EVIDENCE_TIMESTAMP_INVALID", "executed_at_utc", "Invalid UTC ISO-8601 timestamp")
+
+
+def _validate_podman_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+    if bundle.get("gate") != "podman_runtime_qualification":
+        _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='podman_runtime_qualification'")
+    if bundle.get("contract_ref") != PODMAN_CONTRACT_REF:
+        _add_error(
+            errors,
+            "EVIDENCE_CONTRACT_REF_INVALID",
+            "contract_ref",
+            f"contract_ref must be {PODMAN_CONTRACT_REF!r}",
+        )
+    if bundle.get("vectors_catalog_ref") != PODMAN_VECTORS_CATALOG_REF:
+        _add_error(
+            errors,
+            "EVIDENCE_CATALOG_REF_INVALID",
+            "vectors_catalog_ref",
+            f"vectors_catalog_ref must be {PODMAN_VECTORS_CATALOG_REF!r}",
+        )
+    if bundle.get("engine") != "podman":
+        _add_error(errors, "EVIDENCE_PODMAN_ENGINE_INVALID", "engine", "engine must be 'podman'")
+    if bundle.get("rootless") is not True:
+        _add_error(errors, "EVIDENCE_PODMAN_ROOTLESS_REQUIRED", "rootless", "rootless must be true")
+    if bundle.get("runtime_verified") is not True:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_RUNTIME_UNVERIFIED",
+            "runtime_verified",
+            "runtime_verified must be true",
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic must be false for Podman runtime qualification evidence",
+        )
+    if bundle.get("vectors_total") != PODMAN_REQUIRED_VECTORS or bundle.get("vectors_passed") != PODMAN_REQUIRED_VECTORS:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_VECTORS_INCOMPLETE",
+            "vectors_passed",
+            f"Podman runtime qualification requires vectors_total={PODMAN_REQUIRED_VECTORS} and vectors_passed={PODMAN_REQUIRED_VECTORS}",
+        )
+    seccomp_sha = bundle.get("seccomp_profile_sha256")
+    if not isinstance(seccomp_sha, str) or not HEX64_RE.match(seccomp_sha):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            "seccomp_profile_sha256",
+            "seccomp_profile_sha256 must be 64-char lowercase hex",
+        )
+    elif seccomp_sha != PODMAN_PINNED_SECCOMP_SHA256:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_SECCOMP_MISMATCH",
+            "seccomp_profile_sha256",
+            f"seccomp_profile_sha256 mismatch: expected {PODMAN_PINNED_SECCOMP_SHA256}, got {seccomp_sha}",
+        )
+    if bundle.get("clean_teardown_verified") is not True:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_TEARDOWN_UNVERIFIED",
+            "clean_teardown_verified",
+            "clean_teardown_verified must be true",
+        )
+    host_os_arch = bundle.get("host_os_arch")
+    if not isinstance(host_os_arch, str) or len(host_os_arch.strip()) < 3:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "host_os_arch", "host_os_arch is required")
+    else:
+        tok = _contains_forbidden_token(host_os_arch)
+        if tok is not None:
+            _add_error(
+                errors,
+                "EVIDENCE_INDEPENDENCE_VIOLATION",
+                "host_os_arch",
+                f"Forbidden token {tok!r} in host_os_arch",
+            )
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(errors, "EVIDENCE_COMMIT_SHA_INVALID", "commit_sha", "commit_sha must be 40-char lowercase hex")
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(errors, "EVIDENCE_TIMESTAMP_INVALID", "executed_at_utc", "Invalid UTC ISO-8601 timestamp")
+    if not isinstance(bundle.get("report_sha256"), str) or not HEX64_RE.match(bundle["report_sha256"]):
+        _add_error(errors, "EVIDENCE_SHA256_INVALID", "report_sha256", "report_sha256 must be 64-char lowercase hex")
+
+
 def verify_evidence_bundle(
     bundle: dict[str, Any],
     *,
@@ -689,6 +869,10 @@ def verify_evidence_bundle(
         _validate_salesforce_bundle(bundle, errors)
     elif schema == SCHEMA_ONPREM:
         _validate_onprem_rehearsals_bundle(bundle, errors)
+    elif schema == SCHEMA_WINDOWS:
+        _validate_windows_bundle(bundle, errors)
+    elif schema == SCHEMA_PODMAN:
+        _validate_podman_bundle(bundle, errors)
 
     error_codes = list(dict.fromkeys(err["code"] for err in errors))
     return {
@@ -753,8 +937,13 @@ def evaluate_release_train(
     *,
     release_tag: str = "untagged",
     ledger_dir: Path | None = None,
+    tier: str = TIER_COMMERCIAL_GA,
 ) -> dict[str, Any]:
-    """Evaluate all required release-train gates offline; fail closed on any missing/invalid gate."""
+    """Evaluate required release-train gates offline for a release tier; fail closed on missing/invalid gates."""
+    if tier not in TIER_REQUIRED_GATES:
+        raise ValueError(f"Unsupported release tier: {tier!r} (expected one of {sorted(TIER_REQUIRED_GATES)})")
+
+    required_gates = TIER_REQUIRED_GATES[tier]
     resolved_ledger = ledger_dir if ledger_dir is not None else (root / DEFAULT_LEDGER_REL)
     scan = scan_evidence_ledger(resolved_ledger, root=root)
     valid_by_gate = scan["valid_by_gate"]
@@ -764,7 +953,7 @@ def evaluate_release_train(
     missing_gates: list[str] = []
     error_codes: list[str] = []
 
-    for gate in REQUIRED_RELEASE_GATES:
+    for gate in required_gates:
         valid = valid_by_gate[gate]
         verified = len(valid) > 0
         if not verified:
@@ -785,6 +974,8 @@ def evaluate_release_train(
     return {
         "schema": EVALUATION_SCHEMA,
         "authority": False,
+        "tier": tier,
+        "required_gates": list(required_gates),
         "release_tag": release_tag,
         "ledger_dir": str(resolved_ledger),
         "eligible_for_release": eligible,
@@ -804,7 +995,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--evaluate-release-train",
         action="store_true",
-        help="Evaluate all required release-train evidence bundles (M1, M4, Salesforce, On-Prem 6 rehearsals).",
+        help="Evaluate required release-train evidence bundles for the selected --tier.",
+    )
+    parser.add_argument(
+        "--tier",
+        choices=[TIER_TECHNICAL_PREVIEW, TIER_COMMERCIAL_GA],
+        default=TIER_COMMERCIAL_GA,
+        help="Release tier to evaluate (default: commercial_ga).",
     )
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root path.")
     parser.add_argument("--ledger-dir", type=Path, help="Override evidence ledger directory.")
@@ -821,6 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
             args.root.resolve(),
             release_tag=args.tag,
             ledger_dir=args.ledger_dir.resolve() if args.ledger_dir else None,
+            tier=args.tier,
         )
         ok = bool(result["eligible_for_release"])
     else:

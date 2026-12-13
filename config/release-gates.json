@@ -14,7 +14,8 @@
       "required_gates": [
         "ci_gates_green",
         "signed_and_attested_builds",
-        "M1"
+        "M1",
+        "windows_signed_release"
       ],
       "code_readiness": {
         "status": "READY",
@@ -33,7 +34,8 @@
       "external_evidence": {
         "status": "OPEN",
         "blocking_gates": [
-          "M1"
+          "M1",
+          "windows_signed_release"
         ]
       },
       "eligible": false,
@@ -41,13 +43,15 @@
     },
     "commercial_ga": {
       "name": "Commercial GA (Production)",
-      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, and all 6 on-prem operational sign-offs.",
+      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, all 6 on-prem operational sign-offs, Windows signed release attestation, and 22-vector Podman runtime qualification.",
       "claims_production_readiness": true,
       "required_gates": [
         "technical_preview",
         "M4",
         "salesforce_crm_bridge",
-        "onprem_production_signoffs"
+        "onprem_production_signoffs",
+        "windows_signed_release",
+        "podman_runtime_qualification"
       ],
       "onprem_signoffs": {
         "source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md#6-pre-onboarding-operational-sign-off-ledger",
@@ -61,7 +65,9 @@
           "technical_preview",
           "M4",
           "salesforce_crm_bridge",
-          "onprem_production_signoffs"
+          "onprem_production_signoffs",
+          "windows_signed_release",
+          "podman_runtime_qualification"
         ]
       },
       "eligible": false,
@@ -188,6 +194,8 @@
             "operator": null
           }
         ],
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/onprem-rehearsals.v1.schema.json",
         "evidence_source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
       },
       "overall_status": "OPEN"
@@ -206,7 +214,29 @@
       "external_evidence": {
         "status": "OPEN",
         "verified_release_attestations": [],
-        "verified_release_attestation_count": 0
+        "verified_release_attestation_count": 0,
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/windows-signed-release.v1.schema.json"
+      },
+      "overall_status": "OPEN"
+    },
+    "podman_runtime_qualification": {
+      "name": "Podman Runtime Qualification — 22-Vector Containment Suite",
+      "code_readiness": {
+        "status": "READY",
+        "contract_ref": "config/runtime-executor-contract.json",
+        "vectors_catalog_ref": "config/runtime-containment-vectors.json",
+        "verifier_script": "scripts/containment_verifier.py",
+        "runner_script": "scripts/runtime_containment.py",
+        "required_vectors_count": 22,
+        "catalog_vectors_count": 22
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "runtime_verified": false,
+        "signed_evidence_bundles": [],
+        "verified_bundle_count": 0,
+        "evidence_schema": "schemas/release-evidence/podman-runtime-qualification.v1.schema.json"
       },
       "overall_status": "OPEN"
     }
