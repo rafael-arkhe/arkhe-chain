@@ -24,11 +24,13 @@ pub enum AuditEventType {
     PromotionDecision,
     ConstitutionalVerification,
     EvidenceVerification,
+    WeightGateDecision,
     Rollback,
     ProposalSubmitted,
     BftVoteCast,
     HumanQuorumSignature,
     HumanQuorumCertified,
+    PermitConsumed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

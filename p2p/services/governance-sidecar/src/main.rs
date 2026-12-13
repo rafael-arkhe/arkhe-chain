@@ -12,6 +12,7 @@ use std::path::PathBuf;
 struct SidecarFileConfig {
     socket_path: Option<PathBuf>,
     ledger_path: Option<PathBuf>,
+    replay_journal_path: Option<PathBuf>,
     sidecar_signing_key_hex: Option<String>,
     validators: HashMap<String, String>,
     #[serde(default)]
@@ -53,7 +54,10 @@ fn parse_key_map(map: &HashMap<String, String>) -> Result<HashMap<String, Verify
     Ok(out)
 }
 
-fn build_default_config(ledger_path: Option<PathBuf>) -> GovernanceConfig {
+fn build_default_config(
+    ledger_path: Option<PathBuf>,
+    replay_journal_path: Option<PathBuf>,
+) -> GovernanceConfig {
     let mut rng = OsRng;
     let sidecar_signing_key = SigningKey::generate(&mut rng);
     let default_validator = SigningKey::generate(&mut rng);
@@ -73,6 +77,7 @@ fn build_default_config(ledger_path: Option<PathBuf>) -> GovernanceConfig {
         human_quorum_threshold: 1,
         lease_ttl_secs: 60,
         ledger_path,
+        replay_journal_path,
         trusted_telemetry_pubkeys: vec![default_validator_pk.to_bytes()],
         policy_manifest: None,
     }
@@ -88,6 +93,7 @@ async fn main() {
     let mut config_path: Option<PathBuf> = None;
     let mut socket_override: Option<PathBuf> = None;
     let mut ledger_override: Option<PathBuf> = None;
+    let mut replay_journal_override: Option<PathBuf> = None;
     let mut check_health = false;
 
     while let Some(arg) = args.next() {
@@ -100,6 +106,9 @@ async fn main() {
             }
             "--ledger" => {
                 ledger_override = args.next().map(PathBuf::from);
+            }
+            "--replay-journal" => {
+                replay_journal_override = args.next().map(PathBuf::from);
             }
             "--check-health" => {
                 check_health = true;
@@ -277,6 +286,7 @@ async fn main() {
             .or(file_cfg.socket_path)
             .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
         let ledger = ledger_override.or(file_cfg.ledger_path);
+        let replay_journal = replay_journal_override.or(file_cfg.replay_journal_path);
         (
             socket,
             GovernanceConfig {
@@ -287,6 +297,7 @@ async fn main() {
                 human_quorum_threshold: file_cfg.human_quorum_threshold,
                 lease_ttl_secs: file_cfg.lease_ttl_secs,
                 ledger_path: ledger,
+                replay_journal_path: replay_journal,
                 trusted_telemetry_pubkeys,
                 policy_manifest: file_cfg.policy_manifest,
             },
@@ -294,7 +305,7 @@ async fn main() {
     } else {
         let socket =
             socket_override.unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
-        let cfg = build_default_config(ledger_override);
+        let cfg = build_default_config(ledger_override, replay_journal_override);
         (socket, cfg)
     };
 

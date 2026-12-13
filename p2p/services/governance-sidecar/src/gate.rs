@@ -60,7 +60,7 @@ pub struct TeleologicalVerdict {
     pub outcomes: BTreeMap<String, VerificationOutcome>,
 }
 
-/// Outcome emitted by the Rust L4 `MetacognitiveGate` enforcement boundary.
+/// Outcome emitted by the Rust L4 `L4GovernanceGate` enforcement boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateDecision {
     pub allowed: bool,
@@ -151,9 +151,13 @@ pub fn evaluate_teleological_constraints(
     }
 }
 
-/// Isolated L4 MetacognitiveGate executing inside the governance sidecar.
+/// Isolated L4 governance gate executing inside the governance sidecar.
+///
+/// Enforces discrete `MetacognitiveProfile` interrupts, teleological constraints,
+/// and mandatory `RsiEvidenceBundle` verification (distinct from weight-proposal gating in
+/// `arkhe-metacognition::MetacognitiveGate`).
 #[derive(Clone, Debug)]
-pub struct MetacognitiveGate {
+pub struct L4GovernanceGate {
     authority: InterruptAuthority,
     convergence_bounds: ConvergenceBounds,
     max_grad_norm_fp: u64,
@@ -161,13 +165,19 @@ pub struct MetacognitiveGate {
     trusted_telemetry_pubkeys: Vec<[u8; 32]>,
 }
 
-impl Default for MetacognitiveGate {
+/// Deprecated alias retained during migration from `MetacognitiveGate` to `L4GovernanceGate`.
+#[deprecated(
+    note = "Renamed to L4GovernanceGate to separate L4 governance from arkhe-metacognition::MetacognitiveGate"
+)]
+pub type MetacognitiveGate = L4GovernanceGate;
+
+impl Default for L4GovernanceGate {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl MetacognitiveGate {
+impl L4GovernanceGate {
     pub fn new() -> Self {
         Self {
             authority: InterruptAuthority::new(),
@@ -344,8 +354,9 @@ impl MetacognitiveGate {
             return GateDecision {
                 allowed: false,
                 action: GateAction::Rollback,
-                reason: "RsiEvidenceBundle obrigatório ausente; promoção rejeitada em modo fail-closed."
-                    .to_string(),
+                reason:
+                    "RsiEvidenceBundle obrigatório ausente; promoção rejeitada em modo fail-closed."
+                        .to_string(),
                 interrupt_signal: Some(signal),
                 verdict: Some(verdict),
                 evidence_accumulator_hash: None,
@@ -402,8 +413,8 @@ mod tests {
         serde_json::from_str(REAL_RSI_FIXTURE).expect("parse valid RSI fixture")
     }
 
-    fn configured_gate() -> MetacognitiveGate {
-        MetacognitiveGate::with_telemetry_policy(
+    fn configured_gate() -> L4GovernanceGate {
+        L4GovernanceGate::with_telemetry_policy(
             ConvergenceBounds::default(),
             vec![TRUSTED_PUBKEY_BYTES],
         )
@@ -441,7 +452,7 @@ mod tests {
 
     #[test]
     fn test_gate_halts_on_empty_trusted_telemetry_pubkeys() {
-        let gate = MetacognitiveGate::new();
+        let gate = L4GovernanceGate::new();
         let profile = MetacognitiveProfile {
             metacognitive_accuracy: VerificationOutcome::Pass,
             error_recovery: VerificationOutcome::Pass,
