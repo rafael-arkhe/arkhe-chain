@@ -108,7 +108,13 @@ class ReleaseGatesTests(unittest.TestCase):
 
         # All external gates remain OPEN while code readiness is READY
         gates = manifest["gates"]
-        for gate_id in ("M1", "M4", "salesforce_crm_bridge"):
+        for gate_id in (
+            "M1",
+            "M4",
+            "salesforce_crm_bridge",
+            "onprem_operational_signoffs",
+            "windows_signed_release",
+        ):
             self.assertEqual(gates[gate_id]["code_readiness"]["status"], "READY", msg=gate_id)
             self.assertEqual(gates[gate_id]["external_evidence"]["status"], "OPEN", msg=gate_id)
             self.assertEqual(gates[gate_id]["overall_status"], "OPEN", msg=gate_id)
@@ -273,6 +279,93 @@ class ReleaseGatesTests(unittest.TestCase):
             self.assertEqual(manifest["gates"]["M4"]["overall_status"], "CLOSED")
             self.assertEqual(manifest["gates"]["salesforce_crm_bridge"]["external_evidence"]["status"], "CLOSED")
             self.assertEqual(manifest["gates"]["salesforce_crm_bridge"]["overall_status"], "CLOSED")
+
+    def test_onprem_signoffs_reject_synthetic_and_close_when_all_six_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            profile_path = repo / rg.ONPREM_PROFILE_REL
+            base_text = profile_path.read_text(encoding="utf-8")
+
+            # Synthetic/author entry must never close a sign-off
+            synthetic_text = base_text.replace(
+                "| Pending CI run on target commit | | |",
+                "| PASS | 2026-12-13T01:00:00Z | rafael-arkhe |",
+                1,
+            )
+            profile_path.write_text(synthetic_text, encoding="utf-8")
+            manifest = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest["gates"]["onprem_operational_signoffs"]["external_evidence"]["completed_signoffs_count"], 0)
+            self.assertEqual(manifest["gates"]["onprem_operational_signoffs"]["overall_status"], "OPEN")
+
+            # Completing all 6 sign-offs with valid UTC timestamps and real operators closes the gate
+            completed_text = base_text
+            for placeholder in (
+                "Pending CI run on target commit",
+                "Pending target host rehearsal",
+                "Pending partner billing close",
+            ):
+                completed_text = completed_text.replace(
+                    f"| {placeholder} | | |",
+                    "| PASS | 2026-12-13T02:00:00Z | Ops Engineer (Acme Corp) |",
+                )
+            profile_path.write_text(completed_text, encoding="utf-8")
+            manifest2 = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest2["gates"]["onprem_operational_signoffs"]["external_evidence"]["completed_signoffs_count"], 6)
+            self.assertEqual(manifest2["gates"]["onprem_operational_signoffs"]["external_evidence"]["status"], "CLOSED")
+            self.assertEqual(manifest2["gates"]["onprem_operational_signoffs"]["overall_status"], "CLOSED")
+
+    def test_windows_signed_release_rejects_synthetic_and_closes_with_valid_attestation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            ev_path = repo / rg.WINDOWS_ATTESTATION_EVIDENCE_REL
+            ev_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # Synthetic attestation must stay OPEN
+            ev_path.write_text(
+                json.dumps(
+                    {
+                        "release_tag": "intra-v0.2.0",
+                        "authenticode_verified": True,
+                        "cosign_attestation_verified": True,
+                        "synthetic": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest["gates"]["windows_signed_release"]["overall_status"], "OPEN")
+
+            # Valid attestation closes the gate
+            ev_path.write_text(
+                json.dumps(
+                    {
+                        "release_tag": "intra-v0.2.0",
+                        "authenticode_verified": True,
+                        "cosign_attestation_verified": True,
+                        "signer": "azure-trusted-signing",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest2 = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest2["gates"]["windows_signed_release"]["code_readiness"]["all_actions_pinned"], True)
+            self.assertEqual(manifest2["gates"]["windows_signed_release"]["external_evidence"]["status"], "CLOSED")
+            self.assertEqual(manifest2["gates"]["windows_signed_release"]["overall_status"], "CLOSED")
+
+    def test_status_md_summary_block_drift_detected_and_synced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            status_path = repo / rg.STATUS_MD_REL
+            text = status_path.read_text(encoding="utf-8")
+            drifted = text.replace("`0/6` aprovações operacionais", "`6/6` aprovações operacionais")
+            status_path.write_text(drifted, encoding="utf-8")
+            _, errors = rg.run_all_checks(repo)
+            self.assertTrue(any("release gate summary block" in e for e in errors), msg=errors)
+
+            manifest = rg.build_release_gate_manifest(repo)
+            rg.sync_status_md(repo, manifest)
+            _, errors_after = rg.run_all_checks(repo)
+            self.assertEqual(errors_after, [], msg=errors_after)
 
 
 if __name__ == "__main__":

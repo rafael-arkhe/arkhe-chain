@@ -92,6 +92,7 @@ jobs:
     environment: validation-qa
     outputs:
       sandbox_executed: ${{ steps.creds.outputs.configured }}
+      live_org_status: ${{ steps.creds.outputs.live_org_status }}
     concurrency:
       group: salesforce-qa-org
       cancel-in-progress: false
@@ -160,15 +161,17 @@ jobs:
               print(f"::notice::{msg}")
               if step_summary:
                   with open(step_summary, "a", encoding="utf-8") as fh:
-                      fh.write("### Salesforce Live Sandbox Gate: SKIPPED (Unprovisioned Secrets)\n\n")
-                      fh.write(f"- Missing `validation-qa` configuration: `{', '.join(missing)}`\n")
-                      fh.write("- Live org compilation and Apex coverage remain **OPEN**.\n")
+                      fh.write("### Salesforce Live Sandbox Gate: UNVERIFIED (Unprovisioned `validation-qa` Secrets)\n\n")
+                      fh.write(f"- Missing `validation-qa` configuration: `{missing_str}`\n")
+                      fh.write("- Live org compilation and Apex coverage are **UNVERIFIED / OPEN** (offline checks only).\n")
+                      fh.write("- Release tags, scheduled audits, and manual runs fail closed until secrets are provisioned.\n")
                       fh.write("- Required reviewer protections on `integration-qa` and `production` remain untouched.\n")
               sys.exit(0)
 
           if github_output:
               with open(github_output, "a", encoding="utf-8") as fh:
                   fh.write("configured=true\n")
+                  fh.write("live_org_status=CONFIGURED\n")
           PY
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: steps.creds.outputs.configured == 'true'
