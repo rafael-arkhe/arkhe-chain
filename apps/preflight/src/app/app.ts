@@ -13,6 +13,7 @@ import {
 } from './models/arkhe.types';
 import {C2PAVerifiedStatus} from './services/preflight-verifier-core';
 import {
+  C2paVerifiedStatus,
   ClopperPearsonResult,
   LocalJumbfNotice,
   MmrEdgeVisual,
@@ -37,7 +38,9 @@ import {CalibrationTabComponent} from './components/calibration-tab.component';
 import {SelftestTabComponent} from './components/selftest-tab.component';
 import {EditorTabComponent} from './components/editor-tab.component';
 
-export type {C2paInspectState, MmrEdgeVisual, MmrNodeVisual};
+export type C2paInspectState = 'demo' | 'inspecting' | 'verified' | 'unavailable' | 'failed';
+
+export type {C2paVerifiedStatus, MmrEdgeVisual, MmrNodeVisual};
 
 export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
 
@@ -70,7 +73,7 @@ interface C2paInspectUnavailableResponse {
 }
 
 const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
-const AUDIO_EXT_REGEX = /\.(wav|flac|mp3|ogg|m4a|aac|opus|aif|aiff)$/i;
+export const MAX_LOCAL_AUDIO_BYTES = MAX_AUDIO_UPLOAD_BYTES;
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
@@ -152,7 +155,22 @@ export class App {
   readonly audioBJumbfScan = signal<JumbfScanResult | null>(null);
   readonly audioAIsLocalUpload = signal<boolean>(false);
   readonly audioBIsLocalUpload = signal<boolean>(false);
+  readonly audioASource = signal<'demo' | 'local'>('demo');
+  readonly audioBSource = signal<'demo' | 'local'>('demo');
   readonly intakeAudioTarget = signal<'A' | 'B'>('A');
+  readonly intakeMessages = signal<{id: string; level: 'info' | 'warning' | 'error'; title: string; detail: string}[]>([]);
+  readonly c2paBackendAvailable = signal<boolean>(true);
+  readonly c2paInstalledVersion = signal<string | null>('1.0.0');
+  readonly c2paBackendMessage = signal<string | null>(null);
+  readonly c2paBackendRemediation = signal<string | null>(null);
+  readonly c2paVerifierName = signal<string>('encypher-c2pa');
+  readonly c2paAInspectState = signal<C2paInspectState>('demo');
+  readonly c2paBInspectState = signal<C2paInspectState>('demo');
+  readonly activeInspectorTarget = signal<'A' | 'B'>('A');
+  readonly dropzoneError = signal<string | null>(null);
+  private userUploadedA = false;
+  private userUploadedB = false;
+  private intakeMessageSeq = 0;
 
   private audioAId: string | null = null;
   private audioBId: string | null = null;
@@ -944,6 +962,7 @@ export class App {
       this.c2paBVerified.set(pendingStructuralStatus);
       this.audioBRegistration = this.registerAudioBuffer('B', bytes, true);
     }
+    void this.executeVerification();
   }
 
   private async inspectAudioC2pa(
@@ -1440,11 +1459,33 @@ export class App {
     };
   }
 
+  dismissDropzoneError() {
+    this.dropzoneError.set(null);
+  }
+
+  selectInspectorTarget(target: 'A' | 'B') {
+    this.activeInspectorTarget.set(target);
+  }
+
+  async handleLandingFiles(files: File[]) {
+    this.dropzoneError.set(null);
+    await this.handleIntakeFiles(files);
+  }
+
+  private createIntakeMessage(
+    level: 'info' | 'warning' | 'error',
+    title: string,
+    detail: string
+  ) {
+    return {id: `intake-${++this.intakeMessageSeq}`, level, title, detail};
+  }
+
   private registerAudioBuffer(
     target: 'A' | 'B',
     bytes: Uint8Array | null,
     isLocalUpload = false
   ): Promise<void> | null {
+    const source: 'demo' | 'local' = isLocalUpload ? 'local' : 'demo';
     const existingId = target === 'A' ? this.audioAId : this.audioBId;
     const existingBytes = target === 'A' ? this.audioARegisteredBytes : this.audioBRegisteredBytes;
     if (bytes && existingId && existingBytes === bytes && source === 'demo') {
@@ -1490,6 +1531,7 @@ export class App {
         this.audioAJumbfScan.set(result.jumbfScan);
         if (isLocalUpload) {
           this.c2paAVerified.set(this.buildStructuralC2paStatus('A', result.jumbfScan, result.sha256));
+          this.c2paAManifestDetail.set(result.c2paManifestDetail);
         }
       } else {
         this.audioBId = result.audioId;
@@ -1498,42 +1540,7 @@ export class App {
         this.audioBJumbfScan.set(result.jumbfScan);
         if (isLocalUpload) {
           this.c2paBVerified.set(this.buildStructuralC2paStatus('B', result.jumbfScan, result.sha256));
-        }
-      }
-
-      if (source === 'local') {
-        const normalizedStatus = {
-          integrity: result.c2paStatus.integrity,
-          signature: result.c2paStatus.signature,
-          hard_binding: result.c2paStatus.hard_binding,
-          trust: result.c2paStatus.trust ?? 'missing',
-        };
-        if (target === 'A') {
-          this.c2paAVerified.set(normalizedStatus);
-          this.c2paAManifestDetail.set(result.c2paManifestDetail);
-        } else {
-          this.c2paBVerified.set(normalizedStatus);
           this.c2paBManifestDetail.set(result.c2paManifestDetail);
-        }
-        const labelName = fileName || (target === 'A' ? this.audioAName() : this.audioBName());
-        if (result.c2paError) {
-          this.intakeMessages.update(list => [
-            ...list,
-            this.createIntakeMessage(
-              'error',
-              `Erro no Manifesto C2PA de Alvo ${target} (${labelName})`,
-              result.c2paError!
-            ),
-          ]);
-        } else if (!result.hasC2paManifest) {
-          this.intakeMessages.update(list => [
-            ...list,
-            this.createIntakeMessage(
-              'warning',
-              `Manifesto C2PA ausente em Alvo ${target} (${labelName})`,
-              `Nenhum superbox JUMBF C2PA 2.4 foi encontrado neste áudio. Os cheques I10v${target} e I10c refletem status ausente.`
-            ),
-          ]);
         }
       }
     })().finally(() => {

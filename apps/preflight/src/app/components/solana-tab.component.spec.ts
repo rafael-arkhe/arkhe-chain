@@ -1,3 +1,4 @@
+import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
@@ -7,11 +8,16 @@ import {SolanaTabComponent} from './solana-tab.component';
 
 describe('SolanaTabComponent', () => {
   const scenario = buildSampleScenarios()[0];
+  let announceSpy: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
+    announceSpy = vi.fn().mockResolvedValue(undefined);
     await TestBed.configureTestingModule({
       imports: [SolanaTabComponent],
-      providers: [providePreflightIcons()],
+      providers: [
+        providePreflightIcons(),
+        {provide: LiveAnnouncer, useValue: {announce: announceSpy}},
+      ],
     }).compileComponents();
   });
 
@@ -21,13 +27,13 @@ describe('SolanaTabComponent', () => {
     fixture.componentRef.setInput('availableClusters', Object.values(SOLANA_CLUSTERS));
     fixture.componentRef.setInput('solanaCluster', 'devnet');
     fixture.componentRef.setInput('solanaWallet', {
-      connected: false,
+      connected: true,
       connecting: false,
-      publicKey: null,
-      balanceLamports: 0,
-      balanceSol: 0,
+      publicKey: '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin',
+      balanceLamports: 1_000_000_000,
+      balanceSol: 1,
       providerType: 'ephemeral',
-      walletName: 'Nenhuma Carteira',
+      walletName: 'Carteira Efêmera',
       cluster: 'devnet',
       lastUpdated: null,
       error: null,
@@ -53,28 +59,67 @@ describe('SolanaTabComponent', () => {
     const anchorSpy = vi.fn();
     const sigSpy = vi.fn();
     const inspectSpy = vi.fn();
+    const copySpy = vi.fn();
     fixture.componentInstance.switchCluster.subscribe(clusterSpy);
     fixture.componentInstance.anchorToSolana.subscribe(anchorSpy);
     fixture.componentInstance.inspectSearchSignatureChange.subscribe(sigSpy);
     fixture.componentInstance.inspectTransaction.subscribe(inspectSpy);
+    fixture.componentInstance.copyPublicKey.subscribe(copySpy);
 
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('42 ms');
 
     const sigInput = el.querySelector('#solana-tx-signature-input') as HTMLInputElement;
     expect(sigInput).toBeTruthy();
+    expect(sigInput.classList.contains('preflight-input-border')).toBe(true);
     sigInput.value = '5abc123';
     sigInput.dispatchEvent(new Event('input'));
     expect(sigSpy).toHaveBeenCalledWith('5abc123');
 
     const buttons = Array.from(el.querySelectorAll('button'));
-    buttons.find(b => b.textContent?.includes('Testnet'))!.click();
+    const devnetBtn = buttons.find(b => b.textContent?.includes('Devnet'));
+    const testnetBtn = buttons.find(b => b.textContent?.includes('Testnet'));
+    expect(devnetBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(testnetBtn?.getAttribute('aria-pressed')).toBe('false');
+    testnetBtn!.click();
     expect(clusterSpy).toHaveBeenCalledWith('testnet');
 
-    buttons.find(b => b.textContent?.includes('Ancorar Ledger na Solana Agora'))!.click();
+    const copyBtn = el.querySelector(
+      'button[aria-label="Copiar chave pública da carteira Solana"]'
+    ) as HTMLButtonElement;
+    expect(copyBtn).toBeTruthy();
+    expect(copyBtn.querySelector('mat-icon')?.getAttribute('aria-hidden')).toBe('true');
+    copyBtn.click();
+    expect(copySpy).toHaveBeenCalledWith('9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin');
+
+    const anchorBtn = buttons.find(b => b.textContent?.includes('Ancorar Ledger na Solana Agora'));
+    expect(anchorBtn?.classList.contains('bg-emerald-500')).toBe(true);
+    expect(anchorBtn?.classList.contains('text-slate-950')).toBe(true);
+    anchorBtn!.click();
     expect(anchorSpy).toHaveBeenCalledTimes(1);
 
-    buttons.find(b => b.textContent?.includes('Inspecionar On-Chain'))!.click();
+    const inspectBtn = buttons.find(b => b.textContent?.includes('Inspecionar On-Chain'));
+    expect(inspectBtn?.classList.contains('bg-cyan-500')).toBe(true);
+    expect(inspectBtn?.classList.contains('text-slate-950')).toBe(true);
+    inspectBtn!.click();
     expect(inspectSpy).toHaveBeenCalledTimes(1);
+
+    // Trigger anchor progress and verify polite LiveAnnouncer announcement
+    fixture.componentRef.setInput('anchorProgress', {
+      active: false,
+      step: 'completed',
+      stepMessage: 'Ancoragem finalizada com sucesso.',
+      txSignature: '5abc123',
+      commitmentBase58: null,
+      memoPayload: null,
+      slot: 123,
+      blockTime: 1700000000,
+      error: null,
+    });
+    fixture.detectChanges();
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Ancoragem finalizada com sucesso.'),
+      'polite'
+    );
   });
 });

@@ -7,9 +7,11 @@ description = "Shared OpenTelemetry OTLP trace and metric export, structured JSO
 
 [features]
 default = []
-axum = ["dep:axum"]
+axum = ["http"]
+http = ["dep:axum"]
 
 [dependencies]
+axum = { version = "0.8", optional = true }
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
@@ -17,9 +19,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "signal", "time"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
-
-axum = { version = "0.8", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

@@ -59,7 +59,7 @@ let nextModalTitleId = 0;
               (click)="closeModal.emit()"
               [attr.aria-label]="closeLabel()"
               [title]="closeLabel()"
-              class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+              class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
             >
               <mat-icon class="text-lg" aria-hidden="true" svgIcon="close"></mat-icon>
             </button>

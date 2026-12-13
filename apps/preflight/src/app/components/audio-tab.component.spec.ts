@@ -51,5 +51,22 @@ describe('AudioTabComponent', () => {
     );
     tamperButtons[0].click();
     expect(tamperSpy).toHaveBeenCalledWith('A');
+
+    const restoreSpy = vi.fn();
+    fixture.componentInstance.restoreAudio.subscribe(restoreSpy);
+    const restoreDeckA = el.querySelector(
+      'button[aria-label="Restaurar áudio padrão do Deck A"]'
+    ) as HTMLButtonElement;
+    const restoreDeckB = el.querySelector(
+      'button[aria-label="Restaurar áudio padrão do Deck B"]'
+    ) as HTMLButtonElement;
+    expect(restoreDeckA).toBeTruthy();
+    expect(restoreDeckB).toBeTruthy();
+    expect(restoreDeckA.querySelector('mat-icon')?.getAttribute('aria-hidden')).toBe('true');
+    expect(restoreDeckB.querySelector('mat-icon')?.getAttribute('aria-hidden')).toBe('true');
+    restoreDeckA.click();
+    restoreDeckB.click();
+    expect(restoreSpy).toHaveBeenNthCalledWith(1, 'A');
+    expect(restoreSpy).toHaveBeenNthCalledWith(2, 'B');
   });
 });

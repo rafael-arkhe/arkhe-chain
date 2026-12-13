@@ -1,6 +1,7 @@
-import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, effect, inject, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {PreflightCheck, PreflightVerificationReport} from '../models/arkhe.types';
+import {PreflightStatusAnnouncerService} from '../services/preflight-status-announcer.service';
 import {AccessibleDialogComponent} from './accessible-dialog.component';
 
 @Component({
@@ -15,8 +16,10 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
           <span class="text-slate-400 text-[11px] mr-1">Filtrar:</span>
           <button
             type="button"
+            [attr.aria-pressed]="matrixFilter() === 'all' ? 'true' : 'false'"
             (click)="matrixFilterChange.emit('all')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
+            [class.preflight-action-cyan]="matrixFilter() === 'all'"
             [class.bg-cyan-500]="matrixFilter() === 'all'"
             [class.text-slate-950]="matrixFilter() === 'all'"
             [class.bg-slate-800]="matrixFilter() !== 'all'"
@@ -25,6 +28,7 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
           </button>
           <button
             type="button"
+            [attr.aria-pressed]="matrixFilter() === 'fail' ? 'true' : 'false'"
             (click)="matrixFilterChange.emit('fail')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
             [class.bg-rose-600]="matrixFilter() === 'fail'"
@@ -35,20 +39,24 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
           </button>
           <button
             type="button"
+            [attr.aria-pressed]="matrixFilter() === 'pass' ? 'true' : 'false'"
             (click)="matrixFilterChange.emit('pass')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
-            [class.bg-emerald-600]="matrixFilter() === 'pass'"
-            [class.text-white]="matrixFilter() === 'pass'"
+            [class.preflight-action-emerald]="matrixFilter() === 'pass'"
+            [class.bg-emerald-500]="matrixFilter() === 'pass'"
+            [class.text-slate-950]="matrixFilter() === 'pass'"
             [class.bg-slate-800]="matrixFilter() !== 'pass'"
             [class.text-emerald-300]="matrixFilter() !== 'pass'">
             Aprovados ({{ passCount() }})
           </button>
           <button
             type="button"
+            [attr.aria-pressed]="matrixFilter() === 'warn' ? 'true' : 'false'"
             (click)="matrixFilterChange.emit('warn')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
-            [class.bg-amber-600]="matrixFilter() === 'warn'"
-            [class.text-white]="matrixFilter() === 'warn'"
+            [class.preflight-action-amber]="matrixFilter() === 'warn'"
+            [class.bg-amber-500]="matrixFilter() === 'warn'"
+            [class.text-slate-950]="matrixFilter() === 'warn'"
             [class.bg-slate-800]="matrixFilter() !== 'warn'"
             [class.text-amber-300]="matrixFilter() !== 'warn'">
             Avisos ({{ warnCount() }})
@@ -65,8 +73,12 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
             placeholder="Buscar verificação..."
             [value]="matrixSearchQuery()"
             (input)="onSearchInput($event)"
-            class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-400 focus:border-cyan-500">
+            class="w-full bg-slate-950 border preflight-input-border rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-400 focus:border-cyan-500">
         </div>
+      </div>
+
+      <div role="status" aria-live="polite" aria-atomic="true" class="sr-only" data-testid="matrix-filter-status">
+        Exibindo {{ filteredChecks().length }} de {{ verificationReport()?.checks?.length || 0 }} verificações.
       </div>
 
       <!-- Table View of Checks -->
@@ -214,6 +226,28 @@ export class MatrixTabComponent {
   readonly openCheck = output<PreflightCheck>();
   readonly closeCheck = output<void>();
   readonly downloadPythonScript = output<void>();
+
+  private readonly announcer = inject(PreflightStatusAnnouncerService);
+  private filterStatusInitialized = false;
+
+  constructor() {
+    effect(() => {
+      const count = this.filteredChecks().length;
+      const total = this.verificationReport()?.checks?.length || 0;
+      const filter = this.matrixFilter();
+      const query = this.matrixSearchQuery().trim();
+      if (!this.filterStatusInitialized) {
+        this.filterStatusInitialized = true;
+        return;
+      }
+      const suffix = query ? ` para a busca "${query}"` : '';
+      this.announcer.announceDebounced(
+        'matrix-filter',
+        `Exibindo ${count} de ${total} verificações no filtro ${filter}${suffix}.`,
+        300
+      );
+    });
+  }
 
   onSearchInput(event: Event): void {
     const target = event.target as HTMLInputElement | null;

@@ -10,7 +10,6 @@ members = [
   "kernel/arkhe-kernel",
   "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
-  "kernel/arkhe-telemetry",
   "kernel/arkhe-consensus-core",
   "kernel/arkhe-chain",
 
@@ -47,6 +46,7 @@ members = [
   # Orchestration & Runtime
   "orchestration/arkhe-attestation-daemon",
   "orchestration/arkhe-health",
+  "orchestration/arkhe-telemetry",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
@@ -119,8 +119,8 @@ version = "0.1.0"
 # Internal canonical & layer crates
 arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
-arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
 arkhe-observability = { path = "probes/arkhe-observability" }
+arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-pix-receipt = { path = "integration/arkhe-pix/crates/arkhe-pix-receipt" }
 arkhe-pix-bcb = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb" }
