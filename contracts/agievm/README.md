@@ -65,7 +65,31 @@ Os hashes abaixo são calculados sobre o JSON canônico minificado do campo `abi
 | `ModelRegistry` | `0x4b7dedf1fea69575f6acca003d3f67beb9b95dabcabd592e74ce97e283cdf8f4` | `9c7c72b5bbe24c1a962d408305bf683a878b634d4c8f1111e3f34abf59f373a0` |
 | `ActionGate` | `0xa55eb475f010d51ea19107f10282464c236a60d6e5c61b18081e2486457b99a7` | `de0c338a93109390b29455687ea90c33c373878ed56fcc48fb93e47f5f171ccf` |
 
+## Stage 3 — `AegisSafetyPlane` Unificado e Verificador P-256 em Arbitrum Stylus
+
+- **`src/ISafetyPlane.sol` e `src/AegisSafetyPlane.sol`:**
+  - Substitui `SafetyPlaneStub.sol` atrás da interface `ISafetyPlane` em um único contrato imutável (sem proxy, `IS_STAGE0_STUB = false`).
+  - Incorpora a ontologia operacional AEGIS (`cathedral-arkhe-whitepaper-v1.1.tex`, Parte V §25): fases (`COLLECTION`, `PROCESSING`, `ONTOLOGY`, `APPLICATION`), alegações tipadas (`TypedClaim` com vacuidade explícita e higiene de `PRINCIPIO_EMERGENTE`), arestas tipadas (`TypedEdge`) e histórico somente-acréscimo (`append-only`).
+  - Armazena versões imutáveis de política (`PolicyVersion`), impõe allowlist de modelos, tetos de taxa global e por modelo em janelas fixas, e controles de pausa/veto de emergência do guardião em uma única chamada (`evaluateAction`) antes de qualquer verificador ou `IChatModel.chat()`.
+- **`src/ActionGate.sol` (tabela leve de despacho de verificadores):**
+  - Mantém `ECDSAVerifier.sol` (`SCHEME_ECDSA_SECP256K1`), preserva `IChatModel.sol`, `ModelRegistry.sol` e o formato de evento `ReceiptAnchored` (S3) sem alterações em `verify_receipt.py`.
+  - Adiciona verificação inline `IERC1271.isValidSignature` via `staticcall` com teto de gás (`100_000`) e proteção contra *return-bomb*, aceitando apenas o retorno canônico de 32 bytes `0x1626ba7e`.
+  - Adiciona verificação `SCHEME_P256_SECP256R1` com normalização estrita *low-s*, validação de coordenadas canônicas, caminho rápido opcional RIP-7212 (`0x0100`) e despacho para `IP256StylusVerifier`.
+- **`stylus/p256-verifier/` (`agievm-p256-stylus-verifier`):**
+  - Crate Rust Arbitrum Stylus totalmente isolado (excluído do workspace raiz `Cargo.toml`, sem dependências de `arkhe-core`, `arkhe-gate` ou `arkhe-kernel`).
+  - Expõe `verify(bytes32,bytes32,bytes32,bytes32,bytes32) -> bool` (seletor `0x7cd633d8`), aplicando normalização *low-s* e validação canônica de ponto na curva NIST P-256.
+  - **Compatibilidade de rede:** a verificação P-256 depende do runtime Arbitrum Stylus (WASM); cadeias EVM sem Arbitrum Stylus não são suportadas para `SCHEME_P256_SECP256R1`, salvo quando o pré-compilado RIP-7212 (`0x0100`) estiver habilitado.
+
+### Compilação e Testes do Crate Stylus P-256
+
+```bash
+cd contracts/agievm/stylus/p256-verifier
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release --target wasm32-unknown-unknown --features stylus
+```
+
 ## Próximos Marcos (Fora do Escopo deste PR)
 
 - **M2** (`test_gate_path.py` e `verify_receipt.py`) e **M4** (teste fork em bloco fixado contra o ChatEVM na Arbitrum Sepolia) serão entregues em PRs subsequentes.
-- Verificação criptográfica Ed25519 on-chain, rollback de estado e qualquer replicação em `quadratic-agi` permanecem explicitamente fora de escopo do Stage 0 (M0 + M1).
+- Verificação criptográfica Ed25519 on-chain, reescrita de `arkhe-safety-daemon`, alterações em `arkhe-verify-core/src/rfc3161.rs` e qualquer replicação em `quadratic-agi`, `arkhe-os` ou `arkhe-solana` permanecem explicitamente fora de escopo.

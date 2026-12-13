@@ -2,18 +2,23 @@
 pragma solidity 0.8.28;
 
 import {IChatModel} from "./IChatModel.sol";
+import {IERC1271} from "./IERC1271.sol";
+import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
+import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
-import {SafetyPlaneStub} from "./SafetyPlaneStub.sol";
 
 /// @title ActionGate
-/// @notice Portão de execução on-chain do AGIEVM Stage 0.
-/// @dev Delega verificação criptográfica a ISignatureVerifier e impõe a ordem estrita:
-///      SafetyPlaneStub.isActionAllowed -> ISignatureVerifier.verify -> nonce monotônico
-///      -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
+/// @notice Portão de execução on-chain do AGIEVM (Stage 0 -> Stage 3).
+/// @dev Impõe a ordem estrita M1:
+///      ISafetyPlane.evaluateAction -> Verificador (ECDSA / EIP-1271 inline / P-256 Stylus ou RIP-7212)
+///      -> nonce monotônico -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
+///      Qualquer caminho REJECTED_* falha fechado sem invocar IChatModel.chat().
 contract ActionGate {
     error ZeroAddress();
+    error Unauthorized();
+    error InvalidScheme();
 
     struct GateResult {
         bool approved;
@@ -35,16 +40,38 @@ contract ActionGate {
         bytes32 signatureScheme
     );
 
-    SafetyPlaneStub public immutable safetyPlane;
+    event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
+    event P256StylusVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
+    event Rip7212EnabledUpdated(bool enabled);
+
+    bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
+    uint256 internal constant EIP1271_GAS_CAP = 100_000;
+    uint256 internal constant P256_STYLUS_GAS_CAP = 250_000;
+    address internal constant RIP7212_PRECOMPILE = address(0x0100);
+
+    // Parâmetros canônicos da curva NIST P-256 (secp256r1) para defesa em profundidade.
+    uint256 internal constant P256_P =
+        0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF;
+    uint256 internal constant P256_N =
+        0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
+    uint256 internal constant P256_HALF_N =
+        0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8;
+
+    address public immutable deployer;
+    ISafetyPlane public immutable safetyPlane;
     ISignatureVerifier public immutable signatureVerifier;
     ModelRegistry public immutable modelRegistry;
     bytes32 public immutable gateVersion;
     bytes32 public immutable policyId;
 
+    mapping(bytes32 => address) public verifiers;
+    address public p256StylusVerifier;
+    bool public rip7212Enabled;
+
     mapping(bytes32 => uint256) public lastNonce;
 
     constructor(
-        SafetyPlaneStub safetyPlane_,
+        ISafetyPlane safetyPlane_,
         ISignatureVerifier signatureVerifier_,
         ModelRegistry modelRegistry_,
         bytes32 gateVersion_,
@@ -56,11 +83,41 @@ contract ActionGate {
         ) {
             revert ZeroAddress();
         }
+        deployer = msg.sender;
         safetyPlane = safetyPlane_;
         signatureVerifier = signatureVerifier_;
         modelRegistry = modelRegistry_;
         gateVersion = gateVersion_;
         policyId = policyId_;
+
+        verifiers[ReasonCodes.SCHEME_ECDSA_SECP256K1] = address(signatureVerifier_);
+        emit VerifierRegistered(ReasonCodes.SCHEME_ECDSA_SECP256K1, address(signatureVerifier_));
+    }
+
+    modifier onlyDeployer() {
+        if (msg.sender != deployer) revert Unauthorized();
+        _;
+    }
+
+    /// @notice Registra ou atualiza um verificador compatível com ISignatureVerifier na tabela de despacho.
+    function setVerifier(bytes32 signatureScheme, address verifier) external onlyDeployer {
+        if (signatureScheme == bytes32(0)) revert InvalidScheme();
+        verifiers[signatureScheme] = verifier;
+        emit VerifierRegistered(signatureScheme, verifier);
+    }
+
+    /// @notice Configura o endereço do contrato Arbitrum Stylus P256StylusVerifier.
+    function setP256StylusVerifier(address verifier) external onlyDeployer {
+        if (verifier == address(0)) revert ZeroAddress();
+        address previous = p256StylusVerifier;
+        p256StylusVerifier = verifier;
+        emit P256StylusVerifierUpdated(previous, verifier);
+    }
+
+    /// @notice Ativa ou desativa o caminho rápido RIP-7212 (pré-compilado 0x0100) para P-256.
+    function setRip7212Enabled(bool enabled) external onlyDeployer {
+        rip7212Enabled = enabled;
+        emit Rip7212EnabledUpdated(enabled);
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura da ação.
@@ -84,7 +141,7 @@ contract ActionGate {
         );
     }
 
-    /// @notice Executa uma ação condicionada à aprovação integral do pipeline do Stage 0.
+    /// @notice Executa uma ação condicionada à aprovação integral do pipeline M1.
     /// @dev Qualquer rejeição (REJECTED_*) retorna imediatamente sem invocar IChatModel.chat().
     function executeAction(
         bytes32 proposalHash,
@@ -95,26 +152,28 @@ contract ActionGate {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external returns (GateResult memory result) {
-        // 1. Verificação do plano de segurança (SafetyPlaneStub)
+        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
+
+        // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
         {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.isActionAllowed(proposalHash, modelId);
+            (bool allowed, bytes32 safetyReason) =
+                safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
             if (!allowed) {
                 return _rejected(safetyReason);
             }
         }
 
-        // 2. Verificação de assinatura via ISignatureVerifier (nunca ecrecover direto)
+        // 2. Verificação de assinatura via tabela leve de despacho
         {
             bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt);
             (bool validSig, bytes32 verifyReason) =
-                signatureVerifier.verify(messageHash, signature, pubkey, signatureScheme);
+                _verifySignature(messageHash, signature, pubkey, signatureScheme);
             if (!validSig) {
                 return _rejected(verifyReason);
             }
         }
 
         // 3. Verificação monotônica de nonce por signatário + esquema
-        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
         if (nonce <= lastNonce[signerKey]) {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
@@ -129,7 +188,7 @@ contract ActionGate {
         lastNonce[signerKey] = nonce;
         IChatModel.Answer memory answer = IChatModel(modelAddr).chat(prompt);
 
-        // 6. Ancoragem do recibo (ReceiptAnchored)
+        // 6. Ancoragem do recibo (ReceiptAnchored) — formato S3 preservado integralmente
         bytes32 replyHash = keccak256(answer.reply);
         bytes32 receiptHash = keccak256(
             abi.encode(
@@ -144,6 +203,9 @@ contract ActionGate {
             )
         );
 
+        // O evento ReceiptAnchored depende de answer.seed e answer.reply retornados por IChatModel.chat (view),
+        // e lastNonce já foi atualizado antes da chamada externa.
+        // forge-lint: disable-next-line(reentrancy-events)
         emit ReceiptAnchored(
             receiptHash,
             proposalHash,
@@ -163,6 +225,171 @@ contract ActionGate {
             replyHash: replyHash,
             reply: answer.reply
         });
+    }
+
+    function _verifySignature(
+        bytes32 messageHash,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme
+    ) private view returns (bool valid, bytes32 reasonCode) {
+        if (signatureScheme == ReasonCodes.SCHEME_EIP1271) {
+            return _verifyEip1271(messageHash, signature, pubkey);
+        }
+
+        if (signatureScheme == ReasonCodes.SCHEME_P256_SECP256R1) {
+            return _verifyP256(messageHash, signature, pubkey);
+        }
+
+        address verifier = verifiers[signatureScheme];
+        if (verifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+        }
+
+        return ISignatureVerifier(verifier).verify(messageHash, signature, pubkey, signatureScheme);
+    }
+
+    /// @dev Verificação inline EIP-1271 com staticcall limitado por gás e imune a return-bomb.
+    function _verifyEip1271(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey)
+        private
+        view
+        returns (bool valid, bytes32 reasonCode)
+    {
+        if (pubkey.length != 20) {
+            return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        }
+
+        // Conversão segura para bytes20 porque pubkey.length == 20 foi validado acima.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        address wallet = address(bytes20(pubkey));
+        if (wallet == address(0) || wallet.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        }
+
+        bytes memory payload =
+            abi.encodeWithSelector(IERC1271.isValidSignature.selector, messageHash, signature);
+        bool callOk;
+        uint256 returnSize;
+        bytes32 returnedWord = bytes32(0);
+
+        assembly {
+            callOk := staticcall(
+                EIP1271_GAS_CAP,
+                wallet,
+                add(payload, 0x20),
+                mload(payload),
+                0x00,
+                0x20
+            )
+            returnSize := returndatasize()
+            if eq(returnSize, 0x20) {
+                returnedWord := mload(0x00)
+            }
+        }
+
+        if (!callOk || returnSize != 32 || returnedWord != bytes32(EIP1271_MAGIC_VALUE)) {
+            return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        }
+
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Verificação P-256 com normalização low-s, checagem canônica de coordenadas,
+    ///      caminho rápido opcional RIP-7212 (0x0100) e fallback para P256StylusVerifier.
+    function _verifyP256(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey)
+        private
+        view
+        returns (bool valid, bytes32 reasonCode)
+    {
+        if (!rip7212Enabled && p256StylusVerifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+        }
+
+        if (signature.length != 64 || pubkey.length != 64) {
+            return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        }
+
+        bytes32 r;
+        bytes32 s;
+        bytes32 qx;
+        bytes32 qy;
+        assembly {
+            r := calldataload(signature.offset)
+            s := calldataload(add(signature.offset, 0x20))
+            qx := calldataload(pubkey.offset)
+            qy := calldataload(add(pubkey.offset, 0x20))
+        }
+
+        // Defesa em profundidade: exige 1 <= r < N, low-s (1 <= s <= N/2) e coordenadas canônicas < P.
+        if (
+            uint256(r) == 0 || uint256(r) >= P256_N || uint256(s) == 0 || uint256(s) > P256_HALF_N
+                || uint256(qx) >= P256_P || uint256(qy) >= P256_P || (qx == bytes32(0) && qy == bytes32(0))
+        ) {
+            return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        }
+
+        // Caminho rápido opcional RIP-7212 (0x0100) quando habilitado na cadeia.
+        if (rip7212Enabled) {
+            address precompile = RIP7212_PRECOMPILE;
+            bytes memory precompileInput = abi.encode(messageHash, r, s, qx, qy);
+            bool precompileOk;
+            uint256 precompileRetSize;
+            uint256 precompileWord = 0;
+
+            assembly {
+                precompileOk := staticcall(
+                    gas(),
+                    precompile,
+                    add(precompileInput, 0x20),
+                    mload(precompileInput),
+                    0x00,
+                    0x20
+                )
+                precompileRetSize := returndatasize()
+                if eq(precompileRetSize, 0x20) {
+                    precompileWord := mload(0x00)
+                }
+            }
+
+            if (precompileOk && precompileRetSize == 32) {
+                if (precompileWord == 1) {
+                    return (true, ReasonCodes.APPROVED);
+                }
+                return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+            }
+        }
+
+        address stylusVerifier = p256StylusVerifier;
+        if (stylusVerifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+        }
+
+        bytes memory stylusCalldata =
+            abi.encodeWithSelector(IP256StylusVerifier.verify.selector, messageHash, r, s, qx, qy);
+        bool stylusOk;
+        uint256 stylusRetSize;
+        uint256 stylusWord = 0;
+
+        assembly {
+            stylusOk := staticcall(
+                P256_STYLUS_GAS_CAP,
+                stylusVerifier,
+                add(stylusCalldata, 0x20),
+                mload(stylusCalldata),
+                0x00,
+                0x20
+            )
+            stylusRetSize := returndatasize()
+            if eq(stylusRetSize, 0x20) {
+                stylusWord := mload(0x00)
+            }
+        }
+
+        if (!stylusOk || stylusRetSize != 32 || stylusWord != 1) {
+            return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        }
+
+        return (true, ReasonCodes.APPROVED);
     }
 
     function _rejected(bytes32 reasonCode) private pure returns (GateResult memory) {

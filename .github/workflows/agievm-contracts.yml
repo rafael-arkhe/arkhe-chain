@@ -50,3 +50,20 @@ jobs:
         run: |
           forge build --force
           forge test -vv
+
+  agievm-stylus-p256:
+    name: Build & Test Isolated Stylus P-256 Verifier
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test & Lint P256StylusVerifier (isolated from arkhe-core)
+        working-directory: contracts/agievm/stylus/p256-verifier
+        run: |
+          cargo fmt --check
+          cargo test
+          cargo clippy --all-targets -- -D warnings
