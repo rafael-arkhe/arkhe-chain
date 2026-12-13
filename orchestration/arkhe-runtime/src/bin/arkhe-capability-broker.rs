@@ -13,16 +13,18 @@
 //!   arkhe-capability-broker admin --socket /run/arkhe-broker/admin.sock engage --reason "incident-halt"
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
-use arkhe_runtime::capability_broker_daemon::{
-    enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
-    HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+use arkhe_runtime::{
+    capability_broker_daemon::{
+        enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
+        HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+    },
+    portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
 use clap::{Parser, Subcommand, ValueEnum};
-use ed25519_dalek::SigningKey;
 use serde_json::json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -42,6 +44,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Start the host capability broker daemon (always starts fail-closed with global kill switch engaged).
     Serve {
@@ -69,9 +72,18 @@ enum Commands {
         /// Path to host-pinned AP2 PaymentPolicy JSON.
         #[arg(long)]
         payment_policy: PathBuf,
-        /// Optional directory to load/persist the broker receipt Ed25519 signing seed.
+        /// KMS/HSM HTTP endpoint URL for broker receipt signing (or ARKHE_BROKER_KMS_URL).
         #[arg(long)]
-        keys_dir: Option<PathBuf>,
+        kms_url: Option<String>,
+        /// KMS/HSM key identifier for broker receipt signing (or ARKHE_BROKER_KMS_KEY_ID).
+        #[arg(long)]
+        kms_key_id: Option<String>,
+        /// Pinned Ed25519 public key (64 hex chars) of the KMS/HSM receipt key (or ARKHE_BROKER_KMS_PUBLIC_KEY_HEX).
+        #[arg(long)]
+        kms_public_key_hex: Option<String>,
+        /// Optional environment variable holding the bearer token for KMS authentication (or ARKHE_BROKER_KMS_TOKEN_ENV).
+        #[arg(long)]
+        kms_token_env: Option<String>,
         /// Sandboxed agent OS UID that the broker must refuse to run as (L1 UID isolation).
         #[arg(long, default_value_t = DEFAULT_SANDBOX_AGENT_UID)]
         agent_uid: u32,
@@ -116,35 +128,39 @@ fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("{label} must be exactly 32 bytes (64 hex chars)"))
 }
 
-fn load_or_create_receipt_key(keys_dir: Option<&Path>) -> Result<SigningKey, String> {
-    if let Ok(val) = std::env::var("ARKHE_BROKER_RECEIPT_KEY_HEX") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            let seed = decode_hex_32(trimmed, "ARKHE_BROKER_RECEIPT_KEY_HEX")?;
-            return Ok(SigningKey::from_bytes(&seed));
-        }
-    }
-    if let Some(dir) = keys_dir {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed to create keys_dir {}: {e}", dir.display()))?;
-        let path = dir.join("broker-receipt.key.hex");
-        if path.exists() {
-            let text = fs::read_to_string(&path)
-                .map_err(|e| format!("failed reading key {}: {e}", path.display()))?;
-            let seed = decode_hex_32(&text, "broker-receipt.key.hex")?;
-            return Ok(SigningKey::from_bytes(&seed));
-        }
-        let mut seed = [0u8; 32];
-        seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        fs::write(&path, hex::encode(seed))
-            .map_err(|e| format!("failed writing key {}: {e}", path.display()))?;
-        return Ok(SigningKey::from_bytes(&seed));
-    }
-    let mut seed = [0u8; 32];
-    seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    Ok(SigningKey::from_bytes(&seed))
+fn load_kms_receipt_signer(
+    kms_url: Option<String>,
+    kms_key_id: Option<String>,
+    kms_public_key_hex: Option<String>,
+    kms_token_env: Option<String>,
+) -> Result<Arc<dyn WerSigner>, String> {
+    let endpoint = kms_url
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_URL").ok())
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            "FAIL_CLOSED: --kms-url ou ARKHE_BROKER_KMS_URL é obrigatório (geração efêmera de chaves não é permitida)"
+                .to_string()
+        })?;
+    let key_id = kms_key_id
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_KEY_ID").ok())
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            "FAIL_CLOSED: --kms-key-id ou ARKHE_BROKER_KMS_KEY_ID é obrigatório".to_string()
+        })?;
+    let pub_hex = kms_public_key_hex
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_PUBLIC_KEY_HEX").ok())
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            "FAIL_CLOSED: --kms-public-key-hex ou ARKHE_BROKER_KMS_PUBLIC_KEY_HEX é obrigatório"
+                .to_string()
+        })?;
+    let token_env = kms_token_env
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_TOKEN_ENV").ok())
+        .filter(|v| !v.trim().is_empty());
+    let public_key = decode_hex_32(&pub_hex, "ARKHE_BROKER_KMS_PUBLIC_KEY_HEX")?;
+    let backend = Arc::new(HttpKmsBackend::new(endpoint, token_env)?);
+    let signer = KmsHsmSigner::new(key_id, public_key, backend)?;
+    Ok(Arc::new(signer))
 }
 
 async fn shutdown_signal() {
@@ -179,7 +195,10 @@ async fn run_serve(
     dispatch_socket: PathBuf,
     channels_config: PathBuf,
     payment_policy: PathBuf,
-    keys_dir: Option<PathBuf>,
+    kms_url: Option<String>,
+    kms_key_id: Option<String>,
+    kms_public_key_hex: Option<String>,
+    kms_token_env: Option<String>,
     agent_uid: u32,
     mut allowed_admin_uids: Vec<u32>,
     allowed_modules: Vec<String>,
@@ -214,8 +233,9 @@ async fn run_serve(
     let policy: PaymentPolicy = serde_json::from_str(&policy_raw)
         .map_err(|e| format!("invalid PaymentPolicy JSON: {e}"))?;
 
-    let receipt_signer = load_or_create_receipt_key(keys_dir.as_deref())?;
-    let executor = HostPaymentExecutor::new(channels, receipt_signer)?;
+    let receipt_signer =
+        load_kms_receipt_signer(kms_url, kms_key_id, kms_public_key_hex, kms_token_env)?;
+    let executor = HostPaymentExecutor::new_with_signer(channels, receipt_signer)?;
     let receipt_vk_hex = hex::encode(executor.receipt_verifying_key_bytes());
     let resolver = HostPaymentPolicyResolver {
         payment_policy: policy,
@@ -302,7 +322,10 @@ async fn run_serve(
     _dispatch_socket: PathBuf,
     _channels_config: PathBuf,
     _payment_policy: PathBuf,
-    _keys_dir: Option<PathBuf>,
+    _kms_url: Option<String>,
+    _kms_key_id: Option<String>,
+    _kms_public_key_hex: Option<String>,
+    _kms_token_env: Option<String>,
     _agent_uid: u32,
     _allowed_admin_uids: Vec<u32>,
     _allowed_modules: Vec<String>,
@@ -348,7 +371,10 @@ async fn main() {
             dispatch_socket,
             channels_config,
             payment_policy,
-            keys_dir,
+            kms_url,
+            kms_key_id,
+            kms_public_key_hex,
+            kms_token_env,
             agent_uid,
             allowed_admin_uid,
             allowed_module,
@@ -362,7 +388,10 @@ async fn main() {
                 dispatch_socket,
                 channels_config,
                 payment_policy,
-                keys_dir,
+                kms_url,
+                kms_key_id,
+                kms_public_key_hex,
+                kms_token_env,
                 agent_uid,
                 allowed_admin_uid,
                 allowed_module,

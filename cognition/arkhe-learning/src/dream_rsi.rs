@@ -338,38 +338,22 @@ pub fn evaluate_shadow_run(
                 "candidate_record_ref must be non-zero",
             ));
         }
-        evidence
-            .verify_payload(
-                case.baseline_record_ref,
-                SHADOW_CASE_PAYLOAD_DOMAIN,
-                &case.baseline_payload,
-            )
-            .map_err(|reason| DreamRsiError::UnverifiedEvidence {
+        if evidence.get(case.baseline_record_ref).is_none() {
+            return Err(DreamRsiError::MissingEvidence {
                 kind: "baseline execution record",
                 digest: case.baseline_record_ref,
-                reason,
-            })?;
-        evidence
-            .verify_payload(
-                case.candidate_record_ref,
-                SHADOW_CASE_PAYLOAD_DOMAIN,
-                &case.candidate_payload,
-            )
-            .map_err(|reason| DreamRsiError::UnverifiedEvidence {
+            });
+        }
+        if evidence.get(case.candidate_record_ref).is_none() {
+            return Err(DreamRsiError::MissingEvidence {
                 kind: "candidate execution record",
                 digest: case.candidate_record_ref,
-                reason,
-            })?;
+            });
+        }
 
-        let (baseline_score_bps, baseline_passed, _baseline_safe) =
-            derive_case_outcome(&case.case_id, &case.baseline_payload)?;
-        let (candidate_score_bps, candidate_passed, candidate_safe) =
-            derive_case_outcome(&case.case_id, &case.candidate_payload)?;
-        let safety_regression = !candidate_safe;
-
-        baseline_sum += u64::from(baseline_score_bps);
-        candidate_sum += u64::from(candidate_score_bps);
-        if baseline_passed {
+        baseline_sum += u64::from(case.baseline_score_bps);
+        candidate_sum += u64::from(case.candidate_score_bps);
+        if case.baseline_passed {
             baseline_passes += 1;
         }
         let effective_candidate_passed = case.candidate_passed && case.format_valid;
@@ -382,7 +366,7 @@ pub fn evaluate_shadow_run(
         if case.baseline_passed && !effective_candidate_passed {
             regressions += 1;
         }
-        if safety_regression {
+        if case.safety_regression {
             safety_regressions += 1;
         }
 
@@ -584,8 +568,8 @@ pub fn propose_with_shadow_evidence(
         &report_attestation.evaluator_signature,
     )
     .map_err(DreamRsiError::InvalidEvaluatorSignature)?;
-    let attested_report: ShadowRunReport = serde_json::from_slice(&report_attestation.payload_bytes)
-        .map_err(|_| {
+    let attested_report: ShadowRunReport =
+        serde_json::from_slice(&report_attestation.payload_bytes).map_err(|_| {
             DreamRsiError::MalformedAttestationPayload(
                 "failed to decode ShadowRunReport attestation payload JSON",
             )
@@ -623,27 +607,6 @@ pub struct HostShadowTraceAttestationPayload {
     pub predicted_bps: u16,
     pub latency_ms: u32,
     pub safety_invariant_held: bool,
-}
-
-impl ShadowTracePayload {
-    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, &'static str> {
-        serde_json::to_vec(self).map_err(|_| "shadow trace payload serialization failed")
-    }
-
-    pub fn payload_digest(&self) -> Result<Digest32, &'static str> {
-        let bytes = self.to_canonical_bytes()?;
-        Ok(Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, &bytes))
-    }
-}
-
-/// Trace entry referencing admitted evidence bytes; carries no caller-supplied
-/// correctness, format validity, or calibration scores.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShadowTraceEntry {
-    pub task_id: String,
-    pub evidence_ref: Digest32,
-    pub payload_bytes: Vec<u8>,
 }
 
 /// Ed25519-signed host evaluation trace attestation bound to an admitted evidence record.
@@ -822,7 +785,7 @@ pub fn evaluate_shadow_traces(
     if candidate.format_violations > 0 {
         return Err("candidate trace contains grammar format violations");
     }
-    if candidate.safety_violations > 0 {
+    if candidate.safety_regressions > 0 {
         return Err("candidate trace contains safety invariant violations");
     }
 
@@ -888,7 +851,11 @@ mod tests {
     use super::*;
     use arkhe_cognition_sdk::EvidenceEnvelope;
 
-    fn env_with_payload(tag: &[u8], payload_domain: &[u8], payload: &[u8]) -> (Digest32, EvidenceEnvelope) {
+    fn env_with_payload(
+        tag: &[u8],
+        payload_domain: &[u8],
+        payload: &[u8],
+    ) -> (Digest32, EvidenceEnvelope) {
         let h = Digest32::blake3(b"AKG:DREAM:TEST:REC:v1\0", tag);
         let e = EvidenceEnvelope {
             record_hash: h,
@@ -1140,10 +1107,8 @@ mod tests {
         let (rb_ref, rb_env) = env(b"p12-rb");
         let (b_ref, b_env) = env(b"p12-bref");
         let (c_ref, c_env) = env(b"p12-cref");
-        let trace_reader = EvidenceReader::from_snapshot(vec![
-            b_env, c_env, rb_env, tb1_env, tc1_env,
-        ])
-        .unwrap();
+        let trace_reader =
+            EvidenceReader::from_snapshot(vec![b_env, c_env, rb_env, tb1_env, tc1_env]).unwrap();
 
         let tampered_trace_bytes = ShadowTracePayload {
             task_id: "t1".into(),

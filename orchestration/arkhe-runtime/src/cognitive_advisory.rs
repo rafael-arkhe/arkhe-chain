@@ -371,19 +371,24 @@ impl CognitiveAdvisoryClient {
         if payload.mode != "read-only" {
             return deterministic_fallback(telemetry, "sidecar_not_read_only");
         }
-        if payload.ethics.verdict == "VETO" {
+        if payload.ethics.verdict == EthicsVerdict::Veto {
             return deterministic_fallback(telemetry, "sidecar_action_vetoed");
         }
-        if !matches!(payload.ethics.verdict.as_str(), "ALLOW" | "PENALIZE") {
+        if !matches!(
+            payload.ethics.verdict,
+            EthicsVerdict::Allow | EthicsVerdict::Penalize
+        ) {
             return deterministic_fallback(telemetry, "sidecar_unknown_verdict");
         }
-        let Some(action) = payload.action.filter(|act| !act.trim().is_empty()) else {
+        let Some(action) = payload.action else {
             return deterministic_fallback(telemetry, "sidecar_empty_action");
         };
-        if !is_allowed_action_for_anchor(&payload.anchor, &action) {
+        if !action.is_legal_for(payload.anchor) {
             return deterministic_fallback(telemetry, "sidecar_disallowed_action");
         }
-        if payload.anchor == "CRITICAL_STRESS" && payload.goal != "VIABILITY" {
+        if payload.anchor == CognitiveAnchor::CriticalStress
+            && payload.goal != CognitiveGoal::Viability
+        {
             return deterministic_fallback(telemetry, "sidecar_critical_goal_mismatch");
         }
         if !payload.saturation.is_finite() {
@@ -398,27 +403,51 @@ impl CognitiveAdvisoryClient {
             action,
             saturation: payload.saturation,
             horizon: payload.horizon,
-            ethics: authoritative_ethics,
+            ethics: payload.ethics,
             ranked_actions: payload.ranked_actions,
             source: AdvisorySource::Sidecar,
         }
     }
 }
 
-fn is_allowed_action_for_anchor(anchor: &str, action: &str) -> bool {
-    match anchor {
-        "NOMINAL_ACTIVE" | "NOMINAL_IDLE" => matches!(
-            action,
-            "OPTIMIZE_CONGESTION" | "MAINTAIN_STEADY_STATE" | "COLLECT_METRICS"
-        ),
-        "CRITICAL_STRESS" => matches!(
-            action,
-            "TRIGGER_AGRESSIVE_PURGE"
-                | "TRIGGER_AGGRESSIVE_PURGE"
-                | "SCALE_UP_RESOURCES"
-                | "SHED_LIGHT_LOAD"
-        ),
-        _ => false,
+fn sign_advisory_request(secret: &str, path_and_query: &str, timestamp: u64) -> String {
+    // RFC 2104 HMAC-SHA256 using sha2 directly.
+    let key_bytes = secret.as_bytes();
+    let mut key_block = [0u8; 64];
+    if key_bytes.len() > 64 {
+        let hashed = Sha256::digest(key_bytes);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key_bytes.len()].copy_from_slice(key_bytes);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let message = format!("{timestamp}.{path_and_query}");
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message.as_bytes());
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    hex::encode(outer.finalize())
+}
+
+fn derive_anchor(telemetry: &TelemetrySnapshot) -> CognitiveAnchor {
+    if telemetry.cpu_usage >= 85.0
+        || telemetry.memory_usage >= 85.0
+        || telemetry.network_latency >= 250.0
+    {
+        CognitiveAnchor::CriticalStress
+    } else if telemetry.active_connections > 0.0 || telemetry.cpu_usage >= 20.0 {
+        CognitiveAnchor::NominalActive
+    } else {
+        CognitiveAnchor::NominalIdle
     }
 }
 

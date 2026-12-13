@@ -329,6 +329,7 @@ dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -353,6 +354,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sqlx",
@@ -604,7 +606,6 @@ dependencies = [
  "parity-scale-codec",
  "serde",
  "serde_json",
- "sha3",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -874,6 +875,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "arkhe-p2p-guard"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libp2p",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -4694,7 +4706,6 @@ dependencies = [
  "arkhe-hyperspace-sdk",
  "arkhe-openclaw",
  "arkhe-p2p-core",
- "arkhe-p2p-guard",
  "ed25519-dalek 2.2.0",
  "hex",
  "opentelemetry",

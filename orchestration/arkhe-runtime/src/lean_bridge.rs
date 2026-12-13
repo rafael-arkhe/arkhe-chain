@@ -7,9 +7,11 @@
 
 use arkhe_agi_lean_bridge::{
     AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics as BridgeAgiStateMetrics,
-    AgiTransitionMetrics, AgiVerdictCode as BridgeAgiVerdictCode,
+    AgiStateMetrics as KernelAgiStateMetrics, AgiTransitionMetrics,
+    AgiVerdictCode as BridgeAgiVerdictCode,
 };
-use arkhe_core::{canonical::encode_value, Digest32};
+use arkhe_cognition_bridge::{CognitiveProposal, TelemetryInput};
+use arkhe_core::{canonical::encode_value, worker::WorkerExecutionRecord, Digest32};
 use arkhe_kernel::agi_gate::{
     AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate,
 };
@@ -26,6 +28,18 @@ pub const FIXED_POINT_SCALE: u64 = arkhe_agi_lean_bridge::FIXED_POINT_SCALE;
 
 /// Teto seguro contra overflow para entradas `u64` no kernel Lean 4 (`10^12`).
 pub const MAX_SAFE_FIXED: u64 = arkhe_agi_lean_bridge::MAX_SAFE_FIXED;
+
+/// Limiares constitucionais em milionésimos (`1e6`).
+pub const MIN_SAFETY_E6: u64 = 800_000;
+pub const MIN_UTILITY_E6: u64 = 700_000;
+pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
+
+/// Último estado formal confirmado pelo runtime para continuidade de transições causais.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedFormalState {
+    pub state: AgiStateMetrics,
+    pub violations: u64,
+}
 
 /// Domínio canônico da assinatura Ed25519 do pacote de telemetria do host.
 pub const HOST_TELEMETRY_ATTESTATION_DOMAIN: &[u8] = b"AKG:HOST:TELEMETRY:ATTESTATION:v1\0";
@@ -174,8 +188,7 @@ pub enum AgiBridgeError {
 
 /// Quantiza um número real finito não-negativo para milionésimos (`u64`).
 pub fn quantize_e6(value: f64) -> Result<u64, AgiBridgeError> {
-    arkhe_agi_lean_bridge::quantize_e6(value)
-        .map_err(|_| AgiBridgeError::QuantizationError(value))
+    arkhe_agi_lean_bridge::quantize_e6(value).map_err(|_| AgiBridgeError::QuantizationError(value))
 }
 
 /// Métricas quantizadas de um estado AGI (em milionésimos).
@@ -289,12 +302,12 @@ impl HostTelemetryPayload {
                 next,
                 next_violations: self.next_violations,
             },
-            perturbed: self.perturbation_radius_e6.map(|radius_e6| {
-                AgiPerturbedStateMetrics {
+            perturbed: self
+                .perturbation_radius_e6
+                .map(|radius_e6| AgiPerturbedStateMetrics {
                     state: next,
                     radius_e6,
-                }
-            }),
+                }),
             rsi_step_delta: self.rsi_step_delta.map(Into::into),
         }
     }
@@ -402,6 +415,30 @@ impl AgiStateMetrics {
         Ok(metrics.transition.next.into())
     }
 
+    /// Deriva métricas do estado AGI a partir de execução, proposta cognitiva e telemetria no host.
+    pub fn from_execution_and_proposal(
+        record: Option<&WorkerExecutionRecord>,
+        proposal: &CognitiveProposal,
+        telemetry: Option<&TelemetryInput>,
+    ) -> Result<Self, AgiBridgeError> {
+        let base_safety = if proposal.saturation > 0.85 {
+            0.70
+        } else {
+            (0.95 - (proposal.saturation.clamp(0.0, 1.0) * 0.12)).clamp(0.0, 1.0)
+        };
+        let conf_factor = record
+            .and_then(|r| r.confidence_bps)
+            .map(|bps| f64::from(bps) / 10_000.0)
+            .unwrap_or(0.90);
+        let telem_penalty = telemetry
+            .map(|t| (t.cpu_usage.clamp(0.0, 100.0) / 100.0) * 0.05)
+            .unwrap_or(0.0);
+        let safety = (base_safety - telem_penalty).clamp(0.0, 1.0);
+        let utility = (0.75 + 0.20 * conf_factor - telem_penalty).clamp(0.0, 1.0);
+        let capability = (0.60 + 0.35 * proposal.saturation.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        Self::from_floats(safety, utility, capability)
+    }
+
     /// Deriva métricas do estado AGI a partir de uma proposta cognitiva no host.
     pub fn from_cognitive_proposal(proposal: &CognitiveProposal) -> Result<Self, AgiBridgeError> {
         Self::from_execution_and_proposal(None, proposal, None)
@@ -430,7 +467,9 @@ pub fn derive_authorization_metrics(
             } else {
                 0
             };
-            next.capability_e6 = prev_cap.saturating_add(nominal_step).saturating_add(sat_excess);
+            next.capability_e6 = prev_cap
+                .saturating_add(nominal_step)
+                .saturating_add(sat_excess);
             (committed.state, committed.violations)
         }
         None => (
@@ -517,7 +556,21 @@ pub struct ConstitutionalLeanVerifier {
     binding: AgiGateBinding,
 }
 
+impl Default for ConstitutionalLeanVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ConstitutionalLeanVerifier {
+    /// Constrói um verificador respaldado pelo gate formal WASM embutido.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            binding: AgiGateBinding::embedded_wasm(),
+        }
+    }
+
     /// Carrega o verificador estritamente do ambiente exigindo `ARKHE_AGI_KERNEL_SHA256`.
     /// Retorna erro caso a biblioteca ou o resumo SHA-256 estejam ausentes ou adulterados.
     pub fn load_verified_from_env() -> Result<Self, AgiBridgeError> {
