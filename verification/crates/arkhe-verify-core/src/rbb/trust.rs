@@ -26,13 +26,13 @@ pub fn verify_mldsa65(
     if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_LEN || sig_bytes.len() != ML_DSA_65_SIGNATURE_LEN {
         return Err(Error::SignatureLength);
     }
-    verify_ml_dsa_65_with_context_bytes(message, sig_bytes, pk_bytes, ctx).map_err(|err| {
-        match err {
+    verify_ml_dsa_65_with_context_bytes(message, sig_bytes, pk_bytes, ctx).map_err(
+        |err| match err {
             SignatureError::WrongPublicKeyLength { .. }
             | SignatureError::WrongSignatureLength { .. } => Error::SignatureLength,
             _ => Error::Signature,
-        }
-    })
+        },
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,7 +91,15 @@ pub fn verify_hybrid(
         (ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN) => SuiteId::MlDsa65,
         _ => return Err(Error::SignatureLength),
     };
-    verify_hybrid_with_policy(key, digest, ed, ml, ctx, suite, &SuitePolicy::mldsa65_only())
+    verify_hybrid_with_policy(
+        key,
+        digest,
+        ed,
+        ml,
+        ctx,
+        suite,
+        &SuitePolicy::mldsa65_only(),
+    )
 }
 
 /// Despacha verificação híbrida pelo `profile_id` do cabeçalho RBB.

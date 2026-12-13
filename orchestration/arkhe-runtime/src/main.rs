@@ -6,8 +6,8 @@ use arkhe_kernel::{
 use arkhe_runtime::{
     ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
     control_plane::{
-        self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
-        load_trust_store_from_json,
+        self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
+        PgBrokerDispatchEnqueue,
     },
     exec_dispatch::ExecAdapterCapabilityExecutor,
     lean_bridge::ConstitutionalLeanVerifier,
@@ -145,28 +145,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: token.clone(),
         actor: actor.clone(),
     }));
-    let initial_kill_switch_mode = match env::var("ARKHE_DISPATCH_INITIAL_MODE")
-        .ok()
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("open") => PgInitialKillSwitchMode::Open,
-        _ => PgInitialKillSwitchMode::Halted,
+    let legacy_sync_enabled = matches!(
+        env::var("ARKHE_LEGACY_SYNC_DISPATCH")
+            .ok()
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1") | Some("true")
+    );
+    let dispatch_pipeline = if legacy_sync_enabled {
+        let initial_kill_switch_mode = match env::var("ARKHE_DISPATCH_INITIAL_MODE")
+            .ok()
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("open") => PgInitialKillSwitchMode::Open,
+            _ => PgInitialKillSwitchMode::Halted,
+        };
+        let dispatch_journal = Arc::new(
+            PgDispatchJournal::connect(&dispatch_db_url, &tenant_id, initial_kill_switch_mode)
+                .await
+                .map_err(std::io::Error::other)?,
+        );
+        let dispatch_executor = Arc::new(
+            ExecAdapterCapabilityExecutor::from_env_with_store(store.clone())
+                .map_err(std::io::Error::other)?,
+        );
+        Arc::new(LiveDispatchPipeline::dual_rollout(
+            tenant_id.clone(),
+            dispatch_queue.clone(),
+            dispatch_journal,
+            dispatch_executor,
+        ))
+    } else {
+        Arc::new(LiveDispatchPipeline::async_daemon(
+            tenant_id.clone(),
+            dispatch_queue.clone(),
+        ))
     };
-    let dispatch_journal = Arc::new(
-        PgDispatchJournal::connect(&dispatch_db_url, &tenant_id, initial_kill_switch_mode)
-            .await
-            .map_err(std::io::Error::other)?,
-    );
-    let dispatch_executor = Arc::new(
-        ExecAdapterCapabilityExecutor::from_env_with_store(store.clone())
-            .map_err(std::io::Error::other)?,
-    );
-    let dispatch_pipeline = Arc::new(LiveDispatchPipeline {
-        journal: dispatch_journal,
-        executor: dispatch_executor,
-    });
     let cognition_bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let formal_verifier = ConstitutionalLeanVerifier::from_env();
     let telemetry_verifying_key = match env::var("ARKHE_TELEMETRY_VERIFYING_KEY_HEX") {

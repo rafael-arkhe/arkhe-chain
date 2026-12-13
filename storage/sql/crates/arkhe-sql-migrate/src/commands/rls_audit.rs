@@ -31,6 +31,7 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
             'broker_dispatches','broker_authenticated_nonces','broker_closed_mandates',
             'broker_global_kill_switch','broker_kill_switch_audit',
             'broker_admissions','broker_daemon_dispatches','broker_execution_events','broker_reconciliation_escalations',
+            'broker_daemon_closed_mandates','broker_daemon_authenticated_nonces',
             'broker_dispatch','broker_closed_consumption','broker_authenticated_consumption',
             'pg_broker_global_kill_switch','pg_broker_kill_switch_audit'
           )

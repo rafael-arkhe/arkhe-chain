@@ -11,10 +11,12 @@
 
 use arkhe_barrier::{container::OsPreemptionDriver, enforce_host_isolation};
 use arkhe_broker_daemon::{
+    ap2_payment::{Ap2PaymentExecutor, UnifiedBrokerProvider},
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, ProcessOutcome},
     kill_switch::{
-        send_unix_command, serve_unix_socket_with_shutdown, KillSwitchCommand, KillSwitchController,
+        send_unix_command, serve_unix_socket_with_health_and_shutdown, KillSwitchCommand,
+        KillSwitchController,
     },
     kms::{BrokerReceiptSigner, KmsSignerConfig},
     providers::ProviderAdapterRegistry,
@@ -143,8 +145,8 @@ async fn main() {
     let telemetry =
         match arkhe_telemetry::init("arkhe-broker-daemon", "info,arkhe_broker_daemon=info").await {
             Ok(provider) => provider,
-            Err(err) => {
-                std::process::exit(if err.is_empty() { 1 } else { 1 });
+            Err(_err) => {
+                std::process::exit(1);
             }
         };
     let result = run().await;
@@ -239,6 +241,20 @@ async fn run() -> Result<(), String> {
         config.credential_dir.as_deref(),
         allow_loopback_http,
     )?);
+    let ap2_payments = match &config.payment_channels {
+        Some(ch_cfg) => Some(Arc::new(Ap2PaymentExecutor::from_config(
+            ch_cfg,
+            config.credential_dir.as_deref(),
+            receipt_signer.clone(),
+            allow_loopback_http,
+        )?)),
+        None => None,
+    };
+    let ap2_channel_count = ap2_payments.as_ref().map_or(0, |p| p.channel_count());
+    let unified_provider = Arc::new(UnifiedBrokerProvider::new(
+        provider_registry.clone(),
+        ap2_payments,
+    ));
 
     // 3. Connect to PostgreSQL under the restricted arkhe_broker_execute role.
     let db_url = std::env::var("ARKHE_BROKER_DATABASE_URL")
@@ -273,8 +289,6 @@ async fn run() -> Result<(), String> {
         .map(Duration::from_millis)
         .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
     let mut supervisor = WorkerSupervisor::new(drain_timeout);
-
-    let supervisor = WorkerSupervisor::new(drain_timeout);
     let shutdown_token = supervisor.shutdown_token();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -290,10 +304,10 @@ async fn run() -> Result<(), String> {
     supervisor.track("ks_task", ks_task);
 
     // 5. Recover in-flight checkpoints from arkhe-state and start async reconciler
-    //    bound to the configured ProviderAdapterRegistry.
+    //    bound to the UnifiedBrokerProvider (ProviderAdapterRegistry + Ap2PaymentExecutor).
     let reconciler = Arc::new(ReconcilerWorker::new(
         store.clone(),
-        provider_registry.clone(),
+        unified_provider.clone(),
         config.state_kind,
         config.state_path.clone(),
         config.max_reconcile_attempts,
@@ -305,6 +319,7 @@ async fn run() -> Result<(), String> {
         isolation_backend = %isolation_attestation.backend,
         kms_key_id = receipt_signer.key_id().unwrap_or("unknown"),
         provider_adapters = provider_registry.len(),
+        ap2_payment_channels = ap2_channel_count,
         recovered_uncertain = recovered.len(),
         "broker daemon started"
     );
@@ -314,12 +329,12 @@ async fn run() -> Result<(), String> {
         shutdown_rx,
     );
 
-    // 6. Run broker dispatch loop bound to ProviderAdapterRegistry & KMS signer.
+    // 6. Run broker dispatch loop bound to UnifiedBrokerProvider & KMS signer.
     let daemon = BrokerDaemon::new_with_signer(
         config,
         store,
         kill_switch,
-        provider_registry,
+        unified_provider,
         driver,
         receipt_signer,
     );
@@ -334,7 +349,8 @@ async fn run() -> Result<(), String> {
         }
         let _ = shutdown_tx.send(true);
         supervisor.trigger_shutdown();
-        arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+        let _ = supervisor.drain().await;
+        let _ = tokio::time::timeout(drain_timeout, reconcile_task).await;
         return Ok(());
     }
 
@@ -396,6 +412,6 @@ async fn run() -> Result<(), String> {
         );
     }
 
-    arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+    let _ = tokio::time::timeout(drain_timeout, reconcile_task).await;
     Ok(())
 }

@@ -112,7 +112,7 @@ mod tests {
     async fn verifies_all_published_migrations_and_rejects_tamper_or_missing() {
         let dir = migrations_dir();
         let rows = collect_expected_rows(&dir);
-        assert_eq!(rows.len(), 28, "expected all 28 published SQL migrations");
+        assert_eq!(rows.len(), 32, "expected all 32 published SQL migrations");
         verify_checksums_in_dir(&dir, &rows).await.unwrap();
 
         let mut tampered = rows.clone();

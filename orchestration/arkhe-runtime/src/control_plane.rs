@@ -26,6 +26,7 @@ use arkhe_governance::{
 };
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
 use arkhe_l10n::Locale;
+use arkhe_verify_core::pipeline_receipt::EXECUTION_RECEIPT_ENVELOPE_DOMAIN;
 use async_trait::async_trait;
 use axum::{
     extract::{Path, State},
@@ -163,6 +164,10 @@ pub struct FencedDispatchJob {
     pub required_channels: Vec<String>,
     pub payload: Value,
     pub admission_digest: Digest32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_mandate: Option<Digest32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticated_nonce: Option<Digest32>,
 }
 
 impl FencedDispatchJob {
@@ -208,6 +213,14 @@ pub struct DispatchStatusView {
     pub attempts: i32,
     pub fence: i64,
     pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt_hex: Option<String>,
+    #[serde(default)]
+    pub reconciliation_escalated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation_reason: Option<String>,
 }
 
 /// Storage abstraction for enqueuing fenced dispatch jobs from the control plane.
@@ -252,6 +265,28 @@ impl PgBrokerDispatchEnqueue {
             pool,
             tenant_id: tenant_id.to_owned(),
         })
+    }
+    pub async fn from_pool(pool: PgPool, tenant_id: &str) -> Result<Self, String> {
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
+        let privileged: bool = sqlx::query_scalar(
+            "SELECT rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole FROM pg_roles WHERE rolname = current_user",
+        )
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| "dispatch role verification failed".to_owned())?;
+        if privileged {
+            return Err("control plane refuses administrative database credentials".into());
+        }
+        Ok(Self {
+            pool,
+            tenant_id: tenant_id.to_owned(),
+        })
+    }
+
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
     }
 }
 
@@ -302,8 +337,9 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
         if inserted == 0 {
             let existing: Vec<u8> = sqlx::query_scalar(
                 "SELECT admission_digest FROM broker_admissions
-                 WHERE requested_by = $1 AND operation_id = $2",
+                 WHERE tenant_id = $1 AND requested_by = $2 AND operation_id = $3",
             )
+            .bind(&self.tenant_id)
             .bind(&job.requested_by)
             .bind(job.operation_id.0.as_slice())
             .fetch_one(&mut *tx)
@@ -311,6 +347,44 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
             .map_err(|e| format!("existing admission lookup failed: {e}"))?;
             if existing.as_slice() != job.admission_digest.0.as_slice() {
                 return Err("conflicting dispatch job already admitted for operation_id".into());
+            }
+            if let Some(closed) = job.closed_mandate {
+                let bound: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM broker_daemon_closed_mandates
+                        WHERE tenant_id = $1 AND closed_mandate = $2
+                          AND requested_by = $3 AND operation_id = $4
+                     )",
+                )
+                .bind(&self.tenant_id)
+                .bind(closed.0.as_slice())
+                .bind(&job.requested_by)
+                .bind(job.operation_id.0.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("closed mandate binding lookup failed: {e}"))?;
+                if !bound {
+                    return Err("closed-mandate consumption binding missing".into());
+                }
+            }
+            if let Some(nonce) = job.authenticated_nonce {
+                let bound: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM broker_daemon_authenticated_nonces
+                        WHERE tenant_id = $1 AND requested_by = $2
+                          AND nonce = $3 AND operation_id = $4
+                     )",
+                )
+                .bind(&self.tenant_id)
+                .bind(&job.requested_by)
+                .bind(nonce.0.as_slice())
+                .bind(job.operation_id.0.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("authenticated nonce binding lookup failed: {e}"))?;
+                if !bound {
+                    return Err("authenticated nonce binding missing".into());
+                }
             }
         } else {
             sqlx::query(
@@ -324,12 +398,53 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
             .execute(&mut *tx)
             .await
             .map_err(|e| format!("broker_daemon_dispatches insert failed: {e}"))?;
+
+            if let Some(closed) = job.closed_mandate {
+                let consumed = sqlx::query(
+                    "INSERT INTO broker_daemon_closed_mandates(
+                        tenant_id, closed_mandate, requested_by, operation_id
+                     ) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (tenant_id, closed_mandate) DO NOTHING",
+                )
+                .bind(&self.tenant_id)
+                .bind(closed.0.as_slice())
+                .bind(&job.requested_by)
+                .bind(job.operation_id.0.as_slice())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("broker_daemon_closed_mandates insert failed: {e}"))?
+                .rows_affected();
+                if consumed != 1 {
+                    return Err("closed mandate already consumed".into());
+                }
+            }
+
+            if let Some(nonce) = job.authenticated_nonce {
+                let consumed = sqlx::query(
+                    "INSERT INTO broker_daemon_authenticated_nonces(
+                        tenant_id, requested_by, nonce, operation_id
+                     ) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (tenant_id, requested_by, nonce) DO NOTHING",
+                )
+                .bind(&self.tenant_id)
+                .bind(&job.requested_by)
+                .bind(nonce.0.as_slice())
+                .bind(job.operation_id.0.as_slice())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("broker_daemon_authenticated_nonces insert failed: {e}"))?
+                .rows_affected();
+                if consumed != 1 {
+                    return Err("authenticated nonce already consumed".into());
+                }
+            }
         }
 
         let row = sqlx::query(
             "SELECT state, fence FROM broker_daemon_dispatches
-             WHERE requested_by = $1 AND operation_id = $2",
+             WHERE tenant_id = $1 AND requested_by = $2 AND operation_id = $3",
         )
+        .bind(&self.tenant_id)
         .bind(&job.requested_by)
         .bind(job.operation_id.0.as_slice())
         .fetch_one(&mut *tx)
@@ -368,9 +483,21 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
             .await
             .map_err(|e| e.to_string())?;
         let row = sqlx::query(
-            "SELECT state, attempts, fence, result FROM broker_daemon_dispatches
-             WHERE requested_by = $1 AND operation_id = $2",
+            "SELECT
+                 d.state,
+                 d.attempts,
+                 d.fence,
+                 d.result,
+                 d.receipt,
+                 e.reason AS reconciliation_reason
+             FROM broker_daemon_dispatches d
+             LEFT JOIN broker_reconciliation_escalations e
+               ON e.tenant_id = d.tenant_id
+              AND e.requested_by = d.requested_by
+              AND e.operation_id = d.operation_id
+             WHERE d.tenant_id = $1 AND d.requested_by = $2 AND d.operation_id = $3",
         )
+        .bind(&self.tenant_id)
         .bind(requested_by)
         .bind(operation_id.0.as_slice())
         .fetch_optional(&mut *tx)
@@ -379,12 +506,24 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
         tx.commit()
             .await
             .map_err(|e| format!("dispatch commit failed: {e}"))?;
-        Ok(row.map(|r| DispatchStatusView {
-            operation_id: operation_id.to_hex(),
-            state: r.get("state"),
-            attempts: r.get("attempts"),
-            fence: r.get("fence"),
-            result: r.get("result"),
+        Ok(row.map(|r| {
+            let receipt: Option<Vec<u8>> = r.get("receipt");
+            let execution_receipt_digest = receipt
+                .as_deref()
+                .map(|raw| Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, raw).to_hex());
+            let execution_receipt_hex = receipt.as_deref().map(hex::encode);
+            let reconciliation_reason: Option<String> = r.get("reconciliation_reason");
+            DispatchStatusView {
+                operation_id: operation_id.to_hex(),
+                state: r.get("state"),
+                attempts: r.get("attempts"),
+                fence: r.get("fence"),
+                result: r.get("result"),
+                execution_receipt_digest,
+                execution_receipt_hex,
+                reconciliation_escalated: reconciliation_reason.is_some(),
+                reconciliation_reason,
+            }
         }))
     }
 }
@@ -393,26 +532,110 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
 /// PostgreSQL server.
 #[derive(Default)]
 pub struct InMemoryBrokerDispatchEnqueue {
-    jobs: Mutex<HashMap<(String, Digest32), FencedDispatchJob>>,
+    inner: Mutex<InMemoryEnqueueState>,
+}
+
+#[derive(Default)]
+struct InMemoryEnqueueState {
+    jobs: HashMap<(String, Digest32), FencedDispatchJob>,
+    statuses: HashMap<(String, Digest32), DispatchStatusView>,
+    closed_mandates: HashMap<Digest32, (String, Digest32)>,
+    nonces: HashMap<(String, Digest32), Digest32>,
 }
 
 impl InMemoryBrokerDispatchEnqueue {
     pub fn list_jobs(&self) -> Vec<FencedDispatchJob> {
-        self.jobs.lock().unwrap().values().cloned().collect()
+        self.inner.lock().unwrap().jobs.values().cloned().collect()
+    }
+
+    /// Update the simulated dispatch status/receipt (for unit/HTTP tests).
+    pub fn set_status(
+        &self,
+        requested_by: &str,
+        operation_id: Digest32,
+        state: impl Into<String>,
+        attempts: i32,
+        fence: i64,
+        receipt: Option<&[u8]>,
+        reconciliation_reason: Option<String>,
+    ) {
+        let mut guard = self.inner.lock().unwrap();
+        let execution_receipt_digest =
+            receipt.map(|raw| Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, raw).to_hex());
+        let execution_receipt_hex = receipt.map(hex::encode);
+        guard.statuses.insert(
+            (requested_by.to_owned(), operation_id),
+            DispatchStatusView {
+                operation_id: operation_id.to_hex(),
+                state: state.into(),
+                attempts,
+                fence,
+                result: None,
+                execution_receipt_digest,
+                execution_receipt_hex,
+                reconciliation_escalated: reconciliation_reason.is_some(),
+                reconciliation_reason,
+            },
+        );
     }
 }
 
 #[async_trait]
 impl BrokerDispatchEnqueue for InMemoryBrokerDispatchEnqueue {
     async fn enqueue(&self, job: &FencedDispatchJob) -> Result<EnqueuedDispatch, String> {
-        let mut guard = self.jobs.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
         let key = (job.requested_by.clone(), job.operation_id);
-        if let Some(existing) = guard.get(&key) {
+        if let Some(existing) = guard.jobs.get(&key) {
             if existing.admission_digest != job.admission_digest {
                 return Err("conflicting dispatch job already admitted for operation_id".into());
             }
+            if let Some(closed) = job.closed_mandate {
+                if guard.closed_mandates.get(&closed) != Some(&key) {
+                    return Err("closed-mandate consumption binding missing".into());
+                }
+            }
+            if let Some(nonce) = job.authenticated_nonce {
+                if guard.nonces.get(&(job.requested_by.clone(), nonce)) != Some(&job.operation_id) {
+                    return Err("authenticated nonce binding missing".into());
+                }
+            }
         } else {
-            guard.insert(key, job.clone());
+            if let Some(closed) = job.closed_mandate {
+                if guard.closed_mandates.contains_key(&closed) {
+                    return Err("closed mandate already consumed".into());
+                }
+            }
+            if let Some(nonce) = job.authenticated_nonce {
+                if guard
+                    .nonces
+                    .contains_key(&(job.requested_by.clone(), nonce))
+                {
+                    return Err("authenticated nonce already consumed".into());
+                }
+            }
+            if let Some(closed) = job.closed_mandate {
+                guard.closed_mandates.insert(closed, key.clone());
+            }
+            if let Some(nonce) = job.authenticated_nonce {
+                guard
+                    .nonces
+                    .insert((job.requested_by.clone(), nonce), job.operation_id);
+            }
+            guard.jobs.insert(key.clone(), job.clone());
+            guard.statuses.insert(
+                key,
+                DispatchStatusView {
+                    operation_id: job.operation_id.to_hex(),
+                    state: "READY".into(),
+                    attempts: 0,
+                    fence: 0,
+                    result: None,
+                    execution_receipt_digest: None,
+                    execution_receipt_hex: None,
+                    reconciliation_escalated: false,
+                    reconciliation_reason: None,
+                },
+            );
         }
         Ok(EnqueuedDispatch {
             operation_id: job.operation_id.to_hex(),
@@ -428,16 +651,11 @@ impl BrokerDispatchEnqueue for InMemoryBrokerDispatchEnqueue {
         requested_by: &str,
         operation_id: Digest32,
     ) -> Result<Option<DispatchStatusView>, String> {
-        let guard = self.jobs.lock().unwrap();
+        let guard = self.inner.lock().unwrap();
         Ok(guard
+            .statuses
             .get(&(requested_by.to_owned(), operation_id))
-            .map(|_| DispatchStatusView {
-                operation_id: operation_id.to_hex(),
-                state: "READY".into(),
-                attempts: 0,
-                fence: 0,
-                result: None,
-            }))
+            .cloned())
     }
 }
 
@@ -459,6 +677,10 @@ pub struct ProtectedAdmissionRequest {
     pub required_channels: Vec<String>,
     #[serde(default)]
     pub payload: Value,
+    #[serde(default)]
+    pub closed_mandate: Option<Digest32>,
+    #[serde(default)]
+    pub authenticated_nonce: Option<Digest32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -580,6 +802,8 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             required_channels: req.required_channels.clone(),
             payload: req.payload.clone(),
             admission_digest,
+            closed_mandate: req.closed_mandate,
+            authenticated_nonce: req.authenticated_nonce,
         };
         self.queue
             .enqueue(&job)

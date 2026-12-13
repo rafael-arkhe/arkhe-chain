@@ -384,6 +384,53 @@ impl PgDispatchJournal {
             .await
     }
 
+    async fn verify_consumption_bindings_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        caller: &str,
+        operation: Digest32,
+        closed: Option<Digest32>,
+        nonce: Option<Digest32>,
+    ) -> Result<(), String> {
+        if let Some(closed) = closed {
+            let same: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                   SELECT 1 FROM broker_closed_consumption
+                   WHERE tenant_id = $1 AND closed = $2 AND caller = $3 AND operation = $4
+                 )",
+            )
+            .bind(&self.tenant)
+            .bind(&closed.0[..])
+            .bind(caller)
+            .bind(&operation.0[..])
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if !same {
+                return Err("closed-mandate consumption binding missing".into());
+            }
+        }
+        if let Some(nonce) = nonce {
+            let same: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                   SELECT 1 FROM broker_authenticated_consumption
+                   WHERE tenant_id = $1 AND caller = $2 AND nonce = $3 AND operation = $4
+                 )",
+            )
+            .bind(&self.tenant)
+            .bind(caller)
+            .bind(&nonce.0[..])
+            .bind(&operation.0[..])
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if !same {
+                return Err("authenticated nonce binding missing".into());
+            }
+        }
+        Ok(())
+    }
+
     async fn reserve_inner_async(
         &self,
         caller: &str,
@@ -444,42 +491,8 @@ impl PgDispatchJournal {
                 return Err("broker parameter/policy conflict".into());
             }
             ReserveOutcome::Replay | ReserveOutcome::Uncertain => {
-                if let Some(closed) = closed {
-                    let same: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM broker_closed_consumption
-                           WHERE tenant_id = $1 AND closed = $2 AND caller = $3 AND operation = $4
-                         )",
-                    )
-                    .bind(&self.tenant)
-                    .bind(&closed.0[..])
-                    .bind(caller)
-                    .bind(&operation.0[..])
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    if !same {
-                        return Err("closed-mandate consumption binding missing".into());
-                    }
-                }
-                if let Some(nonce) = nonce {
-                    let same: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM broker_authenticated_consumption
-                           WHERE tenant_id = $1 AND caller = $2 AND nonce = $3 AND operation = $4
-                         )",
-                    )
-                    .bind(&self.tenant)
-                    .bind(caller)
-                    .bind(&nonce.0[..])
-                    .bind(&operation.0[..])
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    if !same {
-                        return Err("authenticated nonce binding missing".into());
-                    }
-                }
+                self.verify_consumption_bindings_tx(&mut tx, caller, operation, closed, nonce)
+                    .await?;
                 let result = match old_tuple {
                     Some((_, status, Some(receipt))) if status == "COMPLETED" => {
                         Reservation::Replay(receipt)
@@ -511,7 +524,8 @@ impl PgDispatchJournal {
 
         if inserted.rows_affected() == 0 {
             // Another concurrent broker node inserted the same slot simultaneously.
-            // Re-read the committed/locked row and return Uncertain/Replay/Conflict cleanly.
+            // Re-read the committed/locked row and verify both binding and single-use
+            // closed-mandate / authenticated-nonce consumption bindings before returning.
             let raced = sqlx::query(
                 "SELECT binding, status, receipt
                  FROM broker_dispatch
@@ -530,6 +544,8 @@ impl PgDispatchJournal {
             if old_binding != binding.0 {
                 return Err("broker parameter/policy conflict".into());
             }
+            self.verify_consumption_bindings_tx(&mut tx, caller, operation, closed, nonce)
+                .await?;
             let result = match (status.as_str(), receipt) {
                 ("COMPLETED", Some(r)) => Reservation::Replay(r),
                 ("UNCERTAIN", None) => Reservation::Uncertain,

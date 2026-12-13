@@ -4,12 +4,12 @@
 
 use axum::Router;
 
-pub struct TelemetryGuard(arkhe_telemetry::TelemetryGuard);
+pub struct TelemetryGuard(Option<opentelemetry_sdk::trace::SdkTracerProvider>);
 
 impl TelemetryGuard {
     pub fn shutdown(self) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.block_on(self.0.shutdown());
+            handle.block_on(arkhe_telemetry::shutdown(self.0));
         }
     }
 }
@@ -18,9 +18,9 @@ pub async fn init(service_name: &'static str) -> Result<Option<TelemetryGuard>, 
     let default_filter = format!("info,{}=info", service_name.replace('-', "_"));
     arkhe_telemetry::init(service_name, &default_filter)
         .await
-        .map(|guard| Some(TelemetryGuard(guard)))
+        .map(|provider| Some(TelemetryGuard(provider)))
 }
 
 pub fn instrument_http(app: Router) -> Router {
-    arkhe_telemetry::instrument_layers(app)
+    arkhe_telemetry::http::instrument(app)
 }

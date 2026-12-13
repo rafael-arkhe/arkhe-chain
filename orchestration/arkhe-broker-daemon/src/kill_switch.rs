@@ -174,6 +174,26 @@ fn unix_now_ns() -> i64 {
         .unwrap_or(0)
 }
 
+fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create kill-switch socket dir: {e}"))?;
+    }
+    if socket_path.exists() {
+        std::fs::remove_file(socket_path)
+            .map_err(|e| format!("remove stale kill-switch socket: {e}"))?;
+    }
+    let listener = UnixListener::bind(socket_path)
+        .map_err(|e| format!("bind kill-switch socket {}: {e}", socket_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o660))
+            .map_err(|e| format!("chmod kill-switch socket: {e}"))?;
+    }
+    Ok(listener)
+}
+
 /// Bind and serve the restricted Unix domain socket for kill-switch and health commands.
 /// Authenticates every peer exclusively via Linux `SO_PEERCRED` (`peer_cred()`).
 pub async fn serve_unix_socket(
@@ -435,7 +455,7 @@ async fn handle_peer(
                 },
             }
         }
-        Ok(KillSwitchCommand::Status) | Ok(KillSwitchCommand::Health) => match controller.state() {
+        Ok(KillSwitchCommand::Status) => match controller.state() {
             Ok(state) => KillSwitchResponse {
                 ok: true,
                 engaged: state.engaged,
