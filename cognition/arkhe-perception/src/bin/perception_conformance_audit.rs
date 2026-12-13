@@ -13,50 +13,92 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--output-dir" => {
-                if let Some(val) = args.next() {
-                    out_dir = PathBuf::from(val);
-                }
+                let val = args.next().ok_or("argumento ausente após --output-dir")?;
+                out_dir = PathBuf::from(val);
             }
             "--commit-sha" => {
-                options.commit_sha = args.next();
+                let sha = args
+                    .next()
+                    .ok_or("argumento ausente após --commit-sha")?
+                    .trim()
+                    .to_ascii_lowercase();
+                options.commit_sha = Some(sha);
+            }
+            "--timestamp" => {
+                let ts = args
+                    .next()
+                    .ok_or("argumento ausente após --timestamp")?
+                    .trim()
+                    .to_string();
+                options.generated_at_utc = Some(ts);
             }
             "--branch" => {
-                options.branch = args.next();
+                let branch = args
+                    .next()
+                    .ok_or("argumento ausente após --branch")?
+                    .trim()
+                    .to_string();
+                options.branch = Some(branch);
             }
             "--hil-orin" => {
                 options.hil_orin = true;
             }
             "--trt-engine" => {
-                options.trt_engine_path = args.next().map(PathBuf::from);
+                options.trt_engine_path = Some(PathBuf::from(
+                    args.next().ok_or("argumento ausente após --trt-engine")?,
+                ));
             }
             "--stereo-dataset" => {
-                options.stereo_dataset_dir = args.next().map(PathBuf::from);
+                options.stereo_dataset_dir = Some(PathBuf::from(
+                    args.next()
+                        .ok_or("argumento ausente após --stereo-dataset")?,
+                ));
             }
             "--worker-cmd" => {
-                options.worker_command = args.next().map(PathBuf::from);
+                options.worker_command = Some(PathBuf::from(
+                    args.next().ok_or("argumento ausente após --worker-cmd")?,
+                ));
             }
             other if !other.starts_with("--") => {
                 out_dir = PathBuf::from(other);
             }
             unknown => {
-                return Err(format!("argumento desconhecido: {unknown}").into());
+                return Err(format!("opção desconhecida: {unknown}").into());
             }
         }
     }
 
     let report = run_conformance_audit_with_options(&options);
     write_audit_artifacts(&report, &out_dir)?;
+    let not_verified_count = report
+        .invariants
+        .iter()
+        .filter(|inv| inv.status == "NOT_VERIFIED")
+        .count();
+    let failed_invariants: Vec<&str> = report
+        .invariants
+        .iter()
+        .filter(|inv| inv.status == "FAIL")
+        .map(|inv| inv.id.as_str())
+        .collect();
+
     println!(
-        "Auditoria de percepção concluída: {} ({}/{}, backend={}, hw_accel={}) em {}",
+        "Auditoria de percepção concluída: {} ({}/{} PASS, {} NOT_VERIFIED, backend={}, hw_accel={}, commit={}) em {}",
         report.overall_status,
         report.passed_invariants,
         report.total_invariants,
+        not_verified_count,
         report.vision_backend,
         report.hardware_accelerated,
+        report.target.commit_sha,
         out_dir.display()
     );
-    if report.overall_status != "PASS" {
-        return Err("uma ou mais invariantes PC-1..PC-6 falharam na auditoria".into());
+    if !failed_invariants.is_empty() {
+        return Err(format!(
+            "uma ou mais invariantes estruturais falharam na auditoria: {}",
+            failed_invariants.join(", ")
+        )
+        .into());
     }
     Ok(())
 }

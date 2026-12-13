@@ -32,6 +32,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any
 
@@ -52,6 +53,7 @@ CONSOLIDATED_SCHEMA_VERSION = "humanoid-consolidated-conformance-report/v2"
 RELEASE_MANIFEST_SCHEMA_VERSION = "humanoid-release-manifest/v1"
 TRUSTED_KEYS_SCHEMA_VERSION = "humanoid-trusted-keys/v1"
 SPEC_DOCUMENT_PATH = "docs/humanoid/architecture-spec-v1.md"
+PRIMARY_REPOSITORY = "rafael-arkhe/arkhe-chain"
 
 VALID_STATUSES = frozenset({"PASS", "FAIL", "NOT_VERIFIED"})
 RELEASE_BLOCKERS: tuple[str, ...] = ("MG-6", "PC-3", "PC-6", "CG-3", "CG-7")
@@ -329,6 +331,55 @@ def _validate_signed_attestation_file(
     return envelope, payload, errors
 
 
+def _resolve_git_head_sha(repo_dir: Path | None = None) -> str:
+    cwd = repo_dir or Path(__file__).resolve().parents[1]
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"falha ao executar 'git rev-parse HEAD' em {cwd}: {exc}") from exc
+
+    sha = completed.stdout.strip().lower()
+    if not HEX40_RE.match(sha):
+        raise RuntimeError(
+            f"saída inválida de 'git rev-parse HEAD' em {cwd}: {sha!r} (esperado SHA-1 hex de 40 caracteres)"
+        )
+    return sha
+
+
+def _parse_expected_repo_shas(entries: list[str] | None) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw in entries or []:
+        if "=" not in raw:
+            raise ValueError(
+                f"formato inválido em --expected-repo-sha ({raw!r}); esperado <repo>=<sha>"
+            )
+        repo, sha = raw.split("=", 1)
+        repo = repo.strip()
+        sha = sha.strip().lower()
+        if not repo:
+            raise ValueError(
+                f"repositório ausente em --expected-repo-sha ({raw!r}); esperado <repo>=<sha>"
+            )
+        if not HEX40_RE.match(sha):
+            raise ValueError(
+                f"commit SHA inválido em --expected-repo-sha para '{repo}': {sha!r} "
+                f"(esperado SHA-1 hex de 40 caracteres)"
+            )
+        existing = parsed.get(repo)
+        if existing is not None and existing != sha:
+            raise ValueError(
+                f"--expected-repo-sha conflitante para '{repo}': {existing} != {sha}"
+            )
+        parsed[repo] = sha
+    return parsed
+
+
 def consolidate_reports(
     audits_dir: Path,
     *,
@@ -337,6 +388,10 @@ def consolidate_reports(
     max_age_seconds: int = DEFAULT_MAX_ATTESTATION_AGE_SECONDS,
     require_hil_runner: bool = False,
     generated_at_utc: str | None = None,
+    expected_repo_shas: dict[str, str] | None = None,
+    require_head_sha: bool = False,
+    head_sha: str | None = None,
+    primary_repository: str = PRIMARY_REPOSITORY,
 ) -> dict[str, Any]:
     now_dt = parse_utc_iso(generated_at_utc) if generated_at_utc else datetime.now(timezone.utc)
     timestamp = generated_at_utc or now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -348,8 +403,53 @@ def consolidate_reports(
     trusted_keys, key_errors = _load_trusted_keys(keys_file)
     validation_errors.extend(key_errors)
 
-    expected_repo_shas, manifest_errors = _load_release_manifest(manifest_file)
+    manifest_shas, manifest_errors = _load_release_manifest(manifest_file)
     validation_errors.extend(manifest_errors)
+
+    resolved_expected_shas: dict[str, str] = dict(manifest_shas)
+    for repo, sha in (expected_repo_shas or {}).items():
+        normalized = sha.strip().lower() if isinstance(sha, str) else ""
+        if not isinstance(repo, str) or not repo.strip() or not HEX40_RE.match(normalized):
+            validation_errors.append(
+                f"Commit esperado inválido para repositório {repo!r}: {sha!r} "
+                f"(esperado SHA-1 hex de 40 caracteres)"
+            )
+        else:
+            repo_name = repo.strip()
+            existing_manifest_sha = resolved_expected_shas.get(repo_name)
+            if existing_manifest_sha is not None and existing_manifest_sha != normalized:
+                validation_errors.append(
+                    f"Commit esperado conflitante para repositório '{repo_name}': "
+                    f"release_manifest={existing_manifest_sha} != --expected-repo-sha={normalized}"
+                )
+            resolved_expected_shas[repo_name] = normalized
+
+    if require_head_sha:
+        resolved_head: str | None = None
+        if head_sha is not None:
+            normalized_head = head_sha.strip().lower()
+            if HEX40_RE.match(normalized_head):
+                resolved_head = normalized_head
+            else:
+                validation_errors.append(
+                    f"HEAD SHA fornecido inválido para '{primary_repository}': {head_sha!r}"
+                )
+        else:
+            try:
+                resolved_head = _resolve_git_head_sha()
+            except RuntimeError as exc:
+                validation_errors.append(
+                    f"Erro de frescor HEAD para '{primary_repository}': {exc}"
+                )
+
+        if resolved_head is not None:
+            pinned = resolved_expected_shas.get(primary_repository)
+            if pinned is not None and pinned != resolved_head:
+                validation_errors.append(
+                    f"Erro de frescor HEAD para '{primary_repository}': "
+                    f"commit fixado ({pinned}) diverge de git HEAD ({resolved_head})"
+                )
+            resolved_expected_shas[primary_repository] = resolved_head
 
     audited_commits: dict[str, str] = {}
     component_summaries: list[dict[str, Any]] = []
@@ -365,7 +465,7 @@ def consolidate_reports(
             expected_repository=expected_repo,
             expected_ids=expected_ids,
             trusted_keys=trusted_keys,
-            expected_repo_shas=expected_repo_shas,
+            expected_repo_shas=resolved_expected_shas,
             max_age_seconds=max_age_seconds,
             now_utc=now_dt,
             require_hil=require_hil_runner and expected_component == "PerceptionCore",
@@ -481,7 +581,7 @@ def consolidate_reports(
             expected_repository=expected_repo,
             expected_ids=expected_ids,
             trusted_keys=trusted_keys,
-            expected_repo_shas=expected_repo_shas,
+            expected_repo_shas=resolved_expected_shas,
             max_age_seconds=max_age_seconds,
             now_utc=now_dt,
             require_hil=False,
@@ -536,6 +636,13 @@ def consolidate_reports(
         if required_repo not in audited_commits:
             validation_errors.append(
                 f"Repositório obrigatório sem atestação verificada: '{required_repo}'"
+            )
+
+    for expected_repo, expected_sha in sorted(resolved_expected_shas.items()):
+        if expected_repo not in audited_commits and expected_repo not in REQUIRED_REPOSITORIES:
+            validation_errors.append(
+                f"Nenhum relatório válido encontrado para repositório esperado '{expected_repo}' "
+                f"(esperado commit {expected_sha})"
             )
 
     total_invariants = len(ALL_EXPECTED_INVARIANTS)
@@ -746,11 +853,35 @@ def main(argv: list[str] | None = None) -> int:
         help="Falha (código 1) se o veredito consolidado não for READY_FOR_HARDWARE.",
     )
     parser.add_argument(
+        "--require-head-sha",
+        action="store_true",
+        help=(
+            "Valida que relatórios de rafael-arkhe/arkhe-chain correspondem ao commit "
+            "HEAD atual (git rev-parse HEAD)."
+        ),
+    )
+    parser.add_argument(
+        "--expected-repo-sha",
+        action="append",
+        default=[],
+        metavar="REPO=SHA",
+        help=(
+            "Fixa o commit SHA-1 esperado (40 hex) para um repositório específico no formato "
+            "<repo>=<sha> (pode ser repetido)."
+        ),
+    )
+    parser.add_argument(
         "--timestamp",
         default=None,
         help="Timestamp UTC determinístico opcional (YYYY-MM-DDTHH:MM:SSZ).",
     )
     args = parser.parse_args(argv)
+
+    try:
+        expected_repo_shas = _parse_expected_repo_shas(args.expected_repo_sha)
+    except ValueError as exc:
+        print(f"ERRO: {exc}", file=sys.stderr)
+        return 1
 
     consolidated = consolidate_reports(
         args.audits_dir,
@@ -759,6 +890,8 @@ def main(argv: list[str] | None = None) -> int:
         max_age_seconds=args.max_age_seconds,
         require_hil_runner=args.require_hil_runner,
         generated_at_utc=args.timestamp,
+        expected_repo_shas=expected_repo_shas,
+        require_head_sha=args.require_head_sha,
     )
     markdown = render_markdown(consolidated)
 
