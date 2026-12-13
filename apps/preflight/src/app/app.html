@@ -338,6 +338,104 @@
     <!-- ========================================== -->
     @if (activeTab() === 'cockpit') {
       <div class="space-y-6">
+        <!-- Compact Horizontal Intake Strip (Drag & Drop Audio + JSON Ledger) -->
+        <app-accessible-file-upload
+          inputId="landing-intake-file-input"
+          variant="dropzone"
+          label="Importar Arquivos"
+          srLabelSuffix="de áudio ou Ledger JSON para verificação rápida"
+          tooltip="Arraste ou selecione arquivos WAV, MP3, FLAC, M4A ou Ledger JSON"
+          accept="audio/*,.json,application/json"
+          [multiple]="true"
+          dropHint="Arraste áudio ou Ledger JSON aqui para verificação rápida"
+          formatHint="WAV · MP3 · FLAC · M4A · JSON"
+          (filesSelected)="handleIntakeFiles($event)"
+          (unsupportedFilesDropped)="handleUnsupportedIntakeFiles($event)" />
+
+        <!-- JUMBF Structural Notice Bar(s) for Locally Uploaded Audio -->
+        @for (notice of localJumbfNotices(); track notice.target) {
+          @if (notice.scan.detected) {
+            <section
+              aria-label="Aviso de leitura estrutural JUMBF"
+              [attr.data-testid]="'jumbf-notice-' + notice.target"
+              class="rounded-2xl border border-amber-500/40 bg-amber-500/10 backdrop-blur-md px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div class="flex items-start lg:items-center gap-3 min-w-0">
+                <mat-icon class="text-[20px] text-amber-400 mt-0.5 lg:mt-0 shrink-0" svgIcon="warning"></mat-icon>
+                <div class="space-y-0.5 min-w-0">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-xs font-semibold text-amber-300">Leitura Estrutural JUMBF (Navegador)</span>
+                    <span class="text-[11px] font-mono text-slate-200 bg-slate-950/70 border border-slate-700/70 px-2 py-0.5 rounded-lg">
+                      Alvo {{ notice.target }} · {{ notice.fileName }}
+                    </span>
+                    <span class="text-[10px] font-mono uppercase text-amber-200 bg-amber-950/60 border border-amber-700/50 px-1.5 py-0.5 rounded">
+                      {{ notice.scan.container }} / {{ notice.scan.boxType || 'jumb' }}
+                    </span>
+                  </div>
+                  <p class="text-xs text-slate-200">
+                    Manifesto C2PA detectado
+                    · Gerador: <span class="font-medium text-white">{{ notice.scan.claimGenerator || 'Não informado' }}</span>
+                    @if (notice.scan.title) {
+                      · Título: <span class="font-medium text-white">{{ notice.scan.title }}</span>
+                    }
+                    · Hard Binding SHA-256:
+                    <span
+                      class="font-mono font-semibold"
+                      [class.text-emerald-300]="notice.status.hard_binding === 'match'"
+                      [class.text-rose-300]="notice.status.hard_binding === 'mismatch'"
+                      [class.text-amber-300]="notice.status.hard_binding === 'not_checked'">
+                      {{ notice.status.hard_binding === 'match' ? 'compatível' : notice.status.hard_binding === 'mismatch' ? 'divergente' : 'não presente' }}
+                    </span>
+                  </p>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-2.5 lg:shrink-0">
+                <span class="text-[11px] font-mono text-amber-300 bg-slate-950/70 border border-amber-500/30 px-2.5 py-1 rounded-lg">
+                  Assinatura X.509 requer validação via CLI
+                </span>
+                <button
+                  type="button"
+                  [attr.data-testid]="'jumbf-download-cli-btn-' + notice.target"
+                  (click)="downloadPythonScript()"
+                  class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer">
+                  <mat-icon class="text-sm text-amber-400" svgIcon="download"></mat-icon>
+                  <span>Baixar Script Python</span>
+                </button>
+              </div>
+            </section>
+          } @else {
+            <section
+              aria-label="Aviso de manifesto C2PA ausente"
+              [attr.data-testid]="'jumbf-missing-' + notice.target"
+              class="rounded-2xl border border-rose-500/40 bg-rose-950/30 backdrop-blur-md px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div class="flex items-start lg:items-center gap-3 min-w-0">
+                <mat-icon class="text-[20px] text-rose-400 mt-0.5 lg:mt-0 shrink-0" svgIcon="error_outline"></mat-icon>
+                <div class="space-y-0.5 min-w-0">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-xs font-semibold text-rose-300">Manifesto C2PA Ausente (Leitura JUMBF)</span>
+                    <span class="text-[11px] font-mono text-slate-200 bg-slate-950/70 border border-slate-700/70 px-2 py-0.5 rounded-lg">
+                      Alvo {{ notice.target }} · {{ notice.fileName }}
+                    </span>
+                  </div>
+                  <p class="text-xs text-slate-200">
+                    Nenhum superbox JUMBF C2PA encontrado no contêiner <span class="font-mono text-rose-200">{{ notice.scan.container }}</span>.
+                    Os sinalizadores de demonstração C2PA foram limpos e <span class="font-mono text-rose-300">I10v{{ notice.target }}</span> foi marcado como ausente.
+                  </p>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-2.5 lg:shrink-0">
+                <button
+                  type="button"
+                  [attr.data-testid]="'jumbf-download-cli-btn-' + notice.target"
+                  (click)="downloadPythonScript()"
+                  class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer">
+                  <mat-icon class="text-sm text-rose-300" svgIcon="download"></mat-icon>
+                  <span>Baixar Script Python</span>
+                </button>
+              </div>
+            </section>
+          }
+        }
+
         <!-- Status Banner -->
         @if (verificationReport(); as rep) {
           <div 
@@ -759,9 +857,9 @@
                   inputId="audio-a-upload-input"
                   label="Carregar"
                   srLabelSuffix="arquivo de áudio para Deck A"
-                  tooltip="Substituir por arquivo local"
+                  tooltip="Arraste ou selecione um arquivo de áudio local"
                   accept="audio/*"
-                  (fileSelected)="handleAudioFileUpload('A', $event)" />
+                  (filesSelected)="handleAudioFilesDrop('A', $event)" />
                 <button 
                   type="button"
                   (click)="tamperAudio('A')"
@@ -870,9 +968,9 @@
                   inputId="audio-b-upload-input"
                   label="Carregar"
                   srLabelSuffix="arquivo de áudio para Deck B"
-                  tooltip="Substituir por arquivo local"
+                  tooltip="Arraste ou selecione um arquivo de áudio local"
                   accept="audio/*"
-                  (fileSelected)="handleAudioFileUpload('B', $event)" />
+                  (filesSelected)="handleAudioFilesDrop('B', $event)" />
                 <button 
                   type="button"
                   (click)="tamperAudio('B')"
@@ -1095,7 +1193,17 @@
                   Esta verificação cumpre o contrato do verificador em conformidade com o script oficial de release <code class="text-cyan-400">{{ preflightVersion.downloadFilename }}</code>.
                 </p>
               </div>
-              <div class="mt-6 flex justify-end">
+              <div class="mt-6 flex flex-wrap items-center justify-end gap-2">
+                @if (chk.id === 'I10vA' || chk.id === 'I10vB' || chk.id === 'I10c') {
+                  <button
+                    type="button"
+                    data-testid="modal-download-cli-btn"
+                    (click)="downloadPythonScript()"
+                    class="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer">
+                    <mat-icon class="text-sm text-amber-300" svgIcon="download"></mat-icon>
+                    <span>Baixar {{ preflightVersion.downloadFilename }}</span>
+                  </button>
+                }
                 <button
                   type="button"
                   (click)="selectedCheck.set(null)"
@@ -1308,15 +1416,33 @@
             <div class="space-y-2 text-xs">
               <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-400">Integridade JUMBF (I10v)</span>
-                <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paAVerified().integrity }}</span>
+                <span
+                  class="font-mono font-bold uppercase"
+                  [class.text-emerald-400]="c2paAVerified().integrity === 'valid'"
+                  [class.text-amber-400]="c2paAVerified().integrity === 'structural_only' || c2paAVerified().integrity === 'scanning'"
+                  [class.text-rose-400]="c2paAVerified().integrity !== 'valid' && c2paAVerified().integrity !== 'structural_only' && c2paAVerified().integrity !== 'scanning'">
+                  {{ c2paAVerified().integrity }}
+                </span>
               </div>
               <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-400">Assinatura Digital X.509</span>
-                <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paAVerified().signature }}</span>
+                <span
+                  class="font-mono font-bold uppercase"
+                  [class.text-emerald-400]="c2paAVerified().signature === 'valid'"
+                  [class.text-amber-400]="c2paAVerified().signature === 'not_checked_browser'"
+                  [class.text-rose-400]="c2paAVerified().signature !== 'valid' && c2paAVerified().signature !== 'not_checked_browser'">
+                  {{ c2paAVerified().signature }}
+                </span>
               </div>
               <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-400">Hard Binding SHA-256 (I3)</span>
-                <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paAVerified().hard_binding }}</span>
+                <span
+                  class="font-mono font-bold uppercase"
+                  [class.text-emerald-400]="c2paAVerified().hard_binding === 'match'"
+                  [class.text-amber-400]="c2paAVerified().hard_binding === 'not_checked'"
+                  [class.text-rose-400]="c2paAVerified().hard_binding !== 'match' && c2paAVerified().hard_binding !== 'not_checked'">
+                  {{ c2paAVerified().hard_binding }}
+                </span>
               </div>
             </div>
 
@@ -1363,15 +1489,33 @@
             <div class="space-y-2 text-xs">
               <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-400">Integridade JUMBF (I10v)</span>
-                <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paBVerified().integrity }}</span>
+                <span
+                  class="font-mono font-bold uppercase"
+                  [class.text-emerald-400]="c2paBVerified().integrity === 'valid'"
+                  [class.text-amber-400]="c2paBVerified().integrity === 'structural_only' || c2paBVerified().integrity === 'scanning'"
+                  [class.text-rose-400]="c2paBVerified().integrity !== 'valid' && c2paBVerified().integrity !== 'structural_only' && c2paBVerified().integrity !== 'scanning'">
+                  {{ c2paBVerified().integrity }}
+                </span>
               </div>
               <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-400">Assinatura Digital X.509</span>
-                <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paBVerified().signature }}</span>
+                <span
+                  class="font-mono font-bold uppercase"
+                  [class.text-emerald-400]="c2paBVerified().signature === 'valid'"
+                  [class.text-amber-400]="c2paBVerified().signature === 'not_checked_browser'"
+                  [class.text-rose-400]="c2paBVerified().signature !== 'valid' && c2paBVerified().signature !== 'not_checked_browser'">
+                  {{ c2paBVerified().signature }}
+                </span>
               </div>
               <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-400">Hard Binding SHA-256 (I3)</span>
-                <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paBVerified().hard_binding }}</span>
+                <span
+                  class="font-mono font-bold uppercase"
+                  [class.text-emerald-400]="c2paBVerified().hard_binding === 'match'"
+                  [class.text-amber-400]="c2paBVerified().hard_binding === 'not_checked'"
+                  [class.text-rose-400]="c2paBVerified().hard_binding !== 'match' && c2paBVerified().hard_binding !== 'not_checked'">
+                  {{ c2paBVerified().hard_binding }}
+                </span>
               </div>
             </div>
 
