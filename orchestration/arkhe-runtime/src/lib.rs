@@ -23,6 +23,7 @@ pub mod ap2_role_connector;
 pub mod authenticated_dispatch;
 #[cfg(feature = "cognition-full")]
 pub mod calibration;
+pub mod canonical_submission;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;
 pub mod cognition_bridge;
@@ -341,8 +342,8 @@ impl<R: PolicyResolver> Runtime<R> {
     ) -> Result<GovernedPipelineOutcome, GovernedPipelineError>
     where
         S: EvidenceReader + EvidenceCommitter,
-        J: AsyncDispatchJournal,
-        X: AsyncCapabilityExecutor,
+        J: AsyncDispatchJournal + ?Sized,
+        X: AsyncCapabilityExecutor + ?Sized,
     {
         // Layer 1: Bounded cognitive proposal (never holds execution authority).
         let evaluation = self

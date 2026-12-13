@@ -6,8 +6,8 @@ use arkhe_kernel::{
 use arkhe_runtime::{
     ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
     control_plane::{
-        self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
-        load_trust_store_from_json,
+        self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
+        PgBrokerDispatchEnqueue,
     },
     exec_dispatch::ExecAdapterCapabilityExecutor,
     lean_bridge::ConstitutionalLeanVerifier,
@@ -64,7 +64,7 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args().nth(1).as_deref() == Some("migrate") {
-        let telemetry = arkhe_telemetry::init("arkhe-runtime", "info,arkhe_runtime=info")
+        let telemetry = arkhe_runtime::telemetry::init("arkhe-runtime")
             .await
             .map_err(std::io::Error::other)?;
         PgWormGraph::migrate(&env::var("DATABASE_URL")?)
@@ -74,7 +74,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             service = "arkhe-runtime",
             "arkhe-sql migrations applied and checksums verified"
         );
-        arkhe_telemetry::shutdown(telemetry).await;
+        if let Some(guard) = telemetry {
+            let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+        }
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("audit-expectation") {
@@ -278,7 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
-    let app = arkhe_telemetry::http::instrument(app);
+    let app = arkhe_runtime::telemetry::instrument_http(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
@@ -291,6 +293,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await?;
-    arkhe_telemetry::shutdown(telemetry).await;
+    let _ = tokio::task::spawn_blocking(move || telemetry.shutdown()).await;
     Ok(())
 }

@@ -13,10 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arkhe_runtime::ap2_role_connector::{
-    ap2_role_service_router, Ap2RoleVerifier, Ap2RoleVerifierConfig, PgAp2NonceStore,
-    DEFAULT_CHALLENGE_TTL_SECS,
+    ap2_role_service_router, Ap2RoleVerifier, PgAp2NonceStore, DEFAULT_CHALLENGE_TTL_SECS,
 };
+use arkhe_runtime::canonical_submission::CanonicalRuntimeSubmissionConfig;
 use arkhe_runtime::key_custody::{decode_hex_32, load_signing_key_file};
+use arkhe_runtime::portable_wer::InMemoryEd25519Signer;
 use clap::Parser;
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
@@ -45,16 +46,19 @@ struct Cli {
     keys_dir: Option<PathBuf>,
     /// PostgreSQL connection URL for durable AP2 challenge nonces (or ARKHE_AP2_DATABASE_URL / DATABASE_URL).
     #[arg(long)]
-    kms_key_id: Option<String>,
-    /// Pinned Ed25519 public key (64 hex chars) of the KMS/HSM role key (or ARKHE_AP2_ROLE_KMS_PUBLIC_KEY_HEX).
-    #[arg(long)]
-    kms_public_key_hex: Option<String>,
-    /// Optional environment variable holding the bearer token for KMS authentication (or ARKHE_AP2_ROLE_KMS_TOKEN_ENV).
-    #[arg(long)]
-    kms_token_env: Option<String>,
+    database_url: Option<String>,
     /// Challenge nonce TTL in seconds (1..=3600; or ARKHE_AP2_CHALLENGE_TTL_SECS).
     #[arg(long)]
     challenge_ttl_secs: Option<i64>,
+    /// URL base do `arkhe-runtime` canônico para submissão governada de ações AP2 (ou ARKHE_RUNTIME_URL).
+    #[arg(long)]
+    runtime_url: Option<String>,
+    /// Bearer token opcional para autenticação no `arkhe-runtime` canônico (ou ARKHE_RUNTIME_TOKEN).
+    #[arg(long)]
+    runtime_token: Option<String>,
+    /// Submete imediatamente uma ação protegida ao pipeline canônico `POST /v1/work` e encerra.
+    #[arg(long)]
+    submit_protected_action: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,13 +68,6 @@ struct Ap2RoleConfigFile {
     trusted_issuer_keys: BTreeMap<String, String>,
     /// Map of trusted Shopping Agent / Merchant `iss` -> 64-char hex Ed25519 public key.
     trusted_checkout_keys: BTreeMap<String, String>,
-}
-
-fn decode_hex_32(raw: &str, label: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("{label} must decode to exactly 32 bytes"))
 }
 
 fn decode_key_map(
@@ -119,6 +116,35 @@ fn load_role_key(
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    let canonical_cfg = CanonicalRuntimeSubmissionConfig::from_cli_or_env(
+        cli.runtime_url.clone(),
+        cli.runtime_token.clone(),
+        "arkhe-ap2-role",
+    );
+    if let Some(action_summary) = cli.submit_protected_action.as_deref() {
+        let cfg = canonical_cfg.ok_or_else(|| {
+            "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório para --submit-protected-action"
+                .to_string()
+        })?;
+        let client = cfg
+            .build_client()
+            .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
+        let resp = client
+            .submit_protected_action("payment", action_summary, Some("ap2-role"))
+            .await
+            .map_err(|e| format!("falha ao submeter ação AP2 ao pipeline canônico: {e}"))?;
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return Ok(());
+    }
+    let canonical_runtime_url = if let Some(cfg) = canonical_cfg.as_ref() {
+        let _client = cfg
+            .build_client()
+            .map_err(|e| format!("configuração inválida de arkhe-runtime-client: {e}"))?;
+        Some(cfg.runtime_url.clone())
+    } else {
+        None
+    };
+
     let listen = cli
         .listen
         .or_else(|| std::env::var("ARKHE_AP2_ROLE_LISTEN").ok())
@@ -179,14 +205,12 @@ async fn run(cli: Cli) -> Result<(), String> {
     let nonce_store = PgAp2NonceStore::connect(&database_url).await?;
 
     let verifier = Arc::new(
-        Ap2RoleVerifier::with_pg_nonce_store(
-            Ap2RoleVerifierConfig {
-                role_id,
-                role_signing_key,
-                trusted_issuer_keys,
-                trusted_checkout_keys,
-            },
-            nonce_store,
+        Ap2RoleVerifier::new_with_signer_and_store(
+            role_id,
+            Arc::new(InMemoryEd25519Signer::new(role_signing_key)),
+            trusted_issuer_keys,
+            trusted_checkout_keys,
+            Arc::new(nonce_store),
         )?
         .with_challenge_ttl(challenge_ttl_secs)?,
     );
@@ -211,6 +235,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             "rolePublicKeyHex": role_vk_hex,
             "listenAddr": local_addr.to_string(),
             "challengeTtlSecs": challenge_ttl_secs,
+            "canonicalRuntimeUrl": canonical_runtime_url,
         }))
         .unwrap()
     );
