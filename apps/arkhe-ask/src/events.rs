@@ -449,10 +449,7 @@ impl PgProofJournal {
         pool: PgPool,
         custody: Option<Arc<AskCustodyConfig>>,
     ) -> Result<Self, String> {
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        crate::providers::pgvector::run_migrations_if_privileged(&pool).await?;
         let graph = Arc::new(WormGraph::new());
         let rows: Vec<(serde_json::Value, Option<String>, Option<serde_json::Value>)> =
             sqlx::query_as(
@@ -602,7 +599,18 @@ impl PgProofJournal {
 
     pub async fn enqueue(&self, event: &VerifiedEvent) -> Result<(), String> {
         event.envelope()?;
+        if event.proof.tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
+        let trace_context =
+            serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(&event.proof.tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let result = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
             VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -612,13 +620,14 @@ impl PgProofJournal {
         .bind(&event.event_id)
         .bind(&event.proof.tenant_id)
         .bind(payload)
-        .bind(serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?)
-        .execute(&self.pool)
+        .bind(trace_context)
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         if result.rows_affected() != 1 {
             return Err("event id bound to different payload".into());
         }
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -677,6 +686,10 @@ impl PgProofJournal {
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay")]
     pub async fn relay_once(&self, publisher: &dyn EventPublisher) -> Result<bool, String> {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let row: Option<(String, serde_json::Value,serde_json::Value)> = sqlx::query_as(
             "SELECT event_id,payload,trace_context FROM ask_verified_outbox WHERE published_at IS NULL
              ORDER BY created_at,event_id FOR UPDATE SKIP LOCKED LIMIT 1",
@@ -717,6 +730,11 @@ impl PgProofJournal {
         tx: &mut Transaction<'_, Postgres>,
         event: &VerifiedEvent,
     ) -> Result<EvidenceEnvelope, String> {
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(&event.proof.tenant_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let expected: Option<(String, serde_json::Value)> =
             sqlx::query_as("SELECT tenant_id,payload FROM ask_verified_outbox WHERE event_id=$1")
                 .bind(&event.event_id)
