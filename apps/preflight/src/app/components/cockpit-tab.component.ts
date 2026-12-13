@@ -240,7 +240,7 @@ import {SampleScenario} from '../services/sample-ledgers';
               </div>
               <div class="text-sm font-medium text-white mt-1">{{ currentLedger().target_a.title }}</div>
               <div class="text-xs text-slate-400">{{ currentLedger().target_a.artist }} ({{ currentLedger().target_a.year }})</div>
-              <div class="mt-2 text-[10px] font-mono text-slate-500 truncate">
+              <div class="mt-2 text-[10px] font-mono text-slate-400 truncate">
                 SHA-256: {{ audioAComputedSha() }}
               </div>
             </div>
@@ -279,7 +279,7 @@ import {SampleScenario} from '../services/sample-ledgers';
               </div>
               <div class="text-sm font-medium text-white mt-1">{{ currentLedger().target_b.title }}</div>
               <div class="text-xs text-slate-400">{{ currentLedger().target_b.artist }} ({{ currentLedger().target_b.year }})</div>
-              <div class="mt-2 text-[10px] font-mono text-slate-500 truncate">
+              <div class="mt-2 text-[10px] font-mono text-slate-400 truncate">
                 SHA-256: {{ audioBComputedSha() }}
               </div>
             </div>

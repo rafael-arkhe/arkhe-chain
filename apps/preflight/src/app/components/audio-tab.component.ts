@@ -45,20 +45,20 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
             <!-- Metadata & Hashes -->
             <div class="grid grid-cols-2 gap-2 mt-4 text-xs">
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60">
-                <span class="text-[10px] text-slate-500 block">Compositor / Artista</span>
+                <span class="text-[10px] text-slate-400 block">Compositor / Artista</span>
                 <span class="font-medium text-slate-200">{{ currentLedger().target_a.artist }} ({{ currentLedger().target_a.year }})</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60">
-                <span class="text-[10px] text-slate-500 block">Taxa de Amostragem</span>
+                <span class="text-[10px] text-slate-400 block">Taxa de Amostragem</span>
                 <span class="font-mono text-slate-200">44.100 Hz · 16-bit PCM</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60 col-span-2">
-                <span class="text-[10px] text-slate-500 block">SHA-256 Declarado no Ledger</span>
+                <span class="text-[10px] text-slate-400 block">SHA-256 Declarado no Ledger</span>
                 <span class="font-mono text-[11px] text-cyan-300 break-all">{{ currentLedger().target_a.sha256 }}</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60 col-span-2">
                 <div class="flex items-center justify-between">
-                  <span class="text-[10px] text-slate-500">SHA-256 Calculado em Tempo Real</span>
+                  <span class="text-[10px] text-slate-400">SHA-256 Calculado em Tempo Real</span>
                   <span
                     class="text-[10px] font-mono px-1.5 rounded"
                     [class.bg-emerald-950]="audioAComputedSha() === currentLedger().target_a.sha256"
@@ -74,7 +74,7 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
 
             <!-- Waveform Visualization -->
             <div class="mt-4 bg-slate-950 rounded-xl p-4 border border-slate-800 relative overflow-hidden">
-              <div class="flex items-center justify-between text-[10px] text-slate-500 mb-2 font-mono">
+              <div class="flex items-center justify-between text-[10px] text-slate-400 mb-2 font-mono">
                 <span>Osciloscópio PCM (0s - 3.2s)</span>
                 <span>{{ audioASizeKb() }} KB</span>
               </div>
@@ -155,20 +155,20 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
             <!-- Metadata & Hashes -->
             <div class="grid grid-cols-2 gap-2 mt-4 text-xs">
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60">
-                <span class="text-[10px] text-slate-500 block">Compositor / Artista</span>
+                <span class="text-[10px] text-slate-400 block">Compositor / Artista</span>
                 <span class="font-medium text-slate-200">{{ currentLedger().target_b.artist }} ({{ currentLedger().target_b.year }})</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60">
-                <span class="text-[10px] text-slate-500 block">Taxa de Amostragem</span>
+                <span class="text-[10px] text-slate-400 block">Taxa de Amostragem</span>
                 <span class="font-mono text-slate-200">44.100 Hz · 16-bit PCM</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60 col-span-2">
-                <span class="text-[10px] text-slate-500 block">SHA-256 Declarado no Ledger</span>
+                <span class="text-[10px] text-slate-400 block">SHA-256 Declarado no Ledger</span>
                 <span class="font-mono text-[11px] text-amber-300 break-all">{{ currentLedger().target_b.sha256 }}</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60 col-span-2">
                 <div class="flex items-center justify-between">
-                  <span class="text-[10px] text-slate-500">SHA-256 Calculado em Tempo Real</span>
+                  <span class="text-[10px] text-slate-400">SHA-256 Calculado em Tempo Real</span>
                   <span
                     class="text-[10px] font-mono px-1.5 rounded"
                     [class.bg-emerald-950]="audioBComputedSha() === currentLedger().target_b.sha256"
@@ -184,7 +184,7 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
 
             <!-- Waveform Visualization -->
             <div class="mt-4 bg-slate-950 rounded-xl p-4 border border-slate-800 relative overflow-hidden">
-              <div class="flex items-center justify-between text-[10px] text-slate-500 mb-2 font-mono">
+              <div class="flex items-center justify-between text-[10px] text-slate-400 mb-2 font-mono">
                 <span>Osciloscópio PCM (0s - 3.2s)</span>
                 <span>{{ audioBSizeKb() }} KB</span>
               </div>

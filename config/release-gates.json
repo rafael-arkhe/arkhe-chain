@@ -41,12 +41,14 @@
     },
     "commercial_ga": {
       "name": "Commercial GA (Production)",
-      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, and all 6 on-prem operational sign-offs.",
+      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, signed Windows release, 22-vector Podman runtime verification, and all 6 on-prem operational sign-offs.",
       "claims_production_readiness": true,
       "required_gates": [
         "technical_preview",
         "M4",
         "salesforce_crm_bridge",
+        "windows_signed_release",
+        "podman_runtime_containment",
         "onprem_production_signoffs"
       ],
       "onprem_signoffs": {
@@ -61,6 +63,8 @@
           "technical_preview",
           "M4",
           "salesforce_crm_bridge",
+          "windows_signed_release",
+          "podman_runtime_containment",
           "onprem_production_signoffs"
         ]
       },
@@ -188,6 +192,8 @@
             "operator": null
           }
         ],
+        "signed_evidence_bundles": [],
+        "staging_rehearsal_bundles": [],
         "evidence_source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
       },
       "overall_status": "OPEN"
@@ -206,7 +212,25 @@
       "external_evidence": {
         "status": "OPEN",
         "verified_release_attestations": [],
-        "verified_release_attestation_count": 0
+        "verified_release_attestation_count": 0,
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/windows-signed-release.v1.schema.json"
+      },
+      "overall_status": "OPEN"
+    },
+    "podman_runtime_containment": {
+      "name": "Podman 22-Vector Runtime Containment — Rootless crun & Cosign OIDC",
+      "code_readiness": {
+        "status": "READY",
+        "workflow": ".github/workflows/podman-containment-verify.yml",
+        "prepare_script": "scripts/prepare_unified_runner.py",
+        "verifier_script": "scripts/containment_verifier.py"
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "runtime_verified": false,
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/podman-containment.v1.schema.json"
       },
       "overall_status": "OPEN"
     }

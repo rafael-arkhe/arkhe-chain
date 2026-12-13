@@ -58,7 +58,7 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
         <!-- Search input -->
         <div class="relative w-64">
           <label for="matrix-search-input" class="sr-only">Buscar verificação</label>
-          <mat-icon class="absolute left-2.5 top-2 text-slate-500 text-sm" aria-hidden="true" svgIcon="search"></mat-icon>
+          <mat-icon class="absolute left-2.5 top-2 text-slate-400 text-sm" aria-hidden="true" svgIcon="search"></mat-icon>
           <input
             id="matrix-search-input"
             type="text"
@@ -157,7 +157,7 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
                   [class.text-rose-400]="chk.result === 'FAIL'"
                   [class.text-amber-400]="chk.result === 'WARN'"
                   [class.text-slate-400]="chk.result === 'NOT_CHECKED'">{{ chk.result }}</span>
-                <span class="text-slate-500">•</span>
+                <span class="text-slate-400">•</span>
                 <span class="font-mono text-slate-300">severidade {{ chk.severity }}</span>
               </div>
             </div>
