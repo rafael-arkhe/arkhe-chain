@@ -1,6 +1,19 @@
 'use client';
 import { useId } from 'react';
-import { AlertTriangle, FileSearch } from 'lucide-react';
+import { AlertTriangle, ArrowRight, FileSearch } from 'lucide-react';
+
+export interface ArkheRecoveryShortcut {
+  href: string;
+  title: string;
+  description: string;
+  external?: boolean;
+}
+
+export interface ArkheRecoveryAction {
+  href: string;
+  label: string;
+  external?: boolean;
+}
 
 export interface ArkheNotFoundViewProps {
   eyebrow?: string;
@@ -8,6 +21,38 @@ export interface ArkheNotFoundViewProps {
   description?: string;
   homeHref?: string;
   homeLabel?: string;
+  secondaryAction?: ArkheRecoveryAction;
+  shortcutsTitle?: string;
+  shortcuts?: readonly ArkheRecoveryShortcut[];
+}
+
+function RecoveryShortcutsAside({
+  title,
+  shortcuts,
+}: {
+  title: string;
+  shortcuts: readonly ArkheRecoveryShortcut[];
+}) {
+  return (
+    <aside className="arkhe-status-aside" aria-label={title}>
+      <p className="eyebrow arkhe-status-eyebrow">{title}</p>
+      {shortcuts.map(shortcut => (
+        <a
+          key={shortcut.href}
+          className="arkhe-status-shortcut"
+          href={shortcut.href}
+          target={shortcut.external ? '_blank' : undefined}
+          rel={shortcut.external ? 'noreferrer' : undefined}
+        >
+          <span className="arkhe-status-shortcut-copy">
+            <strong>{shortcut.title}</strong>
+            <small>{shortcut.description}</small>
+          </span>
+          <ArrowRight size={18} aria-hidden="true" />
+        </a>
+      ))}
+    </aside>
+  );
 }
 
 export function ArkheNotFoundView({
@@ -16,15 +61,14 @@ export function ArkheNotFoundView({
   description = 'O endereço solicitado não existe ou não está ativo nesta instalação. Os registros já salvos permanecem protegidos.',
   homeHref = '/',
   homeLabel = 'Voltar para o início',
+  secondaryAction,
+  shortcutsTitle = 'Acessos rápidos',
+  shortcuts,
 }: ArkheNotFoundViewProps) {
   const headingId = useId();
-  return (
-    <section
-      className="panel status-page arkhe-status-card"
-      role="status"
-      aria-live="polite"
-      aria-labelledby={headingId}
-    >
+  const hasShortcuts = Boolean(shortcuts && shortcuts.length > 0);
+  const content = (
+    <div className={hasShortcuts ? 'arkhe-status-main' : undefined}>
       <div className="arkhe-status-icon" aria-hidden="true">
         <FileSearch size={28} />
       </div>
@@ -35,7 +79,35 @@ export function ArkheNotFoundView({
         <a className="button arkhe-status-btn" href={homeHref}>
           {homeLabel}
         </a>
+        {secondaryAction ? (
+          <a
+            className="button secondary arkhe-status-btn-secondary"
+            href={secondaryAction.href}
+            target={secondaryAction.external ? '_blank' : undefined}
+            rel={secondaryAction.external ? 'noreferrer' : undefined}
+          >
+            {secondaryAction.label}
+          </a>
+        ) : null}
       </div>
+    </div>
+  );
+
+  return (
+    <section
+      className={
+        hasShortcuts
+          ? 'panel status-page arkhe-status-card arkhe-status-card-split'
+          : 'panel status-page arkhe-status-card'
+      }
+      role="status"
+      aria-live="polite"
+      aria-labelledby={headingId}
+    >
+      {content}
+      {hasShortcuts && shortcuts ? (
+        <RecoveryShortcutsAside title={shortcutsTitle} shortcuts={shortcuts} />
+      ) : null}
     </section>
   );
 }
@@ -48,6 +120,9 @@ export interface ArkheErrorViewProps {
   onRetry?: () => void;
   homeHref?: string;
   homeLabel?: string;
+  secondaryAction?: ArkheRecoveryAction;
+  shortcutsTitle?: string;
+  shortcuts?: readonly ArkheRecoveryShortcut[];
 }
 
 export function ArkheErrorView({
@@ -58,15 +133,14 @@ export function ArkheErrorView({
   onRetry,
   homeHref = '/',
   homeLabel = 'Voltar para o início',
+  secondaryAction,
+  shortcutsTitle = 'Acessos rápidos',
+  shortcuts,
 }: ArkheErrorViewProps) {
   const headingId = useId();
-  return (
-    <section
-      className="panel status-page arkhe-status-card"
-      role="alert"
-      aria-live="assertive"
-      aria-labelledby={headingId}
-    >
+  const hasShortcuts = Boolean(shortcuts && shortcuts.length > 0);
+  const content = (
+    <div className={hasShortcuts ? 'arkhe-status-main' : undefined}>
       <div className="arkhe-status-icon error" aria-hidden="true">
         <AlertTriangle size={28} />
       </div>
@@ -89,7 +163,35 @@ export function ArkheErrorView({
             {homeLabel}
           </a>
         ) : null}
+        {secondaryAction ? (
+          <a
+            className="button secondary arkhe-status-btn-secondary"
+            href={secondaryAction.href}
+            target={secondaryAction.external ? '_blank' : undefined}
+            rel={secondaryAction.external ? 'noreferrer' : undefined}
+          >
+            {secondaryAction.label}
+          </a>
+        ) : null}
       </div>
+    </div>
+  );
+
+  return (
+    <section
+      className={
+        hasShortcuts
+          ? 'panel status-page arkhe-status-card arkhe-status-card-split'
+          : 'panel status-page arkhe-status-card'
+      }
+      role="alert"
+      aria-live="assertive"
+      aria-labelledby={headingId}
+    >
+      {content}
+      {hasShortcuts && shortcuts ? (
+        <RecoveryShortcutsAside title={shortcutsTitle} shortcuts={shortcuts} />
+      ) : null}
     </section>
   );
 }

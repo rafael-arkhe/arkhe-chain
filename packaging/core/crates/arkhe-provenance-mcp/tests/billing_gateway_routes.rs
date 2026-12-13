@@ -1,9 +1,10 @@
 use arkhe_platform::{
-    BillingLedger, OidcClaims, OidcConfig, StripeCheckoutConfig, TenantBillingAccount,
+    BillingLedger, OidcClaims, OidcConfig, StripeCheckoutConfig, StripeUsagePayload,
+    TenantBillingAccount,
 };
 use arkhe_provenance_mcp::billing_api::{
-    is_anchoring_allowed_status, CreateCheckoutParams, StripeApiClient, StripeCheckoutSession,
-    StripeCustomer, StripePortalSession,
+    is_anchoring_allowed_status, CreateCheckoutParams, StripeApiClient, StripeApiError,
+    StripeCheckoutSession, StripeCustomer, StripePortalSession,
 };
 use arkhe_provenance_mcp::{router_with, AppState, CloudState, MetricsRegistry};
 use chrono::Utc;
@@ -53,6 +54,13 @@ impl StripeApiClient for MockStripeClient {
                 url: format!("https://billing.stripe.com/p/session/{customer_id}"),
             })
         })
+    }
+
+    fn send_meter_event<'a>(
+        &'a self,
+        payload: &'a StripeUsagePayload,
+    ) -> Pin<Box<dyn Future<Output = Result<String, StripeApiError>> + Send + 'a>> {
+        Box::pin(async move { Ok(format!("mtr_{}", payload.identifier)) })
     }
 }
 
@@ -139,6 +147,7 @@ async fn mounted_billing_api_routes_enforce_auth_and_compute_entitlements() {
             stripe_client: Some(Arc::new(MockStripeClient)),
             billing_ledger: Some(Arc::clone(&ledger)),
             metrics: Arc::new(MetricsRegistry::default()),
+            ..CloudState::default()
         },
     };
 

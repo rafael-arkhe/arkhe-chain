@@ -11,19 +11,10 @@ use arkhe_wormgraph::{
     },
 };
 use ed25519_dalek::{Signer, SigningKey};
-use sqlx::PgPool;
 
 fn digest(value: u8) -> Digest32 {
     let mut bytes = [0u8; 32];
     bytes[31] = value;
-    Digest32(bytes)
-}
-
-fn parse_digest(hex: &str) -> Digest32 {
-    let mut bytes = [0u8; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
-    }
     Digest32(bytes)
 }
 
@@ -51,41 +42,8 @@ async fn postgres_source_and_anchored_checkpoint_round_trip() {
     }
 
     let snapshot = rebuild(&records).unwrap();
-    let pool = PgPool::connect(&url).await.unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("SET LOCAL ROLE arkhe_append")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    arkhe_sql::tenant::set_tenant(&mut tx, &tenant)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO mmr_checkpoints(
-            tenant_id, stream_id, leaf_count, mmr_size, mmr_root, peaks,
-            profile_digest, covered_up_to_hash
-         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
-    )
-    .bind(&tenant)
-    .bind(DEFAULT_STREAM_ID)
-    .bind(snapshot.leaf_count as i64)
-    .bind(snapshot.mmr_size as i64)
-    .bind(snapshot.root.0.to_vec())
-    .bind(
-        snapshot
-            .peaks
-            .iter()
-            .map(|peak| peak.0.to_vec())
-            .collect::<Vec<_>>(),
-    )
-    .bind(parse_digest(PROFILE_DIGEST_HEX).0.to_vec())
-    .bind(records[6].0.to_vec())
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    pool.close().await;
 
+    // Incremental checkpoint maintenance persists mmr_checkpoints inside each append_verified tx.
     let loaded = graph
         .load_checkpoint(DEFAULT_STREAM_ID, snapshot.leaf_count)
         .await

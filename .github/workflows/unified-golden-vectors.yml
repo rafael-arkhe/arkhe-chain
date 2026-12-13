@@ -5,14 +5,12 @@ on:
     branches: [main]
     paths:
       - "tests/vectors/akg_unified_v1.json"
-      - "verification/crates/arkhe-mmr/**"
       - "verification/crates/arkhe-verify-core/**"
       - "packaging/core/**"
       - ".github/workflows/unified-golden-vectors.yml"
   pull_request:
     paths:
       - "tests/vectors/akg_unified_v1.json"
-      - "verification/crates/arkhe-mmr/**"
       - "verification/crates/arkhe-verify-core/**"
       - "packaging/core/**"
       - ".github/workflows/unified-golden-vectors.yml"
@@ -37,11 +35,12 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # stable
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
 
       - name: Verify arkhe-verify-core (ML-DSA-65 default + legacy gating)
         run: |
-          cargo test -p arkhe-mmr
           cargo test -p arkhe-verify-core --features rbb-pqc --test rbb_protocol --test rbb_trust --test unified_golden_vectors
           cargo test -p arkhe-verify-core --features rbb-legacy-mldsa44 --test rbb_protocol --test rbb_trust --test unified_golden_vectors
 

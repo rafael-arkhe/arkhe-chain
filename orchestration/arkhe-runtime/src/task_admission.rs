@@ -163,6 +163,7 @@ where
         }))
 }
 
+/// Optional fixed-point (`1_000_000` = 1.0) RSI step-delta metrics supplied by a task proposal.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRsiStepDelta {
@@ -175,6 +176,8 @@ pub struct TaskRsiStepDelta {
     pub max_loss_delta_e6: u64,
 }
 
+/// Fixed-point integer (`FIXED_POINT_SCALE = 1_000_000`) state and causal transition metrics
+/// validated by the Lean 4 `AGIKernel` before authorization.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskAgiMetrics {
@@ -206,6 +209,21 @@ impl TaskAgiMetrics {
             utility_e6: self.next_utility_e6,
             capability_e6: self.next_capability_e6,
         };
+        let perturbed = self
+            .perturbation_radius_e6
+            .map(|radius_e6| AgiPerturbedStateMetrics {
+                state: next,
+                radius_e6,
+            });
+        let rsi_step_delta = self.rsi_step_delta.map(|rsi| AgiRsiStepDeltaMetrics {
+            weight_norm_e6: rsi.weight_norm_e6,
+            loss_before_e6: rsi.loss_before_e6,
+            loss_after_e6: rsi.loss_after_e6,
+            entropy_e6: rsi.entropy_e6,
+            min_entropy_e6: rsi.min_entropy_e6,
+            max_entropy_e6: rsi.max_entropy_e6,
+            max_loss_delta_e6: rsi.max_loss_delta_e6,
+        });
         AgiAuthorizationMetrics {
             transition: AgiTransitionMetrics {
                 prev,
@@ -213,25 +231,11 @@ impl TaskAgiMetrics {
                 next,
                 next_violations: self.next_violations,
             },
-            perturbed: self
-                .perturbation_radius_e6
-                .map(|radius_e6| AgiPerturbedStateMetrics {
-                    state: next,
-                    radius_e6,
-                }),
-            rsi_step_delta: self.rsi_step_delta.map(|d| AgiRsiStepDeltaMetrics {
-                weight_norm_e6: d.weight_norm_e6,
-                loss_before_e6: d.loss_before_e6,
-                loss_after_e6: d.loss_after_e6,
-                entropy_e6: d.entropy_e6,
-                min_entropy_e6: d.min_entropy_e6,
-                max_entropy_e6: d.max_entropy_e6,
-                max_loss_delta_e6: d.max_loss_delta_e6,
-            }),
+            perturbed,
+            rsi_step_delta,
         }
     }
 }
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRunReport {

@@ -764,7 +764,7 @@ impl InMemoryCustodyStore {
 
 #[async_trait]
 impl ProofJournal for InMemoryCustodyStore {
-    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
+    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
         let event = VerifiedEvent::deterministic(proof.clone());
         let envelope = event.envelope_with_policy(self.policy_digest)?;
         let receipt_id = event.event_id.clone();
@@ -776,7 +776,7 @@ impl ProofJournal for InMemoryCustodyStore {
             if existing.event != event {
                 return Err("receipt id bound to different payload".into());
             }
-            return Ok(receipt_id);
+            return Ok(());
         }
         guard.order.push(receipt_id.clone());
         guard.receipts.insert(
@@ -793,7 +793,7 @@ impl ProofJournal for InMemoryCustodyStore {
                 mmr_inclusion_steps: None,
             },
         );
-        Ok(receipt_id)
+        Ok(())
     }
 }
 

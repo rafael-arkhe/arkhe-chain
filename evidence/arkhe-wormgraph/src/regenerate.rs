@@ -12,6 +12,50 @@ fn akg_mmr_size(leaf_count: u64) -> u64 {
         .saturating_sub(leaf_count.count_ones() as u64)
 }
 
+/// Advance persisted MMR peaks by a single newly appended leaf in `O(log N)` time.
+///
+/// Matches `rebuild(&[prev_leaves..., new_leaf])` bit-for-bit without reading
+/// historical leaves.
+pub fn advance_peaks(
+    prev_leaf_count: u64,
+    prev_peaks: &[Digest32],
+    new_leaf: Digest32,
+) -> Result<MmrSnapshot, RegenerationStatus> {
+    if prev_leaf_count >= u64::MAX / 2 {
+        return Err(RegenerationStatus::Refused(RefusalReason::LimitExceeded));
+    }
+    if prev_peaks.len() != prev_leaf_count.count_ones() as usize {
+        return Err(RegenerationStatus::Refused(
+            RefusalReason::PeakCountMismatch,
+        ));
+    }
+
+    let mut raw_peaks: Vec<[u8; 32]> = Vec::with_capacity(prev_peaks.len() + 1);
+    raw_peaks.extend(prev_peaks.iter().map(|p| p.0));
+
+    let mut cur = arkhe_mmr::leaf_hash(&new_leaf.0);
+    let merges = prev_leaf_count.trailing_ones() as usize;
+    for _ in 0..merges {
+        let left = raw_peaks.pop().ok_or(RegenerationStatus::Refused(
+            RefusalReason::PeakCountMismatch,
+        ))?;
+        cur = arkhe_mmr::node_hash(&left, &cur);
+    }
+    raw_peaks.push(cur);
+
+    let leaf_count = prev_leaf_count + 1;
+    let mmr_size = akg_mmr_size(leaf_count);
+    let root = arkhe_mmr::bag_peaks(leaf_count, &raw_peaks);
+    let peaks = raw_peaks.into_iter().map(Digest32).collect();
+
+    Ok(MmrSnapshot {
+        leaf_count,
+        mmr_size,
+        root: Digest32(root),
+        peaks,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointBinding {
     pub tenant_id: String,
@@ -198,7 +242,7 @@ pub fn rebuild(record_hashes: &[Digest32]) -> Result<MmrSnapshot, RegenerationSt
 ///
 /// Produces bit-for-bit identical `MmrSnapshot` outputs to [`rebuild`] over the
 /// full concatenated leaf history.
-pub fn advance_peaks(
+pub fn advance_peaks_batch(
     prev_leaf_count: u64,
     prev_peaks: &[Digest32],
     new_leaves: &[Digest32],
@@ -667,44 +711,44 @@ mod tests {
     }
 
     #[test]
-    fn advance_peaks_matches_rebuild_across_1_to_2048_and_power_of_two_boundaries() {
-        let all_leaves: Vec<Digest32> = (0..2048u64).map(deterministic_leaf).collect();
-
-        // Incremental single-leaf advance across every count from 1..=2048.
-        let mut prev_count = 0u64;
-        let mut prev_peaks: Vec<Digest32> = Vec::new();
+    fn advance_peaks_matches_rebuild_bit_for_bit_1_to_2048() {
         let mut mmr = Mmr::new();
+        let mut hashes = Vec::with_capacity(2048);
+        let mut prev_leaf_count = 0u64;
+        let mut prev_peaks: Vec<Digest32> = Vec::new();
 
-        for (idx, &leaf) in all_leaves.iter().enumerate() {
-            mmr.append(leaf.0);
-            let snap = advance_peaks(prev_count, &prev_peaks, &[leaf]).unwrap();
-            let expected_count = (idx + 1) as u64;
-            assert_eq!(snap.leaf_count, expected_count);
+        for n in 1..=2048u64 {
+            let new_leaf = deterministic_leaf(n - 1);
+            let snap = advance_peaks(prev_leaf_count, &prev_peaks, new_leaf)
+                .expect("advance_peaks must succeed");
+            let batch_snap = advance_peaks_batch(prev_leaf_count, &prev_peaks, &[new_leaf])
+                .expect("advance_peaks_batch must succeed");
+            assert_eq!(snap, batch_snap);
+
+            mmr.append(new_leaf.0);
+            hashes.push(new_leaf);
+
+            assert_eq!(snap.leaf_count, n);
             assert_eq!(snap.mmr_size, mmr.node_count() as u64);
             assert_eq!(snap.root, Digest32(mmr.root()));
-            assert_eq!(
-                snap.peaks,
-                mmr.peaks().into_iter().map(Digest32).collect::<Vec<_>>()
-            );
+            let expected_peaks: Vec<Digest32> = mmr.peaks().into_iter().map(Digest32).collect();
+            assert_eq!(snap.peaks, expected_peaks);
 
-            // Explicitly verify full `rebuild` equivalence on power-of-two boundaries and neighbors.
-            let n = idx + 1;
-            if n <= 32
-                || n.is_power_of_two()
-                || (n + 1).is_power_of_two()
-                || (n > 1 && (n - 1).is_power_of_two())
-            {
-                let full = rebuild(&all_leaves[..n]).unwrap();
-                assert_eq!(snap, full, "mismatch at leaf_count={n}");
+            // Spot-check against full rebuild() on every leaf up to 256 and boundaries up to 2048.
+            let check_rebuild =
+                n <= 256 || n >= 2040 || n % 31 == 0 || (n & (n - 1)) == 0 || ((n + 1) & n) == 0;
+            if check_rebuild {
+                let rebuilt = rebuild(&hashes).expect("rebuild must succeed");
+                assert_eq!(snap, rebuilt, "advance_peaks != rebuild at leaf_count={n}");
             }
 
-            prev_count = snap.leaf_count;
+            prev_leaf_count = snap.leaf_count;
             prev_peaks = snap.peaks;
         }
     }
 
     #[test]
-    fn advance_peaks_matches_rebuild_for_multi_leaf_delta_batches() {
+    fn advance_peaks_batch_matches_rebuild_for_multi_leaf_delta_batches() {
         let all_leaves: Vec<Digest32> = (0..2048u64).map(deterministic_leaf).collect();
         let batch_sizes = [1usize, 2, 3, 5, 7, 8, 13, 16, 31, 32, 64, 127, 255, 513];
 
@@ -715,7 +759,7 @@ mod tests {
             while offset < all_leaves.len() {
                 let end = (offset + batch).min(all_leaves.len());
                 let snap =
-                    advance_peaks(prev_count, &prev_peaks, &all_leaves[offset..end]).unwrap();
+                    advance_peaks_batch(prev_count, &prev_peaks, &all_leaves[offset..end]).unwrap();
                 let full = rebuild(&all_leaves[..end]).unwrap();
                 assert_eq!(
                     snap, full,
@@ -732,18 +776,26 @@ mod tests {
     fn advance_peaks_handles_zero_delta_and_rejects_invalid_inputs() {
         let hashes: Vec<Digest32> = (1..=7).map(leaf).collect();
         let full = rebuild(&hashes).unwrap();
-        let same = advance_peaks(full.leaf_count, &full.peaks, &[]).unwrap();
+        let same = advance_peaks_batch(full.leaf_count, &full.peaks, &[]).unwrap();
         assert_eq!(same, full);
 
         assert_eq!(
-            advance_peaks(0, &[], &[]),
+            advance_peaks_batch(0, &[], &[]),
             Err(RegenerationStatus::Refused(RefusalReason::EmptyCheckpoint))
         );
         assert_eq!(
-            advance_peaks(7, &full.peaks[..2], &[leaf(8)]),
+            advance_peaks_batch(7, &full.peaks[..2], &[leaf(8)]),
             Err(RegenerationStatus::Refused(
                 RefusalReason::PeakCountMismatch
             ))
+        );
+        assert_eq!(
+            advance_peaks(0, &[leaf(1)], leaf(2)).unwrap_err(),
+            RegenerationStatus::Refused(RefusalReason::PeakCountMismatch)
+        );
+        assert_eq!(
+            advance_peaks(3, &[leaf(1)], leaf(2)).unwrap_err(),
+            RegenerationStatus::Refused(RefusalReason::PeakCountMismatch)
         );
     }
 }

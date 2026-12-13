@@ -3,7 +3,9 @@ use crate::lease::GateDecisionLease;
 use crate::ledger::AuditLedgerEntry;
 use crate::quorum::{GovernanceEngine, ProposalEvaluationResult};
 use arkhe_ann_spec::RsiEvidenceBundle;
-use arkhe_openclaw::{BftVote, HumanQuorumAttestation, SelfImprovementProposal};
+use arkhe_openclaw::{
+    BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +72,10 @@ pub enum IpcResponse {
         human_quorum_threshold: usize,
         ledger_len: usize,
         ledger_head_hash: String,
+        #[serde(default)]
+        ready: bool,
+        #[serde(default)]
+        components: BTreeMap<String, arkhe_health::ComponentStatus>,
     },
     GateLease {
         lease: GateDecisionLease,
@@ -100,14 +106,21 @@ pub async fn dispatch_request(
 ) -> IpcResponse {
     let mut guard = engine.lock().await;
     match request {
-        IpcRequest::Health => IpcResponse::Health {
-            sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-            validator_count: guard.validator_count(),
-            human_operator_count: guard.human_operator_count(),
-            human_quorum_threshold: guard.human_quorum_threshold(),
-            ledger_len: guard.ledger().len(),
-            ledger_head_hash: guard.ledger().head_hash().to_hex(),
-        },
+        IpcRequest::Health => {
+            if let Err(err) = guard.ledger().verify_chain() {
+                return IpcResponse::Error {
+                    message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
+                };
+            }
+            IpcResponse::Health {
+                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                validator_count: guard.validator_count(),
+                human_operator_count: guard.human_operator_count(),
+                human_quorum_threshold: guard.human_quorum_threshold(),
+                ledger_len: guard.ledger().len(),
+                ledger_head_hash: guard.ledger().head_hash().to_hex(),
+            }
+        }
         IpcRequest::EvaluateGate {
             runtime_id,
             checkpoint_digest,
@@ -140,7 +153,7 @@ pub async fn dispatch_request(
             }
         }
         IpcRequest::SubmitProposal {
-            protocol_version,
+            protocol_version: _,
             runtime_id,
             proposal,
             round,

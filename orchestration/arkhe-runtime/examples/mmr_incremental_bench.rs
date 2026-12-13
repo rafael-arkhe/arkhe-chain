@@ -35,7 +35,7 @@ use arkhe_wormgraph::{
         PgWormGraph,
     },
     regenerate::{
-        advance_peaks, rebuild, CheckpointBinding, DEFAULT_STREAM_ID,
+        advance_peaks_batch, rebuild, CheckpointBinding, DEFAULT_STREAM_ID,
         PROFILE_DIGEST_HEX as CHECKPOINT_PROFILE_HEX,
     },
 };
@@ -416,7 +416,7 @@ async fn bench_memo_incremental(
             .into_iter()
             .map(|v| Digest32(v.try_into().unwrap()))
             .collect();
-        let snapshot = advance_peaks(prev_count, &prev_peaks, &delta).unwrap();
+        let snapshot = advance_peaks_batch(prev_count, &prev_peaks, &delta).unwrap();
         let peaks: Vec<Vec<u8>> = snapshot.peaks.iter().map(|p| p.0.to_vec()).collect();
         let covered = delta.last().unwrap().0.to_vec();
         sqlx::query(

@@ -187,8 +187,11 @@ pub fn advance_peaks_and_build_append_proof(
     prev_peaks: &[[u8; 32]],
     new_leaf: &[u8],
 ) -> Result<([u8; 32], Vec<[u8; 32]>, Vec<ProofStep>), VerifyError> {
+    if (prev_leaf_count as u64) >= u64::MAX / 2 {
+        return Err(VerifyError::InvalidInput("MMR size overflow".into()));
+    }
     if prev_peaks.len() != prev_leaf_count.count_ones() as usize {
-        return Err(VerifyError::InvalidInput("invalid peak count".into()));
+        return Err(VerifyError::InvalidInput("invalid MMR peak count".into()));
     }
     let new_leaf_count = prev_leaf_count
         .checked_add(1)
@@ -197,13 +200,16 @@ pub fn advance_peaks_and_build_append_proof(
         return Err(VerifyError::InvalidInput("MMR size overflow".into()));
     }
 
-    let mut peaks = prev_peaks.to_vec();
     let merges = prev_leaf_count.trailing_ones() as usize;
+    let mut peaks = Vec::with_capacity(prev_peaks.len() + 1);
+    peaks.extend_from_slice(prev_peaks);
     let mut proof = Vec::with_capacity(merges + peaks.len().saturating_sub(merges));
     let mut cur = leaf_hash(new_leaf);
 
     for _ in 0..merges {
-        let left = peaks.pop().expect("peak count matches leaf_count popcount");
+        let left = peaks
+            .pop()
+            .ok_or_else(|| VerifyError::InvalidInput("invalid MMR peak count".into()))?;
         proof.push(ProofStep {
             kind: "node".into(),
             direction: "left".into(),
@@ -377,6 +383,7 @@ fn valid_shape(n: usize, proof: &[ProofStep], index: Option<usize>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_mmr::Mmr;
 
     fn test_leaf(index: usize) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
@@ -389,6 +396,7 @@ mod tests {
     fn incremental_append_matches_full_rebuild_up_to_2048_leaves() {
         let mut leaves: Vec<Vec<u8>> = Vec::with_capacity(2048);
         let mut peaks: Vec<[u8; 32]> = Vec::new();
+        let mut mmr = Mmr::new();
 
         for i in 0..2048usize {
             let leaf = test_leaf(i);
@@ -408,6 +416,8 @@ mod tests {
                 "bag_peaks_v1 mismatch at leaf {i}"
             );
 
+            mmr.append(leaf);
+            assert_eq!(new_peaks, mmr.peaks(), "peaks differ from Mmr at leaf {i}");
             leaves.push(leaf.to_vec());
             peaks = new_peaks;
 
@@ -495,7 +505,8 @@ mod tests {
     #[test]
     fn incremental_helpers_reject_invalid_inputs() {
         let leaf = test_leaf(0);
-        // Wrong peak count for prev_leaf_count = 3 (needs 2 peaks, gave 1).
+        // Wrong peak count for prev_leaf_count = 0 or 3.
+        assert!(build_append_root_and_proof_from_peaks(0, &[[0u8; 32]], &leaf).is_err());
         assert!(build_append_root_and_proof_from_peaks(3, &[[0u8; 32]], &leaf).is_err());
         assert!(advance_v1_peaks(3, &[[0u8; 32]], &[leaf]).is_err());
         // Empty MMR for bag_peaks_v1 and build_rightmost_proof_from_mountain_leaves.

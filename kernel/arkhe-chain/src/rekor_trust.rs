@@ -47,6 +47,7 @@ pub(crate) fn verify_witness_log_signatures(
     verify_witness_log_signatures_with_trusted_root(witness, root)
 }
 
+#[allow(dead_code)]
 pub(crate) fn verify_witness_log_signatures_with_root(
     witness: &RekorInclusionWitness,
     trusted_root_json: &str,
