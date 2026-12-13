@@ -91,7 +91,9 @@ contract AgiN1Stage0Test is Test {
         agievmRegistry = new ModelRegistry();
         versionRegistry = new ModelVersionRegistry(agievmRegistry);
         agievmRegistry.setGateAdapter(address(versionRegistry));
+        versionRegistry.setMetacognitiveGate(address(0x6A7E));
         versionRegistry.registerModel(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
+        vm.prank(address(0x6A7E));
         versionRegistry.promote(MODEL_NAME, MODEL_VERSION);
 
         safetyPlane = new AgiN1SafetyPlane(verifier, safetySigner, SAFETY_MAX_RISK);

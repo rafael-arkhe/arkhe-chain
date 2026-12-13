@@ -72,9 +72,11 @@ contract AgiN1GovernanceComplianceTest is Test {
         agievmRegistry.setGateAdapter(address(versionRegistry));
 
         versionRegistry.setRequirePinBeforePromote(true);
+        versionRegistry.setMetacognitiveGate(address(0x6A7E));
         versionRegistry.registerModel(MODEL_NAME, MODEL_V1, MODEL_V1_ADDR);
         versionRegistry.registerModel(MODEL_NAME, MODEL_V2, MODEL_V2_ADDR);
         versionRegistry.pin(MODEL_NAME, MODEL_V1);
+        vm.prank(address(0x6A7E));
         versionRegistry.promote(MODEL_NAME, MODEL_V1);
 
         safetyPlane = new AgiN1SafetyPlane(verifier, safetySigner, 7500);
@@ -154,6 +156,7 @@ contract AgiN1GovernanceComplianceTest is Test {
     /// 1. Ciclo de vida pin -> promote -> resolve impede promoção sem pin e bloqueia versão divergente.
     function test_model_registry_pin_promote_resolve_lifecycle() public {
         // Promover v2 sem pin prévio deve reverter quando requirePinBeforePromote == true.
+        vm.prank(address(0x6A7E));
         vm.expectRevert(
             abi.encodeWithSelector(
                 ModelVersionRegistry.ModelVersionNotPinned.selector, MODEL_NAME, MODEL_V2
@@ -176,6 +179,7 @@ contract AgiN1GovernanceComplianceTest is Test {
 
         // Fixar v2 e promover atualiza o pin de forma atômica.
         versionRegistry.pin(MODEL_NAME, MODEL_V2);
+        vm.prank(address(0x6A7E));
         versionRegistry.promote(MODEL_NAME, MODEL_V2);
         assertFalse(versionRegistry.isPinned(MODEL_NAME, MODEL_V1));
         assertTrue(versionRegistry.isPinned(MODEL_NAME, MODEL_V2));
