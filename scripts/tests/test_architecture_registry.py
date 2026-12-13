@@ -26,6 +26,7 @@ def _write_minimal_arkhe_chain(root: Path) -> None:
         ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
         ("orchestration/arkhe-runtime", "arkhe-runtime"),
         ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+        ("contracts/cosmwasm/xclock-heartbeat-supervisor", "xclock-heartbeat-supervisor"),
     ]
     for rel, name in reserved:
         crate_dir = root / rel
@@ -604,6 +605,81 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     ),
                     (repo_name, errors),
                 )
+
+    def test_blocks_excluded_cw_hooks_crate_and_dependency_in_arkhe_chain(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_arkhe_chain(root)
+            bad_crate = root / "contracts/cosmwasm/cw-hooks-bridge"
+            bad_crate.mkdir(parents=True)
+            (bad_crate / "Cargo.toml").write_text(
+                '[package]\nname = "cw-hooks-bridge"\nversion = "0.1.0"\n\n'
+                '[dependencies]\ncw-hooks = "0.1"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_excluded_integrations(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertTrue(
+                any("juno-cw-hooks" in e and "ADR-020" in e and "cw-hooks-bridge" in e for e in errors),
+                errors,
+            )
+            self.assertTrue(
+                any("juno-cw-hooks" in e and "dependência 'cw-hooks'" in e for e in errors),
+                errors,
+            )
+
+    def test_blocks_excluded_cw_hooks_path_and_code_in_quadratic_agi(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            relayer_dir = root / "packages/relayer"
+            relayer_dir.mkdir(parents=True)
+            (relayer_dir / "juno_sync.py").write_text(
+                'MODULE = "juno.cwhooks.v1"\n',
+                encoding="utf-8",
+            )
+            hook_dir = root / "adapters/cw-hooks"
+            hook_dir.mkdir(parents=True)
+            (hook_dir / "README.md").write_text("experimental\n", encoding="utf-8")
+
+            errors = guard.validate_excluded_integrations(
+                root, "rafael-arkhe/quadratic-agi", registry
+            )
+            self.assertTrue(
+                any("juno-cw-hooks" in e and "juno_sync.py" in e and "ADR-020" in e for e in errors),
+                errors,
+            )
+            self.assertTrue(
+                any(
+                    "juno-cw-hooks" in e
+                    and "adapters/cw-hooks" in e
+                    and "Proposal 380" in e
+                    and "gas=1, failure=1, max=1" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_allows_cw_hooks_mentions_only_in_authorized_docs(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adr_path = root / "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md"
+            adr_path.parent.mkdir(parents=True)
+            adr_path.write_text("Exclusão de cw-hooks sob Juno Prop 380 (gas=1, failure=1, max=1).\n", encoding="utf-8")
+            arch_path = root / "docs/ARCHITECTURE.md"
+            arch_path.write_text("Exclusão de cw-hooks conforme ADR-020.\n", encoding="utf-8")
+
+            self.assertEqual(
+                guard.validate_excluded_integrations(root, "rafael-arkhe/arkhe-chain", registry),
+                [],
+            )
+            self.assertEqual(
+                guard.validate_excluded_integrations(root, "rafael-arkhe/quadratic-agi", registry),
+                [],
+            )
 
 
 if __name__ == "__main__":

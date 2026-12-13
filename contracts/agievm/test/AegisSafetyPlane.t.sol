@@ -311,4 +311,83 @@ contract AegisSafetyPlaneTest {
         assert(!allowed);
         assert(reason == ReasonCodes.REJECTED_POLICY_VIOLATION);
     }
+
+    function test_heartbeat_ttl_fail_closed_and_recovery() public {
+        address relayer = address(0xBEEF);
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        bytes memory sig1 = _sign(PROPOSAL_HASH, MODEL_ID, 1);
+
+        // 1. Habilita enforcement sem heartbeat -> REJECTED_INDETERMINATE sem chat() nem avanço de nonce.
+        // Ao longo de todo o teste (4 chamadas a executeAction: 2 rejeitadas, 2 aprovadas),
+        // verifier e chat() devem ser invocados exatamente 2 vezes (0 nas rejeições por heartbeat).
+        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 2);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
+
+        aegis.setHeartbeatRelayer(relayer);
+        aegis.setHeartbeatConfig(true, 90);
+
+        (bool allowedMissing, bytes32 reasonMissing) = aegis.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedMissing);
+        assert(reasonMissing == ReasonCodes.REJECTED_INDETERMINATE);
+
+        ActionGate.GateResult memory resMissing = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(!resMissing.approved);
+        assert(resMissing.reasonCode == ReasonCodes.REJECTED_INDETERMINATE);
+        assert(gate.lastNonce(signerKey) == 0);
+
+        // 2. Relayer não autorizado é rejeitado.
+        vm.prank(ATTACKER);
+        vm.expectRevert(AegisSafetyPlane.Unauthorized.selector);
+        aegis.recordHeartbeat(50, uint64(block.timestamp), keccak256("aegis-juno-50"));
+
+        // 3. Relayer autorizado publica heartbeat -> ação aprova.
+        vm.prank(relayer);
+        aegis.recordHeartbeat(50, uint64(block.timestamp), keccak256("aegis-juno-50"));
+        assert(aegis.isHeartbeatFresh());
+
+        ActionGate.GateResult memory resOk = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(resOk.approved);
+        assert(resOk.reasonCode == ReasonCodes.APPROVED);
+        assert(gate.lastNonce(signerKey) == 1);
+
+        // 4. Zero-TTL falha fechado com REJECTED_INDETERMINATE.
+        aegis.setHeartbeatConfig(true, 0);
+        bytes memory sig2 = _sign(PROPOSAL_HASH, MODEL_ID, 2);
+        ActionGate.GateResult memory resZeroTtl = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(!resZeroTtl.approved);
+        assert(resZeroTtl.reasonCode == ReasonCodes.REJECTED_INDETERMINATE);
+        assert(gate.lastNonce(signerKey) == 1);
+
+        // 5. Heartbeat expirado -> REJECTED_INDETERMINATE, mas pausa do guardião tem precedência.
+        aegis.setHeartbeatConfig(true, 90);
+        uint64 warpedTs = 1_700_000_000 + 91;
+        vm.warp(warpedTs);
+        (bool allowedStale, bytes32 reasonStale) = aegis.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedStale);
+        assert(reasonStale == ReasonCodes.REJECTED_INDETERMINATE);
+
+        vm.prank(GUARDIAN);
+        aegis.pause();
+        (bool allowedPaused, bytes32 reasonPaused) = aegis.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedPaused);
+        assert(reasonPaused == ReasonCodes.REJECTED_GUARDIAN_PAUSED);
+
+        // 6. Despausa e posta novo heartbeat -> execução retomada.
+        aegis.unpause();
+        vm.prank(relayer);
+        aegis.recordHeartbeat(55, warpedTs, keccak256("aegis-juno-55"));
+        ActionGate.GateResult memory resRecovered = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(resRecovered.approved);
+        assert(resRecovered.reasonCode == ReasonCodes.APPROVED);
+        assert(gate.lastNonce(signerKey) == 2);
+    }
 }

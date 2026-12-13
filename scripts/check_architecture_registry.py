@@ -28,6 +28,20 @@ import tomllib
 
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", "archive"}
 IGNORED_SOLIDITY_DIRS = (IGNORED_DIRS - {"archive"}) | {"lib", "out", "cache"}
+EXCLUDED_INTEGRATION_SOURCE_EXTS = {
+    ".rs",
+    ".sol",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".go",
+    ".sh",
+    ".toml",
+    ".yml",
+    ".yaml",
+    ".json",
+}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
 SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
@@ -268,6 +282,40 @@ def load_registry(registry_path: Path) -> dict:
             raise ValueError(
                 f"Entrada [legacy_solidity_subtrees.{legacy_name}] deve declarar deprecated = true"
             )
+
+    excluded_integrations = data.get("excluded_integrations", {})
+    if not isinstance(excluded_integrations, dict):
+        raise ValueError("Seção [excluded_integrations] inválida em architecture-registry.toml")
+    for int_name, entry in excluded_integrations.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entrada inválida em [excluded_integrations.{int_name}]")
+        for field in ("status", "adr", "reason"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise ValueError(
+                    f"Entrada [excluded_integrations.{int_name}] sem campo obrigatório {field!r}"
+                )
+        if entry["status"].strip() != "excluded":
+            raise ValueError(
+                f"Entrada [excluded_integrations.{int_name}] deve declarar status = 'excluded'"
+            )
+        applies = entry.get("applies_to_repos")
+        if not isinstance(applies, list) or not applies or not all(
+            isinstance(r, str) and r.strip() for r in applies
+        ):
+            raise ValueError(
+                f"Entrada [excluded_integrations.{int_name}] deve declarar lista não vazia 'applies_to_repos'"
+            )
+        for list_field in (
+            "forbidden_crate_patterns",
+            "forbidden_path_patterns",
+            "forbidden_code_patterns",
+            "allowed_doc_paths",
+        ):
+            val = entry.get(list_field, [])
+            if not isinstance(val, list) or not all(isinstance(item, str) and item.strip() for item in val):
+                raise ValueError(
+                    f"Entrada [excluded_integrations.{int_name}].{list_field} inválida (esperada lista de strings)"
+                )
 
     return data
 
@@ -1064,6 +1112,124 @@ def validate_repository(
 
     # 11. Validar pinos Foundry em workflows do GitHub Actions.
     errors.extend(validate_foundry_workflows(repo_root, repo_name, registry))
+
+    # 12. Validar integrações formalmente excluídas por ADR (ex.: Juno cw-hooks / ADR-020).
+    errors.extend(
+        validate_excluded_integrations(
+            repo_root,
+            repo_name,
+            registry,
+            parsed_manifests=parsed_manifests,
+            skip_top_dirs=skip_top_dirs,
+        )
+    )
+
+    return errors
+
+
+def validate_excluded_integrations(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Falha fechado se qualquer crate, caminho ou código-fonte introduzir integração excluída em `[excluded_integrations]`."""
+    errors: list[str] = []
+    excluded: dict[str, dict] = registry.get("excluded_integrations", {})
+    if not excluded:
+        return errors
+
+    active_entries: list[tuple[str, dict]] = [
+        (int_id, spec)
+        for int_id, spec in sorted(excluded.items())
+        if spec.get("status") == "excluded" and repo_name in spec.get("applies_to_repos", [])
+    ]
+    if not active_entries:
+        return errors
+
+    skip_top = skip_top_dirs or set()
+    if parsed_manifests is None:
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top)
+
+    for int_id, spec in active_entries:
+        adr = spec["adr"]
+        reason = spec["reason"]
+        crate_patterns = [p.lower() for p in spec.get("forbidden_crate_patterns", [])]
+        path_patterns = [p.lower() for p in spec.get("forbidden_path_patterns", [])]
+        code_patterns = [p.lower() for p in spec.get("forbidden_code_patterns", [])]
+        allowed_docs = {p.strip().lstrip("./") for p in spec.get("allowed_doc_paths", [])}
+
+        # 1. Verificar nomes de crates e dependências em Cargo.toml.
+        for crate_name, rel_dir, manifest in parsed_manifests:
+            rel_manifest = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
+            if rel_manifest in allowed_docs:
+                continue
+            if crate_name and any(pat in crate_name.lower() for pat in crate_patterns):
+                errors.append(
+                    f"Integração excluída [{int_id}] proibida em {repo_name}:{rel_manifest}: "
+                    f"crate {crate_name!r} bloqueado ({adr}: {reason})"
+                )
+            dep_tables = (
+                manifest.get("workspace", {}).get("dependencies", {}),
+                manifest.get("dependencies", {}),
+                manifest.get("dev-dependencies", {}),
+                manifest.get("build-dependencies", {}),
+            )
+            for deps in dep_tables:
+                if not isinstance(deps, dict):
+                    continue
+                for dep_name in sorted(deps.keys()):
+                    if any(pat in str(dep_name).lower() for pat in crate_patterns):
+                        errors.append(
+                            f"Integração excluída [{int_id}] proibida em {repo_name}:{rel_manifest}: "
+                            f"dependência {dep_name!r} bloqueada ({adr}: {reason})"
+                        )
+
+        # 2. Verificar caminhos (diretórios/arquivos) e referências em código-fonte/configuração.
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            is_root = Path(dirpath) == repo_root
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in IGNORED_SOLIDITY_DIRS and not (is_root and d in skip_top)
+            )
+            for dirname in dirnames:
+                rel_dir = (Path(dirpath) / dirname).relative_to(repo_root).as_posix()
+                if rel_dir in allowed_docs:
+                    continue
+                if any(pat in rel_dir.lower() for pat in path_patterns):
+                    errors.append(
+                        f"Integração excluída [{int_id}] proibida em {repo_name}:{rel_dir}/: "
+                        f"diretório corresponde a padrão proibido ({adr}: {reason})"
+                    )
+
+            for filename in sorted(filenames):
+                file_path = Path(dirpath) / filename
+                rel_file = file_path.relative_to(repo_root).as_posix()
+                if rel_file in allowed_docs:
+                    continue
+                if any(pat in rel_file.lower() for pat in path_patterns):
+                    errors.append(
+                        f"Integração excluída [{int_id}] proibida em {repo_name}:{rel_file}: "
+                        f"caminho corresponde a padrão proibido ({adr}: {reason})"
+                    )
+                    continue
+                if file_path.suffix.lower() not in EXCLUDED_INTEGRATION_SOURCE_EXTS:
+                    continue
+                try:
+                    lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                except Exception:
+                    continue
+                for lineno, line in enumerate(lines, start=1):
+                    lower_line = line.lower()
+                    matched_pat = next((pat for pat in code_patterns if pat in lower_line), None)
+                    if matched_pat is not None:
+                        errors.append(
+                            f"Integração excluída [{int_id}] proibida em {repo_name}:{rel_file}:{lineno}: "
+                            f"referência a {matched_pat!r} bloqueada ({adr}: {reason})"
+                        )
+                        break
 
     return errors
 

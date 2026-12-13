@@ -379,4 +379,48 @@ contract AgiN1GateFacadeTest is Test {
         assertEq(decision.receipt.safetyVetoHash, expectedVetoHash);
         assertTrue(decision.receipt.receiptHash != bytes32(0));
     }
+
+    /// 8. Heartbeat ausente, zero-TTL ou expirado no SafetyPlane faz AgiN1GateFacade retornar REJECTED_INDETERMINATE.
+    function test_g2_stale_missing_and_zero_ttl_heartbeat_returns_indeterminate() public {
+        address relayer = address(0xBEEF);
+        AgiN1GateFacade.Proposal memory p = _defaultProposal();
+        bytes memory sig = _signProposal(facade, PROPOSER_PK, p);
+
+        safetyPlane.setHeartbeatRelayer(relayer);
+        safetyPlane.setHeartbeatConfig(true, 120);
+
+        // Ausente -> REJECTED_INDETERMINATE
+        AgiN1GateFacade.FacadeDecision memory dMissing = facade.evaluateProposal(p, sig);
+        assertFalse(dMissing.approved);
+        assertEq(dMissing.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(dMissing.receipt.safetyReasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+
+        // Relayer posta heartbeat -> APPROVED
+        vm.prank(relayer);
+        safetyPlane.recordHeartbeat(200, uint64(block.timestamp), keccak256("agi-n1-hb-200"));
+        AgiN1GateFacade.FacadeDecision memory dFresh = facade.evaluateProposal(p, sig);
+        assertTrue(dFresh.approved);
+        assertEq(dFresh.reasonCode, ReasonCodes.APPROVED);
+
+        // Zero-TTL -> REJECTED_INDETERMINATE
+        safetyPlane.setHeartbeatConfig(true, 0);
+        AgiN1GateFacade.FacadeDecision memory dZero = facade.evaluateProposal(p, sig);
+        assertFalse(dZero.approved);
+        assertEq(dZero.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+
+        // Expirado -> REJECTED_INDETERMINATE
+        safetyPlane.setHeartbeatConfig(true, 120);
+        uint64 warpedTs = 1_700_000_000 + 121;
+        vm.warp(warpedTs);
+        AgiN1GateFacade.FacadeDecision memory dStale = facade.evaluateProposal(p, sig);
+        assertFalse(dStale.approved);
+        assertEq(dStale.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+
+        // Novo heartbeat após unjail -> APPROVED novamente
+        vm.prank(relayer);
+        safetyPlane.recordHeartbeat(210, warpedTs, keccak256("agi-n1-hb-210"));
+        AgiN1GateFacade.FacadeDecision memory dRecovered = facade.evaluateProposal(p, sig);
+        assertTrue(dRecovered.approved);
+        assertEq(dRecovered.reasonCode, ReasonCodes.APPROVED);
+    }
 }

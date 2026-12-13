@@ -10,11 +10,6 @@
       "file": "AgiN1GateFacade.json",
       "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
     },
-    "AgiN1GateFacade": {
-      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
-      "file": "AgiN1GateFacade.json",
-      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
-    },
     "IChatModel": {
       "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
       "file": "IChatModel.json",
@@ -26,9 +21,9 @@
       "file_sha256": "85d21c22ac4f4438f49581f7d6ef37c9b5bf42443e66e71c2d00b0f9dc5e2971"
     },
     "SafetyPlane": {
-      "abi_sha256": "c7453b1f5c8b4b9ae533d451764c015210eedf4f1a3c6e5301fc77569e2d36e0",
+      "abi_sha256": "8c893b4100d2ce6f91a8b792c8572efd1c544a9a50d5b50e45bc24c4467326ef",
       "file": "SafetyPlane.json",
-      "file_sha256": "ebcec542a99faeb3d69937e3feb09f13240e07ccc177292af7802f14d5b17f78"
+      "file_sha256": "03dcb0111f98c1f086c26af7171437105f63538e6de12581366f3ba38a341c56"
     }
   },
   "evm_version": "cancun",

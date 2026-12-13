@@ -30,6 +30,8 @@ interface Vm {
     function publicKeyP256(uint256 privateKey) external returns (uint256 x, uint256 y);
     function warp(uint256 newTimestamp) external;
     function prank(address msgSender) external;
+    function expectRevert(bytes4 selector) external;
+    function expectRevert(bytes calldata revertData) external;
     function expectCall(address callee, bytes calldata data, uint64 count) external;
     function recordLogs() external;
     function getRecordedLogs() external returns (Log[] memory entries);
@@ -469,5 +471,143 @@ contract Stage3IntegrationTest {
         assert(!res.approved);
         assert(res.reasonCode == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         assert(res.receiptHash == bytes32(0));
+    }
+
+    /// 5.1 Heartbeat ausente com enforcement ativo -> REJECTED_INDETERMINATE sem chat() ou avanço de nonce.
+    function test_heartbeat_missing_fails_closed_with_indeterminate() public {
+        address relayer = address(0xBEEF);
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig1 = _signEcdsa(EOA_PK, digest1);
+
+        safetyPlane.setHeartbeatRelayer(relayer);
+        safetyPlane.setHeartbeatConfig(true, 120);
+        (bool allowedMissing, bytes32 reasonMissing) =
+            safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedMissing);
+        assert(reasonMissing == ReasonCodes.REJECTED_INDETERMINATE);
+        _assertVetoBlocksM1(
+            PROPOSAL_HASH, MODEL_ID, 1, sig1, pubkey, ReasonCodes.REJECTED_INDETERMINATE
+        );
+    }
+
+    /// 5.2 Heartbeat com zero-TTL (misconfigured) falha fechado com REJECTED_INDETERMINATE mesmo com registro prévio.
+    function test_heartbeat_zero_ttl_fails_closed_with_indeterminate() public {
+        address relayer = address(0xBEEF);
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig1 = _signEcdsa(EOA_PK, digest1);
+
+        safetyPlane.setHeartbeatRelayer(relayer);
+        vm.prank(relayer);
+        safetyPlane.recordHeartbeat(100, uint64(block.timestamp), keccak256("juno-proof-100"));
+
+        safetyPlane.setHeartbeatConfig(true, 0);
+        assert(!safetyPlane.isHeartbeatFresh());
+        _assertVetoBlocksM1(
+            PROPOSAL_HASH, MODEL_ID, 1, sig1, pubkey, ReasonCodes.REJECTED_INDETERMINATE
+        );
+    }
+
+    /// 5.3 Heartbeat expirado falha fechado e recuperação do relayer após unjail restaura execução.
+    function test_heartbeat_stale_fails_closed_and_relayer_recovery_restores_execution() public {
+        address relayer = address(0xBEEF);
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig1 = _signEcdsa(EOA_PK, digest1);
+
+        safetyPlane.setHeartbeatRelayer(relayer);
+        safetyPlane.setHeartbeatConfig(true, 120);
+
+        // Relayer não autorizado não pode registrar heartbeat.
+        vm.prank(address(0xBAD));
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.recordHeartbeat(100, uint64(block.timestamp), keccak256("juno-proof-100"));
+
+        // Relayer publica heartbeat válido -> execução aprovada enquanto dentro do TTL.
+        vm.prank(relayer);
+        safetyPlane.recordHeartbeat(100, uint64(block.timestamp), keccak256("juno-proof-100"));
+        assert(safetyPlane.isHeartbeatFresh());
+        assert(safetyPlane.lastHeartbeatBlockHeight() == 100);
+        assert(safetyPlane.lastHeartbeatTimestamp() == uint64(block.timestamp));
+
+        // Altura não monotônica é rejeitada.
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                SafetyPlane.StaleHeartbeatHeight.selector, uint64(100), uint64(100)
+            )
+        );
+        safetyPlane.recordHeartbeat(100, uint64(block.timestamp), keccak256("juno-proof-dup"));
+
+        ActionGate.GateResult memory ok1 = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(ok1.approved);
+        assert(ok1.reasonCode == ReasonCodes.APPROVED);
+        assert(gate.lastNonce(signerKey) == 1);
+
+        // Avança além do TTL -> REJECTED_INDETERMINATE sem chat() nem avanço de nonce.
+        uint64 warpedTs = 1_700_000_000 + 121;
+        vm.warp(warpedTs);
+        assert(!safetyPlane.isHeartbeatFresh());
+
+        bytes32 digest2 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
+        bytes memory sig2 = _signEcdsa(EOA_PK, digest2);
+        ActionGate.GateResult memory staleRes = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(!staleRes.approved);
+        assert(staleRes.reasonCode == ReasonCodes.REJECTED_INDETERMINATE);
+        assert(gate.lastNonce(signerKey) == 1);
+
+        // Recuperação após unjail: relayer posta novo heartbeat -> execução volta a aprovar.
+        vm.prank(relayer);
+        safetyPlane.recordHeartbeat(120, warpedTs, keccak256("juno-proof-120"));
+        assert(safetyPlane.isHeartbeatFresh());
+        ActionGate.GateResult memory ok2 = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(ok2.approved);
+        assert(ok2.reasonCode == ReasonCodes.APPROVED);
+        assert(gate.lastNonce(signerKey) == 2);
+    }
+
+    /// 6. Ordem de precedência: SAFETY_VETO e REJECTED_CIRCUIT_BREAKER precedem REJECTED_INDETERMINATE;
+    ///    heartbeat vencido precede vetos legados, allowlist e rate limit.
+    function test_heartbeat_staleness_priority_order() public {
+        safetyPlane.setHeartbeatConfig(true, 60);
+        // Sem heartbeat -> normalmente REJECTED_INDETERMINATE.
+        safetyPlane.setModelAllowed(MODEL_ID, false);
+        safetyPlane.setModelPaused(MODEL_ID, true);
+        (bool allowedStale, bytes32 reasonStale) =
+            safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedStale);
+        assert(reasonStale == ReasonCodes.REJECTED_INDETERMINATE);
+
+        // Circuit breaker tem prioridade sobre heartbeat vencido.
+        safetyPlane.setCircuitBreaker(true);
+        (bool allowedCb, bytes32 reasonCb) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedCb);
+        assert(reasonCb == ReasonCodes.REJECTED_CIRCUIT_BREAKER);
+
+        // SAFETY_VETO assinado irreversível tem prioridade máxima sobre tudo.
+        safetyPlane.setSignatureVerifier(ecdsaVerifier);
+        bytes32 vetoDigest =
+            safetyPlane.computeSignedVetoDigest(PROPOSAL_HASH, ReasonCodes.SAFETY_VETO);
+        bytes memory vetoSig = _signEcdsa(EOA_PK, vetoDigest);
+        safetyPlane.setGuardian(eoaSigner, true);
+        safetyPlane.recordSignedSafetyVeto(
+            PROPOSAL_HASH,
+            ReasonCodes.SAFETY_VETO,
+            vetoSig,
+            abi.encodePacked(eoaSigner),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        (bool allowedVeto, bytes32 reasonVeto) =
+            safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedVeto);
+        assert(reasonVeto == ReasonCodes.SAFETY_VETO);
     }
 }

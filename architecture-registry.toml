@@ -190,6 +190,13 @@ delegates_to = "arkhe-core"
 sunset_milestone = "milestone-remove-quadratic-agi-enforcement-adapter"
 description = "Adaptador transitório depreciado de aplicação constitucional em quadratic-agi delegando invariantes canônicos a arkhe-core"
 
+[domain_crates.xclock-heartbeat-supervisor]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
+min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
+license = "Apache-2.0 OR MIT"
+description = "Contrato CosmWasm isolado de supervisão de liveness Juno x/clock v2 (SudoMsg::ClockEndBlock O(1) e SudoMsg::Unjail, ADR-020)"
+
 [workspaces."rafael-arkhe/arkhe-os"]
 root = "."
 ci_workflows = [".github/workflows/ci.yml"]
@@ -651,3 +658,21 @@ deprecated = true
 sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
 has_foundry_toml = false
 description = "Teste Solidity legado não-AGIEVM em rafael-arkhe/arkhe"
+
+# --- Integrações formalmente excluídas por ADR (guarda fail-closed em CI) ---
+
+[excluded_integrations.juno-cw-hooks]
+status = "excluded"
+adr = "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md"
+reason = "Excluído no curto prazo sob Juno Governance Proposal 380 (gas=1, failure=1, max=1); usar x/clock v2 (xclock-heartbeat-supervisor) conforme ADR-020."
+applies_to_repos = ["rafael-arkhe/arkhe-chain", "rafael-arkhe/quadratic-agi"]
+forbidden_crate_patterns = ["cw-hooks", "cw_hooks", "juno-cw-hooks"]
+forbidden_path_patterns = ["cw-hooks", "cw_hooks"]
+forbidden_code_patterns = ["cw-hooks", "cw_hooks", "juno.cwhooks", "x/cwhooks"]
+allowed_doc_paths = [
+    "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md",
+    "docs/ARCHITECTURE.md",
+    "architecture-registry.toml",
+    "scripts/check_architecture_registry.py",
+    "scripts/tests/test_architecture_registry.py",
+]
