@@ -1,5 +1,7 @@
 use arkhe_core::Digest32;
-use arkhe_crypto::{CryptoError, GatewayTrustRoot, MlDsa65KeyPair, RsiAdmissionCertificate};
+use arkhe_crypto::{
+    CryptoError, GatewayTrustRoot, MlDsa65KeyPair, ProposalScope, RsiAdmissionCertificate,
+};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 
@@ -13,12 +15,15 @@ pub trait GatewayKeyProvider: Send + Sync {
     fn is_ready(&self) -> bool {
         !self.gateway_id().trim().is_empty()
     }
+    #[allow(clippy::too_many_arguments)]
     fn issue_certificate(
         &self,
         proposal_id: Digest32,
         final_accumulator_hash: Digest32,
         delta_bundle_digest: Digest32,
         nostr_event_id: Digest32,
+        certified_scope: ProposalScope,
+        manifest_digest: Digest32,
         issued_at: u64,
     ) -> Result<RsiAdmissionCertificate, CryptoError>;
 }
@@ -78,6 +83,8 @@ impl GatewayKeyProvider for IsolatedGatewayKeystore {
         final_accumulator_hash: Digest32,
         delta_bundle_digest: Digest32,
         nostr_event_id: Digest32,
+        certified_scope: ProposalScope,
+        manifest_digest: Digest32,
         issued_at: u64,
     ) -> Result<RsiAdmissionCertificate, CryptoError> {
         RsiAdmissionCertificate::issue(
@@ -85,6 +92,8 @@ impl GatewayKeyProvider for IsolatedGatewayKeystore {
             final_accumulator_hash,
             delta_bundle_digest,
             nostr_event_id,
+            certified_scope,
+            manifest_digest,
             issued_at,
             self.gateway_id.clone(),
             &self.pqc_key,

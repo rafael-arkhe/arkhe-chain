@@ -14,6 +14,7 @@ use arkhe_custody::service::{
     HttpTsaClient, LiveBitcoinRail, LiveRekorRail, RekorRail,
 };
 use arkhe_custody::store::PgCustodyStore;
+use arkhe_verify_core::rfc3161::validate_x509_cert_der;
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sqlx::postgres::PgPoolOptions;
@@ -236,7 +237,8 @@ async fn main() {
         .unwrap_or(true);
     let revocation_fetcher = Arc::new(
         HttpRevocationFetcher::new(Duration::from_secs(10), require_collateral)
-            .expect("revocation fetcher init"),
+            .expect("revocation fetcher init")
+            .with_trust_anchors(tsa_trust_anchors_der.clone()),
     );
 
     let rekor_rail: Option<Arc<dyn RekorRail>> = match (

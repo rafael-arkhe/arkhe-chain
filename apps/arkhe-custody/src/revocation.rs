@@ -42,6 +42,18 @@ impl RevocationCollateral {
             })
             .collect()
     }
+
+    /// Decode all stored DER RFC 6960 OCSP responses.
+    pub fn decode_ocsp_responses(&self) -> Result<Vec<Vec<u8>>, CustodyError> {
+        self.ocsp_responses_der_b64
+            .iter()
+            .map(|b64| {
+                STANDARD
+                    .decode(b64)
+                    .map_err(|e| CustodyError::Revocation(format!("invalid OCSP base64: {e}")))
+            })
+            .collect()
+    }
 }
 
 /// Captures fresh CRL and/or OCSP revocation collateral for an RFC 3161 CMS token.
@@ -60,6 +72,8 @@ pub struct HttpRevocationFetcher {
     client: reqwest::Client,
     /// When true, fails closed if no CRL or OCSP collateral could be captured.
     pub require_collateral: bool,
+    /// Optional pinned TSA trust anchors used to resolve issuers when not embedded in CMS certs.
+    trust_anchors_der: Vec<Vec<u8>>,
 }
 
 impl HttpRevocationFetcher {
@@ -71,7 +85,13 @@ impl HttpRevocationFetcher {
         Ok(Self {
             client,
             require_collateral,
+            trust_anchors_der: Vec::new(),
         })
+    }
+
+    pub fn with_trust_anchors(mut self, trust_anchors_der: Vec<Vec<u8>>) -> Self {
+        self.trust_anchors_der = trust_anchors_der;
+        self
     }
 }
 
@@ -83,6 +103,11 @@ impl RevocationFetcher for HttpRevocationFetcher {
     ) -> Result<RevocationCollateral, CustodyError> {
         let certs = extract_cms_certificates_der(cms_token_der)
             .map_err(|e| CustodyError::Revocation(format!("CMS certificate parse error: {e}")))?;
+        let (_, gen_time, _) = extract_rfc3161_cms_tst_info(cms_token_der)
+            .map_err(|e| CustodyError::Revocation(format!("CMS TSTInfo parse error: {e}")))?;
+
+        let mut all_candidates = certs.clone();
+        all_candidates.extend(self.trust_anchors_der.iter().cloned());
 
         let mut cdp_urls = BTreeSet::new();
         for cert_der in &certs {

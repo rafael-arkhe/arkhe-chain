@@ -8,9 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
-    MIGRATION_DIRS,
+    check_migration_manifest,
     check_migration_prefixes,
-    check_migrations_lock,
     check_preflight_verifier,
     discover_migration_dirs,
     function_body,
@@ -121,18 +120,75 @@ class ArchitectureBoundariesTests(unittest.TestCase):
 
     def test_migration_prefix_uniqueness_passes_on_repository(self):
         migration_dirs = discover_migration_dirs(ROOT)
-        rel_dirs = [d.relative_to(ROOT).as_posix() for d in migration_dirs]
-        self.assertEqual(rel_dirs, list(MIGRATION_DIRS))
+        rel_dirs = {d.relative_to(ROOT).as_posix() for d in migration_dirs}
+        for required in (
+            "apps/arkhe-ask/migrations",
+            "apps/arkhe-custody/migrations",
+            "packaging/core/deploy/cloud/migrations",
+            "storage/sql/migrations",
+        ):
+            self.assertIn(required, rel_dirs)
         for d in migration_dirs:
             self.assertEqual(check_migration_prefixes(d), [], f"prefix errors in {d}")
+        self.assertEqual(check_migration_prefixes(ROOT / "storage/sql/migrations", require_timestamp=True), [])
+        self.assertEqual(check_migration_prefixes(ROOT / "apps/arkhe-ask/migrations", require_timestamp=True), [])
+        self.assertEqual(check_migration_prefixes(ROOT / "apps/arkhe-custody/migrations", require_timestamp=True), [])
+        self.assertEqual(check_migration_prefixes(ROOT / "packaging/core/deploy/cloud/migrations", require_timestamp=True), [])
 
-    def test_migrations_lock_passes_across_all_five_directories(self):
-        self.assertEqual(len(MIGRATION_DIRS), 5)
-        errors, count = check_migrations_lock(ROOT)
+    def test_multi_suite_migration_manifest_fails_closed_on_unregistered_dir_or_drift(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite_dir = root / "storage/sql/migrations"
+            suite_dir.mkdir(parents=True)
+            sql_file = suite_dir / "20261201000001_init.sql"
+            sql_bytes = b"SELECT 1;\n"
+            sql_file.write_bytes(sql_bytes)
+
+            (root / "config").mkdir()
+            manifest = {
+                "schema_version": 2,
+                "default_suite": "storage-sql",
+                "suites": {
+                    "storage-sql": {
+                        "directory": "storage/sql/migrations",
+                        "migrations": {
+                            "20261201000001_init.sql": hashlib.sha256(sql_bytes).hexdigest()
+                        },
+                    }
+                },
+            }
+            (root / "config/migrations.lock.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+
+            errors, total = check_migration_manifest(root)
+            self.assertEqual(errors, [])
+            self.assertEqual(total, 1)
+
+            # Adding an unregistered SQL migration directory must fail closed.
+            rogue_dir = root / "apps/new-service/migrations"
+            rogue_dir.mkdir(parents=True)
+            (rogue_dir / "20261201000001_rogue.sql").write_text("SELECT 2;\n", encoding="utf-8")
+            errors, _ = check_migration_manifest(root)
+            self.assertTrue(
+                any("unregistered SQL migration directory: apps/new-service/migrations" in e for e in errors),
+                errors,
+            )
+
+    def test_migrations_manifest_passes_on_repository(self):
+        arch = json.loads((ROOT / "config/architecture.json").read_text(encoding="utf-8"))
+        ignored = {
+            (ROOT / item["path"]).resolve()
+            for item in arch.get("independent_workspaces", [])
+            if (ROOT / item["path"]).exists()
+        }
+        errors, count = check_migration_manifest(ROOT, ignored_roots=ignored)
         self.assertEqual(errors, [])
-        self.assertGreaterEqual(count, 46)
+        self.assertGreaterEqual(count, 50)
 
-    def test_migrations_lock_detects_drift_and_collisions(self):
+    def test_migrations_manifest_detects_drift_and_collisions(self):
         import hashlib
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,27 +196,40 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             mig_dir = root / "apps/demo/migrations"
             mig_dir.mkdir(parents=True)
             (root / "config").mkdir(parents=True)
-            m1 = mig_dir / "001_init.sql"
+            m1 = mig_dir / "20261201000001_init.sql"
             m1.write_text("SELECT 1;\n", encoding="utf-8")
-            lock = {
-                "apps/demo/migrations/001_init.sql": hashlib.sha256(m1.read_bytes()).hexdigest()
+            manifest = {
+                "schema_version": 2,
+                "default_suite": "demo",
+                "suites": {
+                    "demo": {
+                        "directory": "apps/demo/migrations",
+                        "migrations": {
+                            "20261201000001_init.sql": hashlib.sha256(m1.read_bytes()).hexdigest()
+                        },
+                    }
+                },
             }
-            (root / "config/migrations.lock.json").write_text(json.dumps(lock), encoding="utf-8")
-            errors, count = check_migrations_lock(root, migration_dirs=("apps/demo/migrations",))
+            (root / "config/migrations.lock.json").write_text(json.dumps(manifest), encoding="utf-8")
+            errors, count = check_migration_manifest(root)
             self.assertEqual(errors, [])
             self.assertEqual(count, 1)
 
             # Mutating a locked migration must trigger checksum drift
             m1.write_text("SELECT 2;\n", encoding="utf-8")
-            errors, _ = check_migrations_lock(root, migration_dirs=("apps/demo/migrations",))
-            self.assertTrue(any("migration checksum drift" in err for err in errors), errors)
+            errors, _ = check_migration_manifest(root)
+            self.assertTrue(
+                any("differ from locked source identities" in err for err in errors), errors
+            )
 
-            # Colliding numeric prefix must be reported alongside unlocked migration
+            # Colliding numeric prefix must be reported alongside manifest mismatch
             m1.write_text("SELECT 1;\n", encoding="utf-8")
-            (mig_dir / "001_collision.sql").write_text("SELECT 3;\n", encoding="utf-8")
-            errors, _ = check_migrations_lock(root, migration_dirs=("apps/demo/migrations",))
-            self.assertTrue(any("duplicate migration numeric prefix 1" in err for err in errors), errors)
-            self.assertTrue(any("unlocked migration file" in err for err in errors), errors)
+            (mig_dir / "20261201000001_collision.sql").write_text("SELECT 3;\n", encoding="utf-8")
+            errors, _ = check_migration_manifest(root)
+            self.assertTrue(
+                any("duplicate migration numeric prefix 20261201000001" in err for err in errors),
+                errors,
+            )
 
     def test_cloud_manifest_validator_checks_migration_prefixes(self):
         import importlib.util

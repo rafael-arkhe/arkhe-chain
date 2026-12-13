@@ -161,7 +161,9 @@ def main() -> int:
     if "arkhe-billing-api" in mon:
         errors.append("monitoring.yaml must not reference retired arkhe-billing-api")
 
-    sql = (CLOUD_DIR / "migrations" / "001_cloud_billing_rls.sql").read_text(encoding="utf-8")
+    sql = (CLOUD_DIR / "migrations" / "20261201000001_cloud_billing_rls.sql").read_text(
+        encoding="utf-8"
+    )
     for token in [
         "arkhe_assert_tenant()",
         "arkhe_reject_mutation()",
@@ -176,9 +178,11 @@ def main() -> int:
         "revoked_tokens",
     ]:
         if token not in sql:
-            errors.append(f"001_cloud_billing_rls.sql missing required security invariant: {token}")
+            errors.append(
+                f"20261201000001_cloud_billing_rls.sql missing required security invariant: {token}"
+            )
 
-    sql2 = (CLOUD_DIR / "migrations" / "002_billing_meter_sync_trigger.sql").read_text(
+    sql2 = (CLOUD_DIR / "migrations" / "20261201000002_billing_meter_sync_trigger.sql").read_text(
         encoding="utf-8"
     )
     for token in [
@@ -188,10 +192,10 @@ def main() -> int:
     ]:
         if token not in sql2:
             errors.append(
-                f"002_billing_meter_sync_trigger.sql missing required security invariant: {token}"
+                f"20261201000002_billing_meter_sync_trigger.sql missing required security invariant: {token}"
             )
 
-    sql3 = (CLOUD_DIR / "migrations" / "003_meter_sync_discovery.sql").read_text(
+    sql3 = (CLOUD_DIR / "migrations" / "20261201000004_meter_sync_discovery.sql").read_text(
         encoding="utf-8"
     )
     for token in [
@@ -206,14 +210,14 @@ def main() -> int:
     ]:
         if token not in sql3:
             errors.append(
-                f"003_meter_sync_discovery.sql missing required discovery invariant: {token}"
+                f"20261201000004_meter_sync_discovery.sql missing required discovery invariant: {token}"
             )
     if "GRANT BYPASSRLS" in sql3.upper() or "ALTER ROLE" in sql3.upper():
-        errors.append("003_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
+        errors.append("20261201000004_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
 
-    sql5_path = CLOUD_DIR / "migrations" / "005_api_keys_rls.sql"
+    sql5_path = CLOUD_DIR / "migrations" / "20261201000003_api_keys_rls.sql"
     if not sql5_path.is_file():
-        errors.append("missing migration: 005_api_keys_rls.sql")
+        errors.append("missing migration: 20261201000003_api_keys_rls.sql")
     else:
         sql5 = sql5_path.read_text(encoding="utf-8")
         for token in [
@@ -224,15 +228,14 @@ def main() -> int:
         ]:
             if token not in sql5:
                 errors.append(
-                    f"005_api_keys_rls.sql missing required security invariant: {token}"
+                    f"20261201000003_api_keys_rls.sql missing required security invariant: {token}"
                 )
 
     migrations_dir = CLOUD_DIR / "migrations"
     errors.extend(check_migration_prefixes(migrations_dir))
     actual_checksums: dict[str, str] = {}
     for mig in sorted(migrations_dir.glob("*.sql")):
-        rel_key = f"{CLOUD_MIGRATIONS_REL}/{mig.name}"
-        actual_checksums[rel_key] = hashlib.sha256(mig.read_bytes()).hexdigest()
+        actual_checksums[mig.name] = hashlib.sha256(mig.read_bytes()).hexdigest()
 
     lock_path = REPO_ROOT / "config" / "migrations.lock.json"
     if not lock_path.is_file():
@@ -243,18 +246,17 @@ def main() -> int:
         except Exception as exc:
             errors.append(f"invalid config/migrations.lock.json: {exc}")
             lock_data = {}
-        expected_cloud = {
-            k: v
-            for k, v in lock_data.items()
-            if k.startswith(f"{CLOUD_MIGRATIONS_REL}/")
-        }
+        cloud_suite = lock_data.get("suites", {}).get("cloud-billing", {})
+        expected_cloud = (
+            cloud_suite.get("migrations", {}) if isinstance(cloud_suite, dict) else {}
+        )
         for key in sorted(set(actual_checksums) - set(expected_cloud)):
-            errors.append(f"unlocked cloud migration file: {key}")
+            errors.append(f"unlocked cloud migration file: {CLOUD_MIGRATIONS_REL}/{key}")
         for key in sorted(set(expected_cloud) - set(actual_checksums)):
-            errors.append(f"missing locked cloud migration file: {key}")
+            errors.append(f"missing locked cloud migration file: {CLOUD_MIGRATIONS_REL}/{key}")
         for key in sorted(set(actual_checksums) & set(expected_cloud)):
             if actual_checksums[key] != expected_cloud[key]:
-                errors.append(f"cloud migration checksum drift: {key}")
+                errors.append(f"cloud migration checksum drift: {CLOUD_MIGRATIONS_REL}/{key}")
 
     if errors:
         for err in errors:
