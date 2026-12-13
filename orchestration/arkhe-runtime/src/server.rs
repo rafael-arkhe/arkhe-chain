@@ -49,8 +49,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// Optional host-owned PostgreSQL dispatch pipeline attached to the live runtime.
 /// Credentials stay on the host executor; never accepted from agent payloads.
 pub struct LiveDispatchPipeline {
@@ -129,6 +127,7 @@ fn current_unix_secs(locale: Locale) -> Result<i64, ApiError> {
     })
 }
 
+#[cfg(test)]
 async fn healthz() -> (StatusCode, Json<Value>) {
     (
         StatusCode::OK,
@@ -139,10 +138,7 @@ async fn healthz() -> (StatusCode, Json<Value>) {
     )
 }
 
-async fn readyz(State(s): State<Arc<LiveState>>) -> (StatusCode, Json<Value>) {
-    evaluate_readiness(s.store.health(), READINESS_PROBE_TIMEOUT).await
-}
-
+#[cfg(test)]
 async fn evaluate_readiness<F>(fut: F, timeout: Duration) -> (StatusCode, Json<Value>)
 where
     F: std::future::Future<Output = Result<(), String>>,
@@ -860,8 +856,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         get(object),
         get(retention),
     )
-    .route("/healthz", get(healthz))
-    .route("/readyz", get(readyz))
     .route("/v1/federated/work", post(federated_work))
     .with_state(state)
     .merge(arkhe_health::axum::router(health_registry))
