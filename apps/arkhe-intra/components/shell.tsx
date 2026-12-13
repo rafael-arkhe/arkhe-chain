@@ -18,6 +18,7 @@ import {
   X,
   KeyRound,
   PanelsTopLeft,
+  ReceiptText,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls } from '@arkhe/design-system';
 import { api } from '@/lib/client';
@@ -36,6 +37,7 @@ const sections = [
       ['/auditoria', 'Trilha de auditoria', Fingerprint],
       ['/assistente', 'Inteligência local', Sparkles],
       ['/credenciais', 'Identidade & credenciais', KeyRound],
+      ['/faturamento', 'Faturamento', ReceiptText, true],
     ],
   },
   {
@@ -239,7 +241,14 @@ export function Shell({ children }: { children: React.ReactNode }) {
               <div className="nav-group" key={section.label}>
                 <p className="nav-section">{section.label}</p>
                 <div className="nav-links">
-                  {section.links.map(([href, label, Icon]) => {
+                  {section.links.map(entry => {
+                    const [href, label, Icon, ownerOnly] = entry as readonly [
+                      string,
+                      string,
+                      typeof LayoutDashboard,
+                      boolean?,
+                    ];
+                    if (ownerOnly && user.data.role !== 'owner') return null;
                     const active = href === '/' ? pathname === '/' : pathname.startsWith(href);
                     return (
                       <Link

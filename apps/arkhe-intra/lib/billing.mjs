@@ -21,14 +21,26 @@ export function billingStore() {
       id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL);`);
   return sql;
 }
+function stripeMode() {
+  const mode = (process.env.ARKHE_STRIPE_MODE || 'test').trim().toLowerCase();
+  check(mode === 'test' || mode === 'live', 503, 'Configure ARKHE_STRIPE_MODE como "test" ou "live".');
+  return mode;
+}
 export function billingState() {
   const sql = billingStore(), id = tenant();
   const row = sql.prepare('SELECT * FROM tenant_billing WHERE tenant_id=?').get(id);
   const now = Math.floor(Date.now() / 1000);
   const debt = sql.prepare("SELECT id FROM billing_invoices WHERE tenant_id=? AND (status='uncollectible' OR (status='open' AND (due_date IS NULL OR due_date<=?))) LIMIT 1").get(id, now);
-  const entitled = row && (row.subscription_status === 'active' || row.enterprise_until > now);
+  const entitled = row && (row.subscription_status === 'active' || row.subscription_status === 'trialing' || row.enterprise_until > now);
+  const status = debt
+    ? 'past_due'
+    : row?.subscription_status === 'trialing' && row.enterprise_until <= now
+      ? 'trialing'
+      : entitled
+        ? 'active'
+        : row?.subscription_status ?? 'unconfigured';
   return { tenantId: id, customerId: row?.customer_id ?? null, plan: row?.plan_tier ?? null,
-    status: debt ? 'past_due' : entitled ? 'active' : row?.subscription_status ?? 'unconfigured',
+    status,
     anchoringAllowed: Boolean(entitled && !debt) };
 }
 export function requireBillingAccess() {
@@ -36,15 +48,22 @@ export function requireBillingAccess() {
   check(billingState().anchoringAllowed, 402, 'Ancoragem suspensa: faturamento sem cobertura ativa ou com pendências.');
 }
 export async function stripeRequest(path, params, key) {
+  const mode = stripeMode();
   const secret = process.env.STRIPE_SECRET_KEY;
-  check(secret && /^sk_test_/.test(secret), 503, 'Configure STRIPE_SECRET_KEY de teste na memória do processo.');
+  const expectedPrefix = mode === 'live' ? /^sk_live_/ : /^sk_test_/;
+  check(secret && expectedPrefix.test(secret), 503,
+    mode === 'live'
+      ? 'Configure STRIPE_SECRET_KEY de produção (sk_live_) na memória do processo.'
+      : 'Configure STRIPE_SECRET_KEY de teste (sk_test_) na memória do processo.');
   const response = await fetch(`https://api.stripe.com/v1/${path}`, {
     method: params ? 'POST' : 'GET', signal: AbortSignal.timeout(20000),
     headers: { Authorization: `Bearer ${secret}`, 'Stripe-Version': '2025-06-30.basil',
       ...(key ? { 'Idempotency-Key': key } : {}) },
     ...(params ? { body: new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])) } : {})
   });
-  check(response.ok, 502, 'Stripe recusou a operação. Verifique a configuração no Dashboard de teste.');
+  check(response.ok, 502, mode === 'live'
+    ? 'Stripe recusou a operação. Verifique a configuração no Dashboard.'
+    : 'Stripe recusou a operação. Verifique a configuração no Dashboard de teste.');
   return response.json();
 }
 function operationId(input) {
@@ -100,18 +119,20 @@ export async function billingAction(action, input, user, baseUrl) {
         check(pending.status === 'expired', 409, 'Checkout existente: conclua ou aguarde expiração antes de criar outro.');
       }
       check(!['active', 'trialing', 'past_due', 'unpaid', 'incomplete', 'paused'].includes(current.subscription_status) || !current.subscription_id, 409, 'Assinatura existente: utilize o portal.');
+      const returnBase = (baseUrl || '').replace(/\/$/, '');
       const result = await stripeRequest('checkout/sessions', { mode: 'subscription', customer: row.customer_id,
         'line_items[0][price]': price, 'line_items[0][quantity]': 1,
         ...(process.env.STRIPE_PRICE_ANCHORING ? { 'line_items[1][price]': process.env.STRIPE_PRICE_ANCHORING } : {}),
         'subscription_data[metadata][tenant_id]': tenant(), 'subscription_data[metadata][plan_tier]': input.plan,
         'metadata[arkhe_operation]': key,
-        client_reference_id: tenant(), success_url: `${baseUrl}/?billing=success`, cancel_url: `${baseUrl}/?billing=canceled` }, key);
+        client_reference_id: tenant(), success_url: `${returnBase}/faturamento?billing=success`, cancel_url: `${returnBase}/faturamento?billing=canceled` }, key);
       billingStore().prepare('UPDATE tenant_billing SET checkout_session_id=? WHERE tenant_id=?').run(result.id, tenant());
       return { id: result.id, url: result.url };
     });
   }
   if (action === 'portal') return operation('portal', input, async key => {
-    const result = await stripeRequest('billing_portal/sessions', { customer: row.customer_id, return_url: baseUrl }, key);
+    const returnBase = (baseUrl || '').replace(/\/$/, '');
+    const result = await stripeRequest('billing_portal/sessions', { customer: row.customer_id, return_url: `${returnBase}/faturamento` }, key);
     return { url: result.url };
   });
   if (action === 'invoice') {
@@ -155,7 +176,10 @@ export function verifyStripeEvent(raw, signature, now = Date.now()) {
   const expected = createHmac('sha256', secret).update(`${stamp}.`).update(raw).digest();
   check(parts.some(([name, value]) => name === 'v1' && /^[a-f0-9]{64}$/.test(value || '') && timingSafeEqual(expected, Buffer.from(value, 'hex'))), 400, 'Assinatura Stripe inválida.');
   let event; try { event = JSON.parse(raw.toString('utf8')); } catch { check(false, 400, 'Evento inválido.'); }
-  check(event && /^evt_/.test(event.id) && event.data?.object && event.livemode === false, 400, 'Evento de teste inválido.');
+  const mode = stripeMode();
+  const expectedLivemode = mode === 'live';
+  check(event && /^evt_/.test(event.id) && event.data?.object && event.livemode === expectedLivemode, 400,
+    expectedLivemode ? 'Evento de produção inválido.' : 'Evento de teste inválido.');
   return event;
 }
 
@@ -174,7 +198,7 @@ export function processStripeEvent(event, api = stripeRequest) {
     check(row, 503, 'Cliente Stripe ainda não vinculado; reenvie o evento após o cadastro.');
     const subscriptions = await api(`subscriptions?customer=${encodeURIComponent(row.customer_id)}&status=all&limit=100`);
     check(!subscriptions.has_more, 503, 'Reconciliação exige paginação de assinaturas.');
-    const active = subscriptions.data.find(s => s.status === 'active') ?? subscriptions.data[0];
+    const active = subscriptions.data.find(s => s.status === 'active' || s.status === 'trialing') ?? subscriptions.data[0];
     let invoice;
     if (event.type.startsWith('invoice.')) invoice = await api(`invoices/${object.id}`);
     transaction(() => {
