@@ -19,11 +19,13 @@ rusqlite = "0.32"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e da camada P2P (p2p/)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/)"
 min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
 p2p_workspace = "p2p"
 p2p_crates_path = "p2p/crates"
 p2p_services_path = "p2p/services"
+p2p_contracts_path = "p2p/contracts"
+p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
 
 [repositories.arkhe]
 repo = "rafael-arkhe/arkhe"

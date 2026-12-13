@@ -119,6 +119,13 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
             f"repositório Solana canônico único: {solana_repo}"
         )
 
+    os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
+    if os_repo and repo_name != os_repo and (repo_root / "os").exists():
+        errors.append(
+            f"Espelho OS proibido em {repo_name} (diretório 'os/' encontrado); "
+            f"repositório OS canônico único: {os_repo}"
+        )
+
     return errors
 
 
