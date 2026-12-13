@@ -12,9 +12,10 @@ pub mod consumer;
 pub mod http_error;
 pub mod meter_worker;
 pub use api_keys::ApiKeyStore;
-pub use billing_api::{HttpStripeClient, StripeApiClient};
+pub use billing_api::{HttpStripeClient, StripeApiClient, StripeSummaryCache};
 pub use cloud::{CloudState, MetricsRegistry, OperatorSigningSeed};
-pub use meter_worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
+pub use consumer::MeterEventConsumer;
+pub use meter_worker::{MeterSyncWorker, QuotaAlertStore, RetryPolicy, SyncPassReport};
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
 use arkhe_core::Digest32;
@@ -310,18 +311,119 @@ pub struct VerifyRequest {
     pub pqc_envelope: Option<PqcProofEnvelope>,
 }
 
+/// Explicit connection-pool limits and timeouts for PostgreSQL (`PgPoolOptions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PgPoolConfig {
+    pub max_connections: u32,
+    pub acquire_timeout: std::time::Duration,
+    pub idle_timeout: std::time::Duration,
+    pub max_lifetime: std::time::Duration,
+}
+
+impl Default for PgPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 5,
+            acquire_timeout: std::time::Duration::from_secs(5),
+            idle_timeout: std::time::Duration::from_secs(300),
+            max_lifetime: std::time::Duration::from_secs(1800),
+        }
+    }
+}
+
+impl PgPoolConfig {
+    /// Load pool settings from environment variables, falling back to non-zero defaults.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+        let parse_u32 = |key: &str, fallback: u32| -> u32 {
+            lookup(key)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(fallback)
+        };
+        let parse_secs = |key: &str, fallback: std::time::Duration| -> std::time::Duration {
+            lookup(key)
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&s| s > 0)
+                .map(std::time::Duration::from_secs)
+                .unwrap_or(fallback)
+        };
+        Self {
+            max_connections: parse_u32("ARKHE_PG_MAX_CONNECTIONS", defaults.max_connections),
+            acquire_timeout: parse_secs("ARKHE_PG_ACQUIRE_TIMEOUT_SECS", defaults.acquire_timeout),
+            idle_timeout: parse_secs("ARKHE_PG_IDLE_TIMEOUT_SECS", defaults.idle_timeout),
+            max_lifetime: parse_secs("ARKHE_PG_MAX_LIFETIME_SECS", defaults.max_lifetime),
+        }
+    }
+
+    pub fn to_pool_options(self) -> PgPoolOptions {
+        PgPoolOptions::new()
+            .max_connections(self.max_connections)
+            .acquire_timeout(self.acquire_timeout)
+            .idle_timeout(Some(self.idle_timeout))
+            .max_lifetime(Some(self.max_lifetime))
+    }
+}
+
+#[cfg(test)]
+mod pg_pool_config_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn pg_pool_config_has_nonzero_defaults_and_respects_env_overrides() {
+        let defaults = PgPoolConfig::default();
+        assert!(defaults.max_connections > 0);
+        assert!(!defaults.acquire_timeout.is_zero());
+        assert!(!defaults.idle_timeout.is_zero());
+        assert!(!defaults.max_lifetime.is_zero());
+
+        let overrides = HashMap::from([
+            ("ARKHE_PG_MAX_CONNECTIONS", "12"),
+            ("ARKHE_PG_ACQUIRE_TIMEOUT_SECS", "15"),
+            ("ARKHE_PG_IDLE_TIMEOUT_SECS", "600"),
+            ("ARKHE_PG_MAX_LIFETIME_SECS", "3600"),
+        ]);
+        let configured = PgPoolConfig::from_lookup(|k| overrides.get(k).map(|v| (*v).to_string()));
+        assert_eq!(configured.max_connections, 12);
+        assert_eq!(
+            configured.acquire_timeout,
+            std::time::Duration::from_secs(15)
+        );
+        assert_eq!(configured.idle_timeout, std::time::Duration::from_secs(600));
+        assert_eq!(
+            configured.max_lifetime,
+            std::time::Duration::from_secs(3600)
+        );
+
+        // Zero or invalid values fall back to non-zero defaults.
+        let invalid = HashMap::from([
+            ("ARKHE_PG_MAX_CONNECTIONS", "0"),
+            ("ARKHE_PG_ACQUIRE_TIMEOUT_SECS", "not-a-number"),
+            ("ARKHE_PG_IDLE_TIMEOUT_SECS", ""),
+            ("ARKHE_PG_MAX_LIFETIME_SECS", "0"),
+        ]);
+        let fallback = PgPoolConfig::from_lookup(|k| invalid.get(k).map(|v| (*v).to_string()));
+        assert_eq!(fallback, defaults);
+    }
+}
+
 pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
     let url = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.is_empty() => url,
         _ => return Ok(None),
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&url)
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!("DATABASE_URL is set but PostgreSQL did not connect: {error}")
-        })?;
+    let cfg = PgPoolConfig::from_env();
+    let pool = cfg.to_pool_options().connect(&url).await.map_err(|error| {
+        anyhow::anyhow!("DATABASE_URL is set but PostgreSQL did not connect: {error}")
+    })?;
     sqlx::query(MIGRATION)
         .execute(&pool)
         .await
@@ -543,9 +645,9 @@ pub fn judge_with_rosters_localized(
             None => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
-                verdict.notes.push(
-                    arkhe_l10n::t_for(locale, "verify.note.TENANT_REQUIRED").to_string(),
-                );
+                verdict
+                    .notes
+                    .push(arkhe_l10n::t_for(locale, "verify.note.TENANT_REQUIRED").to_string());
             }
         }
     }
@@ -607,6 +709,7 @@ pub(crate) struct AuthenticatedCaller {
     pub scopes: Vec<String>,
 }
 
+#[allow(clippy::result_large_err)]
 pub(crate) async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -938,7 +1041,10 @@ async fn verify_http(
             )
                 .into_response();
             http_error::apply_language_headers(resp.headers_mut(), locale);
-            if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+            if let Some(hv) = traceparent
+                .as_deref()
+                .and_then(|tp| HeaderValue::from_str(tp).ok())
+            {
                 resp.headers_mut().insert("traceparent", hv);
             }
             return resp;
@@ -986,8 +1092,9 @@ async fn verify_http(
 
     // Commercial cloud mode: enforce tenant_billing_accounts.status before verification/metering.
     // Offline and on-premise deployments without Stripe configuration bypass this completely.
-    let commercial_billing_active =
-        state.cloud.stripe_checkout.is_some() || state.cloud.stripe_billing.is_some();
+    let commercial_billing_active = state.cloud.stripe_checkout.is_some()
+        || state.cloud.stripe_billing.is_some()
+        || state.cloud.enforce_billing_status;
     if commercial_billing_active && state.cloud.entitlement_cache.is_none() {
         let billing_tenant_id = caller
             .as_ref()
@@ -1118,8 +1225,13 @@ async fn verify_http(
             .or_else(|| authenticated_seat.clone())
             .unwrap_or_else(|| "default".to_string());
         let tenant_id = effective_tenant.clone().unwrap_or_else(|| seat.clone());
-        let idempotency_key = header_text(&headers, "idempotency-key")
-            .unwrap_or_else(|| format!("auto:{}:{}", verdict.receipt_id, traceparent));
+        let idempotency_key = header_text(&headers, "idempotency-key").unwrap_or_else(|| {
+            format!(
+                "auto:{}:{}",
+                verdict.receipt_id,
+                traceparent.as_deref().unwrap_or("none")
+            )
+        });
         let ev = arkhe_platform::MeterUsageEvent::new_now(
             tenant_id,
             seat,
@@ -1175,7 +1287,10 @@ async fn verify_http(
                 )
                     .into_response();
                 http_error::apply_language_headers(resp.headers_mut(), locale);
-                if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+                if let Some(hv) = traceparent
+                    .as_deref()
+                    .and_then(|tp| HeaderValue::from_str(tp).ok())
+                {
                     resp.headers_mut().insert("traceparent", hv);
                 }
                 return resp;
@@ -2150,10 +2265,7 @@ mod tests {
             tm.contains("arkhe_auth_rejections_total{reason=\"revoked\"} 1"),
             "{tm}"
         );
-        assert!(
-            tm.contains("arkhe_meter_events_published_total 3"),
-            "{tm}"
-        );
+        assert!(tm.contains("arkhe_meter_events_published_total 3"), "{tm}");
         assert!(tm.contains("http_requests_total"), "{tm}");
         assert!(tm.contains("http_request_duration_seconds_bucket"), "{tm}");
         assert!(tm.contains("service=\"arkhe-verify\""), "{tm}");
@@ -2416,7 +2528,9 @@ mod tests {
         let listener_fc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_fc = listener_fc.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(listener_fc, router_with(state_fc)).await.unwrap();
+            axum::serve(listener_fc, router_with(state_fc))
+                .await
+                .unwrap();
         });
         let (status_fc, body_fc) = raw_http_request(
             addr_fc,
@@ -2932,9 +3046,8 @@ mod tests {
                 payload: &'a arkhe_platform::StripeUsagePayload,
             ) -> std::pin::Pin<
                 Box<
-                    dyn std::future::Future<
-                            Output = Result<String, billing_api::StripeApiError>,
-                        > + Send
+                    dyn std::future::Future<Output = Result<String, billing_api::StripeApiError>>
+                        + Send
                         + 'a,
                 >,
             > {

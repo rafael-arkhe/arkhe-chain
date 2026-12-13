@@ -349,6 +349,108 @@ pub struct MeterPublisher {
     broker: Arc<dyn BillingEventBroker>,
     policy: BrokerOutagePolicy,
     spill_lock: Mutex<()>,
+    drain_lock: tokio::sync::Mutex<()>,
+    drain_seq: AtomicU64,
+}
+
+fn effective_parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), BrokerError> {
+    #[cfg(unix)]
+    {
+        let parent = effective_parent_dir(path);
+        let dir = fs::File::open(parent)
+            .map_err(|e| BrokerError::Unavailable(format!("spill parent dir open failed: {e}")))?;
+        dir.sync_all()
+            .map_err(|e| BrokerError::Unavailable(format!("spill parent dir sync failed: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn count_events_in_file(path: &Path) -> Result<usize, BrokerError> {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(BrokerError::Unavailable(format!("spill open failed: {e}"))),
+    };
+    Ok(BufReader::new(file)
+        .lines()
+        .filter(|l| l.as_ref().is_ok_and(|s| !s.trim().is_empty()))
+        .count())
+}
+
+fn is_draining_file_name(base_name: &str, candidate: &str) -> bool {
+    if candidate.ends_with(".tmp") {
+        return false;
+    }
+    let exact = format!("{base_name}.draining");
+    if candidate == exact {
+        return true;
+    }
+    let dotted_prefix = format!("{exact}.");
+    candidate.starts_with(&dotted_prefix)
+}
+
+fn list_draining_files(path: &Path) -> Result<Vec<PathBuf>, BrokerError> {
+    let Some(base_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let parent = effective_parent_dir(path);
+    let entries = match fs::read_dir(parent) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(BrokerError::Unavailable(format!(
+                "spill dir read failed: {e}"
+            )))
+        }
+    };
+    let mut draining = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if is_draining_file_name(base_name, name_str) {
+            draining.push(entry.path());
+        }
+    }
+    draining.sort();
+    Ok(draining)
+}
+
+fn make_draining_path(path: &Path, seq: u64) -> Result<PathBuf, BrokerError> {
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| BrokerError::Unavailable("spill path has no valid file name".into()))?;
+    let parent = effective_parent_dir(path);
+    Ok(parent.join(format!(
+        "{base_name}.draining.{}-{seq:020}",
+        std::process::id()
+    )))
+}
+
+fn make_temp_rewrite_path(draining_path: &Path) -> Result<PathBuf, BrokerError> {
+    let name = draining_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| BrokerError::Unavailable("draining path has no valid file name".into()))?;
+    let parent = effective_parent_dir(draining_path);
+    Ok(parent.join(format!("{name}.tmp")))
 }
 
 impl MeterPublisher {
@@ -357,6 +459,8 @@ impl MeterPublisher {
             broker,
             policy,
             spill_lock: Mutex::new(()),
+            drain_lock: tokio::sync::Mutex::new(()),
+            drain_seq: AtomicU64::new(1),
         }
     }
 
@@ -392,16 +496,10 @@ impl MeterPublisher {
         event: &MeterUsageEvent,
     ) -> Result<usize, BrokerError> {
         let _guard = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let existing_count = if path.exists() {
-            let file = fs::File::open(path)
-                .map_err(|e| BrokerError::Unavailable(format!("spill open failed: {e}")))?;
-            BufReader::new(file)
-                .lines()
-                .filter(|l| l.as_ref().is_ok_and(|s| !s.trim().is_empty()))
-                .count()
-        } else {
-            0
-        };
+        let mut existing_count = count_events_in_file(path)?;
+        for draining_path in list_draining_files(path)? {
+            existing_count = existing_count.saturating_add(count_events_in_file(&draining_path)?);
+        }
         if existing_count >= max_events {
             return Err(BrokerError::Unavailable(format!(
                 "local meter spill buffer full ({existing_count}/{max_events}); failing closed"
@@ -413,8 +511,9 @@ impl MeterPublisher {
                     .map_err(|e| BrokerError::Unavailable(format!("spill dir failed: {e}")))?;
             }
         }
-        let line = serde_json::to_string(event)
-            .map_err(|e| BrokerError::Serialization(e.to_string()))?;
+        let created_new = !path.exists();
+        let line =
+            serde_json::to_string(event).map_err(|e| BrokerError::Serialization(e.to_string()))?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -424,38 +523,40 @@ impl MeterPublisher {
             .map_err(|e| BrokerError::Unavailable(format!("spill write failed: {e}")))?;
         file.sync_data()
             .map_err(|e| BrokerError::Unavailable(format!("spill sync failed: {e}")))?;
+        if created_new {
+            sync_parent_dir(path)?;
+        }
         Ok(existing_count + 1)
     }
 
-    /// Replay spilled events from disk back to the broker once it becomes reachable.
-    /// Returns the number of events successfully drained.
-    pub async fn drain_spill(&self) -> Result<usize, BrokerError> {
-        let BrokerOutagePolicy::BoundedSpill { path, .. } = &self.policy else {
-            return Ok(0);
-        };
-        let events: Vec<MeterUsageEvent> = {
-            let _guard = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !path.exists() {
-                return Ok(0);
+    /// Drain a single rotated `.draining` file without holding `spill_lock`.
+    /// Returns `(drained_count, fully_drained)`.
+    async fn drain_single_file(&self, draining_path: &Path) -> Result<(usize, bool), BrokerError> {
+        let file = match fs::File::open(draining_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, true)),
+            Err(e) => {
+                return Err(BrokerError::Unavailable(format!(
+                    "spill draining file read failed: {e}"
+                )))
             }
-            let file = fs::File::open(path)
-                .map_err(|e| BrokerError::Unavailable(format!("spill read failed: {e}")))?;
-            let mut parsed = Vec::new();
-            for line in BufReader::new(file).lines() {
-                let line = line
-                    .map_err(|e| BrokerError::Unavailable(format!("spill line read failed: {e}")))?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let ev: MeterUsageEvent = serde_json::from_str(&line)
-                    .map_err(|e| BrokerError::Serialization(e.to_string()))?;
-                parsed.push(ev);
-            }
-            parsed
         };
+        let mut events = Vec::new();
+        for line in BufReader::new(file).lines() {
+            let line =
+                line.map_err(|e| BrokerError::Unavailable(format!("spill line read failed: {e}")))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let ev: MeterUsageEvent = serde_json::from_str(&line)
+                .map_err(|e| BrokerError::Serialization(e.to_string()))?;
+            events.push(ev);
+        }
 
         if events.is_empty() {
-            return Ok(0);
+            let _ = fs::remove_file(draining_path);
+            sync_parent_dir(draining_path)?;
+            return Ok((0, true));
         }
 
         let mut drained = 0usize;
@@ -467,13 +568,22 @@ impl MeterPublisher {
             }
         }
 
-        if drained > 0 {
-            let _guard = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let remaining = &events[drained..];
-            if remaining.is_empty() {
-                let _ = fs::remove_file(path);
-            } else {
-                let tmp = path.with_extension("jsonl.tmp");
+        let remaining = &events[drained..];
+        if remaining.is_empty() {
+            match fs::remove_file(draining_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(BrokerError::Unavailable(format!(
+                        "spill draining file remove failed: {e}"
+                    )))
+                }
+            }
+            sync_parent_dir(draining_path)?;
+            Ok((drained, true))
+        } else {
+            if drained > 0 {
+                let tmp = make_temp_rewrite_path(draining_path)?;
                 let mut f = fs::File::create(&tmp)
                     .map_err(|e| BrokerError::Unavailable(format!("spill rewrite failed: {e}")))?;
                 for ev in remaining {
@@ -485,12 +595,58 @@ impl MeterPublisher {
                 }
                 f.sync_data()
                     .map_err(|e| BrokerError::Unavailable(format!("spill sync failed: {e}")))?;
-                fs::rename(&tmp, path)
+                fs::rename(&tmp, draining_path)
                     .map_err(|e| BrokerError::Unavailable(format!("spill rename failed: {e}")))?;
+                sync_parent_dir(draining_path)?;
+            }
+            Ok((drained, false))
+        }
+    }
+
+    /// Replay spilled events from disk back to the broker once it becomes reachable.
+    /// Returns the number of events successfully drained.
+    pub async fn drain_spill(&self) -> Result<usize, BrokerError> {
+        let BrokerOutagePolicy::BoundedSpill { path, .. } = &self.policy else {
+            return Ok(0);
+        };
+        let _drain_guard = self.drain_lock.lock().await;
+        let mut total_drained = 0usize;
+
+        // 1. Scan and drain any leftover `.draining` files before rotating the active
+        //    spill file so events survive a crash mid-drain.
+        let leftover_files = list_draining_files(path)?;
+        for draining_path in leftover_files {
+            let (drained, complete) = self.drain_single_file(&draining_path).await?;
+            total_drained += drained;
+            if !complete {
+                return Ok(total_drained);
             }
         }
 
-        Ok(drained)
+        // 2. Hold `spill_lock` only while atomically rotating the active spill file
+        //    to a unique `.draining` path and syncing the parent directory.
+        let rotated_path: Option<PathBuf> = {
+            let _guard = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !path.exists() {
+                None
+            } else {
+                let seq = self.drain_seq.fetch_add(1, Ordering::Relaxed);
+                let target = make_draining_path(path, seq)?;
+                fs::rename(path, &target).map_err(|e| {
+                    BrokerError::Unavailable(format!("spill rotate rename failed: {e}"))
+                })?;
+                sync_parent_dir(path)?;
+                Some(target)
+            }
+        };
+
+        // 3. Replay events from the rotated file without holding `spill_lock`.
+        if let Some(draining_path) = rotated_path {
+            let (drained, _) = self.drain_single_file(&draining_path).await?;
+            total_drained += drained;
+        }
+
+        Ok(total_drained)
     }
 }
 
@@ -725,7 +881,11 @@ impl BillingEventBroker for InMemoryBroker {
                 loop {
                     let next_item = {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        let acked = guard.acked_by_group.get(&group).cloned().unwrap_or_default();
+                        let acked = guard
+                            .acked_by_group
+                            .get(&group)
+                            .cloned()
+                            .unwrap_or_default();
                         let in_flight = guard
                             .in_flight_by_group
                             .get(&group)
@@ -916,8 +1076,8 @@ impl BillingEventBroker for NatsJetStreamBroker {
         event: &'a MeterUsageEvent,
     ) -> BoxFuture<'a, Result<(), BrokerError>> {
         Box::pin(async move {
-            let payload = serde_json::to_vec(event)
-                .map_err(|e| BrokerError::Serialization(e.to_string()))?;
+            let payload =
+                serde_json::to_vec(event).map_err(|e| BrokerError::Serialization(e.to_string()))?;
             let mut headers = async_nats::HeaderMap::new();
             headers.insert("Nats-Msg-Id", event.dedup_id().as_str());
             let ack_future = self
@@ -937,8 +1097,8 @@ impl BillingEventBroker for NatsJetStreamBroker {
         event: &'a EntitlementUpdateEvent,
     ) -> BoxFuture<'a, Result<(), BrokerError>> {
         Box::pin(async move {
-            let payload = serde_json::to_vec(event)
-                .map_err(|e| BrokerError::Serialization(e.to_string()))?;
+            let payload =
+                serde_json::to_vec(event).map_err(|e| BrokerError::Serialization(e.to_string()))?;
             let mut headers = async_nats::HeaderMap::new();
             headers.insert("Nats-Msg-Id", event.event_id.as_str());
             let ack_future = self
@@ -1200,10 +1360,8 @@ mod tests {
         assert!(fail_closed.publish(&ev1).await.is_err());
 
         // 2. Bounded spill accepts up to max_events=1, then fails closed on the 2nd event.
-        let spill_path = std::env::temp_dir().join(format!(
-            "arkhe-broker-spill-{}.jsonl",
-            std::process::id()
-        ));
+        let spill_path =
+            std::env::temp_dir().join(format!("arkhe-broker-spill-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&spill_path);
         let spill_pub = MeterPublisher::new(
             broker.clone(),
@@ -1223,5 +1381,269 @@ mod tests {
         assert_eq!(spill_pub.drain_spill().await.unwrap(), 1);
         assert_eq!(broker.published_meter_count(), 1);
         assert!(!spill_path.exists());
+    }
+
+    struct GatedSpillBroker {
+        inner: Arc<InMemoryBroker>,
+        fail_prefix: Mutex<Option<String>>,
+        fail_after_n: Mutex<Option<usize>>,
+        published_calls: AtomicU64,
+        first_publish_started: Arc<tokio::sync::Notify>,
+        release_first_publish: Arc<tokio::sync::Notify>,
+        gate_armed: AtomicBool,
+    }
+
+    impl GatedSpillBroker {
+        fn new(inner: Arc<InMemoryBroker>) -> Self {
+            Self {
+                inner,
+                fail_prefix: Mutex::new(None),
+                fail_after_n: Mutex::new(None),
+                published_calls: AtomicU64::new(0),
+                first_publish_started: Arc::new(tokio::sync::Notify::new()),
+                release_first_publish: Arc::new(tokio::sync::Notify::new()),
+                gate_armed: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl BillingEventBroker for GatedSpillBroker {
+        fn publish_meter_event<'a>(
+            &'a self,
+            event: &'a MeterUsageEvent,
+        ) -> BoxFuture<'a, Result<(), BrokerError>> {
+            Box::pin(async move {
+                if let Some(prefix) = self.fail_prefix.lock().unwrap().as_deref() {
+                    if event.idempotency_key.starts_with(prefix) {
+                        return Err(BrokerError::Unavailable("simulated outage".into()));
+                    }
+                }
+                if self.gate_armed.swap(false, Ordering::SeqCst) {
+                    self.first_publish_started.notify_one();
+                    self.release_first_publish.notified().await;
+                }
+                let call_idx = self.published_calls.fetch_add(1, Ordering::SeqCst) as usize;
+                if let Some(limit) = *self.fail_after_n.lock().unwrap() {
+                    if call_idx >= limit {
+                        return Err(BrokerError::Unavailable(
+                            "simulated mid-drain failure".into(),
+                        ));
+                    }
+                }
+                self.inner.publish_meter_event(event).await
+            })
+        }
+
+        fn publish_entitlement_update<'a>(
+            &'a self,
+            event: &'a EntitlementUpdateEvent,
+        ) -> BoxFuture<'a, Result<(), BrokerError>> {
+            self.inner.publish_entitlement_update(event)
+        }
+
+        fn subscribe_meter_events<'a>(
+            &'a self,
+            consumer_group: &'a str,
+        ) -> BoxFuture<'a, Result<BoxStream<BrokerMessage<MeterUsageEvent>>, BrokerError>> {
+            self.inner.subscribe_meter_events(consumer_group)
+        }
+
+        fn subscribe_entitlement_updates<'a>(
+            &'a self,
+            consumer_name: &'a str,
+        ) -> BoxFuture<'a, Result<BoxStream<BrokerMessage<EntitlementUpdateEvent>>, BrokerError>>
+        {
+            self.inner.subscribe_entitlement_updates(consumer_name)
+        }
+
+        fn health_check(&self) -> BoxFuture<'_, Result<(), BrokerError>> {
+            self.inner.health_check()
+        }
+    }
+
+    fn test_spill_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-test-{name}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_test_event(idem: &str) -> MeterUsageEvent {
+        MeterUsageEvent::new_now(
+            "acme".into(),
+            "acme-prod".into(),
+            idem.into(),
+            "ab".repeat(32),
+            "PASS".into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn meter_publisher_concurrent_append_during_drain_loses_zero_events() {
+        let dir = test_spill_dir("concurrent");
+        let spill_path = dir.join("spill.jsonl");
+        let inner = Arc::new(InMemoryBroker::new());
+        let gated = Arc::new(GatedSpillBroker::new(inner.clone()));
+        *gated.fail_prefix.lock().unwrap() = Some("batch1-".into());
+
+        let publisher = Arc::new(MeterPublisher::new(
+            gated.clone(),
+            BrokerOutagePolicy::BoundedSpill {
+                path: spill_path.clone(),
+                max_events: 100,
+            },
+        ));
+
+        // Spill initial batch of 3 events while broker fails for batch1-*.
+        for i in 0..3 {
+            let outcome = publisher
+                .publish(&make_test_event(&format!("batch1-{i}")))
+                .await
+                .unwrap();
+            assert!(matches!(outcome, PublishOutcome::Spilled { .. }));
+        }
+
+        // Now allow batch1-* to publish (gated on the first event), while
+        // concurrent-* events fail broker publish so they exercise append_spill
+        // concurrently while drain_spill is publishing the rotated file.
+        *gated.fail_prefix.lock().unwrap() = Some("concurrent-".into());
+        gated.gate_armed.store(true, Ordering::SeqCst);
+
+        let drain_pub = Arc::clone(&publisher);
+        let drain_task = tokio::spawn(async move { drain_pub.drain_spill().await });
+
+        // Wait until drain_spill has rotated the active file and entered publish.
+        gated.first_publish_started.notified().await;
+
+        // Append 5 new events concurrently while drain_spill is mid-flight.
+        for i in 0..5 {
+            let outcome = publisher
+                .publish(&make_test_event(&format!("concurrent-{i}")))
+                .await
+                .unwrap();
+            assert!(matches!(outcome, PublishOutcome::Spilled { .. }));
+        }
+
+        // Release drain_spill to finish batch 1.
+        gated.release_first_publish.notify_one();
+        let drained_batch1 = drain_task.await.unwrap().unwrap();
+        assert_eq!(drained_batch1, 3);
+        assert_eq!(inner.published_meter_count(), 3);
+
+        // Now broker is fully healthy; next drain_spill replays all 5 concurrent events.
+        *gated.fail_prefix.lock().unwrap() = None;
+        let drained_batch2 = publisher.drain_spill().await.unwrap();
+        assert_eq!(drained_batch2, 5);
+        assert_eq!(inner.published_meter_count(), 8);
+        assert!(!spill_path.exists());
+        assert!(list_draining_files(&spill_path).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn meter_publisher_crash_recovery_replays_leftover_draining_file() {
+        let dir = test_spill_dir("crash-recovery");
+        let spill_path = dir.join("spill.jsonl");
+        let leftover_draining = dir.join("spill.jsonl.draining");
+
+        // Simulate a process crash mid-drain by leaving a `.draining` file on disk
+        // alongside a newer active spill file.
+        let ev_old_1 = make_test_event("crash-old-1");
+        let ev_old_2 = make_test_event("crash-old-2");
+        fs::write(
+            &leftover_draining,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&ev_old_1).unwrap(),
+                serde_json::to_string(&ev_old_2).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let broker = Arc::new(InMemoryBroker::new());
+        broker.set_reachable(false);
+        let publisher = MeterPublisher::new(
+            broker.clone(),
+            BrokerOutagePolicy::BoundedSpill {
+                path: spill_path.clone(),
+                max_events: 10,
+            },
+        );
+        let outcome = publisher
+            .publish(&make_test_event("crash-new-3"))
+            .await
+            .unwrap();
+        assert_eq!(outcome, PublishOutcome::Spilled { pending_count: 3 });
+
+        broker.set_reachable(true);
+        let drained = publisher.drain_spill().await.unwrap();
+        assert_eq!(drained, 3);
+        assert_eq!(broker.published_meter_count(), 3);
+        assert!(!leftover_draining.exists());
+        assert!(!spill_path.exists());
+        assert!(list_draining_files(&spill_path).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn meter_publisher_partial_drain_failure_preserves_remainder_and_active_spill_and_enforces_bound(
+    ) {
+        let dir = test_spill_dir("partial-drain");
+        let spill_path = dir.join("spill.jsonl");
+        let inner = Arc::new(InMemoryBroker::new());
+        let gated = Arc::new(GatedSpillBroker::new(inner.clone()));
+        *gated.fail_prefix.lock().unwrap() = Some("e".into());
+
+        // max_events = 3 across active + draining files.
+        let publisher = MeterPublisher::new(
+            gated.clone(),
+            BrokerOutagePolicy::BoundedSpill {
+                path: spill_path.clone(),
+                max_events: 3,
+            },
+        );
+
+        for i in 1..=3 {
+            let outcome = publisher
+                .publish(&make_test_event(&format!("e{i}")))
+                .await
+                .unwrap();
+            assert_eq!(outcome, PublishOutcome::Spilled { pending_count: i });
+        }
+
+        // Broker succeeds on 1st event, then fails on 2nd event.
+        *gated.fail_prefix.lock().unwrap() = None;
+        *gated.fail_after_n.lock().unwrap() = Some(1);
+        let drained = publisher.drain_spill().await.unwrap();
+        assert_eq!(drained, 1);
+        assert_eq!(inner.published_meter_count(), 1);
+
+        // One draining file remains with 2 unsent events.
+        let draining_files = list_draining_files(&spill_path).unwrap();
+        assert_eq!(draining_files.len(), 1);
+        assert_eq!(count_events_in_file(&draining_files[0]).unwrap(), 2);
+
+        // Appending 1 more event while broker is down brings total (2 draining + 1 active) to 3.
+        *gated.fail_prefix.lock().unwrap() = Some("new-".into());
+        assert_eq!(
+            publisher.publish(&make_test_event("new-4")).await.unwrap(),
+            PublishOutcome::Spilled { pending_count: 3 }
+        );
+        // 4th pending event exceeds max_events=3 across active + draining -> fails closed.
+        assert!(publisher.publish(&make_test_event("new-5")).await.is_err());
+
+        // Broker fully recovers -> next drain replays the 2 remaining draining events + 1 active event.
+        *gated.fail_prefix.lock().unwrap() = None;
+        *gated.fail_after_n.lock().unwrap() = None;
+        let drained_rest = publisher.drain_spill().await.unwrap();
+        assert_eq!(drained_rest, 3);
+        assert_eq!(inner.published_meter_count(), 4);
+        assert!(!spill_path.exists());
+        assert!(list_draining_files(&spill_path).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

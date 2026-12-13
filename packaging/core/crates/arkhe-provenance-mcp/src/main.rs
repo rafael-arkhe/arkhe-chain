@@ -230,103 +230,115 @@ async fn main() -> anyhow::Result<()> {
             };
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let mut bg_handles = Vec::new();
-            let (broker, entitlement_cache, meter_publisher) = match std::env::var("ARKHE_BROKER_URL") {
-                Ok(url) if !url.trim().is_empty() => {
-                    let broker: std::sync::Arc<dyn arkhe_platform::BillingEventBroker> =
-                        std::sync::Arc::new(
-                            arkhe_platform::NatsJetStreamBroker::connect(url.trim()).await?,
-                        );
-                    let cache = std::sync::Arc::new(arkhe_platform::EntitlementCache::new());
-                    let roster_tenants: Vec<String> = tenant_rosters
-                        .as_ref()
-                        .map(|r| r.tenants.keys().cloned().collect())
-                        .unwrap_or_default();
-                    if let (Some(pg), false) = (&pool, roster_tenants.is_empty()) {
-                        let hydrated = arkhe_provenance_mcp::cloud::hydrate_entitlement_cache_from_db(
-                            pg,
-                            &cache,
-                            &roster_tenants,
-                        )
-                        .await;
-                        tracing::info!(hydrated, "hydrated local entitlement cache from PostgreSQL");
-                    }
-
-                    let pod_name = std::env::var("HOSTNAME")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format!("arkhe-verify-{}", std::process::id()));
-                    let consumer_name = format!(
-                        "entitlements-{}",
-                        pod_name
-                            .chars()
-                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                                c
-                            } else {
-                                '-'
-                            })
-                            .collect::<String>()
-                    );
-                    bg_handles.push(arkhe_provenance_mcp::cloud::spawn_entitlement_subscriber(
-                        std::sync::Arc::clone(&broker),
-                        std::sync::Arc::clone(&cache),
-                        consumer_name,
-                        shutdown_rx.clone(),
-                    ));
-
-                    if let Some(pg) = &pool {
-                        let reconcile_secs: u64 = std::env::var("ARKHE_ENTITLEMENT_RECONCILE_SECS")
-                            .ok()
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(60)
-                            .max(5);
-                        bg_handles.push(arkhe_provenance_mcp::cloud::spawn_entitlement_reconciler(
-                            pg.clone(),
-                            std::sync::Arc::clone(&cache),
-                            roster_tenants,
-                            std::time::Duration::from_secs(reconcile_secs),
-                            shutdown_rx.clone(),
-                        ));
-                    }
-
-                    let outage_policy = match std::env::var("ARKHE_BROKER_OUTAGE_POLICY")
-                        .unwrap_or_else(|_| "fail_closed".into())
-                        .trim()
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
-                        "bounded_spill" => {
-                            let path = PathBuf::from(
-                                std::env::var("ARKHE_BROKER_SPILL_PATH")
-                                    .unwrap_or_else(|_| "/tmp/arkhe-meter-spill.jsonl".into()),
+            let (broker, entitlement_cache, meter_publisher) =
+                match std::env::var("ARKHE_BROKER_URL") {
+                    Ok(url) if !url.trim().is_empty() => {
+                        let broker: std::sync::Arc<dyn arkhe_platform::BillingEventBroker> =
+                            std::sync::Arc::new(
+                                arkhe_platform::NatsJetStreamBroker::connect(url.trim()).await?,
                             );
-                            let max_events: usize = std::env::var("ARKHE_BROKER_SPILL_MAX_EVENTS")
-                                .ok()
-                                .and_then(|v| v.parse().ok())
-                                .unwrap_or(1000)
-                                .max(1);
-                            arkhe_platform::BrokerOutagePolicy::BoundedSpill { path, max_events }
+                        let cache = std::sync::Arc::new(arkhe_platform::EntitlementCache::new());
+                        let roster_tenants: Vec<String> = tenant_rosters
+                            .as_ref()
+                            .map(|r| r.tenants.keys().cloned().collect())
+                            .unwrap_or_default();
+                        if let (Some(pg), false) = (&pool, roster_tenants.is_empty()) {
+                            let hydrated =
+                                arkhe_provenance_mcp::cloud::hydrate_entitlement_cache_from_db(
+                                    pg,
+                                    &cache,
+                                    &roster_tenants,
+                                )
+                                .await;
+                            tracing::info!(
+                                hydrated,
+                                "hydrated local entitlement cache from PostgreSQL"
+                            );
                         }
-                        _ => arkhe_platform::BrokerOutagePolicy::FailClosed,
-                    };
-                    let is_spill = matches!(
-                        outage_policy,
-                        arkhe_platform::BrokerOutagePolicy::BoundedSpill { .. }
-                    );
-                    let publisher = std::sync::Arc::new(arkhe_platform::MeterPublisher::new(
-                        std::sync::Arc::clone(&broker),
-                        outage_policy,
-                    ));
-                    if is_spill {
-                        bg_handles.push(arkhe_provenance_mcp::cloud::spawn_spill_drainer(
-                            std::sync::Arc::clone(&publisher),
-                            std::time::Duration::from_secs(10),
+
+                        let pod_name = std::env::var("HOSTNAME")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("arkhe-verify-{}", std::process::id()));
+                        let consumer_name = format!(
+                            "entitlements-{}",
+                            pod_name
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '-'
+                                })
+                                .collect::<String>()
+                        );
+                        bg_handles.push(arkhe_provenance_mcp::cloud::spawn_entitlement_subscriber(
+                            std::sync::Arc::clone(&broker),
+                            std::sync::Arc::clone(&cache),
+                            consumer_name,
                             shutdown_rx.clone(),
                         ));
+
+                        if let Some(pg) = &pool {
+                            let reconcile_secs: u64 =
+                                std::env::var("ARKHE_ENTITLEMENT_RECONCILE_SECS")
+                                    .ok()
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(60)
+                                    .max(5);
+                            bg_handles.push(
+                                arkhe_provenance_mcp::cloud::spawn_entitlement_reconciler(
+                                    pg.clone(),
+                                    std::sync::Arc::clone(&cache),
+                                    roster_tenants,
+                                    std::time::Duration::from_secs(reconcile_secs),
+                                    shutdown_rx.clone(),
+                                ),
+                            );
+                        }
+
+                        let outage_policy = match std::env::var("ARKHE_BROKER_OUTAGE_POLICY")
+                            .unwrap_or_else(|_| "fail_closed".into())
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
+                            "bounded_spill" => {
+                                let path = PathBuf::from(
+                                    std::env::var("ARKHE_BROKER_SPILL_PATH")
+                                        .unwrap_or_else(|_| "/tmp/arkhe-meter-spill.jsonl".into()),
+                                );
+                                let max_events: usize =
+                                    std::env::var("ARKHE_BROKER_SPILL_MAX_EVENTS")
+                                        .ok()
+                                        .and_then(|v| v.parse().ok())
+                                        .unwrap_or(1000)
+                                        .max(1);
+                                arkhe_platform::BrokerOutagePolicy::BoundedSpill {
+                                    path,
+                                    max_events,
+                                }
+                            }
+                            _ => arkhe_platform::BrokerOutagePolicy::FailClosed,
+                        };
+                        let is_spill = matches!(
+                            outage_policy,
+                            arkhe_platform::BrokerOutagePolicy::BoundedSpill { .. }
+                        );
+                        let publisher = std::sync::Arc::new(arkhe_platform::MeterPublisher::new(
+                            std::sync::Arc::clone(&broker),
+                            outage_policy,
+                        ));
+                        if is_spill {
+                            bg_handles.push(arkhe_provenance_mcp::cloud::spawn_spill_drainer(
+                                std::sync::Arc::clone(&publisher),
+                                std::time::Duration::from_secs(10),
+                                shutdown_rx.clone(),
+                            ));
+                        }
+                        (Some(broker), Some(cache), Some(publisher))
                     }
-                    (Some(broker), Some(cache), Some(publisher))
-                }
-                _ => (None, None, None),
-            };
+                    _ => (None, None, None),
+                };
             let mut payment_links = std::collections::BTreeMap::new();
             if let Ok(raw_links) = std::env::var("ARKHE_STRIPE_PAYMENT_LINKS") {
                 if !raw_links.trim().is_empty() {
@@ -475,8 +487,7 @@ async fn main() -> anyhow::Result<()> {
                 .filter(|v| !v.is_empty());
             let summary_cache =
                 std::sync::Arc::new(arkhe_provenance_mcp::StripeSummaryCache::default());
-            let quota_alerts =
-                std::sync::Arc::new(arkhe_provenance_mcp::QuotaAlertStore::new());
+            let quota_alerts = std::sync::Arc::new(arkhe_provenance_mcp::QuotaAlertStore::new());
             let metrics = std::sync::Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
             let meter_worker = match (&stripe_billing, &stripe_client, &billing_ledger) {
                 (Some(cfg), Some(client), Some(ledger)) => {
@@ -534,6 +545,9 @@ async fn main() -> anyhow::Result<()> {
                         caller_token_signing_seed,
                         revocations,
                         rate_limiter,
+                        entitlement_cache,
+                        meter_publisher,
+                        broker,
                         stripe_billing,
                         stripe_checkout,
                         stripe_client,
@@ -541,6 +555,7 @@ async fn main() -> anyhow::Result<()> {
                         summary_cache,
                         quota_alerts,
                         billing_ledger,
+                        enforce_billing_status,
                         api_keys: std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new()),
                         metrics: std::sync::Arc::clone(&metrics),
                     },
@@ -548,16 +563,86 @@ async fn main() -> anyhow::Result<()> {
             )
             .with_graceful_shutdown(arkhe_platform::telemetry::shutdown_signal())
             .await?;
-            let _ = worker_shutdown_tx.send(true);
-            if let Some(handle) = worker_handle {
-                let _ = handle.await;
-            }
-            if let Some(handle) = alert_eval_handle {
-                let _ = handle.await;
-            }
+            let shutdown_timeout_secs: u64 = std::env::var("ARKHE_SHUTDOWN_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&s| s > 0)
+                .unwrap_or(10);
+            drain_background_handles(
+                &shutdown_tx,
+                bg_handles,
+                std::time::Duration::from_secs(shutdown_timeout_secs),
+            )
+            .await;
             arkhe_platform::telemetry::shutdown(telemetry).await;
         }
         Command::Mcp => serve_stdio()?,
     }
     Ok(())
+}
+
+/// Broadcast `true` on `shutdown_tx` and await all spawned background task handles
+/// within a bounded `timeout` so a stalled worker cannot block pod termination.
+async fn drain_background_handles(
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    bg_handles: Vec<tokio::task::JoinHandle<()>>,
+    timeout: std::time::Duration,
+) -> bool {
+    let _ = shutdown_tx.send(true);
+    let drain_all = async {
+        for handle in bg_handles {
+            if let Err(err) = handle.await {
+                tracing::warn!(error = %err, "background task exited with error during shutdown");
+            }
+        }
+    };
+    if tokio::time::timeout(timeout, drain_all).await.is_err() {
+        tracing::warn!(
+            timeout_ms = timeout.as_millis() as u64,
+            "timed out waiting for background tasks to stop during shutdown"
+        );
+        false
+    } else {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn drain_background_handles_signals_shutdown_and_enforces_timeout() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let mut rx = shutdown_rx.clone();
+            let stopped = Arc::clone(&stopped);
+            handles.push(tokio::spawn(async move {
+                let _ = rx.changed().await;
+                if *rx.borrow() {
+                    stopped.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        let clean =
+            drain_background_handles(&shutdown_tx, handles, std::time::Duration::from_secs(2))
+                .await;
+        assert!(clean);
+        assert_eq!(stopped.load(Ordering::SeqCst), 2);
+
+        // Stalled worker must not block past the bounded timeout.
+        let (tx2, _rx2) = tokio::sync::watch::channel(false);
+        let stalled = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let timed_out =
+            drain_background_handles(&tx2, vec![stalled], std::time::Duration::from_millis(50))
+                .await;
+        assert!(!timed_out);
+    }
 }

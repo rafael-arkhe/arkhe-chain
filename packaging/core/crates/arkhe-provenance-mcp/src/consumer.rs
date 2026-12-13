@@ -58,17 +58,14 @@ impl MeterEventConsumer {
     /// Process a single consumed [`MeterUsageEvent`]:
     /// 1. Persist to PostgreSQL `billing_meter_events` under `SET LOCAL app.tenant_id`
     ///    (or in-memory `BillingLedger` when PostgreSQL is absent).
-    /// 2. Register `tenant_id` with `MeterSyncWorker` so unsent DB rows are discovered
-    ///    even after pod restarts with an empty in-memory ledger.
-    /// 3. Explicitly acknowledge the broker message ONLY after persistence succeeds.
+    /// 2. Explicitly acknowledge the broker message ONLY after persistence succeeds.
+    ///    Unsent PostgreSQL rows are discovered automatically by [`MeterSyncWorker`]
+    ///    via `arkhe_discover_unsent_meter_tenants`.
     pub async fn process_message(
         &self,
         msg: BrokerMessage<MeterUsageEvent>,
     ) -> anyhow::Result<bool> {
         let ev = msg.payload.to_ledger_meter_event();
-        if let Some(worker) = &self.worker {
-            worker.register_tenant(&ev.tenant_id);
-        }
 
         let persisted = if let Some(pool) = &self.pool {
             match billing_api::pg_record_meter_event(pool, &ev).await {

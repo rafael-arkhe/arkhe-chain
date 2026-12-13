@@ -17,9 +17,11 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 use tracing::Instrument;
 
 use crate::AppState;
@@ -1050,8 +1052,7 @@ pub async fn stripe_webhook_http(
         event = event.with_resolved_tenant(tid.clone());
         if ledger.get_account(&tid).is_none() {
             if let Some(pool) = &state.pool {
-                if let Ok(Some(acc)) =
-                    crate::billing_api::pg_get_billing_account(pool, &tid).await
+                if let Ok(Some(acc)) = crate::billing_api::pg_get_billing_account(pool, &tid).await
                 {
                     let _ = ledger.upsert_account(acc);
                 }
@@ -1092,7 +1093,10 @@ pub async fn stripe_webhook_http(
                             .metrics
                             .webhook_rejected
                             .fetch_add(1, Ordering::Relaxed);
-                        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": msg})))
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({"error": msg})),
+                        )
                             .into_response();
                     }
                     Err(crate::billing_api::PersistWebhookError::Database(db_err)) => {
@@ -1148,7 +1152,10 @@ pub async fn stripe_webhook_http(
                             .metrics
                             .webhook_rejected
                             .fetch_add(1, Ordering::Relaxed);
-                        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": msg})))
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({"error": msg})),
+                        )
                             .into_response();
                     }
                     Err(crate::billing_api::PersistWebhookError::Database(db_err)) => {
@@ -1165,10 +1172,8 @@ pub async fn stripe_webhook_http(
                     }
                 }
             }
-            let entitlement_ev = arkhe_platform::EntitlementUpdateEvent::from_account(
-                event.id.clone(),
-                &account,
-            );
+            let entitlement_ev =
+                arkhe_platform::EntitlementUpdateEvent::from_account(event.id.clone(), &account);
             if let Some(cache) = &state.cloud.entitlement_cache {
                 cache.apply_update(&entitlement_ev);
             }

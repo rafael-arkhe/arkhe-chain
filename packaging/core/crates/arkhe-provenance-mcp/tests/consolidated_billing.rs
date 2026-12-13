@@ -10,21 +10,16 @@
 //!    Stripe 429/5xx failures and Prometheus metrics accounting.
 
 use arkhe_platform::{
-    commercial_plans, sign_oidc_jwt, sign_stripe_webhook_payload, BillingLedger, JwkEd25519,
-    LedgerMeterEvent, OidcClaims, OidcConfig, StripeBillingConfig, StripeCheckoutConfig,
-    StripeUsagePayload, StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount,
-    OIDC_CONFIG_SCHEMA,
+    sign_oidc_jwt, sign_stripe_webhook_payload, BillingLedger, JwkEd25519, LedgerMeterEvent,
+    OidcClaims, OidcConfig, StripeBillingConfig, StripeCheckoutConfig, StripeUsagePayload,
+    StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount, OIDC_CONFIG_SCHEMA,
 };
 use arkhe_provenance_mcp::billing_api::{
-    CreateCheckoutParams, MeterEventSummaryBucket, MeterEventSummaryRequest,
-    MeterEventSummaryResponse, StripeApiClient, StripeApiError, StripeCheckoutSession,
-    StripeCustomer, StripeInvoiceRecord, StripePortalSession, StripeSummaryCache,
+    CreateCheckoutParams, StripeApiClient, StripeApiError, StripeCheckoutSession, StripeCustomer,
+    StripePortalSession,
 };
-use arkhe_provenance_mcp::meter_worker::{
-    AlertNotifier, MeterSyncWorker, QuotaAlertEvaluator, QuotaAlertNotification, QuotaAlertRule,
-    QuotaAlertStore, RetryPolicy,
-};
-use arkhe_provenance_mcp::{router_with, AppState, CloudState, MetricsRegistry};
+use arkhe_provenance_mcp::meter_worker::{MeterSyncWorker, RetryPolicy};
+use arkhe_provenance_mcp::{router_with, AppState, CloudState};
 use chrono::{TimeZone, Utc};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
@@ -93,15 +88,15 @@ impl StripeApiClient for MockStripeClient {
         payload: &'a StripeUsagePayload,
     ) -> Pin<Box<dyn Future<Output = Result<String, StripeApiError>> + Send + 'a>> {
         self.meter_calls.lock().unwrap().push(payload.clone());
-        let prev = self
-            .meter_failures_remaining
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                if v > 0 {
-                    Some(v - 1)
-                } else {
-                    None
-                }
-            });
+        let prev =
+            self.meter_failures_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    if v > 0 {
+                        Some(v - 1)
+                    } else {
+                        None
+                    }
+                });
         if prev.is_ok() {
             return Box::pin(async move {
                 Err(StripeApiError::transient(
@@ -248,7 +243,10 @@ async fn consolidated_billing_self_serve_webhooks_402_and_meter_worker() {
     assert_eq!(status, 200, "plans body={body}");
     let plans_json: Value = serde_json::from_str(&body).unwrap();
     let plans = plans_json["plans"].as_array().unwrap();
-    assert!(plans.len() >= 3, "expected starter/pro/enterprise plans: {plans_json}");
+    assert!(
+        plans.len() >= 3,
+        "expected starter/pro/enterprise plans: {plans_json}"
+    );
 
     // 2. POST /v1/verify before subscription -> 402 Payment Required
     let verify_body = serde_json::to_string(&json!({
@@ -532,7 +530,10 @@ async fn offline_on_premise_deployment_serves_verify_without_stripe_config() {
         &verify_body,
     )
     .await;
-    assert_eq!(status, 200, "offline /v1/verify must succeed without Stripe: {body}");
+    assert_eq!(
+        status, 200,
+        "offline /v1/verify must succeed without Stripe: {body}"
+    );
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["overall"], "INCONCLUSIVE");
 }
