@@ -1,5 +1,5 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
-import { DialogRef } from '@angular/cdk/dialog';
+import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { MelodicNote } from '../models/pipeline.model';
@@ -16,7 +16,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
       <div class="p-4 sm:p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
         <div class="flex items-center space-x-3">
           <div class="p-2 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20">
-            <mat-icon class="text-xl" aria-hidden="true">edit_note</mat-icon>
+            <mat-icon class="text-xl" aria-hidden="true" svgIcon="edit_note"></mat-icon>
           </div>
           <div>
             <h3 [id]="titleId" class="text-base font-bold text-white">Comparador Melódico Personalizado</h3>
@@ -33,7 +33,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
           title="Fechar modal"
           class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
         >
-          <mat-icon class="text-lg" aria-hidden="true">close</mat-icon>
+          <mat-icon class="text-lg" aria-hidden="true" svgIcon="close"></mat-icon>
         </button>
       </div>
 
@@ -127,7 +127,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
 })
 export class CustomBenchmarkModal {
   readonly pipeline = inject(PipelineService);
-  readonly dialogRef = inject(DialogRef<void>);
+  readonly dialogRef = inject(NativeDialogRef<void>);
   readonly titleId = CUSTOM_BENCHMARK_DIALOG_TITLE_ID;
 
   readonly error = signal('');

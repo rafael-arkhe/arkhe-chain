@@ -24,6 +24,7 @@
     "test:e02": "node --test scripts/e02_memo_commitment.test.mjs scripts/e02_mmr.test.mjs scripts/e02_verify.test.mjs scripts/e02_anchor.test.mjs",
     "dev:preflight": "pnpm --filter @arkhe/preflight-ui dev",
     "dev:melodic": "pnpm --filter @arkhe/melodic-lab dev",
+    "build:melodic": "pnpm --filter @arkhe/melodic-lab... build",
     "mcp:verify": "pnpm --filter @arkhe/mcp-server start",
     "runtime:up": "python scripts/live_runtime.py up",
     "runtime:verify": "python scripts/live_runtime.py verify",
@@ -54,6 +55,7 @@
     "dev:govtech": "pnpm --filter @arkhe/govtech dev",
     "start:govtech": "pnpm --filter @arkhe/govtech start",
     "build:govtech": "pnpm --filter @arkhe/design-system build && pnpm --filter @arkhe/govtech build",
-    "test:govtech": "pnpm --filter @arkhe/govtech test && pnpm --filter @arkhe/intra exec node --test tests/govtech.test.mjs"
+    "test:govtech": "pnpm --filter @arkhe/govtech test && pnpm --filter @arkhe/intra exec node --test tests/govtech.test.mjs",
+    "test:e2e:govtech": "pnpm --filter @arkhe/govtech test:e2e"
   }
 }

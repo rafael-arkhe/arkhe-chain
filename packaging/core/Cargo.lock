@@ -192,6 +192,7 @@ dependencies = [
  "arkhe-flow",
  "arkhe-l10n",
  "arkhe-platform",
+ "arkhe-verify-core",
  "arkhe-verify-primitives",
  "arkhe-wormgraph",
  "axum",

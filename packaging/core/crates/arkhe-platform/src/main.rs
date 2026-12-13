@@ -1,10 +1,12 @@
 use arkhe_platform::{
     bill, bill_commercial, load_caller_auth_key, load_seats, observe_customer_sla, observe_sla,
-    reconcile, verify_stripe_webhook_signature, CommercialIssuance, ExternalProbe, KmsKeyRing,
-    ObservationRow, PriceBook, Probe, ReconcileReport, SignedSlaWindow, SlaSpec, RECONCILE_SCHEMA,
+    reconcile, sign_caller_token, verify_stripe_webhook_signature, CommercialIssuance,
+    ExternalProbe, KmsKeyRing, ObservationRow, PriceBook, Probe, ReconcileReport, SignedSlaWindow,
+    SlaSpec, RECONCILE_SCHEMA,
 };
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
+use std::io::Read;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -92,6 +94,76 @@ enum Command {
         #[arg(long)]
         to: Option<DateTime<Utc>>,
     },
+    /// Assina um CallerToken Ed25519 para bootstrap de tenant e fluxos de CI.
+    IssueToken {
+        /// Identificador do assento (seat) vinculado ao token.
+        #[arg(long)]
+        seat: String,
+        /// Identificador do sujeito (subject) do chamador.
+        #[arg(long)]
+        subject: String,
+        /// Semente privada Ed25519 em hexadecimal (64 caracteres).
+        #[arg(long, conflicts_with = "seed_file")]
+        seed_hex: Option<String>,
+        /// Arquivo contendo a semente privada Ed25519 em hexadecimal (64 caracteres).
+        #[arg(long, conflicts_with = "seed_file_env", conflicts_with = "seed_hex")]
+        seed_file: Option<PathBuf>,
+        /// Nome de variável de ambiente contendo a semente privada em hexadecimal.
+        #[arg(long, hide = true)]
+        seed_file_env: Option<String>,
+        /// Tempo de validade do token em segundos a partir da emissão (padrão: 3600).
+        #[arg(long, default_value_t = 3600)]
+        ttl_seconds: i64,
+        /// Timestamp Unix opcional de emissão (padrão: agora).
+        #[arg(long)]
+        issued_at: Option<i64>,
+        /// Nonce único opcional (gerado aleatoriamente se omitido).
+        #[arg(long)]
+        nonce: Option<String>,
+        /// Grava o token gerado em arquivo opcional.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emite o cabeçalho pronto `Bearer <hex>` em vez de JSON.
+        #[arg(long)]
+        bearer: bool,
+    },
+}
+
+fn generate_random_nonce() -> anyhow::Result<String> {
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return Ok(format!("n-{}", hex::encode(buf)));
+        }
+    }
+    let now = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let pid = std::process::id();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("{now}:{pid}").as_bytes());
+    Ok(format!("n-{}", hex::encode(&digest[..16])))
+}
+
+fn resolve_signing_seed(
+    seed_hex: Option<String>,
+    seed_file: Option<PathBuf>,
+) -> anyhow::Result<[u8; 32]> {
+    let raw = if let Some(h) = seed_hex {
+        h
+    } else if let Some(path) = seed_file {
+        std::fs::read_to_string(path)?
+    } else if let Ok(env_val) = std::env::var("ARKHE_CALLER_SIGNING_SEED_HEX") {
+        env_val
+    } else {
+        anyhow::bail!(
+            "informe --seed-hex, --seed-file ou a variável ARKHE_CALLER_SIGNING_SEED_HEX"
+        );
+    };
+    let trimmed = raw.trim();
+    let bytes = hex::decode(trimmed)
+        .map_err(|_| anyhow::anyhow!("semente Ed25519 deve estar em hexadecimal válido"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("semente Ed25519 deve ter exatamente 32 bytes (64 hex)"))?;
+    Ok(arr)
 }
 
 fn read_observation_rows(path: &std::path::Path) -> anyhow::Result<Vec<ObservationRow>> {
@@ -234,6 +306,118 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
+        Command::IssueToken {
+            seat,
+            subject,
+            seed_hex,
+            seed_file,
+            seed_file_env: _,
+            ttl_seconds,
+            issued_at,
+            nonce,
+            out,
+            bearer,
+        } => {
+            if ttl_seconds <= 0 {
+                anyhow::bail!("--ttl-seconds deve ser maior que zero");
+            }
+            let seed = resolve_signing_seed(seed_hex, seed_file)?;
+            let iat = issued_at.unwrap_or_else(|| Utc::now().timestamp());
+            let exp = iat
+                .checked_add(ttl_seconds)
+                .ok_or_else(|| anyhow::anyhow!("overflow ao calcular expires_at"))?;
+            let nonce = match nonce {
+                Some(n) => n,
+                None => generate_random_nonce()?,
+            };
+            let token = sign_caller_token(&seat, &subject, iat, exp, &nonce, seed)?;
+            let rendered = if bearer {
+                format!("Bearer {}", hex::encode(serde_json::to_vec(&token)?))
+            } else {
+                serde_json::to_string_pretty(&token)?
+            };
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(&out_path, format!("{rendered}\n"))?;
+            }
+            println!("{rendered}");
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_platform::{
+        parse_bearer_caller_token, verify_caller_token, CallerAuthKey, CallerToken,
+        CALLER_AUTH_KEY_SCHEMA,
+    };
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn issue_token_cli_parses_and_produces_verifiable_caller_token() {
+        let seed = [0x42u8; 32];
+        let seed_hex = hex::encode(seed);
+        let pub_hex = hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+        let auth_key = CallerAuthKey {
+            schema: CALLER_AUTH_KEY_SCHEMA.to_string(),
+            public_key_hex: pub_hex,
+        };
+
+        let cli = Cli::try_parse_from([
+            "arkhe-platform",
+            "issue-token",
+            "--seat",
+            "prod-core-01",
+            "--subject",
+            "bootstrap-ci",
+            "--seed-hex",
+            &seed_hex,
+            "--ttl-seconds",
+            "1800",
+            "--issued-at",
+            "1700000000",
+            "--nonce",
+            "nonce-bootstrap-1",
+        ])
+        .expect("parse issue-token args");
+
+        match cli.command {
+            Command::IssueToken {
+                seat,
+                subject,
+                seed_hex,
+                seed_file,
+                ttl_seconds,
+                issued_at,
+                nonce,
+                ..
+            } => {
+                let resolved_seed = resolve_signing_seed(seed_hex, seed_file).unwrap();
+                let iat = issued_at.unwrap();
+                let exp = iat + ttl_seconds;
+                let token: CallerToken = sign_caller_token(
+                    &seat,
+                    &subject,
+                    iat,
+                    exp,
+                    nonce.as_deref().unwrap(),
+                    resolved_seed,
+                )
+                .unwrap();
+                verify_caller_token(&token, &auth_key, iat + 10).unwrap();
+
+                let bearer = format!("Bearer {}", hex::encode(serde_json::to_vec(&token).unwrap()));
+                let parsed = parse_bearer_caller_token(&bearer).unwrap();
+                assert_eq!(parsed, token);
+                verify_caller_token(&parsed, &auth_key, iat + 10).unwrap();
+            }
+            _ => panic!("expected IssueToken command"),
+        }
+    }
 }

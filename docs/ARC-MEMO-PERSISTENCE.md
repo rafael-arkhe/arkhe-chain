@@ -1,126 +1,127 @@
-# Durable memo observation packages in PgWormGraph
+# Pacotes duráveis de observação de memo no PgWormGraph
 
-The exported checkpoint can now be independently submitted to and checked against
-[public Rekor](ARC-MEMO-REKOR.md). That optional adapter does not change the
-transactional storage path described here.
+O checkpoint exportado agora pode ser submetido e verificado de forma independente no
+[Rekor público](ARC-MEMO-REKOR.md). Esse adaptador opcional não altera o caminho de
+armazenamento transacional descrito aqui.
 
-This opt-in path stores the existing memo package after local consistency
-verification. It does not authorize a payment, authenticate the RPC/invoice, or
-submit anything to an external transparency service.
+Este caminho opt-in armazena o pacote de memo existente após a verificação local de
+consistência. Ele não autoriza pagamentos, não autentica o RPC/fatura nem submete nada a um
+serviço externo de transparência.
 
-## Reused storage and atomic write
+## Armazenamento reutilizado e escrita atômica
 
-The existing tenant-scoped `wormgraph_records`, `mmr_checkpoints`, append ordering,
-tenant advisory lock, SQL roles and append-only machinery are reused. The additive
-migration `20261023000017_memo_observations.sql` adds only
-`memo_observation_packages`, with ENABLE/FORCE RLS, restricted grants, immutable
-rows, envelope/checkpoint foreign keys and a unique tenant/operation binding.
-Historical migration files are unchanged; the new source hash is appended to the
-existing migration lock. The RLS audit includes the new table.
+As estruturas existentes com escopo por tenant — `wormgraph_records`, `mmr_checkpoints`,
+ordenação de acréscimo, lock consultivo de tenant, papéis SQL e mecanismo somente-acréscimo —
+são reutilizadas. A migração aditiva `20261023000017_memo_observations.sql` adiciona apenas
+`memo_observation_packages`, com `ENABLE`/`FORCE RLS`, permissões restritas, linhas imutáveis,
+chaves estrangeiras para envelope/checkpoint e vinculação única de tenant/operação.
+Os arquivos históricos de migração permanecem inalterados; o novo hash de origem é acrescentado
+ao lock de migrações existente. A auditoria RLS inclui a nova tabela.
 
-`PgWormGraph::commit_memo_observation` verifies the raw memo and reconciliation,
-serializes the MemoPackage and computes a new domain-separated package identity.
-Within one transaction (synchronous_commit=on), it:
+`PgWormGraph::commit_memo_observation` verifica o memo bruto e a reconciliação,
+serializa o `MemoPackage` e calcula uma nova identidade de pacote separada por domínio.
+Dentro de uma única transação (`synchronous_commit=on`), ele:
 
-1. Serializes against other appends for that tenant.
-2. Checks replay: identical operation/package returns the retained receipt;
-   different bytes for an already bound operation fail.
-3. Appends a `MemoObservationPackage/v1` envelope, explicitly NOT a work
-   authorization or externally authenticated source admission.
-4. Rebuilds the bounded tenant prefix MMR using existing graph record hashes and
-   stores/compares the checkpoint with the existing stream/profile semantics.
-5. Inserts the exact serialized package bytes and its retained checkpoint count.
-6. Commits all three components together.
+1. Serializa contra outros acréscimos para aquele tenant.
+2. Verifica replay: operação/pacote idênticos retornam o recibo retido;
+   bytes diferentes para uma operação já vinculada falham.
+3. Acrescenta um envelope `MemoObservationPackage/v1`, explicitamente NÃO sendo uma
+   autorização de trabalho nem uma admissão de origem autenticada externamente.
+4. Reconstrói a MMR de prefixo limitada do tenant usando os hashes de registro de grafo
+   existentes e armazena/compara o checkpoint com a semântica existente de stream/perfil.
+5. Insere os bytes exatos serializados do pacote e sua contagem de checkpoint retida.
+6. Confirma (commit) todos os três componentes em conjunto.
 
-The caller remains responsible for authenticating who may submit an observation
-and selecting the tenant. No new unauthenticated HTTP ingestion route is added.
-Existing EvidenceReader/EvidenceCommitter interfaces and WorkIntent/WER identities
-are unchanged. The new table is a payload store, not a replacement schema.
+O chamador permanece responsável por autenticar quem pode submeter uma observação e por
+selecionar o tenant. Nenhuma nova rota HTTP de ingestão não autenticada é adicionada.
+As interfaces existentes `EvidenceReader`/`EvidenceCommitter` e as identidades
+`WorkIntent`/`WER` permanecem inalteradas. A nova tabela é um repositório de carga útil,
+não um schema substituto.
 
-## Recovery and offline verification
+## Recuperação e verificação offline
 
-`export_memo_observation` reads the retained package and envelope, checks the
-package digest and operation binding, reloads the original checkpoint and rebuilds
-its prefix. It derives a graph inclusion path, then verifies the complete export.
-Older retained checkpoints remain recoverable after more records are appended.
-The current prefix rebuild is bounded to one million leaves; it is a reference
-implementation, not an incremental performance claim.
+`export_memo_observation` lê o pacote e o envelope retidos, verifica o digest do pacote e a
+vinculação da operação, recarrega o checkpoint original e reconstrói seu prefixo. Ele deriva
+um caminho de inclusão no grafo e, em seguida, verifica a exportação completa.
+Checkpoints retidos mais antigos permanecem recuperáveis após o acréscimo de mais registros.
+A reconstrução atual de prefixo é limitada a um milhão de folhas; trata-se de uma implementação
+de referência, não de uma alegação de desempenho incremental.
 
-There are two distinct MMR contexts:
+Existem dois contextos MMR distintos:
 
-- The original reconciliation bundle's local record/checkpoint, unchanged.
-- The durable tenant graph checkpoint, whose leaves are stored package identities
-  (or other existing graph record hashes), NOT raw reconciliation record bytes.
+- O registro/checkpoint local do pacote de reconciliação original, inalterado.
+- O checkpoint durável do grafo do tenant, cujas folhas são identidades de pacote armazenadas
+  (ou outros hashes de registro de grafo existentes), NÃO bytes brutos de registro de reconciliação.
 
-The export carries exact package bytes, graph membership and graph identity.
-`verify_export` requires a separately supplied tenant/stream/root/count/profile
-pin and independently rechecks package identity, graph membership and the memo
-reconciliation. The demo exports that pin from the SAME local database: it is
-retained local trust, not an externally authenticated or distributed anchor.
-No Rekor receipt, external timestamp, independent consensus proof or checkpoint
-freshness claim follows from a successful check.
+A exportação transporta os bytes exatos do pacote, a pertinência ao grafo e a identidade do grafo.
+`verify_export` exige um pino fornecido separadamente contendo tenant/stream/raiz/contagem/perfil
+e reverifica de forma independente a identidade do pacote, a pertinência ao grafo e a reconciliação
+do memo. A demonstração exporta esse pino do MESMO banco de dados local: trata-se de confiança
+local retida, não de uma âncora autenticada externamente ou distribuída.
+Nenhum recibo Rekor, carimbo de tempo externo, prova independente de consenso ou alegação de
+atualidade de checkpoint decorre de uma verificação bem-sucedida.
 
-## Executed process-crash experiment
+## Experimento executado de queda de processo
 
-Run the audit with the existing labelled PostgreSQL 16 container reachable on the
-local runtime connection:
+Execute a auditoria com o contêiner PostgreSQL 16 rotulado existente acessível na conexão
+local do runtime:
 
 ```powershell
 python scripts/memo_postgres_audit.py
 ```
 
-The script provisions a fresh isolated database and restricted login, applies all
-17 migrations through SQLx, runs checksum/RLS/append-only audits, builds the example,
-and explicitly runs the otherwise ignored PostgreSQL integration test:
+O script provisiona um banco de dados isolado novo e um login restrito, aplica todas as
+17 migrações via SQLx, executa auditorias de checksum/RLS/somente-acréscimo, compila o exemplo
+e executa explicitamente o teste de integração PostgreSQL que normalmente fica ignorado:
 
 ```powershell
 cargo test --locked -p arkhe-wormgraph --test memo_postgres -- --ignored --nocapture --test-threads=1
 ```
 
-The test requires `ARKHE_MEMO_DATABASE_URL`, `ARKHE_MEMO_TEST_ADMIN_URL` and
-`ARKHE_MEMO_EXAMPLE_BINARY`; the audit configures these privately. Credentials are
-retained only under ignored ops/local and subprocess environments, not public logs.
-Do not run this test against a production or shared database: it installs a
-test-only trigger in its isolated database to pause an uncommitted insert.
+O teste exige `ARKHE_MEMO_DATABASE_URL`, `ARKHE_MEMO_TEST_ADMIN_URL` e
+`ARKHE_MEMO_EXAMPLE_BINARY`; a auditoria configura essas variáveis de forma privada. Credenciais
+são retidas apenas em `ops/local` (ignorado) e em ambientes de subprocesso, nunca em logs públicos.
+Não execute este teste contra um banco de dados de produção ou compartilhado: ele instala um
+gatilho exclusivo de teste em seu banco isolado para pausar uma inserção não confirmada.
 
-Observed checks:
+Verificações observadas:
 
-- A child writer commits, flushes its receipt and is forcibly killed. A new
-  connection loads the exact package bytes and verifies them successfully.
-- Replay returns the same record/checkpoint; a coherent changed package with the
-  same operation is rejected.
-- Three graph leaves produce a verified export; the first checkpoint still
-  reconstructs. Wrong pins, package corruption and an excessive leaf index fail.
-- A second tenant cannot export the first tenant's record. A direct SQL read
-  WITHOUT an application tenant predicate also returns zero under the other
-  tenant context, exercising database RLS rather than just WHERE filtering.
-- The restricted append role cannot UPDATE stored package rows.
-- A test-only trigger pauses after envelope/checkpoint insertion but before
-  package insertion. The writer is killed, the server backend is observed to
-  close, and all three tables contain zero rows for the uncommitted tenant.
+- Um gravador filho confirma a transação, faz flush do recibo e é encerrado à força. Uma nova
+  conexão carrega os bytes exatos do pacote e os verifica com sucesso.
+- Replay retorna o mesmo registro/checkpoint; um pacote alterado coerente com a mesma operação
+  é rejeitado.
+- Três folhas de grafo produzem uma exportação verificada; o primeiro checkpoint ainda se
+  reconstrói. Pinos incorretos, corrupção de pacote e índice de folha excessivo falham.
+- Um segundo tenant não consegue exportar o registro do primeiro tenant. Uma leitura SQL direta
+  SEM predicado de tenant na aplicação também retorna zero sob o contexto do outro tenant,
+  exercitando a RLS do banco de dados em vez de apenas filtragem `WHERE`.
+- O papel restrito de acréscimo não consegue executar `UPDATE` em linhas de pacotes armazenados.
+- Um gatilho exclusivo de teste pausa após a inserção de envelope/checkpoint, mas antes da
+  inserção do pacote. O gravador é encerrado, observa-se o fechamento do backend do servidor e
+  todas as três tabelas contêm zero linhas para o tenant não confirmado.
 
-The test kills application processes; it does NOT restart PostgreSQL, simulate a
-power failure, or qualify storage hardware. Existing application data/volumes are
-not modified. Isolated audit databases are retained for inspection.
+O teste encerra processos da aplicação; ele NÃO reinicia o PostgreSQL, não simula falha de
+energia nem qualifica hardware de armazenamento. Dados/volumes existentes da aplicação não são
+modificados. Bancos de dados isolados de auditoria são retidos para inspeção.
 
-## Retained evidence
+## Evidências retidas
 
-- [Final audit summary](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/summary.json).
-- [Real PostgreSQL crash/recovery test output](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/crash-and-recovery.log).
-- [Offline verification after DB reconstruction](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/offline-verify.log).
-- [Exported durable proof](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/export/export.json).
-- [Checksum audit](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/checksum-verify.log),
-  [RLS audit](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/rls-audit.log),
-  [append-only audit](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/append-only-audit.log).
+- [Resumo final da auditoria](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/summary.json).
+- [Saída real do teste de queda/recuperação PostgreSQL](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/crash-and-recovery.log).
+- [Verificação offline após reconstrução do banco](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/offline-verify.log).
+- [Prova durável exportada](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/export/export.json).
+- [Auditoria de checksum](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/checksum-verify.log),
+  [auditoria RLS](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/rls-audit.log),
+  [auditoria somente-acréscimo](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/append-only-audit.log).
 
-The captured memo is real Testnet RPC evidence; its invoice remains synthetic.
-External anchoring, authenticated source capture, fiscal validation, independent
-checkpoint distribution and commercial demand remain separate work. Durable
-storage is not evidence that a buyer values the feature or that competitors lack it.
+O memo capturado é evidência real de RPC em Testnet; sua fatura permanece sintética.
+Ancoragem externa, captura autenticada de origem, validação fiscal, distribuição independente
+de checkpoints e demanda comercial permanecem trabalho separado. Armazenamento durável não é
+evidência de que um comprador valorize o recurso ou de que concorrentes não o possuam.
 
 ## CLI
 
-The example `memo_persistence` supports:
+O exemplo `memo_persistence` suporta:
 
 ```text
 commit BUNDLE TRUST
@@ -129,5 +130,5 @@ export RECORD_HASH NEW_DIRECTORY
 verify EXPORT GRAPH_PIN         # offline; no DB environment/connection required
 ```
 
-Database commands require ARKHE_MEMO_DATABASE_URL and ARKHE_MEMO_TENANT. Keep URLs
-in the environment and never paste credentials into command lines or public logs.
+Comandos de banco de dados exigem `ARKHE_MEMO_DATABASE_URL` e `ARKHE_MEMO_TENANT`. Mantenha
+as URLs no ambiente e nunca cole credenciais em linhas de comando ou logs públicos.

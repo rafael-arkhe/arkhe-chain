@@ -84,7 +84,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bash os/scripts/generate-sbom.sh packaging/core/dist/sbom "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip"
+          bash scripts/generate-sbom.sh packaging/core/dist/sbom "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip"
           cargo run --locked -p arkhe-verify-cli -- verify-spdx \
             --spdx packaging/core/dist/sbom/arkhe-os.spdx.json \
             --artifact "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip" \
