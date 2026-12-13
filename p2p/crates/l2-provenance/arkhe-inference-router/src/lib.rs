@@ -125,7 +125,6 @@ impl SemanticInferenceRouter {
             clock: Arc::new(system_unix_secs),
         }
     }
-
     pub fn with_verifiers(tee_verifier: TeeQuoteVerifier, zkml_verifier: ZkmlVerifier) -> Self {
         Self {
             chain: InferenceChain::new(),
@@ -631,7 +630,7 @@ mod tests {
         assert!(matches!(
             res,
             Err(RoutingError::ZkmlVerification(
-                ZkmlError::UnimplementedProofSystem { .. } | ZkmlError::VerificationFailed { .. }
+                ZkmlError::UnimplementedProofSystem { .. }
             ))
         ));
 
@@ -682,10 +681,8 @@ mod tests {
         assert_eq!(router.chain_len(), 1);
     }
 
-    #[cfg(feature = "zkml-halo2")]
     struct TestVerifiedTdxBackend;
 
-    #[cfg(feature = "zkml-halo2")]
     #[async_trait::async_trait]
     impl TeeVerifierBackend for TestVerifiedTdxBackend {
         fn verify_quote(
@@ -727,6 +724,153 @@ mod tests {
                 quote_digest: arkhe_core::hash_blake3(&quote.raw_quote),
             })
         }
+    }
+
+    /// Dublê de teste explícito para [`ZkmlBackend`] usado apenas em testes unitários.
+    struct TestVerifiedZkmlBackend;
+
+    impl TestVerifiedZkmlBackend {
+        fn make_test_proof(
+            model_commitment: &Digest32,
+            input_digest: &Digest32,
+            output_digest: &Digest32,
+        ) -> ZkmlProof {
+            let mut payload = Vec::with_capacity(96);
+            payload.extend_from_slice(model_commitment.as_bytes());
+            payload.extend_from_slice(input_digest.as_bytes());
+            payload.extend_from_slice(output_digest.as_bytes());
+            ZkmlProof {
+                proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+                model_commitment: *model_commitment,
+                proof_bytes: payload,
+            }
+        }
+    }
+
+    impl ZkmlBackend for TestVerifiedZkmlBackend {
+        fn verify(
+            &self,
+            proof: &ZkmlProof,
+            input_digest: &Digest32,
+            output_digest: &Digest32,
+        ) -> Result<(), ZkmlError> {
+            let expected =
+                Self::make_test_proof(&proof.model_commitment, input_digest, output_digest);
+            if proof.proof_system != expected.proof_system
+                || proof.proof_bytes != expected.proof_bytes
+            {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: "prova de teste ZKML adulterada".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn default_router_fails_closed_on_zkml_and_dual_routes() {
+        let mut default_router = SemanticInferenceRouter::new();
+        let in_d = arkhe_core::hash_blake3(b"default-prompt");
+        let out_d = arkhe_core::hash_blake3(b"default-completion");
+        let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
+        let zkml_proof = TestVerifiedZkmlBackend::make_test_proof(&model_commit, &in_d, &out_d);
+
+        assert!(matches!(
+            default_router
+                .route_inference_async(
+                    "sess-default-zkml",
+                    in_d,
+                    out_d,
+                    AttestationProof::Zkml(zkml_proof.clone())
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::UnimplementedProofSystem { .. }
+            ))
+        ));
+        assert_eq!(default_router.chain_len(), 0);
+
+        let mut dual_default_zkml =
+            SemanticInferenceRouter::with_backends(TestVerifiedTdxBackend, ZkmlVerifier::new());
+        let candidate_root = dual_default_zkml.preview_next_root(in_d, out_d);
+        let valid_tee = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: candidate_root,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+
+        assert!(matches!(
+            dual_default_zkml
+                .route_critical_inference_async(
+                    "sess-default-dual",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee,
+                        zkml_proof,
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::UnimplementedProofSystem { .. }
+            ))
+        ));
+        assert_eq!(dual_default_zkml.chain_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn dual_tee_zkml_with_injected_backend_enforces_both_layers() {
+        let mut router = SemanticInferenceRouter::with_backends(
+            TestVerifiedTdxBackend,
+            ZkmlVerifier::with_backend(TestVerifiedZkmlBackend),
+        );
+        let in_d = arkhe_core::hash_blake3(b"critical-prompt-injected");
+        let out_d = arkhe_core::hash_blake3(b"critical-completion-injected");
+        let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
+        let candidate_root = router.preview_next_root(in_d, out_d);
+
+        let valid_tee = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: candidate_root,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+        let valid_zkml = TestVerifiedZkmlBackend::make_test_proof(&model_commit, &in_d, &out_d);
+
+        let mut bad_zkml = valid_zkml.clone();
+        bad_zkml.proof_bytes[0] ^= 0xFF;
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit-inj",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: bad_zkml,
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(_))
+        ));
+        assert_eq!(router.chain_len(), 0);
+
+        let env = router
+            .route_critical_inference_async(
+                "sess-crit-inj",
+                in_d,
+                out_d,
+                AttestationProof::DualTeeZkml {
+                    tee_quote: valid_tee,
+                    zkml_proof: valid_zkml,
+                },
+            )
+            .await
+            .expect("valid DualTeeZkml proof with injected backend must succeed");
+        assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
+        assert_eq!(env.inference_root, candidate_root);
+        assert_eq!(router.chain_len(), 1);
     }
 
     #[cfg(feature = "zkml-halo2")]

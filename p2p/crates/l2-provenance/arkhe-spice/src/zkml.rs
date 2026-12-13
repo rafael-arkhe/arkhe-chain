@@ -500,69 +500,19 @@ impl ZkmlBackend for Risc0ZkmlBackend {
     }
 }
 
-#[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
-#[derive(Clone, Debug, Default)]
-struct CompositeZkmlBackend {
-    halo2: Halo2ZkmlBackend,
-    risc0: Risc0ZkmlBackend,
-}
-
-#[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
-impl ZkmlBackend for CompositeZkmlBackend {
-    fn verify(
-        &self,
-        proof: &ZkmlProof,
-        input_digest: &Digest32,
-        output_digest: &Digest32,
-    ) -> Result<(), ZkmlError> {
-        match proof.proof_system.as_str() {
-            HALO2_PROOF_SYSTEM => self.halo2.verify(proof, input_digest, output_digest),
-            RISC0_PROOF_SYSTEM => self.risc0.verify(proof, input_digest, output_digest),
-            _ => Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: proof.proof_system.clone(),
-            }),
-        }
-    }
-}
-
 /// Fail-closed ZKML verifier delegating to a configured [`ZkmlBackend`].
 pub struct ZkmlVerifier {
     backend: Box<dyn ZkmlBackend>,
 }
 
 impl ZkmlVerifier {
-    /// Creates a verifier using the active compile-time ZKML backend feature,
-    /// or [`FailClosedZkmlBackend`] when no ZKML backend feature is enabled.
+    /// Cria um verificador fail-closed padrão baseado em [`FailClosedZkmlBackend`].
     ///
-    /// Even when `zkml-halo2` is enabled at compile time, `Halo2ZkmlBackend::default()`
-    /// carries an empty verifying key allowlist and therefore fails closed until
-    /// trusted verifying key digests are explicitly configured.
+    /// Para habilitar verificação criptográfica real, utilize [`Self::halo2_kzg`] (com a feature
+    /// `zkml-halo2` e uma lista não vazia de digests de VK confiáveis) ou injete um [`ZkmlBackend`]
+    /// auditado por meio de [`Self::with_backend`].
     pub fn new() -> Self {
-        #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
-        {
-            Self {
-                backend: Box::new(CompositeZkmlBackend::default()),
-            }
-        }
-
-        #[cfg(all(feature = "zkml-halo2", not(feature = "zkml-risc0")))]
-        {
-            Self {
-                backend: Box::new(Halo2ZkmlBackend::default()),
-            }
-        }
-
-        #[cfg(all(feature = "zkml-risc0", not(feature = "zkml-halo2")))]
-        {
-            Self {
-                backend: Box::new(Risc0ZkmlBackend::default()),
-            }
-        }
-
-        #[cfg(not(any(feature = "zkml-halo2", feature = "zkml-risc0")))]
-        {
-            Self::fail_closed()
-        }
+        Self::fail_closed()
     }
 
     /// Creates a strictly fail-closed verifier backed by [`FailClosedZkmlBackend`].
@@ -580,7 +530,6 @@ impl ZkmlVerifier {
             allowed_vk_digests,
         ))
     }
-
     /// Creates a verifier backed by a concrete [`ZkmlBackend`] implementation.
     pub fn with_backend(backend: impl ZkmlBackend + 'static) -> Self {
         Self {
@@ -619,8 +568,7 @@ mod tests {
         let out_d = arkhe_core::hash_blake3(b"out");
 
         // Even a payload prefixed with the public hash of (model || in || out)
-        // must be rejected when no real SNARK backend is configured, or fail
-        // cryptographic validation when a feature-gated backend is active.
+        // must be rejected fail-closed by default until an audited backend is injected.
         let mut forged = Vec::new();
         forged.extend_from_slice(model_commit.as_bytes());
         forged.extend_from_slice(in_d.as_bytes());
@@ -628,29 +576,36 @@ mod tests {
         let mut proof_bytes = arkhe_core::hash_blake3(&forged).as_bytes().to_vec();
         proof_bytes.extend_from_slice(b":halo2_snark");
 
-        let proof = ZkmlProof {
-            proof_system: "Halo2-KZG".into(),
+        let halo2_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: model_commit,
+            proof_bytes: proof_bytes.clone(),
+        };
+        assert_eq!(
+            verifier.verify(&halo2_proof, &in_d, &out_d),
+            Err(ZkmlError::UnimplementedProofSystem {
+                proof_system: HALO2_PROOF_SYSTEM.into(),
+            })
+        );
+
+        let risc0_proof = ZkmlProof {
+            proof_system: RISC0_PROOF_SYSTEM.into(),
             model_commitment: model_commit,
             proof_bytes,
         };
-
-        let result = verifier.verify(&proof, &in_d, &out_d);
-        #[cfg(not(feature = "zkml-halo2"))]
         assert_eq!(
-            result,
+            verifier.verify(&risc0_proof, &in_d, &out_d),
             Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: "Halo2-KZG".into(),
+                proof_system: RISC0_PROOF_SYSTEM.into(),
             })
         );
-        #[cfg(feature = "zkml-halo2")]
-        assert!(matches!(result, Err(ZkmlError::VerificationFailed { .. })));
     }
 
     #[test]
     fn rejects_empty_proof_bytes() {
         let verifier = ZkmlVerifier::default();
         let proof = ZkmlProof {
-            proof_system: "Halo2-KZG".into(),
+            proof_system: HALO2_PROOF_SYSTEM.into(),
             model_commitment: Digest32::ZERO,
             proof_bytes: Vec::new(),
         };
@@ -683,7 +638,7 @@ mod tests {
         }
 
         let proof = ZkmlProof {
-            proof_system: "Halo2-KZG".into(),
+            proof_system: HALO2_PROOF_SYSTEM.into(),
             model_commitment: Digest32::ZERO,
             proof_bytes: vec![1, 2, 3],
         };
@@ -701,7 +656,6 @@ mod tests {
             })
         );
     }
-
     #[cfg(feature = "zkml-halo2")]
     #[test]
     fn halo2_backend_verifies_real_kzg_and_rejects_forgeries() {
@@ -713,17 +667,26 @@ mod tests {
         let proof = Halo2KzgZkmlProver::prove(&model, &in_d, &out_d)
             .expect("prova Halo2-KZG real deve ser gerada");
 
-        // Default ZkmlVerifier::new() tem lista de VKs vazia e deve falhar de forma fechada
+        // ZkmlVerifier::new() permanece estritamente fail-closed (FailClosedZkmlBackend)
         let default_verifier = ZkmlVerifier::new();
-        assert!(matches!(
+        assert_eq!(
             default_verifier.verify(&proof, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
+            Err(ZkmlError::UnimplementedProofSystem {
+                proof_system: HALO2_PROOF_SYSTEM.to_string(),
+            })
+        );
 
         // Lista de permissões vazia deve sempre falhar de forma fechada
         let empty_allowlist = ZkmlVerifier::halo2_kzg(vec![]);
         assert!(matches!(
             empty_allowlist.verify(&proof, &in_d, &out_d),
+            Err(ZkmlError::VerificationFailed { .. })
+        ));
+
+        // Halo2ZkmlBackend::default() também possui lista vazia e falha de forma fechada
+        let default_halo2 = ZkmlVerifier::with_backend(Halo2ZkmlBackend::default());
+        assert!(matches!(
+            default_halo2.verify(&proof, &in_d, &out_d),
             Err(ZkmlError::VerificationFailed { .. })
         ));
 
