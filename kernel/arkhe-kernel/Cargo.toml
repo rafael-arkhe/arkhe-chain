@@ -17,7 +17,7 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sha3 = { version = "0.10", default-features = false }
+sha3 = { version = "0.10", optional = true }
 thiserror.workspace = true
 wasmi.workspace = true
 async-trait.workspace = true
@@ -26,17 +26,17 @@ tokio = { workspace = true, features = ["net", "io-util", "time"] }
 [features]
 default = ["std", "baremetal"]
 std = []
-baremetal = []
+baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite", "dep:ed25519-dalek", "dep:hex"]
 dev-simulated-zk = ["std", "arkhe-verify-core/dev-simulated-zk"]
+test-unbound-agi = []
 
 [dev-dependencies]
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"
 ed25519-dalek.workspace = true
-arkhe-agent = { path = "../../cognition/arkhe-agent" }
 async-trait.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

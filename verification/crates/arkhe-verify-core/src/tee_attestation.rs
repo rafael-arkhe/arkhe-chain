@@ -143,6 +143,7 @@ pub struct TeeTrustPolicy {
 /// Generate a legacy local-dev Ed25519-signed TEE attestation report stub.
 /// Rejected by `verify_tee_attestation` whenever `TeeTrustPolicy::require_hardware_quote`
 /// is enabled or `pinned_vendor_root_certs_der_hex` is configured.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_tee_attestation(
     platform: TeePlatform,
     measurement_pcr: [u8; 32],
@@ -357,7 +358,7 @@ pub fn build_intel_tdx_dcap_quote(
     quote[TDX_REPORT_DATA_OFFSET..TDX_REPORT_DATA_OFFSET + 64].copy_from_slice(report_data);
 
     let quote_sig: P256Signature = att_signing_key.sign(&quote[..TDX_SIGNED_LEN]);
-    let att_point = att_signing_key.verifying_key().to_encoded_point(false);
+    let att_point = att_signing_key.verifying_key().to_sec1_point(false);
     let att_xy = &att_point.as_bytes()[1..65];
 
     let mut qe_report = vec![0u8; TDX_QE_REPORT_LEN];

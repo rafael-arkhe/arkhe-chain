@@ -1,0 +1,20 @@
+[package]
+name = "arkhe-p2p-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Middleware unificado de segurança P2P fail-closed para arkhe-chain e hyperspace-node"
+
+[features]
+default = []
+libp2p = ["dep:libp2p"]
+
+[dependencies]
+blake3.workspace = true
+libp2p = { version = "0.57", default-features = false, optional = true }
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

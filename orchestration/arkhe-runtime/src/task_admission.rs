@@ -36,6 +36,7 @@ use arkhe_exec_adapter::{
     admit, Exclusion, Invariant, InvariantProfile, Outcome, Registry, RunReport, TaskSpec,
 };
 use arkhe_kernel::{
+    agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError},
     kill_switch_model::EStopState,
     wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier},
     AuthorizationDecision, ContainmentGate,
@@ -117,11 +118,12 @@ impl Invariant for WasmAgiInvariant {
 struct TaskRouteState<S> {
     endpoint: Arc<TaskEndpoint<S>>,
     safety_state: EStopState,
+    agi_gate: AgiGateBinding,
 }
 
 /// Same bearer token as the other runtime routes.
-/// Honors `ARKHE_AGI_KERNEL_LIB`, `ARKHE_AGI_KERNEL_SHA256`, and `ARKHE_AGI_KERNEL_REQUIRED`
-/// when present in the environment.
+/// Strictly requires `ARKHE_AGI_KERNEL_LIB` and `ARKHE_AGI_KERNEL_SHA256` from the environment,
+/// entering `FailedClosed` if missing or invalid.
 pub fn router<S>(endpoint: Arc<TaskEndpoint<S>>) -> Router
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
@@ -129,7 +131,8 @@ where
     router_with_safety_state(endpoint, EStopState::Nominal)
 }
 
-/// Router observing an explicit immutable external safety plane `EStopState`.
+/// Router observing an explicit immutable external safety plane `EStopState`
+/// and a strict environment-loaded Lean 4 `AgiGateBinding`.
 pub fn router_with_safety_state<S>(
     endpoint: Arc<TaskEndpoint<S>>,
     safety_state: EStopState,
@@ -142,6 +145,21 @@ where
         .with_state(Arc::new(TaskRouteState {
             endpoint,
             safety_state,
+            agi_gate: AgiGateBinding::from_env_strict(),
+        }))
+}
+
+/// Mounts `POST /v1/tasks` with an explicit fail-closed Lean 4 `AgiGateBinding`.
+pub fn router_with_agi_gate<S>(endpoint: Arc<TaskEndpoint<S>>, agi_gate: AgiGateBinding) -> Router
+where
+    S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/v1/tasks", post(propose))
+        .with_state(Arc::new(TaskRouteState {
+            endpoint,
+            safety_state: EStopState::Nominal,
+            agi_gate,
         }))
 }
 
@@ -238,7 +256,19 @@ where
     let agi_metrics = report
         .agi_metrics
         .map(TaskAgiMetrics::into_authorization_metrics)
-        .unwrap_or_default();
+        .ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "AGI_KERNEL_UNAVAILABLE",
+                "http.error.AGI_KERNEL_UNAVAILABLE",
+            )
+            .with_decision("EXCLUDED")
+            .with_field(
+                "reason",
+                Value::String("missing verified agi_metrics for Lean 4 formal gate".into()),
+            )
+        })?;
 
     // Enforce the Lean 4 AGIKernel formal gate fail-closed before committing or authorizing.
     if let Err(err) = state.agi_gate.check(&agi_metrics) {
@@ -292,7 +322,21 @@ where
     };
 
     let binding = e.profile.binding();
-    let gate = ContainmentGate::with_external_safety_state(e.profile.clone(), state.safety_state);
+    let cap_expires = u64::try_from(admission.intent.claimed_created_at)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let gate = ContainmentGate::with_capability_gate(
+        e.profile.clone(),
+        arkhe_kernel::CapabilityGate {
+            capabilities: vec![arkhe_kernel::capability_for_intent(
+                &admission.intent,
+                &binding,
+                cap_expires,
+            )],
+        },
+        state.safety_state,
+    )
+    .with_agi_gate_binding(state.agi_gate.clone());
     match gate
         .authorize_admitted_with_metrics(
             &admission.intent,

@@ -13,16 +13,16 @@
 //!   arkhe-capability-broker admin --socket /run/arkhe-broker/admin.sock engage --reason "incident-halt"
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
 use arkhe_runtime::capability_broker_daemon::{
-    enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
-    HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+    BrokerAdminRequest, BrokerDaemonState, DEFAULT_SANDBOX_AGENT_UID, HostPaymentChannelConfig,
+    HostPaymentExecutor, HostPaymentPolicyResolver, enforce_l1_uid_separation,
 };
+use arkhe_runtime::policy::load_strict_signing_key_file;
 use clap::{Parser, Subcommand, ValueEnum};
-use ed25519_dalek::SigningKey;
 use serde_json::json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -42,6 +42,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Start the host capability broker daemon (always starts fail-closed with global kill switch engaged).
     Serve {
@@ -69,9 +70,12 @@ enum Commands {
         /// Path to host-pinned AP2 PaymentPolicy JSON.
         #[arg(long)]
         payment_policy: PathBuf,
-        /// Optional directory to load/persist the broker receipt Ed25519 signing seed.
+        /// Path to 32-byte hex Ed25519 broker receipt signing key file (must be mode 0600; or ARKHE_BROKER_RECEIPT_KEY_FILE).
         #[arg(long)]
-        keys_dir: Option<PathBuf>,
+        signing_key: Option<PathBuf>,
+        /// Optional directory containing a pre-provisioned `0600` `broker-receipt.key.hex` file.
+        #[arg(long)]
+        kms_token_env: Option<String>,
         /// Sandboxed agent OS UID that the broker must refuse to run as (L1 UID isolation).
         #[arg(long, default_value_t = DEFAULT_SANDBOX_AGENT_UID)]
         agent_uid: u32,
@@ -110,41 +114,34 @@ enum AdminAction {
     Audit,
 }
 
-fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
-    let raw = hex::decode(hex_str.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
-    raw.try_into()
-        .map_err(|_| format!("{label} must be exactly 32 bytes (64 hex chars)"))
-}
-
-fn load_or_create_receipt_key(keys_dir: Option<&Path>) -> Result<SigningKey, String> {
-    if let Ok(val) = std::env::var("ARKHE_BROKER_RECEIPT_KEY_HEX") {
+fn resolve_receipt_key_path(
+    signing_key: Option<&Path>,
+    keys_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = signing_key {
+        return Ok(path.to_path_buf());
+    }
+    if let Ok(val) = std::env::var("ARKHE_BROKER_RECEIPT_KEY_FILE") {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
-            let seed = decode_hex_32(trimmed, "ARKHE_BROKER_RECEIPT_KEY_HEX")?;
-            return Ok(SigningKey::from_bytes(&seed));
+            return Ok(PathBuf::from(trimmed));
         }
     }
     if let Some(dir) = keys_dir {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed to create keys_dir {}: {e}", dir.display()))?;
-        let path = dir.join("broker-receipt.key.hex");
-        if path.exists() {
-            let text = fs::read_to_string(&path)
-                .map_err(|e| format!("failed reading key {}: {e}", path.display()))?;
-            let seed = decode_hex_32(&text, "broker-receipt.key.hex")?;
-            return Ok(SigningKey::from_bytes(&seed));
-        }
-        let mut seed = [0u8; 32];
-        seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        fs::write(&path, hex::encode(seed))
-            .map_err(|e| format!("failed writing key {}: {e}", path.display()))?;
-        return Ok(SigningKey::from_bytes(&seed));
+        return Ok(dir.join("broker-receipt.key.hex"));
     }
-    let mut seed = [0u8; 32];
-    seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    Ok(SigningKey::from_bytes(&seed))
+    Err(
+        "explicit 0600 broker receipt signing key file is required (--signing-key, ARKHE_BROKER_RECEIPT_KEY_FILE, or --keys-dir/broker-receipt.key.hex)"
+            .into(),
+    )
+}
+
+fn load_receipt_signing_key(
+    signing_key: Option<&Path>,
+    keys_dir: Option<&Path>,
+) -> Result<SigningKey, String> {
+    let path = resolve_receipt_key_path(signing_key, keys_dir)?;
+    load_strict_signing_key_file(&path, "broker-receipt")
 }
 
 async fn shutdown_signal() {
@@ -179,6 +176,7 @@ async fn run_serve(
     dispatch_socket: PathBuf,
     channels_config: PathBuf,
     payment_policy: PathBuf,
+    signing_key: Option<PathBuf>,
     keys_dir: Option<PathBuf>,
     agent_uid: u32,
     mut allowed_admin_uids: Vec<u32>,
@@ -188,6 +186,9 @@ async fn run_serve(
         bind_restricted_socket, serve_admin_listener, serve_dispatch_listener,
     };
 
+    let _telemetry = arkhe_runtime::telemetry::init("arkhe-capability-broker")
+        .await
+        .unwrap_or(None);
     let broker_euid = enforce_l1_uid_separation(agent_uid)?;
     if allowed_admin_uids.is_empty() {
         allowed_admin_uids.push(broker_euid);
@@ -211,7 +212,7 @@ async fn run_serve(
     let policy: PaymentPolicy = serde_json::from_str(&policy_raw)
         .map_err(|e| format!("invalid PaymentPolicy JSON: {e}"))?;
 
-    let receipt_signer = load_or_create_receipt_key(keys_dir.as_deref())?;
+    let receipt_signer = load_receipt_signing_key(signing_key.as_deref(), keys_dir.as_deref())?;
     let executor = HostPaymentExecutor::new(channels, receipt_signer)?;
     let receipt_vk_hex = hex::encode(executor.receipt_verifying_key_bytes());
     let resolver = HostPaymentPolicyResolver {
@@ -256,11 +257,7 @@ async fn run_serve(
             )
         }
     };
-    let initial_ks = state
-        .broker
-        .journal()
-        .global_kill_switch_state()
-        .await?;
+    let initial_ks = state.broker.journal().global_kill_switch_state().await?;
 
     let admin_listener = bind_restricted_socket(&admin_socket, 0o600)?;
     let dispatch_listener = bind_restricted_socket(&dispatch_socket, 0o660)?;
@@ -303,6 +300,7 @@ async fn run_serve(
     _dispatch_socket: PathBuf,
     _channels_config: PathBuf,
     _payment_policy: PathBuf,
+    _signing_key: Option<PathBuf>,
     _keys_dir: Option<PathBuf>,
     _agent_uid: u32,
     _allowed_admin_uids: Vec<u32>,
@@ -349,6 +347,7 @@ async fn main() {
             dispatch_socket,
             channels_config,
             payment_policy,
+            signing_key,
             keys_dir,
             agent_uid,
             allowed_admin_uid,
@@ -363,6 +362,7 @@ async fn main() {
                 dispatch_socket,
                 channels_config,
                 payment_policy,
+                signing_key,
                 keys_dir,
                 agent_uid,
                 allowed_admin_uid,

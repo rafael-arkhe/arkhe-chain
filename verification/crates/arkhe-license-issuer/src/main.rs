@@ -1,6 +1,7 @@
 //! Exchanges a Creem license key for an offline `arkhe/entitlement/v1` token.
 //! Holds the Creem secret API key and the Ed25519 signing key; neither ever
 //! reaches the CLI. Creem enforces activation limits; this service only signs.
+
 use anyhow::Context;
 use arkhe_verify_core::entitlement::{self, Entitlement, PROFILE};
 use axum::{extract::State, http::StatusCode, routing::post, Json, Router};

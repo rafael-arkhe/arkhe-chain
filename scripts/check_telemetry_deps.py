@@ -22,7 +22,6 @@ RUNTIME_SERVICES: list[tuple[str, bool]] = [
     ("p2p/services/governance-sidecar", False),
     ("p2p/services/omninode", False),
     ("p2p/services/hyperspace-node", False),
-    ("packaging/core/crates/arkhe-billing-api", True),
     ("packaging/core/crates/arkhe-provenance-mcp", True),
 ]
 

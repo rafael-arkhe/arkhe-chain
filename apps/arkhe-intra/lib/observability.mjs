@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-const endpoints = new Set(['govtech','health','ready','metrics','login','logout','me','dashboard','audit','documents','assistant','enterprise','enterprise/personas','enterprise/preview','enterprise/commit','enterprise/representation/challenge','enterprise/representation/record','billing','billing/webhook','credentials','registration','registration/invitation','recovery/inspect','recovery/request','development','evaluations','accounts']);
+const endpoints = new Set(['govtech','health','ready','metrics','login','logout','me','dashboard','audit','documents','assistant','enterprise','enterprise/personas','enterprise/preview','enterprise/commit','enterprise/representation/challenge','enterprise/representation/record','billing','billing/usage','billing/invoices','billing/webhook','credentials','credentials/tokens','credentials/tokens/config','credentials/tokens/revoke','registration','registration/invitation','recovery/inspect','recovery/request','development','evaluations','accounts']);
 const buckets = [.01,.05,.1,.5,1,5,10,30];
 const observations = new Map();
 export function operationRoute(segments) { const value = segments.join('/'); return endpoints.has(value) ? value : endpoints.has(segments[0]) ? segments[0] : 'other'; }
@@ -11,7 +11,7 @@ export function metricsAuthorized(request) {
   return actual.length === expected.length && timingSafeEqual(actual,expected);
 }
 export function observeRequest({ route, method, status, duration }, write = line => process.stdout.write(line+'\n')) {
-  const verb = ['GET','POST','PUT'].includes(method) ? method : 'OTHER';
+  const verb = ['GET','POST','PUT','DELETE'].includes(method) ? method : 'OTHER';
   const code = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 500;
   const seconds = Math.max(0,Number.isFinite(duration) ? duration : 0);
   const key = JSON.stringify([route,verb,Math.floor(code/100)+'xx']);

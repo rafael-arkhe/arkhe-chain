@@ -1,0 +1,26 @@
+//! Compatibility facade delegating to the shared `arkhe-telemetry` crate for
+//! `arkhe-runtime` auxiliary binaries (`arkhe-capability-broker`, `arkhe-ap2-role`,
+//! `arkhe-solana-swap-gateway`).
+
+use axum::Router;
+
+pub struct TelemetryGuard(arkhe_telemetry::TelemetryGuard);
+
+impl TelemetryGuard {
+    pub fn shutdown(self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.block_on(self.0.shutdown());
+        }
+    }
+}
+
+pub async fn init(service_name: &'static str) -> Result<Option<TelemetryGuard>, String> {
+    let default_filter = format!("info,{}=info", service_name.replace('-', "_"));
+    arkhe_telemetry::init(service_name, &default_filter)
+        .await
+        .map(|guard| Some(TelemetryGuard(guard)))
+}
+
+pub fn instrument_http(app: Router) -> Router {
+    arkhe_telemetry::instrument_layers(app)
+}

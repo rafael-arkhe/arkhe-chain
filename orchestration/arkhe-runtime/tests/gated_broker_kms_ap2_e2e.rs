@@ -1,0 +1,519 @@
+//! End-to-end verification for:
+//! 1. `ContainmentGate::with_capability_gate` enforcement (`capability_gate_enforced() == true`).
+//! 2. `ExecAdapterCapabilityExecutor` local-only boundary + `FencedBrokerDispatchExecutor` /
+//!    `RoutedCapabilityExecutor` routing external/protected intents to `BrokerDispatchEnqueue`.
+//! 3. KMS/HSM receipt signing in `HostPaymentExecutor` and attestation signing in `Ap2RoleVerifier`.
+//! 4. Explicit `Ap2MountPolicy` (`Required`, `FailClosed503`, `Disabled`).
+//! 5. Persistent PostgreSQL AP2 `kb+jwt` challenge nonce consumption across process restarts.
+
+use arkhe_core::{
+    evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
+    formal_proof::{Ap2Flow, PaymentExecution},
+    work::{RequestIdentity, WorkIntent, WorkIntentType},
+    Digest32,
+};
+use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+use arkhe_kernel::{
+    broker::AsyncCapabilityExecutor, kill_switch_model::EStopState, ContainmentGate,
+};
+use arkhe_runtime::{
+    ap2_role_connector::{
+        build_ap2_role_router_with_policy, build_signed_sd_jwt, make_sd_disclosure, sign_eddsa_jws,
+        Ap2AttestRequest, Ap2MountPolicy, Ap2RoleVerifier, InMemoryAp2NonceStore, PgAp2NonceStore,
+    },
+    capability_broker_daemon::{
+        HostPaymentChannel, HostPaymentChannelConfig, HostPaymentExecutor, HostPaymentReceipt,
+    },
+    control_plane::{BrokerDispatchEnqueue, InMemoryBrokerDispatchEnqueue},
+    exec_dispatch::{
+        ExecAdapterCapabilityExecutor, FencedBrokerDispatchExecutor, RoutedCapabilityExecutor,
+    },
+    policy::parse_capability_gate_json,
+    portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
+};
+use arkhe_verify_core::hash::sha256;
+use async_trait::async_trait;
+use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+use tokio::net::TcpListener;
+
+#[derive(Default)]
+struct InMemoryEvidenceStore {
+    envelopes: Mutex<HashMap<Digest32, EvidenceEnvelope>>,
+}
+
+#[async_trait]
+impl EvidenceCommitter for InMemoryEvidenceStore {
+    async fn append_verified(&self, envelope: EvidenceEnvelope) -> Result<Digest32, String> {
+        let h = envelope.record_hash;
+        self.envelopes.lock().unwrap().insert(h, envelope);
+        Ok(h)
+    }
+}
+
+#[async_trait]
+impl EvidenceReader for InMemoryEvidenceStore {
+    async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+        Ok(self.envelopes.lock().unwrap().get(&record_hash).cloned())
+    }
+}
+
+struct AllowAllPolicy;
+
+impl PolicyResolver for AllowAllPolicy {
+    fn resolve(&self, _intent: &WorkIntent, _binding: &PolicyBinding) -> PolicyVerdict {
+        PolicyVerdict::Allow
+    }
+}
+
+async fn spawn_mock_kms(signing_key: SigningKey) -> (String, [u8; 32], Arc<AtomicUsize>) {
+    let pk = signing_key.verifying_key().to_bytes();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = (Arc::new(signing_key), calls.clone());
+    let app = Router::new()
+        .route(
+            "/sign",
+            post(
+                |State((sk, counter)): State<(Arc<SigningKey>, Arc<AtomicUsize>)>,
+                 Json(body): Json<Value>| async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let payload_hex = body["payload_hex"].as_str().unwrap_or_default();
+                    let payload = hex::decode(payload_hex).unwrap();
+                    let sig = sk.sign(&payload);
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "signature_hex": hex::encode(sig.to_bytes()) })),
+                    )
+                },
+            ),
+        )
+        .with_state(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/sign"), pk, calls)
+}
+
+async fn spawn_mock_settlement_rail() -> String {
+    let app = Router::new().route(
+        "/settle",
+        post(|| async {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "rail_receipt_id": "rail-rcpt-001",
+                    "status": "settled"
+                })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/settle")
+}
+
+#[test]
+fn containment_gate_with_capability_gate_enforces_capabilities() {
+    let cap_gate = parse_capability_gate_json(
+        r#"[{"principal":"agent-1","action":"Publish","scope":"pol-prod","expires_at":5000}]"#,
+        1000,
+    )
+    .expect("valid capability gate");
+    let gate = ContainmentGate::with_capability_gate(AllowAllPolicy, cap_gate, EStopState::Nominal);
+    assert!(
+        gate.capability_gate_enforced(),
+        "ContainmentGate initialized with capability gate must report capability_gate_enforced() == true"
+    );
+}
+
+#[tokio::test]
+async fn exec_adapter_rejects_protected_intents_and_routed_executor_enqueues_to_broker() {
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let queue = Arc::new(InMemoryBrokerDispatchEnqueue::default());
+    let policy = PolicyBinding {
+        policy_id: "pol-prod".into(),
+        version: 1,
+        policy_digest: Digest32([7u8; 32]),
+    };
+
+    let protected_intent = WorkIntent {
+        requested_by: "agent-prod".into(),
+        intent_type: WorkIntentType::Publish,
+        target: Digest32([2u8; 32]),
+        parameters_digest: Digest32([3u8; 32]),
+        request_identity: RequestIdentity(Digest32([4u8; 32])),
+        claimed_created_at: 1_700_000_000,
+        context: vec![],
+        context_refs: vec![],
+    };
+
+    // 1. Direct ExecAdapterCapabilityExecutor MUST reject protected/external intents fail-closed.
+    let local_exec = ExecAdapterCapabilityExecutor::default_with_store(store.clone());
+    let err = local_exec
+        .execute(&protected_intent)
+        .await
+        .expect_err("ExecAdapterCapabilityExecutor must refuse protected intents");
+    assert!(
+        err.contains("FAIL_CLOSED"),
+        "expected FAIL_CLOSED error, got: {err}"
+    );
+
+    // 2. RoutedCapabilityExecutor routes protected intents to the fenced broker queue without credentials.
+    let broker_exec = FencedBrokerDispatchExecutor::new(
+        queue.clone(),
+        "tenant-prod",
+        policy,
+        vec!["network".into()],
+    );
+    let routed = RoutedCapabilityExecutor::new(local_exec, broker_exec);
+    let receipt_bytes = routed
+        .execute(&protected_intent)
+        .await
+        .expect("routed executor should enqueue protected intent");
+    let receipt: Value = serde_json::from_slice(&receipt_bytes).unwrap();
+    assert_eq!(receipt["execution_mode"], "fenced_broker_enqueue");
+    assert_eq!(receipt["state"], "READY");
+
+    let status = queue
+        .status("agent-prod", protected_intent.operation_id())
+        .await
+        .unwrap()
+        .expect("job must exist in broker dispatch queue");
+    assert_eq!(status.state, "READY");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_payment_executor_signs_receipt_via_kms_hsm_signer() {
+    let kms_key = SigningKey::from_bytes(&[42u8; 32]);
+    let (kms_url, kms_pk, kms_calls) = spawn_mock_kms(kms_key).await;
+    let rail_url = spawn_mock_settlement_rail().await;
+
+    let backend = Arc::new(HttpKmsBackend::new(kms_url, None).unwrap());
+    let signer: Arc<dyn WerSigner> =
+        Arc::new(KmsHsmSigner::new("broker-receipt-kms-key", kms_pk, backend).unwrap());
+
+    let mut channels = BTreeMap::new();
+    channels.insert(
+        "pix".into(),
+        HostPaymentChannel {
+            channel_id: "ch-pix-1".into(),
+            settlement_rail: rail_url,
+            credential_secret: "host-only-secret-0123456789".into(),
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 100_000,
+        },
+    );
+    let executor = HostPaymentExecutor::new_with_client_and_signer(
+        HostPaymentChannelConfig { channels },
+        signer,
+        reqwest::Client::new(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(executor.receipt_verifying_key_bytes(), kms_pk);
+
+    let intent = WorkIntent {
+        requested_by: "agent-pay".into(),
+        intent_type: WorkIntentType::Publish,
+        target: Digest32([5u8; 32]),
+        parameters_digest: Digest32([6u8; 32]),
+        request_identity: RequestIdentity(Digest32([7u8; 32])),
+        claimed_created_at: 1_700_000_000,
+        context: vec![],
+        context_refs: vec![],
+    };
+    let execution = PaymentExecution {
+        network: "pix".into(),
+        payee: "merchant-br-1".into(),
+        currency: "BRL".into(),
+        amount_minor: 2_500,
+        instrument_digest: Digest32([8u8; 32]),
+        checkout_sha256: [9u8; 32],
+    };
+
+    let receipt_bytes = executor
+        .execute_payment_async(&intent, &execution)
+        .await
+        .expect("KMS-signed payment receipt should succeed");
+    assert_eq!(kms_calls.load(Ordering::SeqCst), 1);
+
+    let receipt: HostPaymentReceipt = serde_json::from_slice(&receipt_bytes).unwrap();
+    let mut commit_bytes = Vec::new();
+    commit_bytes.extend_from_slice(receipt.receipt_id.as_bytes());
+    commit_bytes.push(0);
+    commit_bytes.extend_from_slice(&receipt.operation_id.0);
+    commit_bytes.extend_from_slice(receipt.channel_id.as_bytes());
+    commit_bytes.push(0);
+    commit_bytes.extend_from_slice(&receipt.execution_digest.0);
+    commit_bytes.extend_from_slice(&receipt.executed_at_ns.to_be_bytes());
+    let commit_digest = Digest32::blake3(b"AKG:BROKER:PAYMENT-RECEIPT:v1\0", &commit_bytes);
+    let sig_bytes = hex::decode(&receipt.broker_signature_hex).unwrap();
+    let sig = Signature::from_slice(&sig_bytes).unwrap();
+    VerifyingKey::from_bytes(&kms_pk)
+        .unwrap()
+        .verify_strict(&commit_digest.0, &sig)
+        .expect("KMS receipt signature must verify strictly");
+}
+
+#[tokio::test]
+async fn ap2_mount_policy_enforces_required_fail_closed_503_and_disabled() {
+    let token = "0123456789abcdef0123456789abcdef";
+
+    // 1. Required + unset URL fails startup fail-closed.
+    let err = build_ap2_role_router_with_policy(None, Ap2MountPolicy::Required, token)
+        .expect_err("Required policy with unset URL must fail closed");
+    assert!(err.contains("FAIL_CLOSED"), "unexpected error: {err}");
+
+    // 2. Disabled + unset URL returns Ok(None).
+    assert!(
+        build_ap2_role_router_with_policy(None, Ap2MountPolicy::Disabled, token)
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. FailClosed503 + unset URL mounts routes returning 503 Service Unavailable.
+    let (label, router) =
+        build_ap2_role_router_with_policy(None, Ap2MountPolicy::FailClosed503, token)
+            .unwrap()
+            .expect("FailClosed503 must mount fallback router");
+    assert_eq!(label, "unconfigured:503");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/ap2/challenge"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], "AP2_ROLE_UNCONFIGURED");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ARKHE_AP2_ROLE_URL"),
+        "expected localized pt-BR error message mentioning ARKHE_AP2_ROLE_URL, got: {body}"
+    );
+}
+
+fn build_ap2_attest_fixture(
+    issuer_key: &SigningKey,
+    holder_key: &SigningKey,
+    checkout_key: &SigningKey,
+    role_id: &str,
+    nonce: &str,
+    now: i64,
+) -> Ap2AttestRequest {
+    let checkout_payload = json!({
+        "iss": "merchant-1",
+        "payee": "merchant-br-1",
+        "currency": "BRL",
+        "amount_minor": 4_200u64,
+        "network": "pix",
+    });
+    let checkout_jwt = sign_eddsa_jws(Some("JWT"), &checkout_payload, checkout_key).unwrap();
+    let checkout_hash = hex::encode(sha256(checkout_jwt.as_bytes()));
+    let instrument = hex::encode([0x11u8; 32]);
+
+    let disclosures = vec![
+        make_sd_disclosure("s1", "network", json!("pix")).unwrap(),
+        make_sd_disclosure("s2", "payee", json!("merchant-br-1")).unwrap(),
+        make_sd_disclosure("s3", "currency", json!("BRL")).unwrap(),
+        make_sd_disclosure("s4", "amount_minor", json!(4_200u64)).unwrap(),
+        make_sd_disclosure("s5", "instrument_digest", json!(instrument)).unwrap(),
+        make_sd_disclosure("s6", "checkout_sha256", json!(checkout_hash)).unwrap(),
+    ];
+    let closed_sd_jwt = build_signed_sd_jwt(
+        issuer_key,
+        holder_key,
+        "issuer-1",
+        "jti-mandate-1",
+        now - 10,
+        now + 600,
+        &disclosures,
+        role_id,
+        nonce,
+        now,
+    )
+    .unwrap();
+
+    Ap2AttestRequest {
+        flow: Ap2Flow::Direct,
+        principal: "agent-pay".into(),
+        operation_id: Digest32([0x22u8; 32]),
+        policy_digest: Digest32([0x33u8; 32]),
+        closed_sd_jwt,
+        open_sd_jwt: None,
+        checkout_jwt,
+        now,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ap2_role_verifier_signs_via_kms_and_rejects_nonce_replay_across_instances() {
+    let kms_key = SigningKey::from_bytes(&[55u8; 32]);
+    let (kms_url, kms_pk, kms_calls) = spawn_mock_kms(kms_key).await;
+    let backend = Arc::new(HttpKmsBackend::new(kms_url, None).unwrap());
+    let signer: Arc<dyn WerSigner> =
+        Arc::new(KmsHsmSigner::new("ap2-role-kms-key", kms_pk, backend).unwrap());
+
+    let issuer_key = SigningKey::from_bytes(&[11u8; 32]);
+    let holder_key = SigningKey::from_bytes(&[12u8; 32]);
+    let checkout_key = SigningKey::from_bytes(&[13u8; 32]);
+    let mut issuers = BTreeMap::new();
+    issuers.insert("issuer-1".into(), issuer_key.verifying_key().to_bytes());
+    let mut checkouts = BTreeMap::new();
+    checkouts.insert("merchant-1".into(), checkout_key.verifying_key().to_bytes());
+
+    let shared_store = Arc::new(InMemoryAp2NonceStore::default());
+    let now = 1_700_000_000i64;
+
+    // Instance 1 issues challenge.
+    let v1 = Ap2RoleVerifier::new_with_signer_and_store(
+        "ap2-role-prod",
+        signer.clone(),
+        issuers.clone(),
+        checkouts.clone(),
+        shared_store.clone(),
+    )
+    .unwrap();
+    let challenge = v1.issue_challenge_async(now).await.unwrap();
+    drop(v1);
+
+    // Instance 2 (after restart) attests once via KMS and consumes nonce atomically.
+    let v2 = Ap2RoleVerifier::new_with_signer_and_store(
+        "ap2-role-prod",
+        signer.clone(),
+        issuers.clone(),
+        checkouts.clone(),
+        shared_store.clone(),
+    )
+    .unwrap();
+    let req = build_ap2_attest_fixture(
+        &issuer_key,
+        &holder_key,
+        &checkout_key,
+        "ap2-role-prod",
+        &challenge.nonce,
+        now + 5,
+    );
+    let resp = v2.attest_async(&req).await.expect("first attest must pass");
+    assert_eq!(kms_calls.load(Ordering::SeqCst), 1);
+    let sig = Signature::from_slice(&resp.role_signature).unwrap();
+    VerifyingKey::from_bytes(&kms_pk)
+        .unwrap()
+        .verify_strict(&resp.role.digest().0, &sig)
+        .expect("KMS attestation signature must verify strictly");
+
+    // Replaying the same nonce fails closed.
+    let replay_err = v2
+        .attest_async(&req)
+        .await
+        .expect_err("replayed nonce must be rejected");
+    assert!(
+        replay_err.contains("consumed"),
+        "expected consumed nonce error, got: {replay_err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pg_ap2_nonce_store_persists_and_consumes_atomically_across_restarts() {
+    let Ok(db_url) = std::env::var("DATABASE_URL") else {
+        eprintln!("skipping pg_ap2_nonce_store test: DATABASE_URL unset");
+        return;
+    };
+
+    let kms_key = SigningKey::from_bytes(&[77u8; 32]);
+    let (kms_url, kms_pk, _) = spawn_mock_kms(kms_key).await;
+    let backend = Arc::new(HttpKmsBackend::new(kms_url, None).unwrap());
+    let signer: Arc<dyn WerSigner> =
+        Arc::new(KmsHsmSigner::new("ap2-role-pg-kms", kms_pk, backend).unwrap());
+
+    let issuer_key = SigningKey::from_bytes(&[21u8; 32]);
+    let holder_key = SigningKey::from_bytes(&[22u8; 32]);
+    let checkout_key = SigningKey::from_bytes(&[23u8; 32]);
+    let mut issuers = BTreeMap::new();
+    issuers.insert("issuer-1".into(), issuer_key.verifying_key().to_bytes());
+    let mut checkouts = BTreeMap::new();
+    checkouts.insert("merchant-1".into(), checkout_key.verifying_key().to_bytes());
+
+    let role_id = format!("ap2-role-pg-{}", uuid::Uuid::new_v4());
+    let now = 1_700_000_000i64;
+
+    // Process 1: connect to PostgreSQL, ensure schema, issue challenge, then shut down.
+    let store1 = Arc::new(PgAp2NonceStore::connect(&db_url).await.unwrap());
+    store1.ensure_schema().await.unwrap();
+    let v1 = Ap2RoleVerifier::new_with_signer_and_store(
+        role_id.clone(),
+        signer.clone(),
+        issuers.clone(),
+        checkouts.clone(),
+        store1,
+    )
+    .unwrap();
+    let challenge = v1.issue_challenge_async(now).await.unwrap();
+    drop(v1);
+
+    // Process 2 (fresh connection pool & verifier): attest using persisted nonce.
+    let store2 = Arc::new(PgAp2NonceStore::connect(&db_url).await.unwrap());
+    let v2 = Ap2RoleVerifier::new_with_signer_and_store(
+        role_id.clone(),
+        signer.clone(),
+        issuers.clone(),
+        checkouts.clone(),
+        store2,
+    )
+    .unwrap();
+    let req = build_ap2_attest_fixture(
+        &issuer_key,
+        &holder_key,
+        &checkout_key,
+        &role_id,
+        &challenge.nonce,
+        now + 5,
+    );
+    let resp = v2
+        .attest_async(&req)
+        .await
+        .expect("persisted nonce must survive restart and attest once");
+    let sig = Signature::from_slice(&resp.role_signature).unwrap();
+    VerifyingKey::from_bytes(&kms_pk)
+        .unwrap()
+        .verify_strict(&resp.role.digest().0, &sig)
+        .expect("KMS attestation signature must verify strictly");
+    drop(v2);
+
+    // Process 3 (fresh connection pool & verifier): replaying the consumed nonce MUST fail.
+    let store3 = Arc::new(PgAp2NonceStore::connect(&db_url).await.unwrap());
+    let v3 =
+        Ap2RoleVerifier::new_with_signer_and_store(role_id, signer, issuers, checkouts, store3)
+            .unwrap();
+    let replay_err = v3
+        .attest_async(&req)
+        .await
+        .expect_err("consumed nonce must remain rejected after restart");
+    assert!(
+        replay_err.contains("consumed"),
+        "expected consumed nonce error, got: {replay_err}"
+    );
+}

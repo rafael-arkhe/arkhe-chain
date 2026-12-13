@@ -190,8 +190,18 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
     let (intent, worker, policy, evidence) =
         fixture("svc-runtime", WorkIntentType::Publish, "prod-policy");
 
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
     let decision = runtime
-        .authorize_protected_work(&evidence, &intent, &worker, &policy, None, None, 0)
+        .authorize_protected_work(
+            &evidence,
+            &intent,
+            &worker,
+            &policy,
+            None,
+            None,
+            0,
+            &agi_metrics,
+        )
         .await;
     assert!(
         matches!(decision, AuthorizationDecision::Allow { .. }),
@@ -204,6 +214,8 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
         WorkIntentType::ReleaseSoftware,
         "prod-policy",
     );
+    let denied_metrics =
+        arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&denied_worker);
     let denied = runtime
         .authorize_protected_work(
             &denied_evidence,
@@ -213,6 +225,7 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
             None,
             None,
             0,
+            &denied_metrics,
         )
         .await;
     assert!(
@@ -246,8 +259,18 @@ async fn runtime_fails_closed_when_safety_daemon_is_unavailable_or_unconfigured(
             UnixSocketCapabilityChecker::new(missing_sock, Duration::from_millis(200)),
         )),
     };
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
     let offline_decision = offline_runtime
-        .authorize_protected_work(&evidence, &intent, &worker, &policy, None, None, 0)
+        .authorize_protected_work(
+            &evidence,
+            &intent,
+            &worker,
+            &policy,
+            None,
+            None,
+            0,
+            &agi_metrics,
+        )
         .await;
     assert!(
         matches!(offline_decision, AuthorizationDecision::Reject { .. }),
@@ -260,7 +283,16 @@ async fn runtime_fails_closed_when_safety_daemon_is_unavailable_or_unconfigured(
             .with_capability_checker(Arc::new(UnixSocketCapabilityChecker::unconfigured())),
     };
     let unconfigured_decision = unconfigured_runtime
-        .authorize_protected_work(&evidence, &intent, &worker, &policy, None, None, 0)
+        .authorize_protected_work(
+            &evidence,
+            &intent,
+            &worker,
+            &policy,
+            None,
+            None,
+            0,
+            &agi_metrics,
+        )
         .await;
     assert!(
         matches!(unconfigured_decision, AuthorizationDecision::Reject { .. }),

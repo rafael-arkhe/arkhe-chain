@@ -6,7 +6,6 @@ members = [
   "crates/arkhe-provenance-mcp",
   "crates/arkhe-platform",
   "crates/arkhe-anonymize",
-  "crates/arkhe-billing-api",
 ]
 
 [workspace.package]
@@ -33,4 +32,8 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tracing-opentelemetry = "0.34"
+opentelemetry = "0.33"
+opentelemetry_sdk = "0.33"
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 url = "2"

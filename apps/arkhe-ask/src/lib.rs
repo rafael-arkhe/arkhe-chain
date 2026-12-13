@@ -7,13 +7,14 @@
 //! `pipeline` and `providers`); the verification layer is the real one.
 
 pub mod auth;
+pub mod custody;
 pub mod events;
 pub mod pipeline;
 pub mod providers;
 pub mod telemetry;
 
 use auth::{KeycloakAuth, Tenant};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -28,6 +29,7 @@ use tracing::Instrument;
 #[derive(Clone)]
 struct AppState {
     journal: Option<Arc<dyn events::ProofJournal>>,
+    custody_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
     pipeline: Arc<AskPipeline<Box<dyn ChunkStore>, Box<dyn LlmProvider>>>,
 }
 
@@ -42,20 +44,25 @@ async fn ask(
     Json(req): Json<AskRequest>,
 ) -> Response {
     match state.pipeline.ask(&tenant, &req.query).await {
-        Ok(response) => {
+        Ok(mut response) => {
             metrics::counter!("arkhe_gate_decisions_total","decision"=>"accepted").increment(1);
             if let Some(journal) = &state.journal {
-                if let Err(err) = journal
-                    .record(&response.citation_proof)
+                match journal
+                    .record_with_custody(&response.citation_proof)
                     .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
                     .await
                 {
-                    tracing::error!(error = %err, "verified outbox persistence failed");
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({"error":"proof_journal_unavailable"})),
-                    )
-                        .into_response();
+                    Ok(custody_proof) => {
+                        response.custody_proof = custody_proof;
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "verified outbox persistence or custody sealing failed");
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":"proof_journal_unavailable"})),
+                        )
+                            .into_response();
+                    }
                 }
             }
             (StatusCode::OK, Json(response)).into_response()
@@ -65,6 +72,36 @@ async fn ask(
                 metrics::counter!("arkhe_gate_decisions_total","decision"=>"refused").increment(1);
             }
             err.into_response()
+        }
+    }
+}
+
+async fn get_receipt(
+    State(state): State<AppState>,
+    Extension(Tenant(tenant)): Extension<Tenant>,
+    Path(receipt_id): Path<String>,
+) -> Response {
+    let Some(store) = &state.custody_store else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "custody_receipts_disabled"})),
+        )
+            .into_response();
+    };
+    match store.get_receipt(&tenant, &receipt_id).await {
+        Ok(Some(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "receipt_not_found"})),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "custody receipt lookup failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "custody_store_unavailable"})),
+            )
+                .into_response()
         }
     }
 }
@@ -87,6 +124,19 @@ impl IntoResponse for AskError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({"error": "unsupported_claim", "entity": entity, "chunk": chunk}),
             ),
+            UnsupportedClaim(pipeline::CitationError::PolarityMismatch {
+                claim,
+                claim_negations,
+                evidence_negations,
+            }) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "error": "polarity_mismatch",
+                    "claim": claim,
+                    "claim_negations": claim_negations,
+                    "evidence_negations": evidence_negations,
+                }),
+            ),
             UnsupportedClaim(pipeline::CitationError::InsufficientSupport { claim, score }) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({"error": "insufficient_support", "claim": claim, "score": score}),
@@ -94,6 +144,23 @@ impl IntoResponse for AskError {
             UnsupportedClaim(pipeline::CitationError::UnknownEvidence(id)) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({"error": "unknown_evidence", "evidence_id": id}),
+            ),
+            UnsupportedClaim(pipeline::CitationError::SemanticContradiction {
+                claim,
+                chunk,
+                verdict,
+                entailment_score,
+                contradiction_score,
+            }) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "error": "semantic_contradiction",
+                    "claim": claim,
+                    "chunk": chunk,
+                    "verdict": verdict.as_str(),
+                    "entailment_score": entailment_score,
+                    "contradiction_score": contradiction_score,
+                }),
             ),
         };
         (status, Json(body)).into_response()
@@ -103,7 +170,7 @@ impl IntoResponse for AskError {
 /// Explicit development/test router using the X-Tenant-Id placeholder.
 pub fn router(store: Box<dyn ChunkStore>, llm: Box<dyn LlmProvider>) -> Router {
     telemetry::instrument(
-        routes(store, llm, None)
+        routes(store, llm, None, None)
             .route_layer(middleware::from_fn(auth::dev_identity))
             .merge(public_routes()),
     )
@@ -116,7 +183,7 @@ pub fn router_with_auth(
     auth: KeycloakAuth,
 ) -> Router {
     telemetry::instrument(
-        routes(store, llm, None)
+        routes(store, llm, None, None)
             .route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
             .merge(public_routes()),
     )
@@ -132,7 +199,17 @@ pub fn router_with_journal(
     auth: Option<KeycloakAuth>,
     journal: Arc<dyn events::ProofJournal>,
 ) -> Router {
-    let app = routes(store, llm, Some(journal));
+    router_with_journal_and_snapshot_keys(store, llm, auth, journal, Vec::new())
+}
+
+pub fn router_with_journal_and_snapshot_keys(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    auth: Option<KeycloakAuth>,
+    journal: Arc<dyn events::ProofJournal>,
+    pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
+) -> Router {
+    let app = routes_with_snapshot_keys(store, llm, Some(journal), pinned_snapshot_keys);
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
@@ -145,11 +222,24 @@ fn routes(
     store: Box<dyn ChunkStore>,
     llm: Box<dyn LlmProvider>,
     journal: Option<Arc<dyn events::ProofJournal>>,
+    custody_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
+) -> Router {
+    routes_with_snapshot_keys(store, llm, journal, Vec::new())
+}
+
+fn routes_with_snapshot_keys(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    journal: Option<Arc<dyn events::ProofJournal>>,
+    pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
 ) -> Router {
     Router::new()
         .route("/v1/ask", post(ask))
+        .route("/v1/ask/receipts/{receipt_id}", get(get_receipt))
         .with_state(AppState {
             journal,
-            pipeline: Arc::new(AskPipeline::new(store, llm)),
+            pipeline: Arc::new(
+                AskPipeline::new(store, llm).with_pinned_snapshot_keys(pinned_snapshot_keys),
+            ),
         })
 }

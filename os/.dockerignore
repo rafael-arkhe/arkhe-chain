@@ -1,8 +1,0 @@
-target/
-.git/
-.env*
-*.pem
-*.key
-*.pfx
-secrets/
-packaging/arkhe-os/etc/crypttab
