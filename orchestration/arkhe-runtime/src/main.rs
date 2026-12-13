@@ -1,6 +1,6 @@
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
-use arkhe_kernel::ContainmentGate;
+use arkhe_kernel::{AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker};
 use arkhe_runtime::{
     ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
@@ -169,7 +169,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store_for_mount = store.clone();
     let state = Arc::new(LiveState {
         runtime: Runtime {
-            gate: ContainmentGate::new(policy_resolver),
+            gate: ContainmentGate::with_agi_gate_and_capability_checker(
+                policy_resolver,
+                AgiGateBinding::from_env_strict(),
+                Arc::new(UnixSocketCapabilityChecker::from_env()),
+            ),
         },
         store,
         policy,
@@ -179,6 +183,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
+        telemetry_verifying_key: None,
         federation: None,
     });
     let app = build_router(state).merge(control_plane_routes);

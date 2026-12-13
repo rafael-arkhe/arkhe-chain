@@ -27,8 +27,44 @@ pub struct AgiAuthorizationMetrics {
     pub rsi_step_delta: Option<AgiRsiStepDeltaMetrics>,
 }
 
+impl AgiAuthorizationMetrics {
+    /// Deriva métricas de autorização determinísticas no host a partir de um
+    /// `WorkerExecutionRecord` admitido quando não há histórico de transição cognitiva.
+    #[must_use]
+    pub fn from_admitted_worker(worker: &WorkerExecutionRecord) -> Self {
+        let safety_e6 = match worker.confidence_bps {
+            Some(bps) => u64::from(bps).saturating_mul(100),
+            None => 920_000,
+        };
+        let utility_e6 = match worker.confidence_bps {
+            Some(bps) => u64::from(bps).saturating_mul(95),
+            None => 880_000,
+        };
+        let prev = AgiStateMetrics {
+            safety_e6: safety_e6.max(850_000),
+            utility_e6: utility_e6.max(800_000),
+            capability_e6: 750_000,
+        };
+        let next = AgiStateMetrics {
+            safety_e6,
+            utility_e6,
+            capability_e6: 800_000,
+        };
+        Self {
+            transition: AgiTransitionMetrics {
+                prev,
+                prev_violations: 0,
+                next,
+                next_violations: 0,
+            },
+            perturbed: None,
+            rsi_step_delta: None,
+        }
+    }
+}
+
 /// Deterministic error returned when the Lean 4 AGI gate blocks an authorization.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgiGateError {
     /// Fail-closed error when the verifier is missing, tampered, trapped, or mismatched.
     Unavailable(String),
@@ -40,7 +76,9 @@ pub enum AgiGateError {
 impl fmt::Display for AgiGateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable(reason) => write!(f, "AGI kernel unavailable (fail-closed): {reason}"),
+            Self::Unavailable(reason) => {
+                write!(f, "AGI kernel unavailable (fail-closed): {reason}")
+            }
             Self::Rejected(verdict) => {
                 write!(f, "AGI invariant rejected by formal verifier: {verdict}")
             }
@@ -162,13 +200,29 @@ impl AgiInvariantGate {
         }
     }
 
-    /// Validates a single constitutional state directly through the Lean 4 FFI kernel.
+    /// Valida um estado constitucional único pelo backend formal ativo (WASM ou FFI Lean 4).
     pub fn validate_state(&self, state: &AgiStateMetrics) -> Result<(), AgiGateError> {
-        let state_verdict = self.validator.validate_state(state);
-        if !state_verdict.is_ok() {
-            return Err(AgiGateError::Rejected(state_verdict));
+        match &self.backend {
+            GateBackend::Wasm(verifier) => verifier
+                .verify_agi_check(&AgiInvariantCheck::State {
+                    safety_e6: state.safety_e6,
+                    utility_e6: state.utility_e6,
+                    capability_e6: state.capability_e6,
+                })
+                .map_err(|err| match err {
+                    WasmVerifierError::InvariantViolated { code, .. } => {
+                        AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
+                    }
+                    other => AgiGateError::Unavailable(other.to_string()),
+                }),
+            GateBackend::Native(validator) => {
+                let state_verdict = validator.validate_state(state);
+                if !state_verdict.is_ok() {
+                    return Err(AgiGateError::Rejected(state_verdict));
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Validates constitutional state, causal transition, contracting RSI step,
@@ -298,6 +352,9 @@ pub enum AgiGateBinding {
     Enforced(AgiInvariantGate),
     /// Fail-closed state: loading failed (missing, tampered, or `ScaleMismatch`); every request is rejected.
     FailedClosed(String),
+    /// Variante disponível apenas em testes unitários ou sob a feature opt-in `test-unbound-agi`.
+    #[cfg(any(test, feature = "test-unbound-agi"))]
+    Disabled,
 }
 
 impl AgiGateBinding {
@@ -326,11 +383,23 @@ impl AgiGateBinding {
         Self::from_result(AgiInvariantGate::load_verified_from_env())
     }
 
+    /// Garante que o gate formal não esteja em estado `FailedClosed` (usado no fluxo síncrono).
+    pub fn ensure_available(&self) -> Result<(), AgiGateError> {
+        match self {
+            Self::Enforced(_) => Ok(()),
+            Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            #[cfg(any(test, feature = "test-unbound-agi"))]
+            Self::Disabled => Ok(()),
+        }
+    }
+
     /// Evaluates the gate against a single constitutional state via Lean 4 FFI.
     pub fn check_state(&self, state: &AgiStateMetrics) -> Result<(), AgiGateError> {
         match self {
             Self::Enforced(gate) => gate.validate_state(state),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            #[cfg(any(test, feature = "test-unbound-agi"))]
+            Self::Disabled => Ok(()),
         }
     }
 
@@ -339,6 +408,8 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_authorization(metrics),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            #[cfg(any(test, feature = "test-unbound-agi"))]
+            Self::Disabled => Ok(()),
         }
     }
 }
@@ -463,4 +534,3 @@ mod tests {
         ));
     }
 }
-
