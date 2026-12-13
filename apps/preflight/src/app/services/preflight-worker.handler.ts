@@ -1,23 +1,29 @@
 import {parseC2paManifestWithWasm} from './c2pa-wasm-parser';
 import {sha256} from './crypto-utils';
+import {JumbfScanResult, scanJumbfC2pa} from './jumbf-c2pa-scanner';
 import {runPreflightVerificationCore} from './preflight-verifier-core';
 import {PreflightWorkerRequest, PreflightWorkerResponse} from './preflight-worker.protocol';
+
+export {scanJumbfC2pa};
+export type {JumbfScanResult};
 
 export interface PreflightWorkerHandler {
   handleMessage(message: PreflightWorkerRequest): Promise<void>;
   getCachedDigest(audioId: string): string | undefined;
+  getCachedJumbfScan(audioId: string): JumbfScanResult | undefined;
   getCachedCount(): number;
 }
 
 /**
  * Creates a stateful message handler for the preflight verification worker.
- * Caches SHA-256 digests keyed by audioId so audio buffers are hashed once
- * and reused across subsequent verification runs without resending audio bytes.
+ * Caches SHA-256 digests and structural JUMBF/C2PA scans keyed by audioId so audio buffers
+ * are hashed and scanned once and reused across subsequent verification runs.
  */
 export function createPreflightWorkerHandler(
   postResponse: (response: PreflightWorkerResponse) => void
 ): PreflightWorkerHandler {
   const audioDigests = new Map<string, string>();
+  const audioJumbfScans = new Map<string, JumbfScanResult>();
   let latestVerificationRequestId = 0;
 
   return {
@@ -26,9 +32,13 @@ export function createPreflightWorkerHandler(
         switch (message.type) {
           case 'REGISTER_AUDIO': {
             const bytes = new Uint8Array(message.buffer);
-            const digest = await sha256(bytes);
+            const [digest, jumbfScan] = await Promise.all([
+              sha256(bytes),
+              Promise.resolve(scanJumbfC2pa(bytes))
+            ]);
             const c2paParsed = await parseC2paManifestWithWasm(bytes, digest);
             audioDigests.set(message.audioId, digest);
+            audioJumbfScans.set(message.audioId, jumbfScan);
             postResponse({
               type: 'AUDIO_REGISTERED',
               requestId: message.requestId,
@@ -37,13 +47,15 @@ export function createPreflightWorkerHandler(
               c2paStatus: c2paParsed.status,
               c2paManifestDetail: c2paParsed.manifestDetail,
               hasC2paManifest: c2paParsed.hasManifest,
-              c2paError: c2paParsed.parseError
+              c2paError: c2paParsed.parseError,
+              jumbfScan
             });
             return;
           }
 
           case 'RELEASE_AUDIO': {
             audioDigests.delete(message.audioId);
+            audioJumbfScans.delete(message.audioId);
             postResponse({
               type: 'AUDIO_RELEASED',
               requestId: message.requestId,
@@ -99,6 +111,10 @@ export function createPreflightWorkerHandler(
 
     getCachedDigest(audioId: string): string | undefined {
       return audioDigests.get(audioId);
+    },
+
+    getCachedJumbfScan(audioId: string): JumbfScanResult | undefined {
+      return audioJumbfScans.get(audioId);
     },
 
     getCachedCount(): number {

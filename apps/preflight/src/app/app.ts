@@ -1,15 +1,10 @@
 import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild, viewChildren} from '@angular/core';
-import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
-import {
-  ArkheTabDirective,
-  ArkheTabListDirective,
-  ArkheTabPanelDirective,
-} from '@arkhe/preflight-a11y';
 import {
   ArkheLedger,
   C2PAManifestDetail,
   GoldenVectorResult,
+  JumbfScanResult,
   PreflightCheck,
   PreflightVerificationReport,
   TrustPolicy,
@@ -17,14 +12,32 @@ import {
 } from './models/arkhe.types';
 import {ArkheVerifierService, RegisteredAudioResult} from './services/arkhe-verifier.service';
 import {C2PAVerifiedStatus} from './services/preflight-verifier-core';
+import {
+  ClopperPearsonResult,
+  IntakeMessage,
+  LocalJumbfNotice,
+  MmrEdgeVisual,
+  MmrMountainResult,
+  MmrNodeVisual,
+  MmrSvgVisual
+} from './models/tab-views.types';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, base58Encode} from './services/crypto-utils';
-import {AccessibleFileUploadComponent} from './components/accessible-file-upload.component';
-import {AccessibleDialogComponent} from './components/accessible-dialog.component';
 import {PREFLIGHT_VERSION} from './preflight-version';
+import {CockpitTabComponent} from './components/cockpit-tab.component';
+import {AudioTabComponent} from './components/audio-tab.component';
+import {MatrixTabComponent} from './components/matrix-tab.component';
+import {MmrTabComponent} from './components/mmr-tab.component';
+import {C2paTabComponent} from './components/c2pa-tab.component';
+import {SolanaTabComponent} from './components/solana-tab.component';
+import {CalibrationTabComponent} from './components/calibration-tab.component';
+import {SelftestTabComponent} from './components/selftest-tab.component';
+import {EditorTabComponent} from './components/editor-tab.component';
+
+export type {IntakeMessage, MmrEdgeVisual, MmrNodeVisual};
 
 export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
 
@@ -38,31 +51,6 @@ export type NavTab =
   | 'calibration' 
   | 'selftest' 
   | 'editor';
-
-export interface MmrNodeVisual {
-  id: string;
-  label: string;
-  x: number;
-  y: number;
-  height: number;
-  isPeak: boolean;
-  isInPath: boolean;
-  isTargetLeaf: boolean;
-}
-
-export interface MmrEdgeVisual {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-}
-
-export interface IntakeMessage {
-  id: string;
-  severity: 'error' | 'warning' | 'info';
-  title: string;
-  detail: string;
-}
 
 export const MAX_LOCAL_AUDIO_BYTES = 100 * 1024 * 1024; // 100 MB safe browser memory threshold
 export const MAX_LOCAL_JSON_BYTES = 10 * 1024 * 1024;   // 10 MB safe JSON ledger threshold
@@ -79,18 +67,20 @@ const AUDIO_FILE_EXTENSIONS = new Set([
   '.aiff',
   '.aif',
 ]);
-
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
   imports: [
-    CommonModule,
     MatIconModule,
-    ArkheTabListDirective,
-    ArkheTabDirective,
-    ArkheTabPanelDirective,
-    AccessibleFileUploadComponent,
-    AccessibleDialogComponent,
+    CockpitTabComponent,
+    AudioTabComponent,
+    MatrixTabComponent,
+    MmrTabComponent,
+    C2paTabComponent,
+    SolanaTabComponent,
+    CalibrationTabComponent,
+    SelftestTabComponent,
+    EditorTabComponent
   ],
   templateUrl: './app.html',
   styleUrl: './app.css',
@@ -153,6 +143,11 @@ export class App {
   readonly audioBComputedSha = signal<string>('—');
   readonly audioASource = signal<'demo' | 'local'>('demo');
   readonly audioBSource = signal<'demo' | 'local'>('demo');
+  readonly audioAJumbfScan = signal<JumbfScanResult | null>(null);
+  readonly audioBJumbfScan = signal<JumbfScanResult | null>(null);
+  readonly audioAIsLocalUpload = signal<boolean>(false);
+  readonly audioBIsLocalUpload = signal<boolean>(false);
+  readonly intakeAudioTarget = signal<'A' | 'B'>('A');
 
   // Landing intake & accessibility state
   readonly intakeMessages = signal<IntakeMessage[]>([]);
@@ -177,10 +172,10 @@ export class App {
   private playbackTimer: ReturnType<typeof setInterval> | null = null;
 
   // C2PA verified objects
-  readonly c2paAVerified = signal<{integrity: string; signature: string; hard_binding: string; trust: string}>(
+  readonly c2paAVerified = signal<C2PAVerifiedStatus>(
     this.scenarios()[0].c2paAVerified
   );
-  readonly c2paBVerified = signal<{integrity: string; signature: string; hard_binding: string; trust: string}>(
+  readonly c2paBVerified = signal<C2PAVerifiedStatus>(
     this.scenarios()[0].c2paBVerified
   );
   readonly c2paAManifestDetail = signal<C2PAManifestDetail | null>(
@@ -189,6 +184,33 @@ export class App {
   readonly c2paBManifestDetail = signal<C2PAManifestDetail | null>(
     this.scenarios()[0].c2paBVerified.manifestDetail ?? null
   );
+
+  readonly localJumbfNotices = computed<LocalJumbfNotice[]>(() => {
+    const notices: LocalJumbfNotice[] = [];
+    if (this.audioAIsLocalUpload() && !this.c2paAManifestDetail()) {
+      const scanA = this.audioAJumbfScan();
+      if (scanA) {
+        notices.push({
+          target: 'A',
+          fileName: this.audioAName(),
+          scan: scanA,
+          status: this.c2paAVerified()
+        });
+      }
+    }
+    if (this.audioBIsLocalUpload() && !this.c2paBManifestDetail()) {
+      const scanB = this.audioBJumbfScan();
+      if (scanB) {
+        notices.push({
+          target: 'B',
+          fileName: this.audioBName(),
+          scan: scanB,
+          status: this.c2paBVerified()
+        });
+      }
+    }
+    return notices;
+  });
 
   // Verification results
   readonly verificationReport = signal<PreflightVerificationReport | null>(null);
@@ -266,7 +288,7 @@ export class App {
   });
 
   // Clopper-Pearson live calculation
-  readonly cpUpperComputed = computed(() => {
+  readonly cpUpperComputed = computed<ClopperPearsonResult>(() => {
     const k = this.cpFailures();
     const n = this.cpTrials();
     const alpha = this.cpAlpha();
@@ -287,7 +309,7 @@ export class App {
   }
 
   // MMR Mountain Calculation & Visual Tree
-  readonly calcMountainResult = computed(() => {
+  readonly calcMountainResult = computed<MmrMountainResult>(() => {
     const idx = this.calcLeafIndex();
     const count = this.calcLeafCount();
     try {
@@ -323,7 +345,7 @@ export class App {
   });
 
   // Visual SVG Tree Nodes for MMR
-  readonly mmrSvgVisual = computed(() => {
+  readonly mmrSvgVisual = computed<MmrSvgVisual>(() => {
     const count = this.calcLeafCount();
     const targetLeaf = this.calcLeafIndex();
     const nodes: MmrNodeVisual[] = [];
@@ -418,6 +440,8 @@ export class App {
     return bytes ? (bytes.length / 1024).toFixed(1) : '0';
   });
 
+  readonly cliOutput = computed(() => this.generateCliOutput());
+
   constructor() {
     this.destroyRef.onDestroy(() => {
       this.clearJsonVerifyTimer();
@@ -430,6 +454,7 @@ export class App {
     });
     this.audioARegistration = this.registerAudioBuffer('A', this.audioABytes());
     this.audioBRegistration = this.registerAudioBuffer('B', this.audioBBytes());
+    void this.loadHealthMetadata();
     void this.executeVerification();
   }
 
@@ -456,9 +481,9 @@ export class App {
     this.activeTab.set(this.lastTabByGroup[group]);
   }
 
-  onGroupTabChange(tab: string) {
-    if (tab === 'verification' || tab === 'proofs' || tab === 'solana' || tab === 'tools') {
-      this.setGroup(tab);
+  onGroupTabChange(group: string) {
+    if (group === 'verification' || group === 'proofs' || group === 'solana' || group === 'tools') {
+      this.setGroup(group);
     }
   }
 
@@ -476,8 +501,16 @@ export class App {
   }
 
   formatC2paBadge(status: C2PAVerifiedStatus): {label: string; tone: 'pass' | 'warn' | 'fail'} {
-    if (status.integrity === 'missing' || status.signature === 'missing') {
+    if (
+      status.integrity === 'missing' ||
+      status.integrity === 'missing_manifest' ||
+      status.signature === 'missing' ||
+      status.signature === 'missing_manifest'
+    ) {
       return {label: 'C2PA Ausente', tone: 'warn'};
+    }
+    if (status.integrity === 'structural_only' || status.integrity === 'scanning') {
+      return {label: 'JUMBF Estrutural (CLI)', tone: 'warn'};
     }
     if (status.integrity === 'valid' && status.signature === 'valid' && status.hard_binding === 'match') {
       if (status.trust === 'trusted') {
@@ -487,7 +520,6 @@ export class App {
     }
     return {label: 'C2PA Inválido', tone: 'fail'};
   }
-
   onGroupTabKeydown(event: KeyboardEvent, currentGroup: NavGroup) {
     const currentIndex = this.navGroups.indexOf(currentGroup);
     if (currentIndex === -1) return;
@@ -642,12 +674,16 @@ export class App {
     this.audioBBytes.set(found.audioBBytes);
     this.audioAName.set(found.audioAName);
     this.audioBName.set(found.audioBName);
+    this.audioAIsLocalUpload.set(false);
+    this.audioBIsLocalUpload.set(false);
+    this.audioAJumbfScan.set(null);
+    this.audioBJumbfScan.set(null);
     this.c2paAVerified.set(found.c2paAVerified);
     this.c2paBVerified.set(found.c2paBVerified);
     this.c2paAManifestDetail.set(found.c2paAVerified.manifestDetail ?? null);
     this.c2paBManifestDetail.set(found.c2paBVerified.manifestDetail ?? null);
-    this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes);
-    this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes);
+    this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes, 'demo');
+    this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes, 'demo');
     void this.executeVerification();
   }
 
@@ -812,6 +848,58 @@ export class App {
     await this.handleIntakeFiles([input.files[0]], target);
   }
 
+  async handleAudioFilesDrop(target: 'A' | 'B', files: File[]) {
+    if (!files || files.length === 0) return;
+    await this.handleIntakeFiles([files[0]], target);
+  }
+
+  handleUnsupportedIntakeFiles(fileNames: string[]) {
+    if (!fileNames.length) return;
+    this.intakeMessages.update(list => [
+      ...list,
+      this.createIntakeMessage(
+        'error',
+        'Tipo de arquivo não suportado',
+        `Formato não suportado ignorado: ${fileNames.join(', ')}. Use áudio (.wav, .mp3, .flac, .ogg, .m4a) ou Ledger JSON (.json).`
+      ),
+    ]);
+    this.showToast(`Formato não suportado ignorado: ${fileNames.join(', ')}. Use áudio ou JSON.`);
+  }
+
+  async importLedgerJsonFile(file: File): Promise<boolean> {
+    this.clearJsonVerifyTimer();
+    try {
+      const rawText = await this.readFileAsText(file);
+      const {parsed, error} = this.verifier.parseJsonRejectingDuplicates(rawText);
+      if (error) {
+        this.jsonError.set(`Erro ao importar ${file.name}: ${error}`);
+        this.showToast(`Ledger JSON rejeitado (${file.name}): ${error}`);
+        return false;
+      }
+
+      if (!this.isValidArkheLedgerCandidate(parsed)) {
+        const msg = 'Estrutura de Ledger Arkhe inválida (campos target_a e target_b obrigatórios).';
+        this.jsonError.set(msg);
+        this.showToast(msg);
+        return false;
+      }
+
+      this.currentLedger.set(parsed);
+      this.rawJsonString.set(JSON.stringify(parsed, null, 2));
+      this.jsonError.set(null);
+      this.ledgerFileName.set(file.name);
+      this.ledgerSource.set('local');
+      void this.executeVerification();
+      this.showToast(`Ledger JSON importado: ${file.name}`);
+      return true;
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : 'Falha ao ler arquivo JSON.';
+      this.jsonError.set(msg);
+      this.showToast(`Falha ao importar JSON: ${msg}`);
+      return false;
+    }
+  }
+
   async handleIntakeFiles(files: File[], explicitSlot?: 'A' | 'B' | 'ledger'): Promise<void> {
     if (!files || files.length === 0) return;
 
@@ -903,7 +991,7 @@ export class App {
       summaryParts.push(`Ledger ${jsonFile.name}`);
     }
 
-    // 2. Process audio files inside the Web Worker (SHA-256 + WASM C2PA parsing)
+    // 2. Process audio files inside the Web Worker (SHA-256 + WASM C2PA parsing + JUMBF scan)
     if ((explicitSlot === 'A' || explicitSlot === 'B') && audioFiles.length > 0) {
       const audioFile = audioFiles[0];
       try {
@@ -913,11 +1001,15 @@ export class App {
           this.audioABytes.set(bytes);
           this.audioAName.set(audioFile.name);
           this.audioASource.set('local');
+          this.audioAIsLocalUpload.set(true);
+          this.audioAJumbfScan.set(null);
           this.audioARegistration = this.registerAudioBuffer('A', bytes, 'local', audioFile.name);
         } else {
           this.audioBBytes.set(bytes);
           this.audioBName.set(audioFile.name);
           this.audioBSource.set('local');
+          this.audioBIsLocalUpload.set(true);
+          this.audioBJumbfScan.set(null);
           this.audioBRegistration = this.registerAudioBuffer('B', bytes, 'local', audioFile.name);
         }
         stateChanged = true;
@@ -971,12 +1063,7 @@ export class App {
     const ledger = this.currentLedger();
 
     for (const item of preparedAudios) {
-      if (explicitSlot === 'A' || explicitSlot === 'B') {
-        this.applyRegisteredLocalAudio(explicitSlot, item.file.name, item.bytes, item.reg, messages);
-        assignedSlots.add(explicitSlot);
-        stateChanged = true;
-        summaryParts.push(`Alvo ${explicitSlot}: ${item.file.name}`);
-      } else if (item.reg.sha256 === ledger.target_a?.sha256 && !assignedSlots.has('A')) {
+      if (item.reg.sha256 === ledger.target_a?.sha256 && !assignedSlots.has('A')) {
         this.applyRegisteredLocalAudio('A', item.file.name, item.bytes, item.reg, messages);
         assignedSlots.add('A');
         stateChanged = true;
@@ -992,7 +1079,14 @@ export class App {
     }
 
     for (const item of unmatchedAudios) {
-      const slot: 'A' | 'B' = !assignedSlots.has('A') ? 'A' : !assignedSlots.has('B') ? 'B' : 'A';
+      const defaultSlot = this.intakeAudioTarget();
+      const slot: 'A' | 'B' = !assignedSlots.has(defaultSlot)
+        ? defaultSlot
+        : !assignedSlots.has('A')
+          ? 'A'
+          : !assignedSlots.has('B')
+            ? 'B'
+            : 'A';
       this.applyRegisteredLocalAudio(slot, item.file.name, item.bytes, item.reg, messages);
       assignedSlots.add(slot);
       stateChanged = true;
@@ -1019,16 +1113,20 @@ export class App {
         this.audioASource.set('demo');
         this.audioAName.set(scn.audioAName);
         this.audioABytes.set(bytes);
+        this.audioAIsLocalUpload.set(false);
+        this.audioAJumbfScan.set(null);
         this.c2paAVerified.set(scn.c2paAVerified);
         this.c2paAManifestDetail.set(scn.c2paAVerified.manifestDetail ?? null);
-        this.audioARegistration = this.registerAudioBuffer('A', bytes);
+        this.audioARegistration = this.registerAudioBuffer('A', bytes, 'demo');
       } else {
         this.audioBSource.set('demo');
         this.audioBName.set(scn.audioBName);
         this.audioBBytes.set(bytes);
+        this.audioBIsLocalUpload.set(false);
+        this.audioBJumbfScan.set(null);
         this.c2paBVerified.set(scn.c2paBVerified);
         this.c2paBManifestDetail.set(scn.c2paBVerified.manifestDetail ?? null);
-        this.audioBRegistration = this.registerAudioBuffer('B', bytes);
+        this.audioBRegistration = this.registerAudioBuffer('B', bytes, 'demo');
       }
       void this.executeVerification();
       this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
@@ -1415,6 +1513,28 @@ export class App {
     );
   }
 
+  private resolveLocalC2paState(
+    target: 'A' | 'B',
+    reg: RegisteredAudioResult
+  ): {status: C2PAVerifiedStatus; detail: C2PAManifestDetail | null} {
+    if (reg.hasC2paManifest) {
+      return {
+        status: {
+          integrity: reg.c2paStatus.integrity,
+          signature: reg.c2paStatus.signature,
+          hard_binding: reg.c2paStatus.hard_binding,
+          trust: reg.c2paStatus.trust ?? 'missing',
+        },
+        detail: reg.c2paManifestDetail,
+      };
+    }
+
+    return {
+      status: this.buildStructuralC2paStatus(target, reg.jumbfScan, reg.sha256),
+      detail: null,
+    };
+  }
+
   private applyRegisteredLocalAudio(
     target: 'A' | 'B',
     fileName: string,
@@ -1427,12 +1547,7 @@ export class App {
       this.verifier.releaseAudio(prevId);
     }
 
-    const normalizedStatus = {
-      integrity: reg.c2paStatus.integrity,
-      signature: reg.c2paStatus.signature,
-      hard_binding: reg.c2paStatus.hard_binding,
-      trust: reg.c2paStatus.trust ?? 'missing',
-    };
+    const {status, detail} = this.resolveLocalC2paState(target, reg);
 
     if (target === 'A') {
       this.audioASeq++;
@@ -1443,8 +1558,10 @@ export class App {
       this.audioAName.set(fileName);
       this.audioAComputedSha.set(reg.sha256);
       this.audioASource.set('local');
-      this.c2paAVerified.set(normalizedStatus);
-      this.c2paAManifestDetail.set(reg.c2paManifestDetail);
+      this.audioAIsLocalUpload.set(true);
+      this.audioAJumbfScan.set(reg.jumbfScan);
+      this.c2paAVerified.set(status);
+      this.c2paAManifestDetail.set(detail);
     } else {
       this.audioBSeq++;
       this.audioBRegistration = null;
@@ -1454,8 +1571,10 @@ export class App {
       this.audioBName.set(fileName);
       this.audioBComputedSha.set(reg.sha256);
       this.audioBSource.set('local');
-      this.c2paBVerified.set(normalizedStatus);
-      this.c2paBManifestDetail.set(reg.c2paManifestDetail);
+      this.audioBIsLocalUpload.set(true);
+      this.audioBJumbfScan.set(reg.jumbfScan);
+      this.c2paBVerified.set(status);
+      this.c2paBManifestDetail.set(detail);
     }
 
     if (reg.c2paError) {
@@ -1464,13 +1583,60 @@ export class App {
         `Erro no Manifesto C2PA de Alvo ${target} (${fileName})`,
         reg.c2paError
       ));
-    } else if (!reg.hasC2paManifest) {
+    } else if (!reg.hasC2paManifest && !reg.jumbfScan.detected) {
       messages.push(this.createIntakeMessage(
         'warning',
         `Manifesto C2PA ausente em Alvo ${target} (${fileName})`,
         `Nenhum superbox JUMBF C2PA 2.4 foi encontrado neste áudio. Os cheques I10v${target} e I10c refletem status ausente.`
       ));
     }
+  }
+
+  private buildStructuralC2paStatus(
+    target: 'A' | 'B',
+    scan: JumbfScanResult,
+    computedSha: string
+  ): C2PAVerifiedStatus {
+    if (!scan.detected) {
+      return {
+        integrity: 'missing_manifest',
+        signature: 'missing_manifest',
+        hard_binding: 'missing_manifest',
+        trust: 'missing_manifest',
+        source: 'browser_jumbf_scan',
+        jumbf: scan
+      };
+    }
+
+    const ledger = this.currentLedger();
+    const declaredSha = target === 'A' ? ledger.target_a.sha256 : ledger.target_b.sha256;
+    const declaredC2paSha =
+      target === 'A'
+        ? ledger.c2pa?.a?.manifestDetail?.hardBindingSha256
+        : ledger.c2pa?.b?.manifestDetail?.hardBindingSha256;
+
+    let hardBinding = 'not_checked';
+    if (scan.hardBindingDigestHex) {
+      const digest = scan.hardBindingDigestHex.toLowerCase();
+      if (
+        digest === computedSha.toLowerCase() ||
+        digest === declaredSha.toLowerCase() ||
+        (declaredC2paSha && digest === declaredC2paSha.toLowerCase())
+      ) {
+        hardBinding = 'match';
+      } else {
+        hardBinding = 'mismatch';
+      }
+    }
+
+    return {
+      integrity: 'structural_only',
+      signature: 'not_checked_browser',
+      hard_binding: hardBinding,
+      trust: 'not_checked_cli_required',
+      source: 'browser_jumbf_scan',
+      jumbf: scan
+    };
   }
 
   private registerAudioBuffer(
@@ -1499,8 +1665,13 @@ export class App {
     }
 
     if (!bytes) {
-      if (target === 'A') this.audioAComputedSha.set('—');
-      else this.audioBComputedSha.set('—');
+      if (target === 'A') {
+        this.audioAComputedSha.set('—');
+        this.audioAJumbfScan.set(null);
+      } else {
+        this.audioBComputedSha.set('—');
+        this.audioBJumbfScan.set(null);
+      }
       return null;
     }
 
@@ -1516,25 +1687,22 @@ export class App {
         this.audioAId = result.audioId;
         this.audioARegisteredBytes = bytes;
         this.audioAComputedSha.set(result.sha256);
+        this.audioAJumbfScan.set(result.jumbfScan);
       } else {
         this.audioBId = result.audioId;
         this.audioBRegisteredBytes = bytes;
         this.audioBComputedSha.set(result.sha256);
+        this.audioBJumbfScan.set(result.jumbfScan);
       }
 
       if (source === 'local') {
-        const normalizedStatus = {
-          integrity: result.c2paStatus.integrity,
-          signature: result.c2paStatus.signature,
-          hard_binding: result.c2paStatus.hard_binding,
-          trust: result.c2paStatus.trust ?? 'missing',
-        };
+        const {status, detail} = this.resolveLocalC2paState(target, result);
         if (target === 'A') {
-          this.c2paAVerified.set(normalizedStatus);
-          this.c2paAManifestDetail.set(result.c2paManifestDetail);
+          this.c2paAVerified.set(status);
+          this.c2paAManifestDetail.set(detail);
         } else {
-          this.c2paBVerified.set(normalizedStatus);
-          this.c2paBManifestDetail.set(result.c2paManifestDetail);
+          this.c2paBVerified.set(status);
+          this.c2paBManifestDetail.set(detail);
         }
         const labelName = fileName || (target === 'A' ? this.audioAName() : this.audioBName());
         if (result.c2paError) {
@@ -1546,7 +1714,7 @@ export class App {
               result.c2paError!
             ),
           ]);
-        } else if (!result.hasC2paManifest) {
+        } else if (!result.hasC2paManifest && !result.jumbfScan.detected) {
           this.intakeMessages.update(list => [
             ...list,
             this.createIntakeMessage(

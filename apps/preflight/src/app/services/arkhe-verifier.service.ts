@@ -3,6 +3,7 @@ import {
   ArkheLedger,
   C2PAManifestDetail,
   GoldenVectorResult,
+  JumbfScanResult,
   MMRPathStep,
   MMRPeak,
   PreflightCheck,
@@ -12,6 +13,7 @@ import {
 } from '../models/arkhe.types';
 import {parseC2paManifestWithWasm} from './c2pa-wasm-parser';
 import {sha256} from './crypto-utils';
+import {scanJumbfC2pa} from './jumbf-c2pa-scanner';
 import {
   ACCEPTED_TRUST_BASIS,
   ACCEPTED_TRUST_STATUSES,
@@ -85,6 +87,7 @@ export interface RegisteredAudioResult {
   c2paManifestDetail: C2PAManifestDetail | null;
   hasC2paManifest: boolean;
   c2paError?: string;
+  jumbfScan: JumbfScanResult;
 }
 
 export interface RunPreflightVerificationParams {
@@ -229,7 +232,10 @@ export class ArkheVerifierService {
 
     if (!worker) {
       const digest = await sha256(bytes);
-      const c2paParsed = await parseC2paManifestWithWasm(bytes, digest);
+      const [c2paParsed, jumbfScan] = await Promise.all([
+        parseC2paManifestWithWasm(bytes, digest),
+        Promise.resolve(scanJumbfC2pa(bytes))
+      ]);
       this.audioDigestCache.set(audioId, digest);
       return {
         audioId,
@@ -237,7 +243,8 @@ export class ArkheVerifierService {
         c2paStatus: c2paParsed.status,
         c2paManifestDetail: c2paParsed.manifestDetail,
         hasC2paManifest: c2paParsed.hasManifest,
-        c2paError: c2paParsed.parseError
+        c2paError: c2paParsed.parseError,
+        jumbfScan
       };
     }
 
@@ -419,7 +426,8 @@ export class ArkheVerifierService {
             c2paStatus: message.c2paStatus,
             c2paManifestDetail: message.c2paManifestDetail,
             hasC2paManifest: message.hasC2paManifest,
-            c2paError: message.c2paError
+            c2paError: message.c2paError,
+            jumbfScan: message.jumbfScan
           });
         }
         return;
