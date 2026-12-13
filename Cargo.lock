@@ -642,6 +642,7 @@ name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "arkhe-world-model",
  "ed25519-dalek 2.2.0",
  "serde",
  "serde_json",
