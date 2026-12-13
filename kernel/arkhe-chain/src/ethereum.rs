@@ -1,3 +1,7 @@
+use arkhe_verify_core::anchor_attestation::{AnchorTrustPolicy, AnchorWitnessSignature};
+use arkhe_verify_core::release_keyset::{
+    admit_with_domain, message_with_domain, DelegateSignature,
+};
 use sha2::{Digest, Sha256};
 
 use crate::error::ChainError;
@@ -5,10 +9,14 @@ use crate::tx::BlockHeader;
 
 /// Domain of a citation from a sealed Arkhe block to an Ethereum execution block.
 pub const ETH_LINK_DOMAIN: &[u8] = b"AKG:ETH:LINK:v1\0";
+/// Domain for witness signatures over a finalized Ethereum execution header checkpoint.
+pub const ETH_FINALIZED_HEADER_DOMAIN: &[u8] = b"AKG:ETH:HEADER:v1\0";
 /// Domain for canonical finalized execution header leaf hashing.
 const ETH_EXEC_LEAF_DOMAIN: &[u8] = b"AKG:ETH:EXEC:v1\0";
 /// Domain for persisted Ethereum settlement proof digests.
 const ETH_PROOF_DIGEST_DOMAIN: &[u8] = b"AKG:ETH:PROOF:v1\0";
+/// Maximum number of witness signatures accepted on a finalized execution header.
+const MAX_HEADER_WITNESS_SIGNATURES: usize = 64;
 
 /// Maximum SSZ finality Merkle branch depth accepted during light-client verification.
 pub const MAX_FINALITY_BRANCH_DEPTH: usize = 64;
@@ -131,7 +139,7 @@ pub fn ethereum_link_with_proof(
     }
 }
 
-/// Finalized beacon light-client header attesting an Ethereum execution payload header.
+/// Witness-signed finalized execution header checkpoint attesting an Ethereum `state_root`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalizedExecutionHeader {
     pub slot: u64,
@@ -139,10 +147,8 @@ pub struct FinalizedExecutionHeader {
     pub execution_number: u64,
     pub execution_hash: [u8; 32],
     pub state_root: [u8; 32],
-    /// Number of sync committee participants that signed the finalized header.
-    pub attested_participants: u32,
-    /// Total sync committee size (e.g. 512 on Ethereum mainnet).
-    pub committee_size: u32,
+    /// k-of-n Ed25519 witness signatures over `signing_digest()` verified via `AnchorTrustPolicy`.
+    pub witness_signatures: Vec<AnchorWitnessSignature>,
     /// SHA-256 SSZ Merkle branch from the execution payload leaf to `beacon_block_root`.
     pub finality_branch: Vec<[u8; 32]>,
     pub finality_leaf_index: u64,
@@ -163,7 +169,28 @@ impl FinalizedExecutionHeader {
         hasher.finalize().into()
     }
 
-    pub fn verify(&self, execution: EthereumExecutionId) -> Result<(), ChainError> {
+    /// Canonical BLAKE3 digest of the finalized header checkpoint signed by witnesses.
+    pub fn signing_digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(ETH_FINALIZED_HEADER_DOMAIN);
+        hasher.update(&self.slot.to_be_bytes());
+        hasher.update(&self.beacon_block_root);
+        hasher.update(&self.execution_number.to_be_bytes());
+        hasher.update(&self.execution_hash);
+        hasher.update(&self.state_root);
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Exact message bytes signed by each Ed25519 witness for this finalized header checkpoint.
+    pub fn witness_signing_message(&self) -> Vec<u8> {
+        message_with_domain(ETH_FINALIZED_HEADER_DOMAIN, &self.signing_digest())
+    }
+
+    pub fn verify(
+        &self,
+        execution: EthereumExecutionId,
+        trust: &AnchorTrustPolicy,
+    ) -> Result<(), ChainError> {
         if self.slot == 0
             || self.beacon_block_root == [0u8; 32]
             || self.execution_hash == [0u8; 32]
@@ -173,12 +200,6 @@ impl FinalizedExecutionHeader {
         }
         if self.execution_number != execution.number || self.execution_hash != execution.hash {
             return Err(ChainError::EthereumConflict);
-        }
-        if self.committee_size == 0
-            || self.attested_participants > self.committee_size
-            || (self.attested_participants as u64) * 3 < (self.committee_size as u64) * 2
-        {
-            return Err(ChainError::EthereumProof("sync_committee_quorum_absent"));
         }
         if self.finality_branch.len() > MAX_FINALITY_BRANCH_DEPTH {
             return Err(ChainError::EthereumProof("finality_branch_too_deep"));
@@ -204,6 +225,48 @@ impl FinalizedExecutionHeader {
         if idx != 0 || current != self.beacon_block_root {
             return Err(ChainError::EthereumProof("finality_branch_mismatch"));
         }
+        if self.witness_signatures.len() > MAX_HEADER_WITNESS_SIGNATURES {
+            return Err(ChainError::EthereumProof("witness_quorum_rejected"));
+        }
+        let mut delegates = Vec::with_capacity(self.witness_signatures.len());
+        for witness in &self.witness_signatures {
+            let pk_hex = witness
+                .public_key_hex
+                .strip_prefix("0x")
+                .unwrap_or(&witness.public_key_hex);
+            let pk_bytes = hex::decode(pk_hex)
+                .map_err(|_| ChainError::EthereumProof("witness_signature_malformed"))?;
+            let public_key: [u8; 32] = pk_bytes
+                .try_into()
+                .map_err(|_| ChainError::EthereumProof("witness_signature_malformed"))?;
+            let sig_hex = witness
+                .signature_hex
+                .strip_prefix("0x")
+                .unwrap_or(&witness.signature_hex);
+            let sig_bytes = hex::decode(sig_hex)
+                .map_err(|_| ChainError::EthereumProof("witness_signature_malformed"))?;
+            let signature: [u8; 64] = sig_bytes
+                .try_into()
+                .map_err(|_| ChainError::EthereumProof("witness_signature_malformed"))?;
+            delegates.push(DelegateSignature {
+                public_key,
+                signature,
+            });
+        }
+        let signing_digest = self.signing_digest();
+        admit_with_domain(
+            ETH_FINALIZED_HEADER_DOMAIN,
+            &signing_digest,
+            &trust.witness_public_keys,
+            trust.witness_threshold,
+            &delegates,
+        )
+        .map_err(|reason| match reason {
+            "threshold" => ChainError::EthereumProof("witness_quorum_absent"),
+            "keyset" => ChainError::EthereumProof("invalid_witness_policy"),
+            "signature" => ChainError::EthereumProof("witness_signature_invalid"),
+            _ => ChainError::EthereumProof("witness_quorum_rejected"),
+        })?;
         Ok(())
     }
 }
@@ -281,8 +344,9 @@ impl EthereumSettlementProof {
         &self,
         execution: EthereumExecutionId,
         expected_arkhe_root: &[u8; 32],
+        trust: &AnchorTrustPolicy,
     ) -> Result<[u8; 32], ChainError> {
-        self.finalized_header.verify(execution)?;
+        self.finalized_header.verify(execution, trust)?;
         self.storage_proof
             .verify(&self.finalized_header.state_root, expected_arkhe_root)?;
         Ok(self.digest())
@@ -453,14 +517,19 @@ impl HttpExecutionRpc {
     fn rpc(&self, method: &str, params: &str) -> Result<serde_json::Value, ChainError> {
         let body =
             format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":{params}}}");
-        let raw = post_json_authenticated(&self.endpoint, &body, self.bearer_token.as_deref())
-            .map_err(|err| {
-                if err == ChainError::RpcAuth && self.anchor_contract.is_none() {
-                    ChainError::GatewayAuth
-                } else {
-                    err
-                }
-            })?;
+        let raw = post_json_with_config(
+            &self.endpoint,
+            &body,
+            self.auth.as_ref(),
+            self.custom_root_ca_pem.as_deref(),
+        )
+        .map_err(|err| {
+            if err == ChainError::RpcAuth {
+                ChainError::GatewayAuth
+            } else {
+                err
+            }
+        })?;
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| ChainError::RpcUnavailable)?;
         if value.get("error").is_some_and(|e| !e.is_null()) {
@@ -521,14 +590,33 @@ impl ExecutionRpc for HttpExecutionRpc {
         } else {
             fin_state_root
         };
-        let attested_participants =
-            h.get("attestedParticipants")
-                .and_then(|v| v.as_u64())
-                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))? as u32;
-        let committee_size =
-            h.get("committeeSize")
-                .and_then(|v| v.as_u64())
-                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))? as u32;
+        let sig_arr = h
+            .get("witnessSignatures")
+            .or_else(|| h.get("witness_signatures"))
+            .and_then(|v| v.as_array())
+            .ok_or(ChainError::EthereumProof("missing_witness_signatures"))?;
+        if sig_arr.len() > MAX_HEADER_WITNESS_SIGNATURES {
+            return Err(ChainError::EthereumProof("witness_quorum_rejected"));
+        }
+        let mut witness_signatures = Vec::with_capacity(sig_arr.len());
+        for item in sig_arr {
+            let public_key_hex = item
+                .get("publicKeyHex")
+                .or_else(|| item.get("public_key_hex"))
+                .and_then(|v| v.as_str())
+                .ok_or(ChainError::EthereumProof("witness_signature_malformed"))?
+                .to_string();
+            let signature_hex = item
+                .get("signatureHex")
+                .or_else(|| item.get("signature_hex"))
+                .and_then(|v| v.as_str())
+                .ok_or(ChainError::EthereumProof("witness_signature_malformed"))?
+                .to_string();
+            witness_signatures.push(AnchorWitnessSignature {
+                public_key_hex,
+                signature_hex,
+            });
+        }
         let finality_leaf_index = h
             .get("finalityLeafIndex")
             .and_then(|v| v.as_u64())
@@ -556,8 +644,7 @@ impl ExecutionRpc for HttpExecutionRpc {
                 execution_number,
                 execution_hash,
                 state_root,
-                attested_participants,
-                committee_size,
+                witness_signatures,
                 finality_branch,
                 finality_leaf_index,
             },
@@ -1185,7 +1272,24 @@ mod tests {
     }
 
     #[test]
-    fn settlement_proof_verifies_finalized_header_and_mpt_storage_proof() {
+    fn settlement_proof_verifies_witness_signed_header_and_mpt_storage_proof() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let w1 = SigningKey::from_bytes(&[11u8; 32]);
+        let w2 = SigningKey::from_bytes(&[22u8; 32]);
+        let w3 = SigningKey::from_bytes(&[33u8; 32]);
+        let rogue = SigningKey::from_bytes(&[99u8; 32]);
+        let trust = AnchorTrustPolicy {
+            witness_public_keys: vec![
+                w1.verifying_key().to_bytes(),
+                w2.verifying_key().to_bytes(),
+                w3.verifying_key().to_bytes(),
+            ],
+            witness_threshold: 2,
+            pinned_tsa_root_certs_der_hex: Vec::new(),
+            allow_rekor: false,
+        };
+
         let arkhe_root = [0x42; 32];
         let contract = [0x11; 20];
         let storage_key = [0x22; 32];
@@ -1218,18 +1322,30 @@ mod tests {
         hasher.update(sibling);
         let beacon_block_root: [u8; 32] = hasher.finalize().into();
 
-        let proof = EthereumSettlementProof {
-            finalized_header: FinalizedExecutionHeader {
-                slot: 9_000_000,
-                beacon_block_root,
-                execution_number: execution.number,
-                execution_hash: execution.hash,
-                state_root,
-                attested_participants: 400,
-                committee_size: 512,
-                finality_branch: vec![sibling],
-                finality_leaf_index: 0,
+        let mut finalized_header = FinalizedExecutionHeader {
+            slot: 9_000_000,
+            beacon_block_root,
+            execution_number: execution.number,
+            execution_hash: execution.hash,
+            state_root,
+            witness_signatures: Vec::new(),
+            finality_branch: vec![sibling],
+            finality_leaf_index: 0,
+        };
+        let msg = finalized_header.witness_signing_message();
+        finalized_header.witness_signatures = vec![
+            AnchorWitnessSignature {
+                public_key_hex: hex::encode(w1.verifying_key().to_bytes()),
+                signature_hex: hex::encode(w1.sign(&msg).to_bytes()),
             },
+            AnchorWitnessSignature {
+                public_key_hex: hex::encode(w2.verifying_key().to_bytes()),
+                signature_hex: hex::encode(w2.sign(&msg).to_bytes()),
+            },
+        ];
+
+        let proof = EthereumSettlementProof {
+            finalized_header,
             storage_proof: EthStorageProof {
                 address: contract,
                 storage_key,
@@ -1240,20 +1356,49 @@ mod tests {
             },
         };
 
-        let digest = proof.verify(execution, &arkhe_root).unwrap();
+        let digest = proof.verify(execution, &arkhe_root, &trust).unwrap();
         assert_eq!(digest, proof.digest());
 
-        // Reject insufficient sync committee quorum.
-        let mut low_quorum = proof.clone();
-        low_quorum.finalized_header.attested_participants = 300;
+        // Reject unsigned header even when MPT storage proof is internally consistent.
+        let mut unsigned = proof.clone();
+        unsigned.finalized_header.witness_signatures.clear();
         assert_eq!(
-            low_quorum.verify(execution, &arkhe_root).unwrap_err(),
-            ChainError::EthereumProof("sync_committee_quorum_absent")
+            unsigned.verify(execution, &arkhe_root, &trust).unwrap_err(),
+            ChainError::EthereumProof("witness_quorum_absent")
+        );
+
+        // Reject below-threshold witness quorum (1-of-3).
+        let mut low_quorum = proof.clone();
+        low_quorum.finalized_header.witness_signatures.pop();
+        assert_eq!(
+            low_quorum
+                .verify(execution, &arkhe_root, &trust)
+                .unwrap_err(),
+            ChainError::EthereumProof("witness_quorum_absent")
+        );
+
+        // Reject self-signed header from an unpinned rogue witness key.
+        let mut rogue_signed = proof.clone();
+        rogue_signed.finalized_header.witness_signatures = vec![
+            AnchorWitnessSignature {
+                public_key_hex: hex::encode(w1.verifying_key().to_bytes()),
+                signature_hex: hex::encode(w1.sign(&msg).to_bytes()),
+            },
+            AnchorWitnessSignature {
+                public_key_hex: hex::encode(rogue.verifying_key().to_bytes()),
+                signature_hex: hex::encode(rogue.sign(&msg).to_bytes()),
+            },
+        ];
+        assert_eq!(
+            rogue_signed
+                .verify(execution, &arkhe_root, &trust)
+                .unwrap_err(),
+            ChainError::EthereumProof("witness_signature_invalid")
         );
 
         // Reject mismatched Arkhe state root.
         assert_eq!(
-            proof.verify(execution, &[0x99; 32]).unwrap_err(),
+            proof.verify(execution, &[0x99; 32], &trust).unwrap_err(),
             ChainError::EthereumProof("storage_value_mismatch")
         );
     }

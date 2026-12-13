@@ -1,12 +1,31 @@
 mod common;
 
 use arkhe_chain::{
-    ethereum_link_commitment, ethereum_link_preimage, AbsentExecutionRpc, ArkheNode, ChainError,
-    EthereumExecutionId, ExecutionRpc, HttpExecutionRpc, ETH_LINK_DOMAIN, GENESIS_ACCOUNT,
+    ethereum_link_commitment, ethereum_link_preimage, AbsentExecutionRpc, AnchorTrustPolicy,
+    AnchorWitnessSignature, ArkheNode, ChainError, EthStorageProof, EthereumExecutionId,
+    EthereumSettlementProof, ExecutionRpc, HttpExecutionRpc, ETH_LINK_DOMAIN, GENESIS_ACCOUNT,
     GENESIS_SUPPLY,
 };
+use ed25519_dalek::{Signer, SigningKey};
 
 const TS: u64 = 1_700_000_000;
+
+fn test_trust_policy() -> (AnchorTrustPolicy, [SigningKey; 3]) {
+    let w1 = SigningKey::from_bytes(&[11u8; 32]);
+    let w2 = SigningKey::from_bytes(&[22u8; 32]);
+    let w3 = SigningKey::from_bytes(&[33u8; 32]);
+    let policy = AnchorTrustPolicy {
+        witness_public_keys: vec![
+            w1.verifying_key().to_bytes(),
+            w2.verifying_key().to_bytes(),
+            w3.verifying_key().to_bytes(),
+        ],
+        witness_threshold: 2,
+        pinned_tsa_root_certs_der_hex: Vec::new(),
+        allow_rekor: false,
+    };
+    (policy, [w1, w2, w3])
+}
 
 fn execution() -> EthereumExecutionId {
     EthereumExecutionId {
@@ -236,24 +255,25 @@ fn a_matching_execution_client_confirms_without_settling_or_writing() {
     assert!(!stored.confirmed);
     let before = std::fs::read(&path).unwrap();
 
+    let (trust, _) = test_trust_policy();
     assert_eq!(
-        node.confirm_ethereum_execution(1, &AbsentExecutionRpc)
+        node.confirm_ethereum_execution(1, &AbsentExecutionRpc, &trust)
             .unwrap_err(),
         ChainError::RpcAbsent
     );
     assert_eq!(
-        node.confirm_ethereum_execution(1, &FixedHash([0xcd; 32]))
+        node.confirm_ethereum_execution(1, &FixedHash([0xcd; 32]), &trust)
             .unwrap_err(),
         ChainError::EthereumConflict
     );
     assert_eq!(
-        node.confirm_ethereum_execution(1, &FixedHash([0u8; 32]))
+        node.confirm_ethereum_execution(1, &FixedHash([0u8; 32]), &trust)
             .unwrap_err(),
         ChainError::EthereumHeader
     );
 
     let confirmed = node
-        .confirm_ethereum_execution(1, &FixedHash(execution().hash))
+        .confirm_ethereum_execution(1, &FixedHash(execution().hash), &trust)
         .unwrap();
     assert!(confirmed.confirmed);
     assert!(!confirmed.settled);
@@ -293,7 +313,8 @@ fn an_http_execution_client_confirms_without_settling() {
         .cite_ethereum_execution(1, EthereumExecutionId { number: 21, hash })
         .unwrap();
     assert!(!stored.confirmed);
-    let confirmed = node.confirm_ethereum_execution(1, &rpc).unwrap();
+    let (trust, _) = test_trust_policy();
+    let confirmed = node.confirm_ethereum_execution(1, &rpc, &trust).unwrap();
     assert!(confirmed.confirmed);
     assert!(!confirmed.settled);
     assert_eq!(confirmed.execution_number, 21);
@@ -485,12 +506,39 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
     let (state_root, account_proof) =
         build_single_leaf_mpt_proof(&keccak256(&contract), &account_rlp);
 
+    let (trust, [w1, w2, _]) = test_trust_policy();
     let exec_leaf = FinalizedExecutionHeader::execution_leaf(exec_number, &exec_hash, &state_root);
     let sibling = [0x77; 32];
     let mut hasher = Sha256::new();
     hasher.update(exec_leaf);
     hasher.update(sibling);
     let beacon_root: [u8; 32] = hasher.finalize().into();
+
+    let mut finalized_header = FinalizedExecutionHeader {
+        slot: 9_000_001,
+        beacon_block_root: beacon_root,
+        execution_number: exec_number,
+        execution_hash: exec_hash,
+        state_root,
+        witness_signatures: Vec::new(),
+        finality_branch: vec![sibling],
+        finality_leaf_index: 0,
+    };
+    let signing_msg = finalized_header.witness_signing_message();
+    let w1_pk = hex::encode(w1.verifying_key().to_bytes());
+    let w1_sig = hex::encode(w1.sign(&signing_msg).to_bytes());
+    let w2_pk = hex::encode(w2.verifying_key().to_bytes());
+    let w2_sig = hex::encode(w2.sign(&signing_msg).to_bytes());
+    finalized_header.witness_signatures = vec![
+        AnchorWitnessSignature {
+            public_key_hex: w1_pk.clone(),
+            signature_hex: w1_sig.clone(),
+        },
+        AnchorWitnessSignature {
+            public_key_hex: w2_pk.clone(),
+            signature_hex: w2_sig.clone(),
+        },
+    ];
 
     let exec_hash_hex = hex::encode(exec_hash);
     let state_root_hex = hex::encode(state_root);
@@ -526,7 +574,7 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
                 format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"hash":"0x{exec_hash_hex}"}}}}"#)
             } else if req.contains("arkhe_getFinalizedHeader") {
                 format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"slot":9000001,"beaconBlockRoot":"0x{beacon_root_hex}","executionNumber":{exec_number},"executionHash":"0x{exec_hash_hex}","stateRoot":"0x{state_root_hex}","attestedParticipants":450,"committeeSize":512,"finalityLeafIndex":0,"finalityBranch":["0x{sibling_hex}"]}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"slot":9000001,"beaconBlockRoot":"0x{beacon_root_hex}","executionNumber":{exec_number},"executionHash":"0x{exec_hash_hex}","stateRoot":"0x{state_root_hex}","witnessSignatures":[{{"publicKeyHex":"{w1_pk}","signatureHex":"{w1_sig}"}},{{"publicKeyHex":"{w2_pk}","signatureHex":"{w2_sig}"}}],"finalityLeafIndex":0,"finalityBranch":["0x{sibling_hex}"]}}}}"#
                 )
             } else if req.contains("eth_getProof") {
                 format!(
@@ -542,6 +590,46 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
             let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
         }
     });
+
+    // Self-signed / forged header submitted directly via cite_ethereum_execution_with_proof
+    // must fail closed and leave state unchanged.
+    let rogue = SigningKey::from_bytes(&[99u8; 32]);
+    let mut forged_header = finalized_header.clone();
+    forged_header.witness_signatures = vec![
+        AnchorWitnessSignature {
+            public_key_hex: hex::encode(rogue.verifying_key().to_bytes()),
+            signature_hex: hex::encode(rogue.sign(&signing_msg).to_bytes()),
+        },
+        AnchorWitnessSignature {
+            public_key_hex: hex::encode(w1.verifying_key().to_bytes()),
+            signature_hex: hex::encode(w1.sign(&signing_msg).to_bytes()),
+        },
+    ];
+    let forged_proof = EthereumSettlementProof {
+        finalized_header: forged_header,
+        storage_proof: EthStorageProof {
+            address: contract,
+            storage_key,
+            storage_value: arkhe_root,
+            account_proof,
+            storage_hash,
+            storage_proof,
+        },
+    };
+    assert_eq!(
+        node.cite_ethereum_execution_with_proof(
+            1,
+            EthereumExecutionId {
+                number: exec_number,
+                hash: exec_hash,
+            },
+            &forged_proof,
+            &trust,
+        )
+        .unwrap_err(),
+        ChainError::EthereumProof("witness_signature_invalid")
+    );
+    assert_eq!(node.ethereum_citation(1).unwrap(), None);
 
     let cited = node
         .cite_ethereum_execution(
@@ -559,15 +647,18 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
     let unauth_rpc = HttpExecutionRpc::new(format!("http://127.0.0.1:{port}"))
         .with_anchor_storage(contract, storage_key);
     assert_eq!(
-        node.confirm_ethereum_execution(1, &unauth_rpc).unwrap_err(),
+        node.confirm_ethereum_execution(1, &unauth_rpc, &trust)
+            .unwrap_err(),
         ChainError::GatewayAuth
     );
 
-    // Authenticated RPC verifies finalized header + MPT proof and persists settled: true.
-    let authed_rpc =
-        HttpExecutionRpc::with_bearer_token(format!("http://127.0.0.1:{port}"), "eth-secret-token")
-            .with_anchor_storage(contract, storage_key);
-    let settled = node.confirm_ethereum_execution(1, &authed_rpc).unwrap();
+    // Authenticated RPC verifies witness-signed finalized header + MPT proof and persists settled: true.
+    let authed_rpc = HttpExecutionRpc::new(format!("http://127.0.0.1:{port}"))
+        .with_bearer_token("eth-secret-token")
+        .with_anchor_storage(contract, storage_key);
+    let settled = node
+        .confirm_ethereum_execution(1, &authed_rpc, &trust)
+        .unwrap();
     assert!(settled.confirmed);
     assert!(settled.settled);
     assert!(settled.proof_digest.is_some());
