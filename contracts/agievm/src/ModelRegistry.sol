@@ -2,91 +2,95 @@
 pragma solidity 0.8.28;
 
 /// @title ModelRegistry
-/// @notice Registro imutável, não atualizável (sem proxy) e estritamente append-only de `modelId` para endereço `IChatModel`.
-/// @dev Após a vinculação única do contrato Arbitrum Stylus (`setStylusGate`), novas versões só podem ser registradas
-///      via `registerVersion(bytes32,address)` pelo endereço `stylusGate`. Todas as entradas históricas são preservadas
-///      para garantir que `replay(bytes,bytes32)` de versões anteriores continue determinístico.
+/// @notice Registro append-only e imutável (sem proxy) de modelId para endereço de contrato IChatModel.
+/// @dev Preserva todos os mapeamentos históricos modelId -> address para que replay(bytes,bytes32)
+///      permaneça verificável após rotações de activeModelId. Após vincular o MetacognitiveGateAdapter
+///      via setGateAdapter(), somente o adaptador autorizado pode registrar novas versões.
 contract ModelRegistry {
     error Unauthorized();
     error InvalidModelId();
     error ZeroModelAddress();
-    error ZeroGateAddress();
-    error StylusGateAlreadySet();
-    error ModelAlreadyRegistered();
+    error ZeroGateAdapter();
+    error GateAdapterAlreadySet();
+    error ModelAlreadyRegistered(bytes32 modelId);
 
     event StylusGateBound(address indexed stylusGate);
     event ModelRegistered(bytes32 indexed modelId, address indexed model);
-    event ModelVersionRegistered(
-        bytes32 indexed modelId, address indexed model, uint256 indexed versionIndex, bytes32 previousActiveModelId
+    event ActiveModelUpdated(
+        bytes32 indexed previousModelId,
+        bytes32 indexed newModelId,
+        address indexed model
     );
+    event GateAdapterBound(address indexed gateAdapter);
 
     address public immutable deployer;
-    address public stylusGate;
+    address public gateAdapter;
     bytes32 public activeModelId;
 
     mapping(bytes32 => address) private _models;
-    bytes32[] private _versionHistory;
+    bytes32[] private _modelHistory;
 
     constructor() {
         deployer = msg.sender;
     }
 
-    /// @notice Vincula de forma definitiva e única o contrato Stylus autorizado a registrar novas versões.
-    function setStylusGate(address gate) external {
-        if (msg.sender != deployer) revert Unauthorized();
-        if (gate == address(0)) revert ZeroGateAddress();
-        if (stylusGate != address(0)) revert StylusGateAlreadySet();
-
-        stylusGate = gate;
-        emit StylusGateBound(gate);
-    }
-
-    /// @notice Resolve o endereço imutável do contrato `IChatModel` associado a `modelId`.
+    /// @notice Resolve o endereço imutável do contrato IChatModel associado a modelId (inclusive históricos).
     function resolve(bytes32 modelId) external view returns (address model) {
         return _models[modelId];
     }
 
-    /// @notice Resolve o endereço do modelo atualmente ativo.
-    function resolveActive() external view returns (address model) {
-        return _models[activeModelId];
+    /// @notice Retorna o modelId ativo e seu contrato IChatModel correspondente.
+    function resolveActive() external view returns (bytes32 modelId, address model) {
+        modelId = activeModelId;
+        model = _models[modelId];
     }
 
-    /// @notice Retorna o total de versões registradas de forma append-only.
-    function versionCount() external view returns (uint256) {
-        return _versionHistory.length;
+    /// @notice Retorna a quantidade total de versões históricas registradas no modo append-only.
+    function modelCount() external view returns (uint256) {
+        return _modelHistory.length;
     }
 
-    /// @notice Retorna o `modelId` registrado no índice histórico informado.
-    function versionAt(uint256 index) external view returns (bytes32) {
-        return _versionHistory[index];
+    /// @notice Retorna o modelId histórico registrado na posição informada.
+    function modelIdAt(uint256 index) external view returns (bytes32) {
+        return _modelHistory[index];
     }
 
-    /// @notice Registra uma nova versão de modelo de forma append-only; restrito exclusivamente ao contrato Stylus.
-    function registerVersion(bytes32 modelId, address model) external {
-        if (stylusGate == address(0) || msg.sender != stylusGate) revert Unauthorized();
-        _appendModel(modelId, model);
+    /// @notice Vincula permanentemente o MetacognitiveGateAdapter autorizado (operação única).
+    /// @dev Após a vinculação, setModel() é desabilitado e somente registerModel() pelo adaptador é aceito.
+    function setGateAdapter(address adapter) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (adapter == address(0)) revert ZeroGateAdapter();
+        if (gateAdapter != address(0)) revert GateAdapterAlreadySet();
+
+        gateAdapter = adapter;
+        emit GateAdapterBound(adapter);
     }
 
-    /// @notice Registro inicial de bootstrap pelo deployer antes da vinculação definitiva do `stylusGate`.
-    /// @dev Mantém compatibilidade com o Stage 0; após `setStylusGate`, chamadas diretas do deployer são bloqueadas.
+    /// @notice Registra um modelo inicial no bootstrap (Stage 0), antes da vinculação do gateAdapter.
+    /// @dev Nunca sobrescreve um modelId já existente; rejeita chamadas após setGateAdapter().
     function setModel(bytes32 modelId, address model) external {
-        if (msg.sender != deployer || stylusGate != address(0)) revert Unauthorized();
-        _appendModel(modelId, model);
+        if (msg.sender != deployer || gateAdapter != address(0)) revert Unauthorized();
+        _registerAppendOnly(modelId, model);
     }
 
-    function _appendModel(bytes32 modelId, address model) private {
+    /// @notice Registra uma nova versão de modelo de forma append-only e avança activeModelId.
+    /// @dev Restrito exclusivamente ao MetacognitiveGateAdapter vinculado.
+    function registerModel(bytes32 modelId, address model) external {
+        if (gateAdapter == address(0) || msg.sender != gateAdapter) revert Unauthorized();
+        _registerAppendOnly(modelId, model);
+    }
+
+    function _registerAppendOnly(bytes32 modelId, address model) private {
         if (modelId == bytes32(0)) revert InvalidModelId();
         if (model == address(0)) revert ZeroModelAddress();
-        if (_models[modelId] != address(0)) revert ModelAlreadyRegistered();
+        if (_models[modelId] != address(0)) revert ModelAlreadyRegistered(modelId);
 
-        bytes32 previousActive = activeModelId;
-        uint256 versionIndex = _versionHistory.length;
-
+        bytes32 previous = activeModelId;
         _models[modelId] = model;
-        _versionHistory.push(modelId);
+        _modelHistory.push(modelId);
         activeModelId = modelId;
 
         emit ModelRegistered(modelId, model);
-        emit ModelVersionRegistered(modelId, model, versionIndex, previousActive);
+        emit ActiveModelUpdated(previous, modelId, model);
     }
 }

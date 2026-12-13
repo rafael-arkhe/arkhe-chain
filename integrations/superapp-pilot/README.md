@@ -25,9 +25,9 @@ testes no relatório são lidas dos logs dessa execução.
 O runner usa o próprio interpretador que o invocou (`sys.executable`), sem `-I`,
 e regista em `versions-python-deps.log` as versões de `cryptography`, `cffi` e
 `blake3` e o caminho do `_cffi_backend`. Se `cryptography` estiver instalado no
-site-packages do sistema e `cffi` no site do utilizador, `python -I` falha com
+site-packages do sistema e `cffi` no site do usuário, `python -I` falha com
 `No module named '_cffi_backend'`, porque o modo isolado ignora o site do
-utilizador. Para execução isolada e reprodutível, use um ambiente virtual:
+usuário. Para execução isolada e reprodutível, use um ambiente virtual:
 
 ```powershell
 python -m venv .venv

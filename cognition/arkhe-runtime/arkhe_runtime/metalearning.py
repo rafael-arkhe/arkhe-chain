@@ -28,6 +28,8 @@ class MetaController:
 
     TARGET_ERROR: float = 0.08
     TARGET_REGRET: float = 5.0
+    # Sustained prediction error above this threshold inside the proportional
+    # error band triggers gated replay-capacity expansion after 5 steps.
     HIGH_ERROR_THRESHOLD: float = 0.25
 
     def __init__(

@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "arkhe-metacognition-py"
+version = "0.1.0"
+description = "PyO3 Rust bindings for canonical arkhe-metacognition MG-1..MG-7 gate enforcement"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0 OR MIT" }
+
+[tool.maturin]
+module-name = "arkhe_metacognition_py"
+features = ["extension-module"]

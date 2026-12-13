@@ -6,6 +6,7 @@ on:
       - 'contracts/agievm/**'
       - '.gitmodules'
       - '.github/workflows/agievm-contracts.yml'
+      - '.github/workflows/reusable-foundry-ci.yml'
   push:
     branches:
       - main

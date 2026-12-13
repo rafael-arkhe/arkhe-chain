@@ -122,6 +122,79 @@ impl TelemetryGuard {
     }
 }
 
+/// Returns an OpenTelemetry [`Meter`] from the process-wide global meter provider.
+pub fn meter(scope: &'static str) -> Meter {
+    global::meter(scope)
+}
+
+/// Normalizes an HTTP method into a bounded low-cardinality RFC verb or `"_OTHER"`.
+pub fn normalize_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        _ => "_OTHER",
+    }
+}
+
+/// Normalizes an RPC success flag into the canonical low-cardinality `rpc.status` label.
+pub fn rpc_status(ok: bool) -> &'static str {
+    if ok {
+        "ok"
+    } else {
+        "error"
+    }
+}
+
+/// Records an OpenTelemetry semantic-convention `http.server.request.duration` histogram sample
+/// (unit `"s"`) with low-cardinality attributes `http.request.method`, `http.route`, and
+/// `http.response.status_code`.
+pub fn record_http_server_duration(
+    method: &str,
+    route: &str,
+    status_code: u16,
+    duration: Duration,
+) {
+    let normalized_method = normalize_http_method(method);
+    let histogram = global::meter("arkhe-telemetry")
+        .f64_histogram("http.server.request.duration")
+        .with_unit("s")
+        .with_description("Duration of inbound HTTP server requests in seconds")
+        .build();
+    histogram.record(
+        duration.as_secs_f64(),
+        &[
+            KeyValue::new("http.request.method", normalized_method),
+            KeyValue::new("http.route", route.to_owned()),
+            KeyValue::new("http.response.status_code", status_code as i64),
+        ],
+    );
+}
+
+/// Records an OpenTelemetry semantic-convention `rpc.server.duration` histogram sample
+/// (unit `"s"`) with low-cardinality attributes `rpc.method` and `rpc.status` (`"ok"` | `"error"`).
+pub fn record_rpc_duration(method: &'static str, status: &'static str, duration: Duration) {
+    let normalized_status = if status == "ok" { "ok" } else { "error" };
+    let histogram = global::meter("arkhe-telemetry")
+        .f64_histogram("rpc.server.duration")
+        .with_unit("s")
+        .with_description("Duration of inbound RPC/IPC server requests in seconds")
+        .build();
+    histogram.record(
+        duration.as_secs_f64(),
+        &[
+            KeyValue::new("rpc.method", method),
+            KeyValue::new("rpc.status", normalized_status),
+        ],
+    );
+}
+
 struct JsonFieldVisitor {
     fields: Map<String, Value>,
 }
@@ -619,7 +692,4 @@ pub mod http {
 }
 
 #[cfg(feature = "axum")]
-pub use http::{
-    instrument, instrument_layers, instrument_layers_with_service, instrument_with_service,
-    metrics_handle, render_metrics, trace_layer,
-};
+pub use http::{http_span, instrument, instrument_layers, trace_layer};

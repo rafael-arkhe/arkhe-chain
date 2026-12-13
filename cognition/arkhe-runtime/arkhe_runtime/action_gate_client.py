@@ -1,0 +1,456 @@
+"""Cliente fino do seam `ActionGate` (AGIEVM Stage 1).
+
+Conecta a ação primitiva selecionada pelo planejador HTN ao contrato `ActionGate.sol`
+(via JSON-RPC/Anvil ou executor determinístico local), retornando um `ActionGateReceipt`
+com `chat_seed`, `model_id`, `receipt_hash`, `parent_hash`, `sequence` e `mmr_root`
+prontos para verificação externa via `replay()`.
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.request
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from arkhe_runtime.episodic_memory import (
+    RECEIPT_ANCHORED_TOPIC0,
+    ZERO_BYTES32_HEX,
+    compute_mmr_root,
+    decode_receipt_anchored_log,
+    keccak256,
+    keccak256_hex,
+)
+
+SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
+REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
+
+_EXECUTE_ACTION_SELECTOR = keccak256(
+    b"executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
+)[:4]
+_COMPUTE_MESSAGE_HASH_SELECTOR = keccak256(b"computeMessageHash(bytes32,bytes32,uint256,bytes)")[:4]
+
+
+@dataclass(frozen=True)
+class ActionGateReceipt:
+    """Recibo de execução retornado pelo seam `ActionGate`."""
+
+    approved: bool
+    reason_code: str
+    receipt_hash: str
+    parent_hash: str
+    model_id: str
+    chat_seed: str
+    reply_hash: str
+    reply: bytes
+    sequence: int
+    mmr_root: str
+    proposal_hash: str
+    nonce: int
+    prompt: bytes
+    action: str
+    tx_hash: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "approved": self.approved,
+            "reason_code": self.reason_code,
+            "receipt_hash": self.receipt_hash,
+            "parent_hash": self.parent_hash,
+            "model_id": self.model_id,
+            "chat_seed": self.chat_seed,
+            "reply_hash": self.reply_hash,
+            "reply_hex": "0x" + self.reply.hex(),
+            "sequence": self.sequence,
+            "mmr_root": self.mmr_root,
+            "proposal_hash": self.proposal_hash,
+            "nonce": self.nonce,
+            "prompt_hex": "0x" + self.prompt.hex(),
+            "action": self.action,
+            "tx_hash": self.tx_hash,
+        }
+
+
+def _pad32_bytes(data: bytes) -> bytes:
+    rem = len(data) % 32
+    if rem == 0:
+        return data
+    return data + (b"\x00" * (32 - rem))
+
+
+def _encode_uint256(value: int) -> bytes:
+    return int(value).to_bytes(32, "big")
+
+
+def _encode_bytes32(hex_value: str) -> bytes:
+    cleaned = hex_value[2:] if hex_value.startswith("0x") else hex_value
+    raw = bytes.fromhex(cleaned)
+    if len(raw) != 32:
+        raise ValueError(f"bytes32 inválido: esperado 32 bytes, obtido {len(raw)}")
+    return raw
+
+
+def _encode_dynamic_bytes(data: bytes) -> bytes:
+    return _encode_uint256(len(data)) + _pad32_bytes(data)
+
+
+def encode_compute_message_hash_calldata(
+    proposal_hash: str,
+    model_id: str,
+    nonce: int,
+    prompt: bytes,
+) -> str:
+    head = (
+        _encode_bytes32(proposal_hash)
+        + _encode_bytes32(model_id)
+        + _encode_uint256(nonce)
+        + _encode_uint256(32 * 4)
+    )
+    tail = _encode_dynamic_bytes(prompt)
+    return "0x" + (_COMPUTE_MESSAGE_HASH_SELECTOR + head + tail).hex()
+
+
+def encode_execute_action_calldata(
+    proposal_hash: str,
+    model_id: str,
+    nonce: int,
+    prompt: bytes,
+    signature: bytes,
+    pubkey: bytes,
+    signature_scheme: str = SCHEME_ECDSA_SECP256K1_HEX,
+) -> str:
+    prompt_enc = _encode_dynamic_bytes(prompt)
+    sig_enc = _encode_dynamic_bytes(signature)
+    pubkey_enc = _encode_dynamic_bytes(pubkey)
+
+    head_size = 32 * 7
+    prompt_offset = head_size
+    sig_offset = prompt_offset + len(prompt_enc)
+    pubkey_offset = sig_offset + len(sig_enc)
+
+    head = (
+        _encode_bytes32(proposal_hash)
+        + _encode_bytes32(model_id)
+        + _encode_uint256(nonce)
+        + _encode_uint256(prompt_offset)
+        + _encode_uint256(sig_offset)
+        + _encode_uint256(pubkey_offset)
+        + _encode_bytes32(signature_scheme)
+    )
+    return "0x" + (_EXECUTE_ACTION_SELECTOR + head + prompt_enc + sig_enc + pubkey_enc).hex()
+
+
+def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
+    payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        rpc_url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    if "error" in body and body["error"] is not None:
+        raise RuntimeError(f"erro JSON-RPC em {method}: {body['error']}")
+    return body.get("result")
+
+
+def _sign_digest_secp256k1(private_key_hex: str, digest_hex: str) -> tuple[bytes, bytes]:
+    """Assina um digest de 32 bytes em secp256k1 (low-s) e retorna `(signature_65b, signer_address_20b)`."""
+    from eth_account import Account  # type: ignore[import-not-found]
+    from eth_keys import keys  # type: ignore[import-not-found]
+
+    pk_clean = private_key_hex[2:] if private_key_hex.startswith("0x") else private_key_hex
+    pk_bytes = bytes.fromhex(pk_clean)
+    digest_bytes = _encode_bytes32(digest_hex)
+
+    priv_key = keys.PrivateKey(pk_bytes)
+    sig = priv_key.sign_msg_hash(digest_bytes)
+    # Normaliza para low-s exigido por OpenZeppelin ECDSA.tryRecover.
+    secp256k1_n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+    secp256k1_half_n = secp256k1_n >> 1
+    r = sig.r
+    s = sig.s
+    v = sig.v + 27 if sig.v in (0, 1) else sig.v
+    if s > secp256k1_half_n:
+        s = secp256k1_n - s
+        v = 28 if v == 27 else 27
+
+    sig_bytes = r.to_bytes(32, "big") + s.to_bytes(32, "big") + bytes([v])
+    signer_addr = Account.from_key(pk_bytes).address
+    pubkey_bytes = bytes.fromhex(signer_addr[2:])
+    return sig_bytes, pubkey_bytes
+
+
+class ActionGateClient:
+    """Seam de envio de ações primitivas aprovadas pelo HTN ao contrato `ActionGate.sol`."""
+
+    def __init__(
+        self,
+        *,
+        rpc_url: str | None = None,
+        gate_address: str | None = None,
+        anchor_address: str | None = None,
+        model_id: str | None = None,
+        private_key: str | None = None,
+        sender_address: str | None = None,
+        executor: Callable[[str, str, int, bytes], ActionGateReceipt] | None = None,
+        starting_nonce: int = 0,
+        timeout_secs: float = 10.0,
+    ) -> None:
+        self.rpc_url = rpc_url
+        self.gate_address = gate_address
+        self.anchor_address = anchor_address.lower() if anchor_address else None
+        self.model_id = model_id or keccak256_hex(b"chatevm-mock-v0")
+        self.private_key = private_key
+        self.sender_address = sender_address
+        self._executor = executor
+        self._nonce = int(starting_nonce)
+        self.timeout_secs = float(timeout_secs)
+
+    @staticmethod
+    def build_prompt(
+        *,
+        action: str,
+        goal: str,
+        anchor: str,
+        telemetry: Mapping[str, Any],
+        step_index: int,
+    ) -> bytes:
+        payload = {
+            "action": action,
+            "anchor": anchor,
+            "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
+            "goal": goal,
+            "network_latency": float(telemetry.get("network_latency", 0.0)),
+            "step_index": int(step_index),
+        }
+        return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def execute_action(
+        self,
+        *,
+        action: str,
+        goal: str,
+        anchor: str,
+        telemetry: Mapping[str, Any],
+        step_index: int,
+    ) -> ActionGateReceipt:
+        """Executa a ação primitiva selecionada via `ActionGate` e retorna o recibo ancorado."""
+        self._nonce += 1
+        nonce = self._nonce
+        prompt = self.build_prompt(
+            action=action,
+            goal=goal,
+            anchor=anchor,
+            telemetry=telemetry,
+            step_index=step_index,
+        )
+        proposal_hash = keccak256_hex(f"{goal}:{anchor}:{action}:{step_index}:{nonce}".encode())
+
+        if self._executor is not None:
+            return self._executor(proposal_hash, action, nonce, prompt)
+
+        if not self.rpc_url or not self.gate_address or not self.private_key:
+            raise RuntimeError(
+                "ActionGateClient requer rpc_url, gate_address e private_key (ou executor customizado)"
+            )
+
+        msg_hash_calldata = encode_compute_message_hash_calldata(
+            proposal_hash, self.model_id, nonce, prompt
+        )
+        digest_hex = _json_rpc(
+            self.rpc_url,
+            "eth_call",
+            [{"to": self.gate_address, "data": msg_hash_calldata}, "latest"],
+            timeout_secs=self.timeout_secs,
+        )
+        signature, pubkey = _sign_digest_secp256k1(self.private_key, digest_hex)
+
+        tx_calldata = encode_execute_action_calldata(
+            proposal_hash,
+            self.model_id,
+            nonce,
+            prompt,
+            signature,
+            pubkey,
+            SCHEME_ECDSA_SECP256K1_HEX,
+        )
+        from_addr = self.sender_address or ("0x" + pubkey.hex())
+
+        # Executa eth_call primeiro para extrair GateResult (approved, reasonCode, replyHash, reply).
+        call_result_hex = _json_rpc(
+            self.rpc_url,
+            "eth_call",
+            [{"from": from_addr, "to": self.gate_address, "data": tx_calldata}, "latest"],
+            timeout_secs=self.timeout_secs,
+        )
+        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = _decode_gate_result(
+            call_result_hex
+        )
+
+        tx_hash = _json_rpc(
+            self.rpc_url,
+            "eth_sendTransaction",
+            [{"from": from_addr, "to": self.gate_address, "data": tx_calldata, "gas": "0x2dc6c0"}],
+            timeout_secs=self.timeout_secs,
+        )
+        tx_receipt = _json_rpc(
+            self.rpc_url,
+            "eth_getTransactionReceipt",
+            [tx_hash],
+            timeout_secs=self.timeout_secs,
+        )
+
+        parent_hash = ZERO_BYTES32_HEX
+        sequence = 0
+        mmr_root = ZERO_BYTES32_HEX
+        for log in (tx_receipt or {}).get("logs", []):
+            topics = log.get("topics") or []
+            if not topics or str(topics[0]).lower() != RECEIPT_ANCHORED_TOPIC0:
+                continue
+            if self.anchor_address and str(log.get("address", "")).lower() != self.anchor_address:
+                continue
+            anchored = decode_receipt_anchored_log(log)
+            receipt_hash = anchored.receipt_hash
+            parent_hash = anchored.parent_hash
+            chat_seed = anchored.chat_seed
+            sequence = anchored.sequence
+            mmr_root = anchored.mmr_root
+            break
+
+        return ActionGateReceipt(
+            approved=approved,
+            reason_code=reason_code,
+            receipt_hash=receipt_hash,
+            parent_hash=parent_hash,
+            model_id=self.model_id,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            reply=reply,
+            sequence=sequence,
+            mmr_root=mmr_root,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            tx_hash=str(tx_hash) if tx_hash else None,
+        )
+
+
+def _decode_gate_result(raw_hex: str) -> tuple[bool, str, str, str, str, bytes]:
+    data = bytes.fromhex(raw_hex[2:] if raw_hex.startswith("0x") else raw_hex)
+    if len(data) < 32 * 7:
+        raise RuntimeError(f"retorno ABI inválido de ActionGate.executeAction ({len(data)} bytes)")
+    # GateResult é uma tupla dinâmica: word 0 é o offset da struct (0x20).
+    struct_offset = int.from_bytes(data[0:32], "big")
+    base = data[struct_offset:]
+    approved = int.from_bytes(base[0:32], "big") != 0
+    reason_code = "0x" + base[32:64].hex()
+    receipt_hash = "0x" + base[64:96].hex()
+    chat_seed = "0x" + base[96:128].hex()
+    reply_hash = "0x" + base[128:160].hex()
+    reply_offset = int.from_bytes(base[160:192], "big")
+    reply_len = int.from_bytes(base[reply_offset : reply_offset + 32], "big")
+    reply = base[reply_offset + 32 : reply_offset + 32 + reply_len]
+    return approved, reason_code, receipt_hash, chat_seed, reply_hash, reply
+
+
+class LocalActionGateSimulator:
+    """Simulador determinístico em memória de `ActionGate` + `WormGraphReceiptAnchor` para testes unitários."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str | None = None,
+        reply: bytes = b"local-agievm-reply",
+        seed_salt: bytes = b"local-agievm-salt",
+        veto_actions: set[str] | None = None,
+    ) -> None:
+        self.model_id = model_id or keccak256_hex(b"chatevm-mock-v0")
+        self.reply = reply
+        self.seed_salt = seed_salt
+        self.veto_actions = set(veto_actions or set())
+        self.logs: list[dict[str, Any]] = []
+        self._leaves: list[str] = []
+        self._latest_receipt_hash = ZERO_BYTES32_HEX
+
+    def execute(
+        self, proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        if action in self.veto_actions:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=keccak256_hex(b"REJECTED_SAFETY_PLANE"),
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+            )
+
+        chat_seed = keccak256_hex(self.seed_salt + prompt)
+        reply_hash = keccak256_hex(self.reply)
+        receipt_hash = keccak256_hex(
+            _encode_bytes32(proposal_hash)
+            + _encode_bytes32(self.model_id)
+            + _encode_uint256(nonce)
+            + _encode_bytes32(chat_seed)
+            + _encode_bytes32(reply_hash)
+        )
+        parent_hash = self._latest_receipt_hash
+        self._leaves.append(receipt_hash)
+        sequence = len(self._leaves)
+        mmr_root = compute_mmr_root(self._leaves)
+        self._latest_receipt_hash = receipt_hash
+
+        data_bytes = (
+            _encode_bytes32(chat_seed) + _encode_uint256(sequence) + _encode_bytes32(mmr_root)
+        )
+        self.logs.append(
+            {
+                "address": "0x000000000000000000000000000000000000a11c",
+                "blockNumber": hex(sequence),
+                "transactionHash": keccak256_hex(f"tx:{sequence}:{receipt_hash}".encode()),
+                "topics": [
+                    RECEIPT_ANCHORED_TOPIC0,
+                    receipt_hash,
+                    parent_hash,
+                    self.model_id,
+                ],
+                "data": "0x" + data_bytes.hex(),
+            }
+        )
+
+        return ActionGateReceipt(
+            approved=True,
+            reason_code=REASON_APPROVED_HEX,
+            receipt_hash=receipt_hash,
+            parent_hash=parent_hash,
+            model_id=self.model_id,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            reply=self.reply,
+            sequence=sequence,
+            mmr_root=mmr_root,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+        )
+
+    def rpc_transport(self, method: str, params: list[Any]) -> Any:
+        if method == "eth_getLogs":
+            return list(self.logs)
+        raise RuntimeError(f"método não suportado pelo simulador local: {method}")
