@@ -26,6 +26,30 @@ struct AgentReputationRaw {
     reputation_bps: u32,
 }
 
+/// Calcula deterministicamente a reputação em basis points (`[0, MAX_REPUTATION_BPS]`)
+/// a partir dos contadores canônicos de inferências e cortes por equivocação.
+pub fn compute_reputation_bps(
+    successful_inferences: u64,
+    disputed_inferences: u64,
+    equivocation_slashes: u64,
+) -> u32 {
+    let successes = u128::from(successful_inferences);
+    let weighted_disputes = u128::from(disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
+    let total = successes.saturating_add(weighted_disputes);
+    let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
+    let base_bps = scaled
+        .checked_div(total)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(MAX_REPUTATION_BPS)
+        .min(MAX_REPUTATION_BPS);
+    let shift = u32::try_from(equivocation_slashes).unwrap_or(u32::MAX);
+    if shift >= 32 {
+        0
+    } else {
+        base_bps >> shift
+    }
+}
+
 impl<'de> Deserialize<'de> for AgentReputation {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where

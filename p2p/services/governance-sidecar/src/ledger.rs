@@ -27,6 +27,7 @@ pub enum AuditEventType {
     BftVoteCast,
     HumanQuorumSignature,
     HumanQuorumCertified,
+    PermitConsumed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

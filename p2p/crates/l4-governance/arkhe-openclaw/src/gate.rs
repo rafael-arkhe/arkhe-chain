@@ -570,6 +570,7 @@ impl SignedGovernanceEnvelope {
             rsi_evidence,
             now,
             max_attestation_age_secs,
+            max_future_skew_secs,
         )?;
         Ok(envelope)
     }
@@ -604,9 +605,10 @@ pub struct GovernanceExecutionPermit {
 }
 
 /// Portão de execução de governança L4 fail-closed que exige `QuorumCertificate` BFT
-/// verificado e canonificação por quórum humano Ed25519 para propostas protegidas (Invariante I-07).
+/// verificado, evidência RSI verificada, canonificação por quórum humano Ed25519 para
+/// propostas protegidas (Invariante I-07) e proteção contra replay de uso único.
 #[derive(Clone, Debug)]
-pub struct GovernanceExecutionGate {
+pub struct GovernanceExecutionGate<S: ReplayProtectionStore = InMemoryReplayStore> {
     human_signers: BTreeMap<String, VerifyingKey>,
     human_quorum_threshold: usize,
     max_attestation_age_secs: u64,
@@ -615,14 +617,29 @@ pub struct GovernanceExecutionGate {
     consumed_envelopes: HashSet<Digest32>,
 }
 
-impl GovernanceExecutionGate {
-    /// Constrói um `GovernanceExecutionGate` fail-closed.
+impl GovernanceExecutionGate<InMemoryReplayStore> {
+    /// Constrói um `GovernanceExecutionGate` fail-closed com `InMemoryReplayStore`.
     ///
     /// Rejeita registros vazios, limiares fora da faixa e chaves públicas Ed25519 duplicadas
     /// entre `signer_id` distintos.
     pub fn new(
         human_signers: HashMap<String, VerifyingKey>,
         human_quorum_threshold: usize,
+    ) -> Result<Self, GovernanceGateError> {
+        Self::with_replay_store(
+            human_signers,
+            human_quorum_threshold,
+            InMemoryReplayStore::new(),
+        )
+    }
+}
+
+impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
+    /// Constrói um `GovernanceExecutionGate` fail-closed com um `ReplayProtectionStore` plugável.
+    pub fn with_replay_store(
+        human_signers: HashMap<String, VerifyingKey>,
+        human_quorum_threshold: usize,
+        replay_store: S,
     ) -> Result<Self, GovernanceGateError> {
         if human_signers.is_empty() {
             return Err(GovernanceGateError::ZeroHumanSigners);
@@ -757,7 +774,7 @@ impl GovernanceExecutionGate {
         now: u64,
         max_attestation_age_secs: u64,
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
-        Self::verify_envelope_inner(
+        Self::verify_envelope_stateless_with_window(
             envelope,
             validator_set,
             human_registry,
@@ -765,6 +782,7 @@ impl GovernanceExecutionGate {
             rsi_evidence,
             now,
             max_attestation_age_secs,
+            DEFAULT_ATTESTATION_MAX_FUTURE_SKEW_SECS,
         )
     }
 
@@ -822,6 +840,7 @@ impl GovernanceExecutionGate {
         rsi_evidence: Option<(&RsiEvidenceBundle, &RsiVerificationPolicy)>,
         now: u64,
         max_attestation_age_secs: u64,
+        max_future_skew_secs: u64,
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
         if envelope.version != SIGNED_GOVERNANCE_ENVELOPE_VERSION {
             return Err(GovernanceGateError::UnsupportedEnvelopeVersion {
@@ -868,7 +887,9 @@ impl GovernanceExecutionGate {
                 actual: envelope.validator_set_hash,
             });
         }
-        if envelope.human_registry_hash != human_registry.human_registry_hash() {
+        if envelope.human_registry_hash != human_registry.human_registry_hash()
+            || envelope.human_registry_hash == Digest32::ZERO
+        {
             return Err(GovernanceGateError::HumanRegistryHashMismatch {
                 expected: human_registry.human_registry_hash(),
                 actual: envelope.human_registry_hash,
@@ -876,7 +897,9 @@ impl GovernanceExecutionGate {
         }
 
         let expected_envelope_hash = envelope.compute_hash()?;
-        if envelope.envelope_hash != expected_envelope_hash {
+        if envelope.envelope_hash != expected_envelope_hash
+            || envelope.envelope_hash == Digest32::ZERO
+        {
             return Err(GovernanceGateError::EnvelopeHashMismatch {
                 expected: expected_envelope_hash,
                 actual: envelope.envelope_hash,
@@ -885,7 +908,7 @@ impl GovernanceExecutionGate {
 
         let expected_proposal_id = envelope.proposal.compute_id();
         if envelope.proposal.proposal_id != expected_proposal_id {
-            return Err(GovernanceGateError::ProposalIdTampered {
+            return Err(GovernanceGateError::InvalidProposalId {
                 expected: expected_proposal_id,
                 actual: envelope.proposal.proposal_id,
             });
@@ -916,6 +939,26 @@ impl GovernanceExecutionGate {
                 envelope.quorum_certificate.verify(validator_set)?;
             }
         }
+        let verified_acc = verify_rsi_evidence_bundle_with_policy(
+            ctx.evidence_bundle,
+            ctx.rsi_policy.policy_ceiling,
+            ctx.rsi_policy.max_grad_norm_fp,
+            Some(&ctx.rsi_policy.trusted_pubkeys),
+        )?;
+        let expected_eval_verdict_hash = verified_acc.accumulator_hash();
+        if envelope.proposal.eval_verdict_hash != expected_eval_verdict_hash {
+            return Err(GovernanceGateError::RsiEvidenceHashMismatch {
+                expected: expected_eval_verdict_hash,
+                actual: envelope.proposal.eval_verdict_hash,
+            });
+        }
+
+        envelope.quorum_certificate.verify_with_reputation(
+            validator_set,
+            ctx.reputation,
+            ctx.jailed_validators,
+            ctx.min_reputation_bps,
+        )?;
 
         if envelope.quorum_certificate.proposal_id != envelope.proposal.proposal_id {
             return Err(GovernanceGateError::QuorumCertificateProposalMismatch {
@@ -938,6 +981,7 @@ impl GovernanceExecutionGate {
                 &envelope.human_attestations,
                 now,
                 max_attestation_age_secs,
+                max_future_skew_secs,
             )?;
             Ok(GovernanceExecutionPermit {
                 proposal_id: envelope.proposal.proposal_id,
@@ -961,6 +1005,7 @@ impl GovernanceExecutionGate {
                     &envelope.human_attestations,
                     now,
                     max_attestation_age_secs,
+                    max_future_skew_secs,
                 )?
             };
             Ok(GovernanceExecutionPermit {
@@ -978,12 +1023,40 @@ impl GovernanceExecutionGate {
         }
     }
 
+    /// Verifica um `SignedGovernanceEnvelope` pelo pipeline compartilhado e registra
+    /// atomicamente `(chain_id, proposal_id)` e `envelope_hash` no `ReplayProtectionStore`.
+    pub fn consume_envelope(
+        &mut self,
+        envelope: &SignedGovernanceEnvelope,
+        validator_set: &ValidatorSet,
+        human_registry: &HumanQuorumRegistry,
+        ctx: &GovernanceVerificationContext<'_>,
+        now: u64,
+    ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        let permit = Self::verify_envelope_stateless_with_window(
+            envelope,
+            validator_set,
+            human_registry,
+            ctx,
+            now,
+            self.max_attestation_age_secs,
+            self.max_future_skew_secs,
+        )?;
+        self.replay_store.check_and_record(
+            &permit.chain_id,
+            permit.proposal_id,
+            permit.envelope_hash,
+        )?;
+        Ok(permit)
+    }
+
     fn verify_registry_human_quorum(
         proposal: &SelfImprovementProposal,
         registry: &HumanQuorumRegistry,
         attestations: &[HumanQuorumAttestation],
         now: u64,
         max_attestation_age_secs: u64,
+        max_future_skew_secs: u64,
     ) -> Result<Vec<String>, GovernanceGateError> {
         let verified_signers = Self::verify_human_attestations_list(
             proposal,
@@ -991,6 +1064,7 @@ impl GovernanceExecutionGate {
             attestations,
             now,
             max_attestation_age_secs,
+            max_future_skew_secs,
         )?;
         if verified_signers.len() < registry.threshold() {
             return Err(GovernanceGateError::HumanQuorumRequired {
@@ -1008,6 +1082,7 @@ impl GovernanceExecutionGate {
         attestations: &[HumanQuorumAttestation],
         now: u64,
         max_attestation_age_secs: u64,
+        max_future_skew_secs: u64,
     ) -> Result<Vec<String>, GovernanceGateError> {
         let mut seen_signers: HashSet<String> = HashSet::new();
         let mut verified_signers: Vec<String> = Vec::new();
@@ -1054,11 +1129,19 @@ impl GovernanceExecutionGate {
                     signer_id: att.signer_id.clone(),
                 });
             }
-            if att.signed_at == 0 || att.signed_at > now {
+            if att.signed_at == 0 {
                 return Err(GovernanceGateError::AttestationTimestampInvalid {
                     signer_id: att.signer_id.clone(),
                     signed_at: att.signed_at,
                     now,
+                });
+            }
+            if att.signed_at > now.saturating_add(max_future_skew_secs) {
+                return Err(GovernanceGateError::AttestationTimestampInFuture {
+                    signer_id: att.signer_id.clone(),
+                    signed_at: att.signed_at,
+                    now_unix: now,
+                    max_future_skew_secs,
                 });
             }
             if now.saturating_sub(att.signed_at) > max_attestation_age_secs {
@@ -1262,6 +1345,7 @@ impl GovernanceExecutionGate {
         min_reputation_bps: u32,
         rsi_evidence: Option<(&RsiEvidenceBundle, &RsiVerificationPolicy)>,
         attestations: &[HumanQuorumAttestation],
+        ctx: &GovernanceVerificationContext<'_>,
         now_unix: u64,
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
         if self.consumed_proposals.contains(&proposal.proposal_id) {
@@ -1360,28 +1444,26 @@ impl GovernanceExecutionGate {
         Ok(permit)
     }
 
-    fn verify_human_quorum(
-        &self,
+    /// Autoriza a execução de uma proposta através do pipeline unificado de
+    /// `SignedGovernanceEnvelope` e registra o consumo no `ReplayProtectionStore`.
+    pub fn authorize_execution(
+        &mut self,
         proposal: &SelfImprovementProposal,
+        quorum_cert: &QuorumCertificate,
         validator_set: &ValidatorSet,
         attestations: &[HumanQuorumAttestation],
+        ctx: &GovernanceVerificationContext<'_>,
         now_unix: u64,
-    ) -> Result<Vec<String>, GovernanceGateError> {
-        let mut seen_signers: HashSet<String> = HashSet::new();
-        let mut verified_signers: Vec<String> = Vec::new();
-
-        for att in attestations {
-            if !seen_signers.insert(att.signer_id.clone()) {
-                return Err(GovernanceGateError::DuplicateHumanSigner(
-                    att.signer_id.clone(),
-                ));
-            }
-            self.verify_attestation(proposal, validator_set, att, now_unix)?;
-            verified_signers.push(att.signer_id.clone());
-        }
-
-        verified_signers.sort();
-        Ok(verified_signers)
+    ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        self.authorize_execution_with_envelope(
+            proposal,
+            quorum_cert,
+            validator_set,
+            attestations,
+            ctx,
+            now_unix,
+        )
+        .map(|(_, permit)| permit)
     }
 }
 
@@ -1462,12 +1544,34 @@ mod tests {
         sim.quorum_certificate(&proposal_id, 1).unwrap().clone()
     }
 
-    fn make_proposal(scope: ProposalScope) -> SelfImprovementProposal {
+    fn make_test_rsi_context() -> (
+        RsiEvidenceBundle,
+        RsiVerificationPolicy,
+        Digest32,
+        AgentReputationTracker,
+        HashSet<String>,
+    ) {
+        let (bundle, acc_hash) = crate::bft::tests::make_signed_test_rsi_bundle(&[0x55u8; 32]);
+        let policy =
+            RsiVerificationPolicy::with_training_defaults(vec![bundle.nostr_event.pubkey.clone()]);
+        (
+            bundle,
+            policy,
+            acc_hash,
+            AgentReputationTracker::new(),
+            HashSet::new(),
+        )
+    }
+
+    fn make_proposal_with_verdict(
+        scope: ProposalScope,
+        eval_verdict_hash: Digest32,
+    ) -> SelfImprovementProposal {
         SelfImprovementProposal::new(
             "agent-alpha".into(),
             "Atualização de pesos protegidos após RLVR".into(),
             "bafk2-protected-weights".into(),
-            arkhe_core::hash_blake3(b"canonical_rsi_evidence_digest"),
+            eval_verdict_hash,
             1_770_000_000,
             scope,
         )
@@ -1521,6 +1625,14 @@ mod tests {
     fn test_signed_governance_envelope_standard_and_protected_offline_verification() {
         let (vset, val_keys) = make_validator_swarm("arkhe-mainnet", 1);
         let (hreg, human_keys) = make_human_registry("arkhe-mainnet", 1, 3, 2);
+        let (bundle, policy, acc_hash, rep, jailed) = make_test_rsi_context();
+        let ctx = GovernanceVerificationContext {
+            reputation: &rep,
+            jailed_validators: &jailed,
+            min_reputation_bps: crate::reputation::DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            evidence_bundle: &bundle,
+            rsi_policy: &policy,
+        };
         let now = 1_770_000_100;
 
         // 1. Standard scope passes with BFT QuorumCertificate alone
@@ -1531,7 +1643,7 @@ mod tests {
             "agent-std".into(),
             "Ajuste de hiperparâmetro padrão".into(),
             "bafk2-std".into(),
-            arkhe_core::hash_blake3(b"std-evidence"),
+            acc_hash,
             1_770_000_000,
             ProposalScope::Standard,
         );
@@ -1550,16 +1662,19 @@ mod tests {
             DEFAULT_MAX_ATTESTATION_AGE_SECS,
         )
         .unwrap();
-        let permit = GovernanceExecutionGate::verify_envelope(
+        let permit = GovernanceExecutionGate::<InMemoryReplayStore>::verify_envelope_stateless(
             &std_env,
             &vset,
             &hreg,
+            &ctx,
             now,
             DEFAULT_MAX_ATTESTATION_AGE_SECS,
         )
         .unwrap();
         assert_eq!(permit.verdict, ProposalVerdict::ApprovedByBft);
         assert_eq!(permit.proposal_id, std_prop.proposal_id);
+        assert_ne!(permit.human_registry_hash, Digest32::ZERO);
+        assert_ne!(permit.envelope_hash, Digest32::ZERO);
         let _ = human_keys;
     }
 
@@ -1634,7 +1749,7 @@ mod tests {
             "agent-beta".into(),
             "Outra proposta".into(),
             "bafk2-other".into(),
-            arkhe_core::hash_blake3(b"other_verdict"),
+            acc_hash,
             1_770_000_000,
             ProposalScope::Standard,
         );
@@ -1700,7 +1815,7 @@ mod tests {
             }
         );
 
-        // Proposta Standard com QC válido -> autorizada sem atestados humanos
+        // Proposta Standard com QC válido -> autorizada sem atestados humanos e com hashes não nulos
         let valid_qc = make_quorum_cert(&vset, &val_keys, proposal.proposal_id, true);
         let permit = gate
             .authorize_execution(
@@ -1818,6 +1933,7 @@ mod tests {
                 min_rep,
                 None,
                 &[att0.clone(), att0.clone()],
+                &ctx,
                 TEST_NOW
             )
             .unwrap_err(),
@@ -1845,6 +1961,7 @@ mod tests {
                 min_rep,
                 None,
                 &[att0.clone(), old_epoch_att],
+                &ctx,
                 TEST_NOW
             )
             .unwrap_err(),
@@ -1876,6 +1993,7 @@ mod tests {
                 min_rep,
                 None,
                 &[att0.clone(), wrong_chain_att],
+                &ctx,
                 TEST_NOW
             )
             .unwrap_err(),
@@ -1907,6 +2025,7 @@ mod tests {
                 min_rep,
                 None,
                 &[att0.clone(), expired_att],
+                &ctx,
                 TEST_NOW
             )
             .unwrap_err(),
@@ -1980,7 +2099,7 @@ mod tests {
             }
         );
 
-        // 2 assinaturas humanas distintas, frescas e válidas -> autorizado!
+        // 2 assinaturas humanas distintas, frescas e válidas -> autorizado com hashes não nulos!
         let att1 = HumanQuorumAttestation::new_signed(
             TEST_CHAIN_ID,
             TEST_EPOCH,

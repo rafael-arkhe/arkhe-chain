@@ -720,6 +720,8 @@ fn test_committed_policy_files_enforced() {
 /// `HumanQuorumRegistry`, `SignedGovernanceEnvelope`, and `BftConsensusSimulator`.
 #[test]
 fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum() {
+    use arkhe_ann_spec::{RsiEvidenceBundle, RsiVerificationPolicy};
+    use arkhe_core::Digest32;
     use arkhe_openclaw::{
         AgentReputation, AgentReputationTracker, BftConsensusSimulator, BftError, BftRoundState,
         BftVote, GovernanceExecutionGate, GovernanceGateError, HumanQuorumAttestation,
@@ -763,7 +765,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         "autonomous_agent_42".into(),
         "Emenda constitucional e atualização de pesos protegidos".into(),
         "bafk2-protected-weights-v2".into(),
-        arkhe_core::hash_blake3(b"canonical_python_rlvr_evidence"),
+        acc_hash,
         1770000000,
         ProposalScope::ConstitutionalAmendment,
     );
@@ -794,7 +796,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         ProposalVerdict::RequiresHumanQuorum
     );
 
-    let now_unix = 1770000060;
+    let now_unix = 1_770_000_060;
 
     // Attempting to downgrade scope without recomputing proposal_id must fail closed
     let mut downgraded = proposal.clone();
@@ -856,6 +858,29 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         &human_keys[1].1,
     )
     .unwrap();
+
+    let envelope = SignedGovernanceEnvelope::seal(
+        &validator_set,
+        &human_registry,
+        proposal.clone(),
+        quorum_cert.clone(),
+        vec![att0.clone(), att1.clone()],
+        &ctx,
+        now_unix,
+        DEFAULT_MAX_ATTESTATION_AGE_SECS,
+    )
+    .expect("SignedGovernanceEnvelope::seal must pass with valid RSI evidence and 2-of-3 quorum");
+    let offline_permit = GovernanceExecutionGate::<InMemoryReplayStore>::verify_envelope_stateless(
+        &envelope,
+        &validator_set,
+        &human_registry,
+        &ctx,
+        now_unix,
+        DEFAULT_MAX_ATTESTATION_AGE_SECS,
+    )
+    .expect("offline stateless verification must succeed");
+    assert_ne!(offline_permit.human_registry_hash, Digest32::ZERO);
+    assert_ne!(offline_permit.envelope_hash, Digest32::ZERO);
 
     let permit = gate
         .authorize_execution(
