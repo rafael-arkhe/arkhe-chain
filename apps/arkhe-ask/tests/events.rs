@@ -222,20 +222,26 @@ async fn kafka_replays_lost_ack_once_and_rehydrates_wormgraph() {
         Some(envelope)
     );
     assert_eq!(restored.consume_once(&bus).await.unwrap(), 0);
-    // A broker writer cannot manufacture admitted proof events. Cursor must stop.
+    // A broker writer cannot manufacture admitted proof events: unadmitted records
+    // are routed to `<topic>.dlq` without anchoring and the cursor advances only after DLQ ACK.
     let forged = VerifiedEvent::new(event.proof.clone());
     bus.publish(&forged).await.unwrap();
-    assert!(restored.consume_once(&bus).await.is_err());
+    assert_eq!(restored.consume_once(&bus).await.unwrap(), 1);
+    let (count_after_forged,): (i64,) = sqlx::query_as("SELECT count(*) FROM ask_proof_anchors")
+        .fetch_one(journal.pool())
+        .await
+        .unwrap();
     let (offset,): (i64,) =
-        sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
+        sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1 AND partition=0")
             .bind(&topic)
             .fetch_one(journal.pool())
             .await
             .unwrap();
     cleanup(&journal, admin, schema).await;
     assert_eq!(count, 1);
-    assert_eq!(offset, 2);
-    eprintln!("HTTP verified=1 refused=1; Kafka records=2; durable anchors=1; restart rehydrated; forged event blocked at offset=2");
+    assert_eq!(count_after_forged, 1);
+    assert_eq!(offset, 3);
+    eprintln!("HTTP verified=1 refused=1; Kafka records=3; durable anchors=1; restart rehydrated; forged event routed to DLQ at offset=2");
 }
 
 #[tokio::test]
