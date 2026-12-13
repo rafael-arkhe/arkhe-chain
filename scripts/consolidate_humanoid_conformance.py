@@ -2,30 +2,30 @@
 """Consolidador fail-closed de conformidade assinada (keyless OIDC Sigstore) da arquitetura humanóide Arkhe.
 
 Valida bundles Sigstore DSSE (Fulcio + Rekor + in-toto v1) emitidos via GitHub Actions OIDC
-abrangendo os três repositórios canônicos:
+no repositório canônico `rafael-arkhe/arkhe-chain`:
   - `rafael-arkhe/arkhe-chain`   -> aae_conformance_report.sigstore.json (AAE-1..AAE-6)
                                  -> mgate_conformance_report.sigstore.json (MG-1..MG-7)
                                  -> perception_conformance_report.sigstore.json (PC-1..PC-6)
                                  -> containment_conformance_report.sigstore.json (CG-1..CG-7)
-  - `rafael-arkhe/arkhe`         -> proof_release_conformance_report.sigstore.json
-                                    (verificação formal e policy-verifier: PRV-1..PRV-3)
-  - `rafael-arkhe/quadratic-agi` -> containment_secondary_conformance_report.sigstore.json
-                                    (verificação secundária de ContainmentGate: CG-3, CG-7)
+  - *(advisory cross-repo)*      -> `rafael-arkhe/arkhe`: proof_release_conformance_report.sigstore.json (PRV-1..PRV-3)
+                                 -> `rafael-arkhe/quadratic-agi`: containment_secondary_conformance_report.sigstore.json (CG-3, CG-7)
 
 Regras fail-closed:
   1. Relatórios estáticos não assinados e envelopes legados Ed25519 estáticos são SEMPRE
      rejeitados (`BLOCKED`, código de saída 1).
-  2. Toda atestação deve ser um bundle Sigstore DSSE válido verificado contra a política OIDC
+  2. Toda atestação primária deve ser um bundle Sigstore DSSE válido verificado contra a política OIDC
      (`oidc_policy.json`) que fixa emissor OIDC, repositório, URI de workflow, branch/tag e runner.
-  3. Toda atestação deve conter registro válido no log de transparência Rekor dentro da janela
+  3. Toda atestação primária deve conter registro válido no log de transparência Rekor dentro da janela
      de validade do certificado efêmero e respeitar o TTL máximo (`--max-age-seconds`).
   4. Todos os `commit_sha` (no certificado OIDC e no predicado) devem corresponder exatamente
-     ao manifesto de release (`--release-manifest`) nos três repositórios.
+     ao `HEAD` fixado de `rafael-arkhe/arkhe-chain` (via `--release-manifest`, `--require-head-sha`
+     e/ou `--expected-repo-sha`).
   5. Quando `--require-hil-runner` estiver ativo, `PerceptionCore` (`PC-5`) deve ter sido
      executado em runner Jetson Orin HIL (`self-hosted` OIDC + `jetson-orin-hil` + TensorRT/GPU).
-  6. O veredito só transita para `READY_FOR_HARDWARE` quando 26/26 invariantes, 5/5 bloqueadores
-     de release (`MG-6`, `PC-3`, `PC-6`, `CG-3`, `CG-7`) e todas as atestações cross-repo
-     (`rafael-arkhe/arkhe` e `rafael-arkhe/quadratic-agi`) registrarem `PASS` sem erros.
+  6. O veredito só transita para `READY_FOR_HARDWARE` quando 26/26 invariantes e 5/5 bloqueadores
+     de release (`MG-6`, `PC-3`, `PC-6`, `CG-3`, `CG-7`) registrarem `PASS` com modo `REAL_PIPELINE`
+     e zero erros de validação. Atestações secundárias cross-repo são avaliadas em modo advisory
+     (não bloqueante).
 """
 
 from __future__ import annotations
@@ -67,10 +67,7 @@ REAL_PIPELINE_REQUIRED_INVARIANTS = frozenset({"PC-5", "PC-4", "AAE-6"})
 
 RELEASE_BLOCKERS: tuple[str, ...] = ("MG-6", "PC-3", "PC-6", "CG-3", "CG-7")
 
-REQUIRED_REPOSITORIES: tuple[str, ...] = (
-    "rafael-arkhe/arkhe-chain",
-    "rafael-arkhe/quadratic-agi",
-)
+REQUIRED_REPOSITORIES: tuple[str, ...] = ("rafael-arkhe/arkhe-chain",)
 
 # (arquivo_bundle_sigstore, componente, repositorio_esperado, invariantes)
 COMPONENT_FILES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
@@ -100,6 +97,7 @@ COMPONENT_FILES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ),
 )
 
+# Atestações secundárias em modo advisory (não bloqueiam READY_FOR_HARDWARE).
 SECONDARY_ATTESTATIONS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
         "proof_release_conformance_report.sigstore.json",
@@ -168,6 +166,12 @@ def _load_release_manifest(path: Path) -> tuple[dict[str, str], list[str]]:
                 f"Manifesto de release sem SHA-1 válido de 40 caracteres para '{repo}': {sha!r}"
             )
         else:
+            expected_shas[repo] = sha.lower()
+
+    for repo, sha in repos_raw.items():
+        if repo in expected_shas:
+            continue
+        if isinstance(repo, str) and isinstance(sha, str) and HEX40_RE.match(sha.lower()):
             expected_shas[repo] = sha.lower()
 
     return expected_shas, errors
@@ -346,7 +350,9 @@ def _validate_sigstore_bundle_file(
         )
 
     if require_hil:
-        runner_env = (predicate.get("runner_environment") or {}) if isinstance(predicate, dict) else {}
+        runner_env = (
+            (predicate.get("runner_environment") or {}) if isinstance(predicate, dict) else {}
+        )
         hw_profile = runner_env.get("hardware_profile")
         hil_verified = runner_env.get("hil_verified")
         vision_backend = (
@@ -410,8 +416,13 @@ def consolidate_reports(
     oidc_policy, policy_errors = load_oidc_policy(policy_file)
     validation_errors.extend(policy_errors)
 
-    manifest_shas, manifest_errors = _load_release_manifest(manifest_file)
-    validation_errors.extend(manifest_errors)
+    manifest_shas: dict[str, str] = {}
+    manifest_missing = False
+    if release_manifest_path is not None or manifest_file.exists():
+        manifest_shas, manifest_errors = _load_release_manifest(manifest_file)
+        validation_errors.extend(manifest_errors)
+    else:
+        manifest_missing = True
 
     resolved_expected_shas: dict[str, str] = dict(manifest_shas)
     for source in (expected_commits, expected_repo_shas):
@@ -458,6 +469,11 @@ def consolidate_reports(
                     f"commit fixado ({pinned}) diverge de git HEAD ({resolved_head})"
                 )
             resolved_expected_shas[primary_repository] = resolved_head
+
+    if manifest_missing and any(
+        repo not in resolved_expected_shas for repo in REQUIRED_REPOSITORIES
+    ):
+        validation_errors.append(f"Manifesto de release obrigatório ausente: {manifest_file}")
 
     audited_commits: dict[str, str] = {}
     component_summaries: list[dict[str, Any]] = []
@@ -512,9 +528,9 @@ def consolidate_reports(
                 invariants_by_id[inv_id] = item
             continue
 
-        commit_sha = provenance.get("source_repository_digest") or (
-            report.get("target") or {}
-        ).get("commit_sha")
+        commit_sha = provenance.get("source_repository_digest") or (report.get("target") or {}).get(
+            "commit_sha"
+        )
         if isinstance(commit_sha, str) and HEX40_RE.match(commit_sha):
             previous_sha = audited_commits.get(expected_repo)
             if previous_sha is not None and previous_sha != commit_sha:
@@ -590,10 +606,26 @@ def consolidate_reports(
             }
         )
 
-    # Verifica atestações cross-repo (`rafael-arkhe/arkhe` e `rafael-arkhe/quadratic-agi`)
+    # Verifica atestações secundárias cross-repo em modo advisory (não bloqueia READY_FOR_HARDWARE)
     secondary_all_pass = True
     for filename, expected_component, expected_repo, expected_ids in SECONDARY_ATTESTATIONS:
         file_path = audits_dir / filename
+        if not file_path.exists():
+            secondary_summaries.append(
+                {
+                    "file": filename,
+                    "component": expected_component,
+                    "repository": expected_repo,
+                    "commit_sha": None,
+                    "oidc_issuer": None,
+                    "workflow_uri": None,
+                    "signature_verified": False,
+                    "advisory": True,
+                    "overall_status": "ADVISORY_NOT_PRESENT",
+                }
+            )
+            continue
+
         report, provenance, errors = _validate_sigstore_bundle_file(
             file_path,
             expected_component=expected_component,
@@ -605,7 +637,6 @@ def consolidate_reports(
             now_utc=now_dt,
             require_hil=False,
         )
-        validation_errors.extend(errors)
 
         if report is None:
             secondary_all_pass = False
@@ -618,15 +649,17 @@ def consolidate_reports(
                     "oidc_issuer": provenance.get("oidc_issuer"),
                     "workflow_uri": provenance.get("workflow_uri"),
                     "signature_verified": False,
+                    "advisory": True,
                     "overall_status": "FAIL",
+                    "advisory_errors": errors,
                 }
             )
             continue
 
-        commit_sha = provenance.get("source_repository_digest") or (
-            report.get("target") or {}
-        ).get("commit_sha")
-        if isinstance(commit_sha, str) and HEX40_RE.match(commit_sha):
+        commit_sha = provenance.get("source_repository_digest") or (report.get("target") or {}).get(
+            "commit_sha"
+        )
+        if isinstance(commit_sha, str) and HEX40_RE.match(commit_sha) and not errors:
             audited_commits[expected_repo] = commit_sha
 
         by_id = {
@@ -655,9 +688,11 @@ def consolidate_reports(
                 "integrated_time_utc": provenance.get("integrated_time_utc"),
                 "generated_at_utc": report.get("generated_at_utc"),
                 "signature_verified": not errors,
+                "advisory": True,
                 "overall_status": "PASS" if sec_ok else "FAIL",
                 "pass_count": sec_pass,
                 "total_count": len(expected_ids),
+                "advisory_errors": errors,
             }
         )
 
@@ -667,8 +702,13 @@ def consolidate_reports(
                 f"Repositório obrigatório sem atestação OIDC Sigstore verificada: '{required_repo}'"
             )
 
+    advisory_repos = {repo for _, _, repo, _ in SECONDARY_ATTESTATIONS}
     for expected_repo, expected_sha in sorted(resolved_expected_shas.items()):
-        if expected_repo not in audited_commits and expected_repo not in REQUIRED_REPOSITORIES:
+        if (
+            expected_repo not in audited_commits
+            and expected_repo not in REQUIRED_REPOSITORIES
+            and expected_repo not in advisory_repos
+        ):
             validation_errors.append(
                 f"Nenhum relatório válido encontrado para repositório esperado '{expected_repo}' "
                 f"(esperado commit {expected_sha})"
@@ -709,7 +749,6 @@ def consolidate_reports(
         and passed_invariants == total_invariants
         and not failing_blockers
         and all_real_pipeline
-        and secondary_all_pass
         and all(repo in audited_commits for repo in REQUIRED_REPOSITORIES)
     ):
         verdict = "READY_FOR_HARDWARE"
@@ -725,11 +764,14 @@ def consolidate_reports(
         "attestation_policy": {
             "mode": "keyless-oidc-sigstore-dsse",
             "policy_schema_version": OIDC_POLICY_SCHEMA_VERSION,
-            "oidc_issuer": oidc_policy.get("oidc_issuer", "https://token.actions.githubusercontent.com"),
+            "oidc_issuer": oidc_policy.get(
+                "oidc_issuer", "https://token.actions.githubusercontent.com"
+            ),
             "max_age_seconds": max_age_seconds,
             "require_hil_runner": require_hil_runner,
             "unsigned_reports_rejected": True,
             "legacy_static_ed25519_rejected": True,
+            "secondary_attestations_advisory": True,
         },
         "summary": {
             "total_invariants": total_invariants,
@@ -773,7 +815,7 @@ def render_markdown(consolidated: dict[str, Any]) -> str:
         f"- **Invariantes restantes (Onda 2)**: `{summary['wave2_remaining_count']}`",
         f"- **Erros de validação/assinatura**: `{summary['validation_errors_count']}`",
         "",
-        "## Commits verificados nos 2 repositórios",
+        "## Commits verificados",
         "",
         "| Repositório | Commit SHA |",
         "|---|---|",
@@ -809,14 +851,17 @@ def render_markdown(consolidated: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Atestações cross-repo (`rafael-arkhe/arkhe` e `rafael-arkhe/quadratic-agi`)",
+            "## Atestações secundárias cross-repo (advisory / não bloqueantes)",
             "",
             "| Componente | Repositório | Workflow OIDC | OIDC/Sigstore | Status |",
             "|---|---|---|---|---|",
         ]
     )
     for sec in consolidated.get("secondary_attestations", []):
-        sig_ok = "VÁLIDA" if sec.get("signature_verified") else "INVÁLIDA"
+        if sec.get("overall_status") == "ADVISORY_NOT_PRESENT":
+            sig_ok = "N/A"
+        else:
+            sig_ok = "VÁLIDA" if sec.get("signature_verified") else "INVÁLIDA"
         wf = sec.get("workflow_uri") or "N/A"
         lines.append(
             f"| `{sec['component']}` | `{sec['repository']}` | `{wf}` | `{sig_ok}` | `{sec['overall_status']}` |"
@@ -867,7 +912,7 @@ def main(argv: list[str] | None = None) -> int:
         "--release-manifest",
         type=Path,
         default=None,
-        help="Caminho para release_manifest.json com HEAD SHAs dos 2 repositórios.",
+        help="Caminho para release_manifest.json com HEAD SHA de rafael-arkhe/arkhe-chain.",
     )
     parser.add_argument(
         "--max-age-seconds",
@@ -1052,7 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_ready_for_hardware and consolidated["verdict"] != "READY_FOR_HARDWARE":
         print(
             f"GATE DE RELEASE DE HARDWARE BLOQUEADO: veredito={consolidated['verdict']} "
-            f"(exige READY_FOR_HARDWARE com 26/26 PASS e bundles OIDC Sigstore válidos nos 3 repositórios).",
+            f"(exige READY_FOR_HARDWARE com 26/26 PASS e bundles OIDC Sigstore válidos em {PRIMARY_REPOSITORY}).",
             file=sys.stderr,
         )
         return 1

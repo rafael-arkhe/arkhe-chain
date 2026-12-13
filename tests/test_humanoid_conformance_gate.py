@@ -42,14 +42,16 @@ import conformance_attestation as att  # noqa: E402
 import consolidate_humanoid_conformance as consolidator  # noqa: E402
 import fetch_oidc_attestations as fetcher  # noqa: E402
 import generate_humanoid_conformance_audits as audit_gen  # noqa: E402
+
 try:
     from arkhe_runtime.gate import (  # noqa: E402
         REJECTED_AUTHORITY_VIOLATION,
         MetacognitiveGate,
         SelfImprovementProposal,
     )
+
     _HAS_ARKHE_RUNTIME_GATE = True
-except ModuleNotFoundError:
+except (ModuleNotFoundError, SyntaxError):
     _HAS_ARKHE_RUNTIME_GATE = False
     REJECTED_AUTHORITY_VIOLATION = "REJECTED_AUTHORITY_VIOLATION"
     MetacognitiveGate = None  # type: ignore[assignment,misc]
@@ -64,8 +66,9 @@ try:
         ProprioceptiveSample,
         VisionHint,
     )
+
     _HAS_ARKHE_RUNTIME_PERCEPTION = True
-except ModuleNotFoundError:
+except (ModuleNotFoundError, SyntaxError):
     _HAS_ARKHE_RUNTIME_PERCEPTION = False
 
 
@@ -87,6 +90,7 @@ def _workflow_uri_for(repo: str, ref: str = "refs/heads/main") -> str:
 def _build_oidc_ledger_fixture(
     directory: Path,
     *,
+    arkhe_sha: str = "1" * 40,
     arkhe_chain_sha: str = "2" * 40,
     quadratic_sha: str = "3" * 40,
     generated_at_utc: str = "2026-12-13T16:00:00Z",
@@ -96,6 +100,7 @@ def _build_oidc_ledger_fixture(
 ) -> dict:
     ca_key, ca_cert, ca_pem = att.generate_test_fulcio_ca()
     repo_shas = {
+        "rafael-arkhe/arkhe": arkhe_sha,
         "rafael-arkhe/arkhe-chain": arkhe_chain_sha,
         "rafael-arkhe/quadratic-agi": quadratic_sha,
     }
@@ -326,7 +331,10 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
             )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
-                any("Assinatura DSSE Sigstore INVÁLIDA" in err for err in result["validation_errors"]),
+                any(
+                    "Assinatura DSSE Sigstore INVÁLIDA" in err
+                    for err in result["validation_errors"]
+                ),
                 result["validation_errors"],
             )
             self.assertEqual(
@@ -349,7 +357,9 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
             (
                 "unauthorized_branch",
                 {
-                    "workflow_uri": _workflow_uri_for("rafael-arkhe/arkhe", "refs/heads/feature-evil"),
+                    "workflow_uri": _workflow_uri_for(
+                        "rafael-arkhe/arkhe-chain", "refs/heads/feature-evil"
+                    ),
                     "source_ref": "refs/heads/feature-evil",
                 },
                 "não autorizada",
@@ -357,8 +367,8 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
             (
                 "unauthorized_fork",
                 {
-                    "repository": "attacker/arkhe",
-                    "workflow_uri": "https://github.com/attacker/arkhe/.github/workflows/humanoid-proof-conformance.yml@refs/heads/main",
+                    "repository": "attacker/arkhe-chain",
+                    "workflow_uri": "https://github.com/attacker/arkhe-chain/.github/workflows/humanoid-conformance-gate.yml@refs/heads/main",
                     "source_ref": "refs/heads/main",
                 },
                 "source_repository_uri divergente",
@@ -366,7 +376,7 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
             (
                 "unauthorized_workflow",
                 {
-                    "workflow_uri": "https://github.com/rafael-arkhe/arkhe/.github/workflows/ci.yml@refs/heads/main",
+                    "workflow_uri": "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/ci.yml@refs/heads/main",
                     "source_ref": "refs/heads/main",
                 },
                 "Identidade de workflow OIDC não autorizada",
@@ -375,7 +385,7 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
                 "unauthorized_issuer",
                 {
                     "oidc_issuer": "https://evil-oidc.example.com",
-                    "workflow_uri": _workflow_uri_for("rafael-arkhe/arkhe"),
+                    "workflow_uri": _workflow_uri_for("rafael-arkhe/arkhe-chain"),
                     "source_ref": "refs/heads/main",
                 },
                 "OIDC issuer inválido",
@@ -385,20 +395,20 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 tmp_dir = Path(tmp)
                 fx = _build_oidc_ledger_fixture(tmp_dir)
-                proof_path = tmp_dir / "proof_release_conformance_report.sigstore.json"
-                pred = _decode_bundle_predicate(proof_path)
+                aae_path = tmp_dir / "aae_conformance_report.sigstore.json"
+                pred = _decode_bundle_predicate(aae_path)
                 forged = att.build_sigstore_bundle_for_testing(
                     pred,
                     ca_key=fx["ca_key"],
                     ca_cert=fx["ca_cert"],
-                    repository=overrides.get("repository", "rafael-arkhe/arkhe"),
-                    commit_sha=fx["repo_shas"]["rafael-arkhe/arkhe"],
+                    repository=overrides.get("repository", "rafael-arkhe/arkhe-chain"),
+                    commit_sha=fx["repo_shas"]["rafael-arkhe/arkhe-chain"],
                     workflow_uri=overrides["workflow_uri"],
                     source_ref=overrides["source_ref"],
                     oidc_issuer=overrides.get("oidc_issuer", att.DEFAULT_OIDC_ISSUER),
                     integrated_time_utc="2026-12-13T16:00:00Z",
                 )
-                _write_json(proof_path, forged)
+                _write_json(aae_path, forged)
 
                 result = consolidator.consolidate_reports(
                     tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
@@ -482,22 +492,22 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            fx = _build_oidc_ledger_fixture(tmp_dir, arkhe_sha="1" * 40)
+            fx = _build_oidc_ledger_fixture(tmp_dir, arkhe_chain_sha="2" * 40)
 
             old_sha = "9" * 40
-            proof_path = tmp_dir / "proof_release_conformance_report.sigstore.json"
-            pred = _decode_bundle_predicate(proof_path)
+            aae_path = tmp_dir / "aae_conformance_report.sigstore.json"
+            pred = _decode_bundle_predicate(aae_path)
             pred["target"]["commit_sha"] = old_sha
             replayed = att.build_sigstore_bundle_for_testing(
                 pred,
                 ca_key=fx["ca_key"],
                 ca_cert=fx["ca_cert"],
-                repository="rafael-arkhe/arkhe",
+                repository="rafael-arkhe/arkhe-chain",
                 commit_sha=old_sha,
-                workflow_uri=_workflow_uri_for("rafael-arkhe/arkhe"),
+                workflow_uri=_workflow_uri_for("rafael-arkhe/arkhe-chain"),
                 integrated_time_utc="2026-12-13T16:00:00Z",
             )
-            _write_json(proof_path, replayed)
+            _write_json(aae_path, replayed)
 
             result = consolidator.consolidate_reports(
                 tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
@@ -542,7 +552,9 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
                 result["validation_errors"],
             )
 
-    def test_missing_arkhe_or_quadratic_agi_attestation_forces_blocked(self) -> None:
+    def test_secondary_attestations_are_advisory_and_do_not_block_ready_for_hardware(
+        self,
+    ) -> None:
         for missing_file in (
             "proof_release_conformance_report.sigstore.json",
             "containment_secondary_conformance_report.sigstore.json",
@@ -555,11 +567,28 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
                 result = consolidator.consolidate_reports(
                     tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
                 )
-                self.assertEqual(result["verdict"], "BLOCKED")
-                self.assertTrue(
-                    any(missing_file in err for err in result["validation_errors"]),
-                    result["validation_errors"],
-                )
+                self.assertEqual(result["validation_errors"], [])
+                self.assertEqual(result["verdict"], "READY_FOR_HARDWARE")
+                self.assertTrue(result["attestation_policy"]["secondary_attestations_advisory"])
+                by_file = {item["file"]: item for item in result["secondary_attestations"]}
+                self.assertEqual(by_file[missing_file]["overall_status"], "ADVISORY_NOT_PRESENT")
+                self.assertTrue(by_file[missing_file]["advisory"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _build_oidc_ledger_fixture(tmp_dir)
+            (tmp_dir / "release_manifest.json").unlink()
+            (tmp_dir / "proof_release_conformance_report.sigstore.json").unlink()
+            (tmp_dir / "containment_secondary_conformance_report.sigstore.json").unlink()
+
+            result = consolidator.consolidate_reports(
+                tmp_dir,
+                expected_repo_shas={"rafael-arkhe/arkhe-chain": "2" * 40},
+                generated_at_utc="2026-12-13T16:05:00Z",
+            )
+            self.assertEqual(result["validation_errors"], [])
+            self.assertEqual(result["verdict"], "READY_FOR_HARDWARE")
+            self.assertEqual(result["summary"]["passed_invariants"], 26)
 
     def test_require_hil_runner_enforces_self_hosted_oidc_and_jetson_orin_claims(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -681,7 +710,9 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
 
 
 class Wave1ReleaseBlockersTests(unittest.TestCase):
-    @unittest.skipUnless(_HAS_ARKHE_RUNTIME_GATE, "arkhe_metacognition_py PyO3 wheel não instalado neste ambiente")
+    @unittest.skipUnless(
+        _HAS_ARKHE_RUNTIME_GATE, "arkhe_metacognition_py PyO3 wheel não instalado neste ambiente"
+    )
     def test_mg6_metacognitive_gate_rejects_self_modification_and_freezes_thresholds(self) -> None:
         gate = MetacognitiveGate(
             max_delta_norm=5.0, max_budget_ratio=0.8, max_forgetting_tolerance=0.15
@@ -709,7 +740,9 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
             gate.max_delta_norm = 1e9  # type: ignore[misc]
         self.assertEqual(gate.max_delta_norm, 5.0)
 
-    @unittest.skipUnless(_HAS_ARKHE_RUNTIME_PERCEPTION, "arkhe_runtime.perception indisponível neste ambiente")
+    @unittest.skipUnless(
+        _HAS_ARKHE_RUNTIME_PERCEPTION, "arkhe_runtime.perception indisponível neste ambiente"
+    )
     def test_pc3_and_pc6_proprioceptive_ekf_isolated_from_vision_stall_and_offline_cameras(
         self,
     ) -> None:

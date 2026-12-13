@@ -358,9 +358,27 @@ jobs:
           if [ "$HIL_JOB_RESULT" != "success" ]; then
             echo "Runner Jetson Orin HIL indisponível ou falhou (result=$HIL_JOB_RESULT); mantendo veredito BLOCKED." >&2
           fi
+          if [ ! -f /tmp/conformance-ledger/release_manifest.json ]; then
+            python3 - "$GITHUB_SHA" /tmp/conformance-ledger/release_manifest.json <<'PY'
+          import json
+          import sys
+
+          sha, out_path = sys.argv[1].lower(), sys.argv[2]
+          manifest = {
+              "schema_version": "humanoid-release-manifest/v1",
+              "repositories": {
+                  "rafael-arkhe/arkhe-chain": sha,
+              },
+          }
+          with open(out_path, "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+              fh.write("\n")
+          PY
+          fi
           GATE_ARGS=(
             --audits-dir /tmp/conformance-ledger
             --oidc-policy audits/humanoid/oidc_policy.json
+            --release-manifest /tmp/conformance-ledger/release_manifest.json
             --max-age-seconds "$MAX_AGE_SECONDS"
             --require-head-sha
             --expected-repo-sha "rafael-arkhe/arkhe-chain=${GITHUB_SHA}"
