@@ -283,6 +283,7 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
                 evidence_ids,
                 record_digest,
             },
+            custody_receipt: None,
         })
     }
 }

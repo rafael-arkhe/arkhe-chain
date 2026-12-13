@@ -1,6 +1,7 @@
 //! Broker daemon configuration and OS UID / credential boundary enforcement.
 
-use crate::{kms::KmsSignerConfig, providers::ProviderAdapterConfig};
+use crate::kms::KmsSignerConfig;
+pub use crate::providers::ProviderAdapterConfig;
 use arkhe_barrier::{
     parse_sealed_digest_hex, verify_sealed_qualification_digest, BarrierQualification,
     ChannelPolicyBinding, HostIsolationPolicy,
@@ -9,6 +10,21 @@ use arkhe_gate::{Capability, Gate};
 use arkhe_state::Kind as StateKind;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// Compute the deterministic BLAKE3 evidence digest binding a sealed
+/// `runtime-unified-contract.json` rootless Podman + Seccomp profile to a
+/// signed [`BarrierQualification`].
+pub fn compute_runtime_contract_evidence_digest(
+    contract_bytes: &[u8],
+    seccomp_profile_sha256: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"AKG:BARRIER:RUNTIME_CONTRACT:v1\0");
+    hasher.update(seccomp_profile_sha256.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(contract_bytes);
+    *hasher.finalize().as_bytes()
+}
 
 /// Serializable capability entry converted into [`arkhe_gate::Capability`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

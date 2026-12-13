@@ -46,6 +46,38 @@ async fn ask(
     match state.pipeline.ask(&tenant, &req.query).await {
         Ok(mut response) => {
             metrics::counter!("arkhe_gate_decisions_total","decision"=>"accepted").increment(1);
+            if let Some(custody) = &state.custody {
+                let commit_req = match custody_client::build_custody_commit_request(
+                    &tenant, &req.query, &response,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracing::error!(error = %err, "custody commit request rejected");
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":"custody_commit_invalid","detail":err})),
+                        )
+                            .into_response();
+                    }
+                };
+                match custody
+                    .commit(&commit_req)
+                    .instrument(tracing::info_span!("arkhe.ask.custody.commit"))
+                    .await
+                {
+                    Ok(receipt) => {
+                        response.custody_receipt = Some(receipt);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "arkhe-custody commit failed");
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":"custody_service_unavailable"})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             if let Some(journal) = &state.journal {
                 match journal
                     .record_with_custody(&response.citation_proof)
@@ -167,6 +199,36 @@ impl IntoResponse for AskError {
     }
 }
 
+async fn get_proof(
+    State(state): State<AppState>,
+    Extension(Tenant(_tenant)): Extension<Tenant>,
+    Path(receipt_id): Path<String>,
+) -> Response {
+    let Some(custody) = &state.custody else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "custody_service_not_configured"})),
+        )
+            .into_response();
+    };
+    match custody.get_proof(&receipt_id).await {
+        Ok(Some(bundle)) => (StatusCode::OK, Json(bundle)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "proof_not_found"})),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "arkhe-custody proof lookup failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "custody_service_unavailable"})),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// Explicit development/test router using the X-Tenant-Id placeholder.
 pub fn router(store: Box<dyn ChunkStore>, llm: Box<dyn LlmProvider>) -> Router {
     telemetry::instrument(
@@ -233,6 +295,10 @@ fn routes_with_snapshot_keys(
     journal: Option<Arc<dyn events::ProofJournal>>,
     pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
 ) -> Router {
+    let mut pipeline = AskPipeline::new(store, llm);
+    if let Some(trust) = snapshot_trust {
+        pipeline = pipeline.with_snapshot_trust(trust);
+    }
     Router::new()
         .route("/v1/ask", post(ask))
         .route("/v1/ask/receipts/{receipt_id}", get(get_receipt))

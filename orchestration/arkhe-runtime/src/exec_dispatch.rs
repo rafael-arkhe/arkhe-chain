@@ -559,3 +559,106 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
         }
     }
 }
+
+/// Production runtime dispatch router:
+/// - External effect intents (`is_external_effect_intent`) are enqueued as fenced
+///   jobs into `PgBrokerDispatchEnqueue` for execution by the isolated `arkhe-broker-daemon`.
+/// - Local non-external intents are admitted locally via `ExecAdapterCapabilityExecutor`.
+///
+/// Holds ZERO external provider credentials and ZERO broker signing keys.
+pub struct BrokerRoutedCapabilityExecutor<
+    C: EvidenceCommitter + Send + Sync + 'static,
+    Q: BrokerDispatchEnqueue + Send + Sync + 'static,
+> {
+    tenant_id: String,
+    policy: PolicyBinding,
+    queue: Arc<Q>,
+    local_executor: Arc<ExecAdapterCapabilityExecutor<C>>,
+}
+
+impl<
+        C: EvidenceCommitter + Send + Sync + 'static,
+        Q: BrokerDispatchEnqueue + Send + Sync + 'static,
+    > BrokerRoutedCapabilityExecutor<C, Q>
+{
+    pub fn new(
+        tenant_id: impl Into<String>,
+        policy: PolicyBinding,
+        queue: Arc<Q>,
+        local_executor: Arc<ExecAdapterCapabilityExecutor<C>>,
+    ) -> Self {
+        Self {
+            tenant_id: tenant_id.into(),
+            policy,
+            queue,
+            local_executor,
+        }
+    }
+}
+
+#[async_trait]
+impl<
+        C: EvidenceCommitter + Send + Sync + 'static,
+        Q: BrokerDispatchEnqueue + Send + Sync + 'static,
+    > AsyncCapabilityExecutor for BrokerRoutedCapabilityExecutor<C, Q>
+{
+    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        if !is_external_effect_intent(&intent.intent_type) {
+            return self.local_executor.execute(intent).await;
+        }
+
+        let intent_digest = intent.digest();
+        let operation_id = intent.operation_id();
+        let action = intent_action_name(&intent.intent_type).to_owned();
+        let scope = self.policy.policy_id.clone();
+        let required_channels = vec!["Network".to_owned()];
+        let payload = json!({
+            "intent_digest": intent_digest.to_hex(),
+            "operation_id": operation_id.to_hex(),
+            "intent_type": format!("{:?}", intent.intent_type),
+            "target": intent.target.to_hex(),
+            "parameters_digest": intent.parameters_digest.to_hex(),
+        });
+        let authorization_ref = Digest32::blake3(
+            b"AKG:RUNTIME:BROKER_ENQUEUE_AUTHZ:v1\0",
+            &[
+                intent_digest.0.as_slice(),
+                self.policy.policy_digest.0.as_slice(),
+            ]
+            .concat(),
+        );
+        let admission_digest = FencedDispatchJob::compute_admission_digest(
+            &self.tenant_id,
+            &intent.requested_by,
+            operation_id,
+            self.policy.policy_digest,
+            authorization_ref,
+            &action,
+            &scope,
+            &required_channels,
+            &payload,
+        );
+        let job = FencedDispatchJob {
+            tenant_id: self.tenant_id.clone(),
+            requested_by: intent.requested_by.clone(),
+            operation_id,
+            policy_digest: self.policy.policy_digest,
+            authorization_ref,
+            action,
+            scope,
+            required_channels,
+            payload,
+            admission_digest,
+        };
+        let enqueued = self.queue.enqueue(&job).await?;
+        serde_json::to_vec(&json!({
+            "dispatch_mode": "broker_enqueued",
+            "operation_id": enqueued.operation_id,
+            "state": enqueued.state,
+            "fence": enqueued.fence,
+            "authorization_ref": enqueued.authorization_ref,
+            "admission_digest": enqueued.admission_digest,
+        }))
+        .map_err(|e| format!("failed to encode broker enqueue receipt: {e}"))
+    }
+}

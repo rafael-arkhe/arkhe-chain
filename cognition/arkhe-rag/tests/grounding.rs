@@ -297,6 +297,118 @@ fn included_hit_grounds_and_a_different_root_does_not() {
 }
 
 #[test]
+fn ground_included_with_checkpoint_rejects_unauthenticated_roots_and_accepts_signed() {
+    use arkhe_rag::{
+        ground_included_with_checkpoint, SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
+    };
+    use ed25519_dalek::SigningKey;
+
+    let documents = vec![
+        Document {
+            id: "pay".into(),
+            text: "pagamento exige aprovacao humana".into(),
+        },
+        Document {
+            id: "export".into(),
+            text: "exportacao exige consentimento explicito".into(),
+        },
+    ];
+    let index = Bm25Index::new(documents.clone(), 1.2, 0.75).unwrap();
+    let hits = vec![
+        Hit {
+            id: "pay".into(),
+            score: 1.0,
+        },
+        Hit {
+            id: "export".into(),
+            score: 0.5,
+        },
+    ];
+    let leaves = vec![
+        documents[0].text.as_bytes().to_vec(),
+        documents[1].text.as_bytes().to_vec(),
+    ];
+    let (root, proof) = build_root_and_proof(&leaves, 0).unwrap();
+
+    let sk = SigningKey::from_bytes(&[0x51u8; 32]);
+    let trust =
+        SnapshotCheckpointTrust::single_key("snap-authority-1", sk.verifying_key().to_bytes());
+    let valid_cp = SignedSnapshotCheckpoint::sign(
+        "local",
+        "snap-v1",
+        root,
+        hits.len(),
+        1_760_000_000,
+        "snap-authority-1",
+        &sk,
+    )
+    .unwrap();
+
+    // Missing checkpoint rejected.
+    assert!(ground_included_with_checkpoint(
+        b"q",
+        b"a",
+        vec![cite_document(&documents[0])],
+        &index,
+        &hits,
+        "local",
+        "alice",
+        0,
+        &proof,
+        &root,
+        None,
+        &trust,
+    )
+    .is_err());
+
+    // Forged checkpoint signature rejected.
+    let rogue = SigningKey::from_bytes(&[0x99u8; 32]);
+    let forged_cp = SignedSnapshotCheckpoint::sign(
+        "local",
+        "snap-v1",
+        root,
+        hits.len(),
+        1_760_000_000,
+        "snap-authority-1",
+        &rogue,
+    )
+    .unwrap();
+    assert!(ground_included_with_checkpoint(
+        b"q",
+        b"a",
+        vec![cite_document(&documents[0])],
+        &index,
+        &hits,
+        "local",
+        "alice",
+        0,
+        &proof,
+        &root,
+        Some(&forged_cp),
+        &trust,
+    )
+    .is_err());
+
+    // Valid signed snapshot checkpoint accepted.
+    let (grounded, _) = ground_included_with_checkpoint(
+        b"q",
+        b"a",
+        vec![cite_document(&documents[0])],
+        &index,
+        &hits,
+        "local",
+        "alice",
+        0,
+        &proof,
+        &root,
+        Some(&valid_cp),
+        &trust,
+    )
+    .unwrap();
+    assert!(grounded.grounded);
+}
+
+#[test]
 fn empty_hit_and_blank_identity_fail_closed() {
     let documents = vec![Document {
         id: "pay".into(),

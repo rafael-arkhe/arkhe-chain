@@ -64,6 +64,18 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
     Ok(())
 }
 
+fn env_flag_true(name: &str) -> bool {
+    env::var(name)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args().nth(1).as_deref() == Some("migrate") {
