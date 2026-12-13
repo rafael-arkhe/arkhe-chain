@@ -32,8 +32,9 @@ use arkhe_governance::activation::ActivationError;
 use arkhe_governance::policy_bundle::{SignaturePolicy, SignedPolicyBundle, TrustStore};
 use arkhe_kernel::activation_sqlite::SqliteActivationStore;
 use arkhe_kernel::governed_execution::{
-    execute_governed_with_review, parse_blake3_digest, ContestationError, ContestationRecord,
-    CorrectionError, CorrectionRecord, ExecutionReceipt, MmrCheckpoint, MmrLeafKind, MmrLog,
+    finalize_governed_execution, parse_blake3_digest, prepare_governed_execution_with_review,
+    ContestationError, ContestationRecord, CorrectionError, CorrectionRecord, ExecutionReceipt,
+    GovernedOutcome, GovernedPreparationOutcome, MmrCheckpoint, MmrLeafKind, MmrLog,
     ReceiptOutcome, ResolutionError, ResolutionOutcome, ResolutionRecord, ReviewApproval,
 };
 use arkhe_l10n::Locale;
@@ -45,8 +46,19 @@ use axum::{Json, Router};
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
+
+/// Default upper bound on concurrent `spawn_blocking` SQLite/broker tasks per governed gateway.
+pub const DEFAULT_MAX_BLOCKING_CONCURRENCY: usize = 32;
+
+/// Async capability effect callback executed strictly outside SQLite and broker mutex locks.
+pub type AsyncEffectFn = dyn Fn(WorkIntent, Vec<u8>) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>
+    + Send
+    + Sync;
 
 #[cfg(feature = "sqlite-dispatch")]
 use arkhe_governance::authenticated::AuthenticatedResolver;
@@ -274,6 +286,7 @@ pub struct GovernedGatewayState {
     pub checkpoint_signer: SigningKey,
     pub clock: Arc<ClockFn>,
     pub effect: Arc<EffectFn>,
+    pub async_effect: Option<Arc<AsyncEffectFn>>,
     pub evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
     #[cfg(feature = "sqlite-dispatch")]
     dispatch_broker: Option<Arc<Mutex<MountedCapabilityBroker>>>,
@@ -322,10 +335,24 @@ impl GovernedGatewayState {
             checkpoint_signer,
             clock,
             effect,
+            async_effect: None,
             evidence_mirror: None,
             #[cfg(feature = "sqlite-dispatch")]
             dispatch_broker: None,
         }
+    }
+
+    /// Attach a native async capability effect (e.g., `AllowlistedCapabilityExecutor::execute_with_agi_metrics_async`)
+    /// that is awaited directly on the Tokio runtime outside all SQLite and broker locks.
+    pub fn with_async_effect(mut self, effect: Arc<AsyncEffectFn>) -> Self {
+        self.async_effect = Some(effect);
+        self
+    }
+
+    /// Override the maximum number of concurrent `spawn_blocking` tasks permitted for SQLite/broker I/O.
+    pub fn with_max_blocking_concurrency(mut self, max: usize) -> Self {
+        self.blocking_semaphore = Arc::new(Semaphore::new(max.max(1)));
+        self
     }
 
     /// Configure the trust store of authorized contestation signers.
@@ -611,7 +638,9 @@ pub async fn replay_pending_mirrors(
 
 /// Spawn a background worker that periodically replays any failed `PgWormGraph`
 /// mirror writes retained in local SQLite WAL without re-executing external effects.
-pub fn spawn_mirror_replay_worker(state: Arc<GovernedGatewayState>) -> tokio::task::JoinHandle<()> {
+pub fn spawn_mirror_replay_worker(
+    state: Arc<GovernedGatewayState>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -812,6 +841,151 @@ fn authenticate(
         ));
     }
     Ok(())
+}
+
+async fn run_blocking<T, F>(
+    state: &Arc<GovernedGatewayState>,
+    locale: Locale,
+    f: F,
+) -> Result<T, HttpApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<GovernedGatewayState>) -> Result<T, HttpApiError> + Send + 'static,
+{
+    let _permit = state
+        .blocking_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            governed_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "GOVERNED_STORE_LOCK_POISONED",
+                "http.error.GOVERNED_STORE_LOCK_POISONED",
+            )
+        })?;
+    let state_clone = Arc::clone(state);
+    tokio::task::spawn_blocking(move || f(state_clone))
+        .await
+        .map_err(|_| {
+            governed_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "GOVERNED_STORE_LOCK_POISONED",
+                "http.error.GOVERNED_STORE_LOCK_POISONED",
+            )
+        })?
+}
+
+fn build_outcome_response(
+    core: &mut GovernedCore,
+    state: &GovernedGatewayState,
+    outcome: GovernedOutcome,
+    now: i64,
+    locale: Locale,
+) -> Result<(StatusCode, GovernedExecuteResponse), HttpApiError> {
+    let receipt_proof = core.mmr.prove(outcome.receipt_leaf_index).map_err(|_| {
+        governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "MMR_PROVE_FAILED",
+            "http.error.MMR_PROVE_FAILED",
+        )
+    })?;
+
+    let (activation_leaf_hex, activation_proof) = match outcome.activation_leaf_index {
+        Some(idx) => {
+            let leaf = core
+                .mmr
+                .entries()
+                .get(usize::try_from(idx).unwrap_or(usize::MAX))
+                .map(|e| hex::encode(e.record));
+            let proof = core.mmr.prove(idx).ok();
+            (leaf, proof)
+        }
+        None => (None, None),
+    };
+
+    let checkpoint = core
+        .mmr
+        .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
+        .map_err(|_| {
+            governed_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "MMR_CHECKPOINT_FAILED",
+                "http.error.MMR_CHECKPOINT_FAILED",
+            )
+        })?;
+
+    // Retain signed receipt & checkpoint durably in local SQLite WAL before async PgWormGraph mirror.
+    enqueue_receipt_and_checkpoint_for_mirror(&mut core.store, &outcome.receipt, &checkpoint, now)
+        .map_err(|_| {
+            governed_decision_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "STORAGE_ERROR",
+                "STORAGE_ERROR",
+                "http.error.STORAGE_ERROR",
+            )
+        })?;
+
+    let mut reason = None;
+    let mut action_digest = None;
+    let mut policy_digest = None;
+    let mut activation_event_digest = None;
+    let mut contested_receipt_digest = None;
+    let mut contestation_digest = None;
+
+    let (status, decision) = match &outcome.receipt.outcome {
+        ReceiptOutcome::Executed { .. } => (StatusCode::OK, "ALLOWED"),
+        ReceiptOutcome::ReviewRequired {
+            action_digest: ad,
+            policy_digest: pd,
+            activation_event_digest: aed,
+            reason: r,
+        } => {
+            reason = Some(r.clone());
+            action_digest = Some(ad.clone());
+            policy_digest = Some(pd.clone());
+            activation_event_digest = Some(aed.clone());
+            (StatusCode::CONFLICT, "REVIEW_REQUIRED")
+        }
+        ReceiptOutcome::ContestedBlocked {
+            contested_receipt_digest: crd,
+            contestation_digest: cd,
+            reason: r,
+        } => {
+            reason = Some(r.clone());
+            contested_receipt_digest = Some(crd.clone());
+            contestation_digest = Some(cd.clone());
+            (StatusCode::CONFLICT, "CONTESTATION_ACTIVE")
+        }
+        ReceiptOutcome::Rejected { reason: r } => {
+            reason = Some(r.clone());
+            (StatusCode::FORBIDDEN, "DENIED")
+        }
+    };
+
+    Ok((
+        status,
+        GovernedExecuteResponse {
+            decision: decision.into(),
+            reason,
+            action_digest,
+            policy_digest,
+            activation_event_digest,
+            contested_receipt_digest,
+            contestation_digest,
+            output_hex: outcome.output.map(hex::encode),
+            receipt: outcome.receipt,
+            receipt_proof,
+            activation_leaf_hex,
+            activation_proof,
+            checkpoint,
+        },
+    ))
 }
 
 async fn activate_policy(
@@ -1088,18 +1262,14 @@ async fn governed_execute(
                 "http.error.GOVERNED_STORE_LOCK_POISONED",
             )
         })?;
-
-        let effect = Arc::clone(&state.effect);
-        #[cfg(feature = "sqlite-dispatch")]
-        let broker_opt = state.dispatch_broker.clone();
         let core_ref = &mut *core;
-        let outcome = execute_governed_with_review(
+        let prep = prepare_governed_execution_with_review(
             &mut core_ref.store,
             &mut core_ref.mmr,
-            &req.policy_id,
-            &intent,
-            &action_input,
-            req.approval.as_ref(),
+            &policy_id,
+            &intent_p1,
+            &action_input_p1,
+            approval_p1.as_ref(),
             &state.policy_trust,
             &state.reviewer_trust,
             &state.receipt_key_id,
@@ -1213,32 +1383,46 @@ async fn governed_execute(
                     "MMR_PROVE_FAILED",
                     "http.error.MMR_PROVE_FAILED",
                 )
-            })?;
+            })?
+        }
 
-        let (activation_leaf_hex, activation_proof) = match outcome.activation_leaf_index {
-            Some(idx) => {
-                let leaf = core_ref
-                    .mmr
-                    .entries()
-                    .get(usize::try_from(idx).unwrap_or(usize::MAX))
-                    .map(|e| hex::encode(e.record));
-                let proof = core_ref.mmr.prove(idx).ok();
-                (leaf, proof)
-            }
-            None => (None, None),
-        };
-
-        let checkpoint = core_ref
-            .mmr
-            .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
-            .map_err(|_| {
-                governed_error(
+        #[cfg(not(feature = "sqlite-dispatch"))]
+        {
+            let effect_res = if let Some(async_effect) = &state.async_effect {
+                (async_effect)(intent.clone(), action_input.clone()).await
+            } else {
+                let intent_eff = intent.clone();
+                let input_eff = action_input.clone();
+                let _permit = state
+                    .blocking_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| {
+                        governed_decision_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            locale,
+                            "STORAGE_ERROR",
+                            "STORAGE_ERROR",
+                            "http.error.STORAGE_ERROR",
+                        )
+                    })?;
+                let effect = Arc::clone(&state.effect);
+                tokio::task::spawn_blocking(move || (effect)(&intent_eff, &input_eff))
+                    .await
+                    .map_err(|e| format!("effect task panicked: {e}"))
+                    .and_then(|r| r)
+            };
+            effect_res.map_err(|_| {
+                governed_decision_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     locale,
                     "MMR_CHECKPOINT_FAILED",
                     "http.error.MMR_CHECKPOINT_FAILED",
                 )
-            })?;
+            })?
+        }
+    };
 
         // Retain signed receipt & checkpoint durably in local SQLite WAL before async PgWormGraph mirror.
         enqueue_receipt_and_checkpoint_for_mirror(
@@ -2156,7 +2340,7 @@ async fn admin_reconcile_uncertain(
             "DISPATCH_BROKER_NOT_MOUNTED",
             "http.error.DISPATCH_BROKER_NOT_MOUNTED",
         ));
-    };
+    }
 
     req.verdict.verify(&state.operator_trust).map_err(|_| {
         governed_decision_error(
@@ -2501,6 +2685,7 @@ pub fn build_mounted_router(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0)
     });
+    let executor_for_sync = Arc::clone(&executor_for_effect);
     let effect: Arc<EffectFn> = Arc::new(move |intent, input| {
         let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
             transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {
@@ -2520,7 +2705,32 @@ pub fn build_mounted_router(
             perturbed: None,
             rsi_step_delta: None,
         };
-        executor_for_effect.execute_with_agi_metrics(intent, input, &agi_metrics)
+        executor_for_sync.execute_with_agi_metrics(intent, input, &agi_metrics)
+    });
+    let async_effect: Arc<AsyncEffectFn> = Arc::new(move |intent, input| {
+        let exec = Arc::clone(&executor_for_effect);
+        Box::pin(async move {
+            let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
+                transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {
+                    prev: arkhe_agi_lean_bridge::AgiStateMetrics {
+                        safety_e6: 950_000,
+                        utility_e6: 850_000,
+                        capability_e6: 800_000,
+                    },
+                    prev_violations: 0,
+                    next: arkhe_agi_lean_bridge::AgiStateMetrics {
+                        safety_e6: 950_000,
+                        utility_e6: 850_000,
+                        capability_e6: 850_000,
+                    },
+                    next_violations: 0,
+                },
+                perturbed: None,
+                rsi_step_delta: None,
+            };
+            exec.execute_with_agi_metrics_async(&intent, &input, &agi_metrics)
+                .await
+        })
     });
 
     let mut state = GovernedGatewayState::new(
@@ -2536,6 +2746,7 @@ pub fn build_mounted_router(
         clock,
         effect,
     )
+    .with_async_effect(async_effect)
     .with_contester_trust(contester_trust)
     .with_corrector_trust(corrector_trust)
     .with_resolver_trust(resolver_trust)

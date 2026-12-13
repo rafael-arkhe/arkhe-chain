@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+pub mod constitutional;
+
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,

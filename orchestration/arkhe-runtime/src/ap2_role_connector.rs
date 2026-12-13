@@ -253,12 +253,16 @@ fn extract_holder_ed25519_key(payload: &Map<String, Value>) -> Result<[u8; 32], 
         .map_err(|_| "cnf.jwk.x deve decodificar para 32 bytes".into())
 }
 
-fn verify_sd_jwt(
+fn verify_sd_jwt<F>(
     compact_sd_jwt: &str,
     trusted_issuers: &BTreeMap<String, [u8; 32]>,
     expected_aud: &str,
     now: i64,
-) -> Result<VerifiedSdJwt, String> {
+    consume_nonce: F,
+) -> Result<VerifiedSdJwt, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
     if compact_sd_jwt.is_empty() || compact_sd_jwt.len() > 65536 {
         return Err("SD-JWT vazio ou acima do limite de tamanho".into());
     }
@@ -444,12 +448,11 @@ fn current_unix_secs() -> Result<i64, String> {
 /// Persistent or in-memory single-use `kb+jwt` challenge nonce store.
 #[async_trait]
 pub trait Ap2NonceStore: Send + Sync {
-    async fn store_nonce(
+    async fn insert_nonce(
         &self,
         role_id: &str,
         nonce: &str,
         expires_at: i64,
-        now: i64,
     ) -> Result<(), String>;
 
     async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String>;
@@ -485,7 +488,7 @@ impl Ap2NonceStore for InMemoryAp2NonceStore {
         Ok(())
     }
 
-    async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String> {
+    pub fn consume_sync(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String> {
         let mut store = self
             .nonces
             .lock()
@@ -501,7 +504,24 @@ impl Ap2NonceStore for InMemoryAp2NonceStore {
     }
 }
 
-/// Durable PostgreSQL-backed single-use `kb+jwt` challenge nonce store.
+#[async_trait]
+impl Ap2NonceStore for InMemoryAp2NonceStore {
+    async fn insert_nonce(
+        &self,
+        role_id: &str,
+        nonce: &str,
+        issued_at: i64,
+        expires_at: i64,
+    ) -> Result<(), String> {
+        self.insert_sync(role_id, nonce, expires_at, issued_at)
+    }
+
+    async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String> {
+        self.consume_sync(role_id, nonce, now)
+    }
+}
+
+/// PostgreSQL-backed persistent single-use challenge nonce store (`ap2_challenge_nonces`).
 ///
 /// Persists issued challenge nonces in `ap2_challenge_nonces` so pending
 /// challenges survive restarts and replayed nonces are atomically rejected.
@@ -520,6 +540,7 @@ impl PgAp2NonceStore {
         Ok(Self { pool })
     }
 
+    /// Ensures the `ap2_challenge_nonces` table exists (idempotent with migration `20261213000025`).
     pub async fn ensure_schema(&self) -> Result<(), String> {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ap2_challenge_nonces (
@@ -549,12 +570,11 @@ impl PgAp2NonceStore {
 
 #[async_trait]
 impl Ap2NonceStore for PgAp2NonceStore {
-    async fn store_nonce(
+    async fn insert_nonce(
         &self,
         role_id: &str,
         nonce: &str,
         expires_at: i64,
-        now: i64,
     ) -> Result<(), String> {
         sqlx::query(
             "DELETE FROM ap2_challenge_nonces
@@ -584,7 +604,10 @@ impl Ap2NonceStore for PgAp2NonceStore {
         let row = sqlx::query(
             "UPDATE ap2_challenge_nonces
              SET consumed_at = $3
-             WHERE role_id = $1 AND nonce = $2 AND consumed_at IS NULL
+             WHERE role_id = $1
+               AND nonce = $2
+               AND consumed_at IS NULL
+               AND expires_at > $3
              RETURNING expires_at",
         )
         .bind(role_id)
@@ -611,7 +634,6 @@ impl Ap2NonceStore for PgAp2NonceStore {
         if expires_at <= now {
             return Err("kb+jwt nonce expired".into());
         }
-        Ok(())
     }
 }
 
@@ -620,6 +642,8 @@ pub struct Ap2RoleVerifier {
     challenge_ttl_secs: i64,
     /// Single-use `kb+jwt` challenge nonce store.
     nonce_store: Arc<dyn Ap2NonceStore>,
+    /// Optional direct handle to the in-memory store for synchronous test helpers.
+    in_memory_store: Option<Arc<InMemoryAp2NonceStore>>,
 }
 
 impl Ap2RoleVerifier {
@@ -646,6 +670,7 @@ impl Ap2RoleVerifier {
             config,
             challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
             nonce_store,
+            in_memory_store: None,
         })
     }
 
@@ -942,14 +967,18 @@ async fn challenge_handler(
             "http.error.CLOCK_UNAVAILABLE",
         )
     })?;
-    verifier.issue_challenge(now).await.map(Json).map_err(|_| {
-        HttpApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            locale,
-            "AP2_CHALLENGE_FAILED",
-            "http.error.AP2_CHALLENGE_FAILED",
-        )
-    })
+    verifier
+        .issue_challenge_async(now)
+        .await
+        .map(Json)
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                locale,
+                "AP2_CHALLENGE_FAILED",
+                "http.error.AP2_CHALLENGE_FAILED",
+            )
+        })
 }
 
 async fn attest_handler(
@@ -958,7 +987,7 @@ async fn attest_handler(
     Json(req): Json<Ap2AttestRequest>,
 ) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    verifier.attest(&req).await.map(Json).map_err(|_| {
+    verifier.attest_async(&req).await.map(Json).map_err(|_| {
         HttpApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             locale,

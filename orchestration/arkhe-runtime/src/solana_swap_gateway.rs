@@ -58,6 +58,7 @@ const RECEIPT_DOMAIN: &[u8] = b"ARKHE:ZEROX-DECISION-RECEIPT:v1\0";
 const CHECKPOINT_DOMAIN: &[u8] = b"ARKHE:SOLANA-SWAP-CHECKPOINT:v1\0";
 const CONFIRMATION_DOMAIN: &[u8] = b"ARKHE:SOLANA-SWAP-CONFIRMATION:v1\0";
 const MAX_CONCURRENT_SOLANA_RPC_REQUESTS: usize = 8;
+pub const DEFAULT_MAX_BLOCKING_CONCURRENCY: usize = 32;
 
 pub const SWAP_AUTH_SCHEMA: &str = "arkhe-solana-swap-auth/v1";
 pub const SWAP_RECEIPT_SCHEMA: &str = "arkhe-zerox-decision-receipt/v1";
@@ -471,6 +472,74 @@ impl SolanaSwapGatewayState {
     pub fn with_signing_sink(mut self, sink: Arc<dyn IsolatedSigningSink>) -> Self {
         self.signing_sink = sink;
         self
+    }
+
+    pub fn with_max_blocking_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.blocking_semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+        self
+    }
+
+    async fn run_store_blocking<T, F>(&self, locale: Locale, op: F) -> Result<T, HttpApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut SqliteSolanaSwapStore) -> Result<T, HttpApiError> + Send + 'static,
+    {
+        let _permit = self
+            .blocking_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                swap_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "SWAP_STORE_UNAVAILABLE",
+                    "http.error.SWAP_STORE_UNAVAILABLE",
+                )
+            })?;
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = store.lock().map_err(|_| {
+                swap_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "SWAP_STORE_LOCK_POISONED",
+                    "http.error.SWAP_STORE_LOCK_POISONED",
+                )
+            })?;
+            op(&mut guard)
+        })
+        .await
+        .map_err(|_| {
+            swap_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                locale,
+                "SWAP_STORE_UNAVAILABLE",
+                "http.error.SWAP_STORE_UNAVAILABLE",
+            )
+        })?
+    }
+
+    async fn run_store_blocking_string<T, F>(&self, op: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut SqliteSolanaSwapStore) -> Result<T, String> + Send + 'static,
+    {
+        let _permit = self
+            .blocking_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| format!("blocking semaphore closed: {e}"))?;
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            op(&mut guard)
+        })
+        .await
+        .map_err(|e| format!("blocking task join error: {e}"))?
     }
 
     pub fn public_keys_document(&self) -> PublicKeysDocument {
@@ -909,7 +978,7 @@ async fn evaluate_swap(
     .await
 }
 
-fn evaluate_swap_internal(
+async fn evaluate_swap_internal(
     state: &SolanaSwapGatewayState,
     req: EvaluateSwapRequest,
     locale: Locale,
@@ -927,7 +996,7 @@ fn evaluate_swap_internal(
     let policy_digest = state.policy_digest_hex();
     let receipt_id = format!("rcpt-{}", uuid::Uuid::new_v4());
 
-    // Invariant 1: RFC 9421 Ed25519 verification against server-pinned keys & clock
+    // Invariant 1: RFC 9421 Ed25519 verification against server-pinned keys & clock (pure CPU, outside lock)
     let mut http_check = verify_0x_http_response(
         &req.request,
         &req.response,
@@ -951,9 +1020,9 @@ fn evaluate_swap_internal(
     if http_check.ok {
         let sig_digest = http_check
             .response_signature_digest
-            .as_deref()
+            .clone()
             .unwrap_or_default();
-        let key_id = http_check.key_id.as_deref().unwrap_or_default();
+        let key_id = http_check.key_id.clone().unwrap_or_default();
         let created = http_check.created.unwrap_or(now);
         let first_use = store
             .consume_0x_response_once(sig_digest, key_id, created, now)
@@ -972,15 +1041,34 @@ fn evaluate_swap_internal(
         }
     }
 
-    let (policy_verdict, reason_code, reason_detail, evaluation, authorization, http_status) =
-        if !http_check.ok {
-            (
-                VERDICT_BLOCKED.to_string(),
-                http_check.code.clone(),
-                http_check.detail.clone(),
-                None,
-                None,
-                StatusCode::FORBIDDEN,
+    // Pure CPU work (base64, JSON parse, MessageV0 compilation, policy evaluation, Ed25519 signing)
+    // runs completely outside the SQLite mutex.
+    let (
+        policy_verdict,
+        reason_code,
+        reason_detail,
+        evaluation,
+        authorization,
+        issued_auth_record,
+        http_status,
+    ) = if !http_check.ok {
+        (
+            VERDICT_BLOCKED.to_string(),
+            http_check.code.clone(),
+            http_check.detail.clone(),
+            None,
+            None,
+            None,
+            StatusCode::FORBIDDEN,
+        )
+    } else {
+        // Invariant 2: Decode (or natively compile in Rust) Solana MessageV0 wire bytes & evaluate
+        let raw_res_bytes = base64_decode_strict(&req.response.body_base64).map_err(|_| {
+            swap_err(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "SWAP_INVALID_BODY_BASE64",
+                "http.error.SWAP_INVALID_BODY_BASE64",
             )
         } else {
             // Invariant 2: Decode (or natively compile in Rust) Solana MessageV0 wire bytes & evaluate
@@ -1007,9 +1095,7 @@ fn evaluate_swap_internal(
                     "SWAP_INVALID_0X_PAYLOAD",
                     "http.error.SWAP_INVALID_0X_PAYLOAD",
                 )
-            })?;
-            let compiled_bytes = match (&req.compiled_message_base64, &req.recent_blockhash) {
-                (Some(b64), _) => base64_decode_strict(b64).map_err(|_| {
+                .map_err(|_| {
                     swap_err(
                         StatusCode::BAD_REQUEST,
                         locale,
@@ -1044,11 +1130,11 @@ fn evaluate_swap_internal(
                 }
             };
 
-            let ctx = EvaluationContext {
-                policy: state.policy.clone(),
-                address_lookup_tables: req.address_lookup_tables,
-                swap_instructions_payload: normalized_payload,
-            };
+        let ctx = EvaluationContext {
+            policy: state.policy.clone(),
+            address_lookup_tables: req.address_lookup_tables,
+            swap_instructions_payload: normalized_payload,
+        };
 
             let eval = evaluate_message_v0(&compiled_bytes, &ctx).map_err(|_| {
                 swap_err(
@@ -1078,45 +1164,46 @@ fn evaluate_swap_internal(
                         )
                     })?;
 
-                let auth = state.sign_authorization(SwapTestAuthorizationPayload {
-                    schema: SWAP_AUTH_SCHEMA.to_string(),
-                    mode: "OFFLINE_TEST_AUTHORIZATION_ONLY".to_string(),
-                    authority: RUST_SWAP_AUTHORITY.to_string(),
-                    auth_id,
-                    network: state.policy.network.clone(),
-                    verdict: VERDICT_ELIGIBLE.to_string(),
-                    policy_digest: policy_digest.clone(),
-                    request_body_sha256: http_check.request_body_sha256.clone(),
-                    response_body_sha256: http_check.response_body_sha256.clone(),
-                    compiled_message_sha256: eval.compiled_message.sha256.clone(),
-                    compiled_message_blake3: eval.compiled_message.blake3.clone(),
-                    issued_at: now,
-                    expires_at,
-                    kid: state.auth_key_id.clone(),
-                });
+            let auth = state.sign_authorization(SwapTestAuthorizationPayload {
+                schema: SWAP_AUTH_SCHEMA.to_string(),
+                mode: "OFFLINE_TEST_AUTHORIZATION_ONLY".to_string(),
+                authority: RUST_SWAP_AUTHORITY.to_string(),
+                auth_id,
+                network: state.policy.network.clone(),
+                verdict: VERDICT_ELIGIBLE.to_string(),
+                policy_digest: policy_digest.clone(),
+                request_body_sha256: http_check.request_body_sha256.clone(),
+                response_body_sha256: http_check.response_body_sha256.clone(),
+                compiled_message_sha256: eval.compiled_message.sha256.clone(),
+                compiled_message_blake3: eval.compiled_message.blake3.clone(),
+                issued_at: now,
+                expires_at,
+                kid: state.auth_key_id.clone(),
+            });
 
-                let rc = eval.reason_code.clone();
-                let rd = eval.reason_detail.clone();
-                (
-                    VERDICT_ELIGIBLE.to_string(),
-                    rc,
-                    rd,
-                    Some(eval),
-                    Some(auth),
-                    StatusCode::OK,
-                )
+            let rc = eval.reason_code.clone();
+            let rd = eval.reason_detail.clone();
+            (
+                VERDICT_ELIGIBLE.to_string(),
+                rc,
+                rd,
+                Some(eval),
+                Some(auth),
+                Some(auth_record),
+                StatusCode::OK,
+            )
+        } else {
+            let status = if eval.verdict == VERDICT_INCONCLUSIVE {
+                StatusCode::UNPROCESSABLE_ENTITY
             } else {
-                let status = if eval.verdict == VERDICT_INCONCLUSIVE {
-                    StatusCode::UNPROCESSABLE_ENTITY
-                } else {
-                    StatusCode::FORBIDDEN
-                };
-                let v = eval.verdict.clone();
-                let rc = eval.reason_code.clone();
-                let rd = eval.reason_detail.clone();
-                (v, rc, rd, Some(eval), None, status)
-            }
-        };
+                StatusCode::FORBIDDEN
+            };
+            let v = eval.verdict.clone();
+            let rc = eval.reason_code.clone();
+            let rd = eval.reason_detail.clone();
+            (v, rc, rd, Some(eval), None, None, status)
+        }
+    };
 
     let receipt = SolanaSwapDecisionReceipt {
         schema: SWAP_RECEIPT_SCHEMA.to_string(),
@@ -1191,10 +1278,8 @@ fn evaluate_swap_internal(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reject_boundary_and_log(
-    store: &mut SqliteSolanaSwapStore,
+fn build_boundary_reject_response(
     state: &SolanaSwapGatewayState,
-    auth_id: &str,
     code: &str,
     detail: String,
     received_sha256: &str,
@@ -1235,7 +1320,7 @@ fn reject_boundary_and_log(
             real_signatures_produced: state.real_signatures_produced.load(Ordering::SeqCst),
             broadcast_calls: state.broadcast_calls.load(Ordering::SeqCst),
         }),
-    ))
+    )
 }
 
 async fn signing_boundary(
@@ -1246,6 +1331,8 @@ async fn signing_boundary(
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
 
+    // Pure CPU work (base64 decode, digests, Ed25519 signature verification, digest binding)
+    // runs completely outside the SQLite mutex.
     let msg_bytes = base64_decode_strict(&req.compiled_message_base64).map_err(|_| {
         swap_err(
             StatusCode::BAD_REQUEST,
@@ -2837,7 +2924,7 @@ pub async fn reconcile_pending_once(
         }
     }
 
-    for (row, fetched_res) in pending.into_iter().zip(fetched.into_iter()) {
+    for (row, fetched_res) in pending.into_iter().zip(fetched) {
         let now = (state.clock)();
         let rpc_res = fetched_res
             .unwrap_or_else(|| Err("reconciliation RPC task terminated unexpectedly".to_string()));
@@ -2911,6 +2998,7 @@ pub async fn reconcile_pending_once(
                             Ok(false)
                         }
                     }
+                    Err(err) => (Some(err.message), false),
                 }
                 Err(err) => {
                     let mut store = ctx
