@@ -256,4 +256,68 @@ describe('Melodic Lab Accessibility', () => {
       expect(rows.length).toBeGreaterThan(0);
     });
   });
+
+  describe('Navigation ARIA tabs and keyboard navigation', () => {
+    it('links all five tabs to role="tabpanel" elements with roving tabindex and Arrow/Home/End navigation', async () => {
+      await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]'));
+      const expectedTabs = ['workbench', 'calibration', 'report', 'cases', 'youtube'] as const;
+      expect(tabs.length).toBe(expectedTabs.length);
+
+      tabs.forEach((tab, index) => {
+        const key = expectedTabs[index];
+        expect(tab.id).toBe(`melodic-tab-${key}`);
+        expect(tab.getAttribute('aria-controls')).toBe(`melodic-tabpanel-${key}`);
+        expect(tab.getAttribute('aria-selected')).toBe(index === 0 ? 'true' : 'false');
+        expect(tab.getAttribute('tabindex')).toBe(index === 0 ? '0' : '-1');
+      });
+
+      let panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-workbench');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-workbench');
+
+      // ArrowRight -> calibration
+      tabs[0].focus();
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('calibration');
+      expect(document.activeElement).toBe(tabs[1]);
+      expect(tabs[0].getAttribute('tabindex')).toBe('-1');
+      expect(tabs[1].getAttribute('tabindex')).toBe('0');
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-calibration');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-calibration');
+
+      // End -> youtube
+      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('youtube');
+      expect(document.activeElement).toBe(tabs[4]);
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-youtube');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-youtube');
+
+      // ArrowLeft -> cases
+      tabs[4].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('cases');
+      expect(document.activeElement).toBe(tabs[3]);
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-cases');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-cases');
+
+      // Home -> workbench
+      tabs[3].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('workbench');
+      expect(document.activeElement).toBe(tabs[0]);
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-workbench');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-workbench');
+    });
+  });
 });
