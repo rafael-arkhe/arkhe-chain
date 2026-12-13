@@ -30,7 +30,7 @@ pub struct OfflineTrustRoot {
     /// Exige presença e verificação criptográfica de prova ZKML no bundle.
     #[serde(default)]
     pub require_zkml_proof: bool,
-    /// Timestamp determinístico opcional (em segundos Unix) para verificação DCAP offline.
+    /// Timestamp determinístico confiável (em segundos Unix) obrigatório para verificação DCAP offline (falha fechada quando ausente).
     #[serde(default)]
     pub verification_time_unix_secs: Option<u64>,
 }
@@ -200,8 +200,7 @@ impl OfflineBundleVerifier {
             if let Some(ref receipt) = bundle.afir_receipt {
                 let input_ok = receipt.input_digest == bundle.wer.input_digest;
                 let output_ok = receipt.output_digest == bundle.wer.output_digest;
-                let root_ok = bundle.wer.evidence_refs.is_empty()
-                    || bundle.wer.evidence_refs.contains(&receipt.inference_root);
+                let root_ok = bundle.wer.evidence_refs.contains(&receipt.inference_root);
                 let sig_ok =
                     AfirVerifier::verify_offline(receipt, &trust_root.trusted_afir_keys).is_ok();
                 (
@@ -219,8 +218,7 @@ impl OfflineBundleVerifier {
         let tee_attestation_valid = if let Some(ref quote) = bundle.tee_quote {
             let expected_root = if let Some(ref receipt) = bundle.afir_receipt {
                 if quote.report_data != receipt.inference_root
-                    || (!bundle.wer.evidence_refs.is_empty()
-                        && !bundle.wer.evidence_refs.contains(&receipt.inference_root))
+                    || !bundle.wer.evidence_refs.contains(&receipt.inference_root)
                 {
                     None
                 } else {
@@ -232,21 +230,20 @@ impl OfflineBundleVerifier {
                 None
             };
 
-            match (expected_root, bundle.dcap_collateral.as_ref()) {
-                (Some(root), Some(collateral)) => {
-                    let now_secs = trust_root
-                        .verification_time_unix_secs
-                        .unwrap_or(bundle.wer.performed_at);
-                    verify_tdx_quote_offline(
-                        quote,
-                        collateral,
-                        &root,
-                        &trust_root.tee_measurement_allowlist,
-                        &trust_root.tee_tcb_policy,
-                        now_secs,
-                    )
-                    .is_ok()
-                }
+            match (
+                expected_root,
+                bundle.dcap_collateral.as_ref(),
+                trust_root.verification_time_unix_secs,
+            ) {
+                (Some(root), Some(collateral), Some(now_secs)) => verify_tdx_quote_offline(
+                    quote,
+                    collateral,
+                    &root,
+                    &trust_root.tee_measurement_allowlist,
+                    &trust_root.tee_tcb_policy,
+                    now_secs,
+                )
+                .is_ok(),
                 _ => false,
             }
         } else {
@@ -520,5 +517,220 @@ mod tests {
             OfflineBundleVerifier::verify_bundle(&bundle, &wrong_checkpoint_root);
         assert!(!wrong_ckpt_report.overall_valid);
         assert!(!wrong_ckpt_report.checkpoint_signature_valid);
+    }
+
+    fn build_signed_bundle(
+        evidence_refs: Vec<Digest32>,
+        include_afir: bool,
+    ) -> (OfflineVerificationBundle, OfflineTrustRoot, Digest32) {
+        let keystore = StrongBoxKeyStore::init_keystore();
+        let nonce = 424242u64;
+        let app_meas = arkhe_core::hash_blake3(b"app_apk_hash_regression");
+        let challenge = TitanM2AttestationBinding::compute_attestation_challenge(nonce, &app_meas);
+        let (attestation_blob, titan_root_cert) =
+            build_keymint_attestation_chain(b"test-device", &challenge, b"boot-key", true, 0);
+        let dev_hash = TitanM2AttestationBinding::compute_device_attestation_hash(
+            &attestation_blob,
+            nonce,
+            &app_meas,
+        );
+
+        let input_d = arkhe_core::hash_blake3(b"regression_prompt");
+        let output_d = arkhe_core::hash_blake3(b"regression_reply");
+        let inference_root = arkhe_core::hash_blake3(b"regression_root");
+
+        let afir_key = MlDsa65KeyPair::generate();
+        let afir_pub = afir_key.public.clone();
+        let signer = AfirSigner::new(afir_key);
+        let receipt = if include_afir {
+            Some(
+                signer
+                    .issue_receipt(
+                        "sess-reg",
+                        1,
+                        1770000000,
+                        [0x4C; 16],
+                        "bafk2-blake3-llama",
+                        input_d,
+                        output_d,
+                        inference_root,
+                    )
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+
+        let wer = MobileWER {
+            version: MOBILE_WER_VERSION,
+            device_attestation_hash: dev_hash,
+            app_id: arkhe_core::hash_blake3(b"arkhe.mobile"),
+            action: MobileAction::InferenceExecution {
+                model_name: "llama3".into(),
+                token_count: 32,
+            },
+            input_digest: input_d,
+            output_digest: output_d,
+            policy_digest: arkhe_core::hash_blake3(b"policy"),
+            performed_at: 1770000000,
+            evidence_refs,
+        };
+
+        let mut mmr = LocalMmr::new();
+        let wer_hash = wer.compute_hash().unwrap();
+        let idx = mmr.append_leaf(wer_hash);
+        let mmr_proof = mmr.generate_inclusion_proof(idx).unwrap();
+        let checkpoint = SealedCheckpoint::create_and_seal(
+            1,
+            &mmr,
+            1770000000,
+            keystore.strongbox_pqc(),
+            keystore.tee_ed25519(),
+        );
+
+        let bundle = OfflineVerificationBundle {
+            wer,
+            mmr_proof,
+            sealed_checkpoint: checkpoint,
+            afir_receipt: receipt,
+            titan_m2_attestation_blob: attestation_blob,
+            first_wer_nonce: nonce,
+            app_measurement: app_meas,
+            tee_quote: None,
+            dcap_collateral: None,
+            zkml_proof: None,
+        };
+
+        let trust_root = OfflineTrustRoot::strict(
+            vec![keystore.strongbox_pqc().public.clone()],
+            vec![keystore.tee_ed25519().verifying_key().to_bytes()],
+            vec![afir_pub],
+        )
+        .with_titan_m2_roots(vec![titan_root_cert]);
+
+        (bundle, trust_root, inference_root)
+    }
+
+    fn dummy_collateral() -> EmbeddedDcapCollateral {
+        EmbeddedDcapCollateral {
+            pck_crl_issuer_chain: "issuer".into(),
+            root_ca_crl: vec![1],
+            pck_crl: vec![2],
+            tcb_info_issuer_chain: "tcb-issuer".into(),
+            tcb_info: "{}".into(),
+            tcb_info_signature: vec![3],
+            qe_identity_issuer_chain: "qe-issuer".into(),
+            qe_identity: "{}".into(),
+            qe_identity_signature: vec![4],
+            pck_certificate_chain: None,
+        }
+    }
+
+    #[test]
+    fn test_empty_evidence_refs_fails_closed_for_afir_and_tee() {
+        let (bundle, strict_trust, inference_root) = build_signed_bundle(vec![], true);
+
+        // Strict policy MUST reject empty evidence_refs even when MMR, checkpoint, and AFiR signature are valid
+        let report = OfflineBundleVerifier::verify_bundle(&bundle, &strict_trust);
+        assert!(report.mmr_inclusion_valid);
+        assert!(report.checkpoint_signature_valid);
+        assert!(report.hardware_binding_valid);
+        assert!(report.input_digest_valid);
+        assert!(report.output_digest_valid);
+        assert!(!report.inference_root_valid);
+        assert!(!report.afir_provenance_valid);
+        assert!(!report.overall_valid);
+
+        // Optional AFiR policy MUST still fail closed when an AFiR receipt is present but unbound
+        let mut optional_afir_trust = strict_trust.clone();
+        optional_afir_trust.require_afir_provenance = false;
+        let optional_report = OfflineBundleVerifier::verify_bundle(&bundle, &optional_afir_trust);
+        assert!(!optional_report.inference_root_valid);
+        assert!(!optional_report.afir_provenance_valid);
+        assert!(!optional_report.overall_valid);
+
+        // TEE quote bound to receipt.inference_root MUST also fail closed when evidence_refs is empty
+        let mut tee_bundle = bundle;
+        tee_bundle.tee_quote = Some(TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: Digest32::ZERO,
+            report_data: inference_root,
+            raw_quote: b"synthetic-quote".to_vec(),
+        });
+        tee_bundle.dcap_collateral = Some(dummy_collateral());
+        let tee_trust = strict_trust
+            .with_tee_policy(
+                true,
+                TdxMeasurementAllowlist::new(vec![AllowedTdxMeasurement::exact(
+                    Digest48::from([0xAA; 48]),
+                    [Digest48::from([0x11; 48]); 4],
+                )]),
+                TcbPolicy::strict(),
+            )
+            .with_verification_time(1770000050);
+        let tee_report = OfflineBundleVerifier::verify_bundle(&tee_bundle, &tee_trust);
+        assert!(!tee_report.tee_attestation_valid);
+        assert!(!tee_report.overall_valid);
+    }
+
+    #[test]
+    fn test_tdx_quote_without_trusted_verification_time_fails_closed() {
+        let inference_root = arkhe_core::hash_blake3(b"regression_root");
+        let (mut bundle, strict_trust, _) = build_signed_bundle(vec![inference_root], true);
+
+        bundle.tee_quote = Some(TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: Digest32::ZERO,
+            report_data: inference_root,
+            raw_quote: b"synthetic-quote".to_vec(),
+        });
+        bundle.dcap_collateral = Some(dummy_collateral());
+
+        // Strict TEE policy with verification_time_unix_secs == None MUST fail closed
+        let strict_tee_no_time = strict_trust.clone().with_tee_policy(
+            true,
+            TdxMeasurementAllowlist::new(vec![AllowedTdxMeasurement::exact(
+                Digest48::from([0xAA; 48]),
+                [Digest48::from([0x11; 48]); 4],
+            )]),
+            TcbPolicy::strict(),
+        );
+        assert!(strict_tee_no_time.verification_time_unix_secs.is_none());
+        let strict_report = OfflineBundleVerifier::verify_bundle(&bundle, &strict_tee_no_time);
+        assert!(!strict_report.tee_attestation_valid);
+        assert!(!strict_report.overall_valid);
+
+        // Optional TEE policy with a present tee_quote and verification_time_unix_secs == None MUST fail closed
+        let optional_tee_no_time = strict_trust.with_tee_policy(
+            false,
+            TdxMeasurementAllowlist::new(vec![AllowedTdxMeasurement::exact(
+                Digest48::from([0xAA; 48]),
+                [Digest48::from([0x11; 48]); 4],
+            )]),
+            TcbPolicy::strict(),
+        );
+        assert!(optional_tee_no_time.verification_time_unix_secs.is_none());
+        let optional_report = OfflineBundleVerifier::verify_bundle(&bundle, &optional_tee_no_time);
+        assert!(!optional_report.tee_attestation_valid);
+        assert!(!optional_report.overall_valid);
+    }
+
+    #[test]
+    fn test_without_required_afir_and_no_tee_passes_without_verification_time() {
+        let (bundle, strict_trust, _) = build_signed_bundle(vec![], false);
+        let trust_root = OfflineTrustRoot::without_required_afir(
+            strict_trust
+                .checkpoint_trust_root
+                .trusted_strongbox_pqc_keys,
+            strict_trust.checkpoint_trust_root.trusted_tee_ed25519_keys,
+            vec![],
+        )
+        .with_titan_m2_policy(strict_trust.titan_m2_policy);
+
+        assert!(trust_root.verification_time_unix_secs.is_none());
+        let report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
+        assert!(report.overall_valid);
+        assert!(report.afir_provenance_valid);
+        assert!(report.tee_attestation_valid);
     }
 }

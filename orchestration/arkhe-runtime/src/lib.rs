@@ -11,8 +11,7 @@ use arkhe_core::{
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{
     broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
-    classify, AuthorizationDecision, Classification, ContainmentGate,
-    GateDecision,
+    classify, AuthorizationDecision, Classification, ContainmentGate, GateDecision,
 };
 use arkhe_verify_core::pipeline_receipt::{
     AgiPipelineReceiptBundle, EXECUTION_RECEIPT_ENVELOPE_DOMAIN, KIND_COGNITIVE_PROPOSAL,

@@ -1,6 +1,8 @@
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
-use arkhe_kernel::{ContainmentGate, kill_switch_model::EStopState};
+use arkhe_kernel::{
+    AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker, kill_switch_model::EStopState,
+};
 use arkhe_runtime::{
     Runtime,
     ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
@@ -169,13 +171,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
+    let capability_checker = Arc::new(UnixSocketCapabilityChecker::from_env());
     let state = Arc::new(LiveState {
         runtime: Runtime {
             gate: ContainmentGate::with_capability_gate(
                 policy_resolver,
                 capability_gate,
                 EStopState::Nominal,
-            ),
+            )
+            .with_agi_gate_binding(AgiGateBinding::from_env_strict())
+            .with_capability_checker(capability_checker),
         },
         store,
         policy,
