@@ -337,16 +337,6 @@ contract SafetyPlane is ISafetyPlane {
         return (true, ReasonCodes.APPROVED);
     }
 
-    /// @inheritdoc ISafetyPlane
-    /// @dev Delegação compatível com ActionGate M1.
-    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32)
-        external
-        override
-        returns (bool allowed, bytes32 reasonCode)
-    {
-        return isActionAllowed(proposalHash, modelId);
-    }
-
     function _effectiveBudget(bytes32 modelId) private view returns (uint256) {
         uint256 specific = modelWindowBudget[modelId];
         return specific > 0 ? specific : defaultWindowBudget;

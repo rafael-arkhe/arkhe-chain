@@ -514,6 +514,7 @@ class LifelongProjector:
         trusted_evaluator_pubkeys: Iterable[str] | None = None,
         enforce_gate: bool = True,
         seed: int = 42,
+        onchain_adapter: MetacognitiveGateSubmissionAdapter | None = None,
         attestation_client: object | None = None,
         registry_client: object | None = None,
         model_address: str = DEFAULT_MODEL_ADDRESS,
@@ -522,8 +523,12 @@ class LifelongProjector:
         stylus_client: StylusGateClient | None = None,
         stylus_signing_key: Ed25519PrivateKey | None = None,
         target_model_address: str = DEFAULT_MODEL_ADDRESS,
-        onchain_adapter: Any | None = None,
     ):
+        if onchain_adapter is not None and attestation_client is not None:
+            raise ValueError(
+                "Configure apenas `onchain_adapter` ou `attestation_client`, "
+                "não ambos simultaneamente"
+            )
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim
         self.lr = lr
@@ -532,13 +537,13 @@ class LifelongProjector:
         self.reward_weight = reward_weight
         self.next_weight = next_weight
         self.enforce_gate = enforce_gate
+        self.onchain_adapter = onchain_adapter
         self.attestation_client = attestation_client
         self.registry_client = registry_client
         self.model_address = model_address
         self.stylus_client = stylus_client
         self.stylus_signing_key = stylus_signing_key
         self.target_model_address = target_model_address
-        self.onchain_adapter = onchain_adapter
         self._stylus_nonce = 0
         self.last_stylus_payload: StylusTransitionPayload | None = None
         self.last_stylus_result: StylusSubmissionResult | None = None

@@ -819,6 +819,14 @@ class VerificationContext:
         runtime_id: str = "arkhe-runtime",
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
+        profile: GateProfile = GateProfile.PRODUCTION,
+        trusted_evaluator_pubkeys: Iterable[str] | None = None,
+        revoked_evaluator_pubkeys: Iterable[str] | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        require_evaluator_receipt: bool | None = None,
+        forgetting_probe: Callable[[Any, Any], float] | None = None,
+        forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
+        allow_unverified_forgetting_for_lab: bool = False,
     ):
         # Valida limiares e escopos via núcleo canônico Rust (PyO3).
         _rust_gate.GatePolicy(

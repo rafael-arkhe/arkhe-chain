@@ -206,3 +206,20 @@ def test_abi_encoding_matches_foundry_cast_and_eth_abi():
             text=True,
         ).strip()
         assert out.lower() == ("0x" + submission.calldata.hex()).lower()
+
+
+def test_lifelong_projector_rejects_conflicting_onchain_and_attestation_adapters():
+    """Garante falha imediata (ValueError) quando onchain_adapter e attestation_client são ambos informados."""
+    adapter = MetacognitiveGateSubmissionAdapter(
+        gate_address=GATE_ADDRESS,
+        chain_id=421614,
+        ed25519_private_key=RFC8032_SEED,
+        transport=lambda _t, _c: None,
+    )
+    with pytest.raises(ValueError, match="onchain_adapter"):
+        LifelongProjector(
+            seed=42,
+            enforce_gate=False,
+            onchain_adapter=adapter,
+            attestation_client=object(),
+        )
