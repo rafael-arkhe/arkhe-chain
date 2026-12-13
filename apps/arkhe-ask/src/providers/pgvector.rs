@@ -6,13 +6,14 @@
 //! dimension requires recreating the table.
 
 use crate::pipeline::{ChunkStore, Embedder, StoredChunk};
+use crate::rls::RlsPool;
 use async_trait::async_trait;
 use pgvector::Vector;
 use sqlx::PgPool;
 use std::sync::Arc;
 
 pub struct PgVectorStore {
-    pool: PgPool,
+    pool: RlsPool,
     embedder: Arc<dyn Embedder>,
 }
 
@@ -29,6 +30,8 @@ pub(crate) async fn run_migrations_if_privileged(pool: &PgPool) -> Result<(), St
                  AND to_regclass('ask_verified_outbox') IS NOT NULL \
                  AND to_regclass('ask_proof_anchors') IS NOT NULL \
                  AND to_regclass('ask_kafka_cursors') IS NOT NULL \
+                 AND to_regclass('ask_custody_batches') IS NOT NULL \
+                 AND to_regclass('ask_custody_receipts') IS NOT NULL \
                  AND to_regprocedure('ask_assert_tenant()') IS NOT NULL) \
          FROM pg_roles WHERE rolname = current_user",
     )
@@ -67,13 +70,16 @@ impl PgVectorStore {
         }
     }
 
-    pub fn new(pool: PgPool, embedder: Arc<dyn Embedder>) -> Self {
-        Self { pool, embedder }
+    pub fn new(pool: impl Into<RlsPool>, embedder: Arc<dyn Embedder>) -> Self {
+        Self {
+            pool: pool.into(),
+            embedder,
+        }
     }
 
     /// Idempotent: safe on every boot, with or without the initdb script.
     pub async fn migrate(&self) -> Result<(), String> {
-        run_migrations_if_privileged(&self.pool).await
+        self.pool.migrate_if_privileged().await
     }
 
     /// Upsert one chunk; embedding comes from the injected embedder.
@@ -83,16 +89,7 @@ impl PgVectorStore {
         }
         let embedding = self.embedder.embed(text).await?;
         let vector = Vector::from(embedding);
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("insert begin: {e}"))?;
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(tenant_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("tenant context: {e}"))?;
+        let mut tx = self.pool.begin_tenant(tenant_id).await?;
         sqlx::query(
             "INSERT INTO chunks (tenant_id, id, text, embedding) VALUES ($1, $2, $3, $4)
              ON CONFLICT (tenant_id, id) DO UPDATE SET text = EXCLUDED.text, embedding = EXCLUDED.embedding",
@@ -101,7 +98,7 @@ impl PgVectorStore {
         .bind(id)
         .bind(text)
         .bind(vector)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| format!("insert: {e}"))?;
         tx.commit()
@@ -110,8 +107,12 @@ impl PgVectorStore {
         Ok(())
     }
 
-    pub fn pool(&self) -> &PgPool {
+    pub fn rls_pool(&self) -> &RlsPool {
         &self.pool
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        self.pool.raw_pool()
     }
 }
 
@@ -128,18 +129,9 @@ impl ChunkStore for PgVectorStore {
         }
         let embedding = self.embedder.embed(query).await?;
         let vector = Vector::from(embedding);
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("query begin: {e}"))?;
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(tenant_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("tenant context: {e}"))?;
+        let mut tx = self.pool.begin_tenant(tenant_id).await?;
         sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| format!("iterative scan: {e}"))?;
         let rows: Vec<(String, String, String)> = sqlx::query_as(
@@ -151,7 +143,7 @@ impl ChunkStore for PgVectorStore {
         .bind(tenant_id)
         .bind(vector)
         .bind(i64::try_from(k).map_err(|_| "k exceeds database limit")?)
-        .fetch_all(&mut *tx)
+        .fetch_all(tx.conn())
         .await
         .map_err(|e| format!("query: {e}"))?;
         tx.commit()
@@ -172,23 +164,24 @@ impl ChunkStore for PgVectorStore {
 pub struct LazyPgVectorStore {
     database_url: String,
     embedder: Arc<dyn Embedder>,
-    pool: tokio::sync::OnceCell<PgPool>,
+    pool: tokio::sync::OnceCell<RlsPool>,
 }
 
 impl LazyPgVectorStore {
-    async fn connected(&self) -> Result<PgPool, String> {
+    async fn connected(&self) -> Result<RlsPool, String> {
         let pool = self
             .pool
             .get_or_try_init(|| async {
-                let pool = sqlx::postgres::PgPoolOptions::new()
+                let raw = sqlx::postgres::PgPoolOptions::new()
                     .max_connections(5)
                     .connect(&self.database_url)
                     .await
                     .map_err(|e| format!("connect: {e}"))?;
+                let pool = RlsPool::new(raw);
                 PgVectorStore::new(pool.clone(), Arc::clone(&self.embedder))
                     .migrate()
                     .await?;
-                Ok::<PgPool, String>(pool)
+                Ok::<RlsPool, String>(pool)
             })
             .await?;
         Ok(pool.clone())

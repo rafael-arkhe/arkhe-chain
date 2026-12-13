@@ -1,6 +1,7 @@
 //! At-least-once outbox transport with a durable idempotent proof projection.
 //! No answer, query or claim text is sent to Kafka.
 use crate::pipeline::CitationProof;
+use crate::rls::{RlsPool, SystemTx};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope},
     Digest32,
@@ -24,7 +25,7 @@ use rskafka::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -435,31 +436,34 @@ pub trait EventPublisher: Send + Sync {
 }
 
 pub struct PgProofJournal {
-    pool: PgPool,
+    pool: RlsPool,
     pub graph: Arc<WormGraph>,
     custody: Option<Arc<AskCustodyConfig>>,
     rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
 }
 impl PgProofJournal {
-    pub async fn connect(pool: PgPool) -> Result<Self, String> {
+    pub async fn connect(pool: impl Into<RlsPool>) -> Result<Self, String> {
         Self::connect_with_custody(pool, None).await
     }
 
     pub async fn connect_with_custody(
-        pool: PgPool,
+        pool: impl Into<RlsPool>,
         custody: Option<Arc<AskCustodyConfig>>,
     ) -> Result<Self, String> {
-        crate::providers::pgvector::run_migrations_if_privileged(&pool).await?;
+        let pool = pool.into();
+        pool.migrate_if_privileged().await?;
         let graph = Arc::new(WormGraph::new());
+        let mut tx = pool.begin_system().await?;
         let rows: Vec<(serde_json::Value, Option<String>, Option<serde_json::Value>)> =
             sqlx::query_as(
                 "SELECT envelope, policy_digest, custody_proof \
                  FROM ask_proof_anchors \
                  ORDER BY anchored_at ASC, event_id ASC",
             )
-            .fetch_all(&pool)
+            .fetch_all(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
+        tx.commit().await?;
         for (value, policy_col, proof_val) in rows {
             let envelope: EvidenceEnvelope =
                 serde_json::from_value(value).map_err(|e| e.to_string())?;
@@ -492,17 +496,23 @@ impl PgProofJournal {
         self
     }
 
-    pub fn pool(&self) -> &PgPool {
+    pub fn rls_pool(&self) -> &RlsPool {
         &self.pool
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        self.pool.raw_pool()
     }
 
     /// Count unpublished rows currently pending in `ask_verified_outbox`.
     pub async fn pending_outbox_count(&self) -> Result<u64, String> {
+        let mut tx = self.pool.begin_relay().await?;
         let (count,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM ask_verified_outbox WHERE published_at IS NULL")
-                .fetch_one(&self.pool)
+                .fetch_one(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(count.max(0) as u64)
     }
 
@@ -519,7 +529,7 @@ impl PgProofJournal {
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
 
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_tenant(&event.proof.tenant_id).await?;
         let outbox_res = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
             VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -530,7 +540,7 @@ impl PgProofJournal {
         .bind(&event.proof.tenant_id)
         .bind(&payload)
         .bind(&trace_ctx)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         if outbox_res.rows_affected() != 1 {
@@ -544,7 +554,7 @@ impl PgProofJournal {
                  ORDER BY anchored_at ASC, event_id ASC",
             )
             .bind(&event.event_id)
-            .fetch_all(&mut *tx)
+            .fetch_all(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
             let mut existing_hashes = Vec::with_capacity(existing.len());
@@ -582,35 +592,27 @@ impl PgProofJournal {
             .bind(&env_json)
             .bind(&policy_hex)
             .bind(&proof_json)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
             if anchor_res.rows_affected() != 1 {
                 return Err("anchor id collision".into());
             }
-            tx.commit().await.map_err(|e| e.to_string())?;
+            tx.commit().await?;
             self.graph.append_verified(envelope).await?;
             return Ok(Some(custody_proof));
         }
 
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(None)
     }
 
     pub async fn enqueue(&self, event: &VerifiedEvent) -> Result<(), String> {
         event.envelope()?;
-        if event.proof.tenant_id.trim().is_empty() {
-            return Err("tenant_id is required".into());
-        }
         let payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
         let trace_context =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(&event.proof.tenant_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_tenant(&event.proof.tenant_id).await?;
         let result = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
             VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -621,13 +623,13 @@ impl PgProofJournal {
         .bind(&event.proof.tenant_id)
         .bind(payload)
         .bind(trace_context)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         if result.rows_affected() != 1 {
             return Err("event id bound to different payload".into());
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -641,7 +643,7 @@ impl PgProofJournal {
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
 
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_tenant(&event.proof.tenant_id).await?;
         let outbox_res = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
              VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -652,7 +654,7 @@ impl PgProofJournal {
         .bind(&event.proof.tenant_id)
         .bind(&payload)
         .bind(trace_ctx)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         if outbox_res.rows_affected() != 1 {
@@ -671,34 +673,30 @@ impl PgProofJournal {
         .bind(event.proof.record_digest.to_hex())
         .bind(&payload)
         .bind(&envelope_json)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         if receipt_res.rows_affected() != 1 {
             return Err("custody receipt id bound to different payload".into());
         }
 
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// The database row stays locked until Kafka acknowledges or the bounded attempt fails.
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay")]
     pub async fn relay_once(&self, publisher: &dyn EventPublisher) -> Result<bool, String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_relay().await?;
         let row: Option<(String, serde_json::Value,serde_json::Value)> = sqlx::query_as(
             "SELECT event_id,payload,trace_context FROM ask_verified_outbox WHERE published_at IS NULL
              ORDER BY created_at,event_id FOR UPDATE SKIP LOCKED LIMIT 1",
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         let Some((id, value, context)) = row else {
-            tx.commit().await.map_err(|e| e.to_string())?;
+            tx.commit().await?;
             return Ok(false);
         };
         let event: VerifiedEvent = serde_json::from_value(value).map_err(|e| e.to_string())?;
@@ -718,27 +716,23 @@ impl PgProofJournal {
         .map_err(|_| "Kafka publish timed out")??;
         sqlx::query("UPDATE ask_verified_outbox SET published_at=now() WHERE event_id=$1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(true)
     }
 
     async fn apply(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut SystemTx<'_>,
         event: &VerifiedEvent,
     ) -> Result<EvidenceEnvelope, String> {
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(&event.proof.tenant_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        tx.set_tenant(&event.proof.tenant_id).await?;
         let expected: Option<(String, serde_json::Value)> =
             sqlx::query_as("SELECT tenant_id,payload FROM ask_verified_outbox WHERE event_id=$1")
                 .bind(&event.event_id)
-                .fetch_optional(&mut **tx)
+                .fetch_optional(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
         let value = serde_json::to_value(event).map_err(|e| e.to_string())?;
@@ -754,7 +748,7 @@ impl PgProofJournal {
                      FROM ask_proof_anchors WHERE event_id=$1",
                 )
                 .bind(&event.event_id)
-                .fetch_optional(&mut **tx)
+                .fetch_optional(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
             if let Some((stored_payload, stored_env, stored_policy)) = already_anchored {
@@ -772,7 +766,7 @@ impl PgProofJournal {
                  ORDER BY anchored_at ASC, event_id ASC",
             )
             .bind(&event.event_id)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
             let mut existing_hashes = Vec::with_capacity(existing.len());
@@ -802,7 +796,7 @@ impl PgProofJournal {
             .bind(env_json)
             .bind(policy_hex)
             .bind(proof_json)
-            .execute(&mut **tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
             if result.rows_affected() != 1 {
@@ -816,7 +810,7 @@ impl PgProofJournal {
             ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
             WHERE ask_proof_anchors.payload=EXCLUDED.payload AND ask_proof_anchors.envelope=EXCLUDED.envelope")
             .bind(&event.event_id).bind(value).bind(serde_json::to_value(&envelope).map_err(|e| e.to_string())?)
-            .execute(&mut **tx).await.map_err(|e| e.to_string())?;
+            .execute(tx.conn()).await.map_err(|e| e.to_string())?;
         if result.rows_affected() != 1 {
             return Err("anchor id collision".into());
         }
@@ -827,18 +821,18 @@ impl PgProofJournal {
     /// Poison messages or retention gaps stop this partition; never silently skip.
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.poll")]
     pub async fn consume_once(&self, bus: &KafkaBus) -> Result<usize, String> {
+        let mut tx = self.pool.begin_system().await?;
         sqlx::query(
             "INSERT INTO ask_kafka_cursors(topic,next_offset) VALUES($1,0) ON CONFLICT DO NOTHING",
         )
         .bind(&bus.topic)
-        .execute(&self.pool)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         let (offset,): (i64,) =
             sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1 FOR UPDATE")
                 .bind(&bus.topic)
-                .fetch_one(&mut *tx)
+                .fetch_one(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
         let earliest = tokio::time::timeout(
@@ -899,10 +893,10 @@ impl PgProofJournal {
         sqlx::query("UPDATE ask_kafka_cursors SET next_offset=$2 WHERE topic=$1")
             .bind(&bus.topic)
             .bind(next)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         let lag = high_watermark.saturating_sub(next).max(0) as u64;
         crate::telemetry::record_kafka_consumer_offset_lag(lag);
         for (envelope, _consumer, _anchor) in envelopes {
@@ -913,12 +907,14 @@ impl PgProofJournal {
 
     /// Compute non-negative offset lag between Kafka latest offset and durable cursor.
     pub async fn kafka_offset_lag(&self, bus: &KafkaBus) -> Result<u64, String> {
+        let mut tx = self.pool.begin_system().await?;
         let cursor: Option<(i64,)> =
             sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
                 .bind(&bus.topic)
-                .fetch_optional(&self.pool)
+                .fetch_optional(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
+        tx.commit().await?;
         let next_offset = cursor.map(|(offset,)| offset).unwrap_or(0);
         let latest = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1094,6 +1090,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             Option<i64>,
             Option<String>,
         );
+        let mut tx = self.pool.begin_tenant(tenant_id).await?;
         let row: Option<Row> = sqlx::query_as(
             "SELECT r.receipt_id, r.tenant_id, r.status, r.record_digest_hex, r.envelope, \
                     r.batch_id, r.leaf_index, r.leaf_count, r.mmr_inclusion_steps, \
@@ -1105,9 +1102,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         )
         .bind(tenant_id)
         .bind(receipt_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
+        tx.commit().await?;
 
         let Some((
             receipt_id,
@@ -1187,6 +1185,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         &self,
         limit: usize,
     ) -> Result<Vec<crate::custody::PendingCustodyReceipt>, String> {
+        let mut tx = self.pool.begin_custody_worker().await?;
         let rows: Vec<(String, String, serde_json::Value)> = sqlx::query_as(
             "SELECT receipt_id, tenant_id, payload \
              FROM ask_custody_receipts \
@@ -1195,9 +1194,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
              LIMIT $1",
         )
         .bind(limit as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
+        tx.commit().await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for (receipt_id, tenant_id, payload) in rows {
@@ -1217,7 +1217,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         batch: &crate::custody::CustodyBatchRecord,
         updates: &[crate::custody::SealedReceiptUpdate],
     ) -> Result<(), String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_custody_worker().await?;
         let checkpoint_json = serde_json::to_value(&batch.checkpoint).map_err(|e| e.to_string())?;
         sqlx::query(
             "INSERT INTO ask_custody_batches( \
@@ -1237,7 +1237,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         .bind(&batch.ots_calendar_url)
         .bind(batch.ots_bitcoin_block_height.map(|h| h as i64))
         .bind(&batch.ots_bitcoin_merkle_root_hex)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1259,12 +1259,12 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             .bind(update.leaf_index as i64)
             .bind(update.leaf_count as i64)
             .bind(steps_json)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
         }
 
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1272,6 +1272,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         &self,
         limit: usize,
     ) -> Result<Vec<crate::custody::PendingOtsBatch>, String> {
+        let mut tx = self.pool.begin_custody_worker().await?;
         let rows: Vec<(String, serde_json::Value, String, String, String)> = sqlx::query_as(
             "SELECT batch_id, checkpoint, ots_proof_hex, ots_pending_commitment_hex, ots_calendar_url \
              FROM ask_custody_batches \
@@ -1283,9 +1284,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
              LIMIT $1",
         )
         .bind(limit as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
+        tx.commit().await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for (
@@ -1316,7 +1318,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         block_height: u64,
         merkle_root_hex: &str,
     ) -> Result<(), String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_custody_worker().await?;
         sqlx::query(
             "UPDATE ask_custody_batches \
              SET status = 'anchored', \
@@ -1331,17 +1333,17 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         .bind(ots_proof_hex)
         .bind(block_height as i64)
         .bind(merkle_root_hex)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
 
         sqlx::query("UPDATE ask_custody_receipts SET status = 'anchored' WHERE batch_id = $1")
             .bind(batch_id)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
 
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(())
     }
 }

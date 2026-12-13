@@ -2,9 +2,13 @@
 """Validate managed cloud Kubernetes manifests and PostgreSQL RLS/append-only migration."""
 
 from pathlib import Path
+import hashlib
+import json
 import sys
 
 CLOUD_DIR = Path(__file__).resolve().parent
+REPO_ROOT = CLOUD_DIR.parents[3]
+CLOUD_MIGRATIONS_REL = "packaging/core/deploy/cloud/migrations"
 
 REQUIRED_MANIFESTS = [
     "kustomization.yaml",
@@ -186,6 +190,63 @@ def main() -> int:
             )
     if "GRANT BYPASSRLS" in sql3.upper() or "ALTER ROLE" in sql3.upper():
         errors.append("003_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
+
+    sql5_path = CLOUD_DIR / "migrations" / "005_api_keys_rls.sql"
+    if not sql5_path.is_file():
+        errors.append("missing migration: 005_api_keys_rls.sql")
+    else:
+        sql5 = sql5_path.read_text(encoding="utf-8")
+        for token in [
+            "api_keys",
+            "arkhe_assert_tenant()",
+            "ENABLE ROW LEVEL SECURITY",
+            "FORCE ROW LEVEL SECURITY",
+        ]:
+            if token not in sql5:
+                errors.append(
+                    f"005_api_keys_rls.sql missing required security invariant: {token}"
+                )
+
+    migrations_dir = CLOUD_DIR / "migrations"
+    seen_prefixes: dict[int, str] = {}
+    actual_checksums: dict[str, str] = {}
+    for mig in sorted(migrations_dir.glob("*.sql")):
+        prefix, sep, _ = mig.name.partition("_")
+        if not sep or not prefix or not (prefix.isascii() and prefix.isdigit()):
+            errors.append(f'migration missing numeric prefix before "_": {mig.name}')
+        else:
+            version = int(prefix)
+            if version in seen_prefixes:
+                errors.append(
+                    f"duplicate migration numeric prefix {version}: "
+                    f"{seen_prefixes[version]} and {mig.name}"
+                )
+            else:
+                seen_prefixes[version] = mig.name
+        rel_key = f"{CLOUD_MIGRATIONS_REL}/{mig.name}"
+        actual_checksums[rel_key] = hashlib.sha256(mig.read_bytes()).hexdigest()
+
+    lock_path = REPO_ROOT / "config" / "migrations.lock.json"
+    if not lock_path.is_file():
+        errors.append("missing config/migrations.lock.json")
+    else:
+        try:
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"invalid config/migrations.lock.json: {exc}")
+            lock_data = {}
+        expected_cloud = {
+            k: v
+            for k, v in lock_data.items()
+            if k.startswith(f"{CLOUD_MIGRATIONS_REL}/")
+        }
+        for key in sorted(set(actual_checksums) - set(expected_cloud)):
+            errors.append(f"unlocked cloud migration file: {key}")
+        for key in sorted(set(expected_cloud) - set(actual_checksums)):
+            errors.append(f"missing locked cloud migration file: {key}")
+        for key in sorted(set(actual_checksums) & set(expected_cloud)):
+            if actual_checksums[key] != expected_cloud[key]:
+                errors.append(f"cloud migration checksum drift: {key}")
 
     if errors:
         for err in errors:

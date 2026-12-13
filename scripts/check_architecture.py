@@ -4,6 +4,13 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 PREFLIGHT_VERSION_RE=re.compile(r'Arkhe Preflight v(\d+)')
 VERSIONED_PREFLIGHT_SCRIPT_RE=re.compile(r'^arkhe_preflight_v\d+\.py$')
+MIGRATION_DIRS=(
+    'apps/arkhe-ask/migrations',
+    'apps/arkhe-custody/migrations',
+    'integration/arkhe-ritual/migrations',
+    'packaging/core/deploy/cloud/migrations',
+    'storage/sql/migrations',
+)
 
 def check_migration_prefixes(migrations_dir):
     """Fail closed if any SQL migration lacks a numeric prefix before '_' or shares a version."""
@@ -21,6 +28,40 @@ def check_migration_prefixes(migrations_dir):
         else:
             seen[version]=name
     return errors
+
+def check_migrations_lock(root, migration_dirs=MIGRATION_DIRS, lockfile_rel='config/migrations.lock.json'):
+    """Verify unique numeric prefixes and locked SHA-256 checksums for all registered migration directories."""
+    errors=[]
+    lock_path=root/lockfile_rel
+    if not lock_path.is_file():
+        return [f'missing migration lockfile: {lockfile_rel}'], 0
+    try:
+        expected=json.loads(lock_path.read_text(encoding='utf-8'))
+    except Exception as error:
+        return [f'invalid {lockfile_rel}: {error}'], 0
+    if not isinstance(expected, dict):
+        return [f'{lockfile_rel} must be a JSON object mapping relative migration paths to SHA-256 digests'], 0
+    actual={}
+    for rel_dir in migration_dirs:
+        migrations_dir=root/rel_dir
+        if not migrations_dir.is_dir():
+            errors.append(f'missing migration directory: {rel_dir}')
+            continue
+        for err in check_migration_prefixes(migrations_dir):
+            errors.append(f'{rel_dir}: {err}')
+        for path in sorted(migrations_dir.glob('*.sql')):
+            rel_path=path.relative_to(root).as_posix()
+            actual[rel_path]=hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual!=expected:
+        errors.append('published migration files differ from locked source identities')
+        for key in sorted(set(actual)-set(expected)):
+            errors.append(f'unlocked migration file: {key}')
+        for key in sorted(set(expected)-set(actual)):
+            errors.append(f'missing locked migration file: {key}')
+        for key in sorted(set(actual)&set(expected)):
+            if actual[key]!=expected[key]:
+                errors.append(f'migration checksum drift: {key}')
+    return errors, len(expected)
 
 def check_preflight_verifier(root):
     """Fail closed on duplicate versioned preflight scripts under apps/ or version drift."""
@@ -160,10 +201,17 @@ def main():
     asset_errors,_=audit_workspace(ROOT)
     errors.extend(asset_errors)
     names=[]
+    manifests={}
     for member in workspace['members']:
         file=ROOT/member/'Cargo.toml'
         if not file.is_file(): errors.append('missing '+member); continue
-        data=tomllib.loads(file.read_text());names.append(data['package']['name'])
+        try:
+            data=tomllib.loads(file.read_text(encoding='utf-8'))
+        except tomllib.TOMLDecodeError as error:
+            errors.append(f'invalid Cargo.toml in {member}: {error}')
+            continue
+        manifests[member]=data
+        names.append(data['package']['name'])
         check('workspace' not in data,'nested workspace in '+member)
         for group in ['dependencies','dev-dependencies','build-dependencies']:
             for dep,value in data.get(group,{}).items():
@@ -194,14 +242,16 @@ def main():
         check(edge.get('releases_effect') in (True,False),'edge lacks a release flag')
     skeleton_names=set()
     for path in skeleton:
-        data=tomllib.loads((ROOT/path/'Cargo.toml').read_text())
+        data=manifests.get(path)
+        if data is None: continue
         skeleton_names.add(data['package']['name'])
         for group in ['dependencies','dev-dependencies','build-dependencies']:
             check('arkhe-kernel' not in data.get(group,{}),'skeleton crate depends on the live gate: '+path)
-    kernel_manifest=tomllib.loads((ROOT/'kernel/arkhe-kernel/Cargo.toml').read_text())
-    for group in ['dependencies','dev-dependencies','build-dependencies']:
-        overlap=skeleton_names.intersection(kernel_manifest.get(group,{}))
-        check(not overlap,'live gate depends on the skeleton: '+', '.join(sorted(overlap)))
+    kernel_manifest=manifests.get('kernel/arkhe-kernel')
+    if kernel_manifest is not None:
+        for group in ['dependencies','dev-dependencies','build-dependencies']:
+            overlap=skeleton_names.intersection(kernel_manifest.get(group,{}))
+            check(not overlap,'live gate depends on the skeleton: '+', '.join(sorted(overlap)))
     def dependency_names(manifest, groups):
         found=set()
         for group in groups:
@@ -212,7 +262,8 @@ def main():
         members=[member for member in workspace['members'] if member in wall.get('from_members', []) or any(member.startswith(prefix) for prefix in wall.get('from_prefixes', []))]
         check(bool(members),'dependency wall matches no crate: '+wall['id'])
         for member in members:
-            manifest=tomllib.loads((ROOT/member/'Cargo.toml').read_text())
+            manifest=manifests.get(member)
+            if manifest is None: continue
             crossed=dependency_names(manifest, groups).intersection(wall['forbids'])
             check(not crossed, member+' crosses '+wall['id']+': '+', '.join(sorted(crossed)))
     client=architecture['unpinned_client']
@@ -287,12 +338,13 @@ def main():
                 path=Path(directory)/name
                 check(producers['token'] not in path.read_text(encoding='utf-8'),'producer source holds a signing key: '+str(path.relative_to(ROOT)))
     pure=architecture['pure_verifier']
-    pure_manifest=tomllib.loads((ROOT/pure['member']/'Cargo.toml').read_text())
-    pure_deps=set()
-    for group in ['dependencies','dev-dependencies','build-dependencies']:
-        pure_deps.update(pure_manifest.get(group, {}))
-    crossed=pure_deps.intersection(pure['forbid_dependencies'])
-    check(not crossed,'pure verifier gained an effect dependency: '+', '.join(sorted(crossed)))
+    pure_manifest=manifests.get(pure['member'])
+    if pure_manifest is not None:
+        pure_deps=set()
+        for group in ['dependencies','dev-dependencies','build-dependencies']:
+            pure_deps.update(pure_manifest.get(group, {}))
+        crossed=pure_deps.intersection(pure['forbid_dependencies'])
+        check(not crossed,'pure verifier gained an effect dependency: '+', '.join(sorted(crossed)))
     for directory,dirs,files in os.walk(ROOT/pure['member']/'src'):
         dirs[:]=[d for d in dirs if d not in ['target']]
         for name in files:
@@ -387,10 +439,8 @@ def main():
         check((ROOT/path).is_file(),'missing root authority '+path)
     for path in ['storage/sql/Cargo.lock','verification/Cargo.lock','apps/preflight/bun.lock','apps/melodic-lab/bun.lock']:
         check(not (ROOT/path).exists(),'obsolete active lockfile '+path)
-    expected=json.loads((ROOT/'config/migrations.lock.json').read_text())
-    actual={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((ROOT/'storage/sql/migrations').glob('*.sql'))}
-    check(actual==expected,'published migration files differ from locked source identities')
-    errors.extend(check_migration_prefixes(ROOT/'storage/sql/migrations'))
+    migration_errors, locked_migrations=check_migrations_lock(ROOT)
+    errors.extend(migration_errors)
     # Packaged plugin remains an isolated frozen artifact, not a root workspace dependency.
     for path in ['plugins/paybox/pnpm-lock.yaml','plugins/paybox/pnpm-workspace.yaml','plugins/paybox/starter-manifest.json']:
         check((ROOT/path).is_file(),'missing packaged plugin contract '+path)
@@ -410,5 +460,5 @@ def main():
     if errors:
         for error in errors: print('FAIL '+error)
         raise SystemExit(1)
-    print(f"PASS unified architecture: {len(names)} Rust crates, {len(node_names)} Node packages, {len(expected)} immutable migrations; historical and packaged boundaries preserved")
+    print(f"PASS unified architecture: {len(names)} Rust crates, {len(node_names)} Node packages, {locked_migrations} immutable migrations; historical and packaged boundaries preserved")
 if __name__=='__main__': main()

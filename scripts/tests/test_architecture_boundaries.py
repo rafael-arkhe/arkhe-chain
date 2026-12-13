@@ -8,7 +8,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
+    MIGRATION_DIRS,
     check_migration_prefixes,
+    check_migrations_lock,
     check_preflight_verifier,
     function_body,
 )
@@ -117,7 +119,44 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             self.assertTrue(any("apps/preflight/metadata.json" in err for err in errors), errors)
 
     def test_migration_prefix_uniqueness_passes_on_repository(self):
-        self.assertEqual(check_migration_prefixes(ROOT / "storage/sql/migrations"), [])
+        for rel_dir in MIGRATION_DIRS:
+            self.assertEqual(check_migration_prefixes(ROOT / rel_dir), [], rel_dir)
+
+    def test_migrations_lock_passes_across_all_five_directories(self):
+        self.assertEqual(len(MIGRATION_DIRS), 5)
+        errors, count = check_migrations_lock(ROOT)
+        self.assertEqual(errors, [])
+        self.assertGreaterEqual(count, 46)
+
+    def test_migrations_lock_detects_drift_and_collisions(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mig_dir = root / "apps/demo/migrations"
+            mig_dir.mkdir(parents=True)
+            (root / "config").mkdir(parents=True)
+            m1 = mig_dir / "001_init.sql"
+            m1.write_text("SELECT 1;\n", encoding="utf-8")
+            lock = {
+                "apps/demo/migrations/001_init.sql": hashlib.sha256(m1.read_bytes()).hexdigest()
+            }
+            (root / "config/migrations.lock.json").write_text(json.dumps(lock), encoding="utf-8")
+            errors, count = check_migrations_lock(root, migration_dirs=("apps/demo/migrations",))
+            self.assertEqual(errors, [])
+            self.assertEqual(count, 1)
+
+            # Mutating a locked migration must trigger checksum drift
+            m1.write_text("SELECT 2;\n", encoding="utf-8")
+            errors, _ = check_migrations_lock(root, migration_dirs=("apps/demo/migrations",))
+            self.assertTrue(any("migration checksum drift" in err for err in errors), errors)
+
+            # Colliding numeric prefix must be reported alongside unlocked migration
+            m1.write_text("SELECT 1;\n", encoding="utf-8")
+            (mig_dir / "001_collision.sql").write_text("SELECT 3;\n", encoding="utf-8")
+            errors, _ = check_migrations_lock(root, migration_dirs=("apps/demo/migrations",))
+            self.assertTrue(any("duplicate migration numeric prefix 1" in err for err in errors), errors)
+            self.assertTrue(any("unlocked migration file" in err for err in errors), errors)
 
     def test_migration_prefix_uniqueness_rejects_duplicates_and_missing_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -12,6 +12,7 @@ pub mod custody_client;
 pub mod events;
 pub mod pipeline;
 pub mod providers;
+pub mod rls;
 pub mod telemetry;
 
 use arkhe_health::HealthRegistry;
