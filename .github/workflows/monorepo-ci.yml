@@ -54,7 +54,7 @@ jobs:
 
           echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')" >> "$GITHUB_OUTPUT"
           echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|evidence/arkhe-mmr/)')" >> "$GITHUB_OUTPUT"
-          echo "rust_os=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os/|evidence/arkhe-wormgraph/|evidence/arkhe-mmr/)')" >> "$GITHUB_OUTPUT"
+          echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/|evidence/arkhe-mmr/)')" >> "$GITHUB_OUTPUT"
           echo "lean_formal=$(check_match '^formal/lean-llm-agi/')" >> "$GITHUB_OUTPUT"
           echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
 
@@ -203,6 +203,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          submodules: true
       - name: Configurar Rust 1.100.1
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
@@ -210,10 +211,14 @@ jobs:
           components: rustfmt, clippy
           enable-sccache: "true"
       - name: Testar crates OS e WormGraph real
+        working-directory: os
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+          RUSTFLAGS: ""
         run: |
           cargo test --locked --lib \
             -p arkhe-os-core \
-            -p arkhe-os-l10n \
+            -p arkhe-l10n \
             -p arkhe-os-wormgraph \
             -p arkhe-os-boot \
             -p arkhe-os-config \
