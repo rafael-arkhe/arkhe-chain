@@ -259,6 +259,13 @@ impl SqliteActivationStore {
         })
     }
 
+    /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` para consolidar e truncar o arquivo WAL.
+    pub fn checkpoint_wal_truncate(&mut self) -> Result<(), String> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format_sqlite_err(&e))
+    }
+
     /// Returns the filesystem path of the underlying SQLite database.
     pub fn db_path(&self) -> &Path {
         &self.db_path

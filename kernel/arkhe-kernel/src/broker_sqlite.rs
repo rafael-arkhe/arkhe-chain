@@ -175,6 +175,13 @@ pub enum TransactionalResult {
 }
 
 impl SqliteDispatchJournal {
+    /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` para consolidar e truncar o arquivo WAL.
+    pub fn checkpoint_wal_truncate(&mut self) -> Result<(), String> {
+        self.connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format!("sqlite wal_checkpoint(TRUNCATE) failed: {e}"))
+    }
+
     /// Atomic only for effects written through this same SQLite transaction.
     /// The trusted callback MUST NOT perform network/filesystem/provider effects.
     /// On callback error/panic the local effect, nonce and reservation roll back.

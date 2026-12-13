@@ -6,8 +6,8 @@ use arkhe_kernel::{
 use arkhe_runtime::{
     ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
     control_plane::{
-        self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
-        load_trust_store_from_json,
+        self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
+        PgBrokerDispatchEnqueue,
     },
     exec_dispatch::ExecAdapterCapabilityExecutor,
     lean_bridge::ConstitutionalLeanVerifier,
@@ -288,9 +288,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         service = "arkhe-runtime",
         "Arkhe runtime listening"
     );
-    axum::serve(listener, app)
+    let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
-        .await?;
+        .await;
+
+    #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+    {
+        if let Some(worker) = mirror_worker {
+            worker.abort();
+            let _ = worker.await;
+        }
+        if let Some(gov_state) = mounted_gov_state {
+            gov_state.shutdown().await;
+        }
+    }
+    #[cfg(feature = "sqlite-activation")]
+    if let Some(swap_state) = mounted_swap_state {
+        swap_state.shutdown().await;
+    }
+
     arkhe_telemetry::shutdown(telemetry).await;
+    serve_res?;
     Ok(())
 }
