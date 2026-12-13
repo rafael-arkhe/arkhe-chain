@@ -1,19 +1,11 @@
 import type { NextFunction, Request, Response } from 'express';
+import { buildOfflineCsp } from '@arkhe/offline-web-policy';
 
-export const OFFLINE_CSP = [
-  "default-src 'self'",
-  "script-src 'self' 'unsafe-inline'",
-  "style-src 'self' 'unsafe-inline'",
-  "font-src 'self'",
-  "img-src 'self' data: blob:",
-  "media-src 'self' blob:",
-  "worker-src 'self' blob:",
-  "connect-src 'self' http://127.0.0.1:* http://localhost:*",
-  "frame-ancestors 'none'",
-  "base-uri 'self'",
-  "object-src 'none'",
-  "form-action 'self'",
-].join('; ');
+export const OFFLINE_CSP = buildOfflineCsp({
+  allowInlineScript: true,
+  allowInlineStyle: true,
+  allowLocalhostConnect: true,
+});
 
 export function securityHeadersMiddleware(_req: Request, res: Response, next: NextFunction): void {
   res.setHeader('Content-Security-Policy', OFFLINE_CSP);
