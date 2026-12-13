@@ -1,7 +1,7 @@
 """Testes unitários e ponta-a-ponta do Stage 1 AGIEVM:
-- Adaptador de memória episódica `ReceiptAnchored` + verificação MMR;
-- Planejador HTN com pré-condições, recursão limitada e ajuste por recibos;
-- Ciclo cognitivo `AgenticCognitiveCycle` integrado ao seam `ActionGateClient`;
+- Adaptador de memória episódica `ReceiptAnchored` + verificação MMR + ponte WormGraph;
+- Planejador HTN declarativo com `HTNPrecondition`, expansão limitada e ajuste por recibos;
+- Ciclo cognitivo `AgenticCognitiveCycle` integrado ao `EvmActionGateAdapter` e `EpisodicMemoryWormGraphAdapter`;
 - Teste ponta-a-ponta em Anvil real com 2 ciclos consecutivos + `verify_receipt.py`.
 """
 
@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 from arkhe_runtime.action_gate_client import (
     ActionGateClient,
+    EvmActionGateAdapter,
     LocalActionGateSimulator,
 )
 from arkhe_runtime.embodiment import SimulatedBody
@@ -29,18 +30,19 @@ from arkhe_runtime.episodic_memory import (
     AnchoredReceipt,
     EpisodicMemoryAdapter,
     EpisodicMemoryVerificationError,
+    EpisodicMemoryWormGraphAdapter,
     compute_mmr_root,
     keccak256_hex,
     verify_receipt_chain,
 )
 from arkhe_runtime.hierarchy import (
+    HierarchicalPlanner,
     HTNMethod,
-    HTNPrimitiveTask,
-    HTNRegistry,
-    HTNState,
+    HTNPrecondition,
 )
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.planning import PlanningCore, compute_receipt_utility_adjustment
+from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -95,58 +97,78 @@ def _wait_for_rpc(rpc_url: str, timeout_secs: float = 10.0) -> None:
 
 
 class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
-    def test_htn_preconditions_bounded_recursion_and_branching(self):
-        registry = HTNRegistry()
-        registry.register_primitive(
-            HTNPrimitiveTask(
-                name="SAFE_STEP",
-                candidate_actions=("A1", "A2", "A3", "A4"),
-                precondition=lambda st: st.anchor == "NOMINAL_ACTIVE",
-            )
+    def test_htn_preconditions_bounded_recursion_and_cycle_guard(self):
+        planner = HierarchicalPlanner(
+            htn_methods=[
+                # Método com pré-condição falsa (âncora diferente) deve ser ignorado.
+                HTNMethod(
+                    name="unmet_high_priority",
+                    goal="COMPETENCE",
+                    anchor="NOMINAL_ACTIVE",
+                    priority=50,
+                    preconditions=(
+                        HTNPrecondition(
+                            name="wrong_anchor_check",
+                            require_onchain_finality=True,
+                            required_anchor="CRITICAL_STRESS",
+                            min_anchored_episodes=1,
+                        ),
+                    ),
+                    subtasks=("OBSERVE",),
+                ),
+                # Método válido com subtarefa composta cíclica deve encerrar sem loop infinito.
+                HTNMethod(
+                    name="valid_method_with_cycle",
+                    goal="COMPETENCE",
+                    anchor="NOMINAL_ACTIVE",
+                    priority=10,
+                    preconditions=(
+                        HTNPrecondition(
+                            name="has_finalized_observation",
+                            require_onchain_finality=True,
+                            required_anchor="NOMINAL_ACTIVE",
+                            min_anchored_episodes=1,
+                            required_prior_action="COLLECT_METRICS",
+                        ),
+                    ),
+                    subtasks=("CYCLE_A", "HOLD_STABILITY"),
+                ),
+            ],
+            compound_subtasks={
+                "CYCLE_A": ("CYCLE_B",),
+                "CYCLE_B": ("CYCLE_A",),
+            },
         )
-        # Método com pré-condição falsa deve ser ignorado.
-        registry.register_method(
-            HTNMethod(
-                name="unmet_high_priority",
-                task="ROOT",
-                subtasks=("SAFE_STEP",),
-                precondition=lambda st: st.anchor == "CRITICAL_STRESS",
-                priority=50,
-            )
+        finalized_episode = AnchoredEpisode(
+            record_hash=keccak256_hex(b"ep-stage1-cycle"),
+            goal="COMPETENCE",
+            anchor_state="NOMINAL_ACTIVE",
+            action="COLLECT_METRICS",
+            outcome="APPROVED",
+            mmr_leaf_count=1,
+            mmr_root=keccak256_hex(b"mmr-stage1-cycle"),
+            evm_tx_hash=keccak256_hex(b"tx-stage1-cycle"),
+            evm_block_number=1,
+            finalized_onchain=True,
         )
-        # Método recursivo cíclico deve parar sem loop infinito.
-        registry.register_method(
-            HTNMethod(
-                name="cyclic_method",
-                task="CYCLE",
-                subtasks=("CYCLE",),
-                precondition=lambda _st: True,
-                priority=10,
-            )
-        )
-        registry.register_method(
-            HTNMethod(
-                name="valid_method",
-                task="ROOT",
-                subtasks=("CYCLE", "SAFE_STEP"),
-                precondition=lambda st: st.anchor == "NOMINAL_ACTIVE",
-                priority=10,
-            )
-        )
-
-        state = HTNState(
-            goal="ROOT",
+        latent = np.array([0.2, 0.2], dtype=float)
+        res = planner.plan(
+            goal="COMPETENCE",
             anchor="NOMINAL_ACTIVE",
             telemetry=NOMINAL,
-            saturation=0.2,
-            legal_actions=frozenset({"A1", "A2", "A3", "A4"}),
+            latent=latent,
+            curiosity_bonus={},
+            alpha=0.1,
+            anchored_episodes=[finalized_episode],
+            strict_onchain_finality=True,
         )
-        res = registry.decompose("ROOT", state, max_depth=3, max_branching=2)
-        self.assertIn("unmet_high_priority", res.skipped_methods)
-        self.assertIn("valid_method", res.applied_methods)
-        self.assertTrue(res.max_depth_reached)
-        self.assertEqual(len(res.primitives), 1)
-        self.assertEqual(res.primitives[0].candidate_actions, ("A1", "A2"))
+        self.assertFalse(res["htn_fallback"])
+        self.assertEqual(res["htn_method"], "valid_method_with_cycle")
+        self.assertEqual([node["subgoal"] for node in res["subgoals"]], ["HOLD_STABILITY"])
+        self.assertEqual(res["htn_preconditions_trace"][0]["method"], "unmet_high_priority")
+        self.assertFalse(res["htn_preconditions_trace"][0]["matched"])
+        self.assertEqual(res["htn_preconditions_trace"][1]["method"], "valid_method_with_cycle")
+        self.assertTrue(res["htn_preconditions_trace"][1]["matched"])
 
     def test_planning_preconditions_and_receipt_utility_adjustment(self):
         core = PlanningCore()
@@ -226,50 +248,38 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
     def test_two_consecutive_cognitive_cycles_recall_and_adapt_plan(self):
         sim = LocalActionGateSimulator()
         memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
-        gate_client = ActionGateClient(executor=sim.execute)
+        wormgraph = EpisodicMemoryWormGraphAdapter(memory)
+        raw_gate_client = ActionGateClient(executor=sim.execute)
+        gate_client = EvmActionGateAdapter(raw_gate_client, episodic_memory=memory)
         cycle = AgenticCognitiveCycle(
             body=SimulatedBody(),
-            episodic_memory=memory,
+            wormgraph_client=wormgraph,
             action_gate_client=gate_client,
+            strict_onchain_finality=True,
         )
 
-        # Ciclo 1: meta COMPETENCE sem recibos -> método competence_nominal_explore -> COLLECT_METRICS
-        # (forçamos curiosidade favorável a COLLECT_METRICS no ciclo 1).
+        # Ciclo 1: meta COMPETENCE sem recibos -> fallback HTN -> ActionGate aprova e ancora recibo.
         report1 = cycle.step(NOMINAL, external_goal="COMPETENCE")
         self.assertFalse(report1["halted"])
         self.assertTrue(report1["actuation_allowed"])
-        self.assertEqual(report1["recalled_receipt_count"], 0)
-        self.assertIsNotNone(report1["action_gate_receipt"])
-        self.assertTrue(report1["action_gate_receipt"]["approved"])
-        self.assertEqual(report1["action_gate_receipt"]["sequence"], 1)
-        self.assertIn("competence_nominal_explore", report1["plan"]["htn"]["applied_methods"])
+        self.assertEqual(report1["episodic_recall"]["episodes_count"], 0)
+        self.assertTrue(report1["plan"]["htn_fallback"])
+        self.assertIsNotNone(report1["action_gate"])
+        self.assertTrue(report1["action_gate"]["approved"])
+        self.assertEqual(report1["action_gate"]["metadata"]["sequence"], 1)
 
-        # Se o ciclo 1 executou outra ação, registramos explicitamente um recibo COLLECT_METRICS
-        # somente se necessário; caso contrário o próprio ciclo 1 já ancorou COLLECT_METRICS.
-        first_action = report1["plan"]["selected_action"]
-        if first_action != "COLLECT_METRICS":
-            memory.record_local_metadata(
-                report1["action_gate_receipt"]["receipt_hash"],
-                action="COLLECT_METRICS",
-                goal="COMPETENCE",
-                outcome="APPROVED",
-                reward=0.25,
-            )
-
-        # Ciclo 2: consulta memória episódica antes de planejar -> recorda recibo do ciclo 1
-        # e ativa método HTN `competence_nominal_after_observation`.
+        # Ciclo 2: consulta WormGraph (via EpisodicMemoryWormGraphAdapter) antes de planejar ->
+        # recorda o episódio ancorado do ciclo 1 e ativa o método HTN `competence_anchored_observation_cycle`.
         report2 = cycle.step(NOMINAL, external_goal="COMPETENCE")
         self.assertFalse(report2["halted"])
         self.assertTrue(report2["actuation_allowed"])
-        self.assertEqual(report2["recalled_receipt_count"], 1)
-        self.assertIn(
-            "competence_nominal_after_observation",
-            report2["plan"]["htn"]["applied_methods"],
-        )
-        self.assertEqual(report2["action_gate_receipt"]["sequence"], 2)
+        self.assertEqual(report2["episodic_recall"]["episodes_count"], 1)
+        self.assertFalse(report2["plan"]["htn_fallback"])
+        self.assertEqual(report2["plan"]["htn_method"], "competence_anchored_observation_cycle")
+        self.assertEqual(report2["action_gate"]["metadata"]["sequence"], 2)
         self.assertEqual(
-            report2["action_gate_receipt"]["parent_hash"],
-            report1["action_gate_receipt"]["receipt_hash"],
+            report2["action_gate"]["metadata"]["parent_hash"],
+            report1["action_gate"]["receipt_hash"],
         )
 
     def test_action_gate_veto_blocks_actuation_and_does_not_pollute_memory(self):
@@ -277,16 +287,20 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             veto_actions={"OPTIMIZE_CONGESTION", "MAINTAIN_STEADY_STATE", "COLLECT_METRICS"}
         )
         memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
-        gate_client = ActionGateClient(executor=sim.execute)
+        wormgraph = EpisodicMemoryWormGraphAdapter(memory)
+        raw_gate_client = ActionGateClient(executor=sim.execute)
+        gate_client = EvmActionGateAdapter(raw_gate_client, episodic_memory=memory)
         cycle = AgenticCognitiveCycle(
             body=SimulatedBody(),
-            episodic_memory=memory,
+            wormgraph_client=wormgraph,
             action_gate_client=gate_client,
+            strict_onchain_finality=True,
         )
 
         report = cycle.step(NOMINAL, external_goal="VIABILITY")
         self.assertFalse(report["actuation_allowed"])
-        self.assertFalse(report["action_gate_receipt"]["approved"])
+        self.assertFalse(report["action_gate"]["approved"])
+        self.assertIsNone(report["action_gate"]["receipt_hash"])
         self.assertEqual(len(memory.recall_for_planning()), 0)
 
     def test_end_to_end_live_anvil_two_cycles_and_external_verify_receipt(self):
@@ -341,7 +355,8 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             self.assertTrue(gate_addr and anchor_addr and model_addr, deploy.stdout)
 
             memory = EpisodicMemoryAdapter(rpc_url=rpc_url, anchor_address=anchor_addr)
-            gate_client = ActionGateClient(
+            wormgraph = EpisodicMemoryWormGraphAdapter(memory)
+            raw_gate_client = ActionGateClient(
                 rpc_url=rpc_url,
                 gate_address=gate_addr,
                 anchor_address=anchor_addr,
@@ -349,42 +364,34 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
                 private_key=ANVIL_DEFAULT_PK,
                 sender_address=ANVIL_DEFAULT_ADDR,
             )
+            gate_client = EvmActionGateAdapter(raw_gate_client, episodic_memory=memory)
             cycle = AgenticCognitiveCycle(
                 body=SimulatedBody(),
-                episodic_memory=memory,
+                wormgraph_client=wormgraph,
                 action_gate_client=gate_client,
+                strict_onchain_finality=True,
             )
 
             # Ciclo 1 on-chain no Anvil
             report1 = cycle.step(NOMINAL, external_goal="COMPETENCE")
             self.assertFalse(report1["halted"])
             self.assertTrue(report1["actuation_allowed"])
-            r1 = report1["action_gate_receipt"]
+            r1 = report1["action_gate"]["metadata"]
             self.assertIsNotNone(r1)
             self.assertTrue(r1["approved"])
             self.assertEqual(r1["sequence"], 1)
             self.assertEqual(r1["parent_hash"], ZERO_BYTES32_HEX)
 
-            # Garante que o metadado local reflita COLLECT_METRICS para testar troca de método HTN no ciclo 2
-            if report1["plan"]["selected_action"] != "COLLECT_METRICS":
-                memory.record_local_metadata(
-                    r1["receipt_hash"],
-                    action="COLLECT_METRICS",
-                    goal="COMPETENCE",
-                    outcome="APPROVED",
-                    reward=0.3,
-                )
-
             # Ciclo 2 on-chain no Anvil recorda o log ReceiptAnchored do Ciclo 1 via eth_getLogs
             report2 = cycle.step(NOMINAL, external_goal="COMPETENCE")
             self.assertFalse(report2["halted"])
             self.assertTrue(report2["actuation_allowed"])
-            self.assertEqual(report2["recalled_receipt_count"], 1)
-            self.assertIn(
-                "competence_nominal_after_observation",
-                report2["plan"]["htn"]["applied_methods"],
+            self.assertEqual(report2["episodic_recall"]["episodes_count"], 1)
+            self.assertEqual(
+                report2["plan"]["htn_method"],
+                "competence_anchored_observation_cycle",
             )
-            r2 = report2["action_gate_receipt"]
+            r2 = report2["action_gate"]["metadata"]
             self.assertIsNotNone(r2)
             self.assertTrue(r2["approved"])
             self.assertEqual(r2["sequence"], 2)

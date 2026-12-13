@@ -35,6 +35,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from arkhe_runtime.attestation_bridge import (
     DEFAULT_MODEL_ADDRESS,
     GateTransitionAttestation,
+    SidecarEd25519Attester,
 )
 from arkhe_runtime.gate import (
     SIDECAR_SOCKET_ENV,
@@ -345,7 +346,8 @@ class MetacognitiveGateSubmissionAdapter:
         *,
         gate_address: str,
         chain_id: int,
-        ed25519_private_key: bytes | Ed25519PrivateKey,
+        ed25519_private_key: bytes | Ed25519PrivateKey | None = None,
+        signer: SidecarEd25519Attester | None = None,
         transport: Callable[[str, bytes], Any] | None = None,
         rpc_url: str | None = None,
     ):
@@ -354,16 +356,26 @@ class MetacognitiveGateSubmissionAdapter:
             raise ValueError("chain_id must be positive")
         self.gate_address = gate_address
         self.chain_id = int(chain_id)
-        if isinstance(ed25519_private_key, Ed25519PrivateKey):
+        self._signer = signer
+        if signer is not None:
+            self._private_key: Ed25519PrivateKey | None = None
+            self.pubkey = bytes.fromhex(signer.pubkey_hex) if signer.pubkey_hex else b""
+        elif isinstance(ed25519_private_key, Ed25519PrivateKey):
             self._private_key = ed25519_private_key
+            self.pubkey = self._private_key.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
         elif isinstance(ed25519_private_key, (bytes, bytearray)) and len(ed25519_private_key) == 32:
             self._private_key = Ed25519PrivateKey.from_private_bytes(bytes(ed25519_private_key))
+            self.pubkey = self._private_key.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
         else:
-            raise ValueError("ed25519_private_key must be an Ed25519PrivateKey or 32-byte seed")
-        self.pubkey = self._private_key.public_key().public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
+            raise ValueError(
+                "informe signer (SidecarEd25519Attester) ou ed25519_private_key (Ed25519PrivateKey ou 32 bytes)"
+            )
         self._transport = transport
         self.rpc_url = rpc_url
 
@@ -401,15 +413,22 @@ class MetacognitiveGateSubmissionAdapter:
 
     def sign_proposal(self, proposal: OnChainGateProposal) -> SignedGateSubmission:
         digest = proposal.compute_digest(self.chain_id, self.gate_address)
-        signature = self._private_key.sign(digest)
-        calldata = encode_evaluate_and_register_calldata(proposal, signature, self.pubkey)
+        if self._signer is not None:
+            signature, pubkey = self._signer.sign_proposal_digest(
+                digest, proposal_payload=proposal.to_dict()
+            )
+        else:
+            assert self._private_key is not None
+            signature = self._private_key.sign(digest)
+            pubkey = self.pubkey
+        calldata = encode_evaluate_and_register_calldata(proposal, signature, pubkey)
         return SignedGateSubmission(
             proposal=proposal,
             chain_id=self.chain_id,
             gate_address=self.gate_address,
             digest=digest,
             signature=signature,
-            pubkey=self.pubkey,
+            pubkey=pubkey,
             calldata=calldata,
         )
 
@@ -514,16 +533,22 @@ class LifelongProjector:
         trusted_evaluator_pubkeys: Iterable[str] | None = None,
         enforce_gate: bool = True,
         seed: int = 42,
+        onchain_adapter: MetacognitiveGateSubmissionAdapter | None = None,
         attestation_client: object | None = None,
         registry_client: object | None = None,
         model_address: str = DEFAULT_MODEL_ADDRESS,
         *,
         gate_profile: GateProfile | None = None,
+        onchain_adapter: MetacognitiveGateSubmissionAdapter | None = None,
         stylus_client: StylusGateClient | None = None,
         stylus_signing_key: Ed25519PrivateKey | None = None,
         target_model_address: str = DEFAULT_MODEL_ADDRESS,
-        onchain_adapter: Any | None = None,
     ):
+        if onchain_adapter is not None and attestation_client is not None:
+            raise ValueError(
+                "Configure apenas `onchain_adapter` ou `attestation_client`, "
+                "não ambos simultaneamente"
+            )
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim
         self.lr = lr
@@ -532,13 +557,14 @@ class LifelongProjector:
         self.reward_weight = reward_weight
         self.next_weight = next_weight
         self.enforce_gate = enforce_gate
+        self.onchain_adapter = onchain_adapter
         self.attestation_client = attestation_client
         self.registry_client = registry_client
         self.model_address = model_address
+        self.onchain_adapter = onchain_adapter
         self.stylus_client = stylus_client
         self.stylus_signing_key = stylus_signing_key
         self.target_model_address = target_model_address
-        self.onchain_adapter = onchain_adapter
         self._stylus_nonce = 0
         self.last_stylus_payload: StylusTransitionPayload | None = None
         self.last_stylus_result: StylusSubmissionResult | None = None
@@ -817,9 +843,15 @@ class LifelongProjector:
             ):
                 attestation = self.attestation_client.attest_transition(
                     proposal_id=proposal_id,
+                    new_model_id=model_id_after or model_hash_after,
                     model_hash_before=model_hash_before,
                     model_hash_after=model_hash_after,
-                    model_address=self.model_address,
+                    model_address=target_model_address or self.model_address,
+                    delta_norm=delta_norm,
+                    recomputed_delta_norm=delta_norm,
+                    budget_ratio=budget_ratio,
+                    forgetting_estimate=forgetting,
+                    target_scope="lifelong_projector.encoder",
                     proof_hash=proof_hash,
                 )
                 if self.registry_client is not None:

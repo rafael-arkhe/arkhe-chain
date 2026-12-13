@@ -1,12 +1,13 @@
 import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
+import {ArkheFormFieldComponent} from '@arkhe/preflight-a11y';
 import {ArkheLedger} from '../models/arkhe.types';
 import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
 
 @Component({
   selector: 'app-mmr-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, ArkheFormFieldComponent],
   template: `
     <div class="space-y-6">
       <!-- Interactive MMR Calculator -->
@@ -23,28 +24,28 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
           </div>
           <!-- Input Sliders -->
           <div class="flex items-center gap-4 text-xs font-mono">
-            <div>
-              <label for="leaf-count-top" class="text-[11px] text-slate-400 block">Total de Folhas (count):</label>
-              <input
-                id="leaf-count-top"
-                type="number"
-                min="1"
-                max="32"
-                [value]="calcLeafCount()"
-                (input)="onLeafCountInput($event)"
-                class="w-20 bg-slate-950 border preflight-input-border rounded px-2 py-1 text-white text-center font-bold">
-            </div>
-            <div>
-              <label for="leaf-index-top" class="text-[11px] text-slate-400 block">Índice Alvo (leaf):</label>
-              <input
-                id="leaf-index-top"
-                type="number"
-                min="0"
-                [max]="calcLeafCount() - 1"
-                [value]="calcLeafIndex()"
-                (input)="onLeafIndexInput($event)"
-                class="w-20 bg-slate-950 border preflight-input-border rounded px-2 py-1 text-cyan-400 text-center font-bold">
-            </div>
+            <arkhe-form-field
+              controlId="leaf-count-top"
+              label="Total de Folhas (count):"
+              [visuallyHiddenLabel]="false"
+              labelClass="text-[11px] text-slate-400 block mb-1"
+              type="number"
+              [min]="1"
+              [max]="32"
+              [value]="calcLeafCount()"
+              controlClass="w-20 bg-slate-950 rounded px-2 py-1 text-white text-center font-bold"
+              (valueChange)="leafCountChange.emit($event)" />
+            <arkhe-form-field
+              controlId="leaf-index-top"
+              label="Índice Alvo (leaf):"
+              [visuallyHiddenLabel]="false"
+              labelClass="text-[11px] text-slate-400 block mb-1"
+              type="number"
+              [min]="0"
+              [max]="calcLeafCount() - 1"
+              [value]="calcLeafIndex()"
+              controlClass="w-20 bg-slate-950 rounded px-2 py-1 text-cyan-400 text-center font-bold"
+              (valueChange)="leafIndexChange.emit($event)" />
           </div>
         </div>
 
@@ -172,15 +173,5 @@ export class MmrTabComponent {
 
   treeLeavesForHeight(height: number | undefined): number {
     return height !== undefined && height >= 0 ? 1 << height : 0;
-  }
-
-  onLeafCountInput(event: Event): void {
-    const target = event.target as HTMLInputElement | null;
-    this.leafCountChange.emit(target?.value ?? '');
-  }
-
-  onLeafIndexInput(event: Event): void {
-    const target = event.target as HTMLInputElement | null;
-    this.leafIndexChange.emit(target?.value ?? '');
   }
 }
