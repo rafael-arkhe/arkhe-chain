@@ -18,6 +18,7 @@ import {
   X,
   KeyRound,
   PanelsTopLeft,
+  ReceiptText,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls } from '@arkhe/design-system';
 import { api } from '@/lib/client';
@@ -35,15 +36,16 @@ const sections = [
       ['/verificar', 'Verificação offline', ScanLine],
       ['/auditoria', 'Trilha de auditoria', Fingerprint],
       ['/assistente', 'Inteligência local', Sparkles],
-      ['/credenciais', 'Identidade & credenciais', KeyRound],
+      ['/credenciais', 'Identidade & credenciais', KeyRound, false],
+      ['/faturamento', 'Faturamento', ReceiptText, true],
     ],
   },
   {
     label: 'Evolução',
     links: [
-      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft],
-      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
+      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles, false],
+      ['/bancada', 'Bancada Arkhe', PanelsTopLeft, false],
+      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint, false],
     ],
   },
 ] as const;
@@ -239,7 +241,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
               <div className="nav-group" key={section.label}>
                 <p className="nav-section">{section.label}</p>
                 <div className="nav-links">
-                  {section.links.map(([href, label, Icon]) => {
+                  {section.links
+                    .filter(link => !link[3] || user.data?.role === 'owner')
+                    .map(([href, label, Icon]) => {
                     const active = href === '/' ? pathname === '/' : pathname.startsWith(href);
                     return (
                       <Link

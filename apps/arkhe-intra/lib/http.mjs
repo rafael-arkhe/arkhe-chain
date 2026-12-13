@@ -5,7 +5,7 @@ import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,su
 import { login, session, logout } from './auth.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
-import { billingAction, billingState, stripeWebhook } from './billing.mjs';
+import { billingAction, billingPlans, billingState, stripeWebhook } from './billing.mjs';
 import { readDocument, readAudit, createDocument, updateDocument, challenge, transition, publish, reconcile, exportDocument, requireDocument, verifyDocument, summary, demand, Fault } from './documents.mjs';
 import { existsSync } from 'node:fs';
 import { readiness } from './store.mjs';
@@ -63,7 +63,11 @@ async function dispatch(request, segments = []) {
     const user = session(cookie(request)); demand(user, 401, 'Entre com sua conta para continuar.');
     if (path === 'billing' && method === 'GET') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');
-      return json(billingState());
+      return json(await billingState());
+    }
+    if (path === 'billing/plans' && method === 'GET') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      return json(await billingPlans());
     }
     if (segments[0] === 'billing' && segments.length === 2 && method === 'POST') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');
