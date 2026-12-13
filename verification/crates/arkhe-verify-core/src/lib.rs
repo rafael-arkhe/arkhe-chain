@@ -9,6 +9,8 @@ pub mod aid;
 #[cfg(feature = "full")]
 pub mod anchor_attestation;
 #[cfg(feature = "full")]
+pub mod attestation;
+#[cfg(feature = "full")]
 pub mod c2pa;
 #[cfg(feature = "full")]
 pub mod cbor;
