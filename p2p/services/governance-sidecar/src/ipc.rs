@@ -11,6 +11,7 @@ use arkhe_metacognition::{
 };
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
+    SignedGovernanceEnvelope,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

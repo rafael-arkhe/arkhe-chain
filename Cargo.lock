@@ -859,6 +859,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-governance-journal"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-health"
 version = "0.1.0"
 dependencies = [
@@ -4769,6 +4779,7 @@ name = "governance-sidecar"
 version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
+ "arkhe-governance-journal",
  "arkhe-health",
  "arkhe-metacognition",
  "arkhe-openclaw",
@@ -5896,6 +5907,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
  "arkhe-crypto",
+ "arkhe-governance-journal",
  "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",

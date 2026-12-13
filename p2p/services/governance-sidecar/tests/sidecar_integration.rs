@@ -33,7 +33,9 @@ fn make_valid_evidence_bundle() -> RsiEvidenceBundle {
 
 type KeyList = Vec<(String, SigningKey)>;
 
-fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
+fn build_test_engine_with_journal(
+    replay_journal_path: Option<PathBuf>,
+) -> (GovernanceEngine, KeyList, KeyList) {
     let sidecar_key = deterministic_key(1000);
     let mut validators = HashMap::new();
     let mut val_keys = Vec::new();
@@ -61,11 +63,16 @@ fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: None,
+        replay_journal_path,
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
     })
     .unwrap();
 
     (engine, val_keys, op_keys)
+}
+
+fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
+    build_test_engine_with_journal(None)
 }
 
 #[test]
@@ -90,6 +97,7 @@ fn test_governance_engine_rejects_duplicate_human_verifying_key() {
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: None,
+        replay_journal_path: None,
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
     }) {
         Ok(_) => panic!("Chave pública duplicada entre operadores humanos deve ser rejeitada"),
