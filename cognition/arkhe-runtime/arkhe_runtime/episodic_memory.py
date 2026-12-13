@@ -13,6 +13,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from arkhe_runtime.wormgraph_client import AnchoredEpisode
+
 ZERO_BYTES32_HEX = "0x" + ("00" * 32)
 RECEIPT_ANCHORED_EVENT_SIGNATURE = "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)"
 
@@ -128,6 +130,7 @@ class AnchoredReceipt:
     tx_hash: str | None = None
     action: str | None = None
     goal: str | None = None
+    anchor_state: str | None = None
     outcome: str = "APPROVED"
     reward: float | None = None
 
@@ -302,14 +305,16 @@ class EpisodicMemoryAdapter:
         *,
         action: str,
         goal: str | None = None,
+        anchor_state: str | None = None,
         outcome: str = "APPROVED",
         reward: float | None = None,
     ) -> None:
-        """Associa metadados cognitivos locais (ação, meta, recompensa) a um `receiptHash` ancorado."""
+        """Associa metadados cognitivos locais (ação, meta, âncora, recompensa) a um `receiptHash` ancorado."""
         key = _normalize_hex32(receipt_hash)
         self._local_metadata[key] = {
             "action": str(action),
             "goal": None if goal is None else str(goal),
+            "anchor_state": None if anchor_state is None else str(anchor_state),
             "outcome": str(outcome),
             "reward": None if reward is None else float(reward),
         }
@@ -357,6 +362,7 @@ class EpisodicMemoryAdapter:
                         tx_hash=item.tx_hash,
                         action=meta["action"],
                         goal=meta["goal"],
+                        anchor_state=meta.get("anchor_state"),
                         outcome=meta["outcome"],
                         reward=meta["reward"],
                     )
@@ -404,3 +410,72 @@ class EpisodicMemoryAdapter:
                 entry["avg_reward"] = sum(entry["rewards"]) / len(entry["rewards"])
             entry["receipt_hashes"].append(receipt.receipt_hash)
         return summary
+
+
+class EpisodicMemoryWormGraphAdapter:
+    """Adaptador de compatibilidade que expõe `EpisodicMemoryAdapter` como `WormGraphReceiptClient`."""
+
+    def __init__(
+        self,
+        adapter: EpisodicMemoryAdapter,
+        *,
+        verify: bool = True,
+    ) -> None:
+        self.adapter = adapter
+        self.verify = bool(verify)
+
+    @staticmethod
+    def to_anchored_episode(receipt: AnchoredReceipt) -> AnchoredEpisode:
+        """Converte um `AnchoredReceipt` verificado em `AnchoredEpisode` fail-closed."""
+        tx_hash = receipt.tx_hash
+        has_valid_tx = bool(tx_hash and tx_hash.startswith("0x") and len(tx_hash) == 66)
+        has_valid_mmr = bool(receipt.mmr_root and receipt.mmr_root != ZERO_BYTES32_HEX)
+        causal_parents = (
+            ()
+            if not receipt.parent_hash or receipt.parent_hash == ZERO_BYTES32_HEX
+            else (receipt.parent_hash,)
+        )
+        return AnchoredEpisode(
+            record_hash=receipt.receipt_hash,
+            kind="ActionGateReceipt",
+            goal=receipt.goal,
+            anchor_state=receipt.anchor_state,
+            action=receipt.action,
+            outcome=receipt.outcome,
+            causal_parents=causal_parents,
+            mmr_leaf_count=receipt.sequence,
+            mmr_root=receipt.mmr_root if has_valid_mmr else None,
+            action_gate_receipt_hash=receipt.receipt_hash,
+            evm_tx_hash=tx_hash if has_valid_tx else None,
+            evm_block_number=receipt.block_number,
+            finalized_onchain=bool(has_valid_tx and has_valid_mmr),
+        )
+
+    def query_anchored_receipts(
+        self,
+        *,
+        goal: str | None = None,
+        anchor_state: str | None = None,
+        causal_parent: str | None = None,
+        require_onchain_finality: bool = True,
+        limit: int = 32,
+    ) -> list[AnchoredEpisode]:
+        max_items = max(0, int(limit))
+        if max_items == 0:
+            return []
+        receipts = self.adapter.fetch_receipts(verify=self.verify)
+        matched: list[AnchoredEpisode] = []
+        for receipt in reversed(receipts):
+            if len(matched) >= max_items:
+                break
+            episode = self.to_anchored_episode(receipt)
+            if require_onchain_finality and not episode.is_onchain_finalized:
+                continue
+            if goal is not None and episode.goal != goal:
+                continue
+            if anchor_state is not None and episode.anchor_state != anchor_state:
+                continue
+            if causal_parent is not None and causal_parent not in episode.causal_parents:
+                continue
+            matched.append(episode)
+        return matched

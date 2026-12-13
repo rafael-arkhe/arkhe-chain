@@ -1,19 +1,20 @@
-"""Planejador hierárquico HTN (Hierarchical Task Network) com pré-condições,
-recursão limitada e recall episódico baseado em recibos `ReceiptAnchored`.
+"""Decomposição hierárquica híbrida (HTN + utilidade de folha) e rollout curto.
 
-Substitui os mapas estáticos `_SUBGOALS` e `_SUBGOAL_ACTIONS` por um registro
-explícito de tarefas compostas, métodos com pré-condições e tarefas primitivas.
+Avalia métodos HTN com pré-condições declarativas sobre episódios ancorados on-chain no
+`arkhe-wormgraph` em modo fail-closed (recibos sem finalização on-chain não
+satisfazem pré-condições estritas). Quando nenhum método HTN corresponde,
+recorre de forma determinística à decomposição estática `_SUBGOALS`.
+O `PlanningCore` permanece como avaliador de utilidade das ações folha.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.embodiment import SimulatedBody
-from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import (
@@ -501,7 +502,6 @@ def build_default_htn_registry() -> HTNRegistry:
 class HierarchicalPlanner:
     def __init__(
         self,
-        htn_registry: HTNRegistry | None = None,
         *,
         htn_methods: Sequence[HTNMethod] | None = None,
         compound_subtasks: Mapping[str, tuple[str, ...]] | None = None,
@@ -512,8 +512,8 @@ class HierarchicalPlanner:
         self.causal = CausalDecisionEngine()
         self.body = SimulatedBody()
         self.ethics = EthicsModule()
-        self.htn_registry = (
-            htn_registry if htn_registry is not None else build_default_htn_registry()
+        self.htn_methods: list[HTNMethod] = (
+            list(htn_methods) if htn_methods is not None else list(_default_htn_methods())
         )
         self.htn_methods: list[HTNMethod] = (
             list(htn_methods) if htn_methods is not None else list(_default_htn_methods())
@@ -741,11 +741,11 @@ class HierarchicalPlanner:
         strict_onchain_finality: bool = True,
     ) -> dict:
         effective_horizon = max(1, int(horizon))
-        effective_depth = (
-            self.max_htn_depth if max_htn_depth is None else max(1, int(max_htn_depth))
-        )
-        effective_branching = (
-            self.max_branching if max_branching is None else max(1, int(max_branching))
+        raw_episodes = list(anchored_episodes or [])
+        eligible_episodes = (
+            [ep for ep in raw_episodes if ep.is_onchain_finalized]
+            if strict_onchain_finality
+            else raw_episodes
         )
         recalled_tuple = tuple(recalled_receipts or ())
         raw_episodes = list(anchored_episodes or ())
@@ -769,7 +769,7 @@ class HierarchicalPlanner:
         utility = {
             item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]
         }
-        legal = frozenset(LEGAL_ACTIONS.get(anchor, ()))
+        legal = set(LEGAL_ACTIONS.get(anchor, ()))
         saturation_now = self.causal.estimate_probabilities(
             float(telemetry.get("cpu_usage", 0.0)),
             float(telemetry.get("network_latency", 0.0)),
@@ -849,9 +849,14 @@ class HierarchicalPlanner:
 
         tree = []
         selected = None
-        for primitive in decomposition.primitives:
+        for name in subgoal_names:
+            candidate_actions = (
+                _SUBGOAL_ACTIONS[name]
+                if name in _SUBGOAL_ACTIONS
+                else ((name,) if name in legal else ())
+            )
             scored = []
-            for action in primitive.candidate_actions[:effective_branching]:
+            for action in candidate_actions:
                 if action not in legal:
                     continue
                 ethics = self.ethics.evaluate(action, anchor, saturation_now)
@@ -907,7 +912,7 @@ class HierarchicalPlanner:
                 )
             scored.sort(key=lambda item: item["value"], reverse=True)
             chosen = next((item for item in scored if item["value"] > -1e5), None)
-            tree.append({"subgoal": primitive.name, "candidates": scored, "chosen": chosen})
+            tree.append({"subgoal": name, "candidates": scored, "chosen": chosen})
             if selected is None and chosen is not None:
                 selected = chosen
 
