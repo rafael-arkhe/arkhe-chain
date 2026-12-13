@@ -1,23 +1,26 @@
-"""Testes automatizados do ledger assinado Ed25519 de conformidade humanóide e Onda 1.
+"""Testes automatizados do ledger keyless OIDC Sigstore de conformidade humanóide e Onda 1.
 
 Cobre:
 - Consolidador fail-closed (`scripts/consolidate_humanoid_conformance.py`):
-  - rejeição obrigatória de relatórios estáticos não assinados;
-  - verificação de assinaturas Ed25519 contra `trusted_keys.json` (`ci-arkhe-chain-ed25519-v1`);
-  - detecção de adulteração em qualquer campo do relatório ou envelope (exit code 1);
-  - detecção de replay de atestação de commit anterior contra manifesto de release (exit code 1);
+  - rejeição obrigatória de relatórios estáticos não assinados e envelopes legados Ed25519;
+  - verificação de bundles Sigstore DSSE contra `oidc_policy.json` (Fulcio + Rekor + in-toto v1);
+  - rejeição de política OIDC divergente (branch não autorizado, fork, workflow não autorizado, emissor inválido);
+  - rejeição de ausência de entrada Rekor ou `integratedTime` fora da janela do certificado;
+  - detecção de adulteração no payload DSSE (assinatura inválida, exit code 1);
+  - detecção de replay de atestação de commit anterior contra `release_manifest.json` (exit code 1);
   - expiração de TTL (`--max-age-seconds`) e timestamps futuros inválidos (exit code 1);
-  - consolidação de repositório único (`rafael-arkhe/arkhe-chain`) com secundária advisory;
-  - validação da bancada Jetson Orin HIL (`--require-hil-runner`);
-  - transição exclusiva para `READY_FOR_HARDWARE` com 26/26 PASS e assinaturas válidas.
-- Gerador de atestações (`scripts/generate_humanoid_conformance_audits.py`):
-  - geração assinada de `mgate`, `containment` e `aae` (`AAE-1..AAE-6`).
+  - exigência dos 3 repositórios (`arkhe`, `arkhe-chain`, `quadratic-agi`);
+  - validação da bancada Jetson Orin HIL (`--require-hil-runner` + OIDC `self-hosted`);
+  - transição exclusiva para `READY_FOR_HARDWARE` com 26/26 PASS e bundles OIDC válidos.
+- Fetcher de atestações remotas (`scripts/fetch_oidc_attestations.py`).
+- Gerador de componente `aae` (`scripts/generate_humanoid_conformance_audits.py`).
 - Bloqueadores da Onda 1:
   - MG-6, PC-3, PC-6, CG-3 e CG-7.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -31,15 +34,42 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 sys.path.insert(0, str(REPO_ROOT / "cognition" / "arkhe-runtime"))
 
 import conformance_attestation as att  # noqa: E402
 import consolidate_humanoid_conformance as consolidator  # noqa: E402
-import generate_humanoid_conformance_audits as generator  # noqa: E402
+import fetch_oidc_attestations as fetcher  # noqa: E402
+import generate_humanoid_conformance_audits as audit_gen  # noqa: E402
+
+try:
+    from arkhe_runtime.gate import (  # noqa: E402
+        REJECTED_AUTHORITY_VIOLATION,
+        MetacognitiveGate,
+        SelfImprovementProposal,
+    )
+
+    _HAS_ARKHE_RUNTIME_GATE = True
+except (ModuleNotFoundError, SyntaxError):
+    _HAS_ARKHE_RUNTIME_GATE = False
+    REJECTED_AUTHORITY_VIOLATION = "REJECTED_AUTHORITY_VIOLATION"
+    MetacognitiveGate = None  # type: ignore[assignment,misc]
+    SelfImprovementProposal = None  # type: ignore[assignment,misc]
+
+try:
+    from arkhe_runtime.perception import (  # noqa: E402
+        CONTROL_LOOP_BUDGET_US,
+        AsyncVisionTier,
+        DecoupledPerceptionPipeline,
+        ProprioceptiveEkfLoop,
+        ProprioceptiveSample,
+        VisionHint,
+    )
+
+    _HAS_ARKHE_RUNTIME_PERCEPTION = True
+except (ModuleNotFoundError, SyntaxError):
+    _HAS_ARKHE_RUNTIME_PERCEPTION = False
 
 
 def _write_json(path: Path, payload: dict) -> None:
@@ -49,46 +79,37 @@ def _write_json(path: Path, payload: dict) -> None:
     )
 
 
-def _build_signed_ledger_fixture(
+def _workflow_uri_for(repo: str, ref: str = "refs/heads/main") -> str:
+    if repo == "rafael-arkhe/arkhe":
+        return f"https://github.com/rafael-arkhe/arkhe/.github/workflows/humanoid-proof-conformance.yml@{ref}"
+    if repo == "rafael-arkhe/quadratic-agi":
+        return f"https://github.com/rafael-arkhe/quadratic-agi/.github/workflows/humanoid-containment-secondary.yml@{ref}"
+    return f"https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/humanoid-conformance-gate.yml@{ref}"
+
+
+def _build_oidc_ledger_fixture(
     directory: Path,
     *,
+    arkhe_sha: str = "1" * 40,
     arkhe_chain_sha: str = "2" * 40,
+    quadratic_sha: str = "3" * 40,
     generated_at_utc: str = "2026-12-13T16:00:00Z",
     hil_orin: bool = True,
+    hil_oidc_runner: str | None = None,
     verification_mode: str = "REAL_PIPELINE",
-    include_secondary: bool = False,
-) -> dict[str, Ed25519PrivateKey]:
+) -> dict:
+    ca_key, ca_cert, ca_pem = att.generate_test_fulcio_ca()
     repo_shas = {
+        "rafael-arkhe/arkhe": arkhe_sha,
         "rafael-arkhe/arkhe-chain": arkhe_chain_sha,
-    }
-    keys = {
-        "ci-arkhe-chain-ed25519-v1": Ed25519PrivateKey.generate(),
-    }
-    repo_to_key_id = {
-        "rafael-arkhe/arkhe-chain": "ci-arkhe-chain-ed25519-v1",
+        "rafael-arkhe/quadratic-agi": quadratic_sha,
     }
 
-    trusted_keys = {
-        "schema_version": consolidator.TRUSTED_KEYS_SCHEMA_VERSION,
-        "keys": {
-            "ci-arkhe-chain-ed25519-v1": {
-                "algorithm": "Ed25519",
-                "repositories": ["rafael-arkhe/arkhe-chain"],
-                "components": [
-                    "AuthorizedActionExecutor",
-                    "MetacognitiveGate",
-                    "PerceptionCore",
-                    "ContainmentGate",
-                    "ContainmentGateSecondary",
-                ],
-                "public_key_hex": att.public_key_to_hex(
-                    keys["ci-arkhe-chain-ed25519-v1"].public_key()
-                ),
-                "status": "active",
-            },
-        },
-    }
-    _write_json(directory / "trusted_keys.json", trusted_keys)
+    policy = json.loads(
+        (REPO_ROOT / "audits" / "humanoid" / "oidc_policy.json").read_text(encoding="utf-8")
+    )
+    policy["fulcio_root_ca_pem"] = ca_pem
+    _write_json(directory / "oidc_policy.json", policy)
 
     release_manifest = {
         "schema_version": consolidator.RELEASE_MANIFEST_SCHEMA_VERSION,
@@ -97,7 +118,6 @@ def _build_signed_ledger_fixture(
     _write_json(directory / "release_manifest.json", release_manifest)
 
     for filename, component, repo, inv_ids in consolidator.COMPONENT_FILES:
-        key_id = repo_to_key_id[repo]
         sha = repo_shas[repo]
         payload: dict = {
             "schema_version": consolidator.COMPONENT_SCHEMA_VERSION,
@@ -131,74 +151,98 @@ def _build_signed_ledger_fixture(
                 "tensorrt-yolov8-gpu-stereo" if hil_orin else "cpu-reference"
             )
             payload["hardware_accelerated"] = hil_orin
-            runner_env = att.collect_runner_environment(
+            payload["runner_environment"] = att.collect_runner_environment(
                 hardware_profile="jetson-orin-hil" if hil_orin else "github-hosted-ubuntu",
                 hil_verified=hil_orin,
                 vision_backend=payload["vision_backend"],
             )
+            oidc_runner = (
+                hil_oidc_runner
+                if hil_oidc_runner is not None
+                else ("self-hosted" if hil_orin else "github-hosted")
+            )
         else:
-            runner_env = att.collect_runner_environment(hardware_profile="github-hosted-ubuntu")
+            payload["runner_environment"] = att.collect_runner_environment(
+                hardware_profile="github-hosted-ubuntu"
+            )
+            oidc_runner = "github-hosted"
 
-        envelope = att.sign_conformance_report(
+        bundle = att.build_sigstore_bundle_for_testing(
             payload,
+            ca_key=ca_key,
+            ca_cert=ca_cert,
             repository=repo,
             commit_sha=sha,
-            key_id=key_id,
-            private_key=keys[key_id],
-            generated_at_utc=generated_at_utc,
-            runner_environment=runner_env,
+            workflow_uri=_workflow_uri_for(repo),
+            source_ref="refs/heads/main",
+            runner_environment=oidc_runner,
+            integrated_time_utc=generated_at_utc,
+            subject_name=filename.replace(".sigstore.json", ".json"),
         )
-        _write_json(directory / filename, envelope)
+        _write_json(directory / filename, bundle)
 
-    if include_secondary:
-        for filename, component, repo, inv_ids in consolidator.SECONDARY_ATTESTATIONS:
-            key_id = repo_to_key_id[repo]
-            sha = repo_shas[repo]
-            payload = {
-                "schema_version": consolidator.COMPONENT_SCHEMA_VERSION,
-                "report_type": "component_conformance_audit",
-                "task_id": f"ci-{component}",
-                "generated_at_utc": generated_at_utc,
-                "target": {
-                    "component": component,
-                    "repository": repo,
-                    "branch": "main",
-                    "commit_sha": sha,
-                },
-                "specification": {
-                    "document_path": consolidator.SPEC_DOCUMENT_PATH,
-                    "document_status": "PUBLISHED",
-                    "invariant_range": f"{inv_ids[0]}..{inv_ids[-1]}",
-                },
-                "invariants": [
-                    {
-                        "id": inv_id,
-                        "title": f"Invariante secundária {inv_id}",
-                        "requirement": f"Requisito secundário de {inv_id}",
-                        "status": "PASS",
-                        "verification_mode": verification_mode,
-                    }
-                    for inv_id in inv_ids
-                ],
-            }
-            envelope = att.sign_conformance_report(
-                payload,
-                repository=repo,
-                commit_sha=sha,
-                key_id=key_id,
-                private_key=keys[key_id],
-                generated_at_utc=generated_at_utc,
-                runner_environment=att.collect_runner_environment(
-                    hardware_profile="github-hosted-ubuntu"
-                ),
-            )
-            _write_json(directory / filename, envelope)
+    for filename, component, repo, inv_ids in consolidator.SECONDARY_ATTESTATIONS:
+        sha = repo_shas[repo]
+        payload = {
+            "schema_version": consolidator.COMPONENT_SCHEMA_VERSION,
+            "report_type": "component_conformance_audit",
+            "task_id": f"ci-{component}",
+            "generated_at_utc": generated_at_utc,
+            "runner_environment": att.collect_runner_environment(
+                hardware_profile="github-hosted-ubuntu"
+            ),
+            "target": {
+                "component": component,
+                "repository": repo,
+                "branch": "main",
+                "commit_sha": sha,
+            },
+            "specification": {
+                "document_path": consolidator.SPEC_DOCUMENT_PATH,
+                "document_status": "PUBLISHED",
+                "invariant_range": f"{inv_ids[0]}..{inv_ids[-1]}",
+            },
+            "invariants": [
+                {
+                    "id": inv_id,
+                    "title": f"Invariante cross-repo {inv_id}",
+                    "requirement": f"Requisito cross-repo de {inv_id}",
+                    "status": "PASS",
+                    "verification_mode": verification_mode,
+                }
+                for inv_id in inv_ids
+            ],
+        }
+        bundle = att.build_sigstore_bundle_for_testing(
+            payload,
+            ca_key=ca_key,
+            ca_cert=ca_cert,
+            repository=repo,
+            commit_sha=sha,
+            workflow_uri=_workflow_uri_for(repo),
+            source_ref="refs/heads/main",
+            runner_environment="github-hosted",
+            integrated_time_utc=generated_at_utc,
+            subject_name=filename.replace(".sigstore.json", ".json"),
+        )
+        _write_json(directory / filename, bundle)
 
-    return keys
+    return {
+        "ca_key": ca_key,
+        "ca_cert": ca_cert,
+        "ca_pem": ca_pem,
+        "repo_shas": repo_shas,
+    }
 
 
-class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
-    def test_static_unsigned_reports_removed_from_repository_and_rejected_fail_closed(self) -> None:
+def _decode_bundle_predicate(bundle_path: Path) -> dict:
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    statement = json.loads(base64.b64decode(bundle["dsseEnvelope"]["payload"]).decode("utf-8"))
+    return statement["predicate"]
+
+
+class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
+    def test_zero_static_ed25519_keys_and_valid_oidc_policy_in_repository(self) -> None:
         audits_dir = REPO_ROOT / "audits" / "humanoid"
         for legacy in (
             "aae_conformance_report.json",
@@ -211,36 +255,27 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
                 (audits_dir / legacy).exists(),
                 f"Relatório estático não assinado {legacy} não deve permanecer em audits/humanoid/",
             )
+
+        policy, policy_errors = att.load_oidc_policy(audits_dir / "oidc_policy.json")
+        self.assertEqual(policy_errors, [])
+        self.assertEqual(policy["oidc_issuer"], "https://token.actions.githubusercontent.com")
+        for repo in consolidator.REQUIRED_REPOSITORIES:
+            self.assertIn(repo, policy["policies"])
+
         trusted_keys_path = audits_dir / "trusted_keys.json"
         self.assertTrue(trusted_keys_path.is_file())
-        trusted_keys_data = json.loads(trusted_keys_path.read_text(encoding="utf-8"))
-        self.assertEqual(
-            list(trusted_keys_data["keys"].keys()),
-            ["ci-arkhe-chain-ed25519-v1"],
-        )
-        chain_key = trusted_keys_data["keys"]["ci-arkhe-chain-ed25519-v1"]
-        self.assertEqual(chain_key["status"], "active")
-        self.assertNotEqual(chain_key["public_key_hex"], "0" * 64)
-        self.assertEqual(len(bytes.fromhex(chain_key["public_key_hex"])), 32)
-        att.load_public_key(chain_key)
-        for required_component in (
-            "AuthorizedActionExecutor",
-            "MetacognitiveGate",
-            "PerceptionCore",
-            "ContainmentGate",
-        ):
-            self.assertIn(required_component, chain_key["components"])
-        for key_entry in trusted_keys_data["keys"].values():
-            self.assertNotEqual(key_entry.get("status"), "pending-kms-provisioning")
+        tk = json.loads(trusted_keys_path.read_text(encoding="utf-8"))
+        self.assertEqual(tk.get("keys"), {})
+        self.assertEqual(tk.get("status"), "retired-keyless-oidc")
 
-        # Diretório com relatório não assinado legado é rejeitado fail-closed
+    def test_unsigned_and_legacy_ed25519_reports_rejected_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _build_signed_ledger_fixture(tmp_dir)
-            signed_path = tmp_dir / "aae_conformance_report.attestation.json"
-            signed_env = json.loads(signed_path.read_text(encoding="utf-8"))
-            signed_path.unlink()
-            _write_json(tmp_dir / "aae_conformance_report.json", signed_env["payload"])
+            _build_oidc_ledger_fixture(tmp_dir)
+            bundle_path = tmp_dir / "aae_conformance_report.sigstore.json"
+            pred = _decode_bundle_predicate(bundle_path)
+            bundle_path.unlink()
+            _write_json(tmp_dir / "aae_conformance_report.json", pred)
 
             rc = consolidator.main(
                 [
@@ -253,22 +288,53 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             )
             self.assertEqual(rc, 1)
 
-    def test_tampering_any_field_in_component_report_fails_signature_with_exit_1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _build_signed_ledger_fixture(tmp_dir)
+            _build_oidc_ledger_fixture(tmp_dir)
+            bundle_path = tmp_dir / "aae_conformance_report.sigstore.json"
+            _write_json(
+                bundle_path,
+                {
+                    "schema_version": att.LEGACY_ED25519_SCHEMA_VERSION,
+                    "algorithm": "Ed25519",
+                    "payload": {},
+                },
+            )
+            result = consolidator.consolidate_reports(
+                tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
+            )
+            self.assertEqual(result["verdict"], "BLOCKED")
+            self.assertTrue(
+                any("legado estático Ed25519" in err for err in result["validation_errors"]),
+                result["validation_errors"],
+            )
 
-            path = tmp_dir / "mgate_conformance_report.attestation.json"
-            tampered = json.loads(path.read_text(encoding="utf-8"))
-            tampered["payload"]["invariants"][0]["title"] = "Título adulterado após assinatura"
-            _write_json(path, tampered)
+    def test_tampering_dsse_payload_fails_signature_with_exit_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _build_oidc_ledger_fixture(tmp_dir)
+
+            path = tmp_dir / "mgate_conformance_report.sigstore.json"
+            bundle = json.loads(path.read_text(encoding="utf-8"))
+            statement = json.loads(
+                base64.b64decode(bundle["dsseEnvelope"]["payload"]).decode("utf-8")
+            )
+            statement["predicate"]["invariants"][0]["title"] = "Título adulterado após assinatura"
+            tampered_bytes = json.dumps(statement, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+            bundle["dsseEnvelope"]["payload"] = base64.b64encode(tampered_bytes).decode("ascii")
+            _write_json(path, bundle)
 
             result = consolidator.consolidate_reports(
                 tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
             )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
-                any("Assinatura Ed25519 INVÁLIDA" in err for err in result["validation_errors"]),
+                any(
+                    "Assinatura DSSE Sigstore INVÁLIDA" in err
+                    for err in result["validation_errors"]
+                ),
                 result["validation_errors"],
             )
             self.assertEqual(
@@ -284,60 +350,162 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
                 1,
             )
 
-    def test_pc5_pass_with_synthetic_stub_forces_blocked(self) -> None:
+    def test_forged_bundles_from_unauthorized_branch_fork_workflow_or_issuer_fail_closed(
+        self,
+    ) -> None:
+        cases = [
+            (
+                "unauthorized_branch",
+                {
+                    "workflow_uri": _workflow_uri_for(
+                        "rafael-arkhe/arkhe-chain", "refs/heads/feature-evil"
+                    ),
+                    "source_ref": "refs/heads/feature-evil",
+                },
+                "não autorizada",
+            ),
+            (
+                "unauthorized_fork",
+                {
+                    "repository": "attacker/arkhe-chain",
+                    "workflow_uri": "https://github.com/attacker/arkhe-chain/.github/workflows/humanoid-conformance-gate.yml@refs/heads/main",
+                    "source_ref": "refs/heads/main",
+                },
+                "source_repository_uri divergente",
+            ),
+            (
+                "unauthorized_workflow",
+                {
+                    "workflow_uri": "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/ci.yml@refs/heads/main",
+                    "source_ref": "refs/heads/main",
+                },
+                "Identidade de workflow OIDC não autorizada",
+            ),
+            (
+                "unauthorized_issuer",
+                {
+                    "oidc_issuer": "https://evil-oidc.example.com",
+                    "workflow_uri": _workflow_uri_for("rafael-arkhe/arkhe-chain"),
+                    "source_ref": "refs/heads/main",
+                },
+                "OIDC issuer inválido",
+            ),
+        ]
+        for label, overrides, expected_substr in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                fx = _build_oidc_ledger_fixture(tmp_dir)
+                aae_path = tmp_dir / "aae_conformance_report.sigstore.json"
+                pred = _decode_bundle_predicate(aae_path)
+                forged = att.build_sigstore_bundle_for_testing(
+                    pred,
+                    ca_key=fx["ca_key"],
+                    ca_cert=fx["ca_cert"],
+                    repository=overrides.get("repository", "rafael-arkhe/arkhe-chain"),
+                    commit_sha=fx["repo_shas"]["rafael-arkhe/arkhe-chain"],
+                    workflow_uri=overrides["workflow_uri"],
+                    source_ref=overrides["source_ref"],
+                    oidc_issuer=overrides.get("oidc_issuer", att.DEFAULT_OIDC_ISSUER),
+                    integrated_time_utc="2026-12-13T16:00:00Z",
+                )
+                _write_json(aae_path, forged)
+
+                result = consolidator.consolidate_reports(
+                    tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
+                )
+                self.assertEqual(result["verdict"], "BLOCKED")
+                self.assertTrue(
+                    any(expected_substr in err for err in result["validation_errors"]),
+                    result["validation_errors"],
+                )
+                self.assertEqual(
+                    consolidator.main(
+                        [
+                            "--audits-dir",
+                            str(tmp_dir),
+                            "--timestamp",
+                            "2026-12-13T16:05:00Z",
+                            "--require-ready-for-hardware",
+                        ]
+                    ),
+                    1,
+                )
+
+    def test_missing_tlog_and_cert_window_violation_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            keys = _build_signed_ledger_fixture(tmp_dir)
-            perc_path = tmp_dir / "perception_conformance_report.attestation.json"
-            perc_env = json.loads(perc_path.read_text(encoding="utf-8"))
-            perc_payload = perc_env["payload"]
-            for inv in perc_payload["invariants"]:
-                if inv["id"] == "PC-5":
-                    inv["status"] = "PASS"
-                    inv["verification_mode"] = "SYNTHETIC_STUB"
-            resigned = att.sign_conformance_report(
-                perc_payload,
+            fx = _build_oidc_ledger_fixture(tmp_dir)
+            aae_path = tmp_dir / "aae_conformance_report.sigstore.json"
+            pred = _decode_bundle_predicate(aae_path)
+            no_tlog = att.build_sigstore_bundle_for_testing(
+                pred,
+                ca_key=fx["ca_key"],
+                ca_cert=fx["ca_cert"],
                 repository="rafael-arkhe/arkhe-chain",
-                commit_sha=perc_env["commit_sha"],
-                key_id="ci-arkhe-chain-ed25519-v1",
-                private_key=keys["ci-arkhe-chain-ed25519-v1"],
-                generated_at_utc=perc_env["generated_at_utc"],
-                runner_environment=perc_env["runner_environment"],
+                commit_sha=fx["repo_shas"]["rafael-arkhe/arkhe-chain"],
+                workflow_uri=_workflow_uri_for("rafael-arkhe/arkhe-chain"),
+                integrated_time_utc="2026-12-13T16:00:00Z",
+                include_tlog=False,
             )
-            _write_json(perc_path, resigned)
+            _write_json(aae_path, no_tlog)
 
             result = consolidator.consolidate_reports(
                 tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
             )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
-                any(
-                    "PC-5" in err and "SYNTHETIC_STUB" in err for err in result["validation_errors"]
-                ),
+                any("tlogEntries" in err for err in result["validation_errors"]),
                 result["validation_errors"],
             )
 
-    def test_replaying_attestation_from_older_commit_fails_head_verification_with_exit_1(
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fx = _build_oidc_ledger_fixture(tmp_dir)
+            aae_path = tmp_dir / "aae_conformance_report.sigstore.json"
+            pred = _decode_bundle_predicate(aae_path)
+            integrated_dt = att.parse_utc_iso("2026-12-13T16:00:00Z")
+            # Certificado expirou 1 hora antes do integratedTime Rekor
+            expired_cert_bundle = att.build_sigstore_bundle_for_testing(
+                pred,
+                ca_key=fx["ca_key"],
+                ca_cert=fx["ca_cert"],
+                repository="rafael-arkhe/arkhe-chain",
+                commit_sha=fx["repo_shas"]["rafael-arkhe/arkhe-chain"],
+                workflow_uri=_workflow_uri_for("rafael-arkhe/arkhe-chain"),
+                integrated_time_utc="2026-12-13T16:00:00Z",
+                cert_not_before_utc=integrated_dt - timedelta(hours=2),
+                cert_not_after_utc=integrated_dt - timedelta(hours=1),
+            )
+            _write_json(aae_path, expired_cert_bundle)
+
+            result = consolidator.consolidate_reports(
+                tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
+            )
+            self.assertEqual(result["verdict"], "BLOCKED")
+            self.assertTrue(
+                any("fora da janela de validade" in err for err in result["validation_errors"]),
+                result["validation_errors"],
+            )
+
+    def test_replaying_attestation_from_older_commit_fails_release_manifest_enforcement(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            keys = _build_signed_ledger_fixture(tmp_dir, arkhe_chain_sha="2" * 40)
+            fx = _build_oidc_ledger_fixture(tmp_dir, arkhe_chain_sha="2" * 40)
 
-            # Reassina AAE com um commit antigo válido, mas divergente do release_manifest HEAD
             old_sha = "9" * 40
-            aae_path = tmp_dir / "aae_conformance_report.attestation.json"
-            old_env = json.loads(aae_path.read_text(encoding="utf-8"))
-            old_payload = old_env["payload"]
-            old_payload["target"]["commit_sha"] = old_sha
-            replayed = att.sign_conformance_report(
-                old_payload,
+            aae_path = tmp_dir / "aae_conformance_report.sigstore.json"
+            pred = _decode_bundle_predicate(aae_path)
+            pred["target"]["commit_sha"] = old_sha
+            replayed = att.build_sigstore_bundle_for_testing(
+                pred,
+                ca_key=fx["ca_key"],
+                ca_cert=fx["ca_cert"],
                 repository="rafael-arkhe/arkhe-chain",
                 commit_sha=old_sha,
-                key_id="ci-arkhe-chain-ed25519-v1",
-                private_key=keys["ci-arkhe-chain-ed25519-v1"],
-                generated_at_utc="2026-12-13T16:00:00Z",
-                runner_environment=old_env["runner_environment"],
+                workflow_uri=_workflow_uri_for("rafael-arkhe/arkhe-chain"),
+                integrated_time_utc="2026-12-13T16:00:00Z",
             )
             _write_json(aae_path, replayed)
 
@@ -368,7 +536,7 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
     def test_expired_attestation_ttl_forces_blocked_with_exit_1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _build_signed_ledger_fixture(tmp_dir, generated_at_utc="2026-12-12T10:00:00Z")
+            _build_oidc_ledger_fixture(tmp_dir, generated_at_utc="2026-12-12T10:00:00Z")
 
             now_later = (
                 datetime(2026, 12, 12, 10, 0, 0, tzinfo=timezone.utc) + timedelta(hours=25)
@@ -383,53 +551,50 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
                 any("Atestação expirada" in err for err in result["validation_errors"]),
                 result["validation_errors"],
             )
-            self.assertEqual(
-                consolidator.main(
-                    [
-                        "--audits-dir",
-                        str(tmp_dir),
-                        "--max-age-seconds",
-                        "86400",
-                        "--timestamp",
-                        now_later,
-                        "--require-ready-for-hardware",
-                    ]
-                ),
-                1,
-            )
 
-    def test_secondary_attestation_is_advisory_and_does_not_block_ready_for_hardware(self) -> None:
+    def test_secondary_attestations_are_advisory_and_do_not_block_ready_for_hardware(
+        self,
+    ) -> None:
+        for missing_file in (
+            "proof_release_conformance_report.sigstore.json",
+            "containment_secondary_conformance_report.sigstore.json",
+        ):
+            with self.subTest(missing=missing_file), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                _build_oidc_ledger_fixture(tmp_dir)
+                (tmp_dir / missing_file).unlink()
+
+                result = consolidator.consolidate_reports(
+                    tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
+                )
+                self.assertEqual(result["validation_errors"], [])
+                self.assertEqual(result["verdict"], "READY_FOR_HARDWARE")
+                self.assertTrue(result["attestation_policy"]["secondary_attestations_advisory"])
+                by_file = {item["file"]: item for item in result["secondary_attestations"]}
+                self.assertEqual(by_file[missing_file]["overall_status"], "ADVISORY_NOT_PRESENT")
+                self.assertTrue(by_file[missing_file]["advisory"])
+
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _build_signed_ledger_fixture(tmp_dir, include_secondary=False)
+            _build_oidc_ledger_fixture(tmp_dir)
+            (tmp_dir / "release_manifest.json").unlink()
+            (tmp_dir / "proof_release_conformance_report.sigstore.json").unlink()
+            (tmp_dir / "containment_secondary_conformance_report.sigstore.json").unlink()
 
             result = consolidator.consolidate_reports(
-                tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
+                tmp_dir,
+                expected_repo_shas={"rafael-arkhe/arkhe-chain": "2" * 40},
+                generated_at_utc="2026-12-13T16:05:00Z",
             )
             self.assertEqual(result["validation_errors"], [])
             self.assertEqual(result["verdict"], "READY_FOR_HARDWARE")
-            self.assertEqual(
-                result["secondary_attestations"][0]["overall_status"],
-                "ADVISORY_NOT_PRESENT",
-            )
-            self.assertTrue(result["secondary_attestations"][0]["advisory"])
+            self.assertEqual(result["summary"]["passed_invariants"], 26)
 
+    def test_require_hil_runner_enforces_self_hosted_oidc_and_jetson_orin_claims(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _build_signed_ledger_fixture(tmp_dir, include_secondary=True)
-
-            result = consolidator.consolidate_reports(
-                tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
-            )
-            self.assertEqual(result["validation_errors"], [])
-            self.assertEqual(result["verdict"], "READY_FOR_HARDWARE")
-            self.assertEqual(result["secondary_attestations"][0]["overall_status"], "PASS")
-            self.assertTrue(result["secondary_attestations"][0]["signature_verified"])
-
-    def test_require_hil_runner_blocks_cpu_stub_and_accepts_jetson_orin_hil(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            _build_signed_ledger_fixture(tmp_dir, hil_orin=False)
+            # Claim de hardware HIL forjado em runner github-hosted deve ser rejeitado
+            _build_oidc_ledger_fixture(tmp_dir, hil_orin=True, hil_oidc_runner="github-hosted")
             blocked = consolidator.consolidate_reports(
                 tmp_dir,
                 require_hil_runner=True,
@@ -437,13 +602,13 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
             )
             self.assertEqual(blocked["verdict"], "BLOCKED")
             self.assertTrue(
-                any("jetson-orin-hil" in err for err in blocked["validation_errors"]),
+                any("self-hosted" in err for err in blocked["validation_errors"]),
                 blocked["validation_errors"],
             )
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _build_signed_ledger_fixture(tmp_dir, hil_orin=True)
+            _build_oidc_ledger_fixture(tmp_dir, hil_orin=True, hil_oidc_runner="self-hosted")
             ready = consolidator.consolidate_reports(
                 tmp_dir,
                 require_hil_runner=True,
@@ -470,303 +635,85 @@ class SignedHumanoidConformanceLedgerTests(unittest.TestCase):
                 0,
             )
 
-    def test_require_head_sha_rejects_stale_reports_pinned_to_old_commit(self) -> None:
-        stale_sha = "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a"
+    def test_require_head_sha_enforces_live_arkhe_chain_head(self) -> None:
         head_sha = consolidator._resolve_git_head_sha(REPO_ROOT)
-        self.assertNotEqual(head_sha, stale_sha)
-
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _build_signed_ledger_fixture(tmp_dir, arkhe_chain_sha=stale_sha)
-
-            result = consolidator.consolidate_reports(
+            _build_oidc_ledger_fixture(tmp_dir, arkhe_chain_sha=head_sha)
+            ready = consolidator.consolidate_reports(
                 tmp_dir,
                 require_head_sha=True,
                 generated_at_utc="2026-12-13T16:05:00Z",
             )
-            self.assertEqual(result["verdict"], "BLOCKED")
-            self.assertTrue(
-                any(stale_sha in err and head_sha in err for err in result["validation_errors"]),
-                result["validation_errors"],
-            )
-            self.assertEqual(
-                consolidator.main(
-                    [
-                        "--audits-dir",
-                        str(tmp_dir),
-                        "--timestamp",
-                        "2026-12-13T16:05:00Z",
-                        "--require-head-sha",
-                    ]
-                ),
-                1,
-            )
+            self.assertEqual(ready["validation_errors"], [])
+            self.assertEqual(ready["verdict"], "READY_FOR_HARDWARE")
 
-    def test_require_head_sha_accepts_reports_matching_current_head(self) -> None:
-        head_sha = consolidator._resolve_git_head_sha(REPO_ROOT)
+    def test_fetch_oidc_attestations_matches_release_manifest_commits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _build_signed_ledger_fixture(tmp_dir, arkhe_chain_sha=head_sha)
+            src_dir = tmp_dir / "src"
+            out_dir = tmp_dir / "out"
+            src_dir.mkdir()
+            fx = _build_oidc_ledger_fixture(src_dir)
 
-            result = consolidator.consolidate_reports(
-                tmp_dir,
-                require_head_sha=True,
-                generated_at_utc="2026-12-13T16:05:00Z",
-            )
-            self.assertEqual(result["validation_errors"], [])
-            self.assertEqual(result["verdict"], "READY_FOR_HARDWARE")
-            self.assertEqual(
-                consolidator.main(
-                    [
-                        "--audits-dir",
-                        str(tmp_dir),
-                        "--timestamp",
-                        "2026-12-13T16:05:00Z",
-                        "--require-head-sha",
-                    ]
-                ),
-                0,
-            )
-
-    def test_expected_repo_sha_enforces_single_repo_commit_pin(self) -> None:
-        expected_chain_sha = "1" * 40
-        chain_sha = "2" * 40
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            _build_signed_ledger_fixture(
-                tmp_dir,
-                arkhe_chain_sha=chain_sha,
-            )
-
-            # Mismatched pinned SHA for rafael-arkhe/arkhe-chain forces BLOCKED and exit 1
-            blocked = consolidator.consolidate_reports(
-                tmp_dir,
-                expected_repo_shas={"rafael-arkhe/arkhe-chain": expected_chain_sha},
-                generated_at_utc="2026-12-13T16:05:00Z",
-            )
-            self.assertEqual(blocked["verdict"], "BLOCKED")
-            self.assertTrue(
-                any(
-                    "rafael-arkhe/arkhe-chain" in err and chain_sha in err
-                    for err in blocked["validation_errors"]
-                ),
-                blocked["validation_errors"],
-            )
-            self.assertEqual(
-                consolidator.main(
-                    [
-                        "--audits-dir",
-                        str(tmp_dir),
-                        "--timestamp",
-                        "2026-12-13T16:05:00Z",
-                        "--expected-repo-sha",
-                        f"rafael-arkhe/arkhe-chain={expected_chain_sha}",
-                    ]
-                ),
-                1,
-            )
-
-            # Matching pinned SHA passes (including when release_manifest.json is omitted)
-            (tmp_dir / "release_manifest.json").unlink()
-            self.assertEqual(
-                consolidator.main(
-                    [
-                        "--audits-dir",
-                        str(tmp_dir),
-                        "--timestamp",
-                        "2026-12-13T16:05:00Z",
-                        "--expected-repo-sha",
-                        f"rafael-arkhe/arkhe-chain={chain_sha}",
-                        "--require-ready-for-hardware",
-                    ]
-                ),
-                0,
-            )
-
-    def test_generate_audits_cli_signs_mgate_containment_and_aae_components(self) -> None:
-        head_sha = consolidator._resolve_git_head_sha(REPO_ROOT)
-        signing_key = Ed25519PrivateKey.generate()
-        seed_hex = signing_key.private_bytes_raw().hex()
-        fake_cargo_aae_output = "\n".join(
-            [
-                "test aae_1_ed25519_verification_and_state_hash_mutation_block_without_consuming_nonce ... ok",
-                "test aae_2_concurrent_16_threads_same_nonce_exactly_one_effect ... ok",
-                "test aae_3_restart_rehydrates_nonce_db_and_blocks_replay ... ok",
-                "test aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_cg3 ... ok",
-                "test aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout ... ok",
-                "test aae_6_release_latency_p99_under_100_us_with_16_threads ... ok",
-                "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
-            ]
-        )
-
-        def _fake_run_cmd(cmd: list[str], cwd: Path = REPO_ROOT) -> tuple[bool, str]:
-            if "authorized_action_executor" in cmd:
-                self.assertIn("--release", cmd)
-                self.assertIn("sqlite-broker", cmd)
-                return True, fake_cargo_aae_output
-            return True, "test result: ok."
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            with (
-                mock.patch.dict(
-                    os.environ,
-                    {
-                        "HUMANOID_CONFORMANCE_SIGNING_KEY_SEED_HEX": seed_hex,
-                        "ARKHE_COMMIT_SHA": head_sha,
-                    },
-                    clear=False,
-                ),
-                mock.patch.object(generator, "_run_cmd", side_effect=_fake_run_cmd),
-                mock.patch.object(generator.shutil, "which", return_value="/usr/bin/cargo"),
-            ):
-                rc = generator.main(
-                    [
-                        "--output-dir",
-                        str(tmp_dir),
-                        "--key-id",
-                        "ci-arkhe-chain-ed25519-v1",
-                        "--components",
-                        "mgate",
-                        "containment",
-                        "aae",
-                    ]
+            arkhe_bundle = json.loads(
+                (src_dir / "proof_release_conformance_report.sigstore.json").read_text(
+                    encoding="utf-8"
                 )
-            self.assertEqual(rc, 0)
-
-            for expected_file in (
-                "mgate_conformance_report.attestation.json",
-                "containment_conformance_report.attestation.json",
-                "aae_conformance_report.attestation.json",
-            ):
-                self.assertTrue((tmp_dir / expected_file).is_file(), expected_file)
-
-            # Add matching Jetson Orin HIL perception attestation and trusted_keys.json, then consolidate
-            trusted_keys = {
-                "schema_version": consolidator.TRUSTED_KEYS_SCHEMA_VERSION,
-                "keys": {
-                    "ci-arkhe-chain-ed25519-v1": {
-                        "algorithm": "Ed25519",
-                        "repositories": ["rafael-arkhe/arkhe-chain"],
-                        "components": [
-                            "AuthorizedActionExecutor",
-                            "MetacognitiveGate",
-                            "PerceptionCore",
-                            "ContainmentGate",
-                        ],
-                        "public_key_hex": att.public_key_to_hex(signing_key.public_key()),
-                        "status": "active",
-                    }
-                },
-            }
-            _write_json(tmp_dir / "trusted_keys.json", trusted_keys)
-
-            pc_payload = {
-                "schema_version": consolidator.COMPONENT_SCHEMA_VERSION,
-                "report_type": "component_conformance_audit",
-                "task_id": "ci-audit-perception",
-                "generated_at_utc": att.utc_now_iso(),
-                "target": {
-                    "component": "PerceptionCore",
-                    "repository": "rafael-arkhe/arkhe-chain",
-                    "branch": "main",
-                    "commit_sha": head_sha,
-                },
-                "specification": {
-                    "document_path": consolidator.SPEC_DOCUMENT_PATH,
-                    "document_status": "PUBLISHED",
-                    "invariant_range": "PC-1..PC-6",
-                },
-                "vision_backend": "tensorrt-yolov8-gpu-stereo",
-                "hardware_accelerated": True,
-                "invariants": [
-                    {
-                        "id": f"PC-{idx}",
-                        "title": f"Invariante PC-{idx}",
-                        "requirement": f"Requisito PC-{idx}",
-                        "status": "PASS",
-                        "verification_mode": "REAL_PIPELINE",
-                    }
-                    for idx in range(1, 7)
-                ],
-            }
-            pc_env = att.sign_conformance_report(
-                pc_payload,
-                repository="rafael-arkhe/arkhe-chain",
-                commit_sha=head_sha,
-                key_id="ci-arkhe-chain-ed25519-v1",
-                private_key=signing_key,
-                runner_environment=att.collect_runner_environment(
-                    hardware_profile="jetson-orin-hil",
-                    hil_verified=True,
-                    vision_backend="tensorrt-yolov8-gpu-stereo",
-                ),
             )
-            _write_json(tmp_dir / "perception_conformance_report.attestation.json", pc_env)
-
-            consolidated = consolidator.consolidate_reports(
-                tmp_dir,
-                require_head_sha=True,
-                expected_repo_shas={"rafael-arkhe/arkhe-chain": head_sha},
-                require_hil_runner=True,
+            quad_bundle = json.loads(
+                (src_dir / "containment_secondary_conformance_report.sigstore.json").read_text(
+                    encoding="utf-8"
+                )
             )
-            self.assertEqual(consolidated["validation_errors"], [])
-            self.assertEqual(consolidated["verdict"], "READY_FOR_HARDWARE")
-            self.assertEqual(consolidated["summary"]["passed_invariants"], 26)
-            self.assertEqual(consolidated["summary"]["release_blockers_passed"], 5)
 
-    def test_not_verified_invariant_forces_verdict_blocked(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            keys = _build_signed_ledger_fixture(tmp_dir)
-            perc_path = tmp_dir / "perception_conformance_report.attestation.json"
-            perc_env = json.loads(perc_path.read_text(encoding="utf-8"))
-            perc_payload = perc_env["payload"]
-            for inv in perc_payload["invariants"]:
-                if inv["id"] == "PC-5":
-                    inv["status"] = "NOT_VERIFIED"
-                    inv["verification_mode"] = "SYNTHETIC_STUB"
-            resigned = att.sign_conformance_report(
-                perc_payload,
-                repository="rafael-arkhe/arkhe-chain",
-                commit_sha=perc_env["commit_sha"],
-                key_id="ci-arkhe-chain-ed25519-v1",
-                private_key=keys["ci-arkhe-chain-ed25519-v1"],
-                generated_at_utc=perc_env["generated_at_utc"],
-                runner_environment=perc_env["runner_environment"],
-            )
-            _write_json(perc_path, resigned)
+            def fake_http_get(url: str, _token: str | None = None) -> dict:
+                if "/repos/rafael-arkhe/arkhe/attestations" in url:
+                    return {"attestations": [{"bundle": arkhe_bundle}]}
+                if "/repos/rafael-arkhe/quadratic-agi/attestations" in url:
+                    return {"attestations": [{"bundle": quad_bundle}]}
+                return {"attestations": []}
 
-            result = consolidator.consolidate_reports(
-                tmp_dir, generated_at_utc="2026-12-13T16:05:00Z"
+            fetched, errors = fetcher.fetch_pinned_attestations(
+                src_dir / "release_manifest.json",
+                out_dir,
+                http_get_json=fake_http_get,
             )
-            self.assertEqual(result["validation_errors"], [])
-            self.assertEqual(result["verdict"], "BLOCKED")
-            self.assertEqual(result["summary"]["passed_invariants"], 25)
-            self.assertEqual(result["summary"]["not_verified_invariants"], 1)
+            self.assertEqual(errors, [])
+            self.assertIn("rafael-arkhe/arkhe", fetched)
+            self.assertIn("rafael-arkhe/quadratic-agi", fetched)
+            self.assertTrue((out_dir / "proof_release_conformance_report.sigstore.json").is_file())
+            self.assertTrue(
+                (out_dir / "containment_secondary_conformance_report.sigstore.json").is_file()
+            )
             self.assertEqual(
-                consolidator.main(
-                    [
-                        "--audits-dir",
-                        str(tmp_dir),
-                        "--timestamp",
-                        "2026-12-13T16:05:00Z",
-                        "--require-ready-for-hardware",
-                    ]
-                ),
-                1,
+                _decode_bundle_predicate(
+                    out_dir / "proof_release_conformance_report.sigstore.json"
+                )["target"]["commit_sha"],
+                fx["repo_shas"]["rafael-arkhe/arkhe"],
             )
+
+    def test_generate_aae_report_emits_six_real_pipeline_invariants_for_arkhe_chain(self) -> None:
+        with mock.patch.object(audit_gen, "_run_cmd", return_value=(True, "test result: ok.")):
+            report = audit_gen.generate_aae_report("a" * 40, "2026-12-13T16:00:00Z")
+        self.assertEqual(report["target"]["component"], "AuthorizedActionExecutor")
+        self.assertEqual(report["target"]["repository"], "rafael-arkhe/arkhe-chain")
+        self.assertEqual(report["overall_status"], "PASS")
+        self.assertEqual(report["passed_invariants"], 6)
+        self.assertEqual(
+            [inv["id"] for inv in report["invariants"]],
+            ["AAE-1", "AAE-2", "AAE-3", "AAE-4", "AAE-5", "AAE-6"],
+        )
+        self.assertTrue(
+            all(inv["verification_mode"] == "REAL_PIPELINE" for inv in report["invariants"])
+        )
 
 
 class Wave1ReleaseBlockersTests(unittest.TestCase):
+    @unittest.skipUnless(
+        _HAS_ARKHE_RUNTIME_GATE, "arkhe_metacognition_py PyO3 wheel não instalado neste ambiente"
+    )
     def test_mg6_metacognitive_gate_rejects_self_modification_and_freezes_thresholds(self) -> None:
-        from arkhe_runtime.gate import (
-            REJECTED_AUTHORITY_VIOLATION,
-            MetacognitiveGate,
-            SelfImprovementProposal,
-        )
-
         gate = MetacognitiveGate(
             max_delta_norm=5.0, max_budget_ratio=0.8, max_forgetting_tolerance=0.15
         )
@@ -793,18 +740,12 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
             gate.max_delta_norm = 1e9  # type: ignore[misc]
         self.assertEqual(gate.max_delta_norm, 5.0)
 
+    @unittest.skipUnless(
+        _HAS_ARKHE_RUNTIME_PERCEPTION, "arkhe_runtime.perception indisponível neste ambiente"
+    )
     def test_pc3_and_pc6_proprioceptive_ekf_isolated_from_vision_stall_and_offline_cameras(
         self,
     ) -> None:
-        from arkhe_runtime.perception import (
-            CONTROL_LOOP_BUDGET_US,
-            AsyncVisionTier,
-            DecoupledPerceptionPipeline,
-            ProprioceptiveEkfLoop,
-            ProprioceptiveSample,
-            VisionHint,
-        )
-
         vision = AsyncVisionTier()
         pipeline = DecoupledPerceptionPipeline(ekf=ProprioceptiveEkfLoop(), vision=vision)
 

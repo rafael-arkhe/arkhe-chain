@@ -1,22 +1,7 @@
 {
   "schema_version": "humanoid-trusted-keys/v1",
-  "description": "Registro de chaves públicas Ed25519 confiáveis para verificação das atestações de conformidade humanóide. Chaves privadas NUNCA são armazenadas neste repositório; permanecem isoladas em segredos OIDC/KMS de CI.",
-  "keys": {
-    "ci-arkhe-chain-ed25519-v1": {
-      "algorithm": "Ed25519",
-      "owner": "GitHub Actions CI & Jetson Orin HIL — rafael-arkhe/arkhe-chain",
-      "repositories": [
-        "rafael-arkhe/arkhe-chain"
-      ],
-      "components": [
-        "AuthorizedActionExecutor",
-        "MetacognitiveGate",
-        "PerceptionCore",
-        "ContainmentGate",
-        "ContainmentGateSecondary"
-      ],
-      "public_key_hex": "4d2ff1ed242d49218c4d9114599de867dd9b72f089cdb59b2c0d8a1ce4f595d2",
-      "status": "active"
-    }
-  }
+  "status": "retired-keyless-oidc",
+  "superseded_by": "audits/humanoid/oidc_policy.json",
+  "description": "Chaves estáticas Ed25519 aposentadas. Todas as atestações de conformidade humanóide agora utilizam assinatura keyless GitHub Actions OIDC via Sigstore (Fulcio/Rekor) validada contra audits/humanoid/oidc_policy.json.",
+  "keys": {}
 }

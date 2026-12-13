@@ -18,7 +18,7 @@ from pathlib import Path
 SCHEMA_VERSION = "agievm-abi-v1"
 SOLC_VERSION = "0.8.28"
 EVM_VERSION = "cancun"
-CONTRACTS = ("IChatModel", "ActionGate", "SafetyPlane", "AgiN1GateFacade")
+CONTRACTS = ("IChatModel", "ActionGate", "SafetyPlane", "AgiN1GateFacade", "PinnedSkillRegistry")
 
 AGIEVM_ROOT = Path(__file__).resolve().parent.parent
 ABI_DIR = AGIEVM_ROOT / "abi"
