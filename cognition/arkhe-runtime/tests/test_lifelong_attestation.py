@@ -1,22 +1,32 @@
-"""Testes da ponte de atestação Ed25519 entre LifelongProjector e ModelRegistry on-chain."""
+"""Testes da ponte de assinatura Ed25519 entre LifelongProjector e MetacognitiveGate.sol."""
 
 from __future__ import annotations
 
+import json
+import os
+import socket
+import tempfile
+import threading
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from arkhe_runtime.attestation_bridge import (
-    ATTESTATION_DOMAIN_TAG,
+    METACOGNITIVE_GATE_DOMAIN_TAG,
     GateTransitionAttestation,
     SidecarEd25519Attester,
-    compute_attestation_digest,
+    compute_proposal_digest,
     keccak256,
     verify_attestation_signature,
 )
 from arkhe_runtime.gate import compute_weights_hash
-from arkhe_runtime.lifelong import LifelongProjector
+from arkhe_runtime.lifelong import (
+    LifelongProjector,
+    MetacognitiveGateSubmissionAdapter,
+    quantize_fixed_point,
+)
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 
 @dataclass(frozen=True)
@@ -50,7 +60,7 @@ class _ControllableGate:
 
 
 class _RecordingRegistryClient:
-    """Registra submissões on-chain recebidas pelo adaptador de ModelRegistry."""
+    """Registra submissões on-chain recebidas para `MetacognitiveGate.evaluateAndRegister`."""
 
     def __init__(self) -> None:
         self.submitted: list[GateTransitionAttestation] = []
@@ -74,23 +84,24 @@ def test_keccak256_matches_ethereum_standard_vectors() -> None:
         == "e321069d1ac41cdfb1421ffa231cd2dc5e3a334703a998a5f84566b6fbf3f7bd"
     )
     assert (
-        keccak256(ATTESTATION_DOMAIN_TAG).hex()
-        == keccak256(b"ARKHE:METACOGNITIVE_GATE:ATTESTATION:v1\x00").hex()
+        keccak256(METACOGNITIVE_GATE_DOMAIN_TAG).hex()
+        == keccak256(b"ARKHE_METACOGNITIVE_GATE_V1").hex()
     )
 
 
-def test_lifelong_projector_attests_and_submits_when_decision_approved() -> None:
-    """Quando decision.approved é True, solicita atestação Ed25519 e submete ao ModelRegistry."""
+def test_lifelong_projector_attests_and_submits_canonical_metacognitive_proposal() -> None:
+    """Quando decision.approved é True, assina `MetacognitiveGate.Proposal` canônico e submete."""
     sidecar_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x42] * 32))
+    gate_addr = "0x1111111111111111111111111111111111111111"
+    model_addr = "0x3333333333333333333333333333333333333333"
+
     attester = SidecarEd25519Attester(
         chain_id=421614,
-        adapter_address="0x1111111111111111111111111111111111111111",
-        registry_address="0x2222222222222222222222222222222222222222",
+        gate_address=gate_addr,
         private_key=sidecar_sk,
     )
     registry_client = _RecordingRegistryClient()
     gate = _ControllableGate(approve=True)
-    model_addr = "0x3333333333333333333333333333333333333333"
 
     projector = LifelongProjector(
         seed=7,
@@ -116,27 +127,134 @@ def test_lifelong_projector_attests_and_submits_when_decision_approved() -> None
     assert att.model_hash_after == result["model_hash_after"]
     assert att.model_address == model_addr
     assert att.proof_hash == result["proof_hash"]
+    assert att.delta_norm == quantize_fixed_point(result["delta_norm"])
+    assert att.budget_ratio == quantize_fixed_point(result["budget_ratio"])
+    assert att.forgetting_estimate == quantize_fixed_point(result["forgetting_estimate"])
     assert len(bytes.fromhex(att.signature_hex)) == 64
     assert verify_attestation_signature(att, expected_pubkey_hex=attester.pubkey_hex)
 
-    # Verifica que o digest é determinístico e reproduzível.
-    recomputed = compute_attestation_digest(
+    # Verifica paridade exata de digest e calldata com MetacognitiveGateSubmissionAdapter.
+    direct_adapter = MetacognitiveGateSubmissionAdapter(
+        gate_address=gate_addr,
         chain_id=421614,
-        adapter_address="0x1111111111111111111111111111111111111111",
-        registry_address="0x2222222222222222222222222222222222222222",
+        ed25519_private_key=sidecar_sk,
+        transport=lambda _target, _calldata: {"status": "0x1"},
+    )
+    direct_proposal = direct_adapter.build_proposal(
         proposal_id="ewc-approved-001",
+        new_model_id=result["model_hash_after"],
+        new_model_address=model_addr,
         model_hash_before=expected_before,
         model_hash_after=result["model_hash_after"],
-        model_address=model_addr,
-        proof_hash=result["proof_hash"],
+        delta_norm=result["delta_norm"],
+        budget_ratio=result["budget_ratio"],
+        forgetting_estimate=result["forgetting_estimate"],
+        target_scope="lifelong_projector.encoder",
     )
-    assert att.attestation_digest_hex == "0x" + recomputed.hex()
+    direct_signed = direct_adapter.sign_proposal(direct_proposal)
+
+    recomputed = compute_proposal_digest(
+        chain_id=421614,
+        gate_address=gate_addr,
+        proposal_id="ewc-approved-001",
+        new_model_id=result["model_hash_after"],
+        new_model_address=model_addr,
+        model_hash_before=expected_before,
+        model_hash_after=result["model_hash_after"],
+        delta_norm=att.delta_norm,
+        recomputed_delta_norm=att.recomputed_delta_norm,
+        budget_ratio=att.budget_ratio,
+        forgetting_estimate=att.forgetting_estimate,
+        target_scope="lifelong_projector.encoder",
+    )
+    assert att.proposal_digest_hex == "0x" + recomputed.hex()
+    assert att.proposal_digest_hex == "0x" + direct_signed.digest.hex()
+    assert att.signature_hex == direct_signed.signature.hex()
+    assert att.calldata_hex == "0x" + direct_signed.calldata.hex()
 
     # Submissão on-chain registrada exatamente uma vez.
     assert len(registry_client.submitted) == 1
     assert registry_client.submitted[0] == att
     assert result["onchain_submission"]["submitted"] is True
     assert result["onchain_submission"]["model_id"] == result["model_hash_after"]
+
+
+def test_ipc_sidecar_attester_unifies_with_metacognitive_gate_submission_adapter() -> None:
+    """Sidecar IPC assina o digest canônico de `MetacognitiveGate.Proposal` via SubmissionAdapter."""
+    sidecar_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x55] * 32))
+    sidecar_pk_hex = sidecar_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    gate_addr = "0x5FC8d32690cc91D4c39d9d3abcBD16989F875707"
+    model_addr = "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9"
+    received_frames: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        sock_path = os.path.join(tmpdir, "sidecar.sock")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(sock_path)
+        server.listen(1)
+
+        def _serve_once() -> None:
+            conn, _ = server.accept()
+            with conn:
+                data = conn.recv(65536).decode("utf-8").strip()
+                req = json.loads(data)
+                received_frames.append(req)
+                digest = bytes.fromhex(req["proposal_digest_hex"])
+                sig_hex = sidecar_sk.sign(digest).hex()
+                resp = (
+                    json.dumps(
+                        {
+                            "status": "signed",
+                            "signature_hex": sig_hex,
+                            "signer_pubkey_hex": sidecar_pk_hex,
+                        }
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                conn.sendall(resp)
+            server.close()
+
+        thread = threading.Thread(target=_serve_once, daemon=True)
+        thread.start()
+
+        ipc_signer = SidecarEd25519Attester(
+            chain_id=421614,
+            gate_address=gate_addr,
+            socket_path=sock_path,
+        )
+        submitted_calls: list[tuple[str, bytes]] = []
+        adapter = MetacognitiveGateSubmissionAdapter(
+            gate_address=gate_addr,
+            chain_id=421614,
+            signer=ipc_signer,
+            transport=lambda target, calldata: (
+                submitted_calls.append((target, calldata)) or {"ok": True}
+            ),
+        )
+        projector = LifelongProjector(
+            seed=42,
+            ewc_lambda=12.0,
+            enforce_gate=False,
+            onchain_adapter=adapter,
+        )
+
+        res = projector.propose_apply_and_submit(
+            np.array([0.2, 0.4, 0.6, 0.8]),
+            "ipc-step-0",
+            new_model_id="chatevm-stage2-ipc-v1",
+            new_model_address=model_addr,
+            reward=0.5,
+        )
+        thread.join(timeout=5.0)
+
+    assert len(received_frames) == 1
+    assert received_frames[0]["type"] == "sign_metacognitive_proposal"
+    assert res["onchain"] is not None
+    submission = res["onchain"]["submission"]
+    assert MetacognitiveGateSubmissionAdapter.verify_submission_signature(submission) is True
+    assert submission.pubkey.hex() == sidecar_pk_hex
+    assert len(submitted_calls) == 1
+    assert submitted_calls[0][0] == gate_addr
 
 
 def test_lifelong_projector_never_attests_or_submits_when_decision_rejected() -> None:

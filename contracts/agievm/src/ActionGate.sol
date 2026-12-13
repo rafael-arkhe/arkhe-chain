@@ -7,6 +7,7 @@ import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
+import {PinnedSkillRegistry} from "./PinnedSkillRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 import {WormGraphReceiptAnchor} from "./WormGraphReceiptAnchor.sol";
 
@@ -21,6 +22,11 @@ contract ActionGate {
     error InvalidScheme();
     error ReceiptAnchorAlreadySet();
 
+    enum ActionType {
+        CHAT,
+        TOOL_CALL
+    }
+
     struct GateResult {
         bool approved;
         bytes32 reasonCode;
@@ -30,12 +36,52 @@ contract ActionGate {
         bytes reply;
     }
 
+    struct TypedActionRequest {
+        bytes32 proposalHash;
+        bytes32 modelId;
+        uint256 nonce;
+        bytes prompt;
+        bytes signature;
+        bytes pubkey;
+        bytes32 signatureScheme;
+        ActionType actionType;
+        string dappName;
+        bytes32 skillHash;
+    }
+
+    struct TypedGateResult {
+        bool approved;
+        bytes32 reasonCode;
+        bytes32 receiptHash;
+        bytes32 chatSeed;
+        bytes32 replyHash;
+        bytes reply;
+        bytes32 skillHash;
+    }
+
     event ReceiptAnchorBound(address indexed receiptAnchor);
+    event PinnedSkillRegistryUpdated(
+        address indexed previousRegistry, address indexed newRegistry
+    );
 
     event ReceiptAnchored(
         bytes32 indexed receiptHash,
         bytes32 indexed proposalHash,
         bytes32 indexed modelId,
+        bytes32 chatSeed,
+        bytes32 replyHash,
+        bytes32 gateVersion,
+        bytes32 policyId,
+        bytes32 signatureScheme
+    );
+
+    event ActionReceiptAnchored(
+        bytes32 indexed receiptHash,
+        bytes32 indexed proposalHash,
+        bytes32 indexed modelId,
+        ActionType actionType,
+        string dappName,
+        bytes32 skillHash,
         bytes32 chatSeed,
         bytes32 replyHash,
         bytes32 gateVersion,
@@ -67,6 +113,7 @@ contract ActionGate {
     bytes32 public immutable gateVersion;
     bytes32 public immutable policyId;
     WormGraphReceiptAnchor public receiptAnchor;
+    PinnedSkillRegistry public pinnedSkillRegistry;
 
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
@@ -132,6 +179,44 @@ contract ActionGate {
 
         receiptAnchor = receiptAnchor_;
         emit ReceiptAnchorBound(address(receiptAnchor_));
+    }
+
+    /// @notice Configura o contrato `PinnedSkillRegistry` usado para verificação fail-closed de skills em `TOOL_CALL`.
+    function setPinnedSkillRegistry(PinnedSkillRegistry pinnedSkillRegistry_)
+        external
+        onlyDeployer
+    {
+        if (address(pinnedSkillRegistry_) == address(0)) revert ZeroAddress();
+        address previous = address(pinnedSkillRegistry);
+        pinnedSkillRegistry = pinnedSkillRegistry_;
+        emit PinnedSkillRegistryUpdated(previous, address(pinnedSkillRegistry_));
+    }
+
+    /// @notice Calcula o digest canônico separado por domínio para assinatura de ação tipada (inclui `actionType`, `dappName` e `skillHash`).
+    function computeTypedMessageHash(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        ActionType actionType,
+        string calldata dappName,
+        bytes32 skillHash
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                block.chainid,
+                address(this),
+                gateVersion,
+                policyId,
+                proposalHash,
+                modelId,
+                nonce,
+                keccak256(prompt),
+                actionType,
+                keccak256(bytes(dappName)),
+                skillHash
+            )
+        );
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura da ação.
@@ -245,6 +330,167 @@ contract ActionGate {
             replyHash: replyHash,
             reply: answer.reply
         });
+    }
+
+    /// @notice Executa uma ação tipada (`CHAT` ou `TOOL_CALL`) aplicando verificação fail-closed de skill pinado para `TOOL_CALL`.
+    /// @dev Para `ActionType.TOOL_CALL`, consulta `pinnedSkillRegistry.verifySkill(dappName, skillHash)` e exige
+    ///      `bytes32("APPROVED")` e `skillHash != bytes32(0)`; caso contrário rejeita em modo fail-closed com o
+    ///      código exato retornado (`REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou
+    ///      `REJECTED_SKILL_HASH_MISMATCH`) sem consumir nonce nem invocar `IChatModel.chat()`.
+    function executeTypedAction(TypedActionRequest calldata req)
+        external
+        returns (TypedGateResult memory result)
+    {
+        bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
+
+        // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
+        {
+            (bool allowed, bytes32 safetyReason) =
+                safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
+            if (!allowed) {
+                return _rejectedTyped(safetyReason);
+            }
+        }
+
+        // 2. Verificação de assinatura sobre digest separado por domínio (inclui actionType, dappName e skillHash)
+        {
+            bytes32 messageHash = computeTypedMessageHash(
+                req.proposalHash,
+                req.modelId,
+                req.nonce,
+                req.prompt,
+                req.actionType,
+                req.dappName,
+                req.skillHash
+            );
+            (bool validSig, bytes32 verifyReason) =
+                _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
+            if (!validSig) {
+                return _rejectedTyped(verifyReason);
+            }
+        }
+
+        // 3. Verificação monotônica de nonce por signatário + esquema
+        if (req.nonce <= lastNonce[signerKey]) {
+            return _rejectedTyped(ReasonCodes.REJECTED_REPLAY_NONCE);
+        }
+
+        // 4. Verificação fail-closed de pin de skill para ActionType.TOOL_CALL
+        {
+            (bool skillValid, bytes32 skillReason) =
+                _verifySkillPin(req.actionType, req.dappName, req.skillHash);
+            if (!skillValid) {
+                return _rejectedTyped(skillReason);
+            }
+        }
+
+        // 5. Resolução do modelo via ModelRegistry
+        address modelAddr = modelRegistry.resolve(req.modelId);
+        if (modelAddr == address(0)) {
+            return _rejectedTyped(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+
+        // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
+        lastNonce[signerKey] = req.nonce;
+        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
+
+        // 7. Ancoragem do recibo incluindo skillHash para auditoria independente
+        bytes32 replyHash = keccak256(answer.reply);
+        bytes32 receiptHash = keccak256(
+            abi.encode(
+                req.proposalHash,
+                req.modelId,
+                req.nonce,
+                answer.seed,
+                replyHash,
+                gateVersion,
+                policyId,
+                req.signatureScheme,
+                req.actionType,
+                keccak256(bytes(req.dappName)),
+                req.skillHash
+            )
+        );
+
+        // O evento depende de answer.seed e answer.reply retornados por IChatModel.chat (view),
+        // e lastNonce já foi atualizado antes da chamada externa.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ActionReceiptAnchored(
+            receiptHash,
+            req.proposalHash,
+            req.modelId,
+            req.actionType,
+            req.dappName,
+            req.skillHash,
+            answer.seed,
+            replyHash,
+            gateVersion,
+            policyId,
+            req.signatureScheme
+        );
+
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ReceiptAnchored(
+            receiptHash,
+            req.proposalHash,
+            req.modelId,
+            answer.seed,
+            replyHash,
+            gateVersion,
+            policyId,
+            req.signatureScheme
+        );
+
+        if (address(receiptAnchor) != address(0)) {
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, req.modelId, answer.seed);
+            assert(
+                anchoredSeq > 0 && newMmrRoot != bytes32(0)
+                    && (anchoredSeq == 1 || parentHash != bytes32(0))
+            );
+        }
+
+        return TypedGateResult({
+            approved: true,
+            reasonCode: ReasonCodes.APPROVED,
+            receiptHash: receiptHash,
+            chatSeed: answer.seed,
+            replyHash: replyHash,
+            reply: answer.reply,
+            skillHash: req.skillHash
+        });
+    }
+
+    /// @dev Verifica em modo fail-closed o estado do pin e a correspondência de `skillHash` para `ActionType.TOOL_CALL`
+    ///      via `pinnedSkillRegistry.verifySkill(dappName, skillHash)`. Se o código retornado for diferente de
+    ///      `bytes32("APPROVED")`, rejeita com o código exato (`REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou
+    ///      `REJECTED_SKILL_HASH_MISMATCH`). Ações diferentes de `TOOL_CALL` não exigem pin de skill.
+    function _verifySkillPin(
+        ActionType actionType,
+        string calldata dappName,
+        bytes32 skillHash
+    ) internal view returns (bool valid, bytes32 reasonCode) {
+        if (actionType != ActionType.TOOL_CALL) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        if (bytes(dappName).length == 0) {
+            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        }
+        address registryAddr = address(pinnedSkillRegistry);
+        if (registryAddr == address(0) || registryAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        }
+        try pinnedSkillRegistry.verifySkill(dappName, skillHash) returns (bytes32 verifyCode) {
+            if (verifyCode != ReasonCodes.SKILL_APPROVED) {
+                return (false, verifyCode);
+            }
+            if (skillHash == bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        }
     }
 
     function _verifySignature(
@@ -431,6 +677,18 @@ contract ActionGate {
             chatSeed: bytes32(0),
             replyHash: bytes32(0),
             reply: ""
+        });
+    }
+
+    function _rejectedTyped(bytes32 reasonCode) private pure returns (TypedGateResult memory) {
+        return TypedGateResult({
+            approved: false,
+            reasonCode: reasonCode,
+            receiptHash: bytes32(0),
+            chatSeed: bytes32(0),
+            replyHash: bytes32(0),
+            reply: "",
+            skillHash: bytes32(0)
         });
     }
 }

@@ -1,44 +1,7 @@
 {
   "schema_version": "humanoid-trusted-keys/v1",
-  "description": "Registro de chaves públicas Ed25519 confiáveis para verificação das atestações de conformidade humanóide. Chaves privadas NUNCA são armazenadas neste repositório; permanecem isoladas em segredos OIDC/KMS de CI.",
-  "keys": {
-    "ci-arkhe-ed25519-v1": {
-      "algorithm": "Ed25519",
-      "owner": "GitHub Actions CI — rafael-arkhe/arkhe",
-      "repositories": [
-        "rafael-arkhe/arkhe"
-      ],
-      "components": [
-        "AuthorizedActionExecutor"
-      ],
-      "public_key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "status": "pending-kms-provisioning"
-    },
-    "ci-arkhe-chain-ed25519-v1": {
-      "algorithm": "Ed25519",
-      "owner": "GitHub Actions CI & Jetson Orin HIL — rafael-arkhe/arkhe-chain",
-      "repositories": [
-        "rafael-arkhe/arkhe-chain"
-      ],
-      "components": [
-        "MetacognitiveGate",
-        "PerceptionCore",
-        "ContainmentGate"
-      ],
-      "public_key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "status": "pending-kms-provisioning"
-    },
-    "ci-quadratic-agi-ed25519-v1": {
-      "algorithm": "Ed25519",
-      "owner": "GitHub Actions CI — rafael-arkhe/quadratic-agi",
-      "repositories": [
-        "rafael-arkhe/quadratic-agi"
-      ],
-      "components": [
-        "ContainmentGateSecondary"
-      ],
-      "public_key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "status": "pending-kms-provisioning"
-    }
-  }
+  "status": "retired-keyless-oidc",
+  "superseded_by": "audits/humanoid/oidc_policy.json",
+  "description": "Chaves estáticas Ed25519 aposentadas. Todas as atestações de conformidade humanóide agora utilizam assinatura keyless GitHub Actions OIDC via Sigstore (Fulcio/Rekor) validada contra audits/humanoid/oidc_policy.json.",
+  "keys": {}
 }

@@ -51,13 +51,19 @@ describe('MmrTabComponent', () => {
     expect(el.textContent).toContain('[R, L]');
 
     const countInput = el.querySelector('#leaf-count-top') as HTMLInputElement;
-    expect(countInput.classList.contains('preflight-input-border')).toBe(true);
+    expect(countInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(countInput.classList.contains('arkhe-form-control')).toBe(true);
+    expect(countInput.type).toBe('number');
+    expect(countInput.min).toBe('1');
     countInput.value = '11';
     countInput.dispatchEvent(new Event('input'));
     expect(countSpy).toHaveBeenCalledWith('11');
 
     const indexInput = el.querySelector('#leaf-index-top') as HTMLInputElement;
-    expect(indexInput.classList.contains('preflight-input-border')).toBe(true);
+    expect(indexInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(indexInput.classList.contains('arkhe-form-control')).toBe(true);
+    expect(indexInput.type).toBe('number');
+    expect(indexInput.min).toBe('0');
     indexInput.value = '4';
     indexInput.dispatchEvent(new Event('input'));
     expect(indexSpy).toHaveBeenCalledWith('4');

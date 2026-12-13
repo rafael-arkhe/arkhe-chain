@@ -214,8 +214,27 @@ jobs:
           }
       - name: Verify pinned guest image ID and golden RISC Zero STARK SPDX proof
         run: |
-          cargo test --locked -p arkhe-spdx-prover -- --nocapture
-          cargo test --locked -p arkhe-verify-core --lib license::tests -- --nocapture
+          cargo test --locked -p arkhe-verify-core --features zk-prover --lib spdx_zk::tests -- --nocapture
+          cargo test --locked -p arkhe-verify-core --features zk-prover --lib license::tests -- --nocapture
+      - name: Verify arkhe-kernel normal dependencies exclude RISC Zero prover circuit crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE=$(cargo tree --locked -p arkhe-kernel -e normal)
+          if echo "$TREE" | grep -E 'risc0-circuit-(keccak|rv32im|recursion)-sys'; then
+            echo "ERROR: arkhe-kernel normal dependency tree reintroduced risc0-circuit-*-sys prover crates" >&2
+            exit 1
+          fi
+          FEATURES=$(cargo tree --locked -p arkhe-kernel -e normal -e features -i risc0-zkvm)
+          echo "$FEATURES"
+          echo "$FEATURES" | grep -q 'risc0-zkvm feature "disable-dev-mode"' || {
+            echo "ERROR: arkhe-kernel must retain risc0-zkvm disable-dev-mode" >&2
+            exit 1
+          }
+          if echo "$FEATURES" | grep -E 'risc0-zkvm feature "(prove|client)"'; then
+            echo "ERROR: arkhe-kernel normal dependency tree must not enable risc0-zkvm prove or client features" >&2
+            exit 1
+          fi
       - name: Verify verifier-only WASM target builds without native prover dependencies
         run: cargo check --locked -p arkhe-verify-wasm --target wasm32-unknown-unknown
 

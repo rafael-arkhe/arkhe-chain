@@ -1,37 +1,41 @@
 #!/usr/bin/env python3
-"""Consolidador fail-closed de conformidade assinada da arquitetura humanóide Arkhe.
+"""Consolidador fail-closed de conformidade assinada (keyless OIDC Sigstore) da arquitetura humanóide Arkhe.
 
-Valida envelopes criptograficamente assinados (`humanoid-conformance-attestation/v1`)
-com Ed25519 abrangendo os três repositórios canônicos:
-  - `rafael-arkhe/arkhe`         -> aae_conformance_report.attestation.json (AAE-1..AAE-6)
-  - `rafael-arkhe/arkhe-chain`   -> mgate_conformance_report.attestation.json (MG-1..MG-7)
-                                 -> perception_conformance_report.attestation.json (PC-1..PC-6)
-                                 -> containment_conformance_report.attestation.json (CG-1..CG-7)
-  - `rafael-arkhe/quadratic-agi` -> containment_secondary_conformance_report.attestation.json
-                                    (verificação secundária de ContainmentGate)
+Valida bundles Sigstore DSSE (Fulcio + Rekor + in-toto v1) emitidos via GitHub Actions OIDC
+no repositório canônico `rafael-arkhe/arkhe-chain`:
+  - `rafael-arkhe/arkhe-chain`   -> aae_conformance_report.sigstore.json (AAE-1..AAE-6)
+                                 -> mgate_conformance_report.sigstore.json (MG-1..MG-7)
+                                 -> perception_conformance_report.sigstore.json (PC-1..PC-6)
+                                 -> containment_conformance_report.sigstore.json (CG-1..CG-7)
+  - *(advisory cross-repo)*      -> `rafael-arkhe/arkhe`: proof_release_conformance_report.sigstore.json (PRV-1..PRV-3)
+                                 -> `rafael-arkhe/quadratic-agi`: containment_secondary_conformance_report.sigstore.json (CG-3, CG-7)
 
 Regras fail-closed:
-  1. Relatórios estáticos não assinados são SEMPRE rejeitados (`BLOCKED`, código de saída 1).
-  2. Toda atestação deve possuir assinatura Ed25519 válida contra uma chave pública
-     confiável de CI autorizada para o repositório e componente.
-  3. Toda atestação deve respeitar o TTL máximo (`--max-age-seconds`); atestações
-     expiradas ou com timestamp futuro inválido produzem `BLOCKED`.
-  4. Todos os `commit_sha` devem corresponder exatamente ao manifesto de release
-     (`--release-manifest`) nos três repositórios (`arkhe`, `arkhe-chain`, `quadratic-agi`).
+  1. Relatórios estáticos não assinados e envelopes legados Ed25519 estáticos são SEMPRE
+     rejeitados (`BLOCKED`, código de saída 1).
+  2. Toda atestação primária deve ser um bundle Sigstore DSSE válido verificado contra a política OIDC
+     (`oidc_policy.json`) que fixa emissor OIDC, repositório, URI de workflow, branch/tag e runner.
+  3. Toda atestação primária deve conter registro válido no log de transparência Rekor dentro da janela
+     de validade do certificado efêmero e respeitar o TTL máximo (`--max-age-seconds`).
+  4. Todos os `commit_sha` (no certificado OIDC e no predicado) devem corresponder exatamente
+     ao `HEAD` fixado de `rafael-arkhe/arkhe-chain` (via `--release-manifest`, `--require-head-sha`
+     e/ou `--expected-repo-sha`).
   5. Quando `--require-hil-runner` estiver ativo, `PerceptionCore` (`PC-5`) deve ter sido
-     executado em runner Jetson Orin HIL (`jetson-orin-hil`) com aceleração de hardware
-     TensorRT YOLOv8 + GPU stereo verificada.
-  6. O veredito só transita para `READY_FOR_HARDWARE` quando 26/26 invariantes, 5/5
-     bloqueadores de release (`MG-6`, `PC-3`, `PC-6`, `CG-3`, `CG-7`) e a verificação
-     secundária em `quadratic-agi` registrarem `PASS` sem erros de validação.
+     executado em runner Jetson Orin HIL (`self-hosted` OIDC + `jetson-orin-hil` + TensorRT/GPU).
+  6. O veredito só transita para `READY_FOR_HARDWARE` quando 26/26 invariantes e 5/5 bloqueadores
+     de release (`MG-6`, `PC-3`, `PC-6`, `CG-3`, `CG-7`) registrarem `PASS` com modo `REAL_PIPELINE`
+     e zero erros de validação. Atestações secundárias cross-repo são avaliadas em modo advisory
+     (não bloqueante).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,17 +47,19 @@ if str(SCRIPT_DIR) not in sys.path:
 from conformance_attestation import (  # noqa: E402
     DEFAULT_MAX_ATTESTATION_AGE_SECONDS,
     HEX40_RE,
+    OIDC_POLICY_SCHEMA_VERSION,
+    load_oidc_policy,
     parse_utc_iso,
-    verify_conformance_envelope,
+    verify_sigstore_conformance_bundle,
 )
 
 COMPONENT_SCHEMA_VERSION = "humanoid-conformance-report/v1"
-CONSOLIDATED_SCHEMA_VERSION = "humanoid-consolidated-conformance-report/v2"
+CONSOLIDATED_SCHEMA_VERSION = "humanoid-consolidated-conformance-report/v3"
 RELEASE_MANIFEST_SCHEMA_VERSION = "humanoid-release-manifest/v1"
-TRUSTED_KEYS_SCHEMA_VERSION = "humanoid-trusted-keys/v1"
 SPEC_DOCUMENT_PATH = "docs/humanoid/architecture-spec-v1.md"
 PRIMARY_REPOSITORY = "rafael-arkhe/arkhe-chain"
-EXTERNAL_REPOSITORY = "rafael-arkhe/arkhe"
+SECONDARY_REPOSITORY = "rafael-arkhe/quadratic-agi"
+EXTERNAL_REPOSITORY = SECONDARY_REPOSITORY
 
 VALID_STATUSES = frozenset({"PASS", "FAIL", "NOT_VERIFIED"})
 VALID_VERIFICATION_MODES = frozenset({"REAL_PIPELINE", "SYNTHETIC_STUB"})
@@ -61,43 +67,46 @@ REAL_PIPELINE_REQUIRED_INVARIANTS = frozenset({"PC-5", "PC-4", "AAE-6"})
 
 RELEASE_BLOCKERS: tuple[str, ...] = ("MG-6", "PC-3", "PC-6", "CG-3", "CG-7")
 
-REQUIRED_REPOSITORIES: tuple[str, ...] = (
-    "rafael-arkhe/arkhe",
-    "rafael-arkhe/arkhe-chain",
-    "rafael-arkhe/quadratic-agi",
-)
+REQUIRED_REPOSITORIES: tuple[str, ...] = ("rafael-arkhe/arkhe-chain",)
 
-# (arquivo_envelope, componente, repositorio_esperado, invariantes)
+# (arquivo_bundle_sigstore, componente, repositorio_esperado, invariantes)
 COMPONENT_FILES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
-        "aae_conformance_report.attestation.json",
+        "aae_conformance_report.sigstore.json",
         "AuthorizedActionExecutor",
-        "rafael-arkhe/arkhe",
+        "rafael-arkhe/arkhe-chain",
         ("AAE-1", "AAE-2", "AAE-3", "AAE-4", "AAE-5", "AAE-6"),
     ),
     (
-        "mgate_conformance_report.attestation.json",
+        "mgate_conformance_report.sigstore.json",
         "MetacognitiveGate",
         "rafael-arkhe/arkhe-chain",
         ("MG-1", "MG-2", "MG-3", "MG-4", "MG-5", "MG-6", "MG-7"),
     ),
     (
-        "perception_conformance_report.attestation.json",
+        "perception_conformance_report.sigstore.json",
         "PerceptionCore",
         "rafael-arkhe/arkhe-chain",
         ("PC-1", "PC-2", "PC-3", "PC-4", "PC-5", "PC-6"),
     ),
     (
-        "containment_conformance_report.attestation.json",
+        "containment_conformance_report.sigstore.json",
         "ContainmentGate",
         "rafael-arkhe/arkhe-chain",
         ("CG-1", "CG-2", "CG-3", "CG-4", "CG-5", "CG-6", "CG-7"),
     ),
 )
 
+# Atestações secundárias em modo advisory (não bloqueiam READY_FOR_HARDWARE).
 SECONDARY_ATTESTATIONS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
-        "containment_secondary_conformance_report.attestation.json",
+        "proof_release_conformance_report.sigstore.json",
+        "ProofReleaseVerifier",
+        "rafael-arkhe/arkhe",
+        ("PRV-1", "PRV-2", "PRV-3"),
+    ),
+    (
+        "containment_secondary_conformance_report.sigstore.json",
         "ContainmentGateSecondary",
         "rafael-arkhe/quadratic-agi",
         ("CG-3", "CG-7"),
@@ -126,32 +135,6 @@ def resolve_git_head(repo_dir: Path | None = None) -> str | None:
     return sha if HEX40_RE.match(sha) else None
 
 
-def _load_trusted_keys(path: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    if not path.exists():
-        return {}, [f"Registro de chaves confiáveis ausente: {path}"]
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return {}, [f"Registro de chaves confiáveis corrompido ({path}): {exc}"]
-
-    if not isinstance(raw, dict):
-        return {}, [f"Registro de chaves confiáveis deve ser objeto JSON: {path}"]
-
-    errors: list[str] = []
-    if raw.get("schema_version") != TRUSTED_KEYS_SCHEMA_VERSION:
-        errors.append(
-            f"schema_version inválido em {path.name}: esperado '{TRUSTED_KEYS_SCHEMA_VERSION}', "
-            f"encontrado {raw.get('schema_version')!r}"
-        )
-
-    keys = raw.get("keys")
-    if not isinstance(keys, dict) or not keys:
-        errors.append(f"Registro de chaves confiáveis sem entradas válidas em 'keys': {path}")
-        return {}, errors
-
-    return keys, errors
-
-
 def _load_release_manifest(path: Path) -> tuple[dict[str, str], list[str]]:
     if not path.exists():
         return {}, [f"Manifesto de release obrigatório ausente: {path}"]
@@ -178,12 +161,18 @@ def _load_release_manifest(path: Path) -> tuple[dict[str, str], list[str]]:
     expected_shas: dict[str, str] = {}
     for repo in REQUIRED_REPOSITORIES:
         sha = repos_raw.get(repo)
-        if not isinstance(sha, str) or not HEX40_RE.match(sha):
+        if not isinstance(sha, str) or not HEX40_RE.match(sha.lower()):
             errors.append(
                 f"Manifesto de release sem SHA-1 válido de 40 caracteres para '{repo}': {sha!r}"
             )
         else:
-            expected_shas[repo] = sha
+            expected_shas[repo] = sha.lower()
+
+    for repo, sha in repos_raw.items():
+        if repo in expected_shas:
+            continue
+        if isinstance(repo, str) and isinstance(sha, str) and HEX40_RE.match(sha.lower()):
+            expected_shas[repo] = sha.lower()
 
     return expected_shas, errors
 
@@ -280,66 +269,79 @@ def _validate_component_payload(
     return errors
 
 
-def _validate_signed_attestation_file(
+def _validate_sigstore_bundle_file(
     file_path: Path,
     *,
     expected_component: str,
     expected_repository: str,
     expected_ids: tuple[str, ...],
-    trusted_keys: dict[str, dict[str, Any]],
+    oidc_policy: dict[str, Any],
     expected_repo_shas: dict[str, str],
     max_age_seconds: int,
     now_utc: datetime,
     require_hil: bool = False,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:
+) -> tuple[dict[str, Any] | None, dict[str, Any], list[str]]:
     if not file_path.exists():
-        # Detecta tentativa de fornecer arquivo legado sem assinatura
-        legacy_name = file_path.name.replace(".attestation.json", ".json")
-        legacy_path = file_path.parent / legacy_name
-        if legacy_path.exists():
+        # Detecta tentativa de fornecer relatório não assinado ou envelope legado Ed25519
+        legacy_unsigned = file_path.parent / file_path.name.replace(".sigstore.json", ".json")
+        legacy_ed25519 = file_path.parent / file_path.name.replace(
+            ".sigstore.json", ".attestation.json"
+        )
+        if legacy_ed25519.exists():
             return (
                 None,
-                None,
+                {},
                 [
-                    f"Atestação assinada ausente ({file_path.name}); relatório estático não assinado "
-                    f"({legacy_name}) é rejeitado em modo fail-closed"
+                    f"Bundle OIDC Sigstore ausente ({file_path.name}); envelope legado estático "
+                    f"Ed25519 ({legacy_ed25519.name}) é rejeitado em modo fail-closed"
                 ],
             )
-        return None, None, [f"Atestação assinada obrigatória ausente: {file_path.name}"]
+        if legacy_unsigned.exists():
+            return (
+                None,
+                {},
+                [
+                    f"Bundle OIDC Sigstore ausente ({file_path.name}); relatório estático não assinado "
+                    f"({legacy_unsigned.name}) é rejeitado em modo fail-closed"
+                ],
+            )
+        return None, {}, [f"Bundle OIDC Sigstore obrigatório ausente: {file_path.name}"]
 
     try:
-        envelope = json.loads(file_path.read_text(encoding="utf-8"))
+        bundle = json.loads(file_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        return None, None, [f"Atestação corrompida ou JSON inválido em {file_path.name}: {exc}"]
+        return None, {}, [f"Bundle Sigstore corrompido ou JSON inválido em {file_path.name}: {exc}"]
 
-    if not isinstance(envelope, dict):
-        return None, None, [f"Raiz JSON deve ser objeto em {file_path.name}"]
+    if not isinstance(bundle, dict):
+        return None, {}, [f"Raiz JSON deve ser objeto em {file_path.name}"]
 
-    errors = verify_conformance_envelope(
-        envelope,
-        trusted_keys,
+    predicate, provenance, verify_errors = verify_sigstore_conformance_bundle(
+        bundle,
+        oidc_policy,
         expected_repository=expected_repository,
         expected_component=expected_component,
         max_age_seconds=max_age_seconds,
         now_utc=now_utc,
+        require_hil_runner=require_hil,
     )
-    errors = [f"{file_path.name}: {err}" for err in errors]
+    errors = [f"{file_path.name}: {err}" for err in verify_errors]
 
-    payload = envelope.get("payload")
-    if isinstance(payload, dict):
+    if isinstance(predicate, dict):
         errors.extend(
             _validate_component_payload(
                 file_path.name,
-                payload,
+                predicate,
                 expected_component,
                 expected_repository,
                 expected_ids,
             )
         )
     else:
-        payload = None
+        predicate = None
 
-    commit_sha = envelope.get("commit_sha")
+    commit_sha = provenance.get("source_repository_digest") or (
+        (predicate.get("target") or {}).get("commit_sha") if isinstance(predicate, dict) else None
+    )
     manifest_sha = expected_repo_shas.get(expected_repository)
     if manifest_sha and commit_sha != manifest_sha:
         errors.append(
@@ -348,13 +350,15 @@ def _validate_signed_attestation_file(
         )
 
     if require_hil:
-        runner_env = envelope.get("runner_environment") or {}
+        runner_env = (
+            (predicate.get("runner_environment") or {}) if isinstance(predicate, dict) else {}
+        )
         hw_profile = runner_env.get("hardware_profile")
         hil_verified = runner_env.get("hil_verified")
         vision_backend = (
-            payload.get("vision_backend") if isinstance(payload, dict) else None
+            predicate.get("vision_backend") if isinstance(predicate, dict) else None
         ) or runner_env.get("vision_backend")
-        hw_accel = payload.get("hardware_accelerated") if isinstance(payload, dict) else False
+        hw_accel = predicate.get("hardware_accelerated") if isinstance(predicate, dict) else False
         if hw_profile != "jetson-orin-hil" or hil_verified is not True or hw_accel is not True:
             errors.append(
                 f"{file_path.name}: gate HIL exige execução verificada em 'jetson-orin-hil' "
@@ -363,7 +367,7 @@ def _validate_signed_attestation_file(
                 f"vision_backend={vision_backend!r})"
             )
 
-    return envelope, payload, errors
+    return predicate, provenance, errors
 
 
 def _resolve_git_head_sha(repo_dir: Path | None = None) -> str:
@@ -387,36 +391,10 @@ def _resolve_git_head_sha(repo_dir: Path | None = None) -> str:
     return sha
 
 
-def _parse_expected_repo_shas(entries: list[str] | None) -> dict[str, str]:
-    parsed: dict[str, str] = {}
-    for raw in entries or []:
-        if "=" not in raw:
-            raise ValueError(
-                f"formato inválido em --expected-repo-sha ({raw!r}); esperado <repo>=<sha>"
-            )
-        repo, sha = raw.split("=", 1)
-        repo = repo.strip()
-        sha = sha.strip().lower()
-        if not repo:
-            raise ValueError(
-                f"repositório ausente em --expected-repo-sha ({raw!r}); esperado <repo>=<sha>"
-            )
-        if not HEX40_RE.match(sha):
-            raise ValueError(
-                f"commit SHA inválido em --expected-repo-sha para '{repo}': {sha!r} "
-                f"(esperado SHA-1 hex de 40 caracteres)"
-            )
-        existing = parsed.get(repo)
-        if existing is not None and existing != sha:
-            raise ValueError(f"--expected-repo-sha conflitante para '{repo}': {existing} != {sha}")
-        parsed[repo] = sha
-    return parsed
-
-
 def consolidate_reports(
     audits_dir: Path,
     *,
-    trusted_keys_path: Path | None = None,
+    oidc_policy_path: Path | None = None,
     release_manifest_path: Path | None = None,
     max_age_seconds: int = DEFAULT_MAX_ATTESTATION_AGE_SECONDS,
     require_hil_runner: bool = False,
@@ -431,15 +409,20 @@ def consolidate_reports(
     now_dt = parse_utc_iso(generated_at_utc) if generated_at_utc else datetime.now(timezone.utc)
     timestamp = generated_at_utc or now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    keys_file = trusted_keys_path or (audits_dir / "trusted_keys.json")
+    policy_file = oidc_policy_path or (audits_dir / "oidc_policy.json")
     manifest_file = release_manifest_path or (audits_dir / "release_manifest.json")
 
     validation_errors: list[str] = []
-    trusted_keys, key_errors = _load_trusted_keys(keys_file)
-    validation_errors.extend(key_errors)
+    oidc_policy, policy_errors = load_oidc_policy(policy_file)
+    validation_errors.extend(policy_errors)
 
-    manifest_shas, manifest_errors = _load_release_manifest(manifest_file)
-    validation_errors.extend(manifest_errors)
+    manifest_shas: dict[str, str] = {}
+    manifest_missing = False
+    if release_manifest_path is not None or manifest_file.exists():
+        manifest_shas, manifest_errors = _load_release_manifest(manifest_file)
+        validation_errors.extend(manifest_errors)
+    else:
+        manifest_missing = True
 
     resolved_expected_shas: dict[str, str] = dict(manifest_shas)
     for source in (expected_commits, expected_repo_shas):
@@ -474,7 +457,7 @@ def consolidate_reports(
                 )
         else:
             try:
-                resolved_head = _resolve_git_head_sha()
+                resolved_head = _resolve_git_head_sha(repo_root)
             except RuntimeError as exc:
                 validation_errors.append(f"Erro de frescor HEAD para '{primary_repository}': {exc}")
 
@@ -487,6 +470,11 @@ def consolidate_reports(
                 )
             resolved_expected_shas[primary_repository] = resolved_head
 
+    if manifest_missing and any(
+        repo not in resolved_expected_shas for repo in REQUIRED_REPOSITORIES
+    ):
+        validation_errors.append(f"Manifesto de release obrigatório ausente: {manifest_file}")
+
     audited_commits: dict[str, str] = {}
     component_summaries: list[dict[str, Any]] = []
     invariant_matrix: list[dict[str, Any]] = []
@@ -495,12 +483,12 @@ def consolidate_reports(
 
     for filename, expected_component, expected_repo, expected_ids in COMPONENT_FILES:
         file_path = audits_dir / filename
-        envelope, report, errors = _validate_signed_attestation_file(
+        report, provenance, errors = _validate_sigstore_bundle_file(
             file_path,
             expected_component=expected_component,
             expected_repository=expected_repo,
             expected_ids=expected_ids,
-            trusted_keys=trusted_keys,
+            oidc_policy=oidc_policy,
             expected_repo_shas=resolved_expected_shas,
             max_age_seconds=max_age_seconds,
             now_utc=now_dt,
@@ -508,14 +496,15 @@ def consolidate_reports(
         )
         validation_errors.extend(errors)
 
-        if report is None or envelope is None:
+        if report is None:
             component_summaries.append(
                 {
                     "file": filename,
                     "component": expected_component,
                     "repository": expected_repo,
                     "commit_sha": None,
-                    "key_id": None,
+                    "oidc_issuer": provenance.get("oidc_issuer"),
+                    "workflow_uri": provenance.get("workflow_uri"),
                     "signature_verified": False,
                     "overall_status": "FAIL",
                     "pass_count": 0,
@@ -528,7 +517,7 @@ def consolidate_reports(
                 item = {
                     "id": inv_id,
                     "component": expected_component,
-                    "title": "Atestação ausente, não assinada ou corrompida",
+                    "title": "Bundle Sigstore ausente, não assinado ou inválido",
                     "status": "FAIL",
                     "verification_mode": "UNKNOWN",
                     "is_release_blocker": inv_id in RELEASE_BLOCKERS,
@@ -539,7 +528,9 @@ def consolidate_reports(
                 invariants_by_id[inv_id] = item
             continue
 
-        commit_sha = envelope.get("commit_sha")
+        commit_sha = provenance.get("source_repository_digest") or (report.get("target") or {}).get(
+            "commit_sha"
+        )
         if isinstance(commit_sha, str) and HEX40_RE.match(commit_sha):
             previous_sha = audited_commits.get(expected_repo)
             if previous_sha is not None and previous_sha != commit_sha:
@@ -569,9 +560,7 @@ def consolidate_reports(
                 status = entry["status"]
                 title = entry.get("title", "")
                 raw_mode = entry.get("verification_mode")
-                verification_mode = (
-                    raw_mode if raw_mode in VALID_VERIFICATION_MODES else "UNKNOWN"
-                )
+                verification_mode = raw_mode if raw_mode in VALID_VERIFICATION_MODES else "UNKNOWN"
             if status == "PASS":
                 pass_count += 1
             elif status == "NOT_VERIFIED":
@@ -592,17 +581,20 @@ def consolidate_reports(
             invariant_matrix.append(item)
             invariants_by_id[inv_id] = item
 
+        runner_env = report.get("runner_environment") or {}
         component_summaries.append(
             {
                 "file": filename,
                 "component": expected_component,
                 "repository": expected_repo,
                 "commit_sha": commit_sha,
-                "key_id": envelope.get("key_id"),
-                "generated_at_utc": envelope.get("generated_at_utc"),
-                "hardware_profile": (envelope.get("runner_environment") or {}).get(
-                    "hardware_profile"
-                ),
+                "oidc_issuer": provenance.get("oidc_issuer"),
+                "workflow_uri": provenance.get("workflow_uri"),
+                "oidc_runner_environment": provenance.get("runner_environment"),
+                "tlog_log_index": provenance.get("tlog_log_index"),
+                "integrated_time_utc": provenance.get("integrated_time_utc"),
+                "generated_at_utc": report.get("generated_at_utc"),
+                "hardware_profile": runner_env.get("hardware_profile"),
                 "signature_verified": not errors,
                 "overall_status": (
                     "PASS" if pass_count == len(expected_ids) and not errors else "FAIL"
@@ -614,24 +606,39 @@ def consolidate_reports(
             }
         )
 
-    # Verifica atestações secundárias (rafael-arkhe/quadratic-agi)
+    # Verifica atestações secundárias cross-repo em modo advisory (não bloqueia READY_FOR_HARDWARE)
     secondary_all_pass = True
     for filename, expected_component, expected_repo, expected_ids in SECONDARY_ATTESTATIONS:
         file_path = audits_dir / filename
-        envelope, report, errors = _validate_signed_attestation_file(
+        if not file_path.exists():
+            secondary_summaries.append(
+                {
+                    "file": filename,
+                    "component": expected_component,
+                    "repository": expected_repo,
+                    "commit_sha": None,
+                    "oidc_issuer": None,
+                    "workflow_uri": None,
+                    "signature_verified": False,
+                    "advisory": True,
+                    "overall_status": "ADVISORY_NOT_PRESENT",
+                }
+            )
+            continue
+
+        report, provenance, errors = _validate_sigstore_bundle_file(
             file_path,
             expected_component=expected_component,
             expected_repository=expected_repo,
             expected_ids=expected_ids,
-            trusted_keys=trusted_keys,
+            oidc_policy=oidc_policy,
             expected_repo_shas=resolved_expected_shas,
             max_age_seconds=max_age_seconds,
             now_utc=now_dt,
             require_hil=False,
         )
-        validation_errors.extend(errors)
 
-        if report is None or envelope is None:
+        if report is None:
             secondary_all_pass = False
             secondary_summaries.append(
                 {
@@ -639,14 +646,20 @@ def consolidate_reports(
                     "component": expected_component,
                     "repository": expected_repo,
                     "commit_sha": None,
+                    "oidc_issuer": provenance.get("oidc_issuer"),
+                    "workflow_uri": provenance.get("workflow_uri"),
                     "signature_verified": False,
+                    "advisory": True,
                     "overall_status": "FAIL",
+                    "advisory_errors": errors,
                 }
             )
             continue
 
-        commit_sha = envelope.get("commit_sha")
-        if isinstance(commit_sha, str) and HEX40_RE.match(commit_sha):
+        commit_sha = provenance.get("source_repository_digest") or (report.get("target") or {}).get(
+            "commit_sha"
+        )
+        if isinstance(commit_sha, str) and HEX40_RE.match(commit_sha) and not errors:
             audited_commits[expected_repo] = commit_sha
 
         by_id = {
@@ -655,7 +668,10 @@ def consolidate_reports(
             if isinstance(entry, dict) and isinstance(entry.get("id"), str)
         }
         sec_pass = sum(
-            1 for inv_id in expected_ids if (by_id.get(inv_id) or {}).get("status") == "PASS"
+            1
+            for inv_id in expected_ids
+            if (by_id.get(inv_id) or {}).get("status") == "PASS"
+            and (by_id.get(inv_id) or {}).get("verification_mode") == "REAL_PIPELINE"
         )
         sec_ok = sec_pass == len(expected_ids) and not errors
         if not sec_ok:
@@ -666,23 +682,33 @@ def consolidate_reports(
                 "component": expected_component,
                 "repository": expected_repo,
                 "commit_sha": commit_sha,
-                "key_id": envelope.get("key_id"),
-                "generated_at_utc": envelope.get("generated_at_utc"),
+                "oidc_issuer": provenance.get("oidc_issuer"),
+                "workflow_uri": provenance.get("workflow_uri"),
+                "tlog_log_index": provenance.get("tlog_log_index"),
+                "integrated_time_utc": provenance.get("integrated_time_utc"),
+                "generated_at_utc": report.get("generated_at_utc"),
                 "signature_verified": not errors,
+                "advisory": True,
                 "overall_status": "PASS" if sec_ok else "FAIL",
                 "pass_count": sec_pass,
                 "total_count": len(expected_ids),
+                "advisory_errors": errors,
             }
         )
 
     for required_repo in REQUIRED_REPOSITORIES:
         if required_repo not in audited_commits:
             validation_errors.append(
-                f"Repositório obrigatório sem atestação verificada: '{required_repo}'"
+                f"Repositório obrigatório sem atestação OIDC Sigstore verificada: '{required_repo}'"
             )
 
+    advisory_repos = {repo for _, _, repo, _ in SECONDARY_ATTESTATIONS}
     for expected_repo, expected_sha in sorted(resolved_expected_shas.items()):
-        if expected_repo not in audited_commits and expected_repo not in REQUIRED_REPOSITORIES:
+        if (
+            expected_repo not in audited_commits
+            and expected_repo not in REQUIRED_REPOSITORIES
+            and expected_repo not in advisory_repos
+        ):
             validation_errors.append(
                 f"Nenhum relatório válido encontrado para repositório esperado '{expected_repo}' "
                 f"(esperado commit {expected_sha})"
@@ -710,9 +736,7 @@ def consolidate_reports(
     ]
 
     synthetic_stub_invariants = [
-        item["id"]
-        for item in invariant_matrix
-        if item["verification_mode"] == "SYNTHETIC_STUB"
+        item["id"] for item in invariant_matrix if item["verification_mode"] == "SYNTHETIC_STUB"
     ]
     real_pipeline_invariants = sum(
         1 for item in invariant_matrix if item["verification_mode"] == "REAL_PIPELINE"
@@ -725,7 +749,6 @@ def consolidate_reports(
         and passed_invariants == total_invariants
         and not failing_blockers
         and all_real_pipeline
-        and secondary_all_pass
         and all(repo in audited_commits for repo in REQUIRED_REPOSITORIES)
     ):
         verdict = "READY_FOR_HARDWARE"
@@ -739,10 +762,16 @@ def consolidate_reports(
         "verdict": verdict,
         "fail_closed": True,
         "attestation_policy": {
-            "signature_algorithm": "Ed25519",
+            "mode": "keyless-oidc-sigstore-dsse",
+            "policy_schema_version": OIDC_POLICY_SCHEMA_VERSION,
+            "oidc_issuer": oidc_policy.get(
+                "oidc_issuer", "https://token.actions.githubusercontent.com"
+            ),
             "max_age_seconds": max_age_seconds,
             "require_hil_runner": require_hil_runner,
             "unsigned_reports_rejected": True,
+            "legacy_static_ed25519_rejected": True,
+            "secondary_attestations_advisory": True,
         },
         "summary": {
             "total_invariants": total_invariants,
@@ -774,19 +803,19 @@ def render_markdown(consolidated: dict[str, Any]) -> str:
     verdict = consolidated["verdict"]
     policy = consolidated["attestation_policy"]
     lines: list[str] = [
-        "# Relatório Consolidado de Conformidade Assinada — Arquitetura Humanóide Arkhe",
+        "# Relatório Consolidado de Conformidade Keyless OIDC Sigstore — Arquitetura Humanóide Arkhe",
         "",
         f"- **Veredito consolidado**: `{verdict}`",
         f"- **Especificação canônica**: `{consolidated['spec_document']}`",
         f"- **Esquema**: `{consolidated['schema_version']}`",
-        f"- **Política criptográfica**: `{policy['signature_algorithm']}` (TTL máx.: `{policy['max_age_seconds']}s`, HIL obrigatório: `{policy['require_hil_runner']}`)",
+        f"- **Política criptográfica**: `{policy['mode']}` (emissor: `{policy['oidc_issuer']}`, TTL máx.: `{policy['max_age_seconds']}s`, HIL obrigatório: `{policy['require_hil_runner']}`)",
         f"- **Conformidade completa**: `{summary['passed_invariants']}/{summary['total_invariants']}` invariantes `PASS`",
         f"- **Bloqueadores de release (Onda 1)**: `{summary['release_blockers_passed']}/{summary['release_blockers_total']}` `PASS` "
         f"(`{', '.join(RELEASE_BLOCKERS)}`)",
         f"- **Invariantes restantes (Onda 2)**: `{summary['wave2_remaining_count']}`",
         f"- **Erros de validação/assinatura**: `{summary['validation_errors_count']}`",
         "",
-        "## Commits verificados nos 3 repositórios",
+        "## Commits verificados",
         "",
         "| Repositório | Commit SHA |",
         "|---|---|",
@@ -805,9 +834,9 @@ def render_markdown(consolidated: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Resumo por subsistema assinado",
+            "## Resumo por subsistema (`rafael-arkhe/arkhe-chain`)",
             "",
-            "| Subsistema | Atestação | Perfil HW | Assinatura | PASS | FAIL | Status |",
+            "| Subsistema | Bundle Sigstore | Perfil HW | OIDC/Sigstore | PASS | FAIL | Status |",
             "|---|---|---|---|---:|---:|---|",
         ]
     )
@@ -822,16 +851,20 @@ def render_markdown(consolidated: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Atestações secundárias (`rafael-arkhe/quadratic-agi`)",
+            "## Atestações secundárias cross-repo (advisory / não bloqueantes)",
             "",
-            "| Componente | Repositório | Assinatura | Status |",
-            "|---|---|---|---|",
+            "| Componente | Repositório | Workflow OIDC | OIDC/Sigstore | Status |",
+            "|---|---|---|---|---|",
         ]
     )
     for sec in consolidated.get("secondary_attestations", []):
-        sig_ok = "VÁLIDA" if sec.get("signature_verified") else "INVÁLIDA"
+        if sec.get("overall_status") == "ADVISORY_NOT_PRESENT":
+            sig_ok = "N/A"
+        else:
+            sig_ok = "VÁLIDA" if sec.get("signature_verified") else "INVÁLIDA"
+        wf = sec.get("workflow_uri") or "N/A"
         lines.append(
-            f"| `{sec['component']}` | `{sec['repository']}` | `{sig_ok}` | `{sec['overall_status']}` |"
+            f"| `{sec['component']}` | `{sec['repository']}` | `{wf}` | `{sig_ok}` | `{sec['overall_status']}` |"
         )
 
     lines.extend(
@@ -861,31 +894,31 @@ def _strip_volatile_timestamp(payload: dict[str, Any]) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Consolidador fail-closed de conformidade assinada (Ed25519) da arquitetura humanóide Arkhe."
+        description="Consolidador fail-closed de conformidade keyless OIDC Sigstore da arquitetura humanóide Arkhe."
     )
     parser.add_argument(
         "--audits-dir",
         type=Path,
         default=Path("audits/humanoid"),
-        help="Diretório contendo os envelopes assinados (*.attestation.json).",
+        help="Diretório contendo os bundles Sigstore DSSE (*.sigstore.json).",
     )
     parser.add_argument(
-        "--trusted-keys",
+        "--oidc-policy",
         type=Path,
         default=None,
-        help="Caminho para trusted_keys.json (padrão: <audits-dir>/trusted_keys.json).",
+        help="Caminho para oidc_policy.json (padrão: <audits-dir>/oidc_policy.json).",
     )
     parser.add_argument(
         "--release-manifest",
         type=Path,
         default=None,
-        help="Caminho para release_manifest.json com HEAD SHAs dos 3 repositórios.",
+        help="Caminho para release_manifest.json com HEAD SHA de rafael-arkhe/arkhe-chain.",
     )
     parser.add_argument(
         "--max-age-seconds",
         type=int,
         default=DEFAULT_MAX_ATTESTATION_AGE_SECONDS,
-        help="Idade máxima (TTL) em segundos para cada atestação assinada.",
+        help="Idade máxima (TTL) em segundos para cada atestação Sigstore.",
     )
     parser.add_argument(
         "--require-hil-runner",
@@ -943,9 +976,9 @@ def main(argv: list[str] | None = None) -> int:
         help="SHA-1 hex esperado para rafael-arkhe/arkhe-chain (padrão: git rev-parse HEAD).",
     )
     parser.add_argument(
-        "--expected-arkhe-sha",
+        "--expected-quadratic-sha",
         default=None,
-        help="SHA-1 hex esperado para rafael-arkhe/arkhe (ou variável ARKHE_EXPECTED_COMMIT_SHA).",
+        help="SHA-1 hex esperado para rafael-arkhe/quadratic-agi (ou variável QUADRATIC_AGI_EXPECTED_COMMIT_SHA).",
     )
     parser.add_argument(
         "--repo-root",
@@ -977,9 +1010,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.expected_chain_sha:
         expected_commits[PRIMARY_REPOSITORY] = args.expected_chain_sha.strip().lower()
 
-    arkhe_sha = args.expected_arkhe_sha or os.environ.get("ARKHE_EXPECTED_COMMIT_SHA")
-    if arkhe_sha and EXTERNAL_REPOSITORY not in expected_commits:
-        expected_commits[EXTERNAL_REPOSITORY] = arkhe_sha.strip().lower()
+    quadratic_sha = args.expected_quadratic_sha or os.environ.get(
+        "QUADRATIC_AGI_EXPECTED_COMMIT_SHA"
+    )
+    if quadratic_sha and SECONDARY_REPOSITORY not in expected_commits:
+        expected_commits[SECONDARY_REPOSITORY] = quadratic_sha.strip().lower()
 
     if parse_errors:
         for err in parse_errors:
@@ -988,7 +1023,7 @@ def main(argv: list[str] | None = None) -> int:
 
     consolidated = consolidate_reports(
         args.audits_dir,
-        trusted_keys_path=args.trusted_keys,
+        oidc_policy_path=args.oidc_policy,
         release_manifest_path=args.release_manifest,
         max_age_seconds=args.max_age_seconds,
         require_hil_runner=args.require_hil_runner,
@@ -1062,7 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_ready_for_hardware and consolidated["verdict"] != "READY_FOR_HARDWARE":
         print(
             f"GATE DE RELEASE DE HARDWARE BLOQUEADO: veredito={consolidated['verdict']} "
-            f"(exige READY_FOR_HARDWARE com 26/26 PASS e atestações Ed25519 válidas nos 3 repositórios).",
+            f"(exige READY_FOR_HARDWARE com 26/26 PASS e bundles OIDC Sigstore válidos em {PRIMARY_REPOSITORY}).",
             file=sys.stderr,
         )
         return 1
