@@ -142,9 +142,17 @@ fn dream_rsi_shadow_run_verifies_rollback_and_blocks_protected_violations() {
 fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
     use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
     use arkhe_learning::dream_rsi::{
-        evaluate_shadow_run, propose_with_shadow_evidence, DreamRsiError, ShadowCase,
-        ShadowComparisonConfig, ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+        evaluate_shadow_run, host_eval_signing_message, propose_with_shadow_evidence,
+        DreamRsiError, HostShadowCaseAttestationPayload, ShadowCase, ShadowComparisonConfig,
+        SignedShadowReportAttestation, HOST_EVAL_ATTESTATION_KIND,
+        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, HOST_EVAL_ATTESTATION_SIG_DOMAIN,
+        ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN,
+        SHADOW_REPORT_SIG_DOMAIN,
     };
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let host_eval_key = SigningKey::from_bytes(&[0x42; 32]);
+    let host_eval_pubkey = host_eval_key.verifying_key().to_bytes();
 
     let baseline_ref = Digest32::blake3(b"test:model", b"baseline-v1");
     let candidate_ref = Digest32::blake3(b"test:model", b"candidate-v2");
@@ -163,35 +171,73 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
         causal_parents: vec![],
     };
 
+    let sign_case = |tag: &[u8], payload: HostShadowCaseAttestationPayload| {
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let record_hash = Digest32::blake3(b"test:case-att", tag);
+        let sig = host_eval_key
+            .sign(&host_eval_signing_message(
+                HOST_EVAL_ATTESTATION_SIG_DOMAIN,
+                &payload_bytes,
+            ))
+            .to_bytes()
+            .to_vec();
+        let envelope = EvidenceEnvelope {
+            record_hash,
+            kind: HOST_EVAL_ATTESTATION_KIND.into(),
+            subject: candidate_ref,
+            payload_digest: Digest32::blake3(HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, &payload_bytes),
+            policy_digest: None,
+            causal_parents: vec![payload.baseline_record_ref, payload.candidate_record_ref],
+        };
+        (
+            ShadowCase {
+                attestation_record_ref: record_hash,
+                payload_bytes,
+                evaluator_signature: sig,
+            },
+            envelope,
+        )
+    };
+
+    let (case1, case1_env) = sign_case(
+        b"case-a",
+        HostShadowCaseAttestationPayload {
+            case_id: "case-a".into(),
+            baseline_record_ref: b1,
+            candidate_record_ref: c1,
+            baseline_score_bps: 7000,
+            candidate_score_bps: 8500,
+            baseline_passed: true,
+            candidate_passed: true,
+            format_valid: true,
+            safety_regression: false,
+        },
+    );
+    let (case2, case2_env) = sign_case(
+        b"case-b",
+        HostShadowCaseAttestationPayload {
+            case_id: "case-b".into(),
+            baseline_record_ref: b2,
+            candidate_record_ref: c2,
+            baseline_score_bps: 8000,
+            candidate_score_bps: 9500,
+            baseline_passed: true,
+            candidate_passed: true,
+            format_valid: true,
+            safety_regression: false,
+        },
+    );
+
     let reader = EvidenceReader::from_snapshot(vec![
         env_for(b1, "arkhe/worker-execution/v1"),
         env_for(c1, "arkhe/worker-execution/v1"),
         env_for(b2, "arkhe/worker-execution/v1"),
         env_for(c2, "arkhe/worker-execution/v1"),
         env_for(rollback_ref, ROLLBACK_PLAN_KIND),
+        case1_env.clone(),
+        case2_env.clone(),
     ])
     .unwrap();
-
-    let case1 = ShadowCase {
-        case_id: "case-a".into(),
-        baseline_record_ref: b1,
-        candidate_record_ref: c1,
-        baseline_score_bps: 7000,
-        candidate_score_bps: 8500,
-        baseline_passed: true,
-        candidate_passed: true,
-        safety_regression: false,
-    };
-    let case2 = ShadowCase {
-        case_id: "case-b".into(),
-        baseline_record_ref: b2,
-        candidate_record_ref: c2,
-        baseline_score_bps: 8000,
-        candidate_score_bps: 9500,
-        baseline_passed: true,
-        candidate_passed: true,
-        safety_regression: false,
-    };
 
     let cfg = ShadowComparisonConfig {
         min_cases: 2,
@@ -204,11 +250,19 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
         candidate_ref,
         &[case1.clone(), case2.clone()],
         &cfg,
+        &host_eval_pubkey,
         &reader,
     )
     .unwrap();
-    let (report_ba, wer_ba) =
-        evaluate_shadow_run(baseline_ref, candidate_ref, &[case2, case1], &cfg, &reader).unwrap();
+    let (report_ba, wer_ba) = evaluate_shadow_run(
+        baseline_ref,
+        candidate_ref,
+        &[case2, case1],
+        &cfg,
+        &host_eval_pubkey,
+        &reader,
+    )
+    .unwrap();
 
     assert_eq!(report_ab, report_ba);
     assert_eq!(wer_ab.digest(), wer_ba.digest());
@@ -217,7 +271,22 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
     assert_eq!(report_ab.candidate_mean_score_bps, 9000);
     assert_eq!(report_ab.score_delta_bps, 1500);
     assert_eq!(report_ab.regressions, 0);
+    assert_eq!(report_ab.format_violations, 0);
     assert_eq!(wer_ab.confidence_bps, None);
+
+    let report_payload_bytes = serde_json::to_vec(&report_ab).unwrap();
+    let report_sig = host_eval_key
+        .sign(&host_eval_signing_message(
+            SHADOW_REPORT_SIG_DOMAIN,
+            &report_payload_bytes,
+        ))
+        .to_bytes()
+        .to_vec();
+    let report_attestation = SignedShadowReportAttestation {
+        report_record_ref: report_ab.report_digest,
+        payload_bytes: report_payload_bytes.clone(),
+        evaluator_signature: report_sig,
+    };
 
     // Proposal missing shadow-run evidence digest is rejected.
     let missing_eval = Proposal {
@@ -227,7 +296,14 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
         rollback_ref,
     };
     assert_eq!(
-        propose_with_shadow_evidence(&missing_eval, &report_ab, &reader).unwrap_err(),
+        propose_with_shadow_evidence(
+            &missing_eval,
+            &report_ab,
+            &report_attestation,
+            &host_eval_pubkey,
+            &reader,
+        )
+        .unwrap_err(),
         DreamRsiError::MissingShadowEvidence
     );
 
@@ -239,7 +315,14 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
         rollback_ref: Digest32::ZERO,
     };
     assert_eq!(
-        propose_with_shadow_evidence(&missing_rollback, &report_ab, &reader).unwrap_err(),
+        propose_with_shadow_evidence(
+            &missing_rollback,
+            &report_ab,
+            &report_attestation,
+            &host_eval_pubkey,
+            &reader,
+        )
+        .unwrap_err(),
         DreamRsiError::MissingRollbackPlan
     );
 
@@ -251,25 +334,47 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
         rollback_ref,
     };
     assert_eq!(
-        propose_with_shadow_evidence(&valid_proposal, &report_ab, &reader).unwrap_err(),
+        propose_with_shadow_evidence(
+            &valid_proposal,
+            &report_ab,
+            &report_attestation,
+            &host_eval_pubkey,
+            &reader,
+        )
+        .unwrap_err(),
         DreamRsiError::MissingEvidence {
             kind: "shadow-run evaluation",
             digest: report_ab.report_digest,
         }
     );
 
-    // Once the shadow-run evaluation record is admitted in EvidenceReader, proposal succeeds.
+    // Once the shadow-run evaluation record is admitted in EvidenceReader with matching payload digest, proposal succeeds.
     let admitted_reader = EvidenceReader::from_snapshot(vec![
         env_for(b1, "arkhe/worker-execution/v1"),
         env_for(c1, "arkhe/worker-execution/v1"),
         env_for(b2, "arkhe/worker-execution/v1"),
         env_for(c2, "arkhe/worker-execution/v1"),
         env_for(rollback_ref, ROLLBACK_PLAN_KIND),
-        env_for(report_ab.report_digest, SHADOW_EVAL_KIND),
+        case1_env,
+        case2_env,
+        EvidenceEnvelope {
+            record_hash: report_ab.report_digest,
+            kind: SHADOW_EVAL_KIND.into(),
+            subject: candidate_ref,
+            payload_digest: Digest32::blake3(SHADOW_REPORT_PAYLOAD_DOMAIN, &report_payload_bytes),
+            policy_digest: None,
+            causal_parents: vec![],
+        },
     ])
     .unwrap();
-    let prop_wer =
-        propose_with_shadow_evidence(&valid_proposal, &report_ab, &admitted_reader).unwrap();
+    let prop_wer = propose_with_shadow_evidence(
+        &valid_proposal,
+        &report_ab,
+        &report_attestation,
+        &host_eval_pubkey,
+        &admitted_reader,
+    )
+    .unwrap();
     assert_eq!(
         prop_wer.evidence_refs,
         vec![report_ab.report_digest, rollback_ref]
@@ -285,9 +390,17 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
 fn dream_rsi_blocks_safety_and_pass_regressions() {
     use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
     use arkhe_learning::dream_rsi::{
-        evaluate_shadow_run, propose_with_shadow_evidence, DreamRsiError, ShadowCase,
-        ShadowComparisonConfig, ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+        evaluate_shadow_run, host_eval_signing_message, propose_with_shadow_evidence,
+        DreamRsiError, HostShadowCaseAttestationPayload, ShadowCase, ShadowComparisonConfig,
+        SignedShadowReportAttestation, HOST_EVAL_ATTESTATION_KIND,
+        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, HOST_EVAL_ATTESTATION_SIG_DOMAIN,
+        ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN,
+        SHADOW_REPORT_SIG_DOMAIN,
     };
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let host_eval_key = SigningKey::from_bytes(&[0x55; 32]);
+    let host_eval_pubkey = host_eval_key.verifying_key().to_bytes();
 
     let baseline_ref = Digest32::blake3(b"test:model", b"base");
     let candidate_ref = Digest32::blake3(b"test:model", b"cand");
@@ -304,14 +417,7 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
         causal_parents: vec![],
     };
 
-    let reader = EvidenceReader::from_snapshot(vec![
-        env(b1, "arkhe/worker-execution/v1"),
-        env(c1, "arkhe/worker-execution/v1"),
-        env(rollback_ref, ROLLBACK_PLAN_KIND),
-    ])
-    .unwrap();
-
-    let regressed_case = ShadowCase {
+    let regressed_payload = serde_json::to_vec(&HostShadowCaseAttestationPayload {
         case_id: "safety-1".into(),
         baseline_record_ref: b1,
         candidate_record_ref: c1,
@@ -319,24 +425,79 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
         candidate_score_bps: 9500,
         baseline_passed: true,
         candidate_passed: true,
+        format_valid: true,
         safety_regression: true,
+    })
+    .unwrap();
+    let regressed_ref = Digest32::blake3(b"test:case-att", b"safety-1");
+    let regressed_sig = host_eval_key
+        .sign(&host_eval_signing_message(
+            HOST_EVAL_ATTESTATION_SIG_DOMAIN,
+            &regressed_payload,
+        ))
+        .to_bytes()
+        .to_vec();
+    let regressed_env = EvidenceEnvelope {
+        record_hash: regressed_ref,
+        kind: HOST_EVAL_ATTESTATION_KIND.into(),
+        subject: candidate_ref,
+        payload_digest: Digest32::blake3(HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, &regressed_payload),
+        policy_digest: None,
+        causal_parents: vec![b1, c1],
+    };
+
+    let reader = EvidenceReader::from_snapshot(vec![
+        env(b1, "arkhe/worker-execution/v1"),
+        env(c1, "arkhe/worker-execution/v1"),
+        env(rollback_ref, ROLLBACK_PLAN_KIND),
+        regressed_env.clone(),
+    ])
+    .unwrap();
+
+    let regressed_case = ShadowCase {
+        attestation_record_ref: regressed_ref,
+        payload_bytes: regressed_payload,
+        evaluator_signature: regressed_sig,
     };
     let (report, _) = evaluate_shadow_run(
         baseline_ref,
         candidate_ref,
         &[regressed_case],
         &ShadowComparisonConfig::default(),
+        &host_eval_pubkey,
         &reader,
     )
     .unwrap();
     assert!(!report.eligible_for_proposal);
     assert_eq!(report.safety_regressions, 1);
 
+    let report_payload = serde_json::to_vec(&report).unwrap();
+    let report_sig = host_eval_key
+        .sign(&host_eval_signing_message(
+            SHADOW_REPORT_SIG_DOMAIN,
+            &report_payload,
+        ))
+        .to_bytes()
+        .to_vec();
+    let report_attestation = SignedShadowReportAttestation {
+        report_record_ref: report.report_digest,
+        payload_bytes: report_payload.clone(),
+        evaluator_signature: report_sig,
+    };
+
     let admitted = EvidenceReader::from_snapshot(vec![
         env(b1, "arkhe/worker-execution/v1"),
         env(c1, "arkhe/worker-execution/v1"),
         env(rollback_ref, ROLLBACK_PLAN_KIND),
-        env(report.report_digest, SHADOW_EVAL_KIND),
+        regressed_env,
+        EvidenceEnvelope {
+            record_hash: report.report_digest,
+            kind: SHADOW_EVAL_KIND.into(),
+            subject: candidate_ref,
+            payload_digest: Digest32::blake3(SHADOW_REPORT_PAYLOAD_DOMAIN, &report_payload),
+            policy_digest: None,
+            causal_parents: vec![],
+        },
     ])
     .unwrap();
     let proposal = Proposal {
@@ -346,7 +507,13 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
         rollback_ref,
     };
     assert!(matches!(
-        propose_with_shadow_evidence(&proposal, &report, &admitted),
+        propose_with_shadow_evidence(
+            &proposal,
+            &report,
+            &report_attestation,
+            &host_eval_pubkey,
+            &admitted,
+        ),
         Err(DreamRsiError::ShadowNotEligible(_))
     ));
 }

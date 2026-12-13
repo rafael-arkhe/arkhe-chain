@@ -27,6 +27,7 @@ pub mod cognition_bridge;
 pub mod cognitive_advisory;
 pub mod control_plane;
 pub mod exec_dispatch;
+pub mod federation;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]
@@ -83,6 +84,29 @@ impl<R: PolicyResolver> Runtime<R> {
         }
     }
 
+    /// Evaluates the Lean 4 formal verdict contract (`AgiVerdictCode::Ok` required)
+    /// over full authorization metrics (state, transition, contracting step, perturbation, RSI).
+    pub fn verify_formal_authorization(
+        &self,
+        verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
+        metrics: &arkhe_kernel::agi_gate::AgiAuthorizationMetrics,
+    ) -> Result<lean_bridge::AgiVerdictCode, AuthorizationDecision> {
+        let Some(verifier) = verifier else {
+            return Err(AuthorizationDecision::Reject {
+                reason: "formal verifier unavailable (fail-closed)".into(),
+            });
+        };
+        match verifier.verify_authorization(metrics) {
+            Ok(verdict) if verdict.is_ok() => Ok(verdict),
+            Ok(verdict) => Err(AuthorizationDecision::Reject {
+                reason: format!("lean 4 formal verdict rejected: {verdict}"),
+            }),
+            Err(err) => Err(AuthorizationDecision::Reject {
+                reason: format!("formal verifier unavailable: {err}"),
+            }),
+        }
+    }
+
     /// Evaluates the fail-closed `Gate::decide` capability check attached to `ContainmentGate`.
     pub fn check_capability_gate(&self, intent: &WorkIntent, now: i64) -> GateDecision {
         let now_u64 = u64::try_from(now).unwrap_or(u64::MAX);
@@ -99,12 +123,12 @@ impl<R: PolicyResolver> Runtime<R> {
         record: &WorkerExecutionRecord,
         policy: &PolicyBinding,
         formal_verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
-        formal_state: &lean_bridge::AgiStateMetrics,
+        metrics: &arkhe_kernel::agi_gate::AgiAuthorizationMetrics,
         review_decision: Option<&ReviewDecision>,
         human_review: Option<&HumanReviewEvidence>,
         now: i64,
     ) -> AuthorizationDecision {
-        if let Err(rejection) = self.verify_formal_state(formal_verifier, formal_state) {
+        if let Err(rejection) = self.verify_formal_authorization(formal_verifier, metrics) {
             return rejection;
         }
         self.authorize_protected_work(
@@ -115,14 +139,15 @@ impl<R: PolicyResolver> Runtime<R> {
             review_decision,
             human_review,
             now,
+            metrics,
         )
         .await
     }
 
     /// Authorize a protected intent using admitted evidence (and optional review routing).
     /// Enforces `Gate::decide` fail-closed when capability gate enforcement is active, and
-    /// always routes through `ContainmentGate::authorize_admitted` or
-    /// `ContainmentGate::authorize_routed_admitted` instead of synchronous `authorize`.
+    /// always routes through `ContainmentGate::authorize_admitted_with_metrics` or
+    /// `ContainmentGate::authorize_routed_admitted` with verified `AgiAuthorizationMetrics`.
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_protected_work<E: EvidenceReader>(
         &self,
@@ -133,6 +158,7 @@ impl<R: PolicyResolver> Runtime<R> {
         review_decision: Option<&ReviewDecision>,
         human_review: Option<&HumanReviewEvidence>,
         now: i64,
+        metrics: &arkhe_kernel::agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
         if self.gate.capability_gate_enforced() {
             let now_u64 = match u64::try_from(now) {
@@ -161,12 +187,13 @@ impl<R: PolicyResolver> Runtime<R> {
                         decision,
                         human_review,
                         now,
+                        metrics,
                     )
                     .await
             }
             None => {
                 self.gate
-                    .authorize_admitted(intent, record, policy, evidence)
+                    .authorize_admitted_with_metrics(intent, record, policy, evidence, metrics)
                     .await
             }
         }
@@ -232,6 +259,7 @@ impl<R: PolicyResolver> Runtime<R> {
         review_decision: Option<&ReviewDecision>,
         human_review: Option<&HumanReviewEvidence>,
         now: i64,
+        metrics: &arkhe_kernel::agi_gate::AgiAuthorizationMetrics,
     ) -> Result<Digest32, WorkCommitError> {
         if classify(&intent.intent_type) != Classification::Protected {
             return Err(WorkCommitError::Rejected(
@@ -247,6 +275,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 review_decision,
                 human_review,
                 now,
+                metrics,
             )
             .await
         {
@@ -296,7 +325,8 @@ impl<R: PolicyResolver> Runtime<R> {
         intent: &WorkIntent,
         admitted_analysis: &WorkerExecutionRecord,
         telemetry: TelemetryInput,
-        formal_state_override: Option<lean_bridge::AgiStateMetrics>,
+        telemetry_attestation: &lean_bridge::SignedHostTelemetryBundle,
+        telemetry_verifying_key: &ed25519_dalek::VerifyingKey,
         policy: &PolicyBinding,
         review_decision: Option<&ReviewDecision>,
         human_review: Option<&HumanReviewEvidence>,
@@ -325,19 +355,18 @@ impl<R: PolicyResolver> Runtime<R> {
             .await
             .map_err(GovernedPipelineError::Storage)?;
 
-        // Layer 2: Lean 4 formal verification (fail-closed; AgiVerdictCode::Ok required).
-        let state = match formal_state_override {
-            Some(s) => s,
-            None => lean_bridge::AgiStateMetrics::from_cognitive_proposal(&evaluation.proposal)
-                .map_err(|e| GovernedPipelineError::FormalVerifierUnavailable(e.to_string()))?,
-        };
+        // Layer 2: Signature-verified host telemetry + Lean 4 FFI formal verification.
+        let verified_metrics = telemetry_attestation
+            .verify_and_extract(telemetry_verifying_key, intent.digest())
+            .map_err(|e| GovernedPipelineError::FormalVerifierUnavailable(e.to_string()))?;
+        let state: lean_bridge::AgiStateMetrics = verified_metrics.transition.next.into();
         let Some(verifier) = formal_verifier else {
             return Err(GovernedPipelineError::FormalVerifierUnavailable(
                 "Lean 4 formal verifier not configured".into(),
             ));
         };
         let verdict = verifier
-            .verify_state(&state)
+            .verify_authorization(&verified_metrics)
             .map_err(|e| GovernedPipelineError::FormalVerifierUnavailable(e.to_string()))?;
 
         let formal_record = lean_bridge::FormalVerdictRecord {
@@ -375,7 +404,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 admitted_analysis,
                 policy,
                 Some(verifier),
-                &state,
+                &verified_metrics,
                 review_decision,
                 human_review,
                 now,
