@@ -29,19 +29,164 @@ use arkhe_platform::{
     StripeBillingConfig, StripeWebhookEvent, TenantRateLimiter,
 };
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::IntoResponse;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tracing::Instrument;
 use url::Url;
+
+const HTTP_DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
+fn normalize_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        _ => "_OTHER",
+    }
+}
+
+fn escape_prom_label(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+#[derive(Debug, Default)]
+struct LatencyHistogram {
+    buckets: [u64; 12],
+    count: u64,
+    sum_secs: f64,
+}
+
+impl LatencyHistogram {
+    fn observe(&mut self, secs: f64) {
+        self.count += 1;
+        self.sum_secs += secs;
+        for (idx, bound) in HTTP_DURATION_BUCKETS.iter().enumerate() {
+            if secs <= *bound {
+                self.buckets[idx] += 1;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct HttpMetricsInner {
+    requests: BTreeMap<(&'static str, String, u16), u64>,
+    durations: BTreeMap<(&'static str, String), LatencyHistogram>,
+}
+
+/// Bounded-cardinality HTTP request counter and latency histogram registry.
+#[derive(Debug, Default)]
+pub struct HttpMetrics {
+    inner: Mutex<HttpMetricsInner>,
+}
+
+impl HttpMetrics {
+    pub fn record(&self, method: &str, endpoint: &str, status: u16, duration_secs: f64) {
+        let method = normalize_http_method(method);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard
+            .requests
+            .entry((method, endpoint.to_string(), status))
+            .or_insert(0) += 1;
+        guard
+            .durations
+            .entry((method, endpoint.to_string()))
+            .or_default()
+            .observe(duration_secs);
+    }
+
+    pub fn render_prometheus(&self) -> String {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = String::new();
+        out.push_str(
+            "# HELP http_requests_total Total HTTP requests handled by method, matched endpoint, and status.\n\
+             # TYPE http_requests_total counter\n",
+        );
+        for ((method, endpoint, status), count) in &guard.requests {
+            let ep = escape_prom_label(endpoint);
+            let _ = writeln!(
+                out,
+                "http_requests_total{{method=\"{method}\",endpoint=\"{ep}\",status=\"{status}\"}} {count}"
+            );
+        }
+        out.push_str(
+            "# HELP http_request_duration_seconds HTTP request latency in seconds by method and matched endpoint.\n\
+             # TYPE http_request_duration_seconds histogram\n",
+        );
+        for ((method, endpoint), hist) in &guard.durations {
+            let ep = escape_prom_label(endpoint);
+            for (idx, bound) in HTTP_DURATION_BUCKETS.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "http_request_duration_seconds_bucket{{method=\"{method}\",endpoint=\"{ep}\",le=\"{bound}\"}} {}",
+                    hist.buckets[idx]
+                );
+            }
+            let _ = writeln!(
+                out,
+                "http_request_duration_seconds_bucket{{method=\"{method}\",endpoint=\"{ep}\",le=\"+Inf\"}} {}",
+                hist.count
+            );
+            let _ = writeln!(
+                out,
+                "http_request_duration_seconds_sum{{method=\"{method}\",endpoint=\"{ep}\"}} {:.6}",
+                hist.sum_secs
+            );
+            let _ = writeln!(
+                out,
+                "http_request_duration_seconds_count{{method=\"{method}\",endpoint=\"{ep}\"}} {}",
+                hist.count
+            );
+        }
+        out
+    }
+}
+
+async fn http_metrics_middleware(
+    State(metrics): State<Arc<BillingMetrics>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let endpoint = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or("unmatched")
+        .to_string();
+    let method = request.method().as_str().to_string();
+    let start = Instant::now();
+    let response = next.run(request).await;
+    metrics.http.record(
+        &method,
+        &endpoint,
+        response.status().as_u16(),
+        start.elapsed().as_secs_f64(),
+    );
+    response
+}
 
 /// Lock-free Prometheus metrics for `arkhe-billing-api`.
 #[derive(Debug, Default)]
@@ -56,6 +201,7 @@ pub struct BillingMetrics {
     pub meter_sync_flushed: AtomicU64,
     pub meter_sync_retries: AtomicU64,
     pub meter_sync_failed: AtomicU64,
+    pub http: HttpMetrics,
 }
 
 impl BillingMetrics {
@@ -93,7 +239,7 @@ impl BillingMetrics {
             self.meter_sync_flushed.load(Ordering::Relaxed),
             self.meter_sync_retries.load(Ordering::Relaxed),
             self.meter_sync_failed.load(Ordering::Relaxed),
-        )
+        ) + &self.http.render_prometheus()
     }
 }
 
@@ -114,8 +260,70 @@ pub struct BillingAppState {
     pub metrics: Arc<BillingMetrics>,
 }
 
+/// Extrai `(trace_id, parent_span_id)` de um cabeçalho W3C `traceparent` válido.
+pub fn parse_traceparent(headers: &HeaderMap) -> Option<(String, String)> {
+    let raw = headers.get("traceparent")?.to_str().ok()?.trim();
+    let mut parts = raw.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_span_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_hex(version, 2)
+        || version.eq_ignore_ascii_case("ff")
+        || !is_hex(trace_id, 32)
+        || !is_hex(parent_span_id, 16)
+        || !is_hex(flags, 2)
+        || trace_id.bytes().all(|b| b == b'0')
+        || parent_span_id.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    Some((
+        trace_id.to_ascii_lowercase(),
+        parent_span_id.to_ascii_lowercase(),
+    ))
+}
+
+async fn http_trace_middleware(request: Request, next: Next) -> Response {
+    let method = request.method().as_str().to_owned();
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| request.uri().path().to_owned());
+    let parsed = parse_traceparent(request.headers());
+    let trace_id = parsed.as_ref().map(|(t, _)| t.as_str());
+    let parent_span_id = parsed.as_ref().map(|(_, p)| p.as_str());
+
+    let span = tracing::info_span!(
+        "http_request",
+        http.method = %method,
+        http.route = %route,
+        trace_id = trace_id,
+        parent_span_id = parent_span_id,
+    );
+    let response = next.run(request).instrument(span.clone()).await;
+    let status = response.status().as_u16();
+    span.in_scope(|| {
+        tracing::info!(
+            http.method = %method,
+            http.route = %route,
+            http.status_code = status,
+            trace_id = trace_id,
+            parent_span_id = parent_span_id,
+            "http request completed"
+        );
+    });
+    response
+}
+
 /// Build the Axum router for `arkhe-billing-api`.
 pub fn router(state: BillingAppState) -> Router {
+    let metrics = Arc::clone(&state.metrics);
     Router::new()
         .route("/health", get(health))
         .route("/readyz", get(readyz))
@@ -131,6 +339,11 @@ pub fn router(state: BillingAppState) -> Router {
             post(create_portal_session_http),
         )
         .route("/v1/billing/webhooks/stripe", post(stripe_webhook_http))
+        .layer(middleware::from_fn(http_trace_middleware))
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            http_metrics_middleware,
+        ))
         .with_state(state)
 }
 

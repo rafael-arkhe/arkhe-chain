@@ -33,6 +33,10 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Serve { bind } => {
             tracing_subscriber::fmt()
+                .json()
+                .flatten_event(true)
+                .with_current_span(true)
+                .with_span_list(false)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| "info,arkhe_billing_api=info".into()),

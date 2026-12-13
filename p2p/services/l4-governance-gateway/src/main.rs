@@ -8,6 +8,17 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,l4_governance_gateway=info".into()),
+        )
+        .init();
+
     let gateway_id =
         env::var("ARKHE_GATEWAY_ID").unwrap_or_else(|_| "l4-governance-gateway-1".to_string());
     let listen_addr =
@@ -24,11 +35,15 @@ async fn main() {
         .collect();
 
     if bearer_token.is_empty() {
-        eprintln!("AVISO: ARKHE_GATEWAY_BEARER_TOKEN vazio; requisições de ingestão falharão fechadas (401).");
+        tracing::warn!(
+            service = "l4-governance-gateway",
+            "ARKHE_GATEWAY_BEARER_TOKEN vazio; requisições de ingestão falharão fechadas (401)."
+        );
     }
     if trusted_pubkeys.is_empty() {
-        eprintln!(
-            "AVISO: ARKHE_TRUSTED_NOSTR_PUBKEYS vazio; eventos Nostr falharão fechados (403)."
+        tracing::warn!(
+            service = "l4-governance-gateway",
+            "ARKHE_TRUSTED_NOSTR_PUBKEYS vazio; eventos Nostr falharão fechados (403)."
         );
     }
 
@@ -57,7 +72,12 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("falha ao abrir socket TCP do gateway L4");
-    println!("L4 Governance Gateway '{gateway_id}' escutando em http://{addr}");
+    tracing::info!(
+        service = "l4-governance-gateway",
+        gateway_id = %gateway_id,
+        listen = %addr,
+        "L4 Governance Gateway escutando"
+    );
     axum::serve(listener, router)
         .await
         .expect("erro fatal no servidor HTTP do gateway L4");

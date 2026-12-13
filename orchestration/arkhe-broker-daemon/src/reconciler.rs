@@ -241,9 +241,12 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
+                if *shutdown.borrow() {
+                    break;
+                }
                 tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
                             break;
                         }
                     }

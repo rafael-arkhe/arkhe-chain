@@ -158,12 +158,12 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(verdict.exit_code());
         }
         Command::Serve { bind } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| "info,arkhe_provenance_mcp=info".into()),
-                )
-                .init();
+            let telemetry = arkhe_provenance_mcp::telemetry::init()
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("arkhe-provenance-mcp telemetry init warning: {e}");
+                    None
+                });
             let pool = connect_if_configured().await?;
             let platform = match std::env::var("ARKHE_SEATS") {
                 Ok(path) if !path.is_empty() => {
@@ -347,12 +347,6 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 "absent"
             };
-            let telemetry = arkhe_provenance_mcp::telemetry::init()
-                .await
-                .unwrap_or_else(|e| {
-                    eprintln!("arkhe-provenance-mcp telemetry init warning: {e}");
-                    None
-                });
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
             let app = arkhe_provenance_mcp::telemetry::instrument_http(router_with(AppState {
