@@ -140,22 +140,23 @@ fn touch_heartbeat(path: Option<&std::path::Path>) {
 
 #[tokio::main]
 async fn main() {
-    let telemetry = arkhe_broker_daemon::telemetry::init()
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("arkhe-broker-daemon telemetry init warning: {e}");
-            None
-        });
-    let res = run().await;
-    if let Some(guard) = telemetry {
-        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
-    }
-    if let Err(err) = res {
+    let telemetry =
+        match arkhe_telemetry::init("arkhe-broker-daemon", "info,arkhe_broker_daemon=info").await {
+            Ok(provider) => provider,
+            Err(err) => {
+                std::process::exit(if err.is_empty() { 1 } else { 1 });
+            }
+        };
+    let result = run().await;
+    if let Err(err) = &result {
         tracing::error!(
             service = "arkhe-broker-daemon",
             error = %err,
             "arkhe-broker-daemon exited with error"
         );
+    }
+    arkhe_telemetry::shutdown(telemetry).await;
+    if result.is_err() {
         std::process::exit(1);
     }
 }
@@ -338,7 +339,7 @@ async fn run() -> Result<(), String> {
 
     loop {
         tokio::select! {
-            _ = &mut shutdown => {
+            _ = arkhe_telemetry::shutdown_signal() => {
                 let _ = shutdown_tx.send(true);
                 supervisor.trigger_shutdown();
                 break;

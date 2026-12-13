@@ -4,20 +4,12 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .json()
-        .flatten_event(true)
-        .with_current_span(true)
-        .with_span_list(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,hyperspace_node_service=info".into()),
-        )
-        .init();
-
+    let telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
+        .await
+        .expect("falha ao inicializar telemetria do Hyperspace Node");
     tracing::info!(
         service = "hyperspace-node",
-        "Starting Arkhe Hyperspace Node Service"
+        "Iniciando serviço Arkhe Hyperspace Node"
     );
     let node_id =
         std::env::var("HYPERSPACE_NODE_ID").unwrap_or_else(|_| "node_hyperspace_1".into());
@@ -65,8 +57,9 @@ async fn main() {
     health_state.set_ready(true);
     tracing::info!(
         service = "hyperspace-node",
-        bind_addr = %bind_addr,
-        "Hyperspace Mysticeti DAG consensus engine initialized"
+        node_id = %node_id,
+        %bind_addr,
+        "Motor de consenso Mysticeti DAG inicializado"
     );
     if let Err(err) = engine.start(bind_addr).await {
         health_state.set_ready(false);

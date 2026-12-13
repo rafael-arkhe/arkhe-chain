@@ -40,6 +40,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
+  "orchestration/arkhe-telemetry",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
@@ -165,6 +166,9 @@ tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+metrics = "0.24"
+axum-prometheus = "0.10.1"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"

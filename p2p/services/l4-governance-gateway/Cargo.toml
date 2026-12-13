@@ -10,6 +10,7 @@ arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p
 arkhe-crypto.workspace = true
 arkhe-observability.workspace = true
 arkhe-openclaw.workspace = true
+arkhe-telemetry = { workspace = true, features = ["http"] }
 axum.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
