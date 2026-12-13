@@ -205,6 +205,9 @@ importers:
       '@arkhe/i18n-pt-br':
         specifier: workspace:*
         version: link:../../packages/i18n-pt-br
+      '@arkhe/preflight-a11y':
+        specifier: workspace:*
+        version: link:../../packages/preflight-a11y/dist
       '@arkhe/ui-tokens':
         specifier: workspace:*
         version: link:../../packages/ui-tokens

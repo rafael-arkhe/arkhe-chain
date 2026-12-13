@@ -21,7 +21,10 @@ import {
   PanelsTopLeft,
   ReceiptText,
 } from 'lucide-react';
-import { AppLauncher, resolveSurfaceUrls } from '@arkhe/design-system';
+import {
+  AppLauncher,
+  resolveSurfaceUrls,
+} from '@arkhe/design-system';
 import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
@@ -90,6 +93,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
   });
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
     const mediaQuery = window.matchMedia('(max-width: 1000px)');
     const syncViewport = () => {
       setIsMobileViewport(mediaQuery.matches);
