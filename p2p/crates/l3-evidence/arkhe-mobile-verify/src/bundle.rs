@@ -1056,4 +1056,38 @@ mod tests {
         assert!(!v2_report.overall_valid);
         assert!(!v2_report.zkml_proof_valid);
     }
+
+    #[test]
+    fn test_halo2_kzg_proof_fails_closed_in_offline_bundle_verifier() {
+        let inference_root = arkhe_core::hash_blake3(b"regression_root");
+        let (mut bundle, trust_root, _) = build_signed_bundle(vec![inference_root], true);
+        bundle.zkml_proof = Some(ZkmlProof {
+            proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+            model_commitment: arkhe_core::hash_blake3(b"llama3-weights"),
+            proof_bytes: b"ARKHE-HALO2-KZG-v2forged-proof".to_vec(),
+        });
+
+        let report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
+        assert!(!report.zkml_proof_valid);
+        assert!(!report.overall_valid);
+    }
+
+    #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
+    #[test]
+    fn test_halo2_kzg_proof_fails_closed_with_risc0_verifier() {
+        let inference_root = arkhe_core::hash_blake3(b"regression_root");
+        let (mut bundle, trust_root, _) = build_signed_bundle(vec![inference_root], true);
+        bundle.zkml_proof = Some(ZkmlProof {
+            proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+            model_commitment: arkhe_core::hash_blake3(b"llama3-weights"),
+            proof_bytes: b"ARKHE-HALO2-KZG-v2forged-proof".to_vec(),
+        });
+
+        let risc0_verifier =
+            ZkmlVerifier::risc0_stark(vec![arkhe_core::hash_blake3(b"risc0-guest-image")]);
+        let report =
+            OfflineBundleVerifier::verify_bundle_with_zkml(&bundle, &trust_root, &risc0_verifier);
+        assert!(!report.zkml_proof_valid);
+        assert!(!report.overall_valid);
+    }
 }

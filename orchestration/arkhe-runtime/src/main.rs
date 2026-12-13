@@ -6,8 +6,8 @@ use arkhe_kernel::{
 use arkhe_runtime::{
     ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
     control_plane::{
-        self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
-        load_trust_store_from_json,
+        self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
+        PgBrokerDispatchEnqueue,
     },
     exec_dispatch::ExecAdapterCapabilityExecutor,
     lean_bridge::ConstitutionalLeanVerifier,
@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             service = "arkhe-runtime",
             "arkhe-sql migrations applied and checksums verified"
         );
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("audit-expectation") {
@@ -251,7 +251,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc<arkhe_runtime::governed_gateway::GovernedGatewayState>,
     > = None;
     #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
-    let mut mirror_worker: Option<tokio::task::JoinHandle<()>> = None;
+    let mut mirror_worker: Option<(
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    )> = None;
     #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
     let app = match arkhe_runtime::governed_gateway::build_router_from_env(
         &api_token_for_mount,
@@ -265,9 +268,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kill_switch_engaged = gov_state.is_kill_switch_engaged().unwrap_or(true),
                 "Mounted /v1/governed/* single-node SQLite gateway (OS process isolation remains a deployment obligation)"
             );
-            mirror_worker = Some(arkhe_runtime::governed_gateway::spawn_mirror_replay_worker(
+            let (mirror_shutdown_tx, mirror_shutdown_rx) = tokio::sync::watch::channel(false);
+            let worker_handle = arkhe_runtime::governed_gateway::spawn_mirror_replay_worker(
                 Arc::clone(&gov_state),
-            ));
+                mirror_shutdown_rx,
+            );
+            mirror_worker = Some((mirror_shutdown_tx, worker_handle));
             mounted_gov_state = Some(gov_state);
             app.merge(gov_router)
         }
@@ -278,7 +284,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
-    let app = arkhe_telemetry::http::instrument(app);
+    let app = arkhe_telemetry::http::trace_layer(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
@@ -288,9 +294,243 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         service = "arkhe-runtime",
         "Arkhe runtime listening"
     );
-    axum::serve(listener, app)
+    let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
-        .await?;
-    arkhe_telemetry::shutdown(telemetry).await;
+        .await;
+    shutdown_mounted_gateways(
+        #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+        mirror_worker,
+        #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+        mounted_gov_state,
+        #[cfg(feature = "sqlite-activation")]
+        mounted_swap_state,
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    telemetry.shutdown().await;
+    serve_res?;
     Ok(())
+}
+
+async fn shutdown_mounted_gateways(
+    #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))] mirror_worker: Option<
+        (
+            tokio::sync::watch::Sender<bool>,
+            tokio::task::JoinHandle<()>,
+        ),
+    >,
+    #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+    mounted_gov_state: Option<Arc<arkhe_runtime::governed_gateway::GovernedGatewayState>>,
+    #[cfg(feature = "sqlite-activation")] mounted_swap_state: Option<
+        Arc<arkhe_runtime::solana_swap_gateway::SolanaSwapGatewayState>,
+    >,
+    #[allow(unused_variables)] mirror_timeout: std::time::Duration,
+) {
+    #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+    {
+        if let Some((shutdown_tx, mut handle)) = mirror_worker {
+            let _ = shutdown_tx.send(true);
+            if tokio::time::timeout(mirror_timeout, &mut handle)
+                .await
+                .is_err()
+            {
+                tracing::warn!("mirror replay worker did not exit within timeout; aborting");
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        if let Some(gov_state) = mounted_gov_state {
+            gov_state.shutdown().await;
+        }
+    }
+    #[cfg(feature = "sqlite-activation")]
+    if let Some(swap_state) = mounted_swap_state {
+        swap_state.shutdown().await;
+    }
+}
+
+#[cfg(all(test, feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+mod shutdown_tests {
+    use super::shutdown_mounted_gateways;
+    use arkhe_core::{
+        evidence::{EvidenceCommitter, EvidenceEnvelope},
+        Digest32,
+    };
+    use arkhe_governance::policy_bundle::TrustStore;
+    use arkhe_kernel::{
+        activation_sqlite::SqliteActivationStore, solana_swap_sqlite::SqliteSolanaSwapStore,
+    };
+    use arkhe_runtime::{
+        governed_gateway::{spawn_mirror_replay_worker, GovernedGatewayState},
+        solana_swap_gateway::SolanaSwapGatewayState,
+    };
+    use arkhe_verify_core::solana_swap::SolanaSwapPolicy;
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct SlowMirrorCommitter {
+        started: Arc<Notify>,
+        completed: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl EvidenceCommitter for SlowMirrorCommitter {
+        async fn append_verified(&self, envelope: EvidenceEnvelope) -> Result<Digest32, String> {
+            self.started.notify_one();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            self.completed.store(true, Ordering::SeqCst);
+            Ok(envelope.record_hash)
+        }
+    }
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-main-shutdown-{prefix}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn wal_len_or_zero(db_path: &std::path::Path) -> u64 {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push("-wal");
+        let wal = PathBuf::from(os);
+        if wal.exists() {
+            std::fs::metadata(&wal).expect("stat wal").len()
+        } else {
+            0
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_mounted_gateways_waits_for_active_mirror_replay_before_closing_gateways() {
+        let dir = temp_dir("sequence");
+        let gov_db = dir.join("governed.sqlite");
+        let swap_db = dir.join("swap.sqlite");
+
+        // Enqueue one pending mirror envelope before opening GovernedGatewayState.
+        let mut gov_store = SqliteActivationStore::open(&gov_db, 5_000).expect("open gov db");
+        let env = EvidenceEnvelope {
+            record_hash: Digest32([0x42; 32]),
+            kind: "arkhe/governed-execution-receipt/v1".into(),
+            subject: Digest32([0x43; 32]),
+            payload_digest: Digest32([0x44; 32]),
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        gov_store
+            .enqueue_mirror_envelope(
+                &env.record_hash.0,
+                &env.kind,
+                &serde_json::to_string(&env).unwrap(),
+                r#"{"test":"mirror"}"#,
+                1_796_000_000,
+            )
+            .expect("enqueue mirror");
+
+        let started = Arc::new(Notify::new());
+        let completed = Arc::new(AtomicBool::new(false));
+        let committer = Arc::new(SlowMirrorCommitter {
+            started: Arc::clone(&started),
+            completed: Arc::clone(&completed),
+        });
+
+        let gov_state = Arc::new(
+            GovernedGatewayState::new(
+                gov_store,
+                "main-shutdown-token-0123456789abcdef",
+                "main-shutdown-actor",
+                TrustStore::new(),
+                TrustStore::new(),
+                "rcpt-k1",
+                SigningKey::from_bytes(&[11; 32]),
+                "ckpt-k1",
+                SigningKey::from_bytes(&[12; 32]),
+                Arc::new(|| 1_796_000_000),
+                Arc::new(|_, _| Ok(b"ok".to_vec())),
+            )
+            .with_evidence_mirror(committer),
+        );
+
+        let swap_store = SqliteSolanaSwapStore::open(&swap_db).expect("open swap db");
+        let swap_policy = SolanaSwapPolicy {
+            policy_id: "main-shutdown-swap-policy".into(),
+            network: "solana-mainnet-beta".into(),
+            genesis_hash: None,
+            taker: "11111111111111111111111111111111".into(),
+            taker_input_token_account: "11111111111111111111111111111111".into(),
+            authorized_recipient: "11111111111111111111111111111111".into(),
+            authorized_destination_token_account: "11111111111111111111111111111111".into(),
+            input_mint: "11111111111111111111111111111111".into(),
+            output_mint: "11111111111111111111111111111111".into(),
+            max_input_asset_debit: "100".into(),
+            max_sol_ancillary_debit: "100".into(),
+            max_total_sol_debit: None,
+            min_output_net_credit: "1".into(),
+            trusted_alt_attester_keys: BTreeMap::new(),
+            covered_swap_programs: BTreeMap::new(),
+            trusted_swap_guard_program: None,
+        };
+        let swap_state = Arc::new(SolanaSwapGatewayState::new(
+            swap_store,
+            "main-shutdown-token-0123456789abcdef",
+            swap_policy,
+            BTreeMap::new(),
+            "auth-k1",
+            SigningKey::from_bytes(&[21; 32]),
+            "rcpt-k1",
+            SigningKey::from_bytes(&[22; 32]),
+            "ckpt-k1",
+            SigningKey::from_bytes(&[23; 32]),
+            Arc::new(|| 1_796_000_000),
+        ));
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let worker_handle = spawn_mirror_replay_worker(Arc::clone(&gov_state), shutdown_rx);
+
+        // Wait until the mirror replay worker has started an active replay pass.
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("mirror replay worker must start active pass");
+
+        // Trigger coordinated shutdown while the replay pass is in flight.
+        shutdown_mounted_gateways(
+            Some((shutdown_tx, worker_handle)),
+            Some(Arc::clone(&gov_state)),
+            Some(Arc::clone(&swap_state)),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(
+            completed.load(Ordering::SeqCst),
+            "active mirror replay pass must finish before worker exits"
+        );
+        // If gov_state.shutdown() had raced ahead of mirror_worker, marking the mirror
+        // envelope as committed would have failed and pending_mirror_count would still be 1.
+        let reopened_gov = SqliteActivationStore::open(&gov_db, 5_000).expect("reopen gov db");
+        assert_eq!(
+            reopened_gov.pending_mirror_count().expect("mirror count"),
+            0,
+            "mirror commit must be persisted before governed writer shuts down"
+        );
+        drop(reopened_gov);
+
+        assert_eq!(
+            wal_len_or_zero(&gov_db),
+            0,
+            "governed WAL must be truncated"
+        );
+        assert_eq!(wal_len_or_zero(&swap_db), 0, "swap WAL must be truncated");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

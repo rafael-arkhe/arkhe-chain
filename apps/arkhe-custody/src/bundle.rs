@@ -9,7 +9,9 @@ use crate::CustodyError;
 use arkhe_chain::{
     verify_recorded_witness, verify_recorded_witness_with_root, AnchorProof, RekorInclusionWitness,
 };
-use arkhe_verify_core::rfc3161::{verify_rfc3161_cms_token_with_crls, VerifiedRfc3161Token};
+use arkhe_verify_core::rfc3161::{
+    verify_cms_ocsp_responses_offline, verify_rfc3161_cms_token_with_crls, VerifiedRfc3161Token,
+};
 use arkhe_verify_core::snapshot_checkpoint::{SignedSnapshotCheckpoint, SnapshotCheckpointTrust};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signature as Ed25519Signature, Verifier as _, VerifyingKey};
@@ -219,6 +221,15 @@ pub fn verify_custody_bundle_offline(
         .map_err(|_| CustodyError::Verification("KMS signature verification failed".into()))?;
 
     // 4. Verify RFC 3161 CMS TimeStampToken + embedded & collateral CRL revocation offline.
+    if !bundle
+        .revocation_collateral
+        .ocsp_responses_der_b64
+        .is_empty()
+    {
+        return Err(CustodyError::Verification(
+            "unsupported revocation collateral: offline OCSP response verification is not supported; supply CRL collateral only".into(),
+        ));
+    }
     let token_der = STANDARD
         .decode(&bundle.rfc3161_token_der_b64)
         .map_err(|e| CustodyError::Verification(format!("invalid RFC 3161 base64: {e}")))?;
@@ -230,6 +241,19 @@ pub fn verify_custody_bundle_offline(
         &extra_crls,
     )
     .map_err(|e| CustodyError::Verification(format!("RFC 3161 verification failed: {e}")))?;
+
+    let ocsp_responses = bundle.revocation_collateral.decode_ocsp_responses()?;
+    if !ocsp_responses.is_empty() {
+        verify_cms_ocsp_responses_offline(
+            &token_der,
+            &trust.tsa_trust_anchors_der,
+            &ocsp_responses,
+            rfc3161.gen_time,
+        )
+        .map_err(|e| {
+            CustodyError::Verification(format!("RFC 6960 OCSP verification failed: {e}"))
+        })?;
+    }
 
     // 5. Verify Sigstore Rekor inclusion witness (if present or required).
     let rekor_verified = match (&bundle.rekor_witness, trust.require_rekor) {

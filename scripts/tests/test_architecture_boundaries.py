@@ -8,8 +8,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
+    check_migration_manifest,
     check_migration_prefixes,
     check_preflight_verifier,
+    discover_migration_dirs,
     function_body,
 )
 from check_architecture_registry import validate_repository  # noqa: E402
@@ -117,7 +119,90 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             self.assertTrue(any("apps/preflight/metadata.json" in err for err in errors), errors)
 
     def test_migration_prefix_uniqueness_passes_on_repository(self):
-        self.assertEqual(check_migration_prefixes(ROOT / "storage/sql/migrations"), [])
+        migration_dirs = discover_migration_dirs(ROOT)
+        rel_dirs = [d.relative_to(ROOT).as_posix() for d in migration_dirs]
+        self.assertEqual(
+            rel_dirs,
+            [
+                "apps/arkhe-ask/migrations",
+                "apps/arkhe-custody/migrations",
+                "integration/arkhe-ritual/migrations",
+                "packaging/core/deploy/cloud/migrations",
+                "storage/sql/migrations",
+            ],
+        )
+        for d in migration_dirs:
+            self.assertEqual(check_migration_prefixes(d), [], f"prefix errors in {d}")
+        self.assertEqual(check_migration_prefixes(ROOT / "storage/sql/migrations", require_timestamp=True), [])
+        self.assertEqual(check_migration_prefixes(ROOT / "apps/arkhe-ask/migrations", require_timestamp=True), [])
+        self.assertEqual(check_migration_prefixes(ROOT / "apps/arkhe-custody/migrations", require_timestamp=True), [])
+        self.assertEqual(check_migration_prefixes(ROOT / "packaging/core/deploy/cloud/migrations", require_timestamp=True), [])
+
+    def test_multi_suite_migration_manifest_fails_closed_on_unregistered_dir_or_drift(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite_dir = root / "storage/sql/migrations"
+            suite_dir.mkdir(parents=True)
+            sql_file = suite_dir / "20261201000001_init.sql"
+            sql_bytes = b"SELECT 1;\n"
+            sql_file.write_bytes(sql_bytes)
+
+            (root / "config").mkdir()
+            manifest = {
+                "schema_version": 2,
+                "default_suite": "storage-sql",
+                "suites": {
+                    "storage-sql": {
+                        "directory": "storage/sql/migrations",
+                        "migrations": {
+                            "20261201000001_init.sql": hashlib.sha256(sql_bytes).hexdigest()
+                        },
+                    }
+                },
+            }
+            (root / "config/migrations.lock.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+
+            errors, total = check_migration_manifest(root)
+            self.assertEqual(errors, [])
+            self.assertEqual(total, 1)
+
+            # Adding an unregistered SQL migration directory must fail closed.
+            rogue_dir = root / "apps/new-service/migrations"
+            rogue_dir.mkdir(parents=True)
+            (rogue_dir / "20261201000001_rogue.sql").write_text("SELECT 2;\n", encoding="utf-8")
+            errors, _ = check_migration_manifest(root)
+            self.assertTrue(
+                any("unregistered SQL migration directory: apps/new-service/migrations" in e for e in errors),
+                errors,
+            )
+
+    def test_cloud_manifest_validator_checks_migration_prefixes(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests",
+            ROOT / "packaging/core/deploy/cloud/validate_cloud_manifests.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(
+            mod.check_migration_prefixes(ROOT / "packaging/core/deploy/cloud/migrations"),
+            [],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            migrations_dir = Path(tmp)
+            (migrations_dir / "001_first.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            (migrations_dir / "001_dup.sql").write_text("SELECT 2;\n", encoding="utf-8")
+            errors = mod.check_migration_prefixes(migrations_dir)
+            self.assertTrue(
+                any("001_first.sql" in e and "001_dup.sql" in e for e in errors),
+                errors,
+            )
 
     def test_migration_prefix_uniqueness_rejects_duplicates_and_missing_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,6 +254,7 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                 ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
                 ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
                 ("orchestration/arkhe-runtime", "arkhe-runtime"),
+                ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
             ]:
                 crate_dir = root / rel
                 crate_dir.mkdir(parents=True, exist_ok=True)

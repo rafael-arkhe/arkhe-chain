@@ -31,8 +31,8 @@ pub use zkml::{
     MAX_HALO2_PROOF_BYTES, MAX_HALO2_SRS_BYTES, MAX_HALO2_VK_BYTES,
 };
 pub use zkml::{
-    FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier, HALO2_PROOF_SYSTEM,
-    RISC0_PROOF_SYSTEM,
+    FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier, HALO2_IPA_PROOF_SYSTEM,
+    HALO2_PROOF_SYSTEM, LEGACY_HALO2_KZG_PROOF_SYSTEM, RISC0_PROOF_SYSTEM,
 };
 #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
 pub use zkml::{Risc0ProofEnvelope, Risc0ZkmlBackend, Risc0ZkmlJournal};

@@ -1,24 +1,6 @@
 use arkhe_core::Digest32;
+pub use arkhe_crypto::ProposalScope;
 use serde::{Deserialize, Serialize};
-
-/// Escopo de impacto de governança de uma proposta de autoaperfeiçoamento.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProposalScope {
-    /// Atualização rotineira não protegida de heurística ou parâmetro de runtime.
-    Standard,
-    /// Atualização de pesos protegidos do modelo exigindo canonificação por quórum humano (I-07).
-    #[default]
-    ProtectedWeights,
-    /// Emenda constitucional ou de regra de governança exigindo quórum humano (I-07).
-    ConstitutionalAmendment,
-}
-
-impl ProposalScope {
-    /// Retorna `true` quando este escopo não pode executar apenas com aprovação BFT.
-    pub const fn requires_human_quorum(self) -> bool {
-        matches!(self, Self::ProtectedWeights | Self::ConstitutionalAmendment)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfImprovementProposal {

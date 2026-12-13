@@ -1,17 +1,17 @@
-use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use hyperspace_node_service::consensus::MysticetiConsensusEngine;
-use hyperspace_node_service::health::{spawn_loopback_health_server, HyperspaceHealthState};
+use hyperspace_node_service::health::{spawn_loopback_health_server, HyperspaceHealthMonitor};
 use std::net::SocketAddr;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
 
 #[tokio::main]
 async fn main() {
     let telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
         .await
         .expect("falha ao inicializar telemetria do Hyperspace Node");
+    let _ = arkhe_observability::prometheus_handle();
+    metrics::describe_histogram!(
+        "hyperspace_message_duration_seconds",
+        "Latência de processamento de mensagens P2P do Hyperspace Node em segundos."
+    );
     tracing::info!(
         service = "hyperspace-node",
         "Iniciando serviço Arkhe Hyperspace Node"
@@ -27,15 +27,16 @@ async fn main() {
         .parse()
         .expect("HYPERSPACE_HEALTH_ADDR must be a valid SocketAddr");
 
-    let health_state = HyperspaceHealthState::new(false);
-    let _health_task = match spawn_loopback_health_server(health_addr, health_state.clone()).await {
+    let engine = MysticetiConsensusEngine::new(node_id.clone());
+    let health = HyperspaceHealthMonitor::new(&engine);
+    let _health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
         Ok((addr, handle)) => {
             tracing::info!(
                 service = "hyperspace-node",
                 health_addr = %addr,
                 "Hyperspace HTTP probes listening on /healthz and /readyz"
             );
-            Some(handle)
+            handle
         }
         Err(err) => {
             tracing::error!(
@@ -44,6 +45,7 @@ async fn main() {
                 error = %err,
                 "Hyperspace health probe error"
             );
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -55,20 +57,25 @@ async fn main() {
     if let Err(err) =
         arkhe_observability::spawn_metrics_http_server(metrics_addr, "hyperspace-node").await
     {
-        eprintln!("Hyperspace metrics listener error: {err}");
+        tracing::error!(
+            service = "hyperspace-node",
+            error = %err,
+            "Erro ao iniciar endpoint /metrics do Hyperspace Node"
+        );
     }
 
-    let engine = MysticetiConsensusEngine::new(node_id);
-    health_state.set_ready(true);
     tracing::info!(
         service = "hyperspace-node",
         node_id = %node_id,
         %bind_addr,
         "Motor de consenso Mysticeti DAG inicializado"
     );
-    if let Err(err) = engine.start(bind_addr).await {
-        health_state.set_ready(false);
+    if let Err(err) = engine.start_with_health(bind_addr, &health).await {
+        health.mark_unhealthy();
         tracing::error!(service = "hyperspace-node", error = %err, "Hyperspace node error");
+        telemetry.shutdown().await;
         std::process::exit(1);
     }
+
+    telemetry.shutdown().await;
 }

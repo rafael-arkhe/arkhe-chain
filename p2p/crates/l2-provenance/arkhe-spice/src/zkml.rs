@@ -2,8 +2,14 @@ use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Identificador canônico do sistema de prova Halo2-KZG.
+/// Identificador canônico do sistema de prova transparente Halo2-IPA (curvas Pasta, sem trusted setup).
+pub const HALO2_IPA_PROOF_SYSTEM: &str = "Halo2-IPA";
+
+/// Identificador canônico do sistema de prova Halo2-KZG (BN256 SHPLONK).
 pub const HALO2_PROOF_SYSTEM: &str = "Halo2-KZG";
+
+/// Alias legado do identificador Halo2-KZG.
+pub const LEGACY_HALO2_KZG_PROOF_SYSTEM: &str = "Halo2-KZG";
 
 /// Identificador canônico do sistema de prova RISC0-STARK.
 pub const RISC0_PROOF_SYSTEM: &str = "RISC0-STARK";
@@ -12,7 +18,7 @@ pub const RISC0_PROOF_SYSTEM: &str = "RISC0-STARK";
 /// Utilizada seletivamente em rotas críticas de verificação.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZkmlProof {
-    pub proof_system: String, // ex.: "Halo2-KZG" ou "RISC0-STARK"
+    pub proof_system: String, // ex.: "Halo2-IPA" ou "RISC0-STARK"
     pub model_commitment: Digest32,
     pub proof_bytes: Vec<u8>,
 }
@@ -964,7 +970,7 @@ impl ZkmlVerifier {
     /// Cria um verificador estritamente fail-closed ([`FailClosedZkmlBackend`]).
     ///
     /// Nenhum backend criptográfico é habilitado sem uma lista de permissões explícita
-    /// de chaves de verificação ou `image_id`s.
+    /// de `image_id`s ou um [`ZkmlBackend`] auditado explicitamente configurado.
     pub fn new() -> Self {
         Self::fail_closed()
     }
@@ -1057,7 +1063,7 @@ mod tests {
         proof_bytes.extend_from_slice(b":halo2_snark");
 
         let proof = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
+            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
             model_commitment: model_commit,
             proof_bytes,
         };
@@ -1065,7 +1071,7 @@ mod tests {
         assert_eq!(
             verifier.verify(&proof, &in_d, &out_d),
             Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: HALO2_PROOF_SYSTEM.into(),
+                proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
             })
         );
     }
@@ -1074,7 +1080,7 @@ mod tests {
     fn rejects_empty_proof_bytes() {
         let verifier = ZkmlVerifier::default();
         let proof = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
+            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
             model_commitment: Digest32::ZERO,
             proof_bytes: Vec::new(),
         };
@@ -1100,14 +1106,14 @@ mod tests {
                     Ok(())
                 } else {
                     Err(ZkmlError::VerificationFailed {
-                        reason: "invalid pairing check".into(),
+                        reason: "invalid ipa check".into(),
                     })
                 }
             }
         }
 
         let proof = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
+            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
             model_commitment: Digest32::ZERO,
             proof_bytes: vec![1, 2, 3],
         };
@@ -1121,7 +1127,7 @@ mod tests {
         assert_eq!(
             rejecting.verify(&proof, &Digest32::ZERO, &Digest32::ZERO),
             Err(ZkmlError::VerificationFailed {
-                reason: "invalid pairing check".into(),
+                reason: "invalid ipa check".into(),
             })
         );
     }
@@ -1706,6 +1712,43 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn halo2_kzg_payloads_always_fail_closed() {
+        let model = arkhe_core::hash_blake3(b"llama3-weights");
+        let in_d = arkhe_core::hash_blake3(b"prompt");
+        let out_d = arkhe_core::hash_blake3(b"completion");
+
+        let mut legacy_payload = b"ARKHE-HALO2-v1".to_vec();
+        legacy_payload.extend_from_slice(&[0xAA; 64]);
+        let legacy_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: model,
+            proof_bytes: legacy_payload,
+        };
+
+        let mut v2_payload = b"ARKHE-HALO2-KZG-v2".to_vec();
+        v2_payload.extend_from_slice(&[0xBB; 64]);
+        let v2_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: model,
+            proof_bytes: v2_payload,
+        };
+
+        let verifier = ZkmlVerifier::new();
+        assert_eq!(
+            verifier.verify(&legacy_proof, &in_d, &out_d),
+            Err(ZkmlError::UnimplementedProofSystem {
+                proof_system: HALO2_PROOF_SYSTEM.into(),
+            })
+        );
+        assert_eq!(
+            verifier.verify(&v2_proof, &in_d, &out_d),
+            Err(ZkmlError::UnimplementedProofSystem {
+                proof_system: HALO2_PROOF_SYSTEM.into(),
+            })
+        );
+    }
+
     #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
     #[test]
     fn risc0_backend_rejects_forged_blake3_fake_receipt_groth16_and_untrusted_image_id() {
@@ -1844,6 +1887,41 @@ mod tests {
         };
         assert_eq!(
             composite.verify(&unknown, &in_d, &out_d),
+            Err(ZkmlError::UnimplementedProofSystem {
+                proof_system: "Unknown-ZKP".into(),
+            })
+        );
+    }
+
+    #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
+    #[test]
+    fn risc0_verifier_rejects_halo2_kzg_and_unknown_proof_systems_fail_closed() {
+        let image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
+        let model = arkhe_core::hash_blake3(b"llama3-weights");
+        let in_d = arkhe_core::hash_blake3(b"prompt");
+        let out_d = arkhe_core::hash_blake3(b"completion");
+
+        let risc0_verifier = ZkmlVerifier::risc0_stark(vec![image_id]);
+
+        let halo2_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: model,
+            proof_bytes: b"ARKHE-HALO2-KZG-v2forged".to_vec(),
+        };
+        assert_eq!(
+            risc0_verifier.verify(&halo2_proof, &in_d, &out_d),
+            Err(ZkmlError::UnimplementedProofSystem {
+                proof_system: HALO2_PROOF_SYSTEM.into(),
+            })
+        );
+
+        let unknown = ZkmlProof {
+            proof_system: "Unknown-ZKP".into(),
+            model_commitment: model,
+            proof_bytes: vec![1, 2, 3],
+        };
+        assert_eq!(
+            risc0_verifier.verify(&unknown, &in_d, &out_d),
             Err(ZkmlError::UnimplementedProofSystem {
                 proof_system: "Unknown-ZKP".into(),
             })
