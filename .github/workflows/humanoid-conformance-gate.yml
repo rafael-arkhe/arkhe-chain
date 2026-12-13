@@ -14,6 +14,7 @@ on:
       - "cognition/arkhe-runtime/arkhe_runtime/gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/perception.py"
       - "cognition/arkhe-metacognition/**"
+      - "cognition/arkhe-metacognition-py/**"
       - "cognition/arkhe-perception/**"
       - "kernel/arkhe-gate/**"
       - "kernel/arkhe-safety-core/**"
@@ -121,6 +122,12 @@ jobs:
                   f"ERRO: PC-5 deve declarar verification_mode='SYNTHETIC_STUB' no runner CPU (encontrado {pc5.get('verification_mode')!r})"
               )
           PY
+
+      - name: Build and install Rust canonical MetacognitiveGate PyO3 wheel
+        run: |
+          python3 -m pip install maturin numpy
+          maturin build --release --manifest-path cognition/arkhe-metacognition-py/Cargo.toml --out /tmp/arkhe-wheels
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_metacognition_py-*.whl -e cognition/arkhe-runtime
 
       - name: Test signed Ed25519 consolidator, HEAD freshness, tamper/replay/TTL checks, and Wave 1 blockers
         run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
