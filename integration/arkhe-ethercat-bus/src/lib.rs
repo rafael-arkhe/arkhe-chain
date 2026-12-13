@@ -23,8 +23,11 @@ pub use master::{
     EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, NOMINAL_CYCLE_PERIOD_US,
 };
 pub use ring::{
-    EtherCrabHardwareConfig, InMemoryRedundantRing, PortId, RedundantRingTransport,
-    RingCycleReport, RingFaultEvent, RingHealth, EXPECTED_RING_WKC, WKC_PER_SLAVE,
+    pack_rx_pdos, reconcile_dual_port_cycle, unpack_tx_pdos, EtherCrabError,
+    EtherCrabHardwareConfig, EtherCrabRedundantRing, InMemoryRedundantRing, PortExchangeMetrics,
+    PortId, RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth, TransportMode,
+    ETHERCRAB_MAX_PDI_BYTES, ETHERCRAB_PDU_DATA_BYTES, ETHERCRAB_PDU_FRAMES, EXPECTED_RING_WKC,
+    WKC_PER_SLAVE,
 };
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,

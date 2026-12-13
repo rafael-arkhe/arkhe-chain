@@ -7,6 +7,8 @@ from __future__ import annotations
 import inspect
 import unittest
 
+from unittest import mock
+
 from arkhe_runtime import embodiment, orchestrator
 from arkhe_runtime.embodiment import (
     DOF_COUNT,
@@ -34,8 +36,9 @@ class EtherCatEmbodimentTests(unittest.TestCase):
         self.assertEqual(snap["upper_dof_count"], UPPER_DOF_COUNT)
         self.assertEqual(snap["lower_dof_count"], LOWER_DOF_COUNT)
         self.assertEqual(len(snap["joints"]), DOF_COUNT)
-        self.assertTrue(snap["energized"])
-        self.assertTrue(snap["barrier_permitted"])
+        self.assertEqual(snap["transport_mode"], "simulation")
+        self.assertFalse(snap["energized"])
+        self.assertFalse(snap["barrier_permitted"])
         self.assertEqual(snap["ring"]["reconciled_wkc"], 99)
 
     def test_python_runtime_does_not_access_raw_network_sockets(self):
@@ -45,10 +48,27 @@ class EtherCatEmbodimentTests(unittest.TestCase):
             self.assertNotIn(forbidden, emb_src)
             self.assertNotIn(forbidden, orch_src)
 
+    def test_missing_bridge_library_fails_closed_unless_fallback_opted_in(self):
+        with mock.patch.object(embodiment, "_discover_bridge_library", return_value=None):
+            with self.assertRaises(RuntimeError):
+                EtherCatHumanoidBody()
+
+            fallback_body = EtherCatHumanoidBody(allow_python_fallback=True)
+            self.assertEqual(fallback_body.backend, "in-memory-fallback")
+            snap = fallback_body.apply(NOMINAL, "MAINTAIN_STEADY_STATE")["ethercat_33dof"]
+            self.assertEqual(snap["transport_mode"], "simulation")
+            self.assertFalse(snap["energized"])
+            self.assertFalse(snap["barrier_permitted"])
+
     def test_single_cable_break_and_barrier_preemption_via_bridge(self):
-        body = EtherCatHumanoidBody()
+        body = EtherCatHumanoidBody(transport="simulation")
         # Verifica se a biblioteca nativa Rust compilada foi carregada
         self.assertEqual(body.backend, "rust-ethercat-bridge")
+
+        initial = body.apply(NOMINAL, "MAINTAIN_STEADY_STATE")["ethercat_33dof"]
+        self.assertEqual(initial["transport_mode"], "simulation")
+        self.assertFalse(initial["energized"])
+        self.assertFalse(initial["barrier_permitted"])
 
         body.inject_cable_break(18)
         degraded = body.apply(NOMINAL, "SCALE_UP_RESOURCES")["ethercat_33dof"]
@@ -65,6 +85,7 @@ class EtherCatEmbodimentTests(unittest.TestCase):
         self.assertEqual(preempt["status"], "PreemptedUncertain")
         self.assertTrue(preempt["requires_reconciliation"])
         self.assertTrue(preempt["all_drives_safe"])
+        body.close()
 
 
 if __name__ == "__main__":

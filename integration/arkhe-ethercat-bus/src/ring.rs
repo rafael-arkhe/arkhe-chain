@@ -7,10 +7,33 @@ use crate::cia402::{Cia402State, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
 use crate::sdo::{
     coe_index, SdoAddress, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
-use ethercrab::{MainDeviceConfig, RetryBehaviour, Timeouts};
+use ethercrab::subdevice_group::{DcConfiguration, HasDc, NoDc, Op};
+use ethercrab::{
+    DefaultLock, MainDevice, MainDeviceConfig, PduStorage, RetryBehaviour, SubDeviceGroup, Timeouts,
+};
 use ethercrab_wire::{EtherCrabWireRead, EtherCrabWireWrite};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use thiserror::Error;
+
+/// Número de quadros no ring buffer de PDU EtherCrab (potência de 2).
+pub const ETHERCRAB_PDU_FRAMES: usize = 16;
+/// Capacidade máxima de escravos no grupo EtherCrab (potência de 2 >= `DOF_COUNT` = 33).
+pub const ETHERCRAB_MAX_SUBDEVICES: usize = 64;
+/// Tamanho máximo de payload PDU EtherCAT por quadro Ethernet.
+pub const ETHERCRAB_PDU_DATA_BYTES: usize = PduStorage::element_size(1500);
+/// Tamanho máximo do Process Data Image (PDI) para 33 drives CiA 402 (RxPDO + TxPDO + margem).
+pub const ETHERCRAB_MAX_PDI_BYTES: usize = 2048;
+
+/// Modo de transporte ativo do barramento EtherCAT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportMode {
+    /// Transporte de hardware real via `ethercrab` sobre interfaces Ethernet duplas.
+    Hardware,
+    /// Simulador determinístico em memória (`InMemoryRedundantRing`).
+    Simulation,
+}
 
 /// Contribuição esperada de Working Counter por escravo em um ciclo LRW (leitura + escrita).
 pub const WKC_PER_SLAVE: u16 = 3;
@@ -160,6 +183,704 @@ pub trait RedundantRingTransport {
 
     /// Retorna o estado atual de saúde do anel.
     fn ring_health(&self) -> RingHealth;
+
+    /// Indica se o transporte opera sobre hardware real (`Hardware`) ou simulação (`Simulation`).
+    fn transport_mode(&self) -> TransportMode;
+}
+
+/// Erros de inicialização e operação do transporte de hardware `EtherCrabRedundantRing`.
+#[derive(Debug, Error)]
+pub enum EtherCrabError {
+    #[error("falha ao criar runtime assíncrono EtherCrab: {0}")]
+    RuntimeInit(String),
+    #[error("falha ao abrir interface de rede '{interface}' via EtherCrab: {source}")]
+    InterfaceOpen {
+        interface: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("falha ao inicializar barramento EtherCrab na porta {port:?}: {reason}")]
+    BusInit { port: PortId, reason: String },
+    #[error("falha ao configurar Distributed Clocks na porta {port:?}: {reason}")]
+    DcConfig { port: PortId, reason: String },
+    #[error("falha ao transicionar escravos para estado OP na porta {port:?}: {reason}")]
+    OpTransition { port: PortId, reason: String },
+}
+
+/// Métricas retornadas por uma única porta Ethernet em um ciclo PDO EtherCrab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PortExchangeMetrics {
+    pub wkc: u16,
+    pub slaves_served: usize,
+    pub dc_offset_ns: Option<i64>,
+    pub link_ok: bool,
+}
+
+/// Empacota os 33 quadros `RxPdo` em buffer pré-alocado compatível com `ethercrab-wire` (zero alocação).
+pub fn pack_rx_pdos(
+    tx_commands: &[RxPdo; DOF_COUNT],
+    wire_buf: &mut [u8; RX_PDO_BYTES * DOF_COUNT],
+) {
+    for (i, cmd) in tx_commands.iter().enumerate() {
+        let start = i * RX_PDO_BYTES;
+        cmd.pack_to_slice_unchecked(&mut wire_buf[start..start + RX_PDO_BYTES]);
+    }
+}
+
+/// Desempacota os 33 quadros `TxPdo` a partir do buffer pré-alocado `ethercrab-wire`.
+pub fn unpack_tx_pdos(
+    wire_buf: &[u8; TX_PDO_BYTES * DOF_COUNT],
+    rx_feedback: &mut [TxPdo; DOF_COUNT],
+) {
+    for (i, slot) in rx_feedback.iter_mut().enumerate() {
+        let start = i * TX_PDO_BYTES;
+        if let Ok(tx) = TxPdo::unpack_from_slice(&wire_buf[start..start + TX_PDO_BYTES]) {
+            *slot = tx;
+        }
+    }
+}
+
+/// Reconcilia os resultados WKC e Distributed Clocks das portas primária e secundária
+/// em um único ciclo PDO sem alocação no heap.
+pub fn reconcile_dual_port_cycle(
+    cycle_seq: u64,
+    primary: PortExchangeMetrics,
+    secondary: PortExchangeMetrics,
+    served_mask: &[bool; DOF_COUNT],
+) -> RingCycleReport {
+    let served_count = served_mask.iter().filter(|&&s| s).count();
+    let reconciled_wkc = (served_count as u16)
+        .saturating_mul(WKC_PER_SLAVE)
+        .min(EXPECTED_RING_WKC);
+
+    let primary_full = primary.link_ok && primary.wkc >= EXPECTED_RING_WKC;
+    let secondary_full = secondary.link_ok && secondary.wkc >= EXPECTED_RING_WKC;
+    let ring_closed = primary_full && secondary_full;
+
+    let health = if ring_closed && reconciled_wkc == EXPECTED_RING_WKC {
+        RingHealth::Healthy
+    } else if reconciled_wkc == EXPECTED_RING_WKC {
+        let break_after = if primary.slaves_served == 0 {
+            None
+        } else {
+            Some(primary.slaves_served.saturating_sub(1).min(DOF_COUNT - 1))
+        };
+        RingHealth::DegradedSingleBreak {
+            break_after_slave: break_after,
+            primary_wkc: primary.wkc,
+            secondary_wkc: secondary.wkc,
+        }
+    } else {
+        RingHealth::DoubleBreakFault {
+            reconciled_wkc,
+            expected_wkc: EXPECTED_RING_WKC,
+        }
+    };
+
+    let bidirectional_active = !ring_closed && health.all_slaves_reachable();
+    let dc_offset_ns = match (primary.dc_offset_ns, secondary.dc_offset_ns) {
+        (Some(p), Some(s)) => {
+            if p.unsigned_abs() >= s.unsigned_abs() {
+                p
+            } else {
+                s
+            }
+        }
+        (Some(p), None) => p,
+        (None, Some(s)) => s,
+        (None, None) => 0,
+    };
+
+    RingCycleReport {
+        cycle_seq,
+        primary_wkc: primary.wkc,
+        secondary_wkc: secondary.wkc,
+        reconciled_wkc,
+        expected_wkc: EXPECTED_RING_WKC,
+        health,
+        bidirectional_active,
+        dc_offset_ns,
+    }
+}
+
+type EtherCrabPduStorage = PduStorage<ETHERCRAB_PDU_FRAMES, ETHERCRAB_PDU_DATA_BYTES>;
+
+enum OperationalGroup {
+    WithDc(
+        SubDeviceGroup<ETHERCRAB_MAX_SUBDEVICES, ETHERCRAB_MAX_PDI_BYTES, DefaultLock, Op, HasDc>,
+    ),
+    WithoutDc(
+        SubDeviceGroup<ETHERCRAB_MAX_SUBDEVICES, ETHERCRAB_MAX_PDI_BYTES, DefaultLock, Op, NoDc>,
+    ),
+}
+
+impl OperationalGroup {
+    fn len(&self) -> usize {
+        match self {
+            Self::WithDc(g) => g.len(),
+            Self::WithoutDc(g) => g.len(),
+        }
+    }
+
+    fn write_outputs_from_wire(
+        &self,
+        maindevice: &MainDevice<'static>,
+        wire_rx: &[u8; RX_PDO_BYTES * DOF_COUNT],
+        reverse_order: bool,
+    ) {
+        let count = self.len().min(DOF_COUNT);
+        for local_idx in 0..count {
+            let ring_idx = if reverse_order {
+                DOF_COUNT - 1 - local_idx
+            } else {
+                local_idx
+            };
+            let src = &wire_rx[ring_idx * RX_PDO_BYTES..(ring_idx + 1) * RX_PDO_BYTES];
+            match self {
+                Self::WithDc(g) => {
+                    if let Ok(sub) = g.subdevice(maindevice, local_idx) {
+                        let mut out = sub.outputs_raw_mut();
+                        let copy_len = out.len().min(RX_PDO_BYTES);
+                        out[..copy_len].copy_from_slice(&src[..copy_len]);
+                    }
+                }
+                Self::WithoutDc(g) => {
+                    if let Ok(sub) = g.subdevice(maindevice, local_idx) {
+                        let mut out = sub.outputs_raw_mut();
+                        let copy_len = out.len().min(RX_PDO_BYTES);
+                        out[..copy_len].copy_from_slice(&src[..copy_len]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_inputs_to_wire(
+        &self,
+        maindevice: &MainDevice<'static>,
+        wire_tx: &mut [u8; TX_PDO_BYTES * DOF_COUNT],
+        served: &mut [bool; DOF_COUNT],
+        reverse_order: bool,
+        reachable_slaves: usize,
+    ) {
+        let count = self.len().min(reachable_slaves).min(DOF_COUNT);
+        for local_idx in 0..count {
+            let ring_idx = if reverse_order {
+                DOF_COUNT - 1 - local_idx
+            } else {
+                local_idx
+            };
+            if served[ring_idx] {
+                continue;
+            }
+            let dst = &mut wire_tx[ring_idx * TX_PDO_BYTES..(ring_idx + 1) * TX_PDO_BYTES];
+            match self {
+                Self::WithDc(g) => {
+                    if let Ok(sub) = g.subdevice(maindevice, local_idx) {
+                        let inp = sub.inputs_raw();
+                        let copy_len = inp.len().min(TX_PDO_BYTES);
+                        dst[..copy_len].copy_from_slice(&inp[..copy_len]);
+                        served[ring_idx] = true;
+                    }
+                }
+                Self::WithoutDc(g) => {
+                    if let Ok(sub) = g.subdevice(maindevice, local_idx) {
+                        let inp = sub.inputs_raw();
+                        let copy_len = inp.len().min(TX_PDO_BYTES);
+                        dst[..copy_len].copy_from_slice(&inp[..copy_len]);
+                        served[ring_idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn exchange(
+        &self,
+        maindevice: &'static MainDevice<'static>,
+    ) -> Result<(u16, Option<i64>), ethercrab::error::Error> {
+        match self {
+            Self::WithDc(g) => {
+                let resp = g.tx_rx_dc(maindevice).await?;
+                let dc_ns =
+                    i64::try_from(resp.extra.cycle_start_offset.as_nanos()).unwrap_or(i64::MAX);
+                Ok((resp.working_counter, Some(dc_ns)))
+            }
+            Self::WithoutDc(g) => {
+                let resp = g.tx_rx(maindevice).await?;
+                Ok((resp.working_counter, None))
+            }
+        }
+    }
+
+    async fn execute_sdo_on_subdevice(
+        &self,
+        maindevice: &MainDevice<'static>,
+        local_idx: usize,
+        request: &SdoRequest,
+    ) -> Result<Option<SdoValue>, SdoError> {
+        let index = request.address.index;
+        let subindex = request.address.subindex;
+        match self {
+            Self::WithDc(g) => {
+                let sub = g
+                    .subdevice(maindevice, local_idx)
+                    .map_err(|_| SdoError::SlaveUnreachable)?;
+                run_ethercrab_sdo(&sub, index, subindex, &request.operation).await
+            }
+            Self::WithoutDc(g) => {
+                let sub = g
+                    .subdevice(maindevice, local_idx)
+                    .map_err(|_| SdoError::SlaveUnreachable)?;
+                run_ethercrab_sdo(&sub, index, subindex, &request.operation).await
+            }
+        }
+    }
+}
+
+async fn run_ethercrab_sdo<S>(
+    sub: &ethercrab::SubDeviceRef<'_, S>,
+    index: u16,
+    subindex: u8,
+    operation: &SdoOperation,
+) -> Result<Option<SdoValue>, SdoError>
+where
+    S: std::ops::Deref<Target = ethercrab::SubDevice>,
+{
+    match operation {
+        SdoOperation::Read => match (index, subindex) {
+            coe_index::ERROR_REGISTER => sub
+                .sdo_read::<u8>(index, subindex)
+                .await
+                .map(|v| Some(SdoValue::U8(v)))
+                .map_err(|_| SdoError::SlaveUnreachable),
+            coe_index::MANUFACTURER_DEVICE_NAME => sub
+                .sdo_read::<[u8; 64]>(index, subindex)
+                .await
+                .map(|raw| {
+                    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    Some(SdoValue::Text(
+                        String::from_utf8_lossy(&raw[..end]).into_owned(),
+                    ))
+                })
+                .map_err(|_| SdoError::SlaveUnreachable),
+            coe_index::STATUSWORD | coe_index::MAX_TORQUE => sub
+                .sdo_read::<u16>(index, subindex)
+                .await
+                .map(|v| Some(SdoValue::U16(v)))
+                .map_err(|_| SdoError::SlaveUnreachable),
+            coe_index::MAX_PROFILE_VELOCITY => sub
+                .sdo_read::<u32>(index, subindex)
+                .await
+                .map(|v| Some(SdoValue::U32(v)))
+                .map_err(|_| SdoError::SlaveUnreachable),
+            coe_index::SOFTWARE_POSITION_LIMIT_MIN
+            | coe_index::SOFTWARE_POSITION_LIMIT_MAX
+            | coe_index::DRIVE_TEMPERATURE_C => sub
+                .sdo_read::<f32>(index, subindex)
+                .await
+                .map(|v| Some(SdoValue::F32(v)))
+                .map_err(|_| SdoError::SlaveUnreachable),
+            _ => sub
+                .sdo_read::<u32>(index, subindex)
+                .await
+                .map(|v| Some(SdoValue::U32(v)))
+                .map_err(|_| SdoError::ObjectNotFound { index, subindex }),
+        },
+        SdoOperation::Write(val) => {
+            let res = match val {
+                SdoValue::U8(v) => sub.sdo_write(index, subindex, *v).await,
+                SdoValue::I8(v) => sub.sdo_write(index, subindex, *v).await,
+                SdoValue::U16(v) => sub.sdo_write(index, subindex, *v).await,
+                SdoValue::U32(v) => sub.sdo_write(index, subindex, *v).await,
+                SdoValue::I32(v) => sub.sdo_write(index, subindex, *v).await,
+                SdoValue::F32(v) => sub.sdo_write(index, subindex, *v).await,
+                SdoValue::Text(_) => {
+                    return Err(SdoError::ReadOnlyObject { index, subindex });
+                }
+            };
+            res.map(|()| None)
+                .map_err(|_| SdoError::ReadOnlyObject { index, subindex })
+        }
+    }
+}
+
+struct EtherCrabPortHandle {
+    storage_ptr: *mut EtherCrabPduStorage,
+    maindevice_ptr: *mut MainDevice<'static>,
+    group: Option<OperationalGroup>,
+    tx_rx_handle: Option<tokio::task::JoinHandle<()>>,
+    interface: String,
+}
+
+// SAFETY: `EtherCrabPortHandle` é possuído exclusivamente pela thread RT do barramento EtherCAT
+// e só acessa `storage_ptr`/`maindevice_ptr` sob `&mut self` ou durante `Drop` após parar `tx_rx_handle`.
+unsafe impl Send for EtherCrabPortHandle {}
+
+impl EtherCrabPortHandle {
+    fn open(
+        runtime: &tokio::runtime::Runtime,
+        port: PortId,
+        interface: &str,
+        config: &EtherCrabHardwareConfig,
+    ) -> Result<Self, EtherCrabError> {
+        let storage_box = Box::new(EtherCrabPduStorage::new());
+        let storage_ptr = Box::into_raw(storage_box);
+        // SAFETY: `storage_ptr` permanece vivo até o encerramento completo da tarefa TX/RX em `shutdown`.
+        let storage_ref: &'static EtherCrabPduStorage = unsafe { &*storage_ptr };
+
+        let (tx, rx, pdu_loop) = storage_ref
+            .try_split()
+            .map_err(|_| EtherCrabError::BusInit {
+                port,
+                reason: "falha ao dividir PduStorage EtherCrab".into(),
+            })?;
+
+        let tx_rx_future = ethercrab::std::tx_rx_task(interface, tx, rx).map_err(|source| {
+            // SAFETY: `tx_rx_task` não foi agendado; recuperamos `storage_ptr` sem vazamento.
+            unsafe { drop(Box::from_raw(storage_ptr)) };
+            EtherCrabError::InterfaceOpen {
+                interface: interface.to_string(),
+                source,
+            }
+        })?;
+
+        let tx_rx_handle = runtime.spawn(async move {
+            let _ = tx_rx_future.await;
+        });
+
+        let maindevice_box = Box::new(MainDevice::new(
+            pdu_loop,
+            config.ethercrab_timeouts(),
+            config.ethercrab_main_device_config(),
+        ));
+        let maindevice_ptr = Box::into_raw(maindevice_box);
+        // SAFETY: `maindevice_ptr` permanece válido até `shutdown` onde `group` é descartado antes.
+        let maindevice_ref: &'static MainDevice<'static> = unsafe { &*maindevice_ptr };
+
+        let init_result: Result<OperationalGroup, EtherCrabError> = runtime.block_on(async {
+            let group = maindevice_ref
+                .init_single_group::<ETHERCRAB_MAX_SUBDEVICES, ETHERCRAB_MAX_PDI_BYTES>(
+                    ethercrab::std::ethercat_now,
+                )
+                .await
+                .map_err(|e| EtherCrabError::BusInit {
+                    port,
+                    reason: format!("{e:?}"),
+                })?;
+
+            let dc_conf = DcConfiguration {
+                start_delay: Duration::from_millis(100),
+                sync0_period: Duration::from_micros(config.cycle_period_us),
+                sync0_shift: Duration::from_micros(config.cycle_period_us / 2),
+            };
+
+            let pre_op_pdi = group.into_pre_op_pdi(maindevice_ref).await.map_err(|e| {
+                EtherCrabError::BusInit {
+                    port,
+                    reason: format!("{e:?}"),
+                }
+            })?;
+
+            match pre_op_pdi.configure_dc_sync(maindevice_ref, dc_conf).await {
+                Ok(dc_group) => {
+                    let op = dc_group.into_op(maindevice_ref).await.map_err(|e| {
+                        EtherCrabError::OpTransition {
+                            port,
+                            reason: format!("{e:?}"),
+                        }
+                    })?;
+                    Ok(OperationalGroup::WithDc(op))
+                }
+                Err(_) => {
+                    // Fallback limpo quando os escravos não anunciam relógio de referência DC.
+                    let re_init = maindevice_ref
+                        .init_single_group::<ETHERCRAB_MAX_SUBDEVICES, ETHERCRAB_MAX_PDI_BYTES>(
+                            ethercrab::std::ethercat_now,
+                        )
+                        .await
+                        .map_err(|e| EtherCrabError::DcConfig {
+                            port,
+                            reason: format!("{e:?}"),
+                        })?;
+                    let op = re_init.into_op(maindevice_ref).await.map_err(|e| {
+                        EtherCrabError::OpTransition {
+                            port,
+                            reason: format!("{e:?}"),
+                        }
+                    })?;
+                    Ok(OperationalGroup::WithoutDc(op))
+                }
+            }
+        });
+
+        match init_result {
+            Ok(group) => Ok(Self {
+                storage_ptr,
+                maindevice_ptr,
+                group: Some(group),
+                tx_rx_handle: Some(tx_rx_handle),
+                interface: interface.to_string(),
+            }),
+            Err(err) => {
+                let mut partial = Self {
+                    storage_ptr,
+                    maindevice_ptr,
+                    group: None,
+                    tx_rx_handle: Some(tx_rx_handle),
+                    interface: interface.to_string(),
+                };
+                partial.shutdown(runtime);
+                Err(err)
+            }
+        }
+    }
+
+    fn maindevice(&self) -> &'static MainDevice<'static> {
+        // SAFETY: válido durante toda a vida de `self` antes de `shutdown`.
+        unsafe { &*self.maindevice_ptr }
+    }
+
+    fn shutdown(&mut self, runtime: &tokio::runtime::Runtime) {
+        // 1. Descarta o grupo operacional antes de liberar o MainDevice.
+        drop(self.group.take());
+
+        // 2. Sinaliza o encerramento da tarefa TX/RX e libera o socket da interface NIC.
+        if !self.maindevice_ptr.is_null() {
+            // SAFETY: `group` já foi descartado e nenhum ciclo PDO está em voo.
+            let maindevice = unsafe { Box::from_raw(self.maindevice_ptr) };
+            self.maindevice_ptr = std::ptr::null_mut();
+            let _pdu_loop = unsafe { maindevice.release_all() };
+        }
+
+        // 3. Aguarda encerramento limpo da tarefa TX/RX antes de liberar `PduStorage`.
+        let mut task_stopped = true;
+        if let Some(handle) = self.tx_rx_handle.take() {
+            handle.abort();
+            let waited = runtime
+                .block_on(async { tokio::time::timeout(Duration::from_millis(250), handle).await });
+            task_stopped = waited.is_ok();
+        }
+
+        if task_stopped && !self.storage_ptr.is_null() {
+            // SAFETY: tarefa TX/RX e MainDevice encerrados; nenhuma referência restante.
+            unsafe { drop(Box::from_raw(self.storage_ptr)) };
+            self.storage_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Transporte de hardware real em anel redundante EtherCAT baseado em `ethercrab`,
+/// operando com duas interfaces Ethernet (`Primary` e `Secondary`), reconciliação
+/// de Working Counter (WKC) por ciclo e leitura real de Distributed Clocks (DC).
+pub struct EtherCrabRedundantRing {
+    config: EtherCrabHardwareConfig,
+    runtime: tokio::runtime::Runtime,
+    primary: EtherCrabPortHandle,
+    secondary: EtherCrabPortHandle,
+    /// Buffers pré-alocados de serialização `ethercrab-wire` (zero alocação no laço RT).
+    wire_rx_scratch: [u8; RX_PDO_BYTES * DOF_COUNT],
+    wire_tx_scratch: [u8; TX_PDO_BYTES * DOF_COUNT],
+    last_health: RingHealth,
+}
+
+impl EtherCrabRedundantRing {
+    /// Abre as duas interfaces NIC configuradas via `ethercrab`, inicializa os
+    /// `MainDevice` primário e secundário, configura DC sync e leva os drives a `OP`.
+    pub fn connect(config: EtherCrabHardwareConfig) -> Result<Self, EtherCrabError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| EtherCrabError::RuntimeInit(e.to_string()))?;
+
+        let primary = EtherCrabPortHandle::open(
+            &runtime,
+            PortId::Primary,
+            &config.primary_interface,
+            &config,
+        )?;
+        let secondary = match EtherCrabPortHandle::open(
+            &runtime,
+            PortId::Secondary,
+            &config.secondary_interface,
+            &config,
+        ) {
+            Ok(port) => port,
+            Err(err) => {
+                let mut primary_mut = primary;
+                primary_mut.shutdown(&runtime);
+                return Err(err);
+            }
+        };
+
+        Ok(Self {
+            config,
+            runtime,
+            primary,
+            secondary,
+            wire_rx_scratch: [0u8; RX_PDO_BYTES * DOF_COUNT],
+            wire_tx_scratch: [0u8; TX_PDO_BYTES * DOF_COUNT],
+            last_health: RingHealth::Healthy,
+        })
+    }
+
+    /// Retorna a configuração de hardware ativa do barramento.
+    pub fn config(&self) -> &EtherCrabHardwareConfig {
+        &self.config
+    }
+
+    /// Retorna os nomes das interfaces primária e secundária abertas.
+    pub fn interfaces(&self) -> (&str, &str) {
+        (&self.primary.interface, &self.secondary.interface)
+    }
+}
+
+impl Drop for EtherCrabRedundantRing {
+    fn drop(&mut self) {
+        self.primary.shutdown(&self.runtime);
+        self.secondary.shutdown(&self.runtime);
+    }
+}
+
+impl RedundantRingTransport for EtherCrabRedundantRing {
+    fn exchange_pdo_ring(
+        &mut self,
+        cycle_seq: u64,
+        tx_commands: &[RxPdo; DOF_COUNT],
+        rx_feedback: &mut [TxPdo; DOF_COUNT],
+    ) -> RingCycleReport {
+        // 1. Empacota todos os 33 RxPDO no buffer pré-alocado compatível com ethercrab-wire.
+        pack_rx_pdos(tx_commands, &mut self.wire_rx_scratch);
+
+        // 2. Escreve saídas PDO nas imagens PDI primária (ordem direta) e secundária (ordem reversa).
+        if let Some(group) = &self.primary.group {
+            group.write_outputs_from_wire(self.primary.maindevice(), &self.wire_rx_scratch, false);
+        }
+        if let Some(group) = &self.secondary.group {
+            group.write_outputs_from_wire(self.secondary.maindevice(), &self.wire_rx_scratch, true);
+        }
+
+        // 3. Executa TX/RX simultâneo em ambas as portas via EtherCrab (com leitura de DC).
+        let primary_md = self.primary.maindevice();
+        let secondary_md = self.secondary.maindevice();
+        let primary_group = self.primary.group.as_ref();
+        let secondary_group = self.secondary.group.as_ref();
+
+        let (primary_res, secondary_res) = self.runtime.block_on(async {
+            let p_fut = async {
+                match primary_group {
+                    Some(g) => g.exchange(primary_md).await,
+                    None => Ok((0u16, None)),
+                }
+            };
+            let s_fut = async {
+                match secondary_group {
+                    Some(g) => g.exchange(secondary_md).await,
+                    None => Ok((0u16, None)),
+                }
+            };
+            tokio::join!(p_fut, s_fut)
+        });
+
+        let mut served = [false; DOF_COUNT];
+
+        let primary_metrics = match primary_res {
+            Ok((wkc, dc_offset_ns)) => {
+                let reachable = ((wkc / WKC_PER_SLAVE) as usize).min(DOF_COUNT);
+                if let Some(g) = &self.primary.group {
+                    g.read_inputs_to_wire(
+                        primary_md,
+                        &mut self.wire_tx_scratch,
+                        &mut served,
+                        false,
+                        reachable,
+                    );
+                }
+                PortExchangeMetrics {
+                    wkc,
+                    slaves_served: reachable,
+                    dc_offset_ns,
+                    link_ok: true,
+                }
+            }
+            Err(_) => PortExchangeMetrics::default(),
+        };
+
+        let secondary_metrics = match secondary_res {
+            Ok((wkc, dc_offset_ns)) => {
+                let reachable = ((wkc / WKC_PER_SLAVE) as usize).min(DOF_COUNT);
+                if let Some(g) = &self.secondary.group {
+                    g.read_inputs_to_wire(
+                        secondary_md,
+                        &mut self.wire_tx_scratch,
+                        &mut served,
+                        true,
+                        reachable,
+                    );
+                }
+                PortExchangeMetrics {
+                    wkc,
+                    slaves_served: reachable,
+                    dc_offset_ns,
+                    link_ok: true,
+                }
+            }
+            Err(_) => PortExchangeMetrics::default(),
+        };
+
+        // 4. Desempacota os 33 TxPDO recebidos para o buffer de feedback pré-alocado.
+        unpack_tx_pdos(&self.wire_tx_scratch, rx_feedback);
+
+        // 5. Reconcilia WKC e DC offset entre ambas as portas.
+        let report =
+            reconcile_dual_port_cycle(cycle_seq, primary_metrics, secondary_metrics, &served);
+        self.last_health = report.health;
+        report
+    }
+
+    fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {
+        let ring_idx = request.address.joint.index();
+        let primary_md = self.primary.maindevice();
+        let secondary_md = self.secondary.maindevice();
+        let primary_group = self.primary.group.as_ref();
+        let secondary_group = self.secondary.group.as_ref();
+
+        let result = self.runtime.block_on(async {
+            if let Some(g) = primary_group {
+                if ring_idx < g.len() {
+                    if let Ok(val) = g
+                        .execute_sdo_on_subdevice(primary_md, ring_idx, request)
+                        .await
+                    {
+                        return Ok(val);
+                    }
+                }
+            }
+            if let Some(g) = secondary_group {
+                let rev_idx = DOF_COUNT.saturating_sub(1).saturating_sub(ring_idx);
+                if rev_idx < g.len() {
+                    return g
+                        .execute_sdo_on_subdevice(secondary_md, rev_idx, request)
+                        .await;
+                }
+            }
+            Err(SdoError::SlaveUnreachable)
+        });
+
+        SdoResponse {
+            request_id: request.request_id,
+            address: request.address,
+            result,
+        }
+    }
+
+    fn ring_health(&self) -> RingHealth {
+        self.last_health
+    }
+
+    fn transport_mode(&self) -> TransportMode {
+        TransportMode::Hardware
+    }
 }
 
 /// Estado interno de um servo-drive CiA 402 virtual no simulador de anel em memória.
@@ -313,8 +1034,8 @@ impl InMemoryRedundantRing {
     /// Calcula quais escravos são alcançáveis pela porta primária (sentido `0 -> 32`).
     fn primary_reachable_count(&self) -> usize {
         let mut count = 0;
-        for slave in 0..DOF_COUNT {
-            if !self.cable_intact[slave] {
+        for &intact in self.cable_intact.iter().take(DOF_COUNT) {
+            if !intact {
                 break;
             }
             count += 1;
@@ -530,5 +1251,9 @@ impl RedundantRingTransport for InMemoryRedundantRing {
 
     fn ring_health(&self) -> RingHealth {
         self.last_health
+    }
+
+    fn transport_mode(&self) -> TransportMode {
+        TransportMode::Simulation
     }
 }
