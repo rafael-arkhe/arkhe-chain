@@ -15,6 +15,7 @@ on:
       - '.github/workflows/multicloud-validate.yml'
   workflow_dispatch:
     inputs:
+      # BEGIN GENERATED:release-policy-inputs
       signed_image_ref:
         description: 'Optional pinned signed OCI image ref (repo@sha256:...) to test in kind'
         required: false
@@ -27,6 +28,7 @@ on:
         description: 'Exact Fulcio OIDC subject for signed_image_ref'
         required: false
         default: 'https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml@refs/tags/arkhe-verify-v0.1.0-alpha.1'
+      # END GENERATED:release-policy-inputs
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -157,9 +159,11 @@ jobs:
             ISSUER="$INPUT_ISSUER"
             SUBJECT="$INPUT_SUBJECT"
           else
+            # BEGIN GENERATED:release-policy-kind-defaults
             SIGNED_REF="ghcr.io/rafael-arkhe/arkhe-provenance-mcp@sha256:fc55e21615680ad014734b09b77f7f8acf242dbf6c4e896c76de005aae7fcb48"
             ISSUER="https://token.actions.githubusercontent.com"
             SUBJECT="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml@refs/tags/arkhe-verify-v0.1.0-alpha.1"
+            # END GENERATED:release-policy-kind-defaults
           fi
           WRONG_ID_DIGEST=$(docker buildx imagetools inspect "ghcr.io/sigstore/cosign/cosign:v2.4.1" --format '{{json .Manifest.Digest}}' | tr -d '"')
           WRONG_ID_REF="ghcr.io/sigstore/cosign/cosign@${WRONG_ID_DIGEST}"
