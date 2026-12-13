@@ -44,7 +44,9 @@ async fn host_payment_executor_isolates_provider_credentials() {
         HostPaymentChannelConfig { channels }
     };
 
-    assert!(HostPaymentExecutor::new(mk_cfg("", "secret-api-key-0123456789"), signer.clone()).is_err());
+    assert!(
+        HostPaymentExecutor::new(mk_cfg("", "secret-api-key-0123456789"), signer.clone()).is_err()
+    );
     assert!(HostPaymentExecutor::new(
         mk_cfg("https://rail.example.com/pay", "too-short"),
         signer.clone()
@@ -315,6 +317,341 @@ async fn multi_node_pg_broker_atomic_mandate_nonce_and_kill_switch() {
             .unwrap(),
         Reservation::Acquired
     ));
+
+    // Verify arkhe_broker least-privilege grants on the fenced broker_dispatches family
+    // and that deprecated unfenced broker_dispatch rejects broker writes.
+    for table in [
+        "broker_dispatches",
+        "broker_authenticated_nonces",
+        "broker_closed_mandates",
+        "broker_global_kill_switch",
+        "broker_kill_switch_audit",
+    ] {
+        let can_select: bool =
+            sqlx::query_scalar("SELECT has_table_privilege('arkhe_broker', $1, 'SELECT')")
+                .bind(table)
+                .fetch_one(&admin_pool)
+                .await
+                .unwrap();
+        let can_insert: bool =
+            sqlx::query_scalar("SELECT has_table_privilege('arkhe_broker', $1, 'INSERT')")
+                .bind(table)
+                .fetch_one(&admin_pool)
+                .await
+                .unwrap();
+        let can_delete: bool =
+            sqlx::query_scalar("SELECT has_table_privilege('arkhe_broker', $1, 'DELETE')")
+                .bind(table)
+                .fetch_one(&admin_pool)
+                .await
+                .unwrap();
+        assert!(can_select, "arkhe_broker must have SELECT on {table}");
+        assert!(can_insert, "arkhe_broker must have INSERT on {table}");
+        assert!(!can_delete, "arkhe_broker must NOT have DELETE on {table}");
+    }
+    let deprecated_insert: bool = sqlx::query_scalar(
+        "SELECT has_table_privilege('arkhe_broker', 'broker_dispatch', 'INSERT')",
+    )
+    .fetch_one(&admin_pool)
+    .await
+    .unwrap();
+    assert!(
+        !deprecated_insert,
+        "arkhe_broker must not have INSERT on deprecated broker_dispatch"
+    );
+
+    admin_pool.close().await;
+}
+
+async fn setup_isolated_pg_broker_db() -> (PgPool, String) {
+    let admin_url = std::env::var("ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL")
+        .expect("disposable PostgreSQL admin URL required");
+    let setup = PgPool::connect(&admin_url).await.unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database = format!("broker_test_{suffix}");
+    let login = format!("broker_login_{suffix}");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&setup)
+        .await
+        .unwrap();
+    let (base_url, _) = admin_url
+        .rsplit_once('/')
+        .expect("test URL must contain a database path");
+    let url = format!("{base_url}/{database}");
+    setup.close().await;
+
+    let admin_pool = PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!("../../storage/sql/migrations")
+        .run(&admin_pool)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {login} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT"
+    )))
+    .execute(&admin_pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT arkhe_append, arkhe_read, arkhe_broker TO {login}"
+    )))
+    .execute(&admin_pool)
+    .await
+    .unwrap();
+    let runtime_url = url.replace("postgres@", &format!("{login}@"));
+    assert_ne!(runtime_url, url);
+    (admin_pool, runtime_url)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
+async fn concurrent_insert_race_rejects_mismatched_mandate_or_nonce() {
+    use arkhe_kernel::broker::AsyncDispatchJournal;
+
+    let (admin_pool, runtime_url) = setup_isolated_pg_broker_db().await;
+
+    // Seed tenant kill switch open.
+    let _seed =
+        PgDispatchJournal::connect(&runtime_url, "tenant-race", PgInitialKillSwitchMode::Open)
+            .await
+            .unwrap();
+
+    // Case 1: Concurrent race on same (caller, operation) with different closed mandates.
+    let op_mandate = Digest32([0x41; 32]);
+    let binding = Digest32([0x42; 32]);
+    let mandate_a = Digest32([0x43; 32]);
+    let mandate_b = Digest32([0x44; 32]);
+    let shared_nonce = Digest32([0x45; 32]);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let u1 = runtime_url.clone();
+    let u2 = runtime_url.clone();
+    let b1 = barrier.clone();
+    let b2 = barrier.clone();
+    let t1 = tokio::spawn(async move {
+        let j = PgDispatchJournal::connect(&u1, "tenant-race", PgInitialKillSwitchMode::Open)
+            .await
+            .unwrap();
+        b1.wait().await;
+        j.reserve_payment_authenticated("agent-race", op_mandate, binding, mandate_a, shared_nonce)
+            .await
+    });
+    let t2 = tokio::spawn(async move {
+        let j = PgDispatchJournal::connect(&u2, "tenant-race", PgInitialKillSwitchMode::Open)
+            .await
+            .unwrap();
+        b2.wait().await;
+        j.reserve_payment_authenticated("agent-race", op_mandate, binding, mandate_b, shared_nonce)
+            .await
+    });
+
+    let r1 = t1.await.unwrap();
+    let r2 = t2.await.unwrap();
+    let (ok_count, err_msgs): (usize, Vec<String>) =
+        [r1, r2]
+            .into_iter()
+            .fold((0, Vec::new()), |(oks, mut errs), res| match res {
+                Ok(Reservation::Acquired) => (oks + 1, errs),
+                Ok(other) => panic!(
+                    "losing concurrent race with mismatched mandate must reject, got {:?}",
+                    matches!(other, Reservation::Replay(_))
+                ),
+                Err(e) => {
+                    errs.push(e);
+                    (oks, errs)
+                }
+            });
+    assert_eq!(ok_count, 1, "exactly one racer should acquire the slot");
+    assert_eq!(err_msgs.len(), 1, "losing racer must fail closed");
+    assert!(
+        err_msgs[0].contains("closed-mandate consumption binding missing"),
+        "expected closed-mandate mismatch error, got: {}",
+        err_msgs[0]
+    );
+
+    // Case 2: Concurrent race on same (caller, operation) with same mandate but different nonces.
+    let op_nonce = Digest32([0x51; 32]);
+    let shared_mandate = Digest32([0x52; 32]);
+    let nonce_a = Digest32([0x53; 32]);
+    let nonce_b = Digest32([0x54; 32]);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let u1 = runtime_url.clone();
+    let u2 = runtime_url.clone();
+    let b1 = barrier.clone();
+    let b2 = barrier.clone();
+    let t1 = tokio::spawn(async move {
+        let j = PgDispatchJournal::connect(&u1, "tenant-race", PgInitialKillSwitchMode::Open)
+            .await
+            .unwrap();
+        b1.wait().await;
+        j.reserve_payment_authenticated("agent-race", op_nonce, binding, shared_mandate, nonce_a)
+            .await
+    });
+    let t2 = tokio::spawn(async move {
+        let j = PgDispatchJournal::connect(&u2, "tenant-race", PgInitialKillSwitchMode::Open)
+            .await
+            .unwrap();
+        b2.wait().await;
+        j.reserve_payment_authenticated("agent-race", op_nonce, binding, shared_mandate, nonce_b)
+            .await
+    });
+
+    let r1 = t1.await.unwrap();
+    let r2 = t2.await.unwrap();
+    let (ok_count, err_msgs): (usize, Vec<String>) =
+        [r1, r2]
+            .into_iter()
+            .fold((0, Vec::new()), |(oks, mut errs), res| match res {
+                Ok(Reservation::Acquired) => (oks + 1, errs),
+                Ok(_) => panic!("losing concurrent race with mismatched nonce must reject"),
+                Err(e) => {
+                    errs.push(e);
+                    (oks, errs)
+                }
+            });
+    assert_eq!(ok_count, 1, "exactly one racer should acquire the slot");
+    assert_eq!(err_msgs.len(), 1, "losing racer must fail closed");
+    assert!(
+        err_msgs[0].contains("authenticated nonce binding missing"),
+        "expected authenticated nonce mismatch error, got: {}",
+        err_msgs[0]
+    );
+
+    admin_pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
+async fn crash_recovery_reconciles_or_escalates_uncertain_slots_with_monotonic_fence() {
+    use arkhe_kernel::broker::AsyncDispatchJournal;
+
+    let (admin_pool, runtime_url) = setup_isolated_pg_broker_db().await;
+
+    let op_complete = Digest32([0x61; 32]);
+    let op_escalate = Digest32([0x62; 32]);
+    let binding = Digest32([0x63; 32]);
+
+    // Simulate a broker instance that reserves two slots and crashes before completion.
+    {
+        let crashed_node =
+            PgDispatchJournal::connect(&runtime_url, "tenant-crash", PgInitialKillSwitchMode::Open)
+                .await
+                .unwrap();
+        assert!(matches!(
+            crashed_node
+                .reserve("agent-crash", op_complete, binding)
+                .await
+                .unwrap(),
+            Reservation::Acquired
+        ));
+        assert!(matches!(
+            crashed_node
+                .reserve("agent-crash", op_escalate, binding)
+                .await
+                .unwrap(),
+            Reservation::Acquired
+        ));
+        // Drop crashed_node -> in-memory `owners` map is lost.
+    }
+
+    // Restarted broker instance has empty in-memory `owners` map.
+    let restarted =
+        PgDispatchJournal::connect(&runtime_url, "tenant-crash", PgInitialKillSwitchMode::Open)
+            .await
+            .unwrap();
+
+    // Engage global kill switch to verify reconciliation/escalation still work while halted.
+    restarted
+        .engage_global_kill_switch("ops-lead", "crash recovery drill", 5_000)
+        .await
+        .unwrap();
+
+    // Normal complete() fails because in-memory owner was lost on crash.
+    assert!(restarted
+        .complete("agent-crash", op_complete, binding, b"should-fail")
+        .await
+        .is_err());
+
+    let uncertain = restarted.list_uncertain_dispatches_async().await.unwrap();
+    assert_eq!(uncertain.len(), 2);
+    assert!(uncertain
+        .iter()
+        .all(|s| s.fence == 1 && s.status == "UNCERTAIN"));
+
+    // Stale fence (e.g., 99) must be rejected.
+    assert!(restarted
+        .complete_reconciled("agent-crash", op_complete, binding, 99, b"stale")
+        .await
+        .is_err());
+
+    // Complete first slot via complete_reconciled with expected_fence = 1 -> advances to fence = 2.
+    restarted
+        .complete_reconciled(
+            "agent-crash",
+            op_complete,
+            binding,
+            1,
+            b"reconciled-ok-receipt",
+        )
+        .await
+        .unwrap();
+    let slot_completed = restarted
+        .get_dispatch_slot_async("agent-crash", op_complete)
+        .await
+        .unwrap()
+        .expect("completed slot must exist");
+    assert_eq!(slot_completed.status, "COMPLETED");
+    assert_eq!(slot_completed.fence, 2);
+    assert_eq!(
+        slot_completed.receipt.as_deref(),
+        Some(&b"reconciled-ok-receipt"[..])
+    );
+
+    // Escalate second slot to RECONCILIATION_REQUIRED with expected_fence = 1 -> advances to fence = 2.
+    restarted
+        .escalate_manual_reconciliation(
+            "agent-crash",
+            op_escalate,
+            binding,
+            1,
+            "upstream status indeterminate after 3 probes",
+        )
+        .await
+        .unwrap();
+    let slot_escalated = restarted
+        .get_dispatch_slot_async("agent-crash", op_escalate)
+        .await
+        .unwrap()
+        .expect("escalated slot must exist");
+    assert_eq!(slot_escalated.status, "RECONCILIATION_REQUIRED");
+    assert_eq!(slot_escalated.fence, 2);
+    assert_eq!(
+        slot_escalated.reconciliation_reason.as_deref(),
+        Some("upstream status indeterminate after 3 probes")
+    );
+
+    // Operator can finalize a RECONCILIATION_REQUIRED slot with fence = 2 -> advances to fence = 3.
+    restarted
+        .complete_reconciled(
+            "agent-crash",
+            op_escalate,
+            binding,
+            2,
+            b"operator-finalized-receipt",
+        )
+        .await
+        .unwrap();
+    let slot_finalized = restarted
+        .get_dispatch_slot_async("agent-crash", op_escalate)
+        .await
+        .unwrap()
+        .expect("finalized slot must exist");
+    assert_eq!(slot_finalized.status, "COMPLETED");
+    assert_eq!(slot_finalized.fence, 3);
+    assert_eq!(
+        slot_finalized.receipt.as_deref(),
+        Some(&b"operator-finalized-receipt"[..])
+    );
 
     admin_pool.close().await;
 }
