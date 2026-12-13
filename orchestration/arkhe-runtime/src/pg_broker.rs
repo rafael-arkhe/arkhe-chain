@@ -44,6 +44,17 @@ pub struct PgKillSwitchAuditEntry {
     pub updated_at_ns: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PgDispatchSlot {
+    pub caller: String,
+    pub operation_id: Digest32,
+    pub binding_digest: Digest32,
+    pub fence: u64,
+    pub status: String,
+    pub receipt: Option<Vec<u8>>,
+    pub reconciliation_reason: Option<String>,
+}
+
 fn format_kill_switch_error(reason: &str) -> String {
     if reason.trim().is_empty() {
         "kill_switch_engaged".into()
@@ -56,7 +67,7 @@ pub struct PgDispatchJournal {
     pool: PgPool,
     tenant: String,
     handle: Handle,
-    owners: Mutex<HashMap<(String, Digest32), String>>,
+    owners: Mutex<HashMap<(String, Digest32), uuid::Uuid>>,
 }
 
 impl PgDispatchJournal {
@@ -138,14 +149,14 @@ impl PgDispatchJournal {
     ) -> Result<(), String> {
         let mut tx = self.begin_broker_tx().await?;
         let (engaged, reason, operator) = match initial_mode {
-            PgInitialKillSwitchMode::Halted => (1i16, "initial_conservative_halt", "system:init"),
-            PgInitialKillSwitchMode::Open => (0i16, "", ""),
+            PgInitialKillSwitchMode::Halted => (true, "initial_conservative_halt", "system:init"),
+            PgInitialKillSwitchMode::Open => (false, "", ""),
         };
         let inserted = sqlx::query(
-            "INSERT INTO pg_broker_global_kill_switch
-               (tenant_id, id, engaged, reason, updated_by, updated_at_ns, epoch)
-             VALUES ($1, 1, $2, $3, $4, 0, 0)
-             ON CONFLICT (tenant_id, id) DO NOTHING",
+            "INSERT INTO broker_global_kill_switch
+               (tenant_id, engaged, reason, updated_by, updated_at_ns, epoch)
+             VALUES ($1, $2, $3, $4, 0, 0)
+             ON CONFLICT (tenant_id) DO NOTHING",
         )
         .bind(&self.tenant)
         .bind(engaged)
@@ -156,9 +167,9 @@ impl PgDispatchJournal {
         .map_err(|e| e.to_string())?;
         if inserted.rows_affected() == 1 && initial_mode == PgInitialKillSwitchMode::Halted {
             sqlx::query(
-                "INSERT INTO pg_broker_kill_switch_audit
+                "INSERT INTO broker_kill_switch_audit
                    (tenant_id, epoch, engaged, operator, reason, updated_at_ns)
-                 VALUES ($1, 0, 1, 'system:init', 'initial_conservative_halt', 0)",
+                 VALUES ($1, 0, true, 'system:init', 'initial_conservative_halt', 0)",
             )
             .bind(&self.tenant)
             .execute(&mut *tx)
@@ -175,15 +186,15 @@ impl PgDispatchJournal {
     ) -> Result<(ObservedKillSwitch, String), String> {
         let row = sqlx::query(
             "SELECT engaged, reason
-             FROM pg_broker_global_kill_switch
-             WHERE tenant_id = $1 AND id = 1
+             FROM broker_global_kill_switch
+             WHERE tenant_id = $1
              FOR SHARE",
         )
         .bind(tenant)
         .fetch_optional(&mut **tx)
         .await
         .map_err(|e| format!("kill_switch_state_unavailable: {e}"))?;
-        let raw = row.as_ref().map(|r| i64::from(r.get::<i16, _>("engaged")));
+        let raw = row.as_ref().map(|r| i64::from(r.get::<bool, _>("engaged")));
         let reason = row
             .map(|r| r.get::<String, _>("reason"))
             .unwrap_or_default();
@@ -207,8 +218,8 @@ impl PgDispatchJournal {
         let mut tx = self.begin_broker_tx().await?;
         let row = sqlx::query(
             "SELECT engaged, reason, updated_by, updated_at_ns, epoch
-             FROM pg_broker_global_kill_switch
-             WHERE tenant_id = $1 AND id = 1",
+             FROM broker_global_kill_switch
+             WHERE tenant_id = $1",
         )
         .bind(&self.tenant)
         .fetch_optional(&mut *tx)
@@ -218,11 +229,7 @@ impl PgDispatchJournal {
         let Some(row) = row else {
             return Err("kill_switch_state_unavailable: singleton row missing".into());
         };
-        let engaged = match row.get::<i16, _>("engaged") {
-            0 => false,
-            1 => true,
-            other => return Err(format!("kill_switch_state_corrupted: {other}")),
-        };
+        let engaged: bool = row.get("engaged");
         let epoch_raw: i64 = row.get("epoch");
         let epoch = u64::try_from(epoch_raw)
             .map_err(|_| format!("kill_switch_state_corrupted: negative epoch {epoch_raw}"))?;
@@ -238,10 +245,10 @@ impl PgDispatchJournal {
     pub async fn kill_switch_audit_log(&self) -> Result<Vec<PgKillSwitchAuditEntry>, String> {
         let mut tx = self.begin_broker_tx().await?;
         let rows = sqlx::query(
-            "SELECT seq, epoch, engaged, operator, reason, updated_at_ns
-             FROM pg_broker_kill_switch_audit
+            "SELECT epoch, engaged, operator, reason, updated_at_ns
+             FROM broker_kill_switch_audit
              WHERE tenant_id = $1
-             ORDER BY seq ASC",
+             ORDER BY epoch ASC",
         )
         .bind(&self.tenant)
         .fetch_all(&mut *tx)
@@ -251,17 +258,13 @@ impl PgDispatchJournal {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let epoch_raw: i64 = row.get("epoch");
-            let engaged_raw: i16 = row.get("engaged");
+            let engaged: bool = row.get("engaged");
             out.push(PgKillSwitchAuditEntry {
-                seq: row.get("seq"),
+                seq: epoch_raw,
                 epoch: u64::try_from(epoch_raw).map_err(|_| {
                     format!("kill_switch_audit_corrupted: negative epoch {epoch_raw}")
                 })?,
-                engaged: match engaged_raw {
-                    0 => false,
-                    1 => true,
-                    other => return Err(format!("kill_switch_audit_corrupted: {other}")),
-                },
+                engaged,
                 operator: row.get("operator"),
                 reason: row.get("reason"),
                 updated_at_ns: row.get("updated_at_ns"),
@@ -286,8 +289,8 @@ impl PgDispatchJournal {
         let mut tx = self.begin_broker_tx().await?;
         let row = sqlx::query(
             "SELECT engaged, epoch
-             FROM pg_broker_global_kill_switch
-             WHERE tenant_id = $1 AND id = 1
+             FROM broker_global_kill_switch
+             WHERE tenant_id = $1
              FOR UPDATE",
         )
         .bind(&self.tenant)
@@ -295,7 +298,7 @@ impl PgDispatchJournal {
         .await
         .map_err(|e| format!("kill_switch_state_unavailable: {e}"))?;
         let observed =
-            evaluate_kill_switch(row.as_ref().map(|r| i64::from(r.get::<i16, _>("engaged"))));
+            evaluate_kill_switch(row.as_ref().map(|r| i64::from(r.get::<bool, _>("engaged"))));
         let current_epoch = row
             .as_ref()
             .and_then(|r| u64::try_from(r.get::<i64, _>("epoch")).ok());
@@ -322,14 +325,18 @@ impl PgDispatchJournal {
         };
         let next_epoch =
             i64::try_from(next_epoch_u64).map_err(|_| "kill_switch_epoch_overflow".to_owned())?;
-        let engaged_int = i16::from(next_engaged);
         let res = sqlx::query(
-            "UPDATE pg_broker_global_kill_switch
-             SET engaged = $2, reason = $3, updated_by = $4, updated_at_ns = $5, epoch = $6
-             WHERE tenant_id = $1 AND id = 1",
+            "UPDATE broker_global_kill_switch
+             SET engaged = $2,
+                 reason = $3,
+                 updated_by = $4,
+                 updated_at_ns = $5,
+                 epoch = $6,
+                 updated_at = clock_timestamp()
+             WHERE tenant_id = $1",
         )
         .bind(&self.tenant)
-        .bind(engaged_int)
+        .bind(next_engaged)
         .bind(reason)
         .bind(operator)
         .bind(now_ns)
@@ -341,13 +348,13 @@ impl PgDispatchJournal {
             return Err("kill_switch_state_unavailable: singleton update failed".into());
         }
         sqlx::query(
-            "INSERT INTO pg_broker_kill_switch_audit
+            "INSERT INTO broker_kill_switch_audit
                (tenant_id, epoch, engaged, operator, reason, updated_at_ns)
              VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(&self.tenant)
         .bind(next_epoch)
-        .bind(engaged_int)
+        .bind(next_engaged)
         .bind(operator)
         .bind(reason)
         .bind(now_ns)
@@ -384,6 +391,53 @@ impl PgDispatchJournal {
             .await
     }
 
+    async fn verify_existing_consumption_bindings_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant: &str,
+        caller: &str,
+        operation: Digest32,
+        closed: Option<Digest32>,
+        nonce: Option<Digest32>,
+    ) -> Result<(), String> {
+        if let Some(closed) = closed {
+            let same: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                   SELECT 1 FROM broker_closed_mandates
+                   WHERE tenant_id = $1 AND closed_mandate = $2 AND caller = $3 AND operation_id = $4
+                 )",
+            )
+            .bind(tenant)
+            .bind(&closed.0[..])
+            .bind(caller)
+            .bind(&operation.0[..])
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if !same {
+                return Err("closed-mandate consumption binding missing".into());
+            }
+        }
+        if let Some(nonce) = nonce {
+            let same: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                   SELECT 1 FROM broker_authenticated_nonces
+                   WHERE tenant_id = $1 AND caller = $2 AND nonce = $3 AND operation_id = $4
+                 )",
+            )
+            .bind(tenant)
+            .bind(caller)
+            .bind(&nonce.0[..])
+            .bind(&operation.0[..])
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if !same {
+                return Err("authenticated nonce binding missing".into());
+            }
+        }
+        Ok(())
+    }
+
     async fn reserve_inner_async(
         &self,
         caller: &str,
@@ -396,9 +450,9 @@ impl PgDispatchJournal {
         let (ks, ks_reason) = Self::read_observed_kill_switch_tx(&mut tx, &self.tenant).await?;
 
         let old = sqlx::query(
-            "SELECT binding, status, receipt
-             FROM broker_dispatch
-             WHERE tenant_id = $1 AND caller = $2 AND operation = $3
+            "SELECT binding_digest, status, receipt
+             FROM broker_dispatches
+             WHERE tenant_id = $1 AND caller = $2 AND operation_id = $3
              FOR UPDATE",
         )
         .bind(&self.tenant)
@@ -410,7 +464,7 @@ impl PgDispatchJournal {
 
         let old_tuple: Option<(Vec<u8>, String, Option<Vec<u8>>)> = old.map(|r| {
             (
-                r.get::<Vec<u8>, _>("binding"),
+                r.get::<Vec<u8>, _>("binding_digest"),
                 r.get::<String, _>("status"),
                 r.get::<Option<Vec<u8>>, _>("receipt"),
             )
@@ -427,6 +481,9 @@ impl PgDispatchJournal {
                         ("UNCERTAIN", None) => SlotState::Uncertain {
                             owner_matches: false,
                         },
+                        ("RECONCILIATION_REQUIRED", None) => {
+                            return Err("dispatch requires manual reconciliation".into());
+                        }
                         _ => return Err("invalid persisted broker state".into()),
                     }
                 }
@@ -444,42 +501,15 @@ impl PgDispatchJournal {
                 return Err("broker parameter/policy conflict".into());
             }
             ReserveOutcome::Replay | ReserveOutcome::Uncertain => {
-                if let Some(closed) = closed {
-                    let same: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM broker_closed_consumption
-                           WHERE tenant_id = $1 AND closed = $2 AND caller = $3 AND operation = $4
-                         )",
-                    )
-                    .bind(&self.tenant)
-                    .bind(&closed.0[..])
-                    .bind(caller)
-                    .bind(&operation.0[..])
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    if !same {
-                        return Err("closed-mandate consumption binding missing".into());
-                    }
-                }
-                if let Some(nonce) = nonce {
-                    let same: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM broker_authenticated_consumption
-                           WHERE tenant_id = $1 AND caller = $2 AND nonce = $3 AND operation = $4
-                         )",
-                    )
-                    .bind(&self.tenant)
-                    .bind(caller)
-                    .bind(&nonce.0[..])
-                    .bind(&operation.0[..])
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    if !same {
-                        return Err("authenticated nonce binding missing".into());
-                    }
-                }
+                Self::verify_existing_consumption_bindings_tx(
+                    &mut tx,
+                    &self.tenant,
+                    caller,
+                    operation,
+                    closed,
+                    nonce,
+                )
+                .await?;
                 let result = match old_tuple {
                     Some((_, status, Some(receipt))) if status == "COMPLETED" => {
                         Reservation::Replay(receipt)
@@ -493,29 +523,29 @@ impl PgDispatchJournal {
             ReserveOutcome::Acquire => {}
         }
 
-        let owner = uuid::Uuid::new_v4().to_string();
+        let owner = uuid::Uuid::new_v4();
         let inserted = sqlx::query(
-            "INSERT INTO broker_dispatch
-               (tenant_id, caller, operation, binding, owner, status)
-             VALUES ($1, $2, $3, $4, $5, 'UNCERTAIN')
-             ON CONFLICT (tenant_id, caller, operation) DO NOTHING",
+            "INSERT INTO broker_dispatches
+               (tenant_id, caller, operation_id, binding_digest, owner_token, fence, status)
+             VALUES ($1, $2, $3, $4, $5, 1, 'UNCERTAIN')
+             ON CONFLICT (tenant_id, caller, operation_id) DO NOTHING",
         )
         .bind(&self.tenant)
         .bind(caller)
         .bind(&operation.0[..])
         .bind(&binding.0[..])
-        .bind(&owner)
+        .bind(owner)
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
 
         if inserted.rows_affected() == 0 {
             // Another concurrent broker node inserted the same slot simultaneously.
-            // Re-read the committed/locked row and return Uncertain/Replay/Conflict cleanly.
+            // Re-read the committed/locked row and enforce binding + consumption checks.
             let raced = sqlx::query(
-                "SELECT binding, status, receipt
-                 FROM broker_dispatch
-                 WHERE tenant_id = $1 AND caller = $2 AND operation = $3
+                "SELECT binding_digest, status, receipt
+                 FROM broker_dispatches
+                 WHERE tenant_id = $1 AND caller = $2 AND operation_id = $3
                  FOR UPDATE",
             )
             .bind(&self.tenant)
@@ -524,15 +554,27 @@ impl PgDispatchJournal {
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
-            let old_binding: Vec<u8> = raced.get("binding");
+            let old_binding: Vec<u8> = raced.get("binding_digest");
             let status: String = raced.get("status");
             let receipt: Option<Vec<u8>> = raced.get("receipt");
             if old_binding != binding.0 {
                 return Err("broker parameter/policy conflict".into());
             }
+            Self::verify_existing_consumption_bindings_tx(
+                &mut tx,
+                &self.tenant,
+                caller,
+                operation,
+                closed,
+                nonce,
+            )
+            .await?;
             let result = match (status.as_str(), receipt) {
                 ("COMPLETED", Some(r)) => Reservation::Replay(r),
                 ("UNCERTAIN", None) => Reservation::Uncertain,
+                ("RECONCILIATION_REQUIRED", None) => {
+                    return Err("dispatch requires manual reconciliation".into());
+                }
                 _ => return Err("invalid persisted broker state".into()),
             };
             tx.commit().await.map_err(|e| e.to_string())?;
@@ -541,10 +583,10 @@ impl PgDispatchJournal {
 
         if let Some(closed) = closed {
             let res = sqlx::query(
-                "INSERT INTO broker_closed_consumption
-                   (tenant_id, closed, caller, operation)
+                "INSERT INTO broker_closed_mandates
+                   (tenant_id, closed_mandate, caller, operation_id)
                  VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (tenant_id, closed) DO NOTHING",
+                 ON CONFLICT (tenant_id, closed_mandate) DO NOTHING",
             )
             .bind(&self.tenant)
             .bind(&closed.0[..])
@@ -560,8 +602,8 @@ impl PgDispatchJournal {
 
         if let Some(nonce) = nonce {
             let res = sqlx::query(
-                "INSERT INTO broker_authenticated_consumption
-                   (tenant_id, caller, nonce, operation)
+                "INSERT INTO broker_authenticated_nonces
+                   (tenant_id, caller, nonce, operation_id)
                  VALUES ($1, $2, $3, $4)
                  ON CONFLICT (tenant_id, caller, nonce) DO NOTHING",
             )
@@ -588,6 +630,70 @@ impl PgDispatchJournal {
         Ok(Reservation::Acquired)
     }
 
+    pub async fn get_dispatch_slot_async(
+        &self,
+        caller: &str,
+        operation: Digest32,
+    ) -> Result<Option<PgDispatchSlot>, String> {
+        let mut tx = self.begin_broker_tx().await?;
+        let row = sqlx::query(
+            "SELECT caller, operation_id, binding_digest, fence, status, receipt, reconciliation_reason
+             FROM broker_dispatches
+             WHERE tenant_id = $1 AND caller = $2 AND operation_id = $3",
+        )
+        .bind(&self.tenant)
+        .bind(caller)
+        .bind(&operation.0[..])
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        row.map(Self::row_to_dispatch_slot).transpose()
+    }
+
+    pub async fn list_uncertain_dispatches_async(&self) -> Result<Vec<PgDispatchSlot>, String> {
+        let mut tx = self.begin_broker_tx().await?;
+        let rows = sqlx::query(
+            "SELECT caller, operation_id, binding_digest, fence, status, receipt, reconciliation_reason
+             FROM broker_dispatches
+             WHERE tenant_id = $1 AND status = 'UNCERTAIN'
+             ORDER BY fence ASC, created_at ASC",
+        )
+        .bind(&self.tenant)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        rows.into_iter().map(Self::row_to_dispatch_slot).collect()
+    }
+
+    fn row_to_dispatch_slot(row: sqlx::postgres::PgRow) -> Result<PgDispatchSlot, String> {
+        let op_bytes: Vec<u8> = row.get("operation_id");
+        let binding_bytes: Vec<u8> = row.get("binding_digest");
+        let fence_raw: i64 = row.get("fence");
+        let operation_id = Digest32(
+            op_bytes
+                .try_into()
+                .map_err(|_| "corrupted operation_id in broker_dispatches".to_string())?,
+        );
+        let binding_digest = Digest32(
+            binding_bytes
+                .try_into()
+                .map_err(|_| "corrupted binding_digest in broker_dispatches".to_string())?,
+        );
+        let fence = u64::try_from(fence_raw)
+            .map_err(|_| format!("corrupted negative fence in broker_dispatches: {fence_raw}"))?;
+        Ok(PgDispatchSlot {
+            caller: row.get("caller"),
+            operation_id,
+            binding_digest,
+            fence,
+            status: row.get("status"),
+            receipt: row.get("receipt"),
+            reconciliation_reason: row.get("reconciliation_reason"),
+        })
+    }
+
     pub async fn complete_async(
         &self,
         caller: &str,
@@ -601,10 +707,9 @@ impl PgDispatchJournal {
                 .owners
                 .lock()
                 .map_err(|_| "dispatch owner lock poisoned".to_string())?;
-            owners
+            *owners
                 .get(&slot)
                 .ok_or("journal handle does not own reservation")?
-                .clone()
         };
         let mut tx = self.begin_broker_tx().await?;
         let ks = Self::read_observed_kill_switch_tx(&mut tx, &self.tenant)
@@ -618,16 +723,18 @@ impl PgDispatchJournal {
             return Err("invalid broker completion transition".into());
         }
         let updated = sqlx::query(
-            "UPDATE broker_dispatch
-             SET status = 'COMPLETED', receipt = $6
-             WHERE tenant_id = $1 AND caller = $2 AND operation = $3
-               AND binding = $4 AND owner = $5 AND status = 'UNCERTAIN'",
+            "UPDATE broker_dispatches
+             SET status = 'COMPLETED',
+                 receipt = $6,
+                 updated_at = clock_timestamp()
+             WHERE tenant_id = $1 AND caller = $2 AND operation_id = $3
+               AND binding_digest = $4 AND owner_token = $5 AND status = 'UNCERTAIN'",
         )
         .bind(&self.tenant)
         .bind(caller)
         .bind(&operation.0[..])
         .bind(&binding.0[..])
-        .bind(&owner)
+        .bind(owner)
         .bind(receipt)
         .execute(&mut *tx)
         .await
@@ -642,6 +749,107 @@ impl PgDispatchJournal {
                 .lock()
                 .map_err(|_| "dispatch owner lock poisoned".to_string())?;
             owners.remove(&slot);
+        }
+        Ok(())
+    }
+
+    /// Finalize an `UNCERTAIN` or `RECONCILIATION_REQUIRED` slot using its persisted
+    /// monotonic fencing token. Permitted even while the global kill switch is engaged
+    /// so operators and crash reconcilers can clear stuck slots safely.
+    pub async fn complete_reconciled_async(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        if expected_fence == 0 {
+            return Err("expected_fence must be >= 1".into());
+        }
+        let expected_fence_i64 =
+            i64::try_from(expected_fence).map_err(|_| "expected_fence overflow".to_string())?;
+        let mut tx = self.begin_broker_tx().await?;
+        let updated = sqlx::query(
+            "UPDATE broker_dispatches
+             SET status = 'COMPLETED',
+                 fence = fence + 1,
+                 receipt = $6,
+                 reconciliation_reason = NULL,
+                 updated_at = clock_timestamp()
+             WHERE tenant_id = $1
+               AND caller = $2
+               AND operation_id = $3
+               AND binding_digest = $4
+               AND fence = $5
+               AND status IN ('UNCERTAIN', 'RECONCILIATION_REQUIRED')",
+        )
+        .bind(&self.tenant)
+        .bind(caller)
+        .bind(&operation.0[..])
+        .bind(&binding.0[..])
+        .bind(expected_fence_i64)
+        .bind(receipt)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if updated.rows_affected() != 1 {
+            return Err("invalid fenced broker reconciliation transition".into());
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        if let Ok(mut owners) = self.owners.lock() {
+            owners.remove(&(caller.to_owned(), operation));
+        }
+        Ok(())
+    }
+
+    /// Escalate an `UNCERTAIN` slot to `RECONCILIATION_REQUIRED` using its persisted
+    /// monotonic fencing token. Permitted even while the global kill switch is engaged.
+    pub async fn escalate_manual_reconciliation_async(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        if expected_fence == 0 {
+            return Err("expected_fence must be >= 1".into());
+        }
+        if reason.trim().is_empty() {
+            return Err("reconciliation reason is required".into());
+        }
+        let expected_fence_i64 =
+            i64::try_from(expected_fence).map_err(|_| "expected_fence overflow".to_string())?;
+        let mut tx = self.begin_broker_tx().await?;
+        let updated = sqlx::query(
+            "UPDATE broker_dispatches
+             SET status = 'RECONCILIATION_REQUIRED',
+                 fence = fence + 1,
+                 reconciliation_reason = $6,
+                 updated_at = clock_timestamp()
+             WHERE tenant_id = $1
+               AND caller = $2
+               AND operation_id = $3
+               AND binding_digest = $4
+               AND fence = $5
+               AND status = 'UNCERTAIN'",
+        )
+        .bind(&self.tenant)
+        .bind(caller)
+        .bind(&operation.0[..])
+        .bind(&binding.0[..])
+        .bind(expected_fence_i64)
+        .bind(reason)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if updated.rows_affected() != 1 {
+            return Err("invalid broker manual reconciliation escalation".into());
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        if let Ok(mut owners) = self.owners.lock() {
+            owners.remove(&(caller.to_owned(), operation));
         }
         Ok(())
     }
@@ -713,6 +921,36 @@ impl AsyncDispatchJournal for PgDispatchJournal {
     ) -> Result<(), String> {
         self.complete_async(caller, operation, binding, receipt)
             .await
+    }
+
+    async fn complete_reconciled(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        self.complete_reconciled_async(caller, operation, binding, expected_fence, receipt)
+            .await
+    }
+
+    async fn escalate_manual_reconciliation(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.escalate_manual_reconciliation_async(
+            caller,
+            operation,
+            binding,
+            expected_fence,
+            reason,
+        )
+        .await
     }
 }
 
@@ -796,6 +1034,46 @@ impl DispatchJournal for PgDispatchJournal {
         let handle = self.handle.clone();
         tokio::task::block_in_place(|| {
             handle.block_on(self.complete_async(caller, operation, binding, receipt))
+        })
+    }
+
+    fn complete_reconciled(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        let handle = self.handle.clone();
+        tokio::task::block_in_place(|| {
+            handle.block_on(self.complete_reconciled_async(
+                caller,
+                operation,
+                binding,
+                expected_fence,
+                receipt,
+            ))
+        })
+    }
+
+    fn escalate_manual_reconciliation(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        let handle = self.handle.clone();
+        tokio::task::block_in_place(|| {
+            handle.block_on(self.escalate_manual_reconciliation_async(
+                caller,
+                operation,
+                binding,
+                expected_fence,
+                reason,
+            ))
         })
     }
 }

@@ -66,7 +66,7 @@ impl Default for ReadinessState {
 #[derive(Clone)]
 struct AppState {
     journal: Option<Arc<dyn events::ProofJournal>>,
-    custody_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
+    receipt_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
     custody: Option<Arc<dyn custody_client::CustodyClient>>,
     pipeline: Arc<AskPipeline<Box<dyn ChunkStore>, Box<dyn LlmProvider>>>,
 }
@@ -117,44 +117,23 @@ async fn ask(
                 }
             }
             if let Some(journal) = &state.journal {
-                if state.custody_store.is_some() {
-                    match journal
-                        .record(&response.citation_proof)
-                        .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
-                        .await
-                    {
-                        Ok(receipt_id) => {
+                match journal
+                    .record(&response.citation_proof)
+                    .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
+                    .await
+                {
+                    Ok(receipt_id) => {
+                        if !receipt_id.is_empty() {
                             response.custody_receipt_id = Some(receipt_id);
                         }
-                        Err(err) => {
-                            tracing::error!(error = %err, "verified outbox persistence failed");
-                            return (
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                Json(json!({"error":"proof_journal_unavailable"})),
-                            )
-                                .into_response();
-                        }
                     }
-                } else {
-                    match journal
-                        .record_with_custody(&response.citation_proof)
-                        .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
-                        .await
-                    {
-                        Ok(custody_proof) => {
-                            response.custody_proof = custody_proof;
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                error = %err,
-                                "verified outbox persistence or custody sealing failed"
-                            );
-                            return (
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                Json(json!({"error":"proof_journal_unavailable"})),
-                            )
-                                .into_response();
-                        }
+                    Err(err) => {
+                        tracing::error!(error = %err, "verified outbox persistence failed");
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":"proof_journal_unavailable"})),
+                        )
+                            .into_response();
                     }
                 }
             }
@@ -222,14 +201,18 @@ async fn get_receipt(
     Extension(Tenant(tenant)): Extension<Tenant>,
     Path(receipt_id): Path<String>,
 ) -> Response {
-    let Some(store) = &state.custody_store else {
+    let Some(receipt_store) = &state.receipt_store else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "custody_receipts_disabled"})),
+            Json(json!({"error": "custody_receipts_not_configured"})),
         )
             .into_response();
     };
-    match store.get_receipt(&tenant, &receipt_id).await {
+    match receipt_store
+        .get_receipt(&tenant, &receipt_id)
+        .instrument(tracing::info_span!("arkhe.ask.custody.get_receipt"))
+        .await
+    {
         Ok(Some(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -240,7 +223,7 @@ async fn get_receipt(
             tracing::error!(error = %err, "custody receipt lookup failed");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "custody_store_unavailable"})),
+                Json(json!({"error": "custody_receipt_store_unavailable"})),
             )
                 .into_response()
         }
@@ -387,104 +370,45 @@ pub fn router_with_journal_and_snapshot_trust(
     telemetry::instrument(app.merge(public_routes(ReadinessState::default())))
 }
 
-/// Configuration adapter allowing [`router_with_custody`] to accept either
-/// an async [`ProofJournal`] + [`CustodyReceiptStore`] pair or a remote
-/// [`CustodyClient`] + optional [`SnapshotCheckpointTrust`].
-pub trait IntoCustodyRouterConfig {
-    #[allow(clippy::type_complexity)]
-    fn into_custody_router_config(
-        self,
-    ) -> (
-        Option<Arc<dyn events::ProofJournal>>,
-        Option<Arc<dyn custody::CustodyReceiptStore>>,
-        Option<Arc<dyn custody_client::CustodyClient>>,
-        Option<providers::invariant::SnapshotCheckpointTrust>,
-    );
-}
-
-impl<C: custody_client::CustodyClient + 'static> IntoCustodyRouterConfig
-    for (
-        Arc<C>,
-        Option<providers::invariant::SnapshotCheckpointTrust>,
-    )
+impl<J: events::ProofJournal + 'static, R: custody::CustodyReceiptStore + 'static>
+    IntoCustodyRouterTarget<Arc<R>> for Arc<J>
 {
-    fn into_custody_router_config(
-        self,
-    ) -> (
-        Option<Arc<dyn events::ProofJournal>>,
-        Option<Arc<dyn custody::CustodyReceiptStore>>,
-        Option<Arc<dyn custody_client::CustodyClient>>,
-        Option<providers::invariant::SnapshotCheckpointTrust>,
-    ) {
-        (None, None, Some(self.0), self.1)
+    fn into_custody_router_target(self, receipt_store: Arc<R>) -> CustodyRouterTarget {
+        CustodyRouterTarget {
+            journal: Some(self),
+            receipt_store: Some(receipt_store),
+            custody: None,
+            snapshot_trust: None,
+        }
     }
 }
 
-impl IntoCustodyRouterConfig
-    for (
-        Arc<dyn custody_client::CustodyClient>,
-        Option<providers::invariant::SnapshotCheckpointTrust>,
-    )
+impl IntoCustodyRouterTarget<Arc<dyn custody::CustodyReceiptStore>>
+    for Arc<dyn events::ProofJournal>
 {
-    fn into_custody_router_config(
+    fn into_custody_router_target(
         self,
-    ) -> (
-        Option<Arc<dyn events::ProofJournal>>,
-        Option<Arc<dyn custody::CustodyReceiptStore>>,
-        Option<Arc<dyn custody_client::CustodyClient>>,
-        Option<providers::invariant::SnapshotCheckpointTrust>,
-    ) {
-        (None, None, Some(self.0), self.1)
+        receipt_store: Arc<dyn custody::CustodyReceiptStore>,
+    ) -> CustodyRouterTarget {
+        CustodyRouterTarget {
+            journal: Some(self),
+            receipt_store: Some(receipt_store),
+            custody: None,
+            snapshot_trust: None,
+        }
     }
 }
 
-impl<J: events::ProofJournal + 'static, S: custody::CustodyReceiptStore + 'static>
-    IntoCustodyRouterConfig for (Arc<J>, Arc<S>)
-{
-    fn into_custody_router_config(
-        self,
-    ) -> (
-        Option<Arc<dyn events::ProofJournal>>,
-        Option<Arc<dyn custody::CustodyReceiptStore>>,
-        Option<Arc<dyn custody_client::CustodyClient>>,
-        Option<providers::invariant::SnapshotCheckpointTrust>,
-    ) {
-        (Some(self.0), Some(self.1), None, None)
-    }
-}
-
-impl IntoCustodyRouterConfig
-    for (
-        Arc<dyn events::ProofJournal>,
-        Arc<dyn custody::CustodyReceiptStore>,
-    )
-{
-    fn into_custody_router_config(
-        self,
-    ) -> (
-        Option<Arc<dyn events::ProofJournal>>,
-        Option<Arc<dyn custody::CustodyReceiptStore>>,
-        Option<Arc<dyn custody_client::CustodyClient>>,
-        Option<providers::invariant::SnapshotCheckpointTrust>,
-    ) {
-        (Some(self.0), Some(self.1), None, None)
-    }
-}
-
-/// Durable custody router supporting either async batched custody receipts
-/// (`ProofJournal` + `CustodyReceiptStore`) or a remote `arkhe-custody` client.
+/// Durable custody router supporting both async batched custody receipts
+/// (`GET /v1/ask/receipts/{receipt_id}`) and external `arkhe-custody` clients.
 pub fn router_with_custody<A, B>(
     store: Box<dyn ChunkStore>,
     llm: Box<dyn LlmProvider>,
     auth: Option<KeycloakAuth>,
-    a: A,
-    b: B,
-) -> Router
-where
-    (A, B): IntoCustodyRouterConfig,
-{
-    let (journal, custody_store, custody, snapshot_trust) = (a, b).into_custody_router_config();
-    let app = routes(store, llm, journal, custody_store, custody, snapshot_trust);
+    custody: Arc<dyn custody_client::CustodyClient>,
+    snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
+) -> Router {
+    let app = routes(store, llm, None, Some(custody), snapshot_trust);
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
@@ -500,18 +424,7 @@ pub fn router_with_readiness(
     journal: Option<Arc<dyn events::ProofJournal>>,
     readiness: ReadinessState,
 ) -> Router {
-    router_with_readiness_and_custody(store, llm, auth, journal, None, readiness)
-}
-
-pub fn router_with_readiness_and_custody(
-    store: Box<dyn ChunkStore>,
-    llm: Box<dyn LlmProvider>,
-    auth: Option<KeycloakAuth>,
-    journal: Option<Arc<dyn events::ProofJournal>>,
-    custody_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
-    readiness: ReadinessState,
-) -> Router {
-    let app = routes(store, llm, journal, custody_store, None, None);
+    let app = routes(store, llm, journal, None, None);
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
@@ -524,7 +437,7 @@ fn routes(
     store: Box<dyn ChunkStore>,
     llm: Box<dyn LlmProvider>,
     journal: Option<Arc<dyn events::ProofJournal>>,
-    custody_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
+    receipt_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
     custody: Option<Arc<dyn custody_client::CustodyClient>>,
     snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
 ) -> Router {
@@ -538,7 +451,7 @@ fn routes(
         .route("/v1/proofs/{receipt_id}", get(get_proof))
         .with_state(AppState {
             journal,
-            custody_store,
+            receipt_store,
             custody,
             pipeline: Arc::new(pipeline),
         })

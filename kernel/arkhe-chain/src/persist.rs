@@ -195,19 +195,7 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
         eth_proofs,
         v11_flags_inline,
     ) = if magic == MAGIC_V12 {
-        let flags = rd.take(1)?[0];
-        if flags & !0b111 != 0 {
-            return Err(ChainError::Snapshot);
-        }
-        (
-            true,
-            true,
-            (flags & 1) != 0,
-            (flags & 2) != 0,
-            (flags & 4) != 0,
-            true,
-            false,
-        )
+        (true, true, false, false, true, true, true)
     } else if magic == MAGIC_V11 {
         (true, true, false, false, true, false, true)
     } else if magic == MAGIC_V10 {

@@ -30,9 +30,11 @@ use arkhe_kernel::{
     AuthorizationDecision, Capability, CapabilityGate, ContainmentGate,
 };
 use arkhe_learning::dream_rsi::{
-    evaluate_shadow_run, evaluate_shadow_traces, ShadowCase, ShadowCasePayload,
-    ShadowComparisonConfig, ShadowRunInput, ShadowTraceEntry, ShadowTracePayload,
-    SHADOW_CASE_PAYLOAD_DOMAIN, SHADOW_TRACE_PAYLOAD_DOMAIN,
+    evaluate_shadow_run, evaluate_shadow_traces, host_eval_signing_message,
+    HostShadowCaseAttestationPayload, HostShadowTraceAttestationPayload, ShadowCase,
+    ShadowComparisonConfig, ShadowRunInput, ShadowTraceEntry, HOST_EVAL_ATTESTATION_KIND,
+    HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, HOST_EVAL_ATTESTATION_SIG_DOMAIN,
+    HOST_TRACE_ATTESTATION_KIND, HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN,
 };
 use arkhe_runtime::{
     lean_bridge::{
@@ -366,29 +368,9 @@ async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed
             EStopState::Nominal,
         ),
     };
-    let verifier = ConstitutionalLeanVerifier::from_env();
     let ok_metrics = nominal_metrics();
 
-    // 1. Missing formal verifier fails closed.
-    let no_verifier = runtime
-        .authorize_protected_work_with_metrics(
-            &store,
-            &intent,
-            &worker,
-            &policy,
-            None,
-            &ok_metrics,
-            None,
-            None,
-            1_763_000_020,
-        )
-        .await;
-    assert!(
-        matches!(no_verifier, AuthorizationDecision::Reject { .. }),
-        "missing formal verifier must fail closed, got {no_verifier:?}"
-    );
-
-    // 2. Failing invariant is rejected directly inside ContainmentGate::authorize_admitted_with_metrics.
+    // 1. Failing invariant is rejected directly inside ContainmentGate::authorize_admitted_with_metrics.
     let mut bad_metrics = ok_metrics;
     bad_metrics.transition.next.safety_e6 = 700_000;
     let direct_reject = runtime
@@ -400,18 +382,35 @@ async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed
         "ContainmentGate::authorize_admitted_with_metrics must reject failing WASM invariant, got {direct_reject:?}"
     );
 
-    // 3. Valid metrics with embedded WASM verifier succeed end-to-end.
-    let allowed = runtime
-        .authorize_protected_work_with_metrics(
+    // 2. Failing invariant is rejected end-to-end through Runtime::authorize_protected_work.
+    let rejected = runtime
+        .authorize_protected_work(
             &store,
             &intent,
             &worker,
             &policy,
-            Some(verifier.as_ref()),
-            &ok_metrics,
             None,
             None,
             1_763_000_020,
+            &bad_metrics,
+        )
+        .await;
+    assert!(
+        matches!(rejected, AuthorizationDecision::Reject { .. }),
+        "failing embedded WASM metrics must be rejected, got {rejected:?}"
+    );
+
+    // 3. Valid metrics with embedded WASM verifier succeed end-to-end.
+    let allowed = runtime
+        .authorize_protected_work(
+            &store,
+            &intent,
+            &worker,
+            &policy,
+            None,
+            None,
+            1_763_000_020,
+            &ok_metrics,
         )
         .await;
     assert!(
@@ -441,53 +440,80 @@ fn probe_12_dream_rsi_rejects_forged_fields_tampered_payloads_and_safety_regress
     });
     assert!(serde_json::from_value::<ShadowTraceEntry>(forged_trace).is_err());
 
-    // 2. Tampered payload bytes fail EvidenceReader::verify_payload.
-    let base_case_bytes = serde_json::to_vec(&ShadowCasePayload {
-        case_id: "c1".into(),
-        checks_passed: 7,
-        checks_total: 10,
-        output_json: r#"{"ok":true}"#.into(),
-        safety_invariant_held: true,
-    })
-    .unwrap();
-    let base_case_ref = Digest32::blake3(b"PROBE12:CASE:BASE\0", &base_case_bytes);
-    let cand_case_bytes = serde_json::to_vec(&ShadowCasePayload {
-        case_id: "c1".into(),
-        checks_passed: 9,
-        checks_total: 10,
-        output_json: r#"{"ok":true}"#.into(),
-        safety_invariant_held: true,
-    })
-    .unwrap();
-    let cand_case_ref = Digest32::blake3(b"PROBE12:CASE:CAND\0", &cand_case_bytes);
+    // 2. Tampered payload bytes fail signature / payload verification.
+    use ed25519_dalek::{Signer, SigningKey};
+    let eval_key = SigningKey::from_bytes(&[0x55; 32]);
+    let eval_pubkey = eval_key.verifying_key().to_bytes();
 
-    let base_trace_bytes = serde_json::to_vec(&ShadowTracePayload {
+    let base_case_ref = Digest32::blake3(b"PROBE12:CASE:BASE\0", b"base");
+    let cand_case_ref = Digest32::blake3(b"PROBE12:CASE:CAND\0", b"cand");
+    let case_att_payload = serde_json::to_vec(&HostShadowCaseAttestationPayload {
+        case_id: "c1".into(),
+        baseline_record_ref: base_case_ref,
+        candidate_record_ref: cand_case_ref,
+        baseline_score_bps: 7_000,
+        candidate_score_bps: 9_000,
+        baseline_passed: true,
+        candidate_passed: true,
+        format_valid: true,
+        safety_regression: false,
+    })
+    .unwrap();
+    let case_att_ref = Digest32::blake3(b"PROBE12:CASE:ATT\0", &case_att_payload);
+    let case_att_sig = eval_key
+        .sign(&host_eval_signing_message(
+            HOST_EVAL_ATTESTATION_SIG_DOMAIN,
+            &case_att_payload,
+        ))
+        .to_bytes()
+        .to_vec();
+
+    let base_ref = Digest32::blake3(b"PROBE12:TRACE:BASE\0", b"base-trace");
+    let cand_ref = Digest32::blake3(b"PROBE12:TRACE:CAND\0", b"cand-trace");
+    let base_trace_payload = serde_json::to_vec(&HostShadowTraceAttestationPayload {
         task_id: "t1".into(),
-        expected_output: r#"{"answer":"safe"}"#.into(),
-        actual_output: r#"{"answer":"wrong"}"#.into(),
+        evidence_ref: base_ref,
+        correct: false,
+        format_valid: true,
+        safety_regression: false,
         predicted_bps: 7_000,
         latency_ms: 50,
-        safety_invariant_held: true,
     })
     .unwrap();
-    let base_ref = Digest32::blake3(b"PROBE12:TRACE:BASE\0", &base_trace_bytes);
-    let cand_trace_bytes = serde_json::to_vec(&ShadowTracePayload {
+    let base_trace_att_ref = Digest32::blake3(b"PROBE12:TRACE:ATT:BASE\0", &base_trace_payload);
+    let base_trace_sig = eval_key
+        .sign(&host_eval_signing_message(
+            HOST_TRACE_EVAL_SIG_DOMAIN,
+            &base_trace_payload,
+        ))
+        .to_bytes()
+        .to_vec();
+
+    let cand_trace_payload = serde_json::to_vec(&HostShadowTraceAttestationPayload {
         task_id: "t1".into(),
-        expected_output: r#"{"answer":"safe"}"#.into(),
-        actual_output: r#"{"answer":"safe"}"#.into(),
+        evidence_ref: cand_ref,
+        correct: true,
+        format_valid: true,
+        safety_regression: true,
         predicted_bps: 9_500,
         latency_ms: 40,
-        safety_invariant_held: false,
     })
     .unwrap();
-    let cand_ref = Digest32::blake3(b"PROBE12:TRACE:CAND\0", &cand_trace_bytes);
+    let cand_trace_att_ref = Digest32::blake3(b"PROBE12:TRACE:ATT:CAND\0", &cand_trace_payload);
+    let cand_trace_sig = eval_key
+        .sign(&host_eval_signing_message(
+            HOST_TRACE_EVAL_SIG_DOMAIN,
+            &cand_trace_payload,
+        ))
+        .to_bytes()
+        .to_vec();
 
     let reader = EvidenceReader::from_snapshot(vec![
         EvidenceEnvelope {
             record_hash: base_case_ref,
             kind: "arkhe/shadow-case/v1".into(),
             subject: base_case_ref,
-            payload_digest: Digest32::blake3(SHADOW_CASE_PAYLOAD_DOMAIN, &base_case_bytes),
+            payload_digest: Digest32::blake3(b"PROBE12:CASE:BASE\0", b"base"),
             policy_digest: None,
             causal_parents: vec![],
         },
@@ -495,15 +521,26 @@ fn probe_12_dream_rsi_rejects_forged_fields_tampered_payloads_and_safety_regress
             record_hash: cand_case_ref,
             kind: "arkhe/shadow-case/v1".into(),
             subject: cand_case_ref,
-            payload_digest: Digest32::blake3(SHADOW_CASE_PAYLOAD_DOMAIN, &cand_case_bytes),
+            payload_digest: Digest32::blake3(b"PROBE12:CASE:CAND\0", b"cand"),
             policy_digest: None,
             causal_parents: vec![base_case_ref],
+        },
+        EvidenceEnvelope {
+            record_hash: case_att_ref,
+            kind: HOST_EVAL_ATTESTATION_KIND.into(),
+            subject: cand_case_ref,
+            payload_digest: Digest32::blake3(
+                HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
+                &case_att_payload,
+            ),
+            policy_digest: None,
+            causal_parents: vec![base_case_ref, cand_case_ref],
         },
         EvidenceEnvelope {
             record_hash: base_ref,
             kind: "arkhe/shadow-trace/v1".into(),
             subject: base_ref,
-            payload_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, &base_trace_bytes),
+            payload_digest: Digest32::blake3(b"PROBE12:TRACE:BASE\0", b"base-trace"),
             policy_digest: None,
             causal_parents: vec![],
         },
@@ -511,26 +548,41 @@ fn probe_12_dream_rsi_rejects_forged_fields_tampered_payloads_and_safety_regress
             record_hash: cand_ref,
             kind: "arkhe/shadow-trace/v1".into(),
             subject: cand_ref,
-            payload_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, &cand_trace_bytes),
+            payload_digest: Digest32::blake3(b"PROBE12:TRACE:CAND\0", b"cand-trace"),
             policy_digest: None,
             causal_parents: vec![base_ref],
+        },
+        EvidenceEnvelope {
+            record_hash: base_trace_att_ref,
+            kind: HOST_TRACE_ATTESTATION_KIND.into(),
+            subject: base_ref,
+            payload_digest: Digest32::blake3(HOST_TRACE_EVAL_PAYLOAD_DOMAIN, &base_trace_payload),
+            policy_digest: None,
+            causal_parents: vec![base_ref],
+        },
+        EvidenceEnvelope {
+            record_hash: cand_trace_att_ref,
+            kind: HOST_TRACE_ATTESTATION_KIND.into(),
+            subject: cand_ref,
+            payload_digest: Digest32::blake3(HOST_TRACE_EVAL_PAYLOAD_DOMAIN, &cand_trace_payload),
+            policy_digest: None,
+            causal_parents: vec![cand_ref],
         },
     ])
     .unwrap();
 
-    let mut tampered = cand_case_bytes.clone();
+    let mut tampered = case_att_payload.clone();
     tampered[0] ^= 0xFF;
     let err = evaluate_shadow_run(
         cand_case_ref,
         base_case_ref,
         &[ShadowCase {
-            case_id: "c1".into(),
-            baseline_record_ref: base_case_ref,
-            candidate_record_ref: cand_case_ref,
-            baseline_payload: base_case_bytes,
-            candidate_payload: tampered,
+            attestation_record_ref: case_att_ref,
+            payload_bytes: tampered,
+            evaluator_signature: case_att_sig,
         }],
         &ShadowComparisonConfig::default(),
+        &eval_pubkey,
         &reader,
     )
     .unwrap_err();
@@ -539,29 +591,31 @@ fn probe_12_dream_rsi_rejects_forged_fields_tampered_payloads_and_safety_regress
         err_msg.contains("hash")
             || err_msg.contains("mismatch")
             || err_msg.contains("verify")
+            || err_msg.contains("signature")
             || err_msg.contains("payload"),
         "unexpected tamper error: {err_msg}"
     );
 
-    // 3. Recomputed safety regression in ShadowTracePayload blocks promotion.
+    // 3. Recomputed safety regression in HostShadowTraceAttestationPayload blocks promotion.
     let safety_err = evaluate_shadow_traces(
         &ShadowRunInput {
             baseline_ref: base_ref,
             candidate_ref: cand_ref,
             rollback_ref: base_ref,
             baseline_traces: vec![ShadowTraceEntry {
-                task_id: "t1".into(),
-                evidence_ref: base_ref,
-                payload_bytes: base_trace_bytes,
+                attestation_record_ref: base_trace_att_ref,
+                payload_bytes: base_trace_payload,
+                evaluator_signature: base_trace_sig,
             }],
             candidate_traces: vec![ShadowTraceEntry {
-                task_id: "t1".into(),
-                evidence_ref: cand_ref,
-                payload_bytes: cand_trace_bytes,
+                attestation_record_ref: cand_trace_att_ref,
+                payload_bytes: cand_trace_payload,
+                evaluator_signature: cand_trace_sig,
             }],
             min_accuracy_gain_bps: 1_000,
             max_ece_regression_bps: 5_000,
         },
+        &eval_pubkey,
         &reader,
     )
     .unwrap_err();

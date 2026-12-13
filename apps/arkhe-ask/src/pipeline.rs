@@ -124,8 +124,6 @@ pub struct AskResponse {
     pub custody_receipt: Option<arkhe_custody::bundle::CustodyCommitResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody_receipt_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custody_proof: Option<crate::events::AskAnchorCustodyProof>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -288,7 +286,6 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
             },
             custody_receipt: None,
             custody_receipt_id: None,
-            custody_proof: None,
         })
     }
 }
