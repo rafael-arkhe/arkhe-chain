@@ -1,14 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "aa69a6d0009e98276267e43d664f1c7241dba96d83ef459a08f1159163a54f3f",
+      "abi_sha256": "b173ee9270cd7acc250546f3cb147a4c2bfa8554e4cb702474db11ce05a3eab2",
       "file": "ActionGate.json",
-      "file_sha256": "9077438bb6715a1dc813332fe1351dd687788a6baa676568dd6dc3138516148d"
-    },
-    "AgiN1GateFacade": {
-      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
-      "file": "AgiN1GateFacade.json",
-      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
+      "file_sha256": "d214db77b3998acc738874c5c5ebaf042e23149cc4bca8180354c9c76a1071a7"
     },
     "AgiN1GateFacade": {
       "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
@@ -21,9 +16,9 @@
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
     "PinnedSkillRegistry": {
-      "abi_sha256": "03426d0dba6740c30e221b8da47d9d753e056b8042e1ebd5c2230bc8c5b6eab0",
+      "abi_sha256": "b5d9fb804b4d0687ae0eabd098411b0d0a4ed4771a5e0ea164e7853aa4bafa29",
       "file": "PinnedSkillRegistry.json",
-      "file_sha256": "85d21c22ac4f4438f49581f7d6ef37c9b5bf42443e66e71c2d00b0f9dc5e2971"
+      "file_sha256": "93f9761b887d5738434760849039ee496ea30510c15b8a0ab2be5c8d1148fb5b"
     },
     "SafetyPlane": {
       "abi_sha256": "c7453b1f5c8b4b9ae533d451764c015210eedf4f1a3c6e5301fc77569e2d36e0",
