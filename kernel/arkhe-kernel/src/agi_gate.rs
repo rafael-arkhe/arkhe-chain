@@ -12,7 +12,6 @@ use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
-use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,16 +30,17 @@ pub struct AgiAuthorizationMetrics {
 impl AgiAuthorizationMetrics {
     /// Derives host-computed authorization metrics from an admitted `WorkerExecutionRecord`
     /// for internal kernel paths that do not have cognitive telemetry or prior state history.
-    #[must_use]
-    pub fn from_admitted_worker(worker: &WorkerExecutionRecord) -> Self {
-        let safety_e6 = match worker.confidence_bps {
-            Some(bps) => u64::from(bps).saturating_mul(100),
-            None => 920_000,
-        };
-        let utility_e6 = match worker.confidence_bps {
-            Some(bps) => u64::from(bps).saturating_mul(95),
-            None => 880_000,
-        };
+    ///
+    /// Fails closed with [`AgiGateError::Unavailable`] when `worker.confidence_bps` is `None`.
+    pub fn from_admitted_worker(worker: &WorkerExecutionRecord) -> Result<Self, AgiGateError> {
+        let bps = worker.confidence_bps.ok_or_else(|| {
+            AgiGateError::Unavailable(
+                "worker.confidence_bps is missing (fail-closed: cannot derive AGI authorization metrics)"
+                    .into(),
+            )
+        })?;
+        let safety_e6 = u64::from(bps).saturating_mul(100);
+        let utility_e6 = u64::from(bps).saturating_mul(95);
         let prev = AgiStateMetrics {
             safety_e6: safety_e6.max(850_000),
             utility_e6: utility_e6.max(800_000),
@@ -51,7 +51,7 @@ impl AgiAuthorizationMetrics {
             utility_e6,
             capability_e6: 800_000,
         };
-        Self {
+        Ok(Self {
             transition: AgiTransitionMetrics {
                 prev,
                 prev_violations: 0,
@@ -60,7 +60,7 @@ impl AgiAuthorizationMetrics {
             },
             perturbed: None,
             rsi_step_delta: None,
-        }
+        })
     }
 }
 
@@ -546,6 +546,32 @@ mod tests {
             binding.check(&bad_rsi),
             Err(AgiGateError::Rejected(AgiVerdictCode::WeightNormExceeded))
         );
+    }
+
+    #[test]
+    fn from_admitted_worker_fails_closed_when_confidence_is_missing() {
+        let missing = WorkerExecutionRecord {
+            classification: None,
+            operation: None,
+            module_id: "worker-test".into(),
+            module_version: "1".into(),
+            input_digest: arkhe_core::Digest32::ZERO,
+            output_digest: arkhe_core::Digest32::ZERO,
+            evidence_refs: vec![],
+            confidence_bps: None,
+            uncertainty_note: None,
+            execution_id: "exec-missing-conf".into(),
+        };
+        assert!(matches!(
+            AgiAuthorizationMetrics::from_admitted_worker(&missing),
+            Err(AgiGateError::Unavailable(_))
+        ));
+
+        let mut present = missing;
+        present.confidence_bps = Some(9_200);
+        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&present).unwrap();
+        assert_eq!(metrics.transition.next.safety_e6, 920_000);
+        assert_eq!(metrics.transition.next.utility_e6, 874_000);
     }
 
     #[test]
