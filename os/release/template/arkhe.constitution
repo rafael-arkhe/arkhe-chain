@@ -1,9 +1,0 @@
-# Constituição Imutável do Arkhe OS & AGI-P2P
-Versão: 1.0.0
-Identificador: arkhe:constitution:v1
-
-Artigo 1 - Invariantes Fundamentais:
-1. Nenhuma ação de IA é executada sem evidência prévia assinada (Fail-Closed).
-2. Toda evidência de inferência é comitada em Merkle Mountain Range (MMR).
-3. A integridade epistêmica e a segurança econômica são não-substituíveis.
-4. Qualquer tentativa de enfraquecimento de invariantes resulta em quarentena imediata.

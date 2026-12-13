@@ -105,6 +105,7 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
             )
 
     domain_crates: dict[str, dict] = registry.get("domain_crates", {})
+    os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
     for crate_name, rel_dir in manifests:
         if crate_name == "arkhe-solana-billing" and crate_name in domain_crates:
             owner_repo = domain_crates[crate_name]["owner_repo"]
@@ -114,12 +115,26 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
                     f"Crate Solana canônico {crate_name!r} proibido em {repo_name} "
                     f"({rel_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
                 )
+        if crate_name in domain_crates and domain_crates[crate_name].get("owner_repo") == os_repo:
+            owner_repo = domain_crates[crate_name]["owner_repo"]
+            canonical_path = domain_crates[crate_name]["canonical_path"]
+            if repo_name != owner_repo:
+                errors.append(
+                    f"Crate OS canônico (AGPL-3.0-only) {crate_name!r} proibido em {repo_name} "
+                    f"({rel_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
+                )
 
     solana_repo = registry.get("repositories", {}).get("arkhe-solana", {}).get("repo")
     if solana_repo and repo_name != solana_repo and (repo_root / "solana").exists():
         errors.append(
             f"Espelho Solana proibido em {repo_name} (diretório 'solana/' encontrado); "
             f"repositório Solana canônico único: {solana_repo}"
+        )
+
+    if os_repo and repo_name != os_repo and (repo_root / "os").exists():
+        errors.append(
+            f"Espelho OS (AGPL-3.0-only) proibido em {repo_name} (diretório 'os/' encontrado); "
+            f"repositório OS canônico único: {os_repo}"
         )
 
     errors.extend(validate_constitutional_manifest(repo_root, repo_name, registry))

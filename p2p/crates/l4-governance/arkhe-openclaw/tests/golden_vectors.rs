@@ -1,0 +1,63 @@
+//! Vetores de referência (golden vectors) para separadores de domínio e hash CBOR canônico
+//! do crate `arkhe-openclaw`.
+
+use arkhe_core::{hash_blake3, to_canonical_cbor};
+use arkhe_openclaw::bft::{
+    BFT_APPROVAL_RECEIPT_DOMAIN, BFT_VOTE_DOMAIN, EQUIVOCATION_PROOF_DOMAIN,
+    QUORUM_CERTIFICATE_DOMAIN, VALIDATOR_SET_DOMAIN,
+};
+use arkhe_openclaw::gate::HUMAN_QUORUM_DOMAIN;
+use arkhe_openclaw::proposal::{SelfImprovementProposal, PROPOSAL_HASH_DOMAIN};
+
+#[test]
+fn test_openclaw_domain_separator_constants_are_canonical() {
+    assert_eq!(
+        PROPOSAL_HASH_DOMAIN,
+        "ARKHE:OPENCLAW:SELF_IMPROVEMENT_PROPOSAL:v1"
+    );
+    assert_eq!(VALIDATOR_SET_DOMAIN, "ARKHE:OPENCLAW:VALIDATOR_SET:v1");
+    assert_eq!(BFT_VOTE_DOMAIN, "ARKHE:OPENCLAW:BFT_VOTE:v2");
+    assert_eq!(
+        QUORUM_CERTIFICATE_DOMAIN,
+        "ARKHE:OPENCLAW:QUORUM_CERTIFICATE:v1"
+    );
+    assert_eq!(
+        EQUIVOCATION_PROOF_DOMAIN,
+        "ARKHE:OPENCLAW:EQUIVOCATION_PROOF:v1"
+    );
+    assert_eq!(
+        BFT_APPROVAL_RECEIPT_DOMAIN,
+        "ARKHE:OPENCLAW:BFT_APPROVAL_RECEIPT:v1"
+    );
+    assert_eq!(
+        HUMAN_QUORUM_DOMAIN,
+        "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v1"
+    );
+}
+
+#[test]
+fn test_self_improvement_proposal_canonical_cbor_golden_vector() {
+    let eval_verdict_hash = hash_blake3(b"arkhe-openclaw-golden-verdict-v1");
+    let proposal = SelfImprovementProposal::new(
+        "agent-alpha".to_string(),
+        "Fine-tuned LoRA weights for math reasoning".to_string(),
+        "bafk2-blake3-lora-v1".to_string(),
+        eval_verdict_hash,
+        1_770_000_000,
+    );
+
+    assert!(proposal.verify_id());
+    assert_eq!(proposal.proposal_id, proposal.compute_id());
+    assert_eq!(proposal.proposal_id, proposal.expected_proposal_id());
+
+    // Garante que a serialização AKG-CBOR-v1 da proposta permanece livre de pontos flutuantes.
+    let cbor_bytes = to_canonical_cbor(&proposal)
+        .expect("serialização AKG-CBOR-v1 de SelfImprovementProposal não deve falhar");
+    assert!(!cbor_bytes.is_empty());
+
+    assert_eq!(
+        proposal.proposal_id.to_string(),
+        "25b6be148455dcdfde942557634ebbdd30af6904cdc78523abdde0adea4ad457",
+        "hash canônico da proposta divergiu do vetor de referência"
+    );
+}
