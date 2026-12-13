@@ -135,6 +135,8 @@ pub struct TeeSpdxReceipt {
     pub verified_at_unix_secs: u64,
 }
 
+/// Pinned RISC Zero zkVM guest ELF image ID for `arkhe/spdx23-obligations/v2-zk`.
+///
 /// Updated deterministically by `scripts/build-spdx-zk-guest.sh` and verified in CI
 /// against `risc0_binfmt::compute_image_id(SPDX_ZK_GUEST_ELF)`.
 pub const PINNED_SPDX_ZK_IMAGE_ID: [u8; 32] = [

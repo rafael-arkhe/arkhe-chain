@@ -653,7 +653,7 @@ async fn isolated_http_pool_serves_readyz_and_ask_while_worker_pool_is_wedged() 
         include_str!("../migrations/004_outbox_trace_context.sql"),
         include_str!("../migrations/005_proof_anchor_custody.sql"),
         include_str!("../migrations/006_custody_batches_and_receipts.sql"),
-        include_str!("../migrations/006_rls_and_roles.sql"),
+        include_str!("../migrations/007_rls_and_roles.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&setup_pool).await.unwrap();
     }
