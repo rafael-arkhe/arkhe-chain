@@ -75,5 +75,34 @@ describe('MatrixTabComponent', () => {
     const closeBtn = dialog?.querySelector('button[aria-label="Fechar detalhes da verificação"]') as HTMLButtonElement;
     closeBtn.click();
     expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    // WCAG 2.2 consolidated primitive checks
+    expect(searchInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(searchInput.classList.contains('arkhe-form-control')).toBe(true);
+
+    const allFilterBtn = Array.from(el.querySelectorAll('button')).find(b => b.textContent?.includes('Todos'));
+    expect(allFilterBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(allFilterBtn?.classList.contains('arkhe-chip-active-brand')).toBe(true);
+    expect(failFilterBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    fixture.componentRef.setInput('matrixFilter', 'pass');
+    fixture.detectChanges();
+    const passFilterBtn = Array.from(el.querySelectorAll('button')).find(b => b.textContent?.includes('Aprovados'));
+    expect(passFilterBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(passFilterBtn?.classList.contains('arkhe-chip-active-pass')).toBe(true);
+
+    fixture.componentRef.setInput('matrixFilter', 'warn');
+    fixture.detectChanges();
+    const warnFilterBtn = Array.from(el.querySelectorAll('button')).find(b => b.textContent?.includes('Avisos'));
+    expect(warnFilterBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(warnFilterBtn?.classList.contains('arkhe-chip-active-warn')).toBe(true);
+
+    fixture.componentRef.setInput('matrixFilter', 'fail');
+    fixture.detectChanges();
+    expect(failFilterBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(failFilterBtn?.classList.contains('arkhe-chip-active-fail')).toBe(true);
+
+    const countStatus = el.querySelector('arkhe-status-region [role="status"]');
+    expect(countStatus?.getAttribute('aria-live')).toBe('polite');
   });
 });

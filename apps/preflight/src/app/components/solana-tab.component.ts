@@ -1,5 +1,11 @@
-import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
+import {
+  ArkheFormFieldComponent,
+  ArkheIconButtonComponent,
+  ArkheStatusRegionComponent,
+  ArkheToggleButtonDirective,
+} from '@arkhe/preflight-a11y';
 import {ArkheLedger} from '../models/arkhe.types';
 import {
   OnChainAnchorProgress,
@@ -12,7 +18,13 @@ import {
 @Component({
   selector: 'app-solana-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [
+    MatIconModule,
+    ArkheFormFieldComponent,
+    ArkheIconButtonComponent,
+    ArkheStatusRegionComponent,
+    ArkheToggleButtonDirective,
+  ],
   template: `
     <div class="space-y-6">
       <!-- Top Status & Cluster Bar -->
@@ -46,6 +58,7 @@ import {
             @for (c of availableClusters(); track c.id) {
               <button
                 type="button"
+                [arkheToggleButton]="solanaCluster() === c.id"
                 (click)="switchCluster.emit(c.id)"
                 class="px-2.5 py-1 rounded-lg text-xs font-mono transition-colors cursor-pointer"
                 [class.bg-emerald-500]="solanaCluster() === c.id"
@@ -84,13 +97,13 @@ import {
               <div class="text-xs text-slate-400 mt-0.5 font-mono flex items-center gap-2">
                 @if (solanaWallet().publicKey) {
                   <span>Chave Pública: <strong class="text-purple-300">{{ solanaWallet().publicKey?.slice(0, 8) }}…{{ solanaWallet().publicKey?.slice(-8) }}</strong></span>
-                  <button
-                    type="button"
-                    (click)="copyPublicKey.emit(solanaWallet().publicKey || '')"
-                    class="text-slate-400 hover:text-white cursor-pointer"
-                    title="Copiar chave pública">
-                    <mat-icon class="text-xs" svgIcon="content_copy"></mat-icon>
-                  </button>
+                  <arkhe-icon-button
+                    ariaLabel="Copiar chave pública"
+                    title="Copiar chave pública"
+                    buttonClass="text-slate-400 hover:text-white rounded p-0.5"
+                    (pressed)="copyPublicKey.emit(solanaWallet().publicKey || '')">
+                    <mat-icon class="text-xs" aria-hidden="true" svgIcon="content_copy"></mat-icon>
+                  </arkhe-icon-button>
                 } @else {
                   <span>Nenhuma carteira ativa</span>
                 }
@@ -165,8 +178,8 @@ import {
             type="button"
             (click)="anchorToSolana.emit()"
             [disabled]="anchorProgress().active"
-            class="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs shadow-lg shadow-emerald-950/50 cursor-pointer disabled:opacity-50">
-            <mat-icon class="text-base" [svgIcon]="anchorProgress().active ? 'hourglass_top' : 'rocket_launch'"></mat-icon>
+            class="arkhe-btn-success flex items-center gap-2 px-5 py-2.5 rounded-xl font-bold text-xs shadow-lg shadow-emerald-950/50 cursor-pointer disabled:opacity-50">
+            <mat-icon class="text-base" aria-hidden="true" [svgIcon]="anchorProgress().active ? 'hourglass_top' : 'rocket_launch'"></mat-icon>
             <span>{{ anchorProgress().active ? 'Ancorando na Blockchain…' : 'Ancorar Ledger na Solana Agora' }}</span>
           </button>
         </div>
@@ -240,42 +253,48 @@ import {
               </div>
             }
           </div>
-        } @else if (anchorProgress().step !== 'idle') {
-          <div
-            class="p-4 rounded-xl border text-xs font-mono space-y-2"
-            [class.bg-emerald-950/40]="anchorProgress().step === 'completed'"
-            [class.border-emerald-800]="anchorProgress().step === 'completed'"
-            [class.text-emerald-200]="anchorProgress().step === 'completed'"
-            [class.bg-cyan-950/40]="anchorProgress().active"
-            [class.border-cyan-800]="anchorProgress().active"
-            [class.text-cyan-200]="anchorProgress().active">
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2">
-                <mat-icon class="text-sm" [svgIcon]="anchorProgress().step === 'completed' ? 'check_circle' : 'sync'"></mat-icon>
-                <strong class="font-bold">{{ anchorProgress().stepMessage }}</strong>
-              </div>
-              <span class="text-[10px] uppercase font-bold px-2 py-0.5 rounded bg-black/40">
-                Etapa: {{ anchorProgress().step }}
-              </span>
-            </div>
-
-            @if (anchorProgress().txSignature) {
-              <div class="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
-                <div class="truncate">
-                  Assinatura: <strong class="text-white">{{ anchorProgress().txSignature }}</strong>
-                </div>
-                <a
-                  [href]="'https://explorer.solana.com/tx/' + anchorProgress().txSignature + '?cluster=' + solanaCluster()"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="inline-flex items-center gap-1 text-[11px] text-emerald-400 hover:text-emerald-300 underline font-bold">
-                  <span>Ver no Solana Explorer</span>
-                  <mat-icon class="text-xs" svgIcon="open_in_new"></mat-icon>
-                </a>
-              </div>
-            }
-          </div>
         }
+
+        <arkhe-status-region
+          ariaLabel="Progresso da ancoragem Solana"
+          [announcement]="anchorStatusAnnouncement() ?? ''">
+          @if (anchorProgress().step !== 'idle' && anchorProgress().step !== 'error') {
+            <div
+              class="p-4 rounded-xl border text-xs font-mono space-y-2"
+              [class.bg-emerald-950/40]="anchorProgress().step === 'completed'"
+              [class.border-emerald-800]="anchorProgress().step === 'completed'"
+              [class.text-emerald-200]="anchorProgress().step === 'completed'"
+              [class.bg-cyan-950/40]="anchorProgress().active"
+              [class.border-cyan-800]="anchorProgress().active"
+              [class.text-cyan-200]="anchorProgress().active">
+              <div class="flex items-center justify-between">
+                <div class="flex items-center gap-2">
+                  <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="anchorProgress().step === 'completed' ? 'check_circle' : 'sync'"></mat-icon>
+                  <strong class="font-bold">{{ anchorProgress().stepMessage }}</strong>
+                </div>
+                <span class="text-[10px] uppercase font-bold px-2 py-0.5 rounded bg-black/40">
+                  Etapa: {{ anchorProgress().step }}
+                </span>
+              </div>
+
+              @if (anchorProgress().txSignature) {
+                <div class="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
+                  <div class="truncate">
+                    Assinatura: <strong class="text-white">{{ anchorProgress().txSignature }}</strong>
+                  </div>
+                  <a
+                    [href]="'https://explorer.solana.com/tx/' + anchorProgress().txSignature + '?cluster=' + solanaCluster()"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex items-center gap-1 text-[11px] text-emerald-400 hover:text-emerald-300 underline font-bold">
+                    <span>Ver no Solana Explorer</span>
+                    <mat-icon class="text-xs" aria-hidden="true" svgIcon="open_in_new"></mat-icon>
+                  </a>
+                </div>
+              }
+            </div>
+          }
+        </arkhe-status-region>
       </div>
 
       <!-- Deep On-Chain Transaction Inspector -->
@@ -311,30 +330,39 @@ import {
 
         <!-- Search Input Box -->
         <div class="flex items-center gap-2">
-          <div class="relative flex-1">
-            <label for="solana-tx-signature-input" class="sr-only">Assinatura base58 da transação Solana</label>
-            <mat-icon class="absolute left-3 top-2.5 text-[color:var(--arkhe-dark-text-muted)] text-sm" aria-hidden="true" svgIcon="search"></mat-icon>
-            <input
-              id="solana-tx-signature-input"
+          <div class="flex-1">
+            <arkhe-form-field
+              controlId="solana-tx-signature-input"
+              label="Assinatura base58 da transação Solana"
+              [visuallyHiddenLabel]="true"
               type="text"
               placeholder="Insira a assinatura base58 da transação Solana (64 bytes)..."
               [value]="inspectSearchSignature()"
-              (input)="onSignatureInput($event)"
-              (keyup.enter)="inspectTransaction.emit(undefined)"
-              class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 font-mono placeholder-slate-400 focus:border-cyan-500">
+              controlClass="w-full bg-slate-950 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 font-mono focus:border-cyan-500"
+              (valueChange)="inspectSearchSignatureChange.emit($event)"
+              (enterPressed)="inspectTransaction.emit(undefined)">
+              <mat-icon
+                arkheFieldPrefix
+                class="absolute left-3 top-2.5 text-[color:var(--arkhe-dark-text-muted)] text-sm pointer-events-none"
+                aria-hidden="true"
+                svgIcon="search"></mat-icon>
+            </arkhe-form-field>
           </div>
           <button
             type="button"
             (click)="inspectTransaction.emit(undefined)"
             [disabled]="isInspectingTx()"
-            class="flex items-center gap-1 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs cursor-pointer disabled:opacity-50">
-            <mat-icon class="text-sm" svgIcon="manage_search"></mat-icon>
+            class="arkhe-btn-primary flex items-center gap-1 px-4 py-2 rounded-xl font-bold text-xs cursor-pointer disabled:opacity-50">
+            <mat-icon class="text-sm" aria-hidden="true" svgIcon="manage_search"></mat-icon>
             <span>{{ isInspectingTx() ? 'Consultando…' : 'Inspecionar On-Chain' }}</span>
           </button>
         </div>
 
         <!-- Inspection Output Dashboard -->
-        @if (inspectedTx(); as tx) {
+        <arkhe-status-region
+          ariaLabel="Resultado da inspeção de transação Solana"
+          [announcement]="inspectionStatusAnnouncement() ?? ''">
+          @if (inspectedTx(); as tx) {
           <div class="space-y-4">
             @if (!tx.fetching && (tx.error || !tx.found)) {
               <div
@@ -488,7 +516,8 @@ import {
               }
             </div>
           </div>
-        }
+          }
+        </arkhe-status-region>
       </div>
     </div>
   `,
@@ -515,8 +544,25 @@ export class SolanaTabComponent {
   readonly inspectSearchSignatureChange = output<string>();
   readonly inspectTransaction = output<string | undefined>();
 
-  onSignatureInput(event: Event): void {
-    const target = event.target as HTMLInputElement | null;
-    this.inspectSearchSignatureChange.emit(target?.value ?? '');
-  }
+  readonly anchorStatusAnnouncement = computed(() => {
+    const progress = this.anchorProgress();
+    if (progress.step === 'idle' || progress.step === 'error') {
+      return null;
+    }
+    return progress.stepMessage || `Etapa de ancoragem: ${progress.step}.`;
+  });
+
+  readonly inspectionStatusAnnouncement = computed(() => {
+    const tx = this.inspectedTx();
+    if (!tx || tx.fetching) {
+      return null;
+    }
+    if (tx.error || !tx.found) {
+      return tx.error || 'Transação não encontrada no RPC selecionado.';
+    }
+    const i5 = tx.found && !tx.err ? 'PASS' : 'FAIL';
+    const i6 = tx.commitmentMatches ? 'PASS' : 'FAIL';
+    const i7 = tx.blockTimeCompliesWithGeneratedAt ? 'PASS' : 'FAIL';
+    return `Inspeção concluída: I5 ${i5}, I6 ${i6}, I7 ${i7}.`;
+  });
 }

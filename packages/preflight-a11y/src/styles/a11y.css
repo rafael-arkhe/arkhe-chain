@@ -3,6 +3,9 @@
   --arkhe-a11y-focus-width: 2px;
   --arkhe-a11y-focus-offset: 2px;
   --arkhe-a11y-placeholder-color: var(--arkhe-dark-text-muted, #94a3b8);
+  --arkhe-a11y-input-border: var(--arkhe-input-border, #71717a);
+  --arkhe-a11y-input-error-border: var(--arkhe-error, #fb7185);
+  --arkhe-a11y-dropzone-border: var(--arkhe-primary, #22d3ee);
 }
 
 @layer base {
@@ -43,8 +46,74 @@
   outline-offset: var(--arkhe-a11y-focus-offset, 2px);
 }
 
+/* SC 1.4.11: >= 3:1 resting dashed border on dark surfaces */
+.arkhe-file-upload-dropzone {
+  border-width: 1px;
+  border-style: dashed;
+  border-color: var(--arkhe-a11y-dropzone-border, #22d3ee);
+}
+
+.arkhe-file-upload-dropzone.arkhe-file-upload-dragging {
+  border-color: var(--arkhe-primary-hover, #67e8f9);
+}
+
+/* SC 1.4.11: >= 3.8:1 form control boundary on dark inputs */
+.arkhe-form-control {
+  border-width: 1px;
+  border-style: solid;
+  border-color: var(--arkhe-a11y-input-border, #71717a);
+}
+
+.arkhe-form-control[aria-invalid="true"] {
+  border-color: var(--arkhe-a11y-input-error-border, #fb7185);
+}
+
 .arkhe-placeholder-contrast::placeholder,
 .placeholder-slate-400::placeholder {
   color: var(--arkhe-a11y-placeholder-color, #94a3b8);
   opacity: 1;
+}
+
+/* SC 1.4.3 (G18): >= 4.5:1 text contrast on primary/success action buttons */
+.arkhe-btn-primary {
+  background-color: var(--arkhe-primary, #22d3ee);
+  color: var(--arkhe-on-primary, #09090b);
+}
+
+.arkhe-btn-primary:hover:not(:disabled) {
+  background-color: var(--arkhe-primary-hover, #67e8f9);
+}
+
+.arkhe-btn-success {
+  background: linear-gradient(
+    to right,
+    var(--arkhe-tertiary, #2dd4bf),
+    var(--arkhe-primary, #22d3ee)
+  );
+  color: var(--arkhe-on-primary, #09090b);
+}
+
+.arkhe-btn-success:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+/* SC 1.4.3 (G18): >= 4.5:1 text contrast on active toggle/filter chips */
+.arkhe-chip-active-brand {
+  background-color: var(--arkhe-primary, #22d3ee);
+  color: var(--arkhe-on-primary, #09090b);
+}
+
+.arkhe-chip-active-pass {
+  background-color: var(--arkhe-tertiary, #2dd4bf);
+  color: var(--arkhe-on-primary, #09090b);
+}
+
+.arkhe-chip-active-warn {
+  background-color: var(--arkhe-warning, #fbbf24);
+  color: var(--arkhe-on-primary, #09090b);
+}
+
+.arkhe-chip-active-fail {
+  background-color: var(--arkhe-error, #fb7185);
+  color: var(--arkhe-on-primary, #09090b);
 }

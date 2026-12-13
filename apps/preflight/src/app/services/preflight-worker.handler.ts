@@ -36,6 +36,19 @@ export function createPreflightWorkerHandler(
               sha256(bytes),
               Promise.resolve(scanJumbfC2pa(bytes))
             ]);
+            const c2paParsed = jumbfScan.detected
+              ? await parseC2paManifestWithWasm(bytes, digest)
+              : {
+                  hasManifest: false,
+                  status: {
+                    integrity: 'missing',
+                    signature: 'missing',
+                    hard_binding: 'missing',
+                    trust: 'missing',
+                  },
+                  manifestDetail: null,
+                  parseError: undefined,
+                };
             audioDigests.set(message.audioId, digest);
             audioJumbfScans.set(message.audioId, jumbfScan);
             postResponse({
@@ -43,7 +56,11 @@ export function createPreflightWorkerHandler(
               requestId: message.requestId,
               audioId: message.audioId,
               sha256: digest,
-              jumbfScan
+              jumbfScan,
+              c2paStatus: c2paParsed.status,
+              c2paManifestDetail: c2paParsed.manifestDetail,
+              hasC2paManifest: c2paParsed.hasManifest,
+              c2paError: c2paParsed.parseError
             });
             return;
           }

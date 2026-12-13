@@ -1473,7 +1473,17 @@ export async function runPreflightVerificationCore(
         if (effectivePolicy === 'signer_trusted') {
           ok = baseOk && !!v.trust && ACCEPTED_TRUST_STATUSES.has(v.trust);
         }
+        const detail = `integrity=${v.integrity} signature=${v.signature} hard_binding=${v.hard_binding} trust=${v.trust} policy=${effectivePolicy}`;
+        checks.push({
+          id: `I10v${suffix}`,
+          name: `C2PA verificado ${suffix}`,
+          result: ok ? 'PASS' : 'FAIL',
+          detail,
+          severity: ok ? 'external' : 'hard',
+          category: 'c2pa'
+        });
       }
+    }
 
     // I10c
     if (ledger.c2pa && verifiedData.A && verifiedData.B) {
@@ -1508,6 +1518,11 @@ export async function runPreflightVerificationCore(
           checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'declarado ≠ verificado', severity: 'hard', category: 'c2pa'});
         }
       }
+    } else if (ledger.c2pa) {
+      checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'NOT_CHECKED', detail: 'verificação incompleta', severity: 'external', category: 'c2pa'});
+    } else {
+      checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'bloco c2pa ausente', severity: 'hard', category: 'c2pa'});
+    }
     }
   } else {
     // sanity mode

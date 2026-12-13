@@ -373,7 +373,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     fixture.detectChanges();
 
     const fileInputs = Array.from(
-      fixture.nativeElement.querySelectorAll('app-accessible-file-upload input[type="file"]')
+      fixture.nativeElement.querySelectorAll('arkhe-file-upload input[type="file"]')
     ) as HTMLInputElement[];
 
     expect(fileInputs.length).toBe(2);
@@ -773,5 +773,35 @@ describe('App (Arkhe Preflight Studio)', () => {
     const missingBanner = el.querySelector('[data-testid="jumbf-missing-A"]');
     expect(missingBanner).toBeTruthy();
     expect(missingBanner?.textContent).toContain('unsigned-recording.wav');
+  });
+
+  it('exposes aria-current="page" on active sub-nav buttons and aria-pressed on the Online/Offline toggle', () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const subNav = el.querySelector('nav[aria-label="Subseções de Verificação"]');
+    expect(subNav).toBeTruthy();
+
+    const subNavButtons = Array.from(subNav!.querySelectorAll('button'));
+    const cockpitBtn = subNavButtons.find(b => b.textContent?.includes('Cockpit'));
+    const matrixBtn = subNavButtons.find(b => b.textContent?.includes('Matriz'));
+    expect(cockpitBtn?.getAttribute('aria-current')).toBe('page');
+    expect(matrixBtn?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('matrix');
+    fixture.detectChanges();
+    expect(cockpitBtn?.getAttribute('aria-current')).toBeNull();
+    expect(matrixBtn?.getAttribute('aria-current')).toBe('page');
+
+    const onlineToggle = Array.from(el.querySelectorAll('button')).find(b =>
+      b.textContent?.includes('Offline') || b.textContent?.includes('Online')
+    );
+    expect(onlineToggle).toBeTruthy();
+    expect(onlineToggle?.getAttribute('aria-pressed')).toBe('false');
+    onlineToggle!.click();
+    fixture.detectChanges();
+    expect(onlineToggle?.getAttribute('aria-pressed')).toBe('true');
   });
 });

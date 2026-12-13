@@ -32,13 +32,23 @@ describe('CalibrationTabComponent', () => {
     expect(el.textContent).toContain('Aprova Portão');
 
     const trialsInput = el.querySelector('#cp-trials-input') as HTMLInputElement;
+    expect(trialsInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(trialsInput.classList.contains('arkhe-form-control')).toBe(true);
+    expect(trialsInput.type).toBe('number');
     trialsInput.value = '200';
     trialsInput.dispatchEvent(new Event('input'));
     expect(trialsSpy).toHaveBeenCalledWith('200');
 
     const failuresInput = el.querySelector('#cp-failures-input') as HTMLInputElement;
+    expect(failuresInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(failuresInput.classList.contains('arkhe-form-control')).toBe(true);
+    expect(failuresInput.type).toBe('number');
     failuresInput.value = '3';
     failuresInput.dispatchEvent(new Event('input'));
     expect(failuresSpy).toHaveBeenCalledWith('3');
+
+    const statusRegion = el.querySelector('arkhe-status-region [role="status"]');
+    expect(statusRegion?.getAttribute('aria-live')).toBe('polite');
+    expect(statusRegion?.textContent).toContain('Aprova Portão');
   });
 });

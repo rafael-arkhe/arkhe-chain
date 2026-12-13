@@ -34,6 +34,11 @@ describe('EditorTabComponent', () => {
     expect(el.querySelector('[role="alert"]')?.textContent).toContain('JSON inválido');
 
     const textarea = el.querySelector('#ledger-json-editor') as HTMLTextAreaElement;
+    expect(textarea.closest('arkhe-form-field')).toBeTruthy();
+    expect(textarea.classList.contains('arkhe-form-control')).toBe(true);
+    expect(textarea.getAttribute('aria-invalid')).toBe('true');
+    expect(textarea.getAttribute('aria-describedby')).toBe('ledger-json-editor-error');
+    expect(el.querySelector('#ledger-json-editor-error[role="alert"]')).toBeTruthy();
     textarea.value = '{"ok":true}';
     textarea.dispatchEvent(new Event('input'));
     expect(jsonSpy).toHaveBeenCalledWith('{"ok":true}');

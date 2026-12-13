@@ -63,18 +63,51 @@ describe('SolanaTabComponent', () => {
 
     const sigInput = el.querySelector('#solana-tx-signature-input') as HTMLInputElement;
     expect(sigInput).toBeTruthy();
+    expect(sigInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(sigInput.classList.contains('arkhe-form-control')).toBe(true);
     sigInput.value = '5abc123';
     sigInput.dispatchEvent(new Event('input'));
     expect(sigSpy).toHaveBeenCalledWith('5abc123');
 
     const buttons = Array.from(el.querySelectorAll('button'));
-    buttons.find(b => b.textContent?.includes('Testnet'))!.click();
+    const devnetBtn = buttons.find(b => b.textContent?.includes('Devnet'));
+    const testnetBtn = buttons.find(b => b.textContent?.includes('Testnet'));
+    expect(devnetBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(testnetBtn?.getAttribute('aria-pressed')).toBe('false');
+    testnetBtn!.click();
     expect(clusterSpy).toHaveBeenCalledWith('testnet');
 
-    buttons.find(b => b.textContent?.includes('Ancorar Ledger na Solana Agora'))!.click();
+    const anchorBtn = buttons.find(b => b.textContent?.includes('Ancorar Ledger na Solana Agora'));
+    expect(anchorBtn?.classList.contains('arkhe-btn-success')).toBe(true);
+    anchorBtn!.click();
     expect(anchorSpy).toHaveBeenCalledTimes(1);
 
-    buttons.find(b => b.textContent?.includes('Inspecionar On-Chain'))!.click();
+    const inspectBtn = buttons.find(b => b.textContent?.includes('Inspecionar On-Chain'));
+    expect(inspectBtn?.classList.contains('arkhe-btn-primary')).toBe(true);
+    inspectBtn!.click();
     expect(inspectSpy).toHaveBeenCalledTimes(1);
+
+    const statusRegions = Array.from(el.querySelectorAll('arkhe-status-region [role="status"]'));
+    expect(statusRegions.length).toBeGreaterThanOrEqual(2);
+    for (const region of statusRegions) {
+      expect(region.getAttribute('aria-live')).toBe('polite');
+    }
+
+    // Connected wallet copy icon-button exposes required aria-label
+    fixture.componentRef.setInput('solanaWallet', {
+      connected: true,
+      connecting: false,
+      publicKey: '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin',
+      balanceLamports: 1_000_000_000,
+      balanceSol: 1,
+      providerType: 'ephemeral',
+      walletName: 'Efêmera',
+      cluster: 'devnet',
+      lastUpdated: Date.now(),
+      error: null,
+    });
+    fixture.detectChanges();
+    const copyPubkeyBtn = el.querySelector('arkhe-icon-button button[aria-label="Copiar chave pública"]');
+    expect(copyPubkeyBtn).toBeTruthy();
   });
 });

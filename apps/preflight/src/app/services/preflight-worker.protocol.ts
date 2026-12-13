@@ -1,5 +1,6 @@
 import {
   ArkheLedger,
+  C2PAManifestDetail,
   JumbfScanResult,
   PreflightVerificationReport,
   TrustPolicy,
@@ -54,6 +55,10 @@ export interface AudioRegisteredResponse {
   audioId: string;
   sha256: string;
   jumbfScan: JumbfScanResult;
+  c2paStatus: C2PAVerifiedStatus;
+  c2paManifestDetail: C2PAManifestDetail | null;
+  hasC2paManifest: boolean;
+  c2paError?: string;
 }
 
 export interface VerificationResultResponse {
