@@ -29,6 +29,8 @@ pub(crate) async fn run_migrations_if_privileged(pool: &PgPool) -> Result<(), St
                  AND to_regclass('ask_verified_outbox') IS NOT NULL \
                  AND to_regclass('ask_proof_anchors') IS NOT NULL \
                  AND to_regclass('ask_kafka_cursors') IS NOT NULL \
+                 AND to_regclass('ask_custody_batches') IS NOT NULL \
+                 AND to_regclass('ask_custody_receipts') IS NOT NULL \
                  AND to_regclass('ask_kafka_quarantine') IS NOT NULL \
                  AND to_regprocedure('ask_assert_tenant()') IS NOT NULL) \
          FROM pg_roles WHERE rolname = current_user",

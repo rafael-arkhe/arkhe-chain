@@ -747,6 +747,9 @@ impl PgProofJournal {
     ) -> Result<Option<AskAnchorCustodyProof>, String> {
         let event = VerifiedEvent::new(proof.clone());
         event.envelope()?;
+        if event.proof.tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let payload = serde_json::to_value(&event).map_err(|e| e.to_string())?;
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
@@ -884,6 +887,9 @@ impl PgProofJournal {
     pub async fn enqueue_with_receipt(&self, event: &VerifiedEvent) -> Result<(), String> {
         let policy_digest = self.custody.as_ref().map(|c| c.policy_digest);
         let envelope = event.envelope_with_policy(policy_digest)?;
+        if event.proof.tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
         let envelope_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
         let trace_ctx =
@@ -1706,6 +1712,15 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             Option<i64>,
             Option<String>,
         );
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let row: Option<Row> = sqlx::query_as(
             "SELECT r.receipt_id, r.tenant_id, r.status, r.record_digest_hex, r.envelope, \
                     r.batch_id, r.leaf_index, r.leaf_count, r.mmr_inclusion_steps, \
@@ -1717,9 +1732,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         )
         .bind(tenant_id)
         .bind(receipt_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
 
         let Some((
             receipt_id,

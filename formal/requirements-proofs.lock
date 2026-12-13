@@ -1,0 +1,13 @@
+# Hash-pinned lockfile for .github/workflows/formal.yml (formal-python-proofs)
+# Install with: python -m pip install --require-hashes --no-deps -r formal/requirements-proofs.lock
+
+z3-solver==5.5.0.0 \
+    --hash=sha256:fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060 \
+    --hash=sha256:c5b8e9128dc835a341ab603541e8439af2c8643ee90900f77dc37e8edd6442f4 \
+    --hash=sha256:239cde079c115b0ae0cc5fea8c1d4e03c2ed769730080465ee8ae0a94205af1f \
+    --hash=sha256:9dcffbd8f18f12307611d484d37eb562dacb2c7bb2df3fedbc93e9c61ed1c915
+
+numpy==2.5.5 \
+    --hash=sha256:a0750f2156d53446caca85663d0b65d67214e1664b9050454a731ea1418d176a \
+    --hash=sha256:704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507 \
+    --hash=sha256:5cddc243c75114ba845f01b1f87aca1572dbf7b6c2d88636ed3e1d2bccd7f1bf

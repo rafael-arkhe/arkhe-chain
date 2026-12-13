@@ -1,0 +1,82 @@
+name: governance-meta-gate
+
+on:
+  pull_request:
+    paths:
+      - "scripts/**"
+      - "tools/scripts/**"
+      - "packaging/core/scripts/**"
+      - "schemas/**"
+      - "formal/**"
+      - "config/release-gates.json"
+      - "config/release-policy.json"
+      - "docs/STATUS.md"
+      - "ops/verification/kubernetes/admission-policy/**"
+      - "ops/multicloud/charts/arkhe-service/**"
+      - "ops/multicloud/tests/test_admission_policy.py"
+      - ".github/repo-hygiene-allowlist.txt"
+      - ".github/workflows/formal.yml"
+      - ".github/workflows/multicloud-validate.yml"
+      - ".github/workflows/governance-meta-gate.yml"
+  push:
+    branches:
+      - "main"
+    paths:
+      - "scripts/**"
+      - "tools/scripts/**"
+      - "packaging/core/scripts/**"
+      - "schemas/**"
+      - "formal/**"
+      - "config/release-gates.json"
+      - "config/release-policy.json"
+      - "docs/STATUS.md"
+      - "ops/verification/kubernetes/admission-policy/**"
+      - "ops/multicloud/charts/arkhe-service/**"
+      - "ops/multicloud/tests/test_admission_policy.py"
+      - ".github/repo-hygiene-allowlist.txt"
+      - ".github/workflows/formal.yml"
+      - ".github/workflows/multicloud-validate.yml"
+      - ".github/workflows/governance-meta-gate.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  governance-meta-gate:
+    name: governance-contracts-and-drift-meta-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Static undefined-name lint across governance scripts
+        run: python3 scripts/check_python_undefined_names.py
+      - name: Run release gate, Gate 0 v2 schema, and governance meta-gate unit tests
+        run: |
+          python3 -m unittest discover -s scripts/tests -p "test_release_gates.py" -v
+          python3 -m unittest discover -s scripts/tests -p "test_check_gate0_report.py" -v
+          python3 -m unittest discover -s scripts/tests -p "test_gate0_report_verify.py" -v
+          python3 -m unittest discover -s scripts/tests -p "test_verify_release_evidence.py" -v
+          python3 -m unittest discover -s scripts/tests -p "test_governance_meta_gate.py" -v
+          python3 -m unittest discover -s ops/multicloud/tests -p "test_admission_policy.py" -v
+      - name: Verify release gate manifest and docs/STATUS.md drift
+        run: python3 scripts/check_release_gates.py --check
+      - name: Verify canonical architecture registry
+        run: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
+      - name: Verify repository hygiene guard
+        run: python3 tools/scripts/check_repo_hygiene.py
+      - name: Verify formal proof lockfile hash pinning and run_tlapm.sh syntax
+        run: |
+          python3 scripts/check_formal_lockfile.py
+          bash -n formal/proof/detinfer/run_tlapm.sh
+      - name: Verify release OIDC admission policy synchronization
+        run: python3 scripts/generate_release_policies.py --check

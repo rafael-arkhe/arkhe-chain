@@ -28,8 +28,3 @@ CREATE TABLE IF NOT EXISTS ask_kafka_quarantine (
 
 REVOKE ALL ON ask_kafka_quarantine FROM PUBLIC;
 GRANT SELECT, INSERT, UPDATE ON ask_kafka_quarantine TO arkhe_ask_app;
-
-REVOKE ALL ON ask_custody_batches FROM PUBLIC;
-REVOKE ALL ON ask_custody_receipts FROM PUBLIC;
-GRANT SELECT, INSERT, UPDATE ON ask_custody_batches TO arkhe_ask_app;
-GRANT SELECT, INSERT, UPDATE ON ask_custody_receipts TO arkhe_ask_app;
