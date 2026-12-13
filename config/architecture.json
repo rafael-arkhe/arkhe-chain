@@ -40,6 +40,7 @@
     "cognition/arkhe-learning",
     "cognition/arkhe-agent",
     "orchestration/arkhe-runtime",
+    "orchestration/arkhe-supervisor",
     "orchestration/arkhe-broker-daemon",
     "orchestration/arkhe-safety-daemon",
     "storage/sql/crates/arkhe-sql",
@@ -845,6 +846,10 @@
     {
       "path": "verification/c2pa-sidecar",
       "reason": "Sidecar nativo isolado baseado em c2pa-rs para valida\u00e7\u00e3o padr\u00e3o COSE_Sign1, X.509 e JUMBF offline; mant\u00e9m arkhe-verify-core e o bundle WASM livres de depend\u00eancias X.509."
+    },
+    {
+      "path": "orchestration/arkhe-health-agent",
+      "reason": "Agente sidecar fora de processo (arkhe-health-agent) com workspace e lockfile pr\u00f3prios para manter bin\u00e1rio distroless compacto (< 32 MiB RSS) sem adicionar pilhas HTTP aos daemons isolados."
     }
   ]
 }

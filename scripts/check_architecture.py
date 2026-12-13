@@ -5,6 +5,23 @@ ROOT=Path(__file__).resolve().parents[1]
 PREFLIGHT_VERSION_RE=re.compile(r'Arkhe Preflight v(\d+)')
 VERSIONED_PREFLIGHT_SCRIPT_RE=re.compile(r'^arkhe_preflight_v\d+\.py$')
 
+def check_migration_prefixes(migrations_dir):
+    """Fail closed if any SQL migration lacks a numeric prefix before '_' or shares a version."""
+    errors=[]
+    seen={}
+    for path in sorted(migrations_dir.glob('*.sql')):
+        name=path.name
+        prefix,sep,_=name.partition('_')
+        if not sep or not prefix or not (prefix.isascii() and prefix.isdigit()):
+            errors.append(f'migration missing numeric prefix before "_": {name}')
+            continue
+        version=int(prefix)
+        if version in seen:
+            errors.append(f'duplicate migration numeric prefix {version}: {seen[version]} and {name}')
+        else:
+            seen[version]=name
+    return errors
+
 def check_preflight_verifier(root):
     """Fail closed on duplicate versioned preflight scripts under apps/ or version drift."""
     errors=[]
@@ -373,6 +390,7 @@ def main():
     expected=json.loads((ROOT/'config/migrations.lock.json').read_text())
     actual={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((ROOT/'storage/sql/migrations').glob('*.sql'))}
     check(actual==expected,'published migration files differ from locked source identities')
+    errors.extend(check_migration_prefixes(ROOT/'storage/sql/migrations'))
     # Packaged plugin remains an isolated frozen artifact, not a root workspace dependency.
     for path in ['plugins/paybox/pnpm-lock.yaml','plugins/paybox/pnpm-workspace.yaml','plugins/paybox/starter-manifest.json']:
         check((ROOT/path).is_file(),'missing packaged plugin contract '+path)
