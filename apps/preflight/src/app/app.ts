@@ -1,6 +1,11 @@
-import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild} from '@angular/core';
+import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild, viewChildren} from '@angular/core';
 import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
+import {
+  ArkheTabDirective,
+  ArkheTabListDirective,
+  ArkheTabPanelDirective,
+} from '@arkhe/preflight-a11y';
 import {
   ArkheLedger,
   GoldenVectorResult,
@@ -53,7 +58,15 @@ export interface MmrEdgeVisual {
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
-  imports: [CommonModule, MatIconModule, AccessibleFileUploadComponent, AccessibleDialogComponent],
+  imports: [
+    CommonModule,
+    MatIconModule,
+    ArkheTabListDirective,
+    ArkheTabDirective,
+    ArkheTabPanelDirective,
+    AccessibleFileUploadComponent,
+    AccessibleDialogComponent,
+  ],
   templateUrl: './app.html',
   styleUrl: './app.css',
   host: {
@@ -146,6 +159,8 @@ export class App {
   // Detail Modal / Inspector for Check
   readonly selectedCheck = signal<PreflightCheck | null>(null);
   readonly checkModalDialog = viewChild<ElementRef<HTMLElement>>('checkModalDialog');
+  readonly groupTabButtons = viewChildren<ElementRef<HTMLButtonElement>>('groupTab');
+  readonly navGroups: readonly NavGroup[] = ['verification', 'proofs', 'solana', 'tools'];
   private lastFocusedElement: HTMLElement | null = null;
   private lastTabByGroup: Record<NavGroup, NavTab> = {
     verification: 'cockpit',
@@ -398,6 +413,28 @@ export class App {
 
   setGroup(group: NavGroup) {
     this.activeTab.set(this.lastTabByGroup[group]);
+  }
+
+  onGroupTabKeydown(event: KeyboardEvent, currentGroup: NavGroup) {
+    const currentIndex = this.navGroups.indexOf(currentGroup);
+    if (currentIndex === -1) return;
+
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (currentIndex + 1) % this.navGroups.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (currentIndex - 1 + this.navGroups.length) % this.navGroups.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = this.navGroups.length - 1;
+    }
+
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextGroup = this.navGroups[nextIndex];
+    this.setGroup(nextGroup);
+    this.groupTabButtons()[nextIndex]?.nativeElement.focus();
   }
 
   setTab(tab: NavTab) {
