@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
-import {IModelVersionRegistry} from "./AgiN1Types.sol";
+import {IModelVersionRegistry} from "@agi-n1/AgiN1Types.sol";
 
 /// @title ModelVersionRegistry
 /// @notice Adaptador de versionamento exato (`model_name` + `model_version`) que reutiliza
@@ -15,6 +15,7 @@ contract ModelVersionRegistry is IModelVersionRegistry {
     error EmptyModelName();
     error InvalidModelVersion(string version);
     error ModelVersionNotRegistered(string modelName, string modelVersion);
+    error ModelVersionNotPinned(string modelName, string modelVersion);
 
     event ModelVersionRegistered(
         bytes32 indexed modelId,
@@ -22,7 +23,20 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         string modelVersion,
         address indexed modelAddress
     );
+    event ModelVersionPinned(
+        bytes32 indexed modelId,
+        string modelName,
+        string modelVersion,
+        address indexed modelAddress
+    );
+    event ModelVersionUnpinned(string modelName, string previousPinnedVersion);
     event ModelVersionPromoted(
+        bytes32 indexed modelId,
+        string modelName,
+        string modelVersion,
+        address indexed modelAddress
+    );
+    event ModelVersionPinned(
         bytes32 indexed modelId,
         string modelName,
         string modelVersion,
@@ -33,14 +47,18 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         string modelName;
         string modelVersion;
         bool registered;
+        bool pinned;
         bool promoted;
+        bool pinned;
     }
 
     address public immutable admin;
     ModelRegistry public immutable registry;
+    bool public requirePinBeforePromote;
 
     mapping(bytes32 => VersionRecord) private _records;
     mapping(bytes32 => string) private _activeVersionByNameHash;
+    mapping(bytes32 => string) private _pinnedVersionByNameHash;
 
     constructor(ModelRegistry registry_) {
         if (address(registry_) == address(0)) revert ZeroAddress();
@@ -91,13 +109,62 @@ contract ModelVersionRegistry is IModelVersionRegistry {
             modelName: modelName,
             modelVersion: modelVersion,
             registered: true,
+            pinned: false,
             promoted: false
         });
+        _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
         registry.registerModel(modelId, modelAddress);
 
         // ModelRegistry é imutável e sem callbacks externos; evento emitido após confirmação append-only.
         // forge-lint: disable-next-line(reentrancy-events)
         emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
+    }
+
+    /// @notice Exige (ou dispensa) que uma versão seja fixada via `pin` antes de `promote`.
+    function setRequirePinBeforePromote(bool required) external onlyAdmin {
+        requirePinBeforePromote = required;
+    }
+
+    /// @notice Fixa (`pin`) uma versão exata já registrada para `modelName`, bloqueando drift para outras versões.
+    function pin(string calldata modelName, string calldata modelVersion)
+        external
+        onlyAdmin
+        returns (bytes32 modelId)
+    {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+
+        modelId = computeModelId(modelName, modelVersion);
+        VersionRecord storage record = _records[modelId];
+        address modelAddr = registry.resolve(modelId);
+        if (!record.registered || modelAddr == address(0)) {
+            revert ModelVersionNotRegistered(modelName, modelVersion);
+        }
+
+        bytes32 nameHash = keccak256(bytes(modelName));
+        string memory previousPinned = _pinnedVersionByNameHash[nameHash];
+        if (bytes(previousPinned).length > 0) {
+            bytes32 prevId = keccak256(abi.encode(modelName, previousPinned));
+            _records[prevId].pinned = false;
+        }
+
+        record.pinned = true;
+        _pinnedVersionByNameHash[nameHash] = modelVersion;
+
+        emit ModelVersionPinned(modelId, modelName, modelVersion, modelAddr);
+    }
+
+    /// @notice Remove o `pin` ativo de `modelName` sob governança explícita do administrador.
+    function unpin(string calldata modelName) external onlyAdmin {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        bytes32 nameHash = keccak256(bytes(modelName));
+        string memory previousPinned = _pinnedVersionByNameHash[nameHash];
+        if (bytes(previousPinned).length > 0) {
+            bytes32 prevId = keccak256(abi.encode(modelName, previousPinned));
+            _records[prevId].pinned = false;
+            delete _pinnedVersionByNameHash[nameHash];
+            emit ModelVersionUnpinned(modelName, previousPinned);
+        }
     }
 
     /// @notice Promove uma versão exata já registrada como versão ativa recomendada para `modelName`.
@@ -111,6 +178,9 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         if (!record.registered || modelAddr == address(0)) {
             revert ModelVersionNotRegistered(modelName, modelVersion);
         }
+        if (requirePinBeforePromote && !record.pinned) {
+            revert ModelVersionNotPinned(modelName, modelVersion);
+        }
 
         record.promoted = true;
         _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
@@ -123,8 +193,57 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         return _activeVersionByNameHash[keccak256(bytes(modelName))];
     }
 
+    /// @notice Retorna a versão exata atualmente fixada via `pin` para `modelName` (vazio se não fixada).
+    function pinnedVersionOf(string calldata modelName) external view returns (string memory) {
+        return _pinnedVersionByNameHash[keccak256(bytes(modelName))];
+    }
+
+    /// @notice Retorna true se `(modelName, modelVersion)` corresponder à versão atualmente fixada via `pin`.
+    function isPinned(string calldata modelName, string calldata modelVersion)
+        external
+        view
+        returns (bool)
+    {
+        if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
+            return false;
+        }
+        return _records[computeModelId(modelName, modelVersion)].pinned;
+    }
+
+    /// @notice Resolve metadados completos de governança (`pin`, `promote` e `modelId`).
+    function resolveGovernance(string calldata modelName, string calldata modelVersion)
+        external
+        view
+        returns (
+            address modelAddress,
+            string memory exactVersion,
+            bool promoted,
+            bool pinned,
+            bytes32 modelId
+        )
+    {
+        if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
+            return (address(0), "", false, false, bytes32(0));
+        }
+
+        modelId = computeModelId(modelName, modelVersion);
+        VersionRecord storage record = _records[modelId];
+        if (!record.registered) {
+            return (address(0), "", false, false, bytes32(0));
+        }
+
+        modelAddress = registry.resolve(modelId);
+        if (modelAddress == address(0)) {
+            return (address(0), "", false, false, bytes32(0));
+        }
+
+        return (modelAddress, record.modelVersion, record.promoted, record.pinned, modelId);
+    }
+
     /// @inheritdoc IModelVersionRegistry
     /// @dev Nunca resolve aliases; exige correspondência exata registrada no `ModelRegistry` da AGIEVM.
+    ///      Quando existe uma versão fixada via `pin` para `modelName`, rejeita (fail-closed) qualquer
+    ///      outra versão divergente até atualização explícita de governança.
     function resolve(string calldata modelName, string calldata modelVersion)
         external
         view
@@ -132,6 +251,14 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         returns (address modelAddress, string memory exactVersion, bool promoted)
     {
         if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
+            return (address(0), "", false);
+        }
+
+        string memory pinnedVersion = _pinnedVersionByNameHash[keccak256(bytes(modelName))];
+        if (
+            bytes(pinnedVersion).length > 0
+                && keccak256(bytes(pinnedVersion)) != keccak256(bytes(modelVersion))
+        ) {
             return (address(0), "", false);
         }
 

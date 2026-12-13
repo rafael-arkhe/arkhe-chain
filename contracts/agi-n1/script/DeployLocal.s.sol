@@ -4,9 +4,9 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
-import {AgiN1ActionGate} from "../ActionGate.sol";
+import {AgiN1ActionGate} from "../AgiN1ActionGate.sol";
 import {ModelVersionRegistry} from "../ModelVersionRegistry.sol";
-import {AgiN1SafetyPlane} from "../SafetyPlane.sol";
+import {AgiN1SafetyPlane} from "../AgiN1SafetyPlane.sol";
 
 /// @title DeployLocal
 /// @notice Script Foundry determinístico para deploy dos contratos AGI-N1 Stage 0 no Anvil local.

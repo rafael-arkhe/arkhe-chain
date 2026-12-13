@@ -16,6 +16,10 @@ from urllib.request import urlopen
 
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, AnchoredReceipt, keccak256_hex
 
+VALID_HUMAN_DECISION_TYPES: frozenset[str] = frozenset(
+    {"APPROVE", "EDIT_AND_APPROVE", "ESCALATE", "REJECT"}
+)
+
 
 def _normalize_bytes32(value: str | None) -> str:
     """Normaliza um hash hexadecimal para `0x` + 64 chars (ou deriva Keccak-256 canônico)."""
@@ -31,6 +35,43 @@ def _normalize_bytes32(value: str | None) -> str:
         except ValueError:
             pass
     return keccak256_hex(str(value).encode("utf-8"))
+
+
+@dataclass(frozen=True)
+class HumanDecision:
+    """Decisão humana auditável vinculada a uma proposta N1 (Estágio 1).
+
+    Armazena exclusivamente hashes e metadados de conformidade (nunca PII bruto).
+    """
+
+    proposal_hash: str
+    decision_type: str
+    operator_id_hash: str
+    rationale_hash: str
+    decided_at: int
+    signature_verified: bool = False
+
+    @property
+    def is_valid(self) -> bool:
+        return bool(
+            self.proposal_hash
+            and self.decision_type in VALID_HUMAN_DECISION_TYPES
+            and self.operator_id_hash
+            and self.rationale_hash
+            and self.decided_at > 0
+            and self.signature_verified
+        )
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> HumanDecision:
+        return cls(
+            proposal_hash=str(payload["proposal_hash"]),
+            decision_type=str(payload["decision_type"]).upper(),
+            operator_id_hash=str(payload["operator_id_hash"]),
+            rationale_hash=str(payload.get("rationale_hash", "")),
+            decided_at=int(payload.get("decided_at", 0)),
+            signature_verified=bool(payload.get("signature_verified", False)),
+        )
 
 
 @dataclass(frozen=True)
@@ -50,6 +91,13 @@ class AnchoredEpisode:
     evm_tx_hash: str | None = None
     evm_block_number: int | None = None
     finalized_onchain: bool = False
+    consent_scope: str | None = None
+    pinned_model_version: str | None = None
+    pii_commitment: str | None = None
+    regulatory_trail_hash: str | None = None
+    human_decision_kind: str | None = None
+    attendant_id: str | None = None
+    handle_time_ms: int | None = None
 
     @property
     def is_onchain_finalized(self) -> bool:
@@ -62,9 +110,28 @@ class AnchoredEpisode:
             and self.mmr_root
         )
 
+    @property
+    def is_valid_n1_human_decision(self) -> bool:
+        """Valida em modo fail-closed se o episódio é uma `HumanDecision` N1 completa e finalizada."""
+        return bool(
+            self.kind == "HumanDecision"
+            and self.is_onchain_finalized
+            and self.consent_scope
+            and self.pinned_model_version
+            and self.pii_commitment
+            and self.regulatory_trail_hash
+            and self.human_decision_kind
+            and self.attendant_id
+            and self.action_gate_receipt_hash
+        )
+
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> AnchoredEpisode:
         parents = payload.get("causal_parents") or ()
+        raw_decision = payload.get("human_decision")
+        human_decision = (
+            HumanDecision.from_dict(raw_decision) if isinstance(raw_decision, dict) else None
+        )
         return cls(
             record_hash=str(payload["record_hash"]),
             kind=str(payload.get("kind", "ActionGateReceipt")),
@@ -87,6 +154,17 @@ class AnchoredEpisode:
                 else None
             ),
             finalized_onchain=bool(payload.get("finalized_onchain", False)),
+            consent_scope=payload.get("consent_scope"),
+            pinned_model_version=payload.get("pinned_model_version"),
+            pii_commitment=payload.get("pii_commitment"),
+            regulatory_trail_hash=payload.get("regulatory_trail_hash"),
+            human_decision_kind=payload.get("human_decision_kind"),
+            attendant_id=payload.get("attendant_id"),
+            handle_time_ms=(
+                int(payload["handle_time_ms"])
+                if payload.get("handle_time_ms") is not None
+                else None
+            ),
         )
 
 
@@ -99,6 +177,16 @@ class WormGraphReceiptClient(Protocol):
         goal: str | None = None,
         anchor_state: str | None = None,
         causal_parent: str | None = None,
+        require_onchain_finality: bool = True,
+        limit: int = 32,
+    ) -> list[AnchoredEpisode]: ...
+
+    def query_human_decisions(
+        self,
+        *,
+        consent_scope: str | None = None,
+        pinned_model_version: str | None = None,
+        attendant_id: str | None = None,
         require_onchain_finality: bool = True,
         limit: int = 32,
     ) -> list[AnchoredEpisode]: ...
@@ -150,6 +238,47 @@ class HttpWormGraphClient:
             self.last_error = str(exc)
             return []
 
+    def query_human_decisions(
+        self,
+        *,
+        consent_scope: str | None = None,
+        pinned_model_version: str | None = None,
+        attendant_id: str | None = None,
+        require_onchain_finality: bool = True,
+        limit: int = 32,
+    ) -> list[AnchoredEpisode]:
+        params: dict[str, str] = {
+            "kind": "HumanDecision",
+            "require_onchain_finality": "true" if require_onchain_finality else "false",
+            "limit": str(max(1, int(limit))),
+        }
+        if consent_scope is not None:
+            params["consent_scope"] = consent_scope
+        if pinned_model_version is not None:
+            params["pinned_model_version"] = pinned_model_version
+        if attendant_id is not None:
+            params["attendant_id"] = attendant_id
+        url = f"{self.base_url}/v1/wormgraph/receipts?{urlencode(params)}"
+        try:
+            with urlopen(url, timeout=self.timeout_secs) as resp:
+                raw = resp.read().decode("utf-8")
+            data = json.loads(raw)
+            items = data.get("receipts", data) if isinstance(data, dict) else data
+            if not isinstance(items, list):
+                self.last_error = "malformed WormGraph response payload"
+                return []
+            episodes = [AnchoredEpisode.from_dict(item) for item in items if isinstance(item, dict)]
+            self.last_error = None
+            return [
+                ep
+                for ep in episodes
+                if ep.kind == "HumanDecision"
+                and (not require_onchain_finality or ep.is_valid_n1_human_decision)
+            ]
+        except (URLError, TimeoutError, OSError, ValueError, KeyError) as exc:
+            self.last_error = str(exc)
+            return []
+
 
 class InMemoryWormGraphClient:
     """Implementação em memória do cliente WormGraph para testes e simulações locais."""
@@ -180,6 +309,32 @@ class InMemoryWormGraphClient:
             if anchor_state is not None and ep.anchor_state != anchor_state:
                 continue
             if causal_parent is not None and causal_parent not in ep.causal_parents:
+                continue
+            matched.append(ep)
+        return matched
+
+    def query_human_decisions(
+        self,
+        *,
+        consent_scope: str | None = None,
+        pinned_model_version: str | None = None,
+        attendant_id: str | None = None,
+        require_onchain_finality: bool = True,
+        limit: int = 32,
+    ) -> list[AnchoredEpisode]:
+        matched: list[AnchoredEpisode] = []
+        for ep in reversed(self._episodes):
+            if len(matched) >= max(0, int(limit)):
+                break
+            if ep.kind != "HumanDecision":
+                continue
+            if require_onchain_finality and not ep.is_valid_n1_human_decision:
+                continue
+            if consent_scope is not None and ep.consent_scope != consent_scope:
+                continue
+            if pinned_model_version is not None and ep.pinned_model_version != pinned_model_version:
+                continue
+            if attendant_id is not None and ep.attendant_id != attendant_id:
                 continue
             matched.append(ep)
         return matched
