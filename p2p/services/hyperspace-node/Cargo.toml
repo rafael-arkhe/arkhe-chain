@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+zkvm-prover = ["dep:arkhe-zkvm-prover"]
+zkvm-local-prover = ["zkvm-prover", "arkhe-zkvm-prover/local-prover"]
+zkvm-bonsai = ["zkvm-prover", "arkhe-zkvm-prover/bonsai"]
+
 [dependencies]
 arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
 arkhe-telemetry.workspace = true
@@ -13,6 +19,7 @@ arkhe-afir.workspace = true
 arkhe-hyperspace-sdk.workspace = true
 arkhe-p2p-guard.workspace = true
 arkhe-sp1-prover.workspace = true
+arkhe-zkvm-prover = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
 opentelemetry.workspace = true
 hex.workspace = true

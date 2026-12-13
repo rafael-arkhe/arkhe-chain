@@ -24,8 +24,8 @@ use tracing_subscriber::layer::SubscriberExt;
 struct Journal;
 #[async_trait]
 impl ProofJournal for Journal {
-    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
-        Ok(arkhe_ask::events::VerifiedEvent::deterministic(proof.clone()).event_id)
+    async fn record(&self, _proof: &CitationProof) -> Result<String, String> {
+        Ok("test-receipt-id".into())
     }
 }
 

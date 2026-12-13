@@ -59,6 +59,11 @@ fn describe_ask_metrics() {
             "arkhe_kafka_quarantine_rows",
             "Current number of quarantined Kafka records in ask_kafka_quarantine"
         );
+        metrics::describe_gauge!(
+            "arkhe_kafka_consumer_halted",
+            "1 when the Kafka proof consumer is latched halted due to a permanent poison-pill error, 0 otherwise"
+        );
+        metrics::gauge!("arkhe_kafka_consumer_halted").set(0.0);
     });
 }
 
@@ -92,6 +97,14 @@ pub fn record_kafka_consumer_offset_lag(lag: u64) {
         )
         .build()
         .record(lag, &[]);
+}
+
+pub fn record_kafka_poison_pill(reason: &'static str) {
+    metrics::counter!("arkhe_kafka_poison_pills_total", "reason" => reason).increment(1);
+}
+
+pub fn record_kafka_quarantine_rows(rows: u64) {
+    metrics::gauge!("arkhe_kafka_quarantine_rows").set(rows as f64);
 }
 
 pub fn instrument(app: Router) -> Router {

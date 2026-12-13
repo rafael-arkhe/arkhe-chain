@@ -200,7 +200,6 @@ pub fn record_rpc_duration(method: &'static str, status: &'static str, duration:
         ],
     );
 }
-
 struct JsonFieldVisitor {
     fields: Map<String, Value>,
 }

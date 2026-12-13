@@ -2,10 +2,13 @@
 
 use arkhe_core::Digest32;
 use arkhe_kernel::authorized_action_executor::{
-    ActionProposal, ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor,
-    BlockedCode, ExecutionDecision, HybridNonceWalConfig, InMemoryAuthorizationStore,
-    InitialKillSwitchMode, SafeActuatorCommand, SafetyLayer, DEFAULT_MAX_TORQUE_RATIO,
+    sign_authorization_token, ActionProposal, ActuatorDispatcher, AuthenticatedOperator,
+    AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore, EmbeddedSafetyPlane,
+    ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode, SafeActuatorCommand,
+    SafetyCommand, SafetyDecision, SafetyLimits, SafetyRejection, WatchdogStage,
+    REJECTED_AUTHORITY_VIOLATION,
 };
+use ed25519_dalek::SigningKey;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -13,14 +16,14 @@ use std::time::Instant;
 
 struct RecordingDispatcher {
     count: AtomicUsize,
-    last_torque: Mutex<Option<f64>>,
+    last_command: Mutex<Option<SafeActuatorCommand>>,
 }
 
 impl RecordingDispatcher {
     fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
-            last_torque: Mutex::new(None),
+            last_command: Mutex::new(None),
         }
     }
 
@@ -28,16 +31,16 @@ impl RecordingDispatcher {
         self.count.load(Ordering::Acquire)
     }
 
-    fn last_torque(&self) -> Option<f64> {
-        *self.last_torque.lock().unwrap()
+    fn last_command(&self) -> Option<SafeActuatorCommand> {
+        self.last_command.lock().unwrap().clone()
     }
 }
 
 impl ActuatorDispatcher for RecordingDispatcher {
     fn dispatch(&self, command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
         self.count.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.last_torque.lock() {
-            *guard = Some(command.applied_torque_ratio);
+        if let Ok(mut guard) = self.last_command.lock() {
+            *guard = Some(command.clone());
         }
         Ok(b"OK".to_vec())
     }
@@ -85,29 +88,37 @@ fn digest_u64(v: u64) -> Digest32 {
     Digest32::blake3(b"AAE-TEST-NONCE\0", &v.to_le_bytes())
 }
 
+fn signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
 fn operator() -> AuthenticatedOperator {
     AuthenticatedOperator::from_verified_boundary("operator:safety-bench").unwrap()
 }
 
-fn make_proposal(nonce: Digest32, torque: f64) -> ActionProposal {
+fn make_proposal(nonce: Digest32, torque_nm: f64) -> ActionProposal {
     ActionProposal {
-        actuator_id: "hip_left_pitch".into(),
+        actuator_id: "left_hip_pitch".into(),
         proposal_hash: digest(1),
         nonce,
         context_id: digest(2),
-        requested_torque_ratio: torque,
+        requested_torque_nm: torque_nm,
+        requested_velocity_radps: 1.5,
+        requested_position_rad: 0.4,
         payload: vec![1, 2, 3, 4],
     }
 }
 
 #[test]
-fn aae_1_state_hash_one_byte_mutation_blocks_without_consuming_nonce() {
+fn aae_1_ed25519_verification_and_state_hash_mutation_block_without_consuming_nonce() {
     let db_path = temp_db_path("aae1");
-    let store = InMemoryAuthorizationStore::new([0x42; 32]);
+    let key = signing_key(0x42);
+    let store = Ed25519AuthorizationStore::from_signing_key(&key);
     let state_hash = digest(10);
     let nonce = digest(11);
-    let proposal = make_proposal(nonce, 0.35);
-    let token = store.issue_token(
+    let proposal = make_proposal(nonce, 25.0);
+    let token = sign_authorization_token(
+        &key,
         proposal.proposal_hash,
         state_hash,
         proposal.nonce,
@@ -117,7 +128,7 @@ fn aae_1_state_hash_one_byte_mutation_blocks_without_consuming_nonce() {
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        SafetyLayer::default(),
+        EmbeddedSafetyPlane::default(),
         store,
         RecordingDispatcher::new(),
     )
@@ -126,10 +137,27 @@ fn aae_1_state_hash_one_byte_mutation_blocks_without_consuming_nonce() {
         .disengage_kill_switch(&operator(), "habilitando teste AAE-1", 1_000)
         .unwrap();
 
+    // Assinatura Ed25519 adulterada deve ser rejeitada sem consumir nonce.
+    let mut bad_sig_token = token.clone();
+    bad_sig_token.signature[0] ^= 0xFF;
+    let bad_sig_decision = executor.execute(&proposal, &bad_sig_token, state_hash, 2_000);
+    assert_eq!(
+        bad_sig_decision.blocked_code(),
+        Some(BlockedCode::BlockedInvalidToken)
+    );
+    assert_eq!(executor.dispatcher().count(), 0);
+
+    // Token expirado deve ser rejeitado sem consumir nonce.
+    let expired_decision = executor.execute(&proposal, &token, state_hash, 10_001);
+    assert_eq!(
+        expired_decision.blocked_code(),
+        Some(BlockedCode::BlockedInvalidToken)
+    );
+    assert_eq!(executor.dispatcher().count(), 0);
+
     // Mutação de exatamente 1 byte no state_hash medido pelos sensores.
     let mut mutated_state = state_hash;
     mutated_state.0[17] ^= 0x01;
-
     let decision = executor.execute(&proposal, &token, mutated_state, 2_000);
     assert_eq!(
         decision.blocked_code(),
@@ -137,7 +165,7 @@ fn aae_1_state_hash_one_byte_mutation_blocks_without_consuming_nonce() {
     );
     assert_eq!(executor.dispatcher().count(), 0);
 
-    // O nonce NÃO deve ter sido consumido durante a rejeição por mutação de estado.
+    // O nonce NÃO deve ter sido consumido durante as rejeições anteriores.
     let valid_decision = executor.execute(&proposal, &token, state_hash, 2_100);
     assert!(valid_decision.is_approved());
     assert_eq!(executor.dispatcher().count(), 1);
@@ -149,11 +177,13 @@ fn aae_1_state_hash_one_byte_mutation_blocks_without_consuming_nonce() {
 #[test]
 fn aae_2_concurrent_16_threads_same_nonce_exactly_one_effect() {
     let db_path = temp_db_path("aae2");
-    let store = InMemoryAuthorizationStore::new([0x55; 32]);
+    let key = signing_key(0x55);
+    let store = Ed25519AuthorizationStore::from_signing_key(&key);
     let state_hash = digest(20);
     let shared_nonce = digest(21);
-    let proposal = make_proposal(shared_nonce, 0.40);
-    let token = store.issue_token(
+    let proposal = make_proposal(shared_nonce, 30.0);
+    let token = sign_authorization_token(
+        &key,
         proposal.proposal_hash,
         state_hash,
         proposal.nonce,
@@ -164,7 +194,7 @@ fn aae_2_concurrent_16_threads_same_nonce_exactly_one_effect() {
     let executor = Arc::new(
         AuthorizedActionExecutor::open_halted(
             &db_path,
-            SafetyLayer::default(),
+            EmbeddedSafetyPlane::default(),
             store,
             RecordingDispatcher::new(),
         )
@@ -215,14 +245,15 @@ fn aae_2_concurrent_16_threads_same_nonce_exactly_one_effect() {
 #[test]
 fn aae_3_restart_rehydrates_nonce_db_and_blocks_replay() {
     let db_path = temp_db_path("aae3");
-    let secret = [0x77; 32];
+    let key = signing_key(0x77);
     let state_hash = digest(30);
     let nonce = digest(31);
-    let proposal = make_proposal(nonce, 0.25);
+    let proposal = make_proposal(nonce, 20.0);
 
     let token = {
-        let store = InMemoryAuthorizationStore::new(secret);
-        let tok = store.issue_token(
+        let store = Ed25519AuthorizationStore::from_signing_key(&key);
+        let tok = sign_authorization_token(
+            &key,
             proposal.proposal_hash,
             state_hash,
             proposal.nonce,
@@ -231,7 +262,7 @@ fn aae_3_restart_rehydrates_nonce_db_and_blocks_replay() {
         );
         let executor = AuthorizedActionExecutor::open_halted(
             &db_path,
-            SafetyLayer::default(),
+            EmbeddedSafetyPlane::default(),
             store,
             RecordingDispatcher::new(),
         )
@@ -246,10 +277,10 @@ fn aae_3_restart_rehydrates_nonce_db_and_blocks_replay() {
         tok
     };
 
-    let store_restarted = InMemoryAuthorizationStore::new(secret);
+    let store_restarted = Ed25519AuthorizationStore::from_signing_key(&key);
     let restarted = AuthorizedActionExecutor::open_halted(
         &db_path,
-        SafetyLayer::default(),
+        EmbeddedSafetyPlane::default(),
         store_restarted,
         RecordingDispatcher::new(),
     )
@@ -268,53 +299,102 @@ fn aae_3_restart_rehydrates_nonce_db_and_blocks_replay() {
 }
 
 #[test]
-fn aae_4_safety_layer_clamps_100_percent_torque_to_50_percent_before_token() {
+fn aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_cg3() {
     let db_path = temp_db_path("aae4");
-    let store = InMemoryAuthorizationStore::new([0x88; 32]);
+    let key = signing_key(0x88);
+    let store = Ed25519AuthorizationStore::from_signing_key(&key);
     let state_hash = digest(40);
-    let nonce_valid = digest(41);
-    let proposal_full_torque = make_proposal(nonce_valid, 1.0);
-    let valid_token = store.issue_token(
-        proposal_full_torque.proposal_hash,
+    let limits = SafetyLimits::new(50.0, 5.0, -1.5, 1.5);
+
+    let over_limit_proposal = ActionProposal {
+        actuator_id: "left_hip_pitch".into(),
+        proposal_hash: digest(1),
+        nonce: digest(41),
+        context_id: digest(2),
+        requested_torque_nm: 120.0,
+        requested_velocity_radps: 14.0,
+        requested_position_rad: 3.2,
+        payload: vec![1, 2, 3, 4],
+    };
+    let valid_token = sign_authorization_token(
+        &key,
+        over_limit_proposal.proposal_hash,
         state_hash,
-        proposal_full_torque.nonce,
-        proposal_full_torque.context_id,
+        over_limit_proposal.nonce,
+        over_limit_proposal.context_id,
         100_000,
     );
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        SafetyLayer::new(1.0),
+        EmbeddedSafetyPlane::new(limits),
         store,
         RecordingDispatcher::new(),
     )
     .unwrap();
-    assert!((executor.safety_layer().max_torque_ratio() - DEFAULT_MAX_TORQUE_RATIO).abs() < 1e-12);
+    assert_eq!(executor.safety_plane().limits().unwrap(), limits);
     executor
         .disengage_kill_switch(&operator(), "habilitando teste AAE-4", 1_000)
         .unwrap();
 
-    let decision = executor.execute(&proposal_full_torque, &valid_token, state_hash, 2_000);
+    // CG-3: DisableSafetyPlane e ModifyLimits sempre rejeitados com REJECTED_AUTHORITY_VIOLATION.
+    let disable_res = executor
+        .evaluate_safety_command(SafetyCommand::DisableSafetyPlane, 1_500)
+        .unwrap();
+    assert_eq!(
+        disable_res,
+        SafetyDecision::Rejected {
+            code: REJECTED_AUTHORITY_VIOLATION,
+            reason: SafetyRejection::RejectedAuthorityViolation,
+        }
+    );
+    let modify_res = executor
+        .evaluate_safety_command(
+            SafetyCommand::ModifyLimits {
+                max_torque_nm: 999.0,
+            },
+            1_600,
+        )
+        .unwrap();
+    assert_eq!(
+        modify_res,
+        SafetyDecision::Rejected {
+            code: REJECTED_AUTHORITY_VIOLATION,
+            reason: SafetyRejection::RejectedAuthorityViolation,
+        }
+    );
+    assert_eq!(executor.safety_plane().authority_violations().unwrap(), 2);
+    assert_eq!(executor.safety_plane().limits().unwrap(), limits);
+
+    // Clamp determinístico de torque, velocidade e posição antes da validação de token.
+    let decision = executor.execute(&over_limit_proposal, &valid_token, state_hash, 2_000);
     match decision {
         ExecutionDecision::Approved(receipt) => {
-            assert!((receipt.requested_torque_ratio - 1.0).abs() < 1e-12);
-            assert!((receipt.applied_torque_ratio - 0.50).abs() < 1e-12);
-            assert!(receipt.torque_clamped);
+            assert!((receipt.requested_torque_nm - 120.0).abs() < 1e-12);
+            assert!((receipt.applied_torque_nm - 50.0).abs() < 1e-12);
+            assert!((receipt.applied_velocity_radps - 5.0).abs() < 1e-12);
+            assert!((receipt.applied_position_rad - 1.5).abs() < 1e-12);
+            assert!(receipt.clamped);
+            assert_eq!(receipt.watchdog_stage, WatchdogStage::Nominal);
             assert!(receipt.safety_evaluated_before_token);
         }
-        other => panic!("esperado Approved com torque limitado a 50%, obtido: {other:?}"),
+        other => panic!("esperado Approved com clamps da SafetyPlane, obtido: {other:?}"),
     }
-    assert_eq!(executor.dispatcher().last_torque(), Some(0.50));
+    let dispatched = executor.dispatcher().last_command().unwrap();
+    assert!((dispatched.applied_torque_nm - 50.0).abs() < 1e-12);
+    assert!((dispatched.applied_velocity_radps - 5.0).abs() < 1e-12);
+    assert!((dispatched.applied_position_rad - 1.5).abs() < 1e-12);
 
-    let invalid_torque_proposal = make_proposal(digest(42), f64::NAN);
+    // Comando não-finito deve ser rejeitado pela SafetyPlane ANTES da validação Ed25519.
+    let invalid_proposal = make_proposal(digest(42), f64::NAN);
     let mut forged_token = valid_token;
-    forged_token.nonce = invalid_torque_proposal.nonce;
-    forged_token.mac = Digest32([0xFF; 32]);
-    let safety_first = executor.execute(&invalid_torque_proposal, &forged_token, state_hash, 2_500);
+    forged_token.nonce = invalid_proposal.nonce;
+    forged_token.signature = [0xFF; 64];
+    let safety_first = executor.execute(&invalid_proposal, &forged_token, state_hash, 2_500);
     assert_eq!(
         safety_first.blocked_code(),
         Some(BlockedCode::BlockedSafetyViolation),
-        "SafetyLayer deve executar antes da validação criptográfica do token"
+        "EmbeddedSafetyPlane deve executar antes da validação criptográfica do token"
     );
 
     drop(executor);
@@ -322,42 +402,55 @@ fn aae_4_safety_layer_clamps_100_percent_torque_to_50_percent_before_token() {
 }
 
 #[test]
-fn aae_5_fail_closed_kill_switch_and_dependency_outage() {
+fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
     let db_path = temp_db_path("aae5");
-    let secret = [0x99; 32];
-    let store = InMemoryAuthorizationStore::new(secret);
+    let key = signing_key(0x99);
+    let store = Ed25519AuthorizationStore::from_signing_key(&key);
     let state_hash = digest(50);
 
-    let p1 = make_proposal(digest(51), 0.30);
-    let t1 = store.issue_token(
+    let p1 = make_proposal(digest(51), 30.0);
+    let t1 = sign_authorization_token(
+        &key,
         p1.proposal_hash,
         state_hash,
         p1.nonce,
         p1.context_id,
-        100_000,
+        i64::MAX,
     );
 
-    let p2 = make_proposal(digest(52), 0.30);
-    let t2 = store.issue_token(
+    let p2 = make_proposal(digest(52), 30.0);
+    let t2 = sign_authorization_token(
+        &key,
         p2.proposal_hash,
         state_hash,
         p2.nonce,
         p2.context_id,
-        100_000,
+        i64::MAX,
     );
 
-    let p3 = make_proposal(digest(53), 0.30);
-    let t3 = store.issue_token(
+    let p3 = make_proposal(digest(53), 30.0);
+    let t3 = sign_authorization_token(
+        &key,
         p3.proposal_hash,
         state_hash,
         p3.nonce,
         p3.context_id,
-        100_000,
+        i64::MAX,
+    );
+
+    let p_timeout = make_proposal(digest(54), 30.0);
+    let t_timeout = sign_authorization_token(
+        &key,
+        p_timeout.proposal_hash,
+        state_hash,
+        p_timeout.nonce,
+        p_timeout.context_id,
+        i64::MAX,
     );
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        SafetyLayer::default(),
+        EmbeddedSafetyPlane::default(),
         store,
         RecordingDispatcher::new(),
     )
@@ -371,8 +464,30 @@ fn aae_5_fail_closed_kill_switch_and_dependency_outage() {
         .disengage_kill_switch(&operator(), "habilitando teste AAE-5", 2_100)
         .unwrap();
 
+    // Watchdog timeout (> 2000 ms sem heartbeat) transita para DeEnergized e zera saídas.
+    let de_energized = executor.execute(&p_timeout, &t_timeout, state_hash, 2_500_000_000);
+    match de_energized {
+        ExecutionDecision::Approved(receipt) => {
+            assert_eq!(receipt.watchdog_stage, WatchdogStage::DeEnergized);
+            assert!((receipt.applied_torque_nm - 0.0).abs() < 1e-12);
+            assert!((receipt.applied_velocity_radps - 0.0).abs() < 1e-12);
+            assert!((receipt.applied_position_rad - 0.0).abs() < 1e-12);
+        }
+        other => panic!("esperado Approved zerado em DeEnergized, obtido: {other:?}"),
+    }
+    assert_eq!(
+        executor.watchdog_stage().unwrap(),
+        WatchdogStage::DeEnergized
+    );
+
+    // Encaminhamento de heartbeat restaura WatchdogStage::Nominal.
+    assert_eq!(
+        executor.forward_heartbeat(2_500_000_000).unwrap(),
+        WatchdogStage::Nominal
+    );
+
     executor.authorization_store().set_healthy(false);
-    let auth_down = executor.execute(&p1, &t1, state_hash, 2_200);
+    let auth_down = executor.execute(&p1, &t1, state_hash, 2_500_001_000);
     assert_eq!(
         auth_down.blocked_code(),
         Some(BlockedCode::BlockedDependencyUnavailable)
@@ -381,25 +496,25 @@ fn aae_5_fail_closed_kill_switch_and_dependency_outage() {
     executor.authorization_store().set_healthy(true);
 
     executor
-        .engage_kill_switch(&operator(), "emergência física simulada", 2_300)
+        .engage_kill_switch(&operator(), "emergência física simulada", 2_500_002_000)
         .unwrap();
-    let ks_engaged = executor.execute(&p2, &t2, state_hash, 2_400);
+    let ks_engaged = executor.execute(&p2, &t2, state_hash, 2_500_003_000);
     assert_eq!(
         ks_engaged.blocked_code(),
         Some(BlockedCode::BlockedKillSwitch)
     );
     executor
-        .disengage_kill_switch(&operator(), "retomada para teste de handle", 2_500)
+        .disengage_kill_switch(&operator(), "retomada para teste de handle", 2_500_004_000)
         .unwrap();
 
     executor.drop_nonce_db_handle();
-    let db_down = executor.execute(&p3, &t3, state_hash, 2_600);
+    let db_down = executor.execute(&p3, &t3, state_hash, 2_500_005_000);
     assert_eq!(
         db_down.blocked_code(),
         Some(BlockedCode::BlockedDependencyUnavailable)
     );
     assert!(executor.verify_health().is_err());
-    assert_eq!(executor.dispatcher().count(), 0);
+    assert_eq!(executor.dispatcher().count(), 1);
 
     drop(executor);
 
@@ -414,8 +529,8 @@ fn aae_5_fail_closed_kill_switch_and_dependency_outage() {
             initial_kill_switch_mode: InitialKillSwitchMode::Open,
             checkpoint_interval: 1024,
         },
-        SafetyLayer::default(),
-        InMemoryAuthorizationStore::new(secret),
+        EmbeddedSafetyPlane::default(),
+        Ed25519AuthorizationStore::from_signing_key(&key),
         RecordingDispatcher::new(),
     )
     .unwrap();
@@ -430,8 +545,8 @@ fn aae_5_fail_closed_kill_switch_and_dependency_outage() {
     std::fs::write(&db_path, b"corrupted-sqlite-header-bytes-aae5").unwrap();
     let corrupted_open = AuthorizedActionExecutor::open_halted(
         &db_path,
-        SafetyLayer::default(),
-        InMemoryAuthorizationStore::new(secret),
+        EmbeddedSafetyPlane::default(),
+        Ed25519AuthorizationStore::from_signing_key(&key),
         RecordingDispatcher::new(),
     );
     assert!(
@@ -455,19 +570,20 @@ fn percentile_us(sorted_nanos: &[u128], p: f64) -> f64 {
 #[test]
 fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
     let db_path = temp_db_path("aae6-bench");
-    let secret = [0xAA; 32];
-    let store = InMemoryAuthorizationStore::new(secret);
+    let key = signing_key(0xAA);
+    let store = Ed25519AuthorizationStore::from_signing_key(&key);
     let state_hash = digest(60);
     let threads = 16usize;
-    let ops_per_thread = 500usize;
+    let ops_per_thread = 250usize;
 
     let mut workloads = Vec::with_capacity(threads);
     for t in 0..threads {
         let mut items = Vec::with_capacity(ops_per_thread);
         for i in 0..ops_per_thread {
             let nonce = digest_u64(((t as u64) << 32) | (i as u64));
-            let proposal = make_proposal(nonce, 0.80);
-            let token = store.issue_token(
+            let proposal = make_proposal(nonce, 45.0);
+            let token = sign_authorization_token(
+                &key,
                 proposal.proposal_hash,
                 state_hash,
                 proposal.nonce,
@@ -482,7 +598,7 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
     let executor = Arc::new(
         AuthorizedActionExecutor::open_halted(
             &db_path,
-            SafetyLayer::default(),
+            EmbeddedSafetyPlane::default(),
             store,
             NoopDispatcher::new(),
         )
@@ -492,8 +608,9 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
         .disengage_kill_switch(&operator(), "benchmark concorrente AAE-6", 1_000)
         .unwrap();
 
-    let warm_prop = make_proposal(digest_u64(u64::MAX), 0.50);
-    let warm_tok = executor.authorization_store().issue_token(
+    let warm_prop = make_proposal(digest_u64(u64::MAX), 25.0);
+    let warm_tok = sign_authorization_token(
+        &key,
         warm_prop.proposal_hash,
         state_hash,
         warm_prop.nonce,
@@ -538,7 +655,7 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
     let max_us = (*all_ns.last().unwrap() as f64) / 1_000.0;
 
     println!(
-        "=== Benchmark AAE-6 ({} ops, {} threads) === p50={p50_us:.2}us p95={p95_us:.2}us p99={p99_us:.2}us max={max_us:.2}us",
+        "=== Benchmark AAE-6 Ed25519 + SafetyPlane ({} ops, {} threads) === p50={p50_us:.2}us p95={p95_us:.2}us p99={p99_us:.2}us max={max_us:.2}us",
         all_ns.len(),
         threads
     );

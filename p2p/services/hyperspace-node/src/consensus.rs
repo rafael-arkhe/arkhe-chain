@@ -5,7 +5,8 @@ use crate::p2p::{
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{
-    CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, RsiAdmissionCertificate,
+    CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
+    RsiAdmissionCertificate,
 };
 use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
 use arkhe_p2p_guard::{
@@ -34,6 +35,8 @@ pub struct SelfImprovementProposal {
     pub weights_cid: String,
     pub eval_verdict_hash: Digest32,
     pub created_at: u64,
+    #[serde(default)]
+    pub scope: ProposalScope,
 }
 
 impl SelfImprovementProposal {
@@ -43,6 +46,7 @@ impl SelfImprovementProposal {
         weights_cid: String,
         eval_verdict_hash: Digest32,
         created_at: u64,
+        scope: ProposalScope,
     ) -> Self {
         let proposal_id = Self::compute_id(
             &proposer_id,
@@ -50,6 +54,7 @@ impl SelfImprovementProposal {
             &weights_cid,
             &eval_verdict_hash,
             created_at,
+            scope,
         );
         Self {
             proposal_id,
@@ -58,6 +63,7 @@ impl SelfImprovementProposal {
             weights_cid,
             eval_verdict_hash,
             created_at,
+            scope,
         }
     }
 
@@ -67,14 +73,21 @@ impl SelfImprovementProposal {
         weights_cid: &str,
         eval_verdict_hash: &Digest32,
         created_at: u64,
+        scope: ProposalScope,
     ) -> Digest32 {
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"ARKHE-RSI-PROPOSAL-V1:");
+        buf.extend_from_slice(b"ARKHE-RSI-PROPOSAL-V2:");
         buf.extend_from_slice(proposer_id.as_bytes());
         buf.extend_from_slice(description.as_bytes());
         buf.extend_from_slice(weights_cid.as_bytes());
         buf.extend_from_slice(eval_verdict_hash.as_bytes());
         buf.extend_from_slice(&created_at.to_be_bytes());
+        let scope_tag: u8 = match scope {
+            ProposalScope::Standard => 0,
+            ProposalScope::ProtectedWeights => 1,
+            ProposalScope::ConstitutionalAmendment => 2,
+        };
+        buf.push(scope_tag);
         arkhe_core::hash_blake3(&buf)
     }
 
@@ -86,6 +99,7 @@ impl SelfImprovementProposal {
                 &self.weights_cid,
                 &self.eval_verdict_hash,
                 self.created_at,
+                self.scope,
             )
     }
 }
@@ -518,6 +532,7 @@ impl MysticetiConsensusEngine {
             &proposal.proposal_id,
             &proposal.eval_verdict_hash,
             expected_delta_bundle_digest,
+            proposal.scope,
         )?;
 
         let proposal_id = proposal.proposal_id;
@@ -530,7 +545,6 @@ impl MysticetiConsensusEngine {
         let health = HyperspaceHealthMonitor::new(self);
         self.start_with_health(bind_addr, &health).await
     }
-
     /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
     pub async fn start_with_health(
         &self,
@@ -611,18 +625,22 @@ mod tests {
         let acc_hash = arkhe_core::hash_blake3(b"acc-final");
         let delta_digest = arkhe_core::hash_blake3(b"delta-bundle");
         let event_id = arkhe_core::hash_blake3(b"nostr-event-id");
+        let manifest_digest = arkhe_core::hash_blake3(b"weight-manifest-v1");
         let proposal = SelfImprovementProposal::new(
             "trainer-1".into(),
             "RSI v3.3 update".into(),
             "bafk2-blake3-weights".into(),
             acc_hash,
             1770000100,
+            ProposalScope::ProtectedWeights,
         );
         let cert = RsiAdmissionCertificate::issue(
             proposal.proposal_id,
             acc_hash,
             delta_digest,
             event_id,
+            ProposalScope::ProtectedWeights,
+            manifest_digest,
             1770000105,
             "gw-1".into(),
             &pqc,
@@ -656,6 +674,8 @@ mod tests {
             acc_hash,
             delta_digest,
             event_id,
+            ProposalScope::ProtectedWeights,
+            manifest_digest,
             1770000105,
             "gw-1".into(),
             &rogue_pqc,
@@ -666,6 +686,27 @@ mod tests {
             engine.admit_rsi_proposal(proposal.clone(), &[rogue_cert], &delta_digest),
             Err(ConsensusAdmissionError::InvalidCertificate(
                 CryptoError::UntrustedKey
+            ))
+        ));
+
+        // 3b. Scope mismatch between proposal and certificate is rejected
+        let wrong_scope_cert = RsiAdmissionCertificate::issue(
+            proposal.proposal_id,
+            acc_hash,
+            delta_digest,
+            event_id,
+            ProposalScope::Standard,
+            manifest_digest,
+            1770000105,
+            "gw-1".into(),
+            &pqc,
+            &ed,
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.admit_rsi_proposal(proposal.clone(), &[wrong_scope_cert], &delta_digest),
+            Err(ConsensusAdmissionError::InvalidCertificate(
+                CryptoError::CertificateBindingMismatch("certified_scope")
             ))
         ));
 
