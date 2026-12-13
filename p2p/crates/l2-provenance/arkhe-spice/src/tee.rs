@@ -6,8 +6,9 @@ use arkhe_core::Digest32;
 pub use arkhe_tee::Digest48;
 #[cfg(not(target_arch = "wasm32"))]
 use arkhe_tee::{
-    derive_report_data, parse_tdx_quote, CollateralSource, CollateralValidity, QuoteVerification,
-    ReportData64, TdReportKind, TdxQuoteMetadata, TdxVerifier, TeeError,
+    derive_report_data, enforce_strict_collateral, parse_tdx_quote,
+    CollateralPolicy as ArkheTeeCollateralPolicy, CollateralSource, CollateralValidity,
+    QuoteVerification, ReportData64, TdReportKind, TdxQuoteMetadata, TdxVerifier, TeeError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -488,7 +489,8 @@ impl TeeVerifierConfig {
     /// strict TCB policy, and strict collateral freshness policy.
     pub fn strict_default() -> Self {
         Self {
-            tdx_verifier: TdxVerifier::production(),
+            tdx_verifier: TdxVerifier::production()
+                .with_collateral_policy(ArkheTeeCollateralPolicy::FailClosedOnStale),
             measurement_allowlist: TdxMeasurementAllowlist::default(),
             tcb_policy: TcbPolicy::strict(),
             collateral_policy: CollateralPolicy::strict(),
@@ -504,7 +506,8 @@ impl TeeVerifierConfig {
     ) -> Self {
         let mut tdx_verifier = TdxVerifier::production()
             .with_network_timeout(Duration::ZERO)
-            .with_collateral_ttl(collateral_ttl);
+            .with_collateral_ttl(collateral_ttl)
+            .with_collateral_policy(ArkheTeeCollateralPolicy::FailClosedOnStale);
         if let Some(dir) = cache_dir {
             tdx_verifier = tdx_verifier.with_cache_dir(dir);
         }
@@ -756,6 +759,11 @@ impl TeeQuoteVerifier {
             .config
             .tdx_verifier
             .verify_with_claim(&quote.raw_quote, expected_inference_root.as_bytes())?;
+        let verification = if self.config.collateral_policy.require_fresh_pccs {
+            enforce_strict_collateral(verification)?
+        } else {
+            verification
+        };
         evaluate_verification_policies(&metadata, &verification, &self.config)?;
         Ok(Self::build_verified_attestation(
             quote,
@@ -765,17 +773,30 @@ impl TeeQuoteVerifier {
     }
 
     /// Asynchronously verify an Intel TDX quote against `expected_inference_root`.
+    ///
+    /// Quando `collateral_policy.require_fresh_pccs` está ativo (padrão estrito),
+    /// delega diretamente para `arkhe_tee::TdxVerifier::verify_async_strict_with_claim`,
+    /// falhando de forma fechada para qualquer colateral degradado ou obsoleto.
     pub async fn verify_quote_async(
         &self,
         quote: &TeeQuote,
         expected_inference_root: &Digest32,
     ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
         let metadata = self.precheck(quote, expected_inference_root)?;
-        let verification = self
-            .config
-            .tdx_verifier
-            .verify_async_with_claim(&quote.raw_quote, expected_inference_root.as_bytes())
-            .await?;
+        let verification = if self.config.collateral_policy.require_fresh_pccs {
+            self.config
+                .tdx_verifier
+                .verify_async_strict_with_claim(
+                    &quote.raw_quote,
+                    expected_inference_root.as_bytes(),
+                )
+                .await?
+        } else {
+            self.config
+                .tdx_verifier
+                .verify_async_with_claim(&quote.raw_quote, expected_inference_root.as_bytes())
+                .await?
+        };
         evaluate_verification_policies(&metadata, &verification, &self.config)?;
         Ok(Self::build_verified_attestation(
             quote,
@@ -1245,6 +1266,51 @@ mod tests {
         assert!(matches!(
             evaluate_verification_policies(&metadata, &with_advisory, &config),
             Err(TeeVerificationError::TcbStatusRejected { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn strict_default_enforces_fail_closed_collateral_policy_and_strict_async_verification() {
+        let verifier = TeeQuoteVerifier::strict_default();
+        assert_eq!(
+            verifier.config().tdx_verifier.collateral_policy(),
+            ArkheTeeCollateralPolicy::FailClosedOnStale
+        );
+        assert!(verifier.config().collateral_policy.require_fresh_pccs);
+        assert!(!verifier.config().collateral_policy.allow_stale_cache);
+
+        let root = arkhe_core::hash_blake3(b"strict-async-root");
+        let mr_td = [0x33; 48];
+        let rtmrs = [[0x01; 48], [0x02; 48], [0x03; 48], [0x04; 48]];
+        let report_data = derive_report_data(root.as_bytes());
+        let quote = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.to_string(),
+            enclave_measurement: Digest32::ZERO,
+            report_data: root,
+            raw_quote: synthetic_tdx_v4_quote(mr_td, rtmrs, report_data),
+        };
+
+        // Empty allowlist fails closed immediately in async strict path.
+        assert!(matches!(
+            verifier.verify_quote_async(&quote, &root).await,
+            Err(TeeVerificationError::EmptyMeasurementAllowlist)
+        ));
+
+        // Even with allowlisted measurement, offline strict verifier with no live PCCS
+        // fails closed via `verify_async_strict_with_claim`.
+        let mut strict_cfg = TeeVerifierConfig::strict_default();
+        strict_cfg.tdx_verifier = strict_cfg.tdx_verifier.with_network_timeout(Duration::ZERO);
+        strict_cfg.measurement_allowlist =
+            TdxMeasurementAllowlist::new(vec![AllowedTdxMeasurement::exact(
+                Digest48::from(mr_td),
+                rtmrs.map(Digest48::from),
+            )]);
+        let strict_verifier = TeeQuoteVerifier::new(strict_cfg);
+        assert!(matches!(
+            strict_verifier.verify_quote_async(&quote, &root).await,
+            Err(TeeVerificationError::Tdx(
+                TeeError::NoCollateralAvailable { .. }
+            ))
         ));
     }
 }
