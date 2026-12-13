@@ -6,7 +6,7 @@ import { login, session, logout } from './auth.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
 import { billingAction, billingAlerts, billingInvoices, billingPlans, billingState, billingUsage, saveBillingAlerts, stripeWebhook } from './billing.mjs';
-import { readDocument, readAudit, createDocument, updateDocument, challenge, transition, publish, reconcile, exportDocument, requireDocument, verifyDocument, summary, demand, Fault } from './documents.mjs';
+import { readDocument, readAudit, createDocument, updateDocument, rejectDocument, challenge, transition, publish, reconcile, exportDocument, requireDocument, verifyDocument, summary, demand, Fault } from './documents.mjs';
 import { existsSync } from 'node:fs';
 import { readiness } from './store.mjs';
 import { events } from './store.mjs';
@@ -177,6 +177,7 @@ async function dispatch(request, segments = []) {
         if (segments[2] === 'native-draft' && method === 'POST') return json(await registerNativeDraft(user,id));
         if (segments[2] === 'challenge' && method === 'POST') return json(challenge(user, id, (await body(request)).action));
         if (segments[2] === 'transition' && method === 'POST') return json(transition(user, id, await body(request)));
+        if (segments[2] === 'reject' && method === 'POST') return json(rejectDocument(user, id, await body(request)));
         if (segments[2] === 'publish' && method === 'POST') return json(await publish(user, id));
         if (segments[2] === 'reconcile' && method === 'POST') return json(reconcile(user, id, await body(request)));
       }

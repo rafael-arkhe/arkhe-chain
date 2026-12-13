@@ -1,0 +1,80 @@
+/* Document detail rejection panel and author warning banner */
+.reject-panel {
+  border-left: 4px solid var(--arkhe-error, #ba1a1a);
+}
+
+.reject-panel h2 {
+  margin-bottom: 10px;
+}
+
+.reject-panel p {
+  margin-bottom: 14px;
+}
+
+.reject-panel label {
+  font-size: 11px;
+  margin-bottom: 14px;
+}
+
+.reject-panel textarea {
+  min-height: 84px;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+
+.reject-panel textarea:focus {
+  border-color: var(--arkhe-error, #ba1a1a);
+}
+
+.button.danger-outline {
+  background: var(--arkhe-surface-lowest, #ffffff);
+  color: var(--arkhe-error, #ba1a1a);
+  border-color: var(--arkhe-error, #ba1a1a);
+  box-shadow: none;
+}
+
+.button.danger-outline:hover:not(:disabled) {
+  background: rgb(255 218 214 / 0.35);
+}
+
+.rejection-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px 20px;
+  margin: 0 0 22px;
+  background: var(--arkhe-warning-soft, #fffbeb);
+  border: 1px solid var(--arkhe-warning-border, #fde68a);
+  border-left: 4px solid #d97706;
+  border-radius: 12px;
+  color: var(--arkhe-warning, #92400e);
+}
+
+.rejection-banner svg {
+  color: #d97706;
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.rejection-banner strong {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 4px;
+  color: #78350f;
+}
+
+.rejection-banner p {
+  margin: 0 0 6px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #78350f;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rejection-banner small {
+  display: block;
+  font-size: 11px;
+  color: var(--arkhe-warning, #92400e);
+}

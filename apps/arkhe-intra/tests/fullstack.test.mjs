@@ -79,6 +79,69 @@ test('fullstack: authenticated three-party workflow, cryptography, evidence and 
     const result = await signedTransition(id, 'owner', 'approve'); assert.equal(result.data.state, 'approved'); approved = result.data;
     assert.equal((await request(`documents/${id}/challenge`, { method: 'POST', user: 'owner', data: { action: 'approve' } })).status, 403);
   });
+  await t.test('unsigned reject endpoint: reviewer/owner rejection, validation, resubmission and offline v1 verification', async () => {
+    const input = { title: 'Norma de Devolução', department: 'Jurídico & Compliance', body: 'Minuta com numeração pendente de ajuste.' };
+    const created = await request('documents', { method: 'POST', user: 'author', data: input });
+    assert.equal(created.status, 201);
+    const rejectId = created.data.id;
+
+    // Draft cannot be rejected; author gets 403, owner gets 409; CSRF and auth enforced
+    assert.equal((await request(`documents/${rejectId}/reject`, { method: 'POST', data: { revision: 1, reason: 'Sem sessão ativa' } })).status, 401);
+    assert.equal((await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'owner', source: 'https://attacker.invalid', data: { revision: 1, reason: 'Origem inválida' } })).status, 403);
+    assert.equal((await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'author', data: { revision: 1, reason: 'Autor não rejeita' } })).status, 403);
+    assert.equal((await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'owner', data: { revision: 1, reason: 'Rascunho não rejeita' } })).status, 409);
+
+    // Submit -> review; author/owner cannot reject, stale revision returns 409, reviewer returns 200
+    assert.equal((await signedTransition(rejectId, 'author', 'submit')).data.state, 'review');
+    assert.equal((await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'author', data: { revision: 1, reason: 'Autor não pode devolver' } })).status, 403);
+    assert.equal((await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'owner', data: { revision: 1, reason: 'Governança aguarda revisão' } })).status, 403);
+    assert.equal((await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'reviewer', data: { revision: 1, reason: '1234' } })).status, 400);
+    assert.equal((await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'reviewer', data: { revision: 99, reason: 'Revisão desatualizada' } })).status, 409);
+
+    const revReject = await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'reviewer', data: { revision: 1, reason: 'Corrigir numeração das cláusulas 3 e 4 antes da aprovação.' } });
+    assert.equal(revReject.status, 200);
+    assert.equal(revReject.data.state, 'draft');
+    assert.deepEqual(revReject.data.signatures, []);
+    assert.equal(revReject.data.lastRejection.role, 'reviewer');
+    assert.equal(revReject.data.lastRejection.fromState, 'review');
+    assert.equal(revReject.data.lastRejection.revision, 1);
+    assert.equal(revReject.data.lastRejection.reason, 'Corrigir numeração das cláusulas 3 e 4 antes da aprovação.');
+    assert.equal(auditIntegrity(), true);
+
+    // Author edits -> revision 2, submits (clears lastRejection), reviewer signs -> reviewed, owner rejects -> draft
+    const edited2 = await request(`documents/${rejectId}`, { method: 'PUT', user: 'author', data: { ...input, revision: 1, body: input.body + '\nCláusulas 3 e 4 corrigidas.' } });
+    assert.equal(edited2.status, 200);
+    assert.equal(edited2.data.revision, 2);
+    const resubmitted = await signedTransition(rejectId, 'author', 'submit');
+    assert.equal(resubmitted.status, 200);
+    assert.equal(resubmitted.data.lastRejection, undefined);
+    assert.equal((await signedTransition(rejectId, 'reviewer', 'review')).data.state, 'reviewed');
+    assert.equal((await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'reviewer', data: { revision: 2, reason: 'Revisor não devolve revisado' } })).status, 403);
+
+    const ownerReject = await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'owner', data: { revision: 2, reason: 'Anexar referência ao parecer jurídico.' } });
+    assert.equal(ownerReject.status, 200);
+    assert.equal(ownerReject.data.state, 'draft');
+    assert.deepEqual(ownerReject.data.signatures, []);
+    assert.equal(ownerReject.data.lastRejection.role, 'owner');
+    assert.equal(ownerReject.data.lastRejection.fromState, 'reviewed');
+
+    // Author edits -> revision 3, completes submit -> review -> approve; verifyBundle passes unchanged
+    const edited3 = await request(`documents/${rejectId}`, { method: 'PUT', user: 'author', data: { ...input, revision: 2, body: input.body + '\nParecer jurídico referenciado.' } });
+    assert.equal(edited3.status, 200);
+    assert.equal(edited3.data.revision, 3);
+    assert.equal((await signedTransition(rejectId, 'author', 'submit')).data.state, 'review');
+    assert.equal((await signedTransition(rejectId, 'reviewer', 'review')).data.state, 'reviewed');
+    assert.equal((await signedTransition(rejectId, 'owner', 'approve')).data.state, 'approved');
+    assert.equal((await request(`documents/${rejectId}/reject`, { method: 'POST', user: 'owner', data: { revision: 3, reason: 'Documento aprovado não volta' } })).status, 409);
+
+    const bundle = (await request(`documents/${rejectId}/export`, { user: 'owner' })).data;
+    const verification = await verifyBundle(bundle, trust, { blake3_hex: digest });
+    assert.equal(verification.integrity, 'PASS');
+    assert.equal(verification.state, 'PASS');
+    assert.equal(verification.signatures, 'PASS');
+    assert.equal(bundle.audit.filter(row => row.event.action === 'rejected').length, 2);
+    assert.equal(auditIntegrity(), true);
+  });
   await t.test('export and real browser WASM: tampering, missing trust and incorrect role bindings', async () => {
     const bundle = (await request(`documents/${id}/export`, { user: 'owner' })).data;
     const wasm = { blake3_hex: digest };

@@ -50,6 +50,32 @@ export function allowed(user, doc, action) {
   if (action === 'approve') return doc.state === 'reviewed' && user.role === 'owner' && !doc.signatures.some(sig => sig.actorId === user.id);
   return false;
 }
+export function canReject(user, doc) {
+  if (!user || !doc) return false;
+  if (doc.state === 'review') return user.role === 'reviewer' && doc.authorId !== user.id;
+  if (doc.state === 'reviewed') return user.role === 'owner';
+  return false;
+}
+export function rejectDocument(user, id, input) {
+  return transaction(() => {
+    const doc = requireDocument(id);
+    demand(user?.role === 'reviewer' || user?.role === 'owner', 403, 'Papel não permite devolver o documento.');
+    demand(doc.state === 'review' || doc.state === 'reviewed', 409, 'Somente documentos em revisão ou revisados podem ser devolvidos.');
+    demand(canReject(user, doc), 403, 'Papel ou estado não permite devolver este documento.');
+    demand(input && typeof input === 'object', 400, 'Dados de devolução inválidos.');
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+    demand(reason.length >= 5 && reason.length <= 2000, 400, 'Informe um motivo entre 5 e 2000 caracteres.');
+    demand(Number.isInteger(input.revision), 400, 'Revisão inválida.');
+    demand(input.revision === doc.revision, 409, 'O documento mudou. Atualize a página.');
+    const fromState = doc.state, revision = doc.revision, currentDigest = doc.digest, at = new Date().toISOString();
+    doc.state = 'draft';
+    doc.signatures = [];
+    doc.lastRejection = { actorId: user.id, role: user.role, fromState, revision, digest: currentDigest, reason, at };
+    saveDocument(doc);
+    appendEvent(user.id, 'rejected', id, { fromState, revision, digest: currentDigest, reason });
+    return doc;
+  });
+}
 export function challenge(user, id, action) {
   const doc = requireDocument(id);
   demand(allowed(user, doc, action), 403, 'Papel ou estado não permite esta transição.');
@@ -64,6 +90,7 @@ export function transition(user, id, input) {
     demand(verifySignature(payload, input.signature, user.publicKey), 422, 'Assinatura Ed25519 inválida para a chave cadastrada.');
     doc.signatures.push({ actorId: user.id, action: input.action, statement: payload, signature: input.signature, publicKey: user.publicKey, at: new Date().toISOString() });
     doc.state = { submit: 'review', review: 'reviewed', approve: 'approved' }[input.action];
+    if (input.action === 'submit') delete doc.lastRejection;
     saveDocument(doc); appendEvent(user.id, input.action, id, { digest: doc.digest }); return doc;
   });
 }
