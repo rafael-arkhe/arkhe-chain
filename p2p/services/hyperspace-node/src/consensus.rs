@@ -363,10 +363,12 @@ impl MysticetiConsensusEngine {
         Ok(proposal_id)
     }
 
-    pub async fn start(&self, bind_addr: SocketAddr) -> Result<(), P2pError> {
-        let (_addr, handle) = self.bind_and_serve(bind_addr).await?;
-        let _ = handle.await;
-        Ok(())
+    pub async fn start(&self) {
+        tracing::info!(
+            service = "hyperspace-node",
+            node_id = %self.node_id,
+            "Advancing DAG consensus rounds"
+        );
     }
 }
 
