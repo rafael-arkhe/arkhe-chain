@@ -116,7 +116,7 @@ impl AllowlistedCapabilityExecutor {
         config.validate()?;
         Ok(Self {
             config,
-            agi_gate: AgiGateBinding::from_env_strict(),
+            agi_gate: AgiGateBinding::embedded_wasm(),
         })
     }
 
@@ -138,7 +138,7 @@ impl AllowlistedCapabilityExecutor {
         _action_input: &[u8],
     ) -> Result<Vec<u8>, String> {
         Err(
-            "AGI formal gate blocked capability execution: missing verified AgiAuthorizationMetrics (use execute_with_agi_metrics)"
+            "FAIL_CLOSED: AGI formal gate blocked capability execution: missing verified AgiAuthorizationMetrics (use execute_with_agi_metrics)"
                 .into(),
         )
     }

@@ -13,16 +13,17 @@
 //!   arkhe-capability-broker admin --socket /run/arkhe-broker/admin.sock engage --reason "incident-halt"
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
 use arkhe_runtime::capability_broker_daemon::{
-    BrokerAdminRequest, BrokerDaemonState, DEFAULT_SANDBOX_AGENT_UID, HostPaymentChannelConfig,
-    HostPaymentExecutor, HostPaymentPolicyResolver, enforce_l1_uid_separation,
+    enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
+    HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
 };
-use arkhe_runtime::policy::load_strict_signing_key_file;
+use arkhe_runtime::key_custody::load_signing_key_file;
 use clap::{Parser, Subcommand, ValueEnum};
+use ed25519_dalek::SigningKey;
 use serde_json::json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -42,7 +43,6 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Start the host capability broker daemon (always starts fail-closed with global kill switch engaged).
     Serve {
@@ -70,12 +70,12 @@ enum Commands {
         /// Path to host-pinned AP2 PaymentPolicy JSON.
         #[arg(long)]
         payment_policy: PathBuf,
-        /// Path to 32-byte hex Ed25519 broker receipt signing key file (must be mode 0600; or ARKHE_BROKER_RECEIPT_KEY_FILE).
+        /// Path to 32-byte hex Ed25519 broker receipt signing key file (owner-only 0600; or ARKHE_BROKER_RECEIPT_KEY_PATH).
         #[arg(long)]
         signing_key: Option<PathBuf>,
-        /// Optional directory containing a pre-provisioned `0600` `broker-receipt.key.hex` file.
+        /// Optional directory containing `broker-receipt.key.hex` (owner-only 0600; never auto-generates keys).
         #[arg(long)]
-        kms_token_env: Option<String>,
+        keys_dir: Option<PathBuf>,
         /// Sandboxed agent OS UID that the broker must refuse to run as (L1 UID isolation).
         #[arg(long, default_value_t = DEFAULT_SANDBOX_AGENT_UID)]
         agent_uid: u32,
@@ -121,8 +121,8 @@ fn resolve_receipt_key_path(
     if let Some(path) = signing_key {
         return Ok(path.to_path_buf());
     }
-    if let Ok(val) = std::env::var("ARKHE_BROKER_RECEIPT_KEY_FILE") {
-        let trimmed = val.trim();
+    if let Ok(path) = std::env::var("ARKHE_BROKER_RECEIPT_KEY_PATH") {
+        let trimmed = path.trim();
         if !trimmed.is_empty() {
             return Ok(PathBuf::from(trimmed));
         }
@@ -131,17 +131,17 @@ fn resolve_receipt_key_path(
         return Ok(dir.join("broker-receipt.key.hex"));
     }
     Err(
-        "explicit 0600 broker receipt signing key file is required (--signing-key, ARKHE_BROKER_RECEIPT_KEY_FILE, or --keys-dir/broker-receipt.key.hex)"
+        "broker receipt signing key file is required (--signing-key, ARKHE_BROKER_RECEIPT_KEY_PATH, or --keys-dir containing 0600 broker-receipt.key.hex)"
             .into(),
     )
 }
 
-fn load_receipt_signing_key(
+fn load_receipt_key(
     signing_key: Option<&Path>,
     keys_dir: Option<&Path>,
 ) -> Result<SigningKey, String> {
     let path = resolve_receipt_key_path(signing_key, keys_dir)?;
-    load_strict_signing_key_file(&path, "broker-receipt")
+    load_signing_key_file(&path, "broker-receipt.key.hex")
 }
 
 async fn shutdown_signal() {
@@ -212,7 +212,7 @@ async fn run_serve(
     let policy: PaymentPolicy = serde_json::from_str(&policy_raw)
         .map_err(|e| format!("invalid PaymentPolicy JSON: {e}"))?;
 
-    let receipt_signer = load_receipt_signing_key(signing_key.as_deref(), keys_dir.as_deref())?;
+    let receipt_signer = load_receipt_key(signing_key.as_deref(), keys_dir.as_deref())?;
     let executor = HostPaymentExecutor::new(channels, receipt_signer)?;
     let receipt_vk_hex = hex::encode(executor.receipt_verifying_key_bytes());
     let resolver = HostPaymentPolicyResolver {

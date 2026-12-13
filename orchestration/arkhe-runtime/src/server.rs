@@ -69,8 +69,6 @@ pub struct LiveState {
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
-    pub latest_formal_state: Mutex<Option<crate::lean_bridge::CommittedFormalState>>,
-    pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
 }
 
 type ApiError = HttpApiError;
@@ -755,6 +753,7 @@ async fn federated_work(
         }
     }
     .map_err(|err| {
+        use crate::federation::FederationError;
         let status = match err {
             FederationError::ProtocolVersionMismatch { .. }
             | FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,
