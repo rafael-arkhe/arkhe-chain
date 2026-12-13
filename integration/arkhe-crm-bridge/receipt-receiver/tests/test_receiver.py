@@ -1,11 +1,11 @@
 """End-to-end tests for the hardened OAuth 2.0 CRM receipt receiver service."""
+
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
 import logging
-from pathlib import Path
 import sys
 import tempfile
 import threading
@@ -13,6 +13,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 RECEIVER_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RECEIVER_DIR))
@@ -78,7 +79,9 @@ class ReceiptReceiverTests(unittest.TestCase):
 
     def _start_server(self) -> None:
         cfg = receiver.load_vault_config(db_path=self.db_path, vault_file=self.vault_file)
-        self.app = receiver.ReceiptReceiverApp(cfg, alert_sink=self.alerts.append, logger=self.logger)
+        self.app = receiver.ReceiptReceiverApp(
+            cfg, alert_sink=self.alerts.append, logger=self.logger
+        )
         self.httpd = receiver.create_server("127.0.0.1", 0, self.app)
         self.port = self.httpd.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -94,9 +97,16 @@ class ReceiptReceiverTests(unittest.TestCase):
         self._stop_server()
         self.tmp.cleanup()
 
-    def _get_token(self, client_id: str = "sf-outbox-prod", secret: str = "sf-vault-client-secret-01", scope: str = "receipts:write") -> tuple[int, dict]:
+    def _get_token(
+        self,
+        client_id: str = "sf-outbox-prod",
+        secret: str = "sf-vault-client-secret-01",
+        scope: str = "receipts:write",
+    ) -> tuple[int, dict]:
         auth = base64.b64encode(f"{client_id}:{secret}".encode()).decode("ascii")
-        body = urllib.parse.urlencode({"grant_type": "client_credentials", "scope": scope}).encode("utf-8")
+        body = urllib.parse.urlencode({"grant_type": "client_credentials", "scope": scope}).encode(
+            "utf-8"
+        )
         status, text = _http_request(
             f"{self.base_url}/oauth/token",
             method="POST",
@@ -108,7 +118,9 @@ class ReceiptReceiverTests(unittest.TestCase):
         )
         return status, json.loads(text)
 
-    def _sample_event(self, event_id: str = "evt-001", req_seed: str = "req-1", chk_seed: str = "chk-1") -> dict[str, str]:
+    def _sample_event(
+        self, event_id: str = "evt-001", req_seed: str = "req-1", chk_seed: str = "chk-1"
+    ) -> dict[str, str]:
         return {
             "event_id": event_id,
             "request_hash": hashlib.sha256(req_seed.encode()).hexdigest(),
@@ -120,11 +132,15 @@ class ReceiptReceiverTests(unittest.TestCase):
         status, tok = self._get_token()
         self.assertEqual(status, 200)
         access_token = tok["access_token"]
-        payload = json.dumps({"schema": 1, "events": [self._sample_event("evt-persist-1")]}).encode("utf-8")
+        payload = json.dumps({"schema": 1, "events": [self._sample_event("evt-persist-1")]}).encode(
+            "utf-8"
+        )
         headers = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
 
         # First delivery commits and returns HTTP 204
-        st1, body1 = _http_request(f"{self.base_url}/v1/receipts", method="POST", data=payload, headers=headers)
+        st1, body1 = _http_request(
+            f"{self.base_url}/v1/receipts", method="POST", data=payload, headers=headers
+        )
         self.assertEqual(st1, 204)
         self.assertEqual(body1, "")
         self.assertEqual(self.app.store.count(), 1)
@@ -134,14 +150,18 @@ class ReceiptReceiverTests(unittest.TestCase):
         self._start_server()
 
         # Re-deliver same event_id with identical hashes -> idempotent HTTP 204 + duplicate metric
-        st2, _ = _http_request(f"{self.base_url}/v1/receipts", method="POST", data=payload, headers=headers)
+        st2, _ = _http_request(
+            f"{self.base_url}/v1/receipts", method="POST", data=payload, headers=headers
+        )
         self.assertEqual(st2, 204)
         self.assertEqual(self.app.store.count(), 1)
 
         m_status, metrics_text = _http_request(f"{self.base_url}/metrics")
         self.assertEqual(m_status, 200)
         self.assertIn("arkhe_receipt_duplicates_total 1", metrics_text)
-        self.assertIn('arkhe_receipt_requests_total{route="/v1/receipts",status="204"} 1', metrics_text)
+        self.assertIn(
+            'arkhe_receipt_requests_total{route="/v1/receipts",status="204"} 1', metrics_text
+        )
 
     def test_rejects_lead_fields_and_never_logs_pii_values(self) -> None:
         _, tok = self._get_token()
@@ -154,7 +174,10 @@ class ReceiptReceiverTests(unittest.TestCase):
             f"{self.base_url}/v1/receipts",
             method="POST",
             data=payload,
-            headers={"Authorization": f"Bearer {tok['access_token']}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {tok['access_token']}",
+                "Content-Type": "application/json",
+            },
         )
         self.assertEqual(st, 400)
         self.assertNotIn(secret_lead_value, body)
@@ -164,9 +187,16 @@ class ReceiptReceiverTests(unittest.TestCase):
 
     def test_conflict_on_mismatched_hash_rolls_back_and_emits_dead_letter_alert(self) -> None:
         _, tok = self._get_token()
-        headers = {"Authorization": f"Bearer {tok['access_token']}", "Content-Type": "application/json"}
-        first = json.dumps({"schema": 1, "events": [self._sample_event("evt-dup", "req-a", "chk-a")]}).encode("utf-8")
-        st1, _ = _http_request(f"{self.base_url}/v1/receipts", method="POST", data=first, headers=headers)
+        headers = {
+            "Authorization": f"Bearer {tok['access_token']}",
+            "Content-Type": "application/json",
+        }
+        first = json.dumps(
+            {"schema": 1, "events": [self._sample_event("evt-dup", "req-a", "chk-a")]}
+        ).encode("utf-8")
+        st1, _ = _http_request(
+            f"{self.base_url}/v1/receipts", method="POST", data=first, headers=headers
+        )
         self.assertEqual(st1, 204)
 
         # Second batch has a new event PLUS a conflicting event -> whole batch must roll back
@@ -179,7 +209,9 @@ class ReceiptReceiverTests(unittest.TestCase):
                 ],
             }
         ).encode("utf-8")
-        st2, body2 = _http_request(f"{self.base_url}/v1/receipts", method="POST", data=second, headers=headers)
+        st2, body2 = _http_request(
+            f"{self.base_url}/v1/receipts", method="POST", data=second, headers=headers
+        )
         self.assertEqual(st2, 409)
         self.assertIn("event_id_conflict", body2)
         # Only evt-dup should exist; evt-should-rollback was rolled back
@@ -190,7 +222,9 @@ class ReceiptReceiverTests(unittest.TestCase):
 
     def test_enforces_oauth_auth_and_scope(self) -> None:
         # Missing bearer -> 401
-        payload = json.dumps({"schema": 1, "events": [self._sample_event("evt-unauth")]}).encode("utf-8")
+        payload = json.dumps({"schema": 1, "events": [self._sample_event("evt-unauth")]}).encode(
+            "utf-8"
+        )
         st, _ = _http_request(
             f"{self.base_url}/v1/receipts",
             method="POST",
@@ -204,13 +238,18 @@ class ReceiptReceiverTests(unittest.TestCase):
         self.assertEqual(st_bad, 401)
 
         # Valid token with wrong scope -> 403
-        st_ro, tok_ro = self._get_token("sf-readonly", "sf-readonly-secret-02", scope="metrics:read")
+        st_ro, tok_ro = self._get_token(
+            "sf-readonly", "sf-readonly-secret-02", scope="metrics:read"
+        )
         self.assertEqual(st_ro, 200)
         st_forbid, _ = _http_request(
             f"{self.base_url}/v1/receipts",
             method="POST",
             data=payload,
-            headers={"Authorization": f"Bearer {tok_ro['access_token']}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {tok_ro['access_token']}",
+                "Content-Type": "application/json",
+            },
         )
         self.assertEqual(st_forbid, 403)
 

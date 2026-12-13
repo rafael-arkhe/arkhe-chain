@@ -1,7 +1,7 @@
 import http.client
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -10,7 +10,9 @@ from live_http_conformance import wait_healthy
 
 class ReadinessTests(unittest.TestCase):
     def test_restart_transport_failures_recover_only_after_health_200(self):
-        check = Mock(side_effect=[ConnectionResetError(), http.client.RemoteDisconnected(), 503, 200])
+        check = Mock(
+            side_effect=[ConnectionResetError(), http.client.RemoteDisconnected(), 503, 200]
+        )
         wait_healthy(check, attempts=4, delay=0)
         self.assertEqual(check.call_count, 4)
 
@@ -31,5 +33,5 @@ class ReadinessTests(unittest.TestCase):
             wait_healthy(Mock(side_effect=ValueError()), attempts=2, delay=0)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

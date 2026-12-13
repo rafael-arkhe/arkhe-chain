@@ -1,14 +1,20 @@
 import copy
 import unittest
-from arc_capture import CHAIN_ID, ERC20, SCALE, SYSTEM, TOPIC, decode, qualify, select_movements
+
+from arc_capture import ERC20, SCALE, SYSTEM, TOPIC, decode, qualify, select_movements
 
 
 def log(index=0, amount=100 * SCALE, emitter=SYSTEM):
-    return {"address": emitter, "topics": [TOPIC, "0x" + "0" * 24 + "11" * 20,
-                                         "0x" + "0" * 24 + "22" * 20],
-            "data": "0x" + f"{amount:064x}", "removed": False,
-            "blockHash": "0x" + "33" * 32, "blockNumber": "0xa",
-            "transactionHash": "0x" + "44" * 32, "logIndex": hex(index)}
+    return {
+        "address": emitter,
+        "topics": [TOPIC, "0x" + "0" * 24 + "11" * 20, "0x" + "0" * 24 + "22" * 20],
+        "data": "0x" + f"{amount:064x}",
+        "removed": False,
+        "blockHash": "0x" + "33" * 32,
+        "blockNumber": "0xa",
+        "transactionHash": "0x" + "44" * 32,
+        "logIndex": hex(index),
+    }
 
 
 class CaptureTests(unittest.TestCase):
@@ -30,7 +36,9 @@ class CaptureTests(unittest.TestCase):
     def test_sub_micro_precision_is_excluded_without_rounding(self):
         eligible, excluded, _ = select_movements([log(amount=100 * SCALE + 1)])
         self.assertEqual(eligible, [])
-        self.assertEqual(excluded[0]["reason"], "sub-micro-precision-not-supported-by-reconciliation-v1")
+        self.assertEqual(
+            excluded[0]["reason"], "sub-micro-precision-not-supported-by-reconciliation-v1"
+        )
 
     def test_removed_or_bad_padding_rejected(self):
         removed = log()
@@ -52,8 +60,13 @@ class CaptureTests(unittest.TestCase):
     def test_qualification_requires_success_and_consistent_finalized_block(self):
         raw = log()
         item = select_movements([raw])[0][0]
-        receipt = {"status": "0x1", "transactionHash": raw["transactionHash"],
-                   "blockHash": raw["blockHash"], "blockNumber": "0xa", "logs": [raw]}
+        receipt = {
+            "status": "0x1",
+            "transactionHash": raw["transactionHash"],
+            "blockHash": raw["blockHash"],
+            "blockNumber": "0xa",
+            "logs": [raw],
+        }
         block = {"hash": raw["blockHash"], "number": "0xa"}
         qualify(item, receipt, block, {"number": "0xb"})
         with self.assertRaises(ValueError):

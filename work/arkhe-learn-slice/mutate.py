@@ -18,6 +18,7 @@ e um NodeTransformer (DFS). Nao bate -- a mutacao caia em no errado e quatro
 das oito specs geravam zero mutante. Agora cada no recebe um id estavel antes
 de qualquer mutacao, e a aplicacao busca por id.
 """
+
 from __future__ import annotations
 
 import ast
@@ -28,14 +29,16 @@ import ast
 # ---------------------------------------------------------------------------
 
 CMP_SWAP = {
-    ast.Lt: [(ast.LtE, "limite trocado: < virou <="),
-             (ast.Gt, "comparacao invertida: < virou >")],
-    ast.LtE: [(ast.Lt, "limite trocado: <= virou <"),
-              (ast.GtE, "comparacao invertida: <= virou >=")],
-    ast.Gt: [(ast.GtE, "limite trocado: > virou >="),
-             (ast.Lt, "comparacao invertida: > virou <")],
-    ast.GtE: [(ast.Gt, "limite trocado: >= virou >"),
-              (ast.LtE, "comparacao invertida: >= virou <=")],
+    ast.Lt: [(ast.LtE, "limite trocado: < virou <="), (ast.Gt, "comparacao invertida: < virou >")],
+    ast.LtE: [
+        (ast.Lt, "limite trocado: <= virou <"),
+        (ast.GtE, "comparacao invertida: <= virou >="),
+    ],
+    ast.Gt: [(ast.GtE, "limite trocado: > virou >="), (ast.Lt, "comparacao invertida: > virou <")],
+    ast.GtE: [
+        (ast.Gt, "limite trocado: >= virou >"),
+        (ast.LtE, "comparacao invertida: >= virou <="),
+    ],
     ast.Eq: [(ast.NotEq, "comparacao invertida: == virou !=")],
     ast.NotEq: [(ast.Eq, "comparacao invertida: != virou ==")],
     ast.In: [(ast.NotIn, "pertinencia invertida: in virou not in")],
@@ -80,56 +83,80 @@ def _collect(tree):
 
         if isinstance(node, ast.Compare) and len(node.ops) == 1:
             for new_op, label in CMP_SWAP.get(type(node.ops[0]), []):
-                sites.append({"kind": "cmp", "sid": sid, "op": new_op,
-                              "label": label})
+                sites.append({"kind": "cmp", "sid": sid, "op": new_op, "label": label})
             # trocar a ordem dos operandos
-            sites.append({"kind": "cmp_flip", "sid": sid, "op": None,
-                          "label": "operandos trocados de lado"})
+            sites.append(
+                {"kind": "cmp_flip", "sid": sid, "op": None, "label": "operandos trocados de lado"}
+            )
 
         elif isinstance(node, ast.BinOp):
             for new_op, label in BIN_SWAP.get(type(node.op), []):
-                sites.append({"kind": "bin", "sid": sid, "op": new_op,
-                              "label": label})
+                sites.append({"kind": "bin", "sid": sid, "op": new_op, "label": label})
 
         elif isinstance(node, ast.BoolOp):
             swap = BOOL_SWAP.get(type(node.op))
             if swap:
-                sites.append({"kind": "bool", "sid": sid, "op": swap[0],
-                              "label": swap[1]})
+                sites.append({"kind": "bool", "sid": sid, "op": swap[0], "label": swap[1]})
 
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            sites.append({"kind": "not", "sid": sid, "op": None,
-                          "label": "negacao removida: caiu o not"})
+            sites.append(
+                {"kind": "not", "sid": sid, "op": None, "label": "negacao removida: caiu o not"}
+            )
 
-        elif isinstance(node, ast.Constant) and isinstance(node.value, int) \
-                and not isinstance(node.value, bool):
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, int)
+            and not isinstance(node.value, bool)
+        ):
             for delta in (1, -1):
-                sites.append({
-                    "kind": "const", "sid": sid, "op": node.value + delta,
-                    "label": f"constante deslocada: {node.value} virou "
-                             f"{node.value + delta}"})
+                sites.append(
+                    {
+                        "kind": "const",
+                        "sid": sid,
+                        "op": node.value + delta,
+                        "label": f"constante deslocada: {node.value} virou {node.value + delta}",
+                    }
+                )
 
         elif isinstance(node, ast.Return) and node.value is not None:
-            sites.append({"kind": "ret_const", "sid": sid, "op": 0,
-                          "label": "retorno fixo: devolve sempre 0"})
+            sites.append(
+                {
+                    "kind": "ret_const",
+                    "sid": sid,
+                    "op": 0,
+                    "label": "retorno fixo: devolve sempre 0",
+                }
+            )
 
         elif isinstance(node, ast.AugAssign):
             for new_op, label in BIN_SWAP.get(type(node.op), []):
-                sites.append({"kind": "augassign", "sid": sid, "op": new_op,
-                              "label": label})
+                sites.append({"kind": "augassign", "sid": sid, "op": new_op, "label": label})
 
         elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Name):
-            sites.append({"kind": "index_off", "sid": sid, "op": 1,
-                          "label": "indice deslocado: acessa a posicao seguinte"})
+            sites.append(
+                {
+                    "kind": "index_off",
+                    "sid": sid,
+                    "op": 1,
+                    "label": "indice deslocado: acessa a posicao seguinte",
+                }
+            )
 
         # remocao de um statement: so onde o corpo tem mais de um
         for field in BODY_FIELDS:
             stmts = getattr(node, field, None)
             if isinstance(stmts, list) and len(stmts) >= 2:
                 for i in range(len(stmts)):
-                    sites.append({"kind": "del_stmt", "sid": sid, "op": None,
-                                  "field": field, "index": i,
-                                  "label": "linha removida: faltou um passo"})
+                    sites.append(
+                        {
+                            "kind": "del_stmt",
+                            "sid": sid,
+                            "op": None,
+                            "field": field,
+                            "index": i,
+                            "label": "linha removida: faltou um passo",
+                        }
+                    )
     return sites
 
 
@@ -176,8 +203,9 @@ def _apply(source, site):
         elif kind == "ret_const":
             node.value = ast.Constant(value=site["op"])
         elif kind == "index_off":
-            node.slice = ast.BinOp(left=node.slice, op=ast.Add(),
-                                   right=ast.Constant(value=site["op"]))
+            node.slice = ast.BinOp(
+                left=node.slice, op=ast.Add(), right=ast.Constant(value=site["op"])
+            )
         else:
             return None
 
@@ -219,6 +247,5 @@ def diff_lines(base, mutant):
     """Quantas linhas diferem. Localidade do diff = legibilidade."""
     a, b = base.split("\n"), mutant.split("\n")
     if len(a) != len(b):
-        return max(len(a), len(b)) - min(len(a), len(b)) + sum(
-            1 for x, y in zip(a, b) if x != y)
+        return max(len(a), len(b)) - min(len(a), len(b)) + sum(1 for x, y in zip(a, b) if x != y)
     return sum(1 for x, y in zip(a, b) if x != y)

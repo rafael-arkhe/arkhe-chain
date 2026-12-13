@@ -120,10 +120,314 @@ export function screenByPath(path) {
   return screens.find(screen => screen.path === path) ?? null;
 }
 
-/** @param {string} id @param {boolean} stopped */
-export function runScreen(id, stopped = false) {
+const unimplementedLayers = new Set(['preempt', 'resume', 'formal', 'eval', 'consensus']);
+
+const runStateLabel = {
+  generating: 'Gerando proposta',
+  testing: 'Testando em sandbox',
+  passed: 'Aguardando governança',
+  failed: 'Falhou',
+  approved: 'Exportação aprovada',
+  rejected: 'Rejeitada',
+  interrupted: 'Interrompida',
+};
+
+/**
+ * @param {string} id
+ * @param {boolean} stopped
+ * @param {{ run?: Record<string, any> | null, preview?: Record<string, any> | null } | null} [context]
+ */
+function liveScreenOverride(id, stopped, context) {
+  const run = context?.run ?? null;
+  const preview = context?.preview ?? null;
+  if (!run || unimplementedLayers.has(id)) return null;
+
+  const state = typeof run.state === 'string' ? run.state : '';
+  const stateText = runStateLabel[state] || state || 'desconhecido';
+  const moduleId = run.moduleId || 'desconhecido';
+
+  if (id === 'intent') {
+    return {
+      line: `Registrada · ${moduleId}`,
+      summary: `Execução persistida para o módulo ${moduleId}. Estado reportado pelo backend: ${stateText}.`,
+      fields: [
+        ['Registrado', 'sim'],
+        ['Módulo', moduleId],
+        ['Execução', String(run.id || '').slice(0, 8)],
+        ['Estado', stateText],
+        ['WER', 'não'],
+      ],
+    };
+  }
+
+  if (id === 'client') {
+    return {
+      line: `Sessão local · ${moduleId}`,
+      summary: 'A proposta foi enviada ao backend autenticado de governança. O cliente não assina nem solta efeito.',
+      fields: [
+        ['Pin', 'unpinned'],
+        ['Módulo', moduleId],
+        ['Assina', 'somente governança'],
+        ['Escreve evidência', 'backend'],
+        ['Solta efeito', 'não'],
+      ],
+    };
+  }
+
+  if (id === 'policy') {
+    if (state === 'passed') {
+      return {
+        line: 'Aprovada em sandbox',
+        summary: 'Testes executados em sandbox sem rede concluídos com sucesso. Aguarda revisão da governança.',
+        fields: [
+          ['Veredito', 'Sandbox verificado'],
+          ['Escopo', moduleId],
+          ['Testes aprovados', String(run.testsPassed ?? 0)],
+          ['Solta efeito', 'não'],
+        ],
+      };
+    }
+    if (state === 'approved') {
+      return {
+        line: 'Aprovada · exportação assinada',
+        summary: 'Proposta validada em sandbox e aprovada com assinatura de governança para exportação.',
+        fields: [
+          ['Veredito', 'Exportação aprovada'],
+          ['Escopo', moduleId],
+          ['Testes aprovados', String(run.testsPassed ?? 0)],
+          ['Solta efeito', 'não'],
+        ],
+      };
+    }
+    if (state === 'generating' || state === 'testing') {
+      return {
+        line: state === 'generating' ? 'Em avaliação · gerando proposta' : 'Em avaliação · sandbox sem rede',
+        summary: 'Execução ativa no backend de desenvolvimento. O veredito de política depende da conclusão dos testes.',
+        fields: [
+          ['Veredito', stateText],
+          ['Escopo', moduleId],
+          ['Solta efeito', 'não'],
+        ],
+      };
+    }
+    if (state === 'failed' || state === 'rejected' || state === 'interrupted') {
+      const reason =
+        state === 'rejected'
+          ? 'rejeitada pela governança'
+          : state === 'interrupted'
+            ? 'execução interrompida'
+            : run.failure || 'falha na sandbox';
+      return {
+        line: `Deny · ${reason}`,
+        summary: 'A política recusa a promoção desta execução enquanto os testes e a governança não forem concluídos.',
+        fields: [
+          ['Veredito', 'Deny'],
+          ['Motivo', reason],
+          ['Escopo', moduleId],
+        ],
+      };
+    }
+  }
+
+  if (id === 'gate') {
+    if (stopped) {
+      return {
+        line: gateLine(true),
+        summary: gateBody(true),
+        fields: [
+          ['Decisão', 'Reject'],
+          ['Razão', 'paragem de emergência'],
+          ['Sinal', 'não'],
+        ],
+      };
+    }
+    if (state === 'approved') {
+      return {
+        line: 'Aprovado · exportação assinada',
+        summary: 'A governança assinou a exportação da evidência. Nenhuma alteração foi aplicada ao runtime ativo.',
+        fields: [
+          ['Decisão', 'Exportação assinada'],
+          ['Estado', stateText],
+          ['Sinal', 'não'],
+        ],
+      };
+    }
+    if (state === 'passed') {
+      return {
+        line: 'Aguardando governança',
+        summary: 'Os testes em sandbox passaram. O gate aguarda assinatura explícita de governança para exportação.',
+        fields: [
+          ['Decisão', 'Pendente'],
+          ['Razão', 'aguardando assinatura'],
+          ['Sinal', 'não'],
+        ],
+      };
+    }
+    if (state === 'generating' || state === 'testing') {
+      return {
+        line: `Em andamento · ${stateText}`,
+        summary: 'O gate permanece fechado enquanto a geração e os testes em sandbox estão em andamento.',
+        fields: [
+          ['Decisão', 'Pendente'],
+          ['Razão', stateText],
+          ['Sinal', 'não'],
+        ],
+      };
+    }
+    if (state === 'failed' || state === 'rejected' || state === 'interrupted') {
+      const reason =
+        state === 'rejected'
+          ? 'rejeitada pela governança'
+          : state === 'interrupted'
+            ? 'execução interrompida'
+            : run.failure || 'testes falharam';
+      return {
+        line: `Reject · ${reason}`,
+        summary: 'O gate rejeita a execução conforme o estado reportado pelo backend.',
+        fields: [
+          ['Decisão', 'Reject'],
+          ['Razão', reason],
+          ['Sinal', 'não'],
+        ],
+      };
+    }
+  }
+
+  if (id === 'evidence') {
+    if (run.evidenceDigest) {
+      return {
+        line: `Gravada · ${String(run.evidenceDigest).slice(0, 12)}…`,
+        summary: 'Evidência registrada na trilha local do backend com resumo SHA-256 da proposta e dos testes.',
+        fields: [
+          ['Commit', 'sim'],
+          ['Evidência SHA-256', String(run.evidenceDigest).slice(0, 24) + '…'],
+          ['Proposta SHA-256', run.proposalDigest ? String(run.proposalDigest).slice(0, 24) + '…' : 'pendente'],
+          ['Testes aprovados', String(run.testsPassed ?? 0)],
+        ],
+      };
+    }
+    if (run.proposalDigest) {
+      return {
+        line: 'Proposta gerada · evidência pendente',
+        summary: 'Resumo da proposta calculado; aguardando conclusão dos testes em sandbox para gravar a evidência.',
+        fields: [
+          ['Commit', 'pendente'],
+          ['Proposta SHA-256', String(run.proposalDigest).slice(0, 24) + '…'],
+        ],
+      };
+    }
+    return {
+      line: 'Pendente · aguardando sandbox',
+      summary: 'A evidência será gravada pelo backend após a execução dos testes em sandbox.',
+      fields: [
+        ['Commit', 'não'],
+        ['Estado', stateText],
+      ],
+    };
+  }
+
+  if (id === 'receipt') {
+    if (state === 'approved') {
+      return {
+        line: 'Emitido · revisão assinada',
+        summary: 'Assinatura de governança registrada na execução. O recibo não lança processo nem aplica patch no host.',
+        fields: [
+          ['Emitido', 'sim'],
+          ['Registrado em', run.review?.at || run.finishedAt || run.createdAt],
+          ['Lança processo', 'não'],
+        ],
+      };
+    }
+    if (state === 'rejected') {
+      return {
+        line: 'Reject · proposta rejeitada',
+        summary: 'A execução foi rejeitada pela governança e nenhum recibo de exportação foi emitido.',
+        fields: [
+          ['Emitido', 'não'],
+          ['Lança processo', 'não'],
+        ],
+      };
+    }
+    return {
+      line: 'Por emitir',
+      summary: 'O recibo de revisão aparece somente após aprovação assinada pela governança.',
+      fields: [
+        ['Emitido', 'não'],
+        ['Estado', stateText],
+        ['Lança processo', 'não'],
+      ],
+    };
+  }
+
+  if (id === 'preview') {
+    if (!preview) {
+      return {
+        line: 'Consultando supervisor…',
+        summary: 'Consultando o estado do preview nativo protegido no backend para a execução selecionada.',
+        fields: [
+          ['Qualificado', 'consultando'],
+          ['Solta efeito', 'não'],
+        ],
+      };
+    }
+    if (!preview.configured || preview.state === 'NOT_CONFIGURED') {
+      return {
+        line: 'Qualificação em falta · supervisor não configurado',
+        summary: 'O supervisor nativo de preview não está configurado neste ambiente. Nenhum efeito é liberado.',
+        fields: [
+          ['Configurado', 'não'],
+          ['Estado', preview.state || 'NOT_CONFIGURED'],
+          ['Solta efeito', 'não'],
+        ],
+      };
+    }
+    if (preview.state === 'AWAITING_REVIEW') {
+      return {
+        line: preview.requestAvailable
+          ? 'Qualificação pendente · pedido pronto'
+          : 'Qualificação pendente · aguardando supervisor',
+        summary: preview.requestAvailable
+          ? 'O supervisor preparou o pedido nativo. A execução exige revisão e assinatura de qualificação.'
+          : 'Supervisor configurado, aguardando preparação do pedido nativo para esta execução.',
+        fields: [
+          ['Configurado', 'sim'],
+          ['Pedido disponível', preview.requestAvailable ? 'sim' : 'não'],
+          ['Estado', preview.state],
+          ['Solta efeito', 'não'],
+        ],
+      };
+    }
+    const fields = [
+      ['Configurado', 'sim'],
+      ['Estado', preview.state || 'PENDING'],
+      ['Tentativas', String(preview.attempts ?? 0)],
+      ['Solta efeito', 'não'],
+    ];
+    if (preview.operationId) fields.splice(2, 0, ['Operação', String(preview.operationId).slice(0, 16) + '…']);
+    if (preview.fence !== undefined) fields.push(['Fencing', String(preview.fence)]);
+    if (preview.result?.reason) fields.push(['Motivo', String(preview.result.reason)]);
+    return {
+      line: `Preview · ${preview.state || 'PENDING'}`,
+      summary: preview.result?.reason || 'Estado sincronizado diretamente com o supervisor de preview nativo.',
+      fields,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * @param {string} id
+ * @param {boolean} [stopped]
+ * @param {{ run?: Record<string, any> | null, preview?: Record<string, any> | null } | null} [context]
+ */
+export function runScreen(id, stopped = false, context = null) {
   const screen = screens.find(item => item.id === id);
   if (!screen) return null;
+  const override = liveScreenOverride(id, stopped, context);
+  if (override) {
+    return { ...screen, ...override, releasesEffect: false };
+  }
   const line = id === 'gate' ? gateLine(stopped) : screen.line;
   return { ...screen, line, fields: screenFields(id, stopped), releasesEffect: false };
 }

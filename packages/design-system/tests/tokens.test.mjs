@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DARK_SURFACES,
   LIGHT_SURFACES,
   SURFACE_IDS,
   SURFACE_PALETTES,
@@ -189,4 +190,31 @@ test('resolveSurfaceFromPathname maps routes cleanly and never exposes cockpit i
   assert.equal(resolveSurfaceFromPathname('/govtech/casos'), 'govtech');
   assert.equal(SURFACES.length, 3);
   assert.equal(SURFACES.some((surface) => surface.href === '/cockpit'), false);
+});
+
+test('shared dark-surface tokens meet WCAG 2.2 AA contrast on all Melodic Lab and Preflight backgrounds', () => {
+  const rootTokens = parseBlockTokens(tokensCss, ':root');
+  const mutedHex = resolveHex('--arkhe-dark-text-muted', rootTokens);
+  const subtleHex = resolveHex('--arkhe-dark-text-subtle', rootTokens);
+  const focusHex = resolveHex('--arkhe-dark-focus-ring', rootTokens);
+
+  for (const [surfaceName, bgHex] of Object.entries(DARK_SURFACES)) {
+    const mutedRatio = contrastRatio(mutedHex, bgHex);
+    assert.ok(
+      mutedRatio >= 4.5,
+      `--arkhe-dark-text-muted (${mutedHex}) on ${surfaceName} (${bgHex}) contrast ${mutedRatio.toFixed(2)} < 4.5`,
+    );
+
+    const subtleRatio = contrastRatio(subtleHex, bgHex);
+    assert.ok(
+      subtleRatio >= 4.5,
+      `--arkhe-dark-text-subtle (${subtleHex}) on ${surfaceName} (${bgHex}) contrast ${subtleRatio.toFixed(2)} < 4.5`,
+    );
+
+    const focusRatio = contrastRatio(focusHex, bgHex);
+    assert.ok(
+      focusRatio >= 3.0,
+      `--arkhe-dark-focus-ring (${focusHex}) on ${surfaceName} (${bgHex}) contrast ${focusRatio.toFixed(2)} < 3.0`,
+    );
+  }
 });

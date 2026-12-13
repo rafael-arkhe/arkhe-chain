@@ -1,7 +1,7 @@
-import sys
-from pathlib import Path
 import subprocess
+import sys
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evidence"))
 from failover import STEPS, drill
@@ -9,8 +9,11 @@ from failover import STEPS, drill
 
 class FailoverTests(unittest.TestCase):
     def setUp(self):
-        self.config = {"environment": "staging", "commands": {s: [s] for s in STEPS},
-                       "failover_timeout_seconds": 10}
+        self.config = {
+            "environment": "staging",
+            "commands": {s: [s] for s in STEPS},
+            "failover_timeout_seconds": 10,
+        }
         self.ran = []
 
     def run_step(self, step, timeout):
@@ -25,10 +28,12 @@ class FailoverTests(unittest.TestCase):
     def test_each_failed_gate_prevents_promotion_and_restores(self):
         for failure in ["inject_fault", "verify_replica", "fence_primary"]:
             self.ran = []
+
             def run(step, timeout):
                 self.run_step(step, timeout)
                 if step == failure:
                     raise RuntimeError(failure)
+
             with self.assertRaises(RuntimeError):
                 drill(self.config, run)
             self.assertNotIn("promote_secondary", self.ran)
@@ -36,12 +41,15 @@ class FailoverTests(unittest.TestCase):
 
     def test_route_timeout_fails_and_restores(self):
         now = [0]
+
         def run(step, timeout):
             self.run_step(step, timeout)
             if step == "assert_secondary":
                 raise subprocess.CalledProcessError(1, step)
+
         def sleep(seconds):
             now[0] += seconds
+
         with self.assertRaises(TimeoutError):
             drill(self.config, run, lambda: now[0], sleep)
         self.assertEqual(self.ran[-1], "restore_fault")
@@ -51,6 +59,7 @@ class FailoverTests(unittest.TestCase):
         def run(step, timeout):
             self.run_step(step, timeout)
             raise RuntimeError("not primary")
+
         with self.assertRaises(RuntimeError):
             drill(self.config, run)
         self.assertEqual(self.ran, ["assert_primary"])

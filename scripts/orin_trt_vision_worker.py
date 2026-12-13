@@ -17,9 +17,9 @@ import argparse
 import base64
 import json
 import math
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -28,9 +28,9 @@ import numpy as np
 def _load_trt_and_cuda(engine_path: Path) -> tuple[Any, Any, Any]:
     """Carrega runtime TensorRT e contexto CUDA/PyCUDA no Jetson Orin."""
     try:
-        import tensorrt as trt  # type: ignore[import-not-found]
-        import pycuda.driver as cuda  # type: ignore[import-not-found]
         import pycuda.autoinit  # type: ignore[import-not-found]  # noqa: F401
+        import pycuda.driver as cuda  # type: ignore[import-not-found]
+        import tensorrt as trt  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError(
             f"Runtime TensorRT/PyCUDA indisponível neste host (exige Jetson Orin HIL): {exc}"
@@ -194,7 +194,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Worker IPC TensorRT YOLOv8 + GPU Stereo para Jetson Orin HIL."
     )
-    parser.add_argument("--engine", type=Path, required=True, help="Caminho do arquivo .engine TensorRT")
+    parser.add_argument(
+        "--engine", type=Path, required=True, help="Caminho do arquivo .engine TensorRT"
+    )
     parser.add_argument("--confidence-threshold", type=float, default=0.45)
     parser.add_argument("--max-disparity", type=int, default=64)
     args = parser.parse_args()

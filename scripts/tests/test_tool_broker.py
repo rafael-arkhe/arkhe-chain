@@ -3,9 +3,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from tool_broker import BudgetExceeded, ToolBroker
-from run_pilot import execute_fixture
 from generality_pilot import digest, schedule, summarize
+from run_pilot import execute_fixture
+from tool_broker import BudgetExceeded, ToolBroker
 
 
 class BrokerTests(unittest.TestCase):
@@ -78,10 +78,19 @@ class BrokerTests(unittest.TestCase):
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):
-        self.tasks = [{"id": "f1", "axis": "E1", "expected": 5,
-                       "fixture_steps": [{"tool": "add", "arguments": {"values": [2, 3]}}]}]
-        self.agenda = {"tasks_sha256": digest(self.tasks), "seed": 12,
-                       "schedule": schedule(self.tasks, 12)}
+        self.tasks = [
+            {
+                "id": "f1",
+                "axis": "E1",
+                "expected": 5,
+                "fixture_steps": [{"tool": "add", "arguments": {"values": [2, 3]}}],
+            }
+        ]
+        self.agenda = {
+            "tasks_sha256": digest(self.tasks),
+            "seed": 12,
+            "schedule": schedule(self.tasks, 12),
+        }
         self.limits = {"max_tokens": 0, "max_tool_calls": 1, "max_wall_clock": 10}
 
     def test_executed_fixture_all_arms_and_schedule(self):
@@ -100,10 +109,16 @@ class RunnerTests(unittest.TestCase):
             summarize(self.tasks, records[::-1], agenda=self.agenda)
 
     def test_independent_arm_budgets(self):
-        records, report = execute_fixture(self.tasks, self.agenda, {**self.limits, "max_tool_calls": 0})
+        records, report = execute_fixture(
+            self.tasks, self.agenda, {**self.limits, "max_tool_calls": 0}
+        )
         self.assertTrue(all(r["reason"] == "tool_limit" for r in records))
-        self.assertTrue(all(report["axes"]["E1"]["arms"][a]["capacity_denominator"] == 1
-                            for a in ("A", "B", "C")))
+        self.assertTrue(
+            all(
+                report["axes"]["E1"]["arms"][a]["capacity_denominator"] == 1
+                for a in ("A", "B", "C")
+            )
+        )
 
     def test_altered_seed_rejected(self):
         with self.assertRaises(ValueError):
