@@ -198,6 +198,18 @@ export class AudioPlayerBar {
   private readonly focusStopRequest = signal<number>(0);
   private handledFocusStopRequest = 0;
 
+  readonly playAButton = viewChild<ElementRef<HTMLButtonElement>>('playABtn');
+  readonly playBButton = viewChild<ElementRef<HTMLButtonElement>>('playBBtn');
+  readonly playBothButton = viewChild<ElementRef<HTMLButtonElement>>('playBothBtn');
+  readonly playTransposedButton = viewChild<ElementRef<HTMLButtonElement>>('playTransposedBtn');
+  readonly stopButton = viewChild<ElementRef<HTMLButtonElement>>('stopBtn');
+
+  private readonly playRequestCount = signal(0);
+  private lastPlayTrigger: 'A' | 'B' | 'both' | 'transposed' | null = null;
+  private shouldFocusStop = false;
+  private shouldRestorePlayFocus = false;
+  private wasPlaying = false;
+
   constructor() {
     effect(() => {
       const a = this.pipeline.activeTargetA();
@@ -241,6 +253,7 @@ export class AudioPlayerBar {
       this.lastPlayTrigger = trigger;
     }
     const notes = this.targetA().notes;
+    this.requestFocusStop('A');
     this.audio.playMelody(notes, 'A', this.playbackBpm(), 0, 'warm');
     if (this.audio.isPlaying()) {
       this.focusStopRequest.update((n) => n + 1);
@@ -253,6 +266,7 @@ export class AudioPlayerBar {
       this.lastPlayTrigger = trigger;
     }
     const notes = this.targetB().notes;
+    this.requestFocusStop('B');
     this.audio.playMelody(notes, 'B', this.playbackBpm(), 0, 'synth');
     if (this.audio.isPlaying()) {
       this.focusStopRequest.update((n) => n + 1);
@@ -266,6 +280,7 @@ export class AudioPlayerBar {
     }
     const notesA = this.targetA().notes;
     const notesB = this.targetB().notes;
+    this.requestFocusStop('both');
     this.audio.playBothSimultaneously(notesA, notesB, this.playbackBpm());
     if (this.audio.isPlaying()) {
       this.focusStopRequest.update((n) => n + 1);
@@ -288,6 +303,7 @@ export class AudioPlayerBar {
       pitch: n.pitch + diff,
       pitchName: this.audio.pitchToName(n.pitch + diff),
     }));
+    this.requestFocusStop('transposed');
     this.audio.playBothSimultaneously(transposedA, notesB, this.playbackBpm());
     if (this.audio.isPlaying()) {
       this.focusStopRequest.update((n) => n + 1);
@@ -296,6 +312,8 @@ export class AudioPlayerBar {
   }
 
   stop(): void {
+    this.shouldFocusStop = false;
+    this.shouldRestorePlayFocus = true;
     this.audio.stop();
   }
 
