@@ -1,6 +1,6 @@
 # `ReceiptAnchor` — CosmWasm na Juno com `x/feepay` e Ponte Axelar GMP (v1.5)
 
-Contrato CosmWasm responsável por ancorar recibos imutáveis de proveniência/execução gerados pelo `ActionGate` na rede **Juno** (`uni-7` em testnet e `juno-1` em mainnet), combinando:
+Contrato CosmWasm responsável por ancorar recibos imutáveis de execução do `ActionGate` na rede **Juno**, utilizando o módulo nativo `x/feepay` para patrocínio de taxas de gás (`--fees 0ujuno` com `wallet_limit = 100`), verificação estrita `is_low_s` (`REJECTED_HIGH_S_SIGNATURE`) antes de `secp256k1_verify`, rate limiting por emissor (`REJECTED_RATE_LIMIT_EXCEEDED`), allowlist de relayers (`REJECTED_UNAUTHORIZED_RELAYER`), encadeamento monotônico (`sequence`, `parent_hash`, `mmr_root` Keccak-256 compatível com `WormGraphReceiptAnchor.sol`) e um hook inativo para futura ativação do Axelar GMP via governança sem migração de estado.
 
 - Patrocínio de taxas via módulo nativo `x/feepay` com `wallet_limit = 100` (aplicado via `junod tx feepay update-wallet-limit`).
 - Verificação explícita `is_low_s` (`s <= SECP256K1_HALF_N`) estritamente antes de `deps.api.secp256k1_verify`, rejeitando assinaturas maleáveis com `REJECTED_HIGH_S_SIGNATURE`.
@@ -96,27 +96,60 @@ cargo clippy --all-targets -- -D warnings
 cargo build --release --target wasm32-unknown-unknown --lib
 ```
 
-## Implantação e `x/feepay` (`wallet_limit = 100`)
+---
+
+## Implantação na Juno e Registro no `x/feepay` (`wallet_limit = 100`)
+
+Utilize o script [`scripts/deploy_juno_feepay.sh`](./scripts/deploy_juno_feepay.sh) para publicar o contrato na testnet Juno (`uni-7`) ou mainnet (`juno-1`), registrá-lo no módulo `x/feepay` e impor explicitamente `wallet_limit = 100` via `junod tx feepay update-wallet-limit`:
+
+```bash
+# Simulação local (dry-run)
+./scripts/deploy_juno_feepay.sh --dry-run
+
+# Implantação na testnet Juno (uni-7)
+JUNO_CHAIN_ID=uni-7 \
+JUNO_NODE="https://rpc.uni.junonetwork.io:443" \
+ADMIN_KEY="arkhe-admin" \
+RELAYER_ADDR="juno1..." \
+EMITTER_PUBKEY_HEX="0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" \
+./scripts/deploy_juno_feepay.sh
+```
+
+Comandos individuais de atualização do limite por carteira e execução patrocinada:
+
+# Instanciar definindo admin, allowlist de relayers e allowlist de emissores ActionGate
+export CODE_ID="<CODE_ID_RETORNADO>"
+junod tx wasm instantiate "$CODE_ID" \
+  "{\"admin\":\"$ADMIN_ADDR\",\"allowed_relayers\":[\"$RELAYER_ADDR\"],\"emitter_addresses\":[\"$EMITTER_PUBKEY_HEX\"]}" \
+  --from "$ADMIN_KEY" \
+  --admin "$ADMIN_ADDR" \
+  --label "arkhe-receipt-anchor-v1-3" \
+  --chain-id "$JUNO_CHAIN_ID" \
+  --node "$JUNO_NODE" \
+  --gas auto --gas-adjustment 1.3 --gas-prices 0.025ujunox -y
+
+export CONTRACT_ADDR="<ENDERECO_DO_CONTRATO>"
+```
 
 Utilize o manifesto versionado `deploy/feepay-config.json` e o script `deploy/deploy_juno_feepay.sh`:
 
 ```bash
-# Validação em modo dry-run
-./deploy/deploy_juno_feepay.sh --dry-run
+# Imposição explícita de wallet_limit = 100 em testnet (uni-7) e mainnet (juno-1)
+junod tx feepay update-wallet-limit "$CONTRACT_ADDR" 100 \
+  --from "$ADMIN_KEY" \
+  --chain-id uni-7 \
+  --node "$JUNO_NODE" \
+  --gas auto --gas-adjustment 1.3 --gas-prices 0.025ujunox -y
 
-# Implantação real na testnet uni-7 (executa register + update-wallet-limit 100 + fund)
-JUNO_CHAIN_ID="uni-7" \
-WALLET_LIMIT=100 \
-ALLOWED_RELAYERS_JSON='["juno1relayer...","juno1axelaribc..."]' \
-EMITTER_ADDRESSES_JSON='["0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"]' \
-AXELAR_IBC_RECEIVER="juno1axelaribc..." \
-AXELAR_SOURCE_ADDRESSES_JSON='["0x1234567890abcdef1234567890abcdef12345678"]' \
-./deploy/deploy_juno_feepay.sh
+# Execução patrocinada (gasless) pelo relayer off-chain (anchor_relayer.py)
+junod tx wasm execute "$CONTRACT_ADDR" \
+  '{"anchor_receipt":{"source_chain":"arkhe-mainnet","receipt_hash":"0x...","timestamp":1765000000,"emitter_address":"0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","signature":"<BASE64>"}}' \
+  --from "$RELAYER_KEY" \
+  --chain-id uni-7 \
+  --node "$JUNO_NODE" \
+  --gas 250000 \
+  --fees 0ujuno -y
 ```
-
-## Declaração de Confiança Axelar GMP
-
-Consulte `trust-declaration.json` e o esquema `trust-declaration.schema.json`, que formalizam o conjunto de **50 validadores Axelar** (**48 ativos**) sob **votação quadrática** (`quadratic_voting`, peso igual à raiz quadrada do *stake*), com limiar de quórum **2/3** e `cw_hooks_enabled = false`.
 
 ---
 

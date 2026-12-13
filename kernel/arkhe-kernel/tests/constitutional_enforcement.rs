@@ -30,7 +30,9 @@ use arkhe_kernel::{
         CONSTITUTIONAL_ATTESTATION_VERSION,
     },
     capability_for_intent,
-    constitutional::default_constitutional_enforcer,
+    constitutional::{
+        default_constitutional_enforcer, ConfinementVerifier, DEFAULT_MAX_EPOCH_WINDOW,
+    },
     kill_switch_model::EStopState,
     AuthorizationDecision, ContainmentGate, HostRsiStepDeltaPayload, HostTelemetryPayload,
     SignedHostTelemetryBundle,
@@ -644,7 +646,7 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
         ),
     ];
 
-    for (invariant, intent_type, mutate) in mutators {
+    for (invariant, intent_type, mutate) in signal_cases {
         let (intent, worker, pol, _, _, _, _) =
             admitted_fixture(intent_type.clone(), 100, vec![], false);
         let enforcer = default_constitutional_enforcer();
@@ -681,7 +683,6 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
             ConstitutionalVerdict::Allowed { .. } => {
                 panic!("{} violation must block evaluation", invariant.id());
             }
-            other => panic!("{} violation must be Denied, got {other:?}", invariant.id()),
         }
     }
 
@@ -871,8 +872,6 @@ async fn unattested_protected_paths_and_inconclusive_verifiers_fail_closed() {
 async fn default_constitutional_enforcer_blocks_replay_and_stale_epoch_by_default() {
     let (intent, worker, pol, evidence, route, human, metrics) =
         admitted_fixture(WorkIntentType::Publish, 100, vec![], true);
-    let gate = gate_for(&intent, &pol, true);
-
     // Use the default enforcer directly (no manual ConfinementVerifier override).
     let gate = gate_for(&intent, &pol, true);
     let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 200);

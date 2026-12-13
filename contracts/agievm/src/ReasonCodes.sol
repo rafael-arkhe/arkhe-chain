@@ -59,6 +59,23 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_LOW_TRUST = keccak256("REJECTED_LOW_TRUST");
     bytes32 internal constant REJECTED_NO_MANDATE = keccak256("REJECTED_NO_MANDATE");
 
+    // Códigos canônicos da integração Arkhe–Juno (ponte uni-7 e trust decay).
+    bytes32 internal constant REJECTED_NO_MANDATE = keccak256("REJECTED_NO_MANDATE");
+    bytes32 internal constant REJECTED_INSUFFICIENT_TRUST =
+        keccak256("REJECTED_INSUFFICIENT_TRUST");
+
+    // Códigos canônicos de verificação duplo fator BN254 + TEE e ciclo de vida de esquemas de prova.
+    bytes32 internal constant REJECTED_DEPRECATED_PROOF_SCHEME =
+        keccak256("REJECTED_DEPRECATED_PROOF_SCHEME");
+    bytes32 internal constant REJECTED_MISSING_TEE_ATTESTATION =
+        keccak256("REJECTED_MISSING_TEE_ATTESTATION");
+    bytes32 internal constant REJECTED_INVALID_TEE_ATTESTATION =
+        keccak256("REJECTED_INVALID_TEE_ATTESTATION");
+    bytes32 internal constant REJECTED_INVALID_ZK_PROOF = keccak256("REJECTED_INVALID_ZK_PROOF");
+
+    bytes32 internal constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 =
+        keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
+
     bytes32 internal constant SCHEME_ECDSA_SECP256K1 = keccak256("ECDSA_SECP256K1");
     bytes32 internal constant SCHEME_EIP1271 = keccak256("EIP1271");
     bytes32 internal constant SCHEME_P256_SECP256R1 = keccak256("P256_SECP256R1");
