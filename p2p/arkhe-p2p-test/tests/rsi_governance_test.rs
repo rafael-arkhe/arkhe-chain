@@ -326,6 +326,7 @@ fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
         "bafk2-verified-v3-3".into(),
         acc.accumulator_hash(),
         1770000000,
+        arkhe_openclaw::ProposalScope::ProtectedWeights,
     );
 
     for (voter_id, signing_key) in &keys[0..14] {

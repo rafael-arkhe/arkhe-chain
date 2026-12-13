@@ -370,6 +370,8 @@ impl BftVote {
 
     /// Verifies domain binding, validator membership, and strict Ed25519 signature.
     pub fn verify(&self, validator_set: &ValidatorSet) -> Result<(), BftError> {
+        validator_set.validate()?;
+
         if self.chain_id != validator_set.chain_id() {
             return Err(BftError::ChainIdMismatch {
                 expected: validator_set.chain_id().to_string(),
@@ -876,7 +878,9 @@ impl BftConsensusSimulator {
         let voter_id = proof.voter_id.clone();
         if self.jailed_validators.insert(voter_id.clone()) {
             self.votes.retain(|(_, _, vid), _| vid != &voter_id);
-            self.reputation.get_or_register(&voter_id).record_dispute();
+            self.reputation
+                .get_or_register(&voter_id)
+                .slash_equivocation();
             self.equivocation_proofs.insert(voter_id, proof);
         }
     }
@@ -1546,5 +1550,61 @@ mod tests {
         let proof_back: EquivocationProof = arkhe_core::from_canonical_cbor(&proof_bytes).unwrap();
         assert_eq!(proof, proof_back);
         proof_back.verify(&vset).unwrap();
+    }
+
+    #[test]
+    fn test_bft_vote_verify_validates_deserialized_validator_set() {
+        let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
+        let prop = arkhe_core::hash_blake3(b"proposal_invalid_vset");
+        let vote =
+            BftVote::new_signed(&vset, keys[0].0.clone(), prop, true, 1, &keys[0].1).unwrap();
+        vote.verify(&vset).unwrap();
+
+        // Adultera o conjunto de validadores para violar o hash canônico
+        let mut tampered_vset = vset;
+        tampered_vset.byzantine_nodes = 2; // 2 * 3 >= 4
+        assert_eq!(
+            vote.verify(&tampered_vset),
+            Err(BftError::ByzantineThresholdExceeded {
+                byzantine_nodes: 2,
+                total_nodes: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn test_jail_validator_slashes_veteran_reputation_by_at_least_50_percent() {
+        let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
+        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let prop = arkhe_core::hash_blake3(b"proposal_veteran_slash");
+
+        let (bad_id, bad_key) = &keys[0];
+        sim.reputation_tracker_mut()
+            .get_or_register(bad_id)
+            .record_successes(1_000);
+        let before = sim
+            .reputation_tracker()
+            .get(bad_id)
+            .unwrap()
+            .reputation_bps();
+        assert_eq!(before, MAX_REPUTATION_BPS);
+
+        let v_yes = BftVote::new_signed(&vset, bad_id.clone(), prop, true, 1, bad_key).unwrap();
+        let v_no = BftVote::new_signed(&vset, bad_id.clone(), prop, false, 1, bad_key).unwrap();
+        sim.cast_vote(v_yes).unwrap();
+        assert!(matches!(
+            sim.cast_vote(v_no),
+            Err(BftError::EquivocationDetected { .. })
+        ));
+
+        let after = sim
+            .reputation_tracker()
+            .get(bad_id)
+            .unwrap()
+            .reputation_bps();
+        assert!(
+            after <= before / 2,
+            "Validador preso por equivocação deve perder >= 50% da reputação (antes={before}, depois={after})"
+        );
     }
 }
