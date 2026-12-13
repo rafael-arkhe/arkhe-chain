@@ -20,9 +20,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - name: Setup Rust CI (1.96.0 + wasm32 + wasm-pack@0.14.0 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
+          toolchain: "1.96.0"
           targets: wasm32-unknown-unknown
+          tools: wasm-pack@0.14.0
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11.25.0
@@ -37,7 +40,7 @@ jobs:
         with:
           dotnet-version: "8.0.x"
       - name: Install wasm-pack
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: wasm-pack@0.14.0
       - name: Install WiX 5.0.2
@@ -94,47 +97,14 @@ jobs:
           retention-days: 30
 
   attest-windows-msi:
-    name: Attest Windows MSI, ZIP, and SHA256SUMS (SLSA)
+    name: Checksum & Attest Windows MSI Artifacts
     needs: windows-msi
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
       attestations: write
-    steps:
-      - name: Download Windows MSI, ZIP, and SHA256SUMS artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: arkhe-windows-msi-${{ github.run_attempt }}
-          path: msi-artifacts
-
-      - name: Verify downloaded SHA256SUMS.json
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import hashlib
-          import json
-          from pathlib import Path
-
-          matches = list(Path("msi-artifacts").rglob("SHA256SUMS.json"))
-          if len(matches) != 1:
-              raise SystemExit(f"Expected 1 SHA256SUMS.json, found {len(matches)}")
-          sums_path = matches[0]
-          base_dir = sums_path.parent
-          sums = json.loads(sums_path.read_text(encoding="utf-8"))
-          if not sums:
-              raise SystemExit("SHA256SUMS.json is empty")
-          for name, expected in sums.items():
-              actual = hashlib.sha256((base_dir / name).read_bytes()).hexdigest()
-              if actual != expected:
-                  raise SystemExit(f"Hash mismatch for {name}: expected {expected}, got {actual}")
-          print("Verified SHA256SUMS.json:", sorted(sums))
-          PY
-
-      - name: Attest Windows MSI, ZIP, and checksum files (SLSA build provenance)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: msi-artifacts/**
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-artifact-attest.yml@bbd41831c9f3aa183146f5fcfcfd2dbbb0067d7c
+    with:
+      artifact_pattern: arkhe-windows-msi-${{ github.run_attempt }}
+      output_artifact_name: arkhe-windows-msi-attested-${{ github.run_attempt }}
