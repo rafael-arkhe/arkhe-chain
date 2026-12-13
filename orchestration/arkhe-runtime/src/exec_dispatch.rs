@@ -11,16 +11,28 @@
 //! - Unconfigured providers fail closed.
 
 use crate::control_plane::{BrokerDispatchEnqueue, FencedDispatchJob};
-use arkhe_core::{evidence::EvidenceCommitter, work::WorkIntent, Digest32};
+use arkhe_core::{
+    evidence::EvidenceCommitter,
+    work::{WorkIntent, WorkIntentType},
+    Digest32,
+};
 use arkhe_exec_adapter::{
     InvariantProfile, Registry, RunReport, TaskSpec, admit, invariants::NoDirectIdentifier,
 };
 use arkhe_governance::PolicyBinding;
-use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
+use arkhe_kernel::{
+    broker::AsyncCapabilityExecutor, classify, intent_action_name, Classification,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, env, fs, sync::Arc, time::Duration};
+
+/// Returns `true` for work intents that trigger governed external effects and
+/// must be routed to the isolated broker daemon via `PgBrokerDispatchEnqueue`.
+pub fn is_external_effect_intent(intent_type: &WorkIntentType) -> bool {
+    classify(intent_type) == Classification::Protected
+}
 
 /// Outbound execution request sent to a configured external provider after
 /// `arkhe_exec_adapter::admit` succeeds.
@@ -593,26 +605,6 @@ impl<
             queue,
             local_executor,
         }
-    }
-}
-
-fn is_external_effect_intent(intent_type: &arkhe_core::work::WorkIntentType) -> bool {
-    matches!(
-        intent_type,
-        arkhe_core::work::WorkIntentType::Publish
-            | arkhe_core::work::WorkIntentType::ApproveExpense
-            | arkhe_core::work::WorkIntentType::SignContract
-            | arkhe_core::work::WorkIntentType::ReleaseSoftware
-    )
-}
-
-fn intent_action_name(intent_type: &arkhe_core::work::WorkIntentType) -> &'static str {
-    match intent_type {
-        arkhe_core::work::WorkIntentType::Publish => "publish",
-        arkhe_core::work::WorkIntentType::ApproveExpense => "approve_expense",
-        arkhe_core::work::WorkIntentType::SignContract => "sign_contract",
-        arkhe_core::work::WorkIntentType::ReleaseSoftware => "release_software",
-        _ => "local_intent",
     }
 }
 

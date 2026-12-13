@@ -13,7 +13,7 @@
 //!   arkhe-capability-broker admin --socket /run/arkhe-broker/admin.sock engage --reason "incident-halt"
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
@@ -23,6 +23,7 @@ use arkhe_runtime::capability_broker_daemon::{
 };
 use arkhe_runtime::policy::load_strict_signing_key_file;
 use clap::{Parser, Subcommand, ValueEnum};
+use ed25519_dalek::SigningKey;
 use serde_json::json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -75,7 +76,7 @@ enum Commands {
         signing_key: Option<PathBuf>,
         /// Optional directory containing a pre-provisioned `0600` `broker-receipt.key.hex` file.
         #[arg(long)]
-        kms_token_env: Option<String>,
+        keys_dir: Option<PathBuf>,
         /// Sandboxed agent OS UID that the broker must refuse to run as (L1 UID isolation).
         #[arg(long, default_value_t = DEFAULT_SANDBOX_AGENT_UID)]
         agent_uid: u32,

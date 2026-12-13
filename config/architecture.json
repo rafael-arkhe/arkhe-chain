@@ -4,6 +4,7 @@
   "rust_members": [
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
+    "kernel/arkhe-telemetry",
     "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
@@ -13,6 +14,7 @@
     "barrier/arkhe-barrier",
     "state/arkhe-state",
     "probes/arkhe-probes",
+    "probes/arkhe-observability",
     "evidence/arkhe-mmr",
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-memory",
@@ -29,6 +31,7 @@
     "cognition/arkhe-world-model",
     "cognition/arkhe-learning",
     "cognition/arkhe-agent",
+    "orchestration/arkhe-health",
     "orchestration/arkhe-runtime",
     "orchestration/arkhe-supervisor",
     "orchestration/arkhe-broker-daemon",
@@ -56,7 +59,15 @@
     "apps/arkhe-ask",
     "apps/arkhe-custody",
     "formal/arkhe-tla-trace",
+    "p2p/crates/common/arkhe-p2p-core",
+    "p2p/crates/common/arkhe-crypto",
+    "p2p/crates/common/arkhe-tee",
+    "p2p/crates/common/arkhe-test-utils",
+    "p2p/crates/l1-distribution/arkhe-omninode-client",
     "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
+    "p2p/services/l4-governance-gateway",
+    "p2p/services/governance-sidecar",
+    "p2p/services/omninode",
     "p2p/services/hyperspace-node"
   ],
   "skeleton_members": [
@@ -838,6 +849,10 @@
     {
       "path": "orchestration/arkhe-health-agent",
       "reason": "Agente sidecar fora de processo (arkhe-health-agent) com workspace e lockfile pr\u00f3prios para manter bin\u00e1rio distroless compacto (< 32 MiB RSS) sem adicionar pilhas HTTP aos daemons isolados."
+    },
+    {
+      "path": "p2p/crates/common/arkhe-zkvm-guest",
+      "reason": "Programa guest determin\u00edstico zkVM (arkhe-zkvm-guest) com workspace e lockfile pr\u00f3prios para isolamento do perfil de compila\u00e7\u00e3o no_std/zkVM."
     }
   ]
 }

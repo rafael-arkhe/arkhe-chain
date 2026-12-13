@@ -22,13 +22,6 @@ use ed25519_dalek::SigningKey;
 use serde::Deserialize;
 use serde_json::json;
 
-fn decode_hex_32(raw: &str, label: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("{label} must be 32 bytes (64 hex chars)"))
-}
-
 #[derive(Parser)]
 #[command(
     name = "arkhe-ap2-role",
@@ -65,6 +58,13 @@ struct Ap2RoleConfigFile {
     trusted_issuer_keys: BTreeMap<String, String>,
     /// Map of trusted Shopping Agent / Merchant `iss` -> 64-char hex Ed25519 public key.
     trusted_checkout_keys: BTreeMap<String, String>,
+}
+
+fn decode_hex_32(raw: &str, label: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label} must decode to exactly 32 bytes"))
 }
 
 fn decode_key_map(

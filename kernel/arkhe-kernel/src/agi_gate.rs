@@ -7,6 +7,7 @@
 //! `ContractingStep`, `PerturbedState`, and `RsiStepDelta`.
 
 use crate::wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError};
+use crate::WorkerExecutionRecord;
 use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
@@ -409,8 +410,7 @@ impl AgiGateBinding {
         )
     }
 
-    /// Returns `Ok(())` when the gate is either enforced or explicitly disabled,
-    /// and `Err(AgiGateError::Unavailable(_))` when fail-closed.
+    /// Ensures the gate is available (rejecting fail-closed bindings).
     pub fn ensure_available(&self) -> Result<(), AgiGateError> {
         match self {
             Self::Enforced(_) | Self::Disabled => Ok(()),

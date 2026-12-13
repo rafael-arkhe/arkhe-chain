@@ -1,5 +1,5 @@
 use crate::proposal::SelfImprovementProposal;
-use crate::reputation::AgentReputationTracker;
+use crate::reputation::{AgentReputationTracker, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS};
 use arkhe_ann_spec::{
     compute_bundle_header_digest, verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle,
     RsiEvidenceError, RsiVerificationPolicy, WindingAccumulatorState,
@@ -921,6 +921,7 @@ pub struct BftConsensusSimulator {
     jailed_validators: HashSet<String>,
     equivocation_proofs: HashMap<String, EquivocationProof>,
     reputation: AgentReputationTracker,
+    min_reputation_bps: u32,
     rsi_policy: Option<RsiVerificationPolicy>,
     require_rsi_admission: bool,
     admitted_proposals: HashMap<Digest32, AdmittedProposalRecord>,
@@ -946,6 +947,7 @@ impl BftConsensusSimulator {
             jailed_validators: HashSet::new(),
             equivocation_proofs: HashMap::new(),
             reputation: AgentReputationTracker::new(),
+            min_reputation_bps,
             rsi_policy: None,
             require_rsi_admission: false,
             admitted_proposals: HashMap::new(),
@@ -1976,6 +1978,7 @@ mod tests {
             "bafk2-rogue".into(),
             rogue_acc_hash,
             1_770_000_001,
+            crate::proposal::ProposalScope::ProtectedWeights,
         );
         assert!(matches!(
             sim.admit_proposal(&rogue_prop, &rogue_bundle),
@@ -1992,6 +1995,7 @@ mod tests {
             "bafk2-mismatch".into(),
             arkhe_core::hash_blake3(b"different-accumulator"),
             1_770_000_002,
+            crate::proposal::ProposalScope::ProtectedWeights,
         );
         assert_eq!(
             sim.admit_proposal(&mismatched_prop, &valid_bundle),
@@ -2008,6 +2012,7 @@ mod tests {
             "bafk2-tampered".into(),
             acc_hash,
             1_770_000_003,
+            crate::proposal::ProposalScope::ProtectedWeights,
         );
         tampered_prop.proposal_id = Digest32::ZERO;
         assert_eq!(
@@ -2038,6 +2043,7 @@ mod tests {
             "bafk2-verified".into(),
             acc_hash,
             1_770_000_004,
+            crate::proposal::ProposalScope::ProtectedWeights,
         );
         let verified_acc = sim.admit_proposal(&valid_prop, &valid_bundle).unwrap();
         assert_eq!(verified_acc.accumulator_hash(), acc_hash);

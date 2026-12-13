@@ -452,17 +452,6 @@ fn has_antonym_inversion(premise: &str, hypothesis: &str) -> bool {
     false
 }
 
-fn count_negations(text: &str) -> usize {
-    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|w| {
-            matches!(
-                w.to_ascii_lowercase().as_str(),
-                "not" | "no" | "never" | "none" | "neither" | "nor" | "cannot" | "can't" | "don't" | "doesn't" | "didn't" | "isn't" | "aren't" | "wasn't" | "weren't" | "won't" | "wouldn't"
-            )
-        })
-        .count()
-}
-
 fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
     let p_words = keyword_set(premise);
     let h_words = keyword_set(hypothesis);
@@ -477,7 +466,7 @@ fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
     } else {
         h_words.difference(&p_words).count() as f32 / h_words.len() as f32
     };
-    let neg_mismatch = if (count_negations(hypothesis) % 2) != (count_negations(premise) % 2) {
+    let neg_mismatch = if (negation_count(hypothesis) % 2) != (negation_count(premise) % 2) {
         1.0
     } else {
         0.0

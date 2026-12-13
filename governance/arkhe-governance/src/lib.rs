@@ -4,6 +4,7 @@ pub mod authenticated;
 pub mod license_policy;
 pub mod mandate;
 pub mod policy_bundle;
+pub mod tee_spdx_worker;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyBinding {

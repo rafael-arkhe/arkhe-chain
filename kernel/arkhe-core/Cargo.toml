@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = []
 compat-l4 = ["dep:ciborium", "dep:hex"]
+rfc0002-attestation = ["dep:ed25519-dalek", "dep:fips204", "dep:hex", "dep:rand"]
 
 [dependencies]
 blake3.workspace = true
@@ -15,4 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 ciborium = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+fips204 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }

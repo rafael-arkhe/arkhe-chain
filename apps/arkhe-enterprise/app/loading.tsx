@@ -4,8 +4,8 @@ export default function EnterpriseLoading() {
   return (
     <ArkheLoadingSkeleton
       eyebrow="ARKHE ENTERPRISE"
-      title="Preparando seu conteúdo"
-      description="Estamos consultando as evidências e as configurações do portal corporativo."
+      title="Preparando o portal corporativo"
+      description="Estamos consultando as evidências, personas e parâmetros de conformidade do seu ambiente local."
     />
   );
 }

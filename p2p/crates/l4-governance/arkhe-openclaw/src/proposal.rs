@@ -2,11 +2,12 @@ use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
 
 /// Escopo de impacto de governança de uma proposta de autoaperfeiçoamento.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProposalScope {
     /// Atualização rotineira não protegida de heurística ou parâmetro de runtime.
     Standard,
     /// Atualização de pesos protegidos do modelo exigindo canonificação por quórum humano (I-07).
+    #[default]
     ProtectedWeights,
     /// Emenda constitucional ou de regra de governança exigindo quórum humano (I-07).
     ConstitutionalAmendment,
@@ -72,7 +73,7 @@ impl SelfImprovementProposal {
         arkhe_core::hash_domain(PROPOSAL_HASH_DOMAIN, &encoded)
     }
 
-    /// Creates a proposal with fail-closed default scope (`ProposalScope::ProtectedWeights`).
+    /// Creates a scope-bound `SelfImprovementProposal` whose `proposal_id` commits to `scope`.
     pub fn new(
         proposer_id: String,
         description: String,
@@ -87,7 +88,7 @@ impl SelfImprovementProposal {
             new_weights_cid,
             eval_verdict_hash,
             submitted_at,
-            ProposalScope::ProtectedWeights,
+            scope,
         )
     }
 

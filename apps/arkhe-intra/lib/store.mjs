@@ -40,6 +40,14 @@ export function db() {
     CREATE INDEX IF NOT EXISTS credential_invitations_created ON credential_invitations(created_at DESC);
     CREATE TABLE IF NOT EXISTS enrolled_accounts(id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE,
       public_key TEXT NOT NULL UNIQUE, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS account_state_meta(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL DEFAULT 0);
+    INSERT OR IGNORE INTO account_state_meta(id, version) VALUES(1, 0);
+    CREATE TRIGGER IF NOT EXISTS enrolled_accounts_version_insert AFTER INSERT ON enrolled_accounts BEGIN UPDATE account_state_meta SET version = version + 1 WHERE id = 1; END;
+    CREATE TRIGGER IF NOT EXISTS enrolled_accounts_version_update AFTER UPDATE ON enrolled_accounts BEGIN UPDATE account_state_meta SET version = version + 1 WHERE id = 1; END;
+    CREATE TRIGGER IF NOT EXISTS enrolled_accounts_version_delete AFTER DELETE ON enrolled_accounts BEGIN UPDATE account_state_meta SET version = version + 1 WHERE id = 1; END;
+    CREATE TRIGGER IF NOT EXISTS credential_requests_version_insert AFTER INSERT ON credential_requests BEGIN UPDATE account_state_meta SET version = version + 1 WHERE id = 1; END;
+    CREATE TRIGGER IF NOT EXISTS credential_requests_version_update AFTER UPDATE ON credential_requests BEGIN UPDATE account_state_meta SET version = version + 1 WHERE id = 1; END;
+    CREATE TRIGGER IF NOT EXISTS credential_requests_version_delete AFTER DELETE ON credential_requests BEGIN UPDATE account_state_meta SET version = version + 1 WHERE id = 1; END;
     CREATE TABLE IF NOT EXISTS account_actions(id TEXT PRIMARY KEY, target_id TEXT NOT NULL, revision INTEGER NOT NULL, action TEXT NOT NULL, statement TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS account_lifecycle(seq INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL, statement TEXT NOT NULL, signature TEXT NOT NULL, UNIQUE(account_id,revision));
     CREATE TRIGGER IF NOT EXISTS no_lifecycle_update BEFORE UPDATE ON account_lifecycle BEGIN SELECT RAISE(ABORT,'append only'); END;
