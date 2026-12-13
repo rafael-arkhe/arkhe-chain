@@ -273,3 +273,145 @@ fn c2_stored_v4_precommits_map_to_commit_verdict() {
     assert_eq!(observer.committed_height().unwrap(), 1);
     assert_eq!(observer.tip().unwrap(), tip);
 }
+
+#[test]
+fn c2_bft_commit_isolates_stake_per_round_and_accepts_higher_round_commit() {
+    let block_a = [0x11u8; 32];
+    let block_b = [0x22u8; 32];
+    let power: HashMap<String, u64> = [
+        ("a".into(), 1),
+        ("b".into(), 1),
+        ("c".into(), 1),
+        ("d".into(), 1),
+    ]
+    .into_iter()
+    .collect();
+
+    // Round 0 split (2 for A, 2 for B) -> no quorum
+    let r0_split = vec![
+        CanonicalVote::new("a", 10, 0, Some(block_a), 1_000, VoteType::Precommit),
+        CanonicalVote::new("b", 10, 0, Some(block_a), 1_000, VoteType::Precommit),
+        CanonicalVote::new("c", 10, 0, Some(block_b), 1_000, VoteType::Precommit),
+        CanonicalVote::new("d", 10, 0, Some(block_b), 1_000, VoteType::Precommit),
+    ];
+    let sigs = vec![b"ok".to_vec(); r0_split.len()];
+    assert!(matches!(
+        bft_commit(&r0_split, &sigs, &power, accepts_sig),
+        CommitVerdict::QuorumAbsent {
+            height: 10,
+            max_power: 2,
+            needed: 3
+        }
+    ));
+
+    // Cross-round votes for the same block must NOT combine into a quorum:
+    // 2 votes in round 0 + 1 vote in round 1 for block_a != 3 in one round.
+    let mut mixed_rounds = vec![
+        CanonicalVote::new("a", 10, 0, Some(block_a), 1_000, VoteType::Precommit),
+        CanonicalVote::new("b", 10, 0, Some(block_a), 1_000, VoteType::Precommit),
+        CanonicalVote::new("c", 10, 1, Some(block_a), 1_001, VoteType::Precommit),
+    ];
+    let sigs_mixed = vec![b"ok".to_vec(); mixed_rounds.len()];
+    assert!(matches!(
+        bft_commit(&mixed_rounds, &sigs_mixed, &power, accepts_sig),
+        CommitVerdict::QuorumAbsent {
+            height: 10,
+            max_power: 2,
+            needed: 3
+        }
+    ));
+
+    // Same validators voting again in round 1 for block_b must be accepted (dedup is per-round)
+    // and finalize block_b once round 1 reaches > 2/3 stake.
+    mixed_rounds.push(CanonicalVote::new(
+        "a",
+        10,
+        1,
+        Some(block_b),
+        1_002,
+        VoteType::Precommit,
+    ));
+    mixed_rounds.push(CanonicalVote::new(
+        "b",
+        10,
+        1,
+        Some(block_b),
+        1_002,
+        VoteType::Precommit,
+    ));
+    mixed_rounds.push(CanonicalVote::new(
+        "d",
+        10,
+        1,
+        Some(block_b),
+        1_002,
+        VoteType::Precommit,
+    ));
+    let sigs_r1 = vec![b"ok".to_vec(); mixed_rounds.len()];
+    assert_eq!(
+        bft_commit(&mixed_rounds, &sigs_r1, &power, accepts_sig),
+        CommitVerdict::Commit {
+            height: 10,
+            round: 1,
+            block_id: block_b,
+            voting_power: 3,
+        }
+    );
+}
+
+#[test]
+fn c2_round_zero_split_recovers_and_commits_in_round_one() {
+    use std::time::Duration;
+
+    let n0 = node(0);
+    let n1 = node(1);
+    let n2 = node(2);
+    n0.set_round_timeout(Duration::from_millis(15)).unwrap();
+    n1.set_round_timeout(Duration::from_millis(15)).unwrap();
+    n2.set_round_timeout(Duration::from_millis(15)).unwrap();
+
+    n0.ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 5))
+        .unwrap();
+    let block = n0.propose_and_seal_block(TS).unwrap().block.unwrap();
+    let encoded = encode_block(&block);
+    let tip = n0.tip().unwrap();
+    n1.import_block(&encoded).unwrap();
+    n2.import_block(&encoded).unwrap();
+
+    // Round 0: only 2 of 4 validators attest (split / partition) -> no commit.
+    assert_eq!(n0.attest_own_next().unwrap(), 0);
+    assert_eq!(n1.attest_own_next().unwrap(), 0);
+    assert_eq!(n0.precommit_round(1, IDS[0]).unwrap(), Some(0));
+    assert_eq!(n1.precommit_round(1, IDS[1]).unwrap(), Some(0));
+    assert_eq!(n0.bft_commit(1), Err(ChainError::QuorumAbsent));
+
+    // After bounded round timeout, n0 advances deterministically to round 1.
+    std::thread::sleep(Duration::from_millis(25));
+    assert_eq!(n0.attest_own_next().unwrap(), 0);
+    assert_eq!(n0.precommit_round(1, IDS[0]).unwrap(), Some(1));
+    assert_eq!(n0.current_round(1).unwrap(), 1);
+
+    // Peers observing n0's round-1 vote catch up to round 1 and form a quorum.
+    let mut r1_v0 = vote(0, 1, tip);
+    r1_v0.round = 1;
+    sign_precommit(&mut r1_v0, &secret(0)).unwrap();
+    n1.note_precommit(&r1_v0).unwrap();
+    n2.note_precommit(&r1_v0).unwrap();
+
+    n1.attest_own_next().unwrap();
+    n2.attest_own_next().unwrap();
+    assert_eq!(n1.precommit_round(1, IDS[1]).unwrap(), Some(1));
+    assert_eq!(n2.precommit_round(1, IDS[2]).unwrap(), Some(1));
+
+    let mut r1_v1 = vote(1, 1, tip);
+    r1_v1.round = 1;
+    sign_precommit(&mut r1_v1, &secret(1)).unwrap();
+    let mut r1_v2 = vote(2, 1, tip);
+    r1_v2.round = 1;
+    sign_precommit(&mut r1_v2, &secret(2)).unwrap();
+    n0.note_precommit(&r1_v1).unwrap();
+    n0.note_precommit(&r1_v2).unwrap();
+
+    n0.bft_commit(1).unwrap();
+    assert_eq!(n0.committed_height().unwrap(), 1);
+}

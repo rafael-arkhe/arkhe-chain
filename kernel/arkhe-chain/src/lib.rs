@@ -101,11 +101,19 @@ pub use validity_bridge::{AbsentRpc, RpcOutcome, SettleRequest, SettlementRpc, V
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use libp2p::identity::ed25519;
 
 const MAX_TX_PER_BLOCK: usize = 250;
 const MEMPOOL_CAPACITY: usize = 1000;
+const DEFAULT_ROUND_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy)]
+struct RoundState {
+    current_round: u64,
+    round_started_at: Instant,
+}
 
 struct Inner {
     mempool: VecDeque<Transaction>,
@@ -121,6 +129,8 @@ struct Inner {
     forks: Vec<[u8; 32]>,
     fork_blocks: Vec<Vec<u8>>,
     precommits: BTreeMap<(u64, String), StoredPrecommit>,
+    round_tracker: BTreeMap<u64, RoundState>,
+    round_timeout: Duration,
     ethereum_links: BTreeMap<u64, EthereumExecutionId>,
     committed: u64,
     genesis_hash: [u8; 32],
@@ -255,6 +265,8 @@ impl ArkheNode {
                 forks: Vec::new(),
                 fork_blocks: Vec::new(),
                 precommits: BTreeMap::new(),
+                round_tracker: BTreeMap::new(),
+                round_timeout: DEFAULT_ROUND_TIMEOUT,
                 ethereum_links: BTreeMap::new(),
                 committed: 0,
                 genesis_hash,
@@ -794,11 +806,86 @@ impl ArkheNode {
         Ok(votes)
     }
 
-    /// Sign round 0 for the next uncommitted height, when that block exists.
-    /// The signature uses this node's proposer key. A missing block leaves the
-    /// committed height unchanged. This does not dial and does not change the tip.
+    /// Configure the bounded timeout before advancing to a higher consensus round
+    /// when a height has not yet reached a commit quorum.
+    pub fn set_round_timeout(&self, timeout: Duration) -> Result<(), ChainError> {
+        let mut inner = self.lock()?;
+        inner.round_timeout = timeout.max(Duration::from_millis(1));
+        Ok(())
+    }
+
+    /// Return the current tracked consensus round for `height`.
+    pub fn current_round(&self, height: u64) -> Result<u64, ChainError> {
+        let inner = self.lock()?;
+        Ok(inner
+            .round_tracker
+            .get(&height)
+            .map(|state| state.current_round)
+            .unwrap_or(0))
+    }
+
+    /// Deterministically determine the next consensus round to attest at `height`.
+    /// Catches up to any higher observed peer round, and advances by one round
+    /// once the bounded round timeout elapses after this validator has already
+    /// signed the current round without reaching finality.
+    pub(crate) fn next_attest_round(&self, height: u64) -> Result<u64, ChainError> {
+        let mut inner = self.lock()?;
+        let canonical = inner
+            .by_height
+            .get(&height)
+            .copied()
+            .ok_or(ChainError::UnknownBlock)?;
+        let max_observed = inner
+            .precommits
+            .iter()
+            .filter_map(|((stored_height, _), stored)| {
+                if *stored_height == height && stored.block_hash == canonical {
+                    Some(stored.round)
+                } else {
+                    None
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let own_round = inner
+            .precommits
+            .get(&(height, self.node_id.clone()))
+            .map(|stored| stored.round);
+        let committed = inner.committed;
+        let timeout = inner.round_timeout;
+        let now = Instant::now();
+        let state = inner.round_tracker.entry(height).or_insert(RoundState {
+            current_round: max_observed,
+            round_started_at: now,
+        });
+        if max_observed > state.current_round {
+            state.current_round = max_observed.min(u64::from(u32::MAX));
+            state.round_started_at = now;
+        } else if height > committed
+            && own_round == Some(state.current_round)
+            && now.duration_since(state.round_started_at) >= timeout
+        {
+            state.current_round = state
+                .current_round
+                .saturating_add(1)
+                .min(u64::from(u32::MAX));
+            state.round_started_at = now;
+        }
+        Ok(state.current_round)
+    }
+
+    /// Sign the active consensus round for the next uncommitted height, when that
+    /// block exists. The signature uses this node's proposer key. A missing block
+    /// leaves the committed height unchanged. This does not dial and does not
+    /// change the tip.
     pub fn attest_own_next(&self) -> Result<u64, ChainError> {
-        self.attest_own_round(0)
+        let height = self.committed_height()?.saturating_add(1);
+        let round = match self.next_attest_round(height) {
+            Ok(round) => round,
+            Err(ChainError::UnknownBlock) => return self.committed_height(),
+            Err(error) => return Err(error),
+        };
+        self.attest_own_round(round)
     }
 
     /// Sign `round` for the next uncommitted height, allowing view-change recovery
@@ -924,6 +1011,7 @@ impl ArkheNode {
         }
         let previous = inner.committed;
         inner.committed = height;
+        inner.round_tracker.remove(&height);
         if let Some(path) = path.as_deref() {
             let written = encode_from(&inner.state, &inner, &inner.mempool)
                 .and_then(|encoded| persist::write_atomic(path, &encoded));

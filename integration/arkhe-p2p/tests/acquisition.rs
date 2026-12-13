@@ -382,3 +382,108 @@ async fn acquired_dataset_feeds_existing_e02_cli_without_modifying_frozen_inputs
         .contains("não autentica recibos RPC"));
     assert_eq!(std::fs::read(smoke.join("dataset.json")).unwrap(), bytes);
 }
+
+#[tokio::test]
+async fn hostile_relay_cannot_starve_honest_relay_in_lookup() {
+    let bytes = b"honest-block-payload";
+    let digests = expected(bytes);
+    let honest_origin = http(bytes.to_vec(), "200 OK", None).await;
+    let honest_url = honest_origin.join(&hex::encode(digests.sha256)).unwrap();
+
+    // Relay 0 floods invalid events exceeding max_events (4) to try exhausting the budget.
+    let hostile_events: Vec<Value> = (0..10).map(|i| json!({"bad": i})).collect();
+    let hostile_relay = relay(hostile_events, false).await;
+
+    // Relay 1 serves one valid signed event.
+    let honest_event = serde_json::to_value(signed(&honest_url, digests)).unwrap();
+    let honest_relay = relay(vec![honest_event], false).await;
+
+    let discovery = NostrDiscovery::new(
+        vec![hostile_relay, honest_relay.clone()],
+        POLICY,
+        Duration::from_secs(2),
+        4,
+        2,
+    )
+    .unwrap();
+
+    let obs = discovery.lookup(digests.sha256).await;
+    assert_eq!(obs.candidates.len(), 1);
+    assert_eq!(obs.candidates[0].url, honest_url);
+    assert!(obs.relay_eose.contains(&honest_relay.to_string()));
+    assert!(obs.rejected_events > 0);
+}
+
+#[tokio::test]
+async fn trusted_publisher_allowlist_filters_untrusted_events() {
+    let bytes = b"allowlist-payload";
+    let digests = expected(bytes);
+    let origin = http(bytes.to_vec(), "200 OK", None).await;
+    let trusted_url = origin
+        .join(&format!("{}.bin", hex::encode(digests.sha256)))
+        .unwrap();
+    let untrusted_url = origin.join(&hex::encode(digests.sha256)).unwrap();
+
+    let trusted_keys = Keys::generate();
+    let untrusted_keys = Keys::generate();
+
+    let make_event = |keys: &Keys, url: &Url| {
+        EventBuilder::new(Kind::from(1063), "publisher filter test")
+            .tags([
+                Tag::parse(["x", &hex::encode(digests.sha256)]).unwrap(),
+                Tag::parse(["url", url.as_str()]).unwrap(),
+                Tag::parse(["m", "application/octet-stream"]).unwrap(),
+            ])
+            .sign_with_keys(keys)
+            .unwrap()
+    };
+
+    let ev_untrusted = serde_json::to_value(make_event(&untrusted_keys, &untrusted_url)).unwrap();
+    let ev_trusted = serde_json::to_value(make_event(&trusted_keys, &trusted_url)).unwrap();
+    let r = relay(vec![ev_untrusted, ev_trusted], false).await;
+
+    let discovery = NostrDiscovery::new(vec![r], POLICY, Duration::from_secs(2), 16, 4)
+        .unwrap()
+        .with_trusted_publishers([trusted_keys.public_key().to_hex()])
+        .unwrap();
+
+    let obs = discovery.lookup(digests.sha256).await;
+    assert_eq!(obs.candidates.len(), 1);
+    assert_eq!(obs.candidates[0].url, trusted_url);
+    assert_eq!(
+        obs.candidates[0].publisher.as_deref(),
+        Some(trusted_keys.public_key().to_hex().as_str())
+    );
+    assert_eq!(obs.rejected_events, 1);
+}
+
+#[tokio::test]
+async fn fetch_block_fails_over_to_second_origin_when_primary_fails() {
+    let bytes = b"verified-fallback-block";
+    let digests = expected(bytes);
+
+    // Primary returns HTTP 500 -> should fail over to origins[1]
+    let bad_http = http(
+        b"internal error".to_vec(),
+        "500 Internal Server Error",
+        None,
+    )
+    .await;
+    let good_origin = http(bytes.to_vec(), "200 OK", None).await;
+    let transport = BlossomTransport::new(vec![bad_http, good_origin], POLICY).unwrap();
+    let fetched = transport
+        .fetch_block(digests.sha256, limits(1024))
+        .await
+        .unwrap();
+    assert_eq!(fetched, bytes);
+
+    // Primary returns corrupted bytes (SHA-256 mismatch) -> should fail over to origins[1]
+    let corrupt_origin = http(b"corrupted-bytes".to_vec(), "200 OK", None).await;
+    let good_origin2 = http(bytes.to_vec(), "200 OK", None).await;
+    let transport2 = BlossomTransport::new(vec![corrupt_origin, good_origin2], POLICY).unwrap();
+    let fetched2 = transport2
+        .fetch_block(digests.sha256, limits(1024))
+        .await
+        .unwrap();
+    assert_eq!(fetched2, bytes);
+}
