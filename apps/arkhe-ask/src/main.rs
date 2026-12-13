@@ -185,10 +185,7 @@ async fn main() {
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
-    if let Some(provider) = telemetry {
-        tokio::task::spawn_blocking(move || provider.shutdown())
-            .await
-            .expect("telemetry shutdown task")
-            .expect("telemetry export shutdown");
+    if let Some(guard) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
     }
 }

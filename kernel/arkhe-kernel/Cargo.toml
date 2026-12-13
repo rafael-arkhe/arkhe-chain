@@ -17,21 +17,14 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sha3 = { version = "0.10", optional = true }
 wasmi.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time"] }
 
 [features]
 default = ["std", "baremetal"]
-std = [
-    "dep:arkhe-core",
-    "dep:arkhe-gate",
-    "dep:arkhe-governance",
-    "dep:arkhe-verify-core",
-    "dep:serde",
-    "dep:serde_json",
-    "dep:async-trait",
-]
+std = []
 baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite", "dep:ed25519-dalek", "dep:hex"]

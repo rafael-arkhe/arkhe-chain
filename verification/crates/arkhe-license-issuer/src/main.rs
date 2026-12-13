@@ -1,6 +1,8 @@
 //! Exchanges a Creem license key for an offline `arkhe/entitlement/v1` token.
 //! Holds the Creem secret API key and the Ed25519 signing key; neither ever
 //! reaches the CLI. Creem enforces activation limits; this service only signs.
+mod telemetry;
+
 use anyhow::Context;
 use arkhe_verify_core::entitlement::{self, Entitlement, PROFILE};
 use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
@@ -254,6 +256,9 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string(&token)?);
         }
         Command::Serve => {
+            let telemetry = telemetry::init()
+                .await
+                .map_err(|e| anyhow::anyhow!("telemetry init: {e}"))?;
             let cfg = Arc::new(Config::from_env()?);
             let listen =
                 std::env::var("ARKHE_ISSUER_LISTEN").unwrap_or_else(|_| "127.0.0.1:8790".into());
@@ -262,7 +267,10 @@ async fn main() -> anyhow::Result<()> {
                 "arkhe-license-issuer listening on {listen} -> {}",
                 cfg.creem_base
             );
-            axum::serve(listener, router(cfg)).await?;
+            axum::serve(listener, telemetry::instrument_http(router(cfg))).await?;
+            if let Some(guard) = telemetry {
+                let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+            }
         }
     }
     Ok(())

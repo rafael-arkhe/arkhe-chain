@@ -111,7 +111,17 @@ fn unix_now() -> i64 {
 
 #[tokio::main]
 async fn main() {
-    if let Err(err) = run().await {
+    let telemetry = arkhe_broker_daemon::telemetry::init()
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("arkhe-broker-daemon telemetry init warning: {e}");
+            None
+        });
+    let res = run().await;
+    if let Some(guard) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+    }
+    if let Err(err) = res {
         eprintln!("arkhe-broker-daemon: {err}");
         std::process::exit(1);
     }

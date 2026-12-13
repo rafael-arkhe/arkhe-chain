@@ -15,6 +15,7 @@
 
 pub mod db;
 pub mod stripe_client;
+pub mod telemetry;
 pub mod worker;
 
 pub use stripe_client::{
@@ -179,11 +180,10 @@ pub fn authenticate_caller(
     if let Some(oidc_cfg) = &state.oidc {
         if let Some(raw) = auth_header.strip_prefix("Bearer ").map(str::trim) {
             if raw.split('.').count() == 3 {
-                let claims =
-                    arkhe_platform::verify_oidc_jwt(raw, oidc_cfg, now).map_err(|_| {
-                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                        (StatusCode::UNAUTHORIZED, "oidc jwt verification failed")
-                    })?;
+                let claims = arkhe_platform::verify_oidc_jwt(raw, oidc_cfg, now).map_err(|_| {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::UNAUTHORIZED, "oidc jwt verification failed")
+                })?;
                 if state
                     .revocations
                     .as_ref()
@@ -482,21 +482,21 @@ async fn create_checkout_session_http(
             .into_response();
     };
 
-    let success_url = match validate_redirect_url(&input.success_url, &state.allowed_redirect_origins)
-    {
-        Ok(u) => u,
-        Err(err) => {
-            state
-                .metrics
-                .redirect_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("invalid success_url: {err}")})),
-            )
-                .into_response();
-        }
-    };
+    let success_url =
+        match validate_redirect_url(&input.success_url, &state.allowed_redirect_origins) {
+            Ok(u) => u,
+            Err(err) => {
+                state
+                    .metrics
+                    .redirect_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("invalid success_url: {err}")})),
+                )
+                    .into_response();
+            }
+        };
     let cancel_url = match validate_redirect_url(&input.cancel_url, &state.allowed_redirect_origins)
     {
         Ok(u) => u,
@@ -526,14 +526,8 @@ async fn create_checkout_session_http(
             .map(|a| a.stripe_customer_id)
     };
 
-    let idempotency_key = header_text(&headers, "idempotency-key").unwrap_or_else(|| {
-        format!(
-            "chk:{}:{}:{}",
-            caller.tenant_id,
-            plan.plan_tier,
-            now_unix()
-        )
-    });
+    let idempotency_key = header_text(&headers, "idempotency-key")
+        .unwrap_or_else(|| format!("chk:{}:{}:{}", caller.tenant_id, plan.plan_tier, now_unix()));
 
     let stripe_req = CreateCheckoutRequest {
         tenant_id: caller.tenant_id.clone(),
@@ -546,7 +540,11 @@ async fn create_checkout_session_http(
         idempotency_key,
     };
 
-    match state.stripe_client.create_checkout_session(&stripe_req).await {
+    match state
+        .stripe_client
+        .create_checkout_session(&stripe_req)
+        .await
+    {
         Ok(session) => {
             state
                 .metrics
@@ -876,7 +874,10 @@ mod tests {
                 self.checkout_calls.lock().unwrap().push(req.clone());
                 Ok(StripeSessionResponse {
                     id: format!("cs_test_{}", req.tenant_id),
-                    url: format!("https://checkout.stripe.com/c/pay/cs_test_{}", req.tenant_id),
+                    url: format!(
+                        "https://checkout.stripe.com/c/pay/cs_test_{}",
+                        req.tenant_id
+                    ),
                 })
             })
         }
@@ -1024,9 +1025,7 @@ mod tests {
         assert!(
             validate_redirect_url("https://user:pass@verify.arkhe.cloud/ok", &allowed).is_err()
         );
-        assert!(
-            validate_redirect_url("https://verify.arkhe.cloud.evil.com/ok", &allowed).is_err()
-        );
+        assert!(validate_redirect_url("https://verify.arkhe.cloud.evil.com/ok", &allowed).is_err());
         assert!(validate_redirect_url("javascript:alert(1)", &allowed).is_err());
     }
 
@@ -1085,8 +1084,8 @@ mod tests {
             )
             .unwrap()
         );
-        let kms_tok = sign_caller_token("acme", "op-svc", now - 10, now + 600, "n-1", kms_seed)
-            .unwrap();
+        let kms_tok =
+            sign_caller_token("acme", "op-svc", now - 10, now + 600, "n-1", kms_seed).unwrap();
         let kms_bearer = format!("Bearer {}", serde_json::to_string(&kms_tok).unwrap());
 
         // 1. Health & readiness probes pass.
@@ -1111,7 +1110,9 @@ mod tests {
         )
         .await;
         assert_eq!(sp, 200, "{tp}");
-        assert!(tp.contains("\"starter\"") && tp.contains("\"pro\"") && tp.contains("\"enterprise\""));
+        assert!(
+            tp.contains("\"starter\"") && tp.contains("\"pro\"") && tp.contains("\"enterprise\"")
+        );
 
         let (sp_kms, _) = raw_http(
             addr,
@@ -1287,9 +1288,15 @@ mod tests {
         // 10. Prometheus /metrics reports checkout, portal, and webhook counters.
         let (sm, tm) = raw_http(addr, "GET", "/metrics", &[], b"").await;
         assert_eq!(sm, 200);
-        assert!(tm.contains("arkhe_billing_checkout_sessions_total 1"), "{tm}");
+        assert!(
+            tm.contains("arkhe_billing_checkout_sessions_total 1"),
+            "{tm}"
+        );
         assert!(tm.contains("arkhe_billing_portal_sessions_total 1"), "{tm}");
-        assert!(tm.contains("arkhe_billing_redirect_rejections_total 1"), "{tm}");
+        assert!(
+            tm.contains("arkhe_billing_redirect_rejections_total 1"),
+            "{tm}"
+        );
     }
 
     #[tokio::test]

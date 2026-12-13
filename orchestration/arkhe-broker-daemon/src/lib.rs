@@ -11,3 +11,4 @@ pub mod daemon;
 pub mod kill_switch;
 pub mod queue;
 pub mod reconciler;
+pub mod telemetry;

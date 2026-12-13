@@ -8,6 +8,7 @@
 pub mod billing_api;
 pub mod cloud;
 pub mod http_error;
+pub mod telemetry;
 pub use billing_api::{HttpStripeClient, StripeApiClient};
 pub use cloud::{CloudState, MetricsRegistry};
 
@@ -22,7 +23,11 @@ pub use arkhe_verify_primitives::{
 };
 use arkhe_wormgraph::WormGraph;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::{extract::State, routing::{get, post}, Json, Router};
+use axum::{
+    extract::State,
+    routing::{get, post},
+    Json, Router,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -221,7 +226,10 @@ pub fn router_with(state: AppState) -> Router {
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
         .route("/v1/billing/plans", get(cloud::billing_plans_http))
         .route("/v1/billing/portal", get(cloud::billing_portal_http))
-        .route("/v1/billing/webhooks/stripe", post(cloud::stripe_webhook_http))
+        .route(
+            "/v1/billing/webhooks/stripe",
+            post(cloud::stripe_webhook_http),
+        )
         .with_state(state)
 }
 
@@ -273,11 +281,17 @@ pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
         .max_connections(5)
         .connect(&url)
         .await
-        .map_err(|error| anyhow::anyhow!("DATABASE_URL is set but PostgreSQL did not connect: {error}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!("DATABASE_URL is set but PostgreSQL did not connect: {error}")
+        })?;
     sqlx::query(MIGRATION)
         .execute(&pool)
         .await
-        .map_err(|error| anyhow::anyhow!("DATABASE_URL is set but provenance_observations was not created: {error}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "DATABASE_URL is set but provenance_observations was not created: {error}"
+            )
+        })?;
     Ok(Some(pool))
 }
 
@@ -285,44 +299,50 @@ pub fn handle_mcp_message(message: &Value) -> Option<Value> {
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     let id = message.get("id").cloned()?;
     match method {
-        "initialize" => Some(mcp_result(id, json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "arkhe-provenance-mcp", "version": "0.1.0" }
-        }))),
-        "tools/list" => Some(mcp_result(id, json!({
-            "tools": [{
-                "name": "verify_receipt",
-                "description": "Recompute one arkhe-receipt/v1 against a caller-supplied trust file. A PASS does not authorize an effect and is not a payment.",
-                "inputSchema": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["receipt", "trust", "expect_purpose"],
-                    "properties": {
-                        "receipt": { "type": "object" },
-                        "trust": { "type": "object" },
-                        "expect_purpose": { "type": "string" },
-                        "subject_sha256": { "type": "string" },
-                        "policy_sha256": { "type": "string" },
-                        "admission_id": { "type": "string" },
-                        "commit_id": { "type": "string" },
-                        "artifact_sha256": { "type": "string" },
-                        "model_sha256": { "type": "string" },
-                        "data_sha256": { "type": "string" },
-                        "pipeline_sha256": { "type": "string" },
-                        "plan_sha256": { "type": "string" },
-                        "output_sha256": { "type": "string" },
-                        "action_id": { "type": "string" },
-                        "tenant": { "type": "string" },
-                        "invariant": { "type": "object" },
-                        "expect_invariant": { "type": "string" },
-                        "expect_invariant_version": { "type": "string" },
-                        "anchor_checkpoint": { "type": "object" },
-                        "anchor_inclusion": { "type": "object" }
+        "initialize" => Some(mcp_result(
+            id,
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "arkhe-provenance-mcp", "version": "0.1.0" }
+            }),
+        )),
+        "tools/list" => Some(mcp_result(
+            id,
+            json!({
+                "tools": [{
+                    "name": "verify_receipt",
+                    "description": "Recompute one arkhe-receipt/v1 against a caller-supplied trust file. A PASS does not authorize an effect and is not a payment.",
+                    "inputSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["receipt", "trust", "expect_purpose"],
+                        "properties": {
+                            "receipt": { "type": "object" },
+                            "trust": { "type": "object" },
+                            "expect_purpose": { "type": "string" },
+                            "subject_sha256": { "type": "string" },
+                            "policy_sha256": { "type": "string" },
+                            "admission_id": { "type": "string" },
+                            "commit_id": { "type": "string" },
+                            "artifact_sha256": { "type": "string" },
+                            "model_sha256": { "type": "string" },
+                            "data_sha256": { "type": "string" },
+                            "pipeline_sha256": { "type": "string" },
+                            "plan_sha256": { "type": "string" },
+                            "output_sha256": { "type": "string" },
+                            "action_id": { "type": "string" },
+                            "tenant": { "type": "string" },
+                            "invariant": { "type": "object" },
+                            "expect_invariant": { "type": "string" },
+                            "expect_invariant_version": { "type": "string" },
+                            "anchor_checkpoint": { "type": "object" },
+                            "anchor_inclusion": { "type": "object" }
+                        }
                     }
-                }
-            }]
-        }))),
+                }]
+            }),
+        )),
         "tools/call" => Some(mcp_result(id, mcp_tool_call(message))),
         "ping" => Some(mcp_result(id, json!({}))),
         _ => Some(json!({
@@ -348,7 +368,10 @@ fn mcp_tool_call(message: &Value) -> Value {
             "isError": true
         });
     }
-    let arguments = message.pointer("/params/arguments").cloned().unwrap_or(Value::Null);
+    let arguments = message
+        .pointer("/params/arguments")
+        .cloned()
+        .unwrap_or(Value::Null);
     match serde_json::from_value::<VerifyRequest>(arguments) {
         Ok(request) => {
             let verdict = judge(&request);
@@ -394,7 +417,8 @@ fn read_frame(reader: &mut impl std::io::BufRead) -> anyhow::Result<Option<Value
             content_length = Some(rest.trim().parse::<usize>()?);
         }
     }
-    let length = content_length.ok_or_else(|| anyhow::anyhow!("mcp frame is missing Content-Length"))?;
+    let length =
+        content_length.ok_or_else(|| anyhow::anyhow!("mcp frame is missing Content-Length"))?;
     if length > 1_048_576 {
         anyhow::bail!("mcp frame is larger than 1 MiB");
     }
@@ -417,10 +441,7 @@ pub fn judge(request: &VerifyRequest) -> Verdict {
 
 /// Evaluate a verification request, optionally enforcing multi-tenant trust
 /// rosters (P-05). Never infers `tenant` from a seat header.
-pub fn judge_with_rosters(
-    request: &VerifyRequest,
-    rosters: Option<&TenantRosters>,
-) -> Verdict {
+pub fn judge_with_rosters(request: &VerifyRequest, rosters: Option<&TenantRosters>) -> Verdict {
     judge_with_rosters_localized(request, rosters, arkhe_l10n::Locale::PtBr)
 }
 
@@ -454,11 +475,7 @@ pub fn judge_with_rosters_localized(
     });
 
     // Enforce tenant-roster isolation when multi-tenant rosters or explicit tenant are supplied (P-05).
-    let receipt_tenant = request
-        .receipt
-        .body
-        .get("tenant")
-        .and_then(Value::as_str);
+    let receipt_tenant = request.receipt.body.get("tenant").and_then(Value::as_str);
 
     if let (Some(req_t), Some(rec_t)) = (request.tenant.as_deref(), receipt_tenant) {
         if req_t != rec_t {
@@ -496,10 +513,14 @@ pub fn judge_with_rosters_localized(
     if let Some(pqc_env) = &request.pqc_envelope {
         match verify_pqc_envelope(pqc_env) {
             Ok(_) => {
-                verdict.components.insert("pqc_mldsa65".into(), "PASS".into());
+                verdict
+                    .components
+                    .insert("pqc_mldsa65".into(), "PASS".into());
             }
             Err(reason) => {
-                verdict.components.insert("pqc_mldsa65".into(), "FAIL".into());
+                verdict
+                    .components
+                    .insert("pqc_mldsa65".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
                 verdict.notes.push(reason);
             }
@@ -577,19 +598,20 @@ pub(crate) fn authenticate_request(
     if let Some(oidc_cfg) = &state.cloud.oidc {
         if let Some(raw) = auth_header.strip_prefix("Bearer ").map(str::trim) {
             if raw.split('.').count() == 3 {
-                let claims = arkhe_platform::verify_oidc_jwt(raw, oidc_cfg, now_unix).map_err(|_| {
-                    state
-                        .cloud
-                        .metrics
-                        .auth_rejected_invalid
-                        .fetch_add(1, Ordering::Relaxed);
-                    http_error::HttpApiError::new(
-                        StatusCode::UNAUTHORIZED,
-                        locale,
-                        "OIDC_JWT_INVALID",
-                        "verify.error.OIDC_JWT_INVALID",
-                    )
-                })?;
+                let claims =
+                    arkhe_platform::verify_oidc_jwt(raw, oidc_cfg, now_unix).map_err(|_| {
+                        state
+                            .cloud
+                            .metrics
+                            .auth_rejected_invalid
+                            .fetch_add(1, Ordering::Relaxed);
+                        http_error::HttpApiError::new(
+                            StatusCode::UNAUTHORIZED,
+                            locale,
+                            "OIDC_JWT_INVALID",
+                            "verify.error.OIDC_JWT_INVALID",
+                        )
+                    })?;
                 if state
                     .cloud
                     .revocations
@@ -794,7 +816,11 @@ async fn verify_http(
             }
         }
         if arkhe_platform::require_active(&platform.seats, &seat).is_err() {
-            return (StatusCode::FORBIDDEN, Json(json!({"error": "o assento não está ativo"}))).into_response();
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "o assento não está ativo"})),
+            )
+                .into_response();
         }
     }
     let mut verdict = judge_with_rosters_localized(&request, state.tenant_rosters.as_ref(), locale);
@@ -817,7 +843,11 @@ async fn verify_http(
         policy_digest: None,
         causal_parents: Vec::new(),
     };
-    let wormgraph_recorded = state.wormgraph.append_verified(evidence_envelope).await.is_ok();
+    let wormgraph_recorded = state
+        .wormgraph
+        .append_verified(evidence_envelope)
+        .await
+        .is_ok();
     verdict.persistence = match &state.pool {
         None => {
             if wormgraph_recorded {
@@ -974,7 +1004,10 @@ async fn verify_http(
 }
 
 fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get(name).and_then(|value| value.to_str().ok()).map(|value| value.to_string())
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string())
 }
 
 async fn record(pool: &PgPool, verdict: &Verdict, digest: &str) -> Result<(), sqlx::Error> {
@@ -993,13 +1026,16 @@ async fn record(pool: &PgPool, verdict: &Verdict, digest: &str) -> Result<(), sq
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_flow::{emit_gate0, sha256_hex, GATE0_PURPOSE, GATE0_SUBJECT, policy_bytes};
+    use arkhe_flow::{emit_gate0, policy_bytes, sha256_hex, GATE0_PURPOSE, GATE0_SUBJECT};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn endpoint_logic_does_not_read_a_database() {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("arkhe-mcp-{stamp}"));
         emit_gate0(&dir).unwrap();
         let request = VerifyRequest {
@@ -1036,7 +1072,10 @@ mod tests {
     /// it, it passes. No database is involved in either.
     #[test]
     fn judge_discharges_the_axiom_only_with_a_named_verdict() {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("arkhe-mcp-agent-{stamp}"));
         emit_gate0(&dir).unwrap();
         let trust: arkhe_flow::Trust = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
@@ -1112,10 +1151,14 @@ mod tests {
 
     #[test]
     fn mcp_tool_recomputes_the_lab_admission() {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("arkhe-mcp-stdio-{stamp}"));
         emit_gate0(&dir).unwrap();
-        let receipt: serde_json::Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
+        let receipt: serde_json::Value =
+            arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
         let trust: serde_json::Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
         let response = handle_mcp_message(&json!({
             "jsonrpc": "2.0",
@@ -1133,7 +1176,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let text = response.pointer("/result/content/0/text").and_then(|value| value.as_str()).unwrap();
+        let text = response
+            .pointer("/result/content/0/text")
+            .and_then(|value| value.as_str())
+            .unwrap();
         let verdict: serde_json::Value = serde_json::from_str(text).unwrap();
         assert_eq!(verdict["overall"], "PASS");
         assert_eq!(response["result"]["isError"], false);
@@ -1181,7 +1227,10 @@ mod tests {
     /// - `/health` declares `"auth":"operator-signed-token"`
     #[tokio::test]
     async fn p03_caller_auth_enforces_401_and_prevents_cross_seat_metering() {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("arkhe-p03-http-{stamp}"));
         let meter_dir = dir.join("meter");
         emit_gate0(&dir).unwrap();
@@ -1200,9 +1249,21 @@ mod tests {
             schema: "arkhe-seats/v1".into(),
             seat_limit: 5,
             seats: vec![
-                arkhe_platform::Seat { id: "seat-a".into(), label: "Seat A".into(), active: true },
-                arkhe_platform::Seat { id: "seat-b".into(), label: "Seat B".into(), active: true },
-                arkhe_platform::Seat { id: "seat-off".into(), label: "Inactive".into(), active: false },
+                arkhe_platform::Seat {
+                    id: "seat-a".into(),
+                    label: "Seat A".into(),
+                    active: true,
+                },
+                arkhe_platform::Seat {
+                    id: "seat-b".into(),
+                    label: "Seat B".into(),
+                    active: true,
+                },
+                arkhe_platform::Seat {
+                    id: "seat-off".into(),
+                    label: "Inactive".into(),
+                    active: false,
+                },
             ],
         };
         let state = AppState {
@@ -1225,7 +1286,10 @@ mod tests {
 
         let (h_status, h_text) = raw_http_request(addr, "GET", "/health", &[], b"").await;
         assert_eq!(h_status, 200);
-        assert!(h_text.contains("\"auth\":\"operator-signed-token\""), "{h_text}");
+        assert!(
+            h_text.contains("\"auth\":\"operator-signed-token\""),
+            "{h_text}"
+        );
 
         let receipt: Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
         let trust: Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
@@ -1238,11 +1302,36 @@ mod tests {
         }))
         .unwrap();
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-        let tok_a = arkhe_platform::sign_caller_token("seat-a", "svc-a", now - 60, now + 600, "n1", op_seed).unwrap();
-        let tok_off = arkhe_platform::sign_caller_token("seat-off", "svc-off", now - 60, now + 600, "n2", op_seed).unwrap();
-        let auth_a = format!("Bearer {}", hex::encode(serde_json::to_vec(&tok_a).unwrap()));
-        let auth_off = format!("Bearer {}", hex::encode(serde_json::to_vec(&tok_off).unwrap()));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let tok_a = arkhe_platform::sign_caller_token(
+            "seat-a",
+            "svc-a",
+            now - 60,
+            now + 600,
+            "n1",
+            op_seed,
+        )
+        .unwrap();
+        let tok_off = arkhe_platform::sign_caller_token(
+            "seat-off",
+            "svc-off",
+            now - 60,
+            now + 600,
+            "n2",
+            op_seed,
+        )
+        .unwrap();
+        let auth_a = format!(
+            "Bearer {}",
+            hex::encode(serde_json::to_vec(&tok_a).unwrap())
+        );
+        let auth_off = format!(
+            "Bearer {}",
+            hex::encode(serde_json::to_vec(&tok_off).unwrap())
+        );
 
         // 1. No credential -> 401 before verdict calculation or metering.
         let (s1, _) = raw_http_request(
@@ -1321,12 +1410,14 @@ mod tests {
         let a_flow_v1 = secret_from_seed("flow", [0x11; 32]).unwrap();
         let a_stor_v1 = secret_from_seed("storage", [0x12; 32]).unwrap();
         let a_anch_v1 = secret_from_seed("anchor", [0x13; 32]).unwrap();
-        let trust_a_v1 = trust_from_secrets("tenant-a-v1", &[a_flow_v1.clone(), a_stor_v1, a_anch_v1]).unwrap();
+        let trust_a_v1 =
+            trust_from_secrets("tenant-a-v1", &[a_flow_v1.clone(), a_stor_v1, a_anch_v1]).unwrap();
 
         let a_flow_v2 = secret_from_seed("flow", [0x21; 32]).unwrap();
         let a_stor_v2 = secret_from_seed("storage", [0x22; 32]).unwrap();
         let a_anch_v2 = secret_from_seed("anchor", [0x23; 32]).unwrap();
-        let trust_a_v2 = trust_from_secrets("tenant-a-v2", &[a_flow_v2.clone(), a_stor_v2, a_anch_v2]).unwrap();
+        let trust_a_v2 =
+            trust_from_secrets("tenant-a-v2", &[a_flow_v2.clone(), a_stor_v2, a_anch_v2]).unwrap();
 
         let b_flow = secret_from_seed("flow", [0x31; 32]).unwrap();
         let b_stor = secret_from_seed("storage", [0x32; 32]).unwrap();
@@ -1334,7 +1425,10 @@ mod tests {
         let trust_b = trust_from_secrets("tenant-b-v1", &[b_flow, b_stor, b_anch]).unwrap();
 
         let mut tenants = BTreeMap::new();
-        tenants.insert("tenant-a".into(), vec![trust_a_v1.clone(), trust_a_v2.clone()]);
+        tenants.insert(
+            "tenant-a".into(),
+            vec![trust_a_v1.clone(), trust_a_v2.clone()],
+        );
         tenants.insert("tenant-b".into(), vec![trust_b.clone()]);
         let rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
@@ -1343,36 +1437,50 @@ mod tests {
 
         let subj = sha256_hex(b"doc-a");
         let pol = sha256_hex(&policy_bytes());
-        let receipt_a_v1 = sign_body(&a_flow_v1, &admission_body("tenant-a", "emit", &subj, &pol).unwrap()).unwrap();
-        let receipt_a_v2 = sign_body(&a_flow_v2, &admission_body("tenant-a", "emit", &subj, &pol).unwrap()).unwrap();
+        let receipt_a_v1 = sign_body(
+            &a_flow_v1,
+            &admission_body("tenant-a", "emit", &subj, &pol).unwrap(),
+        )
+        .unwrap();
+        let receipt_a_v2 = sign_body(
+            &a_flow_v2,
+            &admission_body("tenant-a", "emit", &subj, &pol).unwrap(),
+        )
+        .unwrap();
 
-        let make_req = |receipt: Receipt, trust: Trust, purpose: &str, tenant: Option<&str>| VerifyRequest {
-            receipt,
-            trust,
-            expect_purpose: Some(purpose.into()),
-            tenant: tenant.map(str::to_owned),
-            subject_sha256: Some(subj.clone()),
-            policy_sha256: Some(pol.clone()),
-            admission_id: None,
-            commit_id: None,
-            artifact_sha256: None,
-            model_sha256: None,
-            data_sha256: None,
-            pipeline_sha256: None,
-            plan_sha256: None,
-            output_sha256: None,
-            action_id: None,
-            invariant: None,
-            expect_invariant: None,
-            expect_invariant_version: None,
-            anchor_checkpoint: None,
-            anchor_inclusion: None,
-            pqc_envelope: None,
-        };
+        let make_req =
+            |receipt: Receipt, trust: Trust, purpose: &str, tenant: Option<&str>| VerifyRequest {
+                receipt,
+                trust,
+                expect_purpose: Some(purpose.into()),
+                tenant: tenant.map(str::to_owned),
+                subject_sha256: Some(subj.clone()),
+                policy_sha256: Some(pol.clone()),
+                admission_id: None,
+                commit_id: None,
+                artifact_sha256: None,
+                model_sha256: None,
+                data_sha256: None,
+                pipeline_sha256: None,
+                plan_sha256: None,
+                output_sha256: None,
+                action_id: None,
+                invariant: None,
+                expect_invariant: None,
+                expect_invariant_version: None,
+                anchor_checkpoint: None,
+                anchor_inclusion: None,
+                pqc_envelope: None,
+            };
 
         // Cross-tenant attempt: tenant A receipt against tenant B roster -> signer: FAIL.
         let cross = judge_with_rosters(
-            &make_req(receipt_a_v1.clone(), trust_b.clone(), "tenant-b-v1", Some("tenant-b")),
+            &make_req(
+                receipt_a_v1.clone(),
+                trust_b.clone(),
+                "tenant-b-v1",
+                Some("tenant-b"),
+            ),
             Some(&rosters),
         );
         assert_eq!(cross.components["signer"], "FAIL");
@@ -1380,7 +1488,12 @@ mod tests {
 
         // Cross-tenant attempt passing tenant-a receipt with tenant-b's trust under tenant-a -> signer: FAIL.
         let spoof = judge_with_rosters(
-            &make_req(receipt_a_v1.clone(), trust_b, "tenant-b-v1", Some("tenant-a")),
+            &make_req(
+                receipt_a_v1.clone(),
+                trust_b,
+                "tenant-b-v1",
+                Some("tenant-a"),
+            ),
             Some(&rosters),
         );
         assert_eq!(spoof.components["signer"], "FAIL");
@@ -1405,7 +1518,10 @@ mod tests {
 
     #[test]
     fn r02_judge_and_mcp_enforce_expect_invariant_version() {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("arkhe-mcp-r02-{stamp}"));
         emit_gate0(&dir).unwrap();
         let trust: arkhe_flow::Trust = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
@@ -1478,7 +1594,10 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(response["result"]["isError"], false);
-            let text = response.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+            let text = response
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap();
             serde_json::from_str::<Value>(text).unwrap()
         };
 
@@ -1495,7 +1614,10 @@ mod tests {
     async fn cloud_oidc_revocation_rate_limit_stripe_webhook_and_prometheus_metrics() {
         use std::sync::Arc;
 
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("arkhe-cloud-http-{stamp}"));
         emit_gate0(&dir).unwrap();
 
@@ -1536,7 +1658,9 @@ mod tests {
                 oidc: Some(oidc.clone()),
                 kms_keyring: None,
                 revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
-                rate_limiter: Some(Arc::new(arkhe_platform::TenantRateLimiter::new(2, 1).unwrap())),
+                rate_limiter: Some(Arc::new(
+                    arkhe_platform::TenantRateLimiter::new(2, 1).unwrap(),
+                )),
                 stripe_billing: Some(stripe_cfg.clone()),
                 stripe_checkout: None,
                 stripe_client: None,
@@ -1551,7 +1675,10 @@ mod tests {
             axum::serve(listener, router_with(state)).await.unwrap();
         });
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
         let claims_a = arkhe_platform::OidcClaims {
             iss: oidc.issuer.clone(),
             aud: oidc.audience.clone(),
@@ -1694,11 +1821,8 @@ mod tests {
         assert_eq!(sw_bad, 401);
 
         // Valid signature -> 200 with collects_payment: true and status: paid.
-        let sig = arkhe_platform::sign_stripe_webhook_payload(
-            &stripe_cfg.webhook_secret,
-            now,
-            &wh_body,
-        );
+        let sig =
+            arkhe_platform::sign_stripe_webhook_payload(&stripe_cfg.webhook_secret, now, &wh_body);
         let (sw_ok, tw_ok) = raw_http_request(
             addr,
             "POST",
@@ -1718,17 +1842,29 @@ mod tests {
 
         let (sm, tm) = raw_http_request(addr, "GET", "/metrics", &[], b"").await;
         assert_eq!(sm, 200);
-        assert!(tm.contains("arkhe_verify_requests_total{overall=\"PASS\"} 3"), "{tm}");
+        assert!(
+            tm.contains("arkhe_verify_requests_total{overall=\"PASS\"} 3"),
+            "{tm}"
+        );
         assert!(tm.contains("arkhe_rate_limit_rejections_total 1"), "{tm}");
-        assert!(tm.contains("arkhe_auth_rejections_total{reason=\"revoked\"} 1"), "{tm}");
-        assert!(tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"), "{tm}");
+        assert!(
+            tm.contains("arkhe_auth_rejections_total{reason=\"revoked\"} 1"),
+            "{tm}"
+        );
+        assert!(
+            tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"),
+            "{tm}"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn l10n_http_errors_negotiate_accept_language_and_emit_headers() {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("arkhe-l10n-http-{stamp}"));
         let meter_dir = dir.join("meter");
         emit_gate0(&dir).unwrap();
@@ -1789,12 +1925,29 @@ mod tests {
         )
         .await;
         assert_eq!(status_pt, 401, "{raw_pt}");
-        assert!(raw_pt.to_ascii_lowercase().contains("content-language: pt-br"), "{raw_pt}");
-        assert!(raw_pt.to_ascii_lowercase().contains("vary: accept-language"), "{raw_pt}");
-        let body_pt: Value = serde_json::from_str(raw_pt.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(
+            raw_pt
+                .to_ascii_lowercase()
+                .contains("content-language: pt-br"),
+            "{raw_pt}"
+        );
+        assert!(
+            raw_pt
+                .to_ascii_lowercase()
+                .contains("vary: accept-language"),
+            "{raw_pt}"
+        );
+        let body_pt: Value =
+            serde_json::from_str(raw_pt.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body_pt["code"], "AUTH_REQUIRED");
         assert_eq!(body_pt["error"], body_pt["message"]);
-        assert!(body_pt["message"].as_str().unwrap().contains("Autenticação"), "{body_pt}");
+        assert!(
+            body_pt["message"]
+                .as_str()
+                .unwrap()
+                .contains("Autenticação"),
+            "{body_pt}"
+        );
 
         // Explicit Accept-Language: en-US -> same code, English message
         let (status_en, raw_en) = raw_http_request(
@@ -1810,12 +1963,29 @@ mod tests {
         )
         .await;
         assert_eq!(status_en, 401, "{raw_en}");
-        assert!(raw_en.to_ascii_lowercase().contains("content-language: en-us"), "{raw_en}");
-        assert!(raw_en.to_ascii_lowercase().contains("vary: accept-language"), "{raw_en}");
-        let body_en: Value = serde_json::from_str(raw_en.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(
+            raw_en
+                .to_ascii_lowercase()
+                .contains("content-language: en-us"),
+            "{raw_en}"
+        );
+        assert!(
+            raw_en
+                .to_ascii_lowercase()
+                .contains("vary: accept-language"),
+            "{raw_en}"
+        );
+        let body_en: Value =
+            serde_json::from_str(raw_en.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body_en["code"], "AUTH_REQUIRED");
         assert_eq!(body_en["error"], body_en["message"]);
-        assert!(body_en["message"].as_str().unwrap().contains("Caller authentication"), "{body_en}");
+        assert!(
+            body_en["message"]
+                .as_str()
+                .unwrap()
+                .contains("Caller authentication"),
+            "{body_en}"
+        );
 
         // Multi-tenant localized notes in both locales
         let empty_rosters = TenantRosters {
@@ -1823,12 +1993,24 @@ mod tests {
             tenants: BTreeMap::new(),
         };
         let req_obj: VerifyRequest = serde_json::from_slice(&payload).unwrap();
-        let v_pt = judge_with_rosters_localized(&req_obj, Some(&empty_rosters), arkhe_l10n::Locale::PtBr);
+        let v_pt =
+            judge_with_rosters_localized(&req_obj, Some(&empty_rosters), arkhe_l10n::Locale::PtBr);
         assert_eq!(v_pt.overall, "FAIL");
-        assert!(v_pt.notes.iter().any(|n| n.contains("catálogo de confiança")), "{:?}", v_pt.notes);
-        let v_en = judge_with_rosters_localized(&req_obj, Some(&empty_rosters), arkhe_l10n::Locale::EnUs);
+        assert!(
+            v_pt.notes
+                .iter()
+                .any(|n| n.contains("catálogo de confiança")),
+            "{:?}",
+            v_pt.notes
+        );
+        let v_en =
+            judge_with_rosters_localized(&req_obj, Some(&empty_rosters), arkhe_l10n::Locale::EnUs);
         assert_eq!(v_en.overall, "FAIL");
-        assert!(v_en.notes.iter().any(|n| n.contains("trust roster")), "{:?}", v_en.notes);
+        assert!(
+            v_en.notes.iter().any(|n| n.contains("trust roster")),
+            "{:?}",
+            v_en.notes
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

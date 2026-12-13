@@ -28,10 +28,14 @@ services:
       ARKHE_ACTOR: local-operator
       ARKHE_TENANT_ID: local
       ARKHE_LISTEN: 0.0.0.0:8080
+      OTEL_SERVICE_NAME: arkhe-runtime
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     ports: ["127.0.0.1:8788:8080"]
     depends_on:
       postgres:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
   redis:
     image: docker.io/library/redis:7-alpine
     container_name: arkhe-live-redis
@@ -43,12 +47,30 @@ services:
     container_name: arkhe-live-mcp
     labels: {io.arkhe.environment: live-v1}
     ports: ["127.0.0.1:8787:8787"]
+  otel-collector:
+    image: docker.io/otel/opentelemetry-collector-contrib:0.135.0
+    container_name: arkhe-live-otel
+    labels: {io.arkhe.environment: live-v1}
+    command: ["--config=/etc/otelcol/config.yaml"]
+    mem_limit: 320m
+    volumes: ["./ops/prometheus/otel-collector.yaml:/etc/otelcol/config.yaml:ro"]
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
   prometheus:
     image: docker.io/prom/prometheus:v2.55.1
     container_name: arkhe-live-prometheus
     labels: {io.arkhe.environment: live-v1}
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--enable-feature=exemplar-storage"
     ports: ["127.0.0.1:9090:9090"]
-    volumes: ["./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    volumes:
+      - "./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
+      - "./ops/prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro"
+    depends_on:
+      otel-collector:
+        condition: service_started
   grafana:
     image: docker.io/grafana/grafana:11.3.0
     container_name: arkhe-live-grafana

@@ -39,10 +39,17 @@ async fn main() {
             .expect("falha ao inicializar L4GatewayService"),
     );
 
-    let router = build_router(HttpGatewayState {
-        service,
-        bearer_token,
-    });
+    let telemetry = l4_governance_gateway::telemetry::init()
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("l4-governance-gateway telemetry init warning: {e}");
+            None
+        });
+    let router =
+        l4_governance_gateway::telemetry::instrument_http(build_router(HttpGatewayState {
+            service,
+            bearer_token,
+        }));
 
     let addr: SocketAddr = listen_addr
         .parse()
@@ -54,4 +61,7 @@ async fn main() {
     axum::serve(listener, router)
         .await
         .expect("erro fatal no servidor HTTP do gateway L4");
+    if let Some(guard) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+    }
 }

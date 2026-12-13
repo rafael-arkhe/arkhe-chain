@@ -223,11 +223,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
+    let telemetry = arkhe_runtime::telemetry::init("arkhe-runtime")
+        .await
+        .map_err(std::io::Error::other)?;
+    let app = arkhe_runtime::telemetry::instrument_http(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
     .await?;
     println!("Arkhe runtime listening on {}", listener.local_addr()?);
     axum::serve(listener, app).await?;
+    if let Some(guard) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+    }
     Ok(())
 }

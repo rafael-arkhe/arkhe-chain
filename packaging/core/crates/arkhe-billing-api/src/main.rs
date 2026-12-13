@@ -41,7 +41,10 @@ async fn main() -> anyhow::Result<()> {
 
             let pool = match std::env::var("DATABASE_URL") {
                 Ok(url) if !url.trim().is_empty() => {
-                    let pool = PgPoolOptions::new().max_connections(10).connect(&url).await?;
+                    let pool = PgPoolOptions::new()
+                        .max_connections(10)
+                        .connect(&url)
+                        .await?;
                     Some(pool)
                 }
                 _ => None,
@@ -79,8 +82,7 @@ async fn main() -> anyhow::Result<()> {
                     .unwrap_or_else(|_| "arkhe_verify_units".into()),
                 webhook_secret: std::env::var("ARKHE_STRIPE_WEBHOOK_SECRET")
                     .map_err(|_| anyhow::anyhow!("ARKHE_STRIPE_WEBHOOK_SECRET is required"))?,
-                currency: std::env::var("ARKHE_BILLING_CURRENCY")
-                    .unwrap_or_else(|_| "USD".into()),
+                currency: std::env::var("ARKHE_BILLING_CURRENCY").unwrap_or_else(|_| "USD".into()),
                 unit_price_minor: std::env::var("ARKHE_BILLING_UNIT_PRICE_MINOR")
                     .ok()
                     .and_then(|v| v.parse().ok())
@@ -139,8 +141,8 @@ async fn main() -> anyhow::Result<()> {
                 stripe_client.clone(),
                 metrics.clone(),
             );
-            let worker_handle =
-                worker.spawn_background_loop(Duration::from_secs(sync_interval_secs.max(1)), shutdown_rx);
+            let worker_handle = worker
+                .spawn_background_loop(Duration::from_secs(sync_interval_secs.max(1)), shutdown_rx);
 
             let state = BillingAppState {
                 pool,
@@ -157,15 +159,27 @@ async fn main() -> anyhow::Result<()> {
                 metrics,
             };
 
+            let telemetry = arkhe_billing_api::telemetry::init()
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("arkhe-billing-api telemetry init warning: {e}");
+                    None
+                });
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, sync_interval_secs, "billing control-plane listening");
-            axum::serve(listener, router(state))
-                .with_graceful_shutdown(async move {
-                    let _ = tokio::signal::ctrl_c().await;
-                    let _ = shutdown_tx.send(true);
-                })
-                .await?;
+            axum::serve(
+                listener,
+                arkhe_billing_api::telemetry::instrument_http(router(state)),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = shutdown_tx.send(true);
+            })
+            .await?;
             let _ = worker_handle.await;
+            if let Some(guard) = telemetry {
+                let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+            }
         }
     }
     Ok(())
