@@ -37,8 +37,10 @@ from arkhe_runtime.attestation_bridge import (
     GateTransitionAttestation,
     SidecarEd25519Attester,
 )
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.gate import (
     SIDECAR_SOCKET_ENV,
+    AuthorityProvider,
     GateProfile,
     MetacognitiveGate,
     SelfImprovementProposal,
@@ -557,6 +559,7 @@ class LifelongProjector:
         self.reward_weight = reward_weight
         self.next_weight = next_weight
         self.enforce_gate = enforce_gate
+        self.receipt_issuer = receipt_issuer
         self.onchain_adapter = onchain_adapter
         self.attestation_client = attestation_client
         self.registry_client = registry_client
@@ -583,17 +586,36 @@ class LifelongProjector:
             if gate_profile is not None
             else (GateProfile.PRODUCTION if has_sidecar else GateProfile.LOCAL_LAB)
         )
-        self.gate = (
-            gate
-            if (gate is not None or not enforce_gate)
-            else MetacognitiveGate.local_embedded(
+        resolved_trusted_pubkeys = trusted_evaluator_pubkeys
+        if (
+            evaluator_key_registry is None
+            and resolved_trusted_pubkeys is None
+            and receipt_issuer is not None
+            and hasattr(receipt_issuer, "pubkey_hex")
+        ):
+            resolved_trusted_pubkeys = (receipt_issuer.pubkey_hex,)
+        if gate is not None or not enforce_gate:
+            self.gate = gate
+        elif (
+            receipt_issuer is not None
+            or evaluator_key_registry is not None
+            or resolved_trusted_pubkeys is not None
+        ):
+            self.gate = MetacognitiveGate(
                 initial_weights=self._encoder_weights(),
                 profile=effective_profile,
                 forgetting_probe=lambda _before, after: self.forgetting_of(after),
                 authority_client=authority_client,
-                forgetting_probe=lambda _before, after: self.forgetting_of(after),
+                evaluator_key_registry=evaluator_key_registry,
+                trusted_evaluator_pubkeys=resolved_trusted_pubkeys,
             )
-        )
+        else:
+            self.gate = MetacognitiveGate.local_embedded(
+                initial_weights=self._encoder_weights(),
+                profile=effective_profile,
+                forgetting_probe=lambda _before, after: self.forgetting_of(after),
+                authority_client=authority_client,
+            )
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
         self.fisher = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
         self._fisher_acc = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
