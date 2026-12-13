@@ -30,6 +30,13 @@ spec:
         - protocol: TCP
           port: 5432
     - to:
+        - podSelector:
+            matchLabels:
+              app: arkhe-nats
+      ports:
+        - protocol: TCP
+          port: 4222
+    - to:
         - namespaceSelector: {}
           podSelector:
             matchLabels:

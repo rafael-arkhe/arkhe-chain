@@ -13,7 +13,9 @@ use arkhe_barrier::{container::OsPreemptionDriver, enforce_host_isolation};
 use arkhe_broker_daemon::{
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, ProcessOutcome},
-    kill_switch::{serve_unix_socket_with_shutdown, KillSwitchController},
+    kill_switch::{
+        send_unix_command, serve_unix_socket_with_shutdown, KillSwitchCommand, KillSwitchController,
+    },
     kms::{BrokerReceiptSigner, KmsSignerConfig},
     providers::ProviderAdapterRegistry,
     queue::PgBrokerDispatchStore,
@@ -35,7 +37,7 @@ use std::{
 struct Args {
     /// Path to operator-owned BrokerDaemonConfig JSON file.
     #[arg(long)]
-    config: PathBuf,
+    config: Option<PathBuf>,
     /// External KMS/HSM signing endpoint URL (overrides config.kms_signer / ARKHE_BROKER_KMS_URL).
     #[arg(long)]
     kms_url: Option<String>,
@@ -51,6 +53,12 @@ struct Args {
     /// Process at most one job and exit (useful for supervised oneshot execution).
     #[arg(long, default_value_t = false)]
     once: bool,
+    /// Run a local Unix IPC health check and exit 0 (healthy) or non-zero (degraded/unreachable).
+    #[arg(long, default_value_t = false)]
+    check_health: bool,
+    /// Explicit Unix domain socket path for `--check-health` (defaults to `kill_switch_socket` from `--config`).
+    #[arg(long)]
+    socket: Option<PathBuf>,
     /// Optional heartbeat timestamp file updated on each healthy dispatch iteration for arkhe-health-agent.
     #[arg(long)]
     heartbeat_file: Option<PathBuf>,
@@ -132,30 +140,73 @@ fn touch_heartbeat(path: Option<&std::path::Path>) {
 
 #[tokio::main]
 async fn main() {
-    let telemetry = arkhe_broker_daemon::telemetry::init()
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("arkhe-broker-daemon telemetry init warning: {e}");
-            None
-        });
-    let res = run().await;
-    if let Some(guard) = telemetry {
-        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
-    }
-    if let Err(err) = res {
+    let telemetry =
+        match arkhe_telemetry::init("arkhe-broker-daemon", "info,arkhe_broker_daemon=info").await {
+            Ok(provider) => provider,
+            Err(err) => {
+                std::process::exit(if err.is_empty() { 1 } else { 1 });
+            }
+        };
+    let result = run().await;
+    if let Err(err) = &result {
         tracing::error!(
             service = "arkhe-broker-daemon",
             error = %err,
             "arkhe-broker-daemon exited with error"
         );
+    }
+    arkhe_telemetry::shutdown(telemetry).await;
+    if result.is_err() {
         std::process::exit(1);
     }
 }
 
 async fn run() -> Result<(), String> {
     let args = Args::parse();
-    let raw_cfg = std::fs::read_to_string(&args.config)
-        .map_err(|e| format!("failed to read config {}: {e}", args.config.display()))?;
+    if args.check_health {
+        let socket_path = if let Some(sock) = args.socket {
+            sock
+        } else if let Some(cfg_path) = args.config {
+            let raw_cfg = std::fs::read_to_string(&cfg_path)
+                .map_err(|e| format!("failed to read config {}: {e}", cfg_path.display()))?;
+            let config: BrokerDaemonConfig = serde_json::from_str(&raw_cfg)
+                .map_err(|e| format!("invalid daemon config: {e}"))?;
+            config.kill_switch_socket
+        } else if let Ok(env_sock) = std::env::var("ARKHE_BROKER_SOCKET") {
+            PathBuf::from(env_sock)
+        } else {
+            return Err(
+                "--check-health requires --socket, --config, or ARKHE_BROKER_SOCKET".into(),
+            );
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_unix_command(&socket_path, &KillSwitchCommand::Health),
+        )
+        .await
+        .map_err(|_| "broker daemon health check timed out".to_owned())??;
+        if resp.ok {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ready": true,
+                    "service": "arkhe-broker-daemon",
+                    "kill_switch_engaged": resp.engaged,
+                })
+            );
+            return Ok(());
+        }
+        return Err(resp
+            .error
+            .unwrap_or_else(|| "broker daemon reported unhealthy".into()));
+    }
+
+    let config_path = args
+        .config
+        .as_ref()
+        .ok_or_else(|| "--config is required unless --check-health is set".to_owned())?;
+    let raw_cfg = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("failed to read config {}: {e}", config_path.display()))?;
     let config: BrokerDaemonConfig =
         serde_json::from_str(&raw_cfg).map_err(|e| format!("invalid daemon config: {e}"))?;
 
@@ -194,6 +245,27 @@ async fn run() -> Result<(), String> {
         .map_err(|_| "ARKHE_BROKER_DATABASE_URL is required".to_owned())?;
     let store = Arc::new(PgBrokerDispatchStore::connect(&db_url, &config.tenant_id).await?);
 
+    // 4. Open persisted kill switch (fail-closed conservative Halted on brand-new DB)
+    //    and start restricted SO_PEERCRED Unix socket listener.
+    let kill_switch = Arc::new(KillSwitchController::open(
+        &config.kill_switch_db_path,
+        InitialKillSwitchMode::Halted,
+    )?);
+    let driver = Arc::new(OsPreemptionDriver);
+    let dispatch_lease = arkhe_health::heartbeat::HeartbeatLease::new(Duration::from_secs(30));
+    let ks_health = kill_switch.clone();
+    let health_registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-broker-daemon")
+            .with_check(arkhe_health::SyncHealthCheck::new(
+                "kill_switch",
+                move || ks_health.state().is_ok(),
+            ))
+            .with_check(arkhe_health::heartbeat::HeartbeatCheck::new(
+                "dispatch_loop",
+                Arc::clone(&dispatch_lease),
+            )),
+    );
+
     let drain_timeout = std::env::var("ARKHE_BROKER_SHUTDOWN_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -202,19 +274,17 @@ async fn run() -> Result<(), String> {
         .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
     let mut supervisor = WorkerSupervisor::new(drain_timeout);
 
-    // 4. Open persisted kill switch (fail-closed conservative Halted on brand-new DB)
-    //    and start restricted SO_PEERCRED Unix socket listener.
-    let kill_switch = Arc::new(KillSwitchController::open(
-        &config.kill_switch_db_path,
-        InitialKillSwitchMode::Halted,
-    )?);
-    let driver = Arc::new(OsPreemptionDriver);
-    let ks_task = serve_unix_socket_with_shutdown(
+    let supervisor = WorkerSupervisor::new(drain_timeout);
+    let shutdown_token = supervisor.shutdown_token();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let ks_task = serve_unix_socket_with_health_and_shutdown(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
         driver.clone(),
-        supervisor.shutdown_token(),
+        health_registry,
+        shutdown_token.clone(),
     )
     .await?;
     supervisor.track("ks_task", ks_task);
@@ -239,9 +309,9 @@ async fn run() -> Result<(), String> {
         "broker daemon started"
     );
 
-    reconciler.clone().spawn_supervised(
-        &mut supervisor,
+    let reconcile_task = reconciler.clone().spawn_loop(
         Duration::from_millis(config.reconcile_interval_ms),
+        shutdown_rx,
     );
 
     // 6. Run broker dispatch loop bound to ProviderAdapterRegistry & KMS signer.
@@ -262,16 +332,10 @@ async fn run() -> Result<(), String> {
                 "broker oneshot job complete"
             );
         }
-        let report = supervisor.drain().await;
-        if !report.is_clean() {
-            tracing::warn!(
-                completed = ?report.completed,
-                panicked = ?report.panicked,
-                timed_out = ?report.timed_out,
-                "arkhe-broker-daemon oneshot drain finished with warnings"
-            );
-        }
-        return result.map(|_| ());
+        let _ = shutdown_tx.send(true);
+        supervisor.trigger_shutdown();
+        arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+        return Ok(());
     }
 
     let heartbeat_file = args.heartbeat_file.or_else(|| {
@@ -283,21 +347,25 @@ async fn run() -> Result<(), String> {
     });
 
     touch_heartbeat(heartbeat_file.as_deref());
-    let shutdown = arkhe_supervisor::shutdown_signal();
+    let shutdown = arkhe_telemetry::shutdown_signal();
     tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
-            _ = &mut shutdown => {
+            _ = arkhe_telemetry::shutdown_signal() => {
+                let _ = shutdown_tx.send(true);
+                supervisor.trigger_shutdown();
                 break;
             }
             res = daemon.process_one(unix_now()) => {
                 match res {
                     Ok(ProcessOutcome::Idle) => {
+                        dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Ok(outcome) => {
+                        dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
                         tracing::info!(
                             event = "job_processed",
@@ -306,8 +374,8 @@ async fn run() -> Result<(), String> {
                         );
                     }
                     Err(err) => {
+                        dispatch_lease.mark_unhealthy();
                         tracing::error!(
-                            service = "arkhe-broker-daemon",
                             error = %err,
                             "arkhe-broker-daemon dispatch error"
                         );
@@ -327,5 +395,7 @@ async fn run() -> Result<(), String> {
             "arkhe-broker-daemon drain finished with warnings"
         );
     }
+
+    arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
     Ok(())
 }

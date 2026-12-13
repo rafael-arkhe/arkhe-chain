@@ -14,18 +14,55 @@ pub mod pipeline;
 pub mod providers;
 pub mod telemetry;
 
+use arkhe_health::HealthRegistry;
 use auth::{KeycloakAuth, Tenant};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{middleware, Extension};
 use axum::{Json, Router};
 use pipeline::{AskError, AskPipeline, ChunkStore, LlmProvider};
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
 use tracing::Instrument;
+
+/// Timeout padrão aplicado às sondas de prontidão (`/readyz`).
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Estado das dependências monitoradas pelo endpoint `/readyz` do `arkhe-ask`.
+#[derive(Clone)]
+pub struct ReadinessState {
+    pool: Option<sqlx::PgPool>,
+    kafka_relay_ready: Option<Arc<AtomicBool>>,
+    probe_timeout: Duration,
+}
+
+impl ReadinessState {
+    pub fn new(pool: Option<sqlx::PgPool>, kafka_relay_ready: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            pool,
+            kafka_relay_ready,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
+    }
+}
+
+impl Default for ReadinessState {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -187,7 +224,7 @@ pub fn router(store: Box<dyn ChunkStore>, llm: Box<dyn LlmProvider>) -> Router {
     telemetry::instrument(
         routes(store, llm, None, None, None)
             .route_layer(middleware::from_fn(auth::dev_identity))
-            .merge(public_routes()),
+            .merge(public_routes(ReadinessState::default())),
     )
 }
 
@@ -200,12 +237,71 @@ pub fn router_with_auth(
     telemetry::instrument(
         routes(store, llm, None, None, None)
             .route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
-            .merge(public_routes()),
+            .merge(public_routes(ReadinessState::default())),
     )
 }
 
-fn public_routes() -> Router {
-    Router::new().route("/healthz", get(|| async { "ok" }))
+async fn healthz() -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "service": "arkhe-ask",
+        })),
+    )
+        .into_response()
+}
+
+async fn readyz(State(readiness): State<ReadinessState>) -> Response {
+    if let Some(pool) = &readiness.pool {
+        let probe = tokio::time::timeout(
+            readiness.probe_timeout,
+            sqlx::query("SELECT 1").execute(pool),
+        )
+        .await;
+        if !matches!(probe, Ok(Ok(_))) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ready": false,
+                    "service": "arkhe-ask",
+                    "postgres": "unavailable",
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(relay_ready) = &readiness.kafka_relay_ready {
+        if !relay_ready.load(Ordering::Acquire) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ready": false,
+                    "service": "arkhe-ask",
+                    "postgres": if readiness.pool.is_some() { "ready" } else { "absent" },
+                    "kafka_relay": "unavailable",
+                })),
+            )
+                .into_response();
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ready": true,
+            "service": "arkhe-ask",
+            "postgres": if readiness.pool.is_some() { "ready" } else { "absent" },
+            "kafka_relay": if readiness.kafka_relay_ready.is_some() { "ready" } else { "absent" },
+        })),
+    )
+        .into_response()
+}
+
+fn public_routes(readiness: ReadinessState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .with_state(readiness)
 }
 
 pub fn router_with_journal(
@@ -231,13 +327,41 @@ pub fn router_with_custody(
     custody: Arc<dyn custody_client::CustodyClient>,
     snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
 ) -> Router {
-    let app = routes(store, llm, None, Some(custody), snapshot_trust);
+    router_with_readiness_and_snapshot_keys(
+        store,
+        llm,
+        auth,
+        Some(journal),
+        pinned_snapshot_keys,
+        ReadinessState::default(),
+    )
+}
+
+pub fn router_with_readiness(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    auth: Option<KeycloakAuth>,
+    journal: Option<Arc<dyn events::ProofJournal>>,
+    readiness: ReadinessState,
+) -> Router {
+    router_with_readiness_and_snapshot_keys(store, llm, auth, journal, Vec::new(), readiness)
+}
+
+pub fn router_with_readiness_and_snapshot_keys(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    auth: Option<KeycloakAuth>,
+    journal: Option<Arc<dyn events::ProofJournal>>,
+    pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
+    readiness: ReadinessState,
+) -> Router {
+    let app = routes_with_snapshot_keys(store, llm, journal, pinned_snapshot_keys);
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
         app.route_layer(middleware::from_fn(auth::dev_identity))
     };
-    telemetry::instrument(app.merge(public_routes()))
+    telemetry::instrument(app.merge(public_routes(readiness)))
 }
 
 fn routes(
@@ -259,4 +383,61 @@ fn routes(
             custody,
             pipeline: Arc::new(pipeline),
         })
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn get_json(app: Router, path: &str) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn healthz_and_readyz_cover_healthy_kafka_and_db_failure_states() {
+        let relay_ready = Arc::new(AtomicBool::new(true));
+        let app = public_routes(ReadinessState::new(None, Some(Arc::clone(&relay_ready))));
+
+        let (status, body) = get_json(app.clone(), "/healthz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
+
+        let (status, body) = get_json(app.clone(), "/readyz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["kafka_relay"], "ready");
+
+        // Kafka relay stall/disconnect flips /readyz to 503.
+        relay_ready.store(false, Ordering::Release);
+        let (status, body) = get_json(app, "/readyz").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["kafka_relay"], "unavailable");
+
+        // Unreachable PostgreSQL pool flips /readyz to 503 within bounded timeout.
+        let bad_pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(150))
+            .connect_lazy("postgres://postgres:secret@127.0.0.1:1/arkhe")
+            .unwrap();
+        let db_app = public_routes(
+            ReadinessState::new(Some(bad_pool), None).with_timeout(Duration::from_millis(300)),
+        );
+        let (status, body) = get_json(db_app, "/readyz").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["postgres"], "unavailable");
+        // Ensure no credentials or connection strings leak in the response body.
+        assert!(!body.to_string().contains("secret"));
+    }
 }

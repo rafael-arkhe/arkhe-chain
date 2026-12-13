@@ -401,9 +401,94 @@ h1{font-weight:700;letter-spacing:-.04em}h2,h3{letter-spacing:-.025em}button,a,i
     animation: none;
   }
 }
+.panel.status-page.arkhe-status-card.arkhe-status-card-split {
+  max-width: 960px;
+  padding: 0;
+  overflow: hidden;
+  text-align: left;
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(260px, 0.95fr);
+}
+.arkhe-status-card-split .arkhe-status-main {
+  padding: 36px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.arkhe-status-card-split .arkhe-status-icon {
+  margin: 0 0 20px;
+}
+.arkhe-status-card-split .arkhe-status-eyebrow {
+  justify-content: flex-start;
+}
+.arkhe-status-card-split .arkhe-status-description {
+  max-width: 520px;
+  margin: 0 0 28px;
+}
+.arkhe-status-card-split .arkhe-status-actions {
+  justify-content: flex-start;
+}
+.arkhe-status-aside {
+  padding: 36px;
+  background: var(--arkhe-surface-low);
+  border-left: 1px solid var(--arkhe-border);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 12px;
+}
+.arkhe-status-shortcut {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--arkhe-radius-md);
+  border: 1px solid var(--arkhe-border);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  text-decoration: none;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.arkhe-status-shortcut:hover {
+  background: var(--arkhe-surface-low);
+  border-color: var(--arkhe-outline-variant);
+}
+.arkhe-status-shortcut:focus-visible {
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
+}
+.arkhe-status-shortcut-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.arkhe-status-shortcut-copy strong {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--arkhe-on-surface);
+}
+.arkhe-status-shortcut-copy small {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--arkhe-on-surface-variant);
+}
 @media (max-width: 700px) {
   .panel.status-page.arkhe-status-card {
     margin: 24px auto;
     padding: 28px 20px;
+  }
+  .panel.status-page.arkhe-status-card.arkhe-status-card-split {
+    padding: 0;
+    grid-template-columns: 1fr;
+  }
+  .arkhe-status-card-split .arkhe-status-main,
+  .arkhe-status-aside {
+    padding: 24px 20px;
+  }
+  .arkhe-status-aside {
+    border-left: 0;
+    border-top: 1px solid var(--arkhe-border);
   }
 }

@@ -14,8 +14,8 @@ use arkhe_runtime::{
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
-    server::{LiveDispatchPipeline, LiveState, build_router},
-    telemetry::init_json_logging,
+    server::{build_router, LiveDispatchPipeline, LiveState},
+    Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
 use arkhe_wormgraph::{
@@ -65,7 +65,9 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args().nth(1).as_deref() == Some("migrate") {
-        init_json_logging("info,arkhe_runtime=info");
+        let telemetry = arkhe_telemetry::init("arkhe-runtime", "info,arkhe_runtime=info")
+            .await
+            .map_err(std::io::Error::other)?;
         PgWormGraph::migrate(&env::var("DATABASE_URL")?)
             .await
             .map_err(std::io::Error::other)?;
@@ -73,6 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             service = "arkhe-runtime",
             "arkhe-sql migrations applied and checksums verified"
         );
+        arkhe_telemetry::shutdown(telemetry).await;
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("audit-expectation") {
@@ -87,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return audit_expectation(&path, from_window).await;
     }
 
-    let telemetry = arkhe_runtime::telemetry::init("arkhe-runtime")
+    let telemetry = arkhe_telemetry::init("arkhe-runtime", "info,arkhe_runtime=info")
         .await
         .map_err(std::io::Error::other)?;
 
@@ -214,7 +217,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(std::io::Error::other)?
     {
         Some((role_url, ap2_router)) => {
-            tracing::info!(upstream = %role_url, "Mounted /v1/ap2/* role connector proxy");
+            tracing::info!(upstream = %role_url, "mounted /v1/ap2/* role connector proxy");
             app.merge(ap2_router)
         }
         None => {
@@ -232,7 +235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((swap_state, swap_router)) => {
             tracing::info!(
                 policy_digest = %swap_state.policy_digest_hex(),
-                "Mounted /v1/solana/swap/* gateway"
+                "mounted /v1/solana/swap/* gateway"
             );
             app.merge(swap_router)
         }
@@ -250,7 +253,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((gov_state, gov_router)) => {
             tracing::info!(
                 kill_switch_engaged = gov_state.is_kill_switch_engaged().unwrap_or(true),
-                "Mounted /v1/governed/* single-node SQLite gateway"
+                "Mounted /v1/governed/* single-node SQLite gateway (OS process isolation remains a deployment obligation)"
             );
             let _mirror_worker =
                 arkhe_runtime::governed_gateway::spawn_mirror_replay_worker(Arc::clone(&gov_state));
@@ -263,7 +266,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
-    let app = arkhe_runtime::telemetry::instrument_http(app);
+    let app = arkhe_telemetry::http::instrument(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
@@ -273,9 +276,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         service = "arkhe-runtime",
         "Arkhe runtime listening"
     );
-    axum::serve(listener, app).await?;
-    if let Some(guard) = telemetry {
-        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
-    }
+    axum::serve(listener, app)
+        .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
+        .await?;
+    arkhe_telemetry::shutdown(telemetry).await;
     Ok(())
 }

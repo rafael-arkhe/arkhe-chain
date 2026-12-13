@@ -34,6 +34,7 @@ jobs:
       - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
+      - run: python scripts/record_gate.py telemetry-deps -- python scripts/check_telemetry_deps.py
       - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
       - run: python scripts/record_gate.py pt-br-locale -- python scripts/check_pt_br_locale.py
@@ -482,16 +483,6 @@ jobs:
       - name: Run chladni-dashboard unit tests
         working-directory: apps/chladni-dashboard
         run: node --test tests/http.test.mjs tests/protocol.test.mjs
-
-  ptbr-hygiene:
-    name: pt-BR Hygiene Baseline Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with: {persist-credentials: false}
-      - name: Run pt-BR hygiene checker
-        run: python3 tools/scripts/check_ptbr_hygiene.py
 
   repo-hygiene:
     name: Repository Hygiene Guard
