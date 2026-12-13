@@ -210,7 +210,7 @@ jobs:
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: "v2.4.1"
-      - name: Sign evidence/validation.json via keyless Cosign OIDC
+      - name: Sign evidence/validation.json and emit verified Salesforce ledger bundle via keyless Cosign OIDC
         if: steps.creds.outputs.configured == 'true'
         working-directory: integration/arkhe-crm-bridge/salesforce
         run: |
@@ -220,25 +220,20 @@ jobs:
           cosign sign-blob --yes --new-bundle-format \
             --bundle evidence/validation.json.sigstore.json \
             evidence/validation.json
-      - name: Export and sign release-ledger bundle (arkhe-evidence-salesforce-sandbox/v1)
-        if: steps.creds.outputs.configured == 'true'
-        env:
-          COMMIT_SHA: ${{ github.sha }}
-          CI_RUN_ID: ${{ github.run_id }}
-          CERT_IDENTITY: ${{ format('https://github.com/{0}/.github/workflows/salesforce-crm-bridge.yml@{1}', github.repository, github.ref) }}
-        run: |
-          set -euo pipefail
-          python scripts/export_ledger_bundle.py salesforce \
-            --validation-json integration/arkhe-crm-bridge/salesforce/evidence/validation.json \
-            --commit-sha "$COMMIT_SHA" \
-            --ci-run-id "$CI_RUN_ID" \
-            --signer-identity "github-actions@arkhe-chain" \
-            --certificate-identity "$CERT_IDENTITY" \
-            --cosign-bundle-path "ledger-salesforce-sandbox.json.sigstore.json" \
-            --out integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json
+          CERT_ID="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/salesforce-crm-bridge.yml@${GITHUB_REF}"
+          python "$GITHUB_WORKSPACE/scripts/intake_release_evidence.py" build-salesforce \
+            --validation-json evidence/validation.json \
+            --commit-sha "$GITHUB_SHA" \
+            --ci-run-id "$GITHUB_RUN_ID" \
+            --signer-identity "github-actions[bot]@users.noreply.github.com" \
+            --certificate-identity "$CERT_ID" \
+            --out evidence/salesforce-ledger-bundle.json
           cosign sign-blob --yes --new-bundle-format \
-            --bundle integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json.sigstore.json \
-            integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json
+            --bundle evidence/salesforce-ledger-bundle.json.sigstore.json \
+            evidence/salesforce-ledger-bundle.json
+          python "$GITHUB_WORKSPACE/scripts/verify_release_evidence.py" \
+            --bundle evidence/salesforce-ledger-bundle.json \
+            --json
       - name: Attest Salesforce sandbox validation evidence via Sigstore OIDC
         if: steps.creds.outputs.configured == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4

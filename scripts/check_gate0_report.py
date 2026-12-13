@@ -18,8 +18,18 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-CANONICAL_VERIFIER_PATH = ROOT / "packaging" / "core" / "scripts" / "verify_gate0_report.py"
-DEFAULT_RESULTS_MD = ROOT / "docs/evidence/2026-11-25-phase-b-alpha-release/RESULTS.md"
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from release_governance_contract import (  # noqa: E402
+    CANONICAL_GATE0_VERIFIER_REL,
+    PHASE_B_RESULTS_REL,
+    validate_gate0_payload_v2,
+)
+
+CANONICAL_VERIFIER_PATH = ROOT / CANONICAL_GATE0_VERIFIER_REL
+DEFAULT_RESULTS_MD = ROOT / PHASE_B_RESULTS_REL
 
 
 def _load_canonical_verifier() -> Any:
@@ -100,6 +110,9 @@ def check_gate0_report(
         results_md_path=results_md,
         require_sigstore=require_sigstore,
     )
+    schema_errors = validate_gate0_payload_v2(payload, root=ROOT)
+    if schema_errors:
+        raise ValueError(f"Canonical Gate 0 verifier emitted invalid v2 payload: {schema_errors}")
     return CheckResult(
         schema=str(payload["schema"]),
         ok=bool(payload["eligible_to_close_m1"]),
@@ -114,7 +127,7 @@ def check_gate0_report(
         commands_verified=int(payload["verdicts_passed"]),
         error_codes=list(payload.get("error_codes", [])),
         error_details=list(payload.get("error_details", [])),
-        errors=[_format_legacy_error(err) for err in payload.get("errors", [])],
+        errors=[_format_legacy_error(str(e)) for e in payload.get("errors", [])],
         warnings=list(payload.get("warnings", [])),
     )
 

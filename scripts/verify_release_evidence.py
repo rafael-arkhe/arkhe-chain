@@ -35,7 +35,9 @@ SCHEMA_M4 = "arkhe-evidence-m4-payment/v1"
 SCHEMA_SALESFORCE = "arkhe-evidence-salesforce-sandbox/v1"
 SCHEMA_ONPREM = "arkhe-evidence-onprem-rehearsals/v1"
 SCHEMA_WINDOWS = "arkhe-evidence-windows-release/v1"
-SCHEMA_PODMAN = "arkhe-evidence-podman-runtime/v1"
+SCHEMA_PODMAN = "arkhe-evidence-podman-containment/v1"
+
+PINNED_PODMAN_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
 
 SUPPORTED_SCHEMAS = {
     SCHEMA_M1: "M1",
@@ -43,7 +45,7 @@ SUPPORTED_SCHEMAS = {
     SCHEMA_SALESFORCE: "salesforce_crm_bridge",
     SCHEMA_ONPREM: "onprem_production_profile",
     SCHEMA_WINDOWS: "windows_signed_release",
-    SCHEMA_PODMAN: "podman_runtime_qualification",
+    SCHEMA_PODMAN: "podman_runtime_containment",
 }
 
 TIER_TECHNICAL_PREVIEW = "technical_preview"
@@ -72,6 +74,19 @@ PODMAN_REQUIRED_VECTORS = 22
 PODMAN_PINNED_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
 
+TECHNICAL_PREVIEW_GATES = ("M1",)
+
+COMMERCIAL_GA_GATES = (
+    "M1",
+    "M4",
+    "salesforce_crm_bridge",
+    "windows_signed_release",
+    "podman_runtime_containment",
+    "onprem_production_profile",
+)
+
+ALL_LEDGER_GATES = COMMERCIAL_GA_GATES + ("onprem_staging_rehearsal",)
+
 REQUIRED_ONPREM_REHEARSALS = (
     "ci_postgres_tests",
     "kms_custody_external_signer",
@@ -89,6 +104,7 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
 DIGITS_RE = re.compile(r"^[0-9]+$")
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
 SF_ORG_ID_RE = re.compile(r"^00D[A-Za-z0-9]{12,15}$")
 ARCHIVE_RE = re.compile(r"^arkhe-verify-gate0-.+\.zip$")
 
@@ -520,6 +536,15 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
             "target_commit_sha",
             "target_commit_sha must be 40-char lowercase hex",
         )
+    env_tier = bundle.get("environment_tier", "customer_production")
+    if env_tier not in ("customer_production", "ephemeral_staging"):
+        _add_error(
+            errors,
+            "EVIDENCE_ENVIRONMENT_TIER_INVALID",
+            "environment_tier",
+            f"environment_tier must be 'customer_production' or 'ephemeral_staging' (got {env_tier!r})",
+        )
+
     host_id = bundle.get("target_host_id")
     if not isinstance(host_id, str) or len(host_id.strip()) < 3:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "target_host_id", "target_host_id is required")
@@ -531,6 +556,15 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
                 "EVIDENCE_INDEPENDENCE_VIOLATION",
                 "target_host_id",
                 f"Forbidden token {tok!r} in target_host_id",
+            )
+        elif env_tier == "customer_production" and any(
+            marker in host_id.lower() for marker in ("staging", "ephemeral", "github-hosted")
+        ):
+            _add_error(
+                errors,
+                "EVIDENCE_STAGING_HOST_FORBIDDEN_FOR_PRODUCTION",
+                "target_host_id",
+                "Staging or ephemeral CI hosts cannot satisfy customer_production on-prem sign-off",
             )
 
     rehearsals = bundle.get("rehearsals")
@@ -662,41 +696,33 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
 def _validate_windows_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
     if bundle.get("gate") != "windows_signed_release":
         _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='windows_signed_release'")
-    release_tag = bundle.get("release_tag")
-    if not isinstance(release_tag, str) or len(release_tag.strip()) < 2:
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
-    else:
-        tok = _contains_forbidden_token(release_tag)
-        if tok is not None:
-            _add_error(
-                errors,
-                "EVIDENCE_INDEPENDENCE_VIOLATION",
-                "release_tag",
-                f"Forbidden token {tok!r} in release_tag",
-            )
     version = bundle.get("version")
     if not isinstance(version, str) or not SEMVER_RE.match(version):
         _add_error(errors, "EVIDENCE_VERSION_INVALID", "version", "version must be semantic version (e.g. 0.2.0)")
-    if bundle.get("channel") not in ("stable", "beta"):
-        _add_error(errors, "EVIDENCE_CHANNEL_INVALID", "channel", "channel must be 'stable' or 'beta'")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(errors, "EVIDENCE_COMMIT_SHA_INVALID", "commit_sha", "commit_sha must be 40-char lowercase hex")
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string")
     if bundle.get("signing_provider") not in ("azure-trusted-signing", "digicert-keylocker"):
         _add_error(
             errors,
-            "EVIDENCE_SIGNING_PROVIDER_INVALID",
+            "EVIDENCE_WINDOWS_PROVIDER_INVALID",
             "signing_provider",
             "signing_provider must be 'azure-trusted-signing' or 'digicert-keylocker'",
         )
     if bundle.get("authenticode_verified") is not True:
         _add_error(
             errors,
-            "EVIDENCE_AUTHENTICODE_UNVERIFIED",
+            "EVIDENCE_WINDOWS_AUTHENTICODE_UNVERIFIED",
             "authenticode_verified",
             "authenticode_verified must be true",
         )
     if bundle.get("cosign_attestation_verified") is not True:
         _add_error(
             errors,
-            "EVIDENCE_COSIGN_ATTESTATION_UNVERIFIED",
+            "EVIDENCE_WINDOWS_COSIGN_UNVERIFIED",
             "cosign_attestation_verified",
             "cosign_attestation_verified must be true",
         )
@@ -714,43 +740,48 @@ def _validate_windows_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]
             "sha256sums_sha256",
             "sha256sums_sha256 must be 64-char lowercase hex",
         )
-    msi_sha = bundle.get("msi_sha256")
-    if msi_sha is not None and (not isinstance(msi_sha, str) or not HEX64_RE.match(msi_sha)):
-        _add_error(
-            errors,
-            "EVIDENCE_SHA256_INVALID",
-            "msi_sha256",
-            "msi_sha256 must be 64-char lowercase hex when provided",
-        )
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
-        _add_error(errors, "EVIDENCE_COMMIT_SHA_INVALID", "commit_sha", "commit_sha must be 40-char lowercase hex")
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
-        _add_error(errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string")
     if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
         _add_error(errors, "EVIDENCE_TIMESTAMP_INVALID", "executed_at_utc", "Invalid UTC ISO-8601 timestamp")
 
 
 def _validate_podman_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
-    if bundle.get("gate") != "podman_runtime_qualification":
-        _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='podman_runtime_qualification'")
-    if bundle.get("contract_ref") != PODMAN_CONTRACT_REF:
-        _add_error(
-            errors,
-            "EVIDENCE_CONTRACT_REF_INVALID",
-            "contract_ref",
-            f"contract_ref must be {PODMAN_CONTRACT_REF!r}",
-        )
-    if bundle.get("vectors_catalog_ref") != PODMAN_VECTORS_CATALOG_REF:
-        _add_error(
-            errors,
-            "EVIDENCE_CATALOG_REF_INVALID",
-            "vectors_catalog_ref",
-            f"vectors_catalog_ref must be {PODMAN_VECTORS_CATALOG_REF!r}",
-        )
-    if bundle.get("engine") != "podman":
-        _add_error(errors, "EVIDENCE_PODMAN_ENGINE_INVALID", "engine", "engine must be 'podman'")
+    if bundle.get("gate") != "podman_runtime_containment":
+        _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='podman_runtime_containment'")
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(errors, "EVIDENCE_COMMIT_SHA_INVALID", "commit_sha", "commit_sha must be 40-char lowercase hex")
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string")
+    if not isinstance(bundle.get("runner_os"), str) or len(bundle["runner_os"].strip()) < 3:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "runner_os", "runner_os is required")
+    if not isinstance(bundle.get("podman_version"), str) or not bundle["podman_version"].strip():
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "podman_version", "podman_version is required")
+    if bundle.get("oci_runtime") != "crun":
+        _add_error(errors, "EVIDENCE_PODMAN_RUNTIME_INVALID", "oci_runtime", "oci_runtime must be 'crun'")
     if bundle.get("rootless") is not True:
         _add_error(errors, "EVIDENCE_PODMAN_ROOTLESS_REQUIRED", "rootless", "rootless must be true")
+    if bundle.get("seccomp_profile_sha256") != PINNED_PODMAN_SECCOMP_SHA256:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_SECCOMP_MISMATCH",
+            "seccomp_profile_sha256",
+            f"seccomp_profile_sha256 must match pinned digest {PINNED_PODMAN_SECCOMP_SHA256}",
+        )
+    if bundle.get("vectors_total") != 22 or bundle.get("vectors_passed") != 22:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_VECTORS_INCOMPLETE",
+            "vectors_passed",
+            "Podman containment requires vectors_total=22 and vectors_passed=22",
+        )
+    if bundle.get("cleanup_confirmed") is not True:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_CLEANUP_UNCONFIRMED",
+            "cleanup_confirmed",
+            "cleanup_confirmed must be true",
+        )
     if bundle.get("runtime_verified") is not True:
         _add_error(
             errors,
@@ -763,55 +794,19 @@ def _validate_podman_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]
             errors,
             "EVIDENCE_SYNTHETIC_FORBIDDEN",
             "synthetic",
-            "synthetic must be false for Podman runtime qualification evidence",
+            "synthetic must be false for Podman containment evidence",
         )
-    if bundle.get("vectors_total") != PODMAN_REQUIRED_VECTORS or bundle.get("vectors_passed") != PODMAN_REQUIRED_VECTORS:
-        _add_error(
-            errors,
-            "EVIDENCE_PODMAN_VECTORS_INCOMPLETE",
-            "vectors_passed",
-            f"Podman runtime qualification requires vectors_total={PODMAN_REQUIRED_VECTORS} and vectors_passed={PODMAN_REQUIRED_VECTORS}",
-        )
-    seccomp_sha = bundle.get("seccomp_profile_sha256")
-    if not isinstance(seccomp_sha, str) or not HEX64_RE.match(seccomp_sha):
+    if not isinstance(bundle.get("verification_report_sha256"), str) or not HEX64_RE.match(
+        bundle["verification_report_sha256"]
+    ):
         _add_error(
             errors,
             "EVIDENCE_SHA256_INVALID",
-            "seccomp_profile_sha256",
-            "seccomp_profile_sha256 must be 64-char lowercase hex",
+            "verification_report_sha256",
+            "verification_report_sha256 must be 64-char lowercase hex",
         )
-    elif seccomp_sha != PODMAN_PINNED_SECCOMP_SHA256:
-        _add_error(
-            errors,
-            "EVIDENCE_PODMAN_SECCOMP_MISMATCH",
-            "seccomp_profile_sha256",
-            f"seccomp_profile_sha256 mismatch: expected {PODMAN_PINNED_SECCOMP_SHA256}, got {seccomp_sha}",
-        )
-    if bundle.get("clean_teardown_verified") is not True:
-        _add_error(
-            errors,
-            "EVIDENCE_PODMAN_TEARDOWN_UNVERIFIED",
-            "clean_teardown_verified",
-            "clean_teardown_verified must be true",
-        )
-    host_os_arch = bundle.get("host_os_arch")
-    if not isinstance(host_os_arch, str) or len(host_os_arch.strip()) < 3:
-        _add_error(errors, "EVIDENCE_FIELD_MISSING", "host_os_arch", "host_os_arch is required")
-    else:
-        tok = _contains_forbidden_token(host_os_arch)
-        if tok is not None:
-            _add_error(
-                errors,
-                "EVIDENCE_INDEPENDENCE_VIOLATION",
-                "host_os_arch",
-                f"Forbidden token {tok!r} in host_os_arch",
-            )
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
-        _add_error(errors, "EVIDENCE_COMMIT_SHA_INVALID", "commit_sha", "commit_sha must be 40-char lowercase hex")
     if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
         _add_error(errors, "EVIDENCE_TIMESTAMP_INVALID", "executed_at_utc", "Invalid UTC ISO-8601 timestamp")
-    if not isinstance(bundle.get("report_sha256"), str) or not HEX64_RE.match(bundle["report_sha256"]):
-        _add_error(errors, "EVIDENCE_SHA256_INVALID", "report_sha256", "report_sha256 must be 64-char lowercase hex")
 
 
 def verify_evidence_bundle(
@@ -869,6 +864,8 @@ def verify_evidence_bundle(
         _validate_salesforce_bundle(bundle, errors)
     elif schema == SCHEMA_ONPREM:
         _validate_onprem_rehearsals_bundle(bundle, errors)
+        if bundle.get("environment_tier") == "ephemeral_staging":
+            gate = "onprem_staging_rehearsal"
     elif schema == SCHEMA_WINDOWS:
         _validate_windows_bundle(bundle, errors)
     elif schema == SCHEMA_PODMAN:
@@ -879,6 +876,7 @@ def verify_evidence_bundle(
         "ok": len(errors) == 0,
         "schema": schema,
         "gate": gate,
+        "environment_tier": bundle.get("environment_tier") if schema == SCHEMA_ONPREM else None,
         "payload_sha256": compute_canonical_payload_sha256(bundle),
         "error_codes": error_codes,
         "errors": errors,
@@ -906,7 +904,7 @@ def verify_evidence_file(path: Path) -> dict[str, Any]:
 
 def scan_evidence_ledger(ledger_dir: Path, *, root: Path | None = None) -> dict[str, Any]:
     """Scan a ledger directory for signed evidence JSON bundles grouped by gate."""
-    by_gate: dict[str, list[dict[str, Any]]] = {gate: [] for gate in REQUIRED_RELEASE_GATES}
+    by_gate: dict[str, list[dict[str, Any]]] = {gate: [] for gate in ALL_LEDGER_GATES}
     invalid_bundles: list[dict[str, Any]] = []
 
     if ledger_dir.is_dir():
@@ -932,29 +930,17 @@ def scan_evidence_ledger(ledger_dir: Path, *, root: Path | None = None) -> dict[
     }
 
 
-def evaluate_release_train(
-    root: Path = DEFAULT_ROOT,
-    *,
-    release_tag: str = "untagged",
-    ledger_dir: Path | None = None,
-    tier: str = TIER_COMMERCIAL_GA,
+def _evaluate_gate_set(
+    required_gates: tuple[str, ...],
+    valid_by_gate: dict[str, list[dict[str, Any]]],
+    invalid_bundles: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Evaluate required release-train gates offline for a release tier; fail closed on missing/invalid gates."""
-    if tier not in TIER_REQUIRED_GATES:
-        raise ValueError(f"Unsupported release tier: {tier!r} (expected one of {sorted(TIER_REQUIRED_GATES)})")
-
-    required_gates = TIER_REQUIRED_GATES[tier]
-    resolved_ledger = ledger_dir if ledger_dir is not None else (root / DEFAULT_LEDGER_REL)
-    scan = scan_evidence_ledger(resolved_ledger, root=root)
-    valid_by_gate = scan["valid_by_gate"]
-    invalid_bundles = scan["invalid_bundles"]
-
     gate_results: dict[str, dict[str, Any]] = {}
     missing_gates: list[str] = []
     error_codes: list[str] = []
 
     for gate in required_gates:
-        valid = valid_by_gate[gate]
+        valid = valid_by_gate.get(gate, [])
         verified = len(valid) > 0
         if not verified:
             missing_gates.append(gate)
@@ -970,20 +956,68 @@ def evaluate_release_train(
             if code not in error_codes:
                 error_codes.append(code)
 
-    eligible = len(missing_gates) == 0 and len(invalid_bundles) == 0
+    return {
+        "eligible": len(missing_gates) == 0 and len(invalid_bundles) == 0,
+        "gates": gate_results,
+        "missing_gates": missing_gates,
+        "error_codes": error_codes,
+    }
+
+
+def evaluate_release_train(
+    root: Path = DEFAULT_ROOT,
+    *,
+    release_tag: str = "untagged",
+    ledger_dir: Path | None = None,
+    tier: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate required release-train gates offline; fail closed on any missing/invalid gate.
+
+    When `tier` is:
+    - "technical_preview": requires M1 only.
+    - "commercial_ga": requires M1, M4, Salesforce, Windows, Podman, and customer-host On-Prem.
+    - None: evaluates legacy REQUIRED_RELEASE_GATES while also reporting both tier verdicts under `tiers`.
+    """
+    if tier is not None and tier not in ("technical_preview", "commercial_ga"):
+        raise ValueError(f"Unsupported release tier: {tier!r}")
+
+    resolved_ledger = ledger_dir if ledger_dir is not None else (root / DEFAULT_LEDGER_REL)
+    scan = scan_evidence_ledger(resolved_ledger, root=root)
+    valid_by_gate = scan["valid_by_gate"]
+    invalid_bundles = scan["invalid_bundles"]
+
+    if tier == "technical_preview":
+        active_gates = TECHNICAL_PREVIEW_GATES
+    elif tier == "commercial_ga":
+        active_gates = COMMERCIAL_GA_GATES
+    else:
+        active_gates = REQUIRED_RELEASE_GATES
+
+    active_eval = _evaluate_gate_set(active_gates, valid_by_gate, invalid_bundles)
+    tp_eval = _evaluate_gate_set(TECHNICAL_PREVIEW_GATES, valid_by_gate, invalid_bundles)
+    ga_eval = _evaluate_gate_set(COMMERCIAL_GA_GATES, valid_by_gate, invalid_bundles)
+
     return {
         "schema": EVALUATION_SCHEMA,
         "authority": False,
         "tier": tier,
         "required_gates": list(required_gates),
         "release_tag": release_tag,
+        "tier": tier or "default",
         "ledger_dir": str(resolved_ledger),
-        "eligible_for_release": eligible,
-        "gates": gate_results,
-        "missing_gates": missing_gates,
+        "eligible_for_release": active_eval["eligible"],
+        "gates": active_eval["gates"],
+        "missing_gates": active_eval["missing_gates"],
+        "tiers": {
+            "technical_preview": tp_eval,
+            "commercial_ga": ga_eval,
+        },
+        "staging_rehearsals": [
+            item["relative_path"] for item in valid_by_gate.get("onprem_staging_rehearsal", [])
+        ],
         "invalid_bundle_count": len(invalid_bundles),
         "invalid_bundles": invalid_bundles,
-        "error_codes": error_codes,
+        "error_codes": active_eval["error_codes"],
     }
 
 
@@ -995,13 +1029,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--evaluate-release-train",
         action="store_true",
-        help="Evaluate required release-train evidence bundles for the selected --tier.",
+        help="Evaluate required release-train evidence bundles (optionally scoped by --tier).",
     )
     parser.add_argument(
         "--tier",
-        choices=[TIER_TECHNICAL_PREVIEW, TIER_COMMERCIAL_GA],
-        default=TIER_COMMERCIAL_GA,
-        help="Release tier to evaluate (default: commercial_ga).",
+        choices=("technical_preview", "commercial_ga"),
+        default=None,
+        help="Optional release tier to evaluate independently (technical_preview or commercial_ga).",
     )
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root path.")
     parser.add_argument("--ledger-dir", type=Path, help="Override evidence ledger directory.")

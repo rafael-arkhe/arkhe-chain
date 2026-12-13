@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://arkhe.dev/schemas/release-evidence/windows-signed-release.v1.schema.json",
-  "title": "Arkhe Windows Signed Release Evidence Bundle (v1)",
+  "title": "Arkhe Windows Signed Release Authenticode & Cosign OIDC Evidence Bundle (v1)",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -10,14 +10,13 @@
     "gate",
     "release_tag",
     "version",
-    "channel",
+    "commit_sha",
+    "ci_run_id",
     "signing_provider",
     "authenticode_verified",
     "cosign_attestation_verified",
     "synthetic",
     "sha256sums_sha256",
-    "commit_sha",
-    "ci_run_id",
     "executed_at_utc",
     "signature"
   ],
@@ -39,9 +38,13 @@
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"
     },
-    "channel": {
+    "commit_sha": {
       "type": "string",
-      "enum": ["stable", "beta"]
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "ci_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
     },
     "signing_provider": {
       "type": "string",
@@ -59,18 +62,6 @@
     "sha256sums_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
-    },
-    "msi_sha256": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
-    },
-    "commit_sha": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
-    },
-    "ci_run_id": {
-      "type": "string",
-      "pattern": "^[0-9]+$"
     },
     "executed_at_utc": {
       "type": "string",
