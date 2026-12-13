@@ -231,8 +231,8 @@ contract ModelRegistryStylusGateTest {
         assert(ok2);
         assert(status2 == 0);
         assert(registry.activeModelId() == MODEL_ID_V2);
-        (, address activeModelV2) = registry.resolveActive();
-        assert(activeModelV2 == address(modelV2));
+        (, address activeV2) = registry.resolveActive();
+        assert(activeV2 == address(modelV2));
         assert(registry.modelCount() == 2);
 
         // Transição v2 -> v3 via Stylus gate.
@@ -249,8 +249,8 @@ contract ModelRegistryStylusGateTest {
         assert(ok3);
         assert(status3 == 0);
         assert(registry.activeModelId() == MODEL_ID_V3);
-        (, address activeModelV3) = registry.resolveActive();
-        assert(activeModelV3 == address(modelV3));
+        (, address activeV3) = registry.resolveActive();
+        assert(activeV3 == address(modelV3));
         assert(registry.modelCount() == 3);
         assert(registry.modelIdAt(0) == MODEL_ID_V1);
         assert(registry.modelIdAt(1) == MODEL_ID_V2);
