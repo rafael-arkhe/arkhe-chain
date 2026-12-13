@@ -517,8 +517,9 @@
 }
 
 .billing-pct-input-wrap:focus-within {
-  outline: 3px solid var(--arkhe-focus-ring, #7c3aed);
+  outline: 3px solid var(--arkhe-focus-ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
 }
 
 .billing-pct-input-wrap input.billing-pct-input {
@@ -586,8 +587,9 @@
 }
 
 .billing-toggle input:focus-visible {
-  outline: 3px solid var(--arkhe-focus-ring, #7c3aed);
+  outline: 3px solid var(--arkhe-focus-ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
 }
 
 .billing-alert-field {

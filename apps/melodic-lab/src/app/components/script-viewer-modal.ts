@@ -10,6 +10,7 @@ import {
 } from '@angular/core';
 import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
+import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { PipelineService } from '../services/pipeline.service';
 
 export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
@@ -22,7 +23,7 @@ interface KeyFunctionChip {
 @Component({
   selector: 'app-script-viewer-modal',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, ArkheScrollRegionDirective],
   template: `
     <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden mx-auto">
       <!-- Header -->
@@ -69,17 +70,23 @@ interface KeyFunctionChip {
       <!-- Function Jump Navigator -->
       <div class="shrink-0 px-4 py-2 border-b border-slate-800/80 bg-slate-950/40 flex items-center gap-2 overflow-x-auto text-[11px] font-mono text-slate-400">
         <span class="text-[color:var(--arkhe-dark-text-muted)] shrink-0">ALGORITMOS-CHAVE:</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">extract_skyline()</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">intervals_from_pitches()</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">smith_waterman()</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-purple-300 shrink-0">calibrate_threshold()</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-emerald-300 shrink-0">fingerprint_acoustid()</span>
-        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-sky-300 shrink-0">clap_embed()</span>
+        @for (fn of keyFunctions; track fn.name) {
+          <button
+            type="button"
+            [disabled]="!scriptLoaded()"
+            [attr.aria-pressed]="activeFunction() === fn.name ? 'true' : 'false'"
+            [attr.aria-label]="'Ir para a função ' + fn.name + ' no script'"
+            (click)="jumpToFunction(fn.name)"
+            class="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700/80 shrink-0 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            [class]="fn.colorClass + (activeFunction() === fn.name ? ' ring-1 ring-amber-400/70 bg-slate-800' : '')"
+          >{{ fn.name }}()</button>
+        }
       </div>
 
       <!-- Code Block -->
       <div
         #codeContainer
+        arkheScrollRegion="Código-fonte Python do pipeline melódico Arkhe"
         class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed"
       >
         @for (line of codeLines(); track $index) {

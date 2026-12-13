@@ -50,7 +50,7 @@ describe('AccessibleFileUploadComponent', () => {
     expect(emittedEvent).toBe(changeEvent);
   });
 
-  it('renders dropzone variant with multiple and accept attributes, drag states, and keyboard activation', () => {
+  it('renders dropzone variant with default Portuguese aria-label, high-contrast resting border, and drag states', () => {
     const fixture = TestBed.createComponent(AccessibleFileUploadComponent);
     fixture.componentRef.setInput('variant', 'dropzone');
     fixture.componentRef.setInput('multiple', true);
@@ -58,34 +58,29 @@ describe('AccessibleFileUploadComponent', () => {
     fixture.detectChanges();
 
     const root = fixture.nativeElement as HTMLElement;
-    const dropzone = root.querySelector('[data-testid="landing-dropzone"]') as HTMLElement;
+    const dropzone = root.querySelector('[data-testid="landing-intake-dropzone"]') as HTMLElement;
     const input = root.querySelector('input[type="file"]') as HTMLInputElement;
 
     expect(dropzone).toBeTruthy();
-    expect(dropzone.getAttribute('role')).toBe('button');
-    expect(dropzone.getAttribute('tabindex')).toBe('0');
+    expect(dropzone.tagName).toBe('SECTION');
+    expect(dropzone.getAttribute('aria-label')).toBe(
+      'Área de importação rápida de arquivos de áudio e Ledger JSON'
+    );
+    expect(dropzone.classList.contains('border-cyan-500')).toBe(true);
+    expect(dropzone.classList.contains('border-cyan-500/50')).toBe(false);
     expect(input.getAttribute('accept')).toBe('audio/*,.json,application/json');
     expect(input.hasAttribute('multiple')).toBe(true);
-
-    // Keyboard activation (Enter & Space) triggers file dialog click
-    let clickCount = 0;
-    input.click = () => {
-      clickCount += 1;
-    };
-    dropzone.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', cancelable: true}));
-    dropzone.dispatchEvent(new KeyboardEvent('keydown', {key: ' ', cancelable: true}));
-    expect(clickCount).toBe(2);
 
     // Dragover activates visual drag state, dragleave clears it, drop emits filesSelected
     const dragOverEvent = new Event('dragover', {cancelable: true}) as DragEvent;
     dropzone.dispatchEvent(dragOverEvent);
     fixture.detectChanges();
-    expect(fixture.componentInstance.isDragOver()).toBe(true);
+    expect(fixture.componentInstance.isDragging()).toBe(true);
 
     const dragLeaveEvent = new Event('dragleave', {cancelable: true}) as DragEvent;
     dropzone.dispatchEvent(dragLeaveEvent);
     fixture.detectChanges();
-    expect(fixture.componentInstance.isDragOver()).toBe(false);
+    expect(fixture.componentInstance.isDragging()).toBe(false);
 
     let droppedFiles: File[] = [];
     fixture.componentInstance.filesSelected.subscribe(files => {

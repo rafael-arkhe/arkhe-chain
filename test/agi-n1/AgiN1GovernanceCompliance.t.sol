@@ -6,7 +6,7 @@ import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
-import {AgiN1ActionGate} from "@agi-n1/ActionGate.sol";
+import {AgiN1ActionGate} from "@agi-n1/AgiN1ActionGate.sol";
 import {
     AgiN1ReasonCodes,
     ComplianceContext,
@@ -18,7 +18,7 @@ import {
     Proposal
 } from "@agi-n1/AgiN1Types.sol";
 import {ModelVersionRegistry} from "@agi-n1/ModelVersionRegistry.sol";
-import {AgiN1SafetyPlane} from "@agi-n1/SafetyPlane.sol";
+import {AgiN1SafetyPlane} from "@agi-n1/AgiN1SafetyPlane.sol";
 import {WormGraphN1Anchor} from "@agi-n1/WormGraphN1Anchor.sol";
 
 /// @title AgiN1GovernanceComplianceTest

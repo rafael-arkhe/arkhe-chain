@@ -1,10 +1,15 @@
+#[cfg(feature = "http")]
+use arkhe_telemetry::DURATION_HISTOGRAM_BUCKETS;
 use arkhe_telemetry::{
     build_meter_provider, capture_context, record_rpc_duration, restore_parent, rpc_status,
-    JsonLogLayer, DURATION_HISTOGRAM_BUCKETS,
+    JsonLogLayer,
 };
 use opentelemetry::{global, trace::TracerProvider};
+#[cfg(feature = "http")]
+use opentelemetry_sdk::metrics::{
+    Aggregation, InMemoryMetricExporter, Instrument, SdkMeterProvider, Stream,
+};
 use opentelemetry_sdk::{
-    metrics::{Aggregation, InMemoryMetricExporter, Instrument, SdkMeterProvider, Stream},
     propagation::TraceContextPropagator,
     trace::{InMemorySpanExporter, SdkTracerProvider},
 };
@@ -211,7 +216,7 @@ async fn otlp_http_exporter_delivers_spans_and_metrics_to_in_memory_collector() 
     );
 }
 
-#[cfg(feature = "axum")]
+#[cfg(feature = "http")]
 #[tokio::test]
 async fn axum_instrument_records_otlp_histograms_propagates_traceparent_and_preserves_privacy() {
     use axum::{

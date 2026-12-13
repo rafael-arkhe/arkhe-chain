@@ -13,11 +13,11 @@ Esta subárvore reutiliza integralmente os contratos canônicos da AGIEVM (`@agi
   - Adaptador de versionamento exato (`model_name` + `model_version`) que compõe o `ModelRegistry` canônico da AGIEVM como `gateAdapter`.
   - Expõe ciclo completo `registerModel(modelName, modelVersion, modelAddress)`, `pin(modelName, modelVersion)`, `unpin(modelName)`, `promote(modelName, modelVersion)`, `resolve(modelName, modelVersion)` e `resolveGovernance(modelName, modelVersion)`.
   - Rejeita strings vazias, aliases mutáveis (`latest`, `current`, `stable`, `prod`, `production`, `default`, `canary`, `staging`, `head`, `main`) e drift para versões divergentes quando há `pin` ativo.
-- **`SafetyPlane.sol` (`AgiN1SafetyPlane`)**:
+- **`AgiN1SafetyPlane.sol` (`AgiN1SafetyPlane`)**:
   - Contrato independente (portão **G2**) que expõe `evaluate(Proposal)` e `evaluateCompliance(Proposal, ComplianceContext)`.
   - Emite veto assinado não sobrescrevível (`SAFETY_VETO` em modo *fail-closed*) para risco excedido, ação fora da lista de permissão, PII exposto sem consentimento, PII proibido ou não sanitizado, `consent_scope` revogado/expirado/não concedido e ausência de supervisão humana do Decreto 13.135/2026.
   - Suporta registro opcional de assinatura ECDSA do `safetySigner` validada via `ISignatureVerifier` (sem `ecrecover` direto).
-- **`ActionGate.sol` (`AgiN1ActionGate`)**:
+- **`AgiN1ActionGate.sol` (`AgiN1ActionGate`)**:
   - Expõe `evaluate(Proposal, bytes signature)` e `evaluateWithCompliance(Proposal, ComplianceContext, bytes signature)` impondo **G1 → G2 → G3 → G4** em ordem estrita e modo *fail-closed*.
   - Emite `ReceiptSealed` e `ReceiptComplianceSealed`, selando vínculo imutável a `consent_scope`, `pii_commitment`, `regulatory_trail_hash` e `pinned_model_id` já no Estágio 1 sem migração posterior.
 - **`WormGraphN1Anchor.sol`**:
@@ -53,13 +53,13 @@ forge test -vv
 
 ## Hashes Canônicos de ABI (`keccak256` e `SHA-256`)
 
-Calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8, `solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`):
+Calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8, `solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`). Os consumidores (incluindo o copiloto Python e o verificador independente em `rafael-arkhe/quadratic-agi`) devem referenciar os artefatos `AgiN1ActionGate.json` e `AgiN1SafetyPlane.json`, evitando qualquer ambiguidade com `ActionGate.json` de `contracts/agievm`.
 
-| Contrato | `keccak256` | `SHA-256` |
-| --- | --- | --- |
-| `AgiN1ActionGate` (`ActionGate.sol`) | `0xf95449087998275fe6daab5f2ff4126a83ca48b6bfcb180239b5487b2d838b24` | `4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a` |
-| `AgiN1SafetyPlane` (`SafetyPlane.sol`) | `0x60326ee07ebe7e61384825fe19e2e435cb73a36f52f7e889adf954837fa0edc8` | `d3d6590190f74a8eebd473bbd0d9fad3fcfe64bccfb38a18c819d2dc738e3b7e` |
-| `ModelVersionRegistry` (`ModelVersionRegistry.sol`) | `0x69e58de8eb9bbdcdf783e944c1799263e5a79b0732a431af866558785deef2a0` | `a8570b0ee94df85d7e360ce066b967639f581ec16266dc2c50122b316457b513` |
+| Contrato | Artefato ABI | `keccak256` | `SHA-256` |
+| --- | --- | --- | --- |
+| `AgiN1ActionGate` (`AgiN1ActionGate.sol`) | `out/AgiN1ActionGate.sol/AgiN1ActionGate.json` | `0xf95449087998275fe6daab5f2ff4126a83ca48b6bfcb180239b5487b2d838b24` | `4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a` |
+| `AgiN1SafetyPlane` (`AgiN1SafetyPlane.sol`) | `out/AgiN1SafetyPlane.sol/AgiN1SafetyPlane.json` | `0x60326ee07ebe7e61384825fe19e2e435cb73a36f52f7e889adf954837fa0edc8` | `d3d6590190f74a8eebd473bbd0d9fad3fcfe64bccfb38a18c819d2dc738e3b7e` |
+| `ModelVersionRegistry` (`ModelVersionRegistry.sol`) | `out/ModelVersionRegistry.sol/ModelVersionRegistry.json` | `0x69e58de8eb9bbdcdf783e944c1799263e5a79b0732a431af866558785deef2a0` | `a8570b0ee94df85d7e360ce066b967639f581ec16266dc2c50122b316457b513` |
 
 ## Fora de Escopo deste PR
 

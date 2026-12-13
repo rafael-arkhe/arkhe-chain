@@ -28,7 +28,7 @@ fn telemetry_schema_conforms_across_workspaces() {
         HTTP_SPAN_ATTRIBUTES.iter().map(|s| s.to_string()).collect();
 
     let in_repo_modules = [
-        repo_root.join("kernel/arkhe-telemetry/src/lib.rs"),
+        repo_root.join("orchestration/arkhe-telemetry/src/lib.rs"),
         repo_root.join("packaging/core/crates/arkhe-platform/src/telemetry.rs"),
     ];
     for path in &in_repo_modules {

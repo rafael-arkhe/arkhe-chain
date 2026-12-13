@@ -20,7 +20,6 @@ import {
   KeyRound,
   PanelsTopLeft,
   ReceiptText,
-  PanelsTopLeft,
   Users,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls } from '@arkhe/ui';
@@ -28,6 +27,7 @@ import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
 import { Badge, Notice } from './ui';
+import { useAnnounce } from './providers';
 
 const sections = [
   {
@@ -66,12 +66,14 @@ function initials(name: string): string {
 export function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname(),
     router = useRouter(),
-    queryClient = useQueryClient();
+    queryClient = useQueryClient(),
+    announce = useAnnounce();
   const [menuOpen, setMenuOpen] = useState(false),
     [isMobileViewport, setIsMobileViewport] = useState(false),
     [logoutError, setLogoutError] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
+  const prevStatusRef = useRef<string | null>(null);
   const search = useUi(s => s.search),
     setSearch = useUi(s => s.setSearch);
   const publicAccess =
@@ -91,6 +93,17 @@ export function Shell({ children }: { children: React.ReactNode }) {
     queryFn: () => api<Dashboard>('dashboard?mode=status'),
     enabled: Boolean(user.data) && !publicAccess,
   });
+
+  useEffect(() => {
+    if (!dashboard.data) return;
+    const summary = `Integridade da trilha local: ${
+      dashboard.data.auditIntegrity ? 'verificada' : 'falha'
+    }, ${dashboard.data.counts.events} eventos registrados.`;
+    if (prevStatusRef.current !== null && prevStatusRef.current !== summary) {
+      announce(summary);
+    }
+    prevStatusRef.current = summary;
+  }, [dashboard.data?.auditIntegrity, dashboard.data?.counts.events, announce]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -239,15 +252,23 @@ export function Shell({ children }: { children: React.ReactNode }) {
         </button>
       </header>
       <div className="status-banner">
-        <Badge
-          verdict={
-            dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
+        <LiveStatus
+          message={
+            dashboard.data
+              ? `Integridade da trilha local: ${dashboard.data.auditIntegrity ? 'PASS' : 'FAIL'} · ${dashboard.data.counts.events} eventos registrados`
+              : 'Integridade da trilha local: Consultando…'
           }
-        />{' '}
-        <span>
-          <strong>Integridade da trilha local</strong> ·{' '}
-          {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
-        </span>
+        >
+          <Badge
+            verdict={
+              dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
+            }
+          />{' '}
+          <span>
+            <strong>Integridade da trilha local</strong> ·{' '}
+            {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
+          </span>
+        </LiveStatus>
         <span className="banner-secondary">
           Rekor {dashboard.data?.rekorConfigured ? 'configurado' : 'não configurado'} · Sem
           atestação de tenant
