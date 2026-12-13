@@ -26,6 +26,14 @@ fn describe_ask_metrics() {
             "arkhe_kafka_consumer_offset_lag",
             "Kafka consumer offset lag between partition high watermark and durable cursor"
         );
+        metrics::describe_counter!(
+            "arkhe_kafka_poison_pills_total",
+            "Total Kafka poison-pill records quarantined by permanent error reason"
+        );
+        metrics::describe_gauge!(
+            "arkhe_kafka_quarantine_rows",
+            "Current number of quarantined Kafka records in ask_kafka_quarantine"
+        );
     });
 }
 
@@ -42,6 +50,7 @@ pub fn record_kafka_consumer_offset_lag(lag: u64) {
 }
 
 pub fn instrument(app: Router) -> Router {
+    let app = arkhe_telemetry::instrument(app);
     describe_ask_metrics();
     arkhe_telemetry::instrument_with_service(app, "arkhe-ask")
 }

@@ -8,6 +8,7 @@ members = [
   "kernel/arkhe-gate",
   "kernel/arkhe-kernel",
   "kernel/arkhe-p2p-guard",
+  "kernel/arkhe-telemetry",
   "kernel/arkhe-consensus-core",
   "kernel/arkhe-chain",
 

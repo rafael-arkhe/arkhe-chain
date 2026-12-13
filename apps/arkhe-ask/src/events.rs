@@ -8,10 +8,9 @@ use arkhe_core::{
 use arkhe_runtime::portable_wer::{
     HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider, TimestampProvider, WerSigner,
 };
-use arkhe_verify_core::mmr::profile::PROFILE_DIGEST_HEX;
 use arkhe_wormgraph::{
     anchor::{CheckpointTrust, SignedCheckpoint, TimestampAuthorityTrust},
-    regenerate::{rebuild, CheckpointBinding},
+    regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
     WormGraph,
 };
 use async_trait::async_trait;
@@ -31,6 +30,180 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tracing::Instrument;
+
+/// Default lease duration held by an outbox relay worker while publishing to Kafka.
+pub const DEFAULT_OUTBOX_LEASE_DURATION: Duration = Duration::from_secs(30);
+
+const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
+
+/// Configurable PostgreSQL connection pool sizing and acquire timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbPoolConfig {
+    pub max_connections: u32,
+    pub acquire_timeout: Duration,
+}
+
+impl DbPoolConfig {
+    pub fn http_default() -> Self {
+        Self {
+            max_connections: 10,
+            acquire_timeout: Duration::from_secs(2),
+        }
+    }
+
+    pub fn worker_default() -> Self {
+        Self {
+            max_connections: 4,
+            acquire_timeout: Duration::from_secs(5),
+        }
+    }
+
+    pub fn http_from_env() -> Self {
+        Self::from_env_vars(
+            "ARKHE_ASK_HTTP_DB_MAX_CONNECTIONS",
+            "ARKHE_ASK_HTTP_DB_ACQUIRE_TIMEOUT_MS",
+            Self::http_default(),
+        )
+    }
+
+    pub fn worker_from_env() -> Self {
+        Self::from_env_vars(
+            "ARKHE_ASK_WORKER_DB_MAX_CONNECTIONS",
+            "ARKHE_ASK_WORKER_DB_ACQUIRE_TIMEOUT_MS",
+            Self::worker_default(),
+        )
+    }
+
+    fn from_env_vars(max_var: &str, timeout_var: &str, default: Self) -> Self {
+        let max_connections = std::env::var(max_var)
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(default.max_connections);
+        let acquire_timeout = std::env::var(timeout_var)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or(default.acquire_timeout);
+        Self {
+            max_connections,
+            acquire_timeout,
+        }
+    }
+
+    pub fn options(self) -> sqlx::postgres::PgPoolOptions {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(self.max_connections)
+            .acquire_timeout(self.acquire_timeout)
+    }
+}
+
+/// Low-cardinality classification for permanent Kafka poison-pill records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoisonPillReason {
+    Tombstone,
+    InvalidJson,
+    KeyMismatch,
+    InvalidEvent,
+    UnadmittedEvent,
+    AnchorCollision,
+}
+
+impl PoisonPillReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tombstone => "tombstone",
+            Self::InvalidJson => "invalid_json",
+            Self::KeyMismatch => "key_mismatch",
+            Self::InvalidEvent => "invalid_event",
+            Self::UnadmittedEvent => "unadmitted_event",
+            Self::AnchorCollision => "anchor_collision",
+        }
+    }
+}
+
+/// Classification of per-record consumption failures into permanent poison pills
+/// (quarantined atomically with cursor advance) vs transient infrastructure failures
+/// (retried with backoff without advancing the cursor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsumeRecordError {
+    Permanent {
+        reason: PoisonPillReason,
+        detail: String,
+    },
+    Transient(String),
+}
+
+/// Parse and structurally validate a raw Kafka record into a [`VerifiedEvent`],
+/// classifying malformed payloads, tombstones, key mismatches, and invalid events
+/// as permanent poison-pill errors.
+pub fn parse_kafka_record(
+    record: &rskafka::record::RecordAndOffset,
+) -> Result<VerifiedEvent, ConsumeRecordError> {
+    let raw = record
+        .record
+        .value
+        .as_ref()
+        .ok_or_else(|| ConsumeRecordError::Permanent {
+            reason: PoisonPillReason::Tombstone,
+            detail: "Kafka tombstone is not a proof event".into(),
+        })?;
+    let event: VerifiedEvent =
+        serde_json::from_slice(raw).map_err(|e| ConsumeRecordError::Permanent {
+            reason: PoisonPillReason::InvalidJson,
+            detail: format!("invalid VerifiedEvent JSON: {e}"),
+        })?;
+    if record.record.key.as_deref() != Some(event.event_id.as_bytes()) {
+        return Err(ConsumeRecordError::Permanent {
+            reason: PoisonPillReason::KeyMismatch,
+            detail: "Kafka key and event id differ".into(),
+        });
+    }
+    event
+        .envelope()
+        .map_err(|e| ConsumeRecordError::Permanent {
+            reason: PoisonPillReason::InvalidEvent,
+            detail: e,
+        })?;
+    Ok(event)
+}
+
+fn serialize_kafka_headers(headers: &BTreeMap<String, Vec<u8>>) -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(headers.len());
+    for (k, v) in headers {
+        let val = match String::from_utf8(v.clone()) {
+            Ok(s) => serde_json::Value::String(s),
+            Err(_) => serde_json::Value::String(format!("hex:{}", hex::encode(v))),
+        };
+        map.insert(k.clone(), val);
+    }
+    serde_json::Value::Object(map)
+}
+
+enum PreparedAnchor {
+    AlreadyAnchored(EvidenceEnvelope),
+    NewPlain {
+        envelope: EvidenceEnvelope,
+        payload_json: serde_json::Value,
+    },
+    NewCustody {
+        envelope: EvidenceEnvelope,
+        custody_proof: Box<AskAnchorCustodyProof>,
+        payload_json: serde_json::Value,
+        expected_prior_hashes: Vec<Digest32>,
+    },
+}
+
+struct QuarantineRecord<'a> {
+    topic: &'a str,
+    partition: i32,
+    record: &'a rskafka::record::RecordAndOffset,
+    expected_cursor: i64,
+    next_cursor: i64,
+    reason: PoisonPillReason,
+    detail: &'a str,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -383,10 +556,7 @@ impl InMemoryCustodyJournal {
         }
     }
 
-    pub fn with_rekor_submitter(
-        mut self,
-        rekor: Arc<dyn arkhe_chain::RekorSubmitter>,
-    ) -> Self {
+    pub fn with_rekor_submitter(mut self, rekor: Arc<dyn arkhe_chain::RekorSubmitter>) -> Self {
         self.rekor = Some(rekor);
         self
     }
@@ -484,16 +654,24 @@ impl PgProofJournal {
         })
     }
 
-    pub fn with_rekor_submitter(
-        mut self,
-        rekor: Arc<dyn arkhe_chain::RekorSubmitter>,
-    ) -> Self {
+    pub fn with_rekor_submitter(mut self, rekor: Arc<dyn arkhe_chain::RekorSubmitter>) -> Self {
         self.rekor = Some(rekor);
         self
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Return a handle sharing this journal's in-memory graph, custody config, and
+    /// Rekor submitter while using an isolated PostgreSQL connection pool.
+    pub fn with_pool(&self, pool: PgPool) -> Self {
+        Self {
+            pool,
+            graph: Arc::clone(&self.graph),
+            custody: self.custody.clone(),
+            rekor: self.rekor.clone(),
+        }
     }
 
     /// Count unpublished rows currently pending in `ask_verified_outbox`.
@@ -512,9 +690,57 @@ impl PgProofJournal {
         Ok(count.max(0) as u64)
     }
 
+    /// Count quarantined poison-pill rows currently stored in `ask_kafka_quarantine`.
+    pub async fn quarantine_row_count(&self) -> Result<u64, String> {
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ask_kafka_quarantine")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as u64)
+    }
+
+    async fn load_prior_anchor_hashes(
+        tx: &mut Transaction<'_, Postgres>,
+        exclude_event_id: &str,
+    ) -> Result<Vec<Digest32>, String> {
+        let existing: Vec<(serde_json::Value,)> = sqlx::query_as(
+            "SELECT envelope FROM ask_proof_anchors \
+             WHERE event_id <> $1 \
+             ORDER BY anchored_at ASC, event_id ASC",
+        )
+        .bind(exclude_event_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut hashes = Vec::with_capacity(existing.len());
+        for (env_val,) in existing {
+            let env: EvidenceEnvelope =
+                serde_json::from_value(env_val).map_err(|e| e.to_string())?;
+            hashes.push(env.record_hash);
+        }
+        Ok(hashes)
+    }
+
+    async fn seal_event_off_tx(
+        cfg: &Arc<AskCustodyConfig>,
+        event: &VerifiedEvent,
+        existing_hashes: &[Digest32],
+    ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock before unix epoch".to_string())?
+            .as_secs();
+        let cfg = Arc::clone(cfg);
+        let event = event.clone();
+        let hashes = existing_hashes.to_vec();
+        tokio::task::spawn_blocking(move || cfg.seal_event(&event, &hashes, now))
+            .await
+            .map_err(|e| format!("custody sealing task failed: {e}"))?
+    }
+
     /// Persist `proof` into `ask_verified_outbox` and, when custody is configured,
     /// synchronously seal and persist the custody proof into `ask_proof_anchors`
-    /// within the same PostgreSQL transaction (independent of Kafka).
+    /// without holding any PostgreSQL transaction across KMS, TSA, or Rekor calls.
     pub async fn record_and_seal(
         &self,
         proof: &CitationProof,
@@ -528,50 +754,48 @@ impl PgProofJournal {
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
 
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        // Step 1: Short transaction to persist outbox row and snapshot prior anchor hashes.
+        let mut existing_hashes = {
+            let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+            sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+                .bind(&event.proof.tenant_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            let outbox_res = sqlx::query(
+                "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
+                VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
+                WHERE ask_verified_outbox.payload=EXCLUDED.payload
+                    AND ask_verified_outbox.tenant_id=EXCLUDED.tenant_id",
+            )
+            .bind(&event.event_id)
             .bind(&event.proof.tenant_id)
+            .bind(&payload)
+            .bind(&trace_ctx)
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
-        let outbox_res = sqlx::query(
-            "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
-            VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
-            WHERE ask_verified_outbox.payload=EXCLUDED.payload
-                AND ask_verified_outbox.tenant_id=EXCLUDED.tenant_id",
-        )
-        .bind(&event.event_id)
-        .bind(&event.proof.tenant_id)
-        .bind(&payload)
-        .bind(&trace_ctx)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        if outbox_res.rows_affected() != 1 {
-            return Err("event id bound to different payload".into());
-        }
-
-        if let Some(ref cfg) = self.custody {
-            let existing: Vec<(serde_json::Value,)> = sqlx::query_as(
-                "SELECT envelope FROM ask_proof_anchors \
-                 WHERE event_id <> $1 \
-                 ORDER BY anchored_at ASC, event_id ASC",
-            )
-            .bind(&event.event_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-            let mut existing_hashes = Vec::with_capacity(existing.len());
-            for (env_val,) in existing {
-                let env: EvidenceEnvelope =
-                    serde_json::from_value(env_val).map_err(|e| e.to_string())?;
-                existing_hashes.push(env.record_hash);
+            if outbox_res.rows_affected() != 1 {
+                return Err("event id bound to different payload".into());
             }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| "system clock before unix epoch".to_string())?
-                .as_secs();
-            let (envelope, mut custody_proof) = cfg.seal_event(&event, &existing_hashes, now)?;
+            let hashes = if self.custody.is_some() {
+                Self::load_prior_anchor_hashes(&mut tx, &event.event_id).await?
+            } else {
+                Vec::new()
+            };
+            tx.commit().await.map_err(|e| e.to_string())?;
+            hashes
+        };
+
+        let Some(ref cfg) = self.custody else {
+            return Ok(None);
+        };
+
+        // Steps 2 & 3: Seal outside any DB transaction, then optimistically validate
+        // and commit the anchor chain in a short serialized transaction.
+        for _ in 0..MAX_ANCHOR_COMMIT_RETRIES {
+            let (envelope, mut custody_proof) =
+                Self::seal_event_off_tx(cfg, &event, &existing_hashes).await?;
             if let Some(ref rekor) = self.rekor {
                 let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
                 let witness = rekor
@@ -580,9 +804,23 @@ impl PgProofJournal {
                     .map_err(|e| format!("Rekor checkpoint submission failed: {e}"))?;
                 custody_proof.rekor_witness = Some(witness);
             }
+
             let policy_hex = cfg.policy_digest.to_hex();
             let env_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
             let proof_json = serde_json::to_value(&custody_proof).map_err(|e| e.to_string())?;
+
+            let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('ask_proof_anchors_chain'))")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            let current_hashes = Self::load_prior_anchor_hashes(&mut tx, &event.event_id).await?;
+            if current_hashes != existing_hashes {
+                // Anchor chain advanced concurrently while sealing; close tx before retrying I/O.
+                drop(tx);
+                existing_hashes = current_hashes;
+                continue;
+            }
             let anchor_res = sqlx::query(
                 "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
                  VALUES($1,$2,$3,$4,$5) \
@@ -607,8 +845,7 @@ impl PgProofJournal {
             return Ok(Some(custody_proof));
         }
 
-        tx.commit().await.map_err(|e| e.to_string())?;
-        Ok(None)
+        Err("anchor chain contention exceeded optimistic retry limit".into())
     }
 
     pub async fn enqueue(&self, event: &VerifiedEvent) -> Result<(), String> {
@@ -704,151 +941,439 @@ impl PgProofJournal {
         Ok(())
     }
 
-    /// The database row stays locked until Kafka acknowledges or the bounded attempt fails.
+    /// Claim one unpublished outbox row using a bounded lease, publish to Kafka
+    /// outside any PostgreSQL transaction, and mark `published_at` in a second
+    /// short transaction that verifies `claim_token`.
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay")]
     pub async fn relay_once(&self, publisher: &dyn EventPublisher) -> Result<bool, String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-            .execute(&mut *tx)
+        self.relay_once_with_lease(publisher, DEFAULT_OUTBOX_LEASE_DURATION)
+            .await
+    }
+
+    /// Lease-based outbox relay with a caller-specified lease duration.
+    #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay")]
+    pub async fn relay_once_with_lease(
+        &self,
+        publisher: &dyn EventPublisher,
+        lease_duration: Duration,
+    ) -> Result<bool, String> {
+        let claim_token = uuid::Uuid::new_v4().to_string();
+        let lease_ms = lease_duration.as_millis().clamp(1, i64::MAX as u128) as i64;
+
+        // Step 1: Short transaction to claim a single unleased/expired row.
+        let claimed: Option<(String, serde_json::Value, serde_json::Value)> = {
+            let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+            sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            let row: Option<(String, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+                "WITH candidate AS ( \
+                     SELECT event_id \
+                     FROM ask_verified_outbox \
+                     WHERE published_at IS NULL \
+                       AND (claimed_until IS NULL OR claimed_until <= now()) \
+                     ORDER BY created_at, event_id \
+                     FOR UPDATE SKIP LOCKED \
+                     LIMIT 1 \
+                 ) \
+                 UPDATE ask_verified_outbox o \
+                 SET claimed_until = now() + ($2::bigint * interval '1 millisecond'), \
+                     claim_token = $1 \
+                 FROM candidate c \
+                 WHERE o.event_id = c.event_id \
+                 RETURNING o.event_id, o.payload, o.trace_context",
+            )
+            .bind(&claim_token)
+            .bind(lease_ms)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
-        let row: Option<(String, serde_json::Value,serde_json::Value)> = sqlx::query_as(
-            "SELECT event_id,payload,trace_context FROM ask_verified_outbox WHERE published_at IS NULL
-             ORDER BY created_at,event_id FOR UPDATE SKIP LOCKED LIMIT 1",
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        let Some((id, value, context)) = row else {
             tx.commit().await.map_err(|e| e.to_string())?;
+            row
+        };
+
+        let Some((id, value, context)) = claimed else {
             return Ok(false);
         };
+
         let event: VerifiedEvent = serde_json::from_value(value).map_err(|e| e.to_string())?;
         let context: HashMap<String, String> =
             serde_json::from_value(context).map_err(|e| e.to_string())?;
+
+        // Step 2: Publish to Kafka completely outside any PostgreSQL transaction.
         let span = tracing::info_span!(
             "arkhe.ask.proof.publish",
             otel.kind = "producer",
             messaging.system = "kafka"
         );
         crate::telemetry::restore_parent(&span, &context);
-        tokio::time::timeout(
+        let publish_res = tokio::time::timeout(
             Duration::from_secs(10),
             publisher.publish(&event).instrument(span),
         )
         .await
-        .map_err(|_| "Kafka publish timed out")??;
-        sqlx::query("UPDATE ask_verified_outbox SET published_at=now() WHERE event_id=$1")
-            .bind(id)
+        .map_err(|_| "Kafka publish timed out".to_string())
+        .and_then(|res| res);
+
+        if let Err(err) = publish_res {
+            // Best-effort release so transient publish failures can retry immediately
+            // while hard worker crashes still fall back to lease expiry.
+            if let Ok(mut tx) = self.pool.begin().await {
+                if sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+                    .execute(&mut *tx)
+                    .await
+                    .is_ok()
+                {
+                    let _ = sqlx::query(
+                        "UPDATE ask_verified_outbox \
+                         SET claimed_until = NULL, claim_token = NULL \
+                         WHERE event_id = $1 AND claim_token = $2 AND published_at IS NULL",
+                    )
+                    .bind(&id)
+                    .bind(&claim_token)
+                    .execute(&mut *tx)
+                    .await;
+                    let _ = tx.commit().await;
+                }
+            }
+            return Err(err);
+        }
+
+        // Step 3: Short transaction to mark published_at only if our claim_token still owns the lease.
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+        let updated = sqlx::query(
+            "UPDATE ask_verified_outbox \
+             SET published_at = now(), claimed_until = NULL, claim_token = NULL \
+             WHERE event_id = $1 AND claim_token = $2 AND published_at IS NULL",
+        )
+        .bind(&id)
+        .bind(&claim_token)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
+        if updated.rows_affected() == 0 {
+            tracing::warn!(
+                event_id = %id,
+                "outbox lease was reclaimed or already published before ack commit"
+            );
+        }
         Ok(true)
     }
 
-    async fn apply(
+    async fn prepare_event_anchor(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
         event: &VerifiedEvent,
-    ) -> Result<EvidenceEnvelope, String> {
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(&event.proof.tenant_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        let expected: Option<(String, serde_json::Value)> =
-            sqlx::query_as("SELECT tenant_id,payload FROM ask_verified_outbox WHERE event_id=$1")
-                .bind(&event.event_id)
-                .fetch_optional(&mut **tx)
+    ) -> Result<PreparedAnchor, ConsumeRecordError> {
+        let value = serde_json::to_value(event)
+            .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+
+        // Short read transaction: verify outbox admission and inspect existing anchors.
+        let prior_hashes = {
+            let mut tx = self
+                .pool
+                .begin()
                 .await
-                .map_err(|e| e.to_string())?;
-        let value = serde_json::to_value(event).map_err(|e| e.to_string())?;
-        if expected != Some((event.proof.tenant_id.clone(), value.clone())) {
-            return Err("Kafka event is not admitted by the verified outbox".into());
-        }
-        if let Some(ref cfg) = self.custody {
-            // If this event was already synchronously sealed during `/v1/ask`,
-            // verify the persisted anchor row matches and return it idempotently.
-            let already_anchored: Option<(serde_json::Value, serde_json::Value, Option<String>)> =
-                sqlx::query_as(
+                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+            sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+                .bind(&event.proof.tenant_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+            let expected: Option<(String, serde_json::Value)> = sqlx::query_as(
+                "SELECT tenant_id,payload FROM ask_verified_outbox WHERE event_id=$1",
+            )
+            .bind(&event.event_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+            if expected != Some((event.proof.tenant_id.clone(), value.clone())) {
+                return Err(ConsumeRecordError::Permanent {
+                    reason: PoisonPillReason::UnadmittedEvent,
+                    detail: "Kafka event is not admitted by the verified outbox".into(),
+                });
+            }
+
+            if let Some(ref cfg) = self.custody {
+                let already_anchored: Option<(
+                    serde_json::Value,
+                    serde_json::Value,
+                    Option<String>,
+                )> = sqlx::query_as(
                     "SELECT payload, envelope, policy_digest \
-                     FROM ask_proof_anchors WHERE event_id=$1",
+                         FROM ask_proof_anchors WHERE event_id=$1",
                 )
                 .bind(&event.event_id)
-                .fetch_optional(&mut **tx)
+                .fetch_optional(&mut *tx)
                 .await
-                .map_err(|e| e.to_string())?;
-            if let Some((stored_payload, stored_env, stored_policy)) = already_anchored {
-                let policy_hex = cfg.policy_digest.to_hex();
-                if stored_payload != value || stored_policy.as_deref() != Some(policy_hex.as_str()) {
-                    return Err("anchor id collision".into());
+                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                if let Some((stored_payload, stored_env, stored_policy)) = already_anchored {
+                    let policy_hex = cfg.policy_digest.to_hex();
+                    if stored_payload != value
+                        || stored_policy.as_deref() != Some(policy_hex.as_str())
+                    {
+                        return Err(ConsumeRecordError::Permanent {
+                            reason: PoisonPillReason::AnchorCollision,
+                            detail: "anchor id collision".into(),
+                        });
+                    }
+                    let envelope: EvidenceEnvelope = serde_json::from_value(stored_env)
+                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                    return Ok(PreparedAnchor::AlreadyAnchored(envelope));
                 }
-                let envelope: EvidenceEnvelope =
-                    serde_json::from_value(stored_env).map_err(|e| e.to_string())?;
-                return Ok(envelope);
+                let hashes = Self::load_prior_anchor_hashes(&mut tx, &event.event_id)
+                    .await
+                    .map_err(ConsumeRecordError::Transient)?;
+                tx.commit()
+                    .await
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                Some(hashes)
+            } else {
+                tx.commit()
+                    .await
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                None
             }
-            let existing: Vec<(serde_json::Value,)> = sqlx::query_as(
-                "SELECT envelope FROM ask_proof_anchors \
-                 WHERE event_id <> $1 \
-                 ORDER BY anchored_at ASC, event_id ASC",
-            )
-            .bind(&event.event_id)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|e| e.to_string())?;
-            let mut existing_hashes = Vec::with_capacity(existing.len());
-            for (env_val,) in existing {
-                let env: EvidenceEnvelope =
-                    serde_json::from_value(env_val).map_err(|e| e.to_string())?;
-                existing_hashes.push(env.record_hash);
-            }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| "system clock before unix epoch".to_string())?
-                .as_secs();
-            let (envelope, custody_proof) = cfg.seal_event(event, &existing_hashes, now)?;
-            let policy_hex = cfg.policy_digest.to_hex();
-            let env_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
-            let proof_json = serde_json::to_value(&custody_proof).map_err(|e| e.to_string())?;
-            let result = sqlx::query(
-                "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
-                 VALUES($1,$2,$3,$4,$5) \
-                 ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
-                 WHERE ask_proof_anchors.payload=EXCLUDED.payload \
-                   AND ask_proof_anchors.envelope=EXCLUDED.envelope \
-                   AND ask_proof_anchors.policy_digest=EXCLUDED.policy_digest",
-            )
-            .bind(&event.event_id)
-            .bind(value)
-            .bind(env_json)
-            .bind(policy_hex)
-            .bind(proof_json)
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| e.to_string())?;
-            if result.rows_affected() != 1 {
-                return Err("anchor id collision".into());
-            }
-            return Ok(envelope);
+        };
+
+        // External KMS/TSA sealing runs completely outside any database transaction.
+        if let (Some(cfg), Some(expected_prior_hashes)) = (&self.custody, prior_hashes) {
+            let (envelope, custody_proof) =
+                Self::seal_event_off_tx(cfg, event, &expected_prior_hashes)
+                    .await
+                    .map_err(ConsumeRecordError::Transient)?;
+            return Ok(PreparedAnchor::NewCustody {
+                envelope,
+                custody_proof: Box::new(custody_proof),
+                payload_json: value,
+                expected_prior_hashes,
+            });
         }
 
-        let envelope = event.envelope()?;
-        let result = sqlx::query("INSERT INTO ask_proof_anchors(event_id,payload,envelope) VALUES($1,$2,$3)
-            ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
-            WHERE ask_proof_anchors.payload=EXCLUDED.payload AND ask_proof_anchors.envelope=EXCLUDED.envelope")
-            .bind(&event.event_id).bind(value).bind(serde_json::to_value(&envelope).map_err(|e| e.to_string())?)
-            .execute(&mut **tx).await.map_err(|e| e.to_string())?;
-        if result.rows_affected() != 1 {
-            return Err("anchor id collision".into());
-        }
-        Ok(envelope)
+        let envelope = event
+            .envelope()
+            .map_err(|e| ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::InvalidEvent,
+                detail: e,
+            })?;
+        Ok(PreparedAnchor::NewPlain {
+            envelope,
+            payload_json: value,
+        })
     }
 
-    /// Durable cursor and projection commit in the same PostgreSQL transaction.
-    /// Poison messages or retention gaps stop this partition; never silently skip.
+    async fn quarantine_and_advance_cursor(
+        &self,
+        entry: QuarantineRecord<'_>,
+    ) -> Result<bool, String> {
+        let headers_json = serialize_kafka_headers(&entry.record.record.headers);
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query(
+            "INSERT INTO ask_kafka_quarantine( \
+                 topic, partition, kafka_offset, raw_key, raw_value, headers, \
+                 error_reason, error_detail \
+             ) VALUES($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (topic, partition, kafka_offset) DO NOTHING",
+        )
+        .bind(entry.topic)
+        .bind(entry.partition)
+        .bind(entry.record.offset)
+        .bind(entry.record.record.key.as_deref())
+        .bind(entry.record.record.value.as_deref())
+        .bind(headers_json)
+        .bind(entry.reason.as_str())
+        .bind(entry.detail)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let cursor_res = sqlx::query(
+            "UPDATE ask_kafka_cursors SET next_offset = $2 \
+             WHERE topic = $1 AND next_offset = $3",
+        )
+        .bind(entry.topic)
+        .bind(entry.next_cursor)
+        .bind(entry.expected_cursor)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if cursor_res.rows_affected() == 0 {
+            tx.rollback().await.map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        crate::telemetry::record_kafka_poison_pill(entry.reason.as_str());
+        tracing::warn!(
+            topic = %entry.topic,
+            partition = entry.partition,
+            kafka_offset = entry.record.offset,
+            reason = entry.reason.as_str(),
+            error = %entry.detail,
+            "quarantined Kafka poison-pill record and advanced cursor"
+        );
+        Ok(true)
+    }
+
+    async fn commit_anchor_and_cursor(
+        &self,
+        topic: &str,
+        event: &VerifiedEvent,
+        mut prepared: PreparedAnchor,
+        expected_cursor: i64,
+        next_cursor: i64,
+    ) -> Result<Option<EvidenceEnvelope>, ConsumeRecordError> {
+        for _ in 0..MAX_ANCHOR_COMMIT_RETRIES {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+
+            let envelope = match &prepared {
+                PreparedAnchor::AlreadyAnchored(env) => env.clone(),
+                PreparedAnchor::NewPlain {
+                    envelope,
+                    payload_json,
+                } => {
+                    let env_json = serde_json::to_value(envelope)
+                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                    let result = sqlx::query(
+                        "INSERT INTO ask_proof_anchors(event_id,payload,envelope) \
+                         VALUES($1,$2,$3) \
+                         ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
+                         WHERE ask_proof_anchors.payload=EXCLUDED.payload \
+                           AND ask_proof_anchors.envelope=EXCLUDED.envelope",
+                    )
+                    .bind(&event.event_id)
+                    .bind(payload_json)
+                    .bind(env_json)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                    if result.rows_affected() != 1 {
+                        return Err(ConsumeRecordError::Permanent {
+                            reason: PoisonPillReason::AnchorCollision,
+                            detail: "anchor id collision".into(),
+                        });
+                    }
+                    envelope.clone()
+                }
+                PreparedAnchor::NewCustody {
+                    envelope,
+                    custody_proof,
+                    payload_json,
+                    expected_prior_hashes,
+                } => {
+                    sqlx::query(
+                        "SELECT pg_advisory_xact_lock(hashtext('ask_proof_anchors_chain'))",
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                    let current_hashes = Self::load_prior_anchor_hashes(&mut tx, &event.event_id)
+                        .await
+                        .map_err(ConsumeRecordError::Transient)?;
+                    if &current_hashes != expected_prior_hashes {
+                        // Drop tx before re-sealing outside any transaction.
+                        drop(tx);
+                        let Some(ref cfg) = self.custody else {
+                            return Err(ConsumeRecordError::Transient(
+                                "custody config missing during retry".into(),
+                            ));
+                        };
+                        let (new_env, new_proof) =
+                            Self::seal_event_off_tx(cfg, event, &current_hashes)
+                                .await
+                                .map_err(ConsumeRecordError::Transient)?;
+                        prepared = PreparedAnchor::NewCustody {
+                            envelope: new_env,
+                            custody_proof: Box::new(new_proof),
+                            payload_json: payload_json.clone(),
+                            expected_prior_hashes: current_hashes,
+                        };
+                        continue;
+                    }
+                    let policy_hex = self
+                        .custody
+                        .as_ref()
+                        .map(|c| c.policy_digest.to_hex())
+                        .ok_or_else(|| {
+                            ConsumeRecordError::Transient("custody config missing".into())
+                        })?;
+                    let env_json = serde_json::to_value(envelope)
+                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                    let proof_json = serde_json::to_value(custody_proof)
+                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                    let result = sqlx::query(
+                        "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
+                         VALUES($1,$2,$3,$4,$5) \
+                         ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
+                         WHERE ask_proof_anchors.payload=EXCLUDED.payload \
+                           AND ask_proof_anchors.envelope=EXCLUDED.envelope \
+                           AND ask_proof_anchors.policy_digest=EXCLUDED.policy_digest",
+                    )
+                    .bind(&event.event_id)
+                    .bind(payload_json)
+                    .bind(env_json)
+                    .bind(policy_hex)
+                    .bind(proof_json)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                    if result.rows_affected() != 1 {
+                        return Err(ConsumeRecordError::Permanent {
+                            reason: PoisonPillReason::AnchorCollision,
+                            detail: "anchor id collision".into(),
+                        });
+                    }
+                    envelope.clone()
+                }
+            };
+
+            let cursor_res = sqlx::query(
+                "UPDATE ask_kafka_cursors SET next_offset = $2 \
+                 WHERE topic = $1 AND next_offset = $3",
+            )
+            .bind(topic)
+            .bind(next_cursor)
+            .bind(expected_cursor)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+            if cursor_res.rows_affected() == 0 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                return Ok(None);
+            }
+            tx.commit()
+                .await
+                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+            return Ok(Some(envelope));
+        }
+
+        Err(ConsumeRecordError::Transient(
+            "anchor chain contention exceeded optimistic retry limit".into(),
+        ))
+    }
+
+    /// Consume available Kafka records without holding database locks across
+    /// broker RPCs or external custody sealing.
+    ///
+    /// Retention gaps (`offset < earliest`) fail closed and halt consumption.
+    /// Permanent poison-pill records are persisted atomically to
+    /// `ask_kafka_quarantine` alongside the cursor advance so valid records
+    /// behind them continue anchoring.
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.poll")]
     pub async fn consume_once(&self, bus: &KafkaBus) -> Result<usize, String> {
+        // Step 1: Short query to initialize and read durable cursor (no FOR UPDATE across I/O).
         sqlx::query(
             "INSERT INTO ask_kafka_cursors(topic,next_offset) VALUES($1,0) ON CONFLICT DO NOTHING",
         )
@@ -856,13 +1381,14 @@ impl PgProofJournal {
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        let (offset,): (i64,) =
-            sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1 FOR UPDATE")
+        let (mut current_offset,): (i64,) =
+            sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
                 .bind(&bus.topic)
-                .fetch_one(&mut *tx)
+                .fetch_one(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?;
+
+        // Step 2: Kafka broker RPCs completely outside any database transaction.
         let earliest = tokio::time::timeout(
             Duration::from_secs(10),
             bus.partition.get_offset(OffsetAt::Earliest),
@@ -870,28 +1396,57 @@ impl PgProofJournal {
         .await
         .map_err(|_| "Kafka offset timed out")?
         .map_err(|e| e.to_string())?;
-        if offset < earliest {
+        if current_offset < earliest {
+            tracing::error!(
+                topic = %bus.topic,
+                cursor_offset = current_offset,
+                earliest_offset = earliest,
+                "Kafka retention gap detected; halting consumption until manual replay"
+            );
             return Err("Kafka retention gap; manual replay required".into());
         }
         let (records, high_watermark) = tokio::time::timeout(
             Duration::from_secs(10),
-            bus.partition.fetch_records(offset, 1..1_048_576, 100),
+            bus.partition
+                .fetch_records(current_offset, 1..1_048_576, 100),
         )
         .await
         .map_err(|_| "Kafka fetch timed out")?
         .map_err(|e| e.to_string())?;
-        let mut next = offset;
-        let mut envelopes = Vec::new();
+
+        let mut processed = 0usize;
+        let mut quarantined_any = false;
         for record in &records {
-            let raw = record
-                .record
-                .value
-                .as_ref()
-                .ok_or("Kafka tombstone is not a proof event")?;
-            let event: VerifiedEvent = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
-            if record.record.key.as_deref() != Some(event.event_id.as_bytes()) {
-                return Err("Kafka key and event id differ".into());
-            }
+            let next_offset = record
+                .offset
+                .checked_add(1)
+                .ok_or("Kafka offset overflow")?;
+
+            let event = match parse_kafka_record(record) {
+                Ok(event) => event,
+                Err(ConsumeRecordError::Permanent { reason, detail }) => {
+                    let advanced = self
+                        .quarantine_and_advance_cursor(QuarantineRecord {
+                            topic: &bus.topic,
+                            partition: 0,
+                            record,
+                            expected_cursor: current_offset,
+                            next_cursor: next_offset,
+                            reason,
+                            detail: &detail,
+                        })
+                        .await?;
+                    if !advanced {
+                        break;
+                    }
+                    quarantined_any = true;
+                    current_offset = next_offset;
+                    processed += 1;
+                    continue;
+                }
+                Err(ConsumeRecordError::Transient(err)) => return Err(err),
+            };
+
             let context: HashMap<String, String> = record
                 .record
                 .headers
@@ -908,29 +1463,64 @@ impl PgProofJournal {
             );
             crate::telemetry::restore_parent(&consumer, &context);
             let anchor = tracing::info_span!(parent:&consumer,"arkhe.ask.proof.anchor");
-            let envelope = self
-                .apply(&mut tx, &event)
-                .instrument(anchor.clone())
-                .await?;
-            envelopes.push((envelope, consumer, anchor));
-            next = record
-                .offset
-                .checked_add(1)
-                .ok_or("Kafka offset overflow")?;
+
+            let commit_res = async {
+                let prepared = self.prepare_event_anchor(&event).await?;
+                self.commit_anchor_and_cursor(
+                    &bus.topic,
+                    &event,
+                    prepared,
+                    current_offset,
+                    next_offset,
+                )
+                .await
+            }
+            .instrument(anchor)
+            .await;
+
+            match commit_res {
+                Ok(Some(envelope)) => {
+                    self.graph.append_verified(envelope).await?;
+                    current_offset = next_offset;
+                    processed += 1;
+                }
+                Ok(None) => {
+                    // Another consumer concurrently advanced the cursor.
+                    break;
+                }
+                Err(ConsumeRecordError::Permanent { reason, detail }) => {
+                    let advanced = self
+                        .quarantine_and_advance_cursor(QuarantineRecord {
+                            topic: &bus.topic,
+                            partition: 0,
+                            record,
+                            expected_cursor: current_offset,
+                            next_cursor: next_offset,
+                            reason,
+                            detail: &detail,
+                        })
+                        .await?;
+                    if !advanced {
+                        break;
+                    }
+                    quarantined_any = true;
+                    current_offset = next_offset;
+                    processed += 1;
+                }
+                Err(ConsumeRecordError::Transient(err)) => {
+                    return Err(err);
+                }
+            }
         }
-        sqlx::query("UPDATE ask_kafka_cursors SET next_offset=$2 WHERE topic=$1")
-            .bind(&bus.topic)
-            .bind(next)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        let lag = high_watermark.saturating_sub(next).max(0) as u64;
+
+        let lag = high_watermark.saturating_sub(current_offset).max(0) as u64;
         crate::telemetry::record_kafka_consumer_offset_lag(lag);
-        for (envelope, _consumer, _anchor) in envelopes {
-            self.graph.append_verified(envelope).await?;
+        if quarantined_any {
+            if let Ok(q_rows) = self.quarantine_row_count().await {
+                crate::telemetry::record_kafka_quarantine_rows(q_rows);
+            }
         }
-        Ok(records.len())
+        Ok(processed)
     }
 
     /// Compute non-negative offset lag between Kafka latest offset and durable cursor.
@@ -958,6 +1548,7 @@ impl PgProofJournal {
 pub struct OutboxTickMetrics {
     pub pending_outbox_rows: u64,
     pub kafka_offset_lag: u64,
+    pub quarantine_rows: u64,
 }
 
 /// Abstract driver for the supervised proof outbox relay/consumer loop.
@@ -999,9 +1590,11 @@ impl OutboxWorkerDriver for PgKafkaOutboxDriver {
         self.journal.consume_once(bus).await?;
         let pending_outbox_rows = self.journal.pending_outbox_count().await?;
         let kafka_offset_lag = self.journal.kafka_offset_lag(bus).await?;
+        let quarantine_rows = self.journal.quarantine_row_count().await?;
         Ok(OutboxTickMetrics {
             pending_outbox_rows,
             kafka_offset_lag,
+            quarantine_rows,
         })
     }
 }
@@ -1030,6 +1623,9 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
                             );
                             crate::telemetry::record_kafka_consumer_offset_lag(
                                 snapshot.kafka_offset_lag,
+                            );
+                            crate::telemetry::record_kafka_quarantine_rows(
+                                snapshot.quarantine_rows,
                             );
                             if backoff.sleep_or_shutdown(poll_interval, &shutdown).await {
                                 break;
@@ -1492,6 +2088,7 @@ fn backoff_jitter_seed(attempt: u32) -> u64 {
 pub struct OutboxCycleMetrics {
     pub pending_rows: Option<u64>,
     pub consumer_lag: Option<u64>,
+    pub quarantine_rows: Option<u64>,
 }
 
 #[async_trait]
@@ -1544,9 +2141,11 @@ impl OutboxWorkerBackend for PgKafkaOutboxBackend {
             self.journal.relay_once(bus).await?;
             self.journal.consume_once(bus).await?;
             let pending = self.journal.pending_outbox_count().await?;
+            let quarantine = self.journal.quarantine_row_count().await?;
             Ok(OutboxCycleMetrics {
                 pending_rows: Some(pending),
                 consumer_lag: None,
+                quarantine_rows: Some(quarantine),
             })
         }
         .await;
@@ -1596,6 +2195,9 @@ pub fn spawn_outbox_worker<B: OutboxWorkerBackend>(
                             }
                             if let Some(lag) = cycle_metrics.consumer_lag {
                                 crate::telemetry::record_kafka_consumer_offset_lag(lag);
+                            }
+                            if let Some(quarantine) = cycle_metrics.quarantine_rows {
+                                crate::telemetry::record_kafka_quarantine_rows(quarantine);
                             }
                             if sleep_or_shutdown(config.idle_poll, &mut shutdown).await {
                                 tracing::info!("proof outbox worker stopped during idle poll");
@@ -1674,5 +2276,97 @@ pub async fn drain_outbox_worker(handle: tokio::task::JoinHandle<()>, timeout: D
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use rskafka::record::RecordAndOffset;
+
+    fn sample_event() -> VerifiedEvent {
+        VerifiedEvent::new(CitationProof {
+            tenant_id: "tenant-a".into(),
+            evidence_ids: vec!["e1".into()],
+            record_digest: Digest32::blake3(b"unit-test", b"proof"),
+        })
+    }
+
+    fn make_record(offset: i64, key: Option<Vec<u8>>, value: Option<Vec<u8>>) -> RecordAndOffset {
+        RecordAndOffset {
+            record: Record {
+                key,
+                value,
+                headers: BTreeMap::new(),
+                timestamp: rskafka::chrono::Utc::now(),
+            },
+            offset,
+        }
+    }
+
+    #[test]
+    fn parse_kafka_record_classifies_permanent_poison_pills() {
+        // Tombstone
+        let tombstone = make_record(0, Some(b"k".to_vec()), None);
+        assert!(matches!(
+            parse_kafka_record(&tombstone),
+            Err(ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::Tombstone,
+                ..
+            })
+        ));
+
+        // Invalid JSON
+        let bad_json = make_record(1, Some(b"k".to_vec()), Some(b"{not-json".to_vec()));
+        assert!(matches!(
+            parse_kafka_record(&bad_json),
+            Err(ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::InvalidJson,
+                ..
+            })
+        ));
+
+        // Key mismatch
+        let ev = sample_event();
+        let bytes = serde_json::to_vec(&ev).unwrap();
+        let key_mismatch = make_record(2, Some(b"wrong-key".to_vec()), Some(bytes.clone()));
+        assert!(matches!(
+            parse_kafka_record(&key_mismatch),
+            Err(ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::KeyMismatch,
+                ..
+            })
+        ));
+
+        // Invalid event (version != 1)
+        let mut bad_ev = sample_event();
+        bad_ev.version = 99;
+        let bad_ev_bytes = serde_json::to_vec(&bad_ev).unwrap();
+        let invalid_ev = make_record(
+            3,
+            Some(bad_ev.event_id.as_bytes().to_vec()),
+            Some(bad_ev_bytes),
+        );
+        assert!(matches!(
+            parse_kafka_record(&invalid_ev),
+            Err(ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::InvalidEvent,
+                ..
+            })
+        ));
+
+        // Valid event
+        let valid = make_record(4, Some(ev.event_id.as_bytes().to_vec()), Some(bytes));
+        assert_eq!(parse_kafka_record(&valid).unwrap(), ev);
+    }
+
+    #[test]
+    fn db_pool_config_has_bounded_defaults() {
+        let http = DbPoolConfig::http_default();
+        let worker = DbPoolConfig::worker_default();
+        assert!(http.max_connections >= 2);
+        assert!(worker.max_connections >= 2);
+        assert!(http.acquire_timeout > Duration::ZERO);
+        assert!(worker.acquire_timeout > Duration::ZERO);
     }
 }
