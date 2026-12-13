@@ -1,8 +1,0 @@
-# Constitutional Seeds for Arkhe P2P Network
-[seeds]
-bootstrap_nodes = [
-    "/dns4/seed1.arkhe.network/tcp/9001/p2p/12D3KooWArkheSeedNodeAlpha1",
-    "/dns4/seed2.arkhe.network/tcp/9001/p2p/12D3KooWArkheSeedNodeBeta2",
-]
-rotation_policy = "quarterly"
-min_quorum_nodes = 4
