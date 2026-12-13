@@ -57,11 +57,49 @@ jobs:
       - name: Test Rust SafetyPlane Wave 1 blockers (CG-3, CG-7)
         run: cargo test -p arkhe-gate -- --nocapture
 
+      - name: Test Rust PerceptionCore crate (arkhe-perception)
+        run: cargo test -p arkhe-perception -- --nocapture
+
+      - name: Generate live PerceptionCore audit report and verify HEAD freshness
+        shell: bash
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          CI_AUDIT_DIR="$(mktemp -d)"
+          cargo run -p arkhe-perception --bin perception_conformance_audit -- "$CI_AUDIT_DIR"
+          python3 - "$CI_AUDIT_DIR/perception_conformance_report.json" "$GITHUB_SHA" <<'PY'
+          import json
+          import sys
+
+          report_path, expected_sha = sys.argv[1], sys.argv[2].lower()
+          with open(report_path, encoding="utf-8") as fh:
+              report = json.load(fh)
+          actual_sha = report["target"]["commit_sha"]
+          if actual_sha != expected_sha:
+              raise SystemExit(
+                  f"ERRO de frescor em perception_conformance_report.json: "
+                  f"commit_sha={actual_sha} != expected={expected_sha}"
+              )
+          pc5 = next(inv for inv in report["invariants"] if inv["id"] == "PC-5")
+          if pc5["status"] != "NOT_VERIFIED":
+              raise SystemExit(
+                  f"ERRO: PC-5 deve ser NOT_VERIFIED enquanto VisionPipeline usar stub sintético (encontrado {pc5['status']!r})"
+              )
+          PY
+
       - name: Test fail-closed consolidator and Wave 1 blockers (MG-6, PC-3, PC-6, CG-3, CG-7)
         run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
 
-      - name: Validate component schemas and consolidated conformance report
-        run: python3 scripts/consolidate_humanoid_conformance.py --audits-dir audits/humanoid --check
+      - name: Validate component schemas, consolidated report, and HEAD freshness
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: >-
+          python3 scripts/consolidate_humanoid_conformance.py
+          --audits-dir audits/humanoid
+          --check
+          --require-head-sha
+          --expected-repo-sha "rafael-arkhe/arkhe-chain=${GITHUB_SHA}"
 
       - name: Publish consolidated conformance matrix to step summary
         if: always()
@@ -76,7 +114,14 @@ jobs:
           github.event_name == 'release' ||
           startsWith(github.ref, 'refs/tags/hardware-') ||
           (github.event_name == 'workflow_dispatch' && inputs.enforce_hardware_release_gate == true)
-        run: python3 scripts/consolidate_humanoid_conformance.py --audits-dir audits/humanoid --require-ready-for-hardware
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: >-
+          python3 scripts/consolidate_humanoid_conformance.py
+          --audits-dir audits/humanoid
+          --require-head-sha
+          --expected-repo-sha "rafael-arkhe/arkhe-chain=${GITHUB_SHA}"
+          --require-ready-for-hardware
 
       - name: Preserve conformance audit evidence
         if: always()

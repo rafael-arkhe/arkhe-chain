@@ -132,7 +132,7 @@ function App() {
         <p className="mt-3 max-w-xl text-sm leading-relaxed text-ink-muted">
           {t('gates.summary.prefix')}
           <a
-            className="font-mono text-accent underline-offset-2 hover:underline"
+            className="font-mono text-accent underline underline-offset-2 hover:text-ink"
             href={`${GITHUB}/blob/main/docs/gate-2026-11-15-a1-tree.log`}
           >
             gate-2026-11-15-a1-tree.log
