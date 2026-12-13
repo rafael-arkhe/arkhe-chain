@@ -374,11 +374,33 @@ def validate_gate0_report(
     text = report_path.read_text(encoding="utf-8")
     errors: list[str] = []
     error_codes: list[str] = []
+    error_details: list[dict[str, Any]] = []
     warnings: list[str] = []
 
-    def _add_error(code: str, message: str) -> None:
+    def _add_error(
+        code: str,
+        message: str,
+        *,
+        section: int | None = None,
+        field: str | None = None,
+        row: int | None = None,
+        expected: Any = None,
+        actual: Any = None,
+    ) -> None:
         error_codes.append(code)
         errors.append(message)
+        detail: dict[str, Any] = {"code": code, "message": message}
+        if section is not None:
+            detail["section"] = section
+        if field is not None:
+            detail["field"] = field
+        if row is not None:
+            detail["row"] = row
+        if expected is not None:
+            detail["expected"] = expected
+        if actual is not None or (code == "GATE0_VERDICT_EXIT_CODE_MISMATCH"):
+            detail["actual"] = actual
+        error_details.append(detail)
 
     if checksums_path is not None:
         checksums = parse_checksums_file(checksums_path)
@@ -403,6 +425,9 @@ def validate_gate0_report(
         _add_error(
             "GATE0_AUTHOR_SELF_AUDIT",
             f"Seção 1: Autoexecução pelo autor ({auditor!r}) é proibida; o Gate 0 exige um terceiro independente",
+            section=1,
+            field="auditor",
+            actual=auditor,
         )
 
     if _is_placeholder(executed_at) or not (executed_at and _validate_utc_timestamp(executed_at)):
@@ -450,6 +475,10 @@ def validate_gate0_report(
             _add_error(
                 "GATE0_SHA256_MISMATCH",
                 f"Seção 2: Divergência de SHA-256 para {archive_name}: esperado {expected_sha}, obtido {normalized_sha}",
+                section=2,
+                field="sha256",
+                expected=expected_sha,
+                actual=normalized_sha,
             )
 
     sha_yes, sha_no = _inline_option_checked(text, r"Bate com `RELEASE-SHA256SUMS`\?", r"Sim", r"N[ãa]o")
@@ -479,8 +508,11 @@ def validate_gate0_report(
         _add_error("GATE0_VERIFY_RELEASE_UNCHECKED", "Seção 2: `verify_release.py --kit . --run-gate0` deve estar marcado como PASS")
 
     if attestation_path is not None and archive_name and HEX64_RE.match(normalized_sha):
-        for att_err in verify_attestation_bundle(attestation_path, archive_name, normalized_sha):
-            _add_error("GATE0_ATTESTATION_BUNDLE_INVALID", att_err)
+        att_errors, att_details = verify_attestation_bundle_detailed(attestation_path, archive_name, normalized_sha)
+        for att_err, att_det in zip(att_errors, att_details):
+            error_codes.append(str(att_det.get("code", "GATE0_ATTESTATION_BUNDLE_INVALID")))
+            errors.append(att_err)
+            error_details.append(att_det)
 
     # Section 3: 9 required verdicts table
     parsed_rows = _parse_verdict_table(text)
@@ -503,12 +535,22 @@ def validate_gate0_report(
             _add_error(
                 "GATE0_VERDICT_OVERALL_MISMATCH",
                 f"Seção 3: Linha #{row_num} esperava overall={want_overall}, obtido {row['overall']!r}",
+                section=3,
+                field="overall",
+                row=row_num,
+                expected=want_overall,
+                actual=row["overall"],
             )
             row_ok = False
         if row["exit_code"] != want_exit:
             _add_error(
                 "GATE0_VERDICT_EXIT_CODE_MISMATCH",
                 f"Seção 3: Linha #{row_num} esperava exit_code={want_exit}, obtido {row['exit_code']!r}",
+                section=3,
+                field="exit_code",
+                row=row_num,
+                expected=want_exit,
+                actual=row["exit_code"],
             )
             row_ok = False
         if not row["confirmed"]:
@@ -537,6 +579,7 @@ def validate_gate0_report(
         "verdicts_checked": len(EXPECTED_VERDICTS),
         "verdicts_passed": verdicts_passed,
         "error_codes": error_codes,
+        "error_details": error_details,
         "errors": errors,
         "warnings": warnings,
     }

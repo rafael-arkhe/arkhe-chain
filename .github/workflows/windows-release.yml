@@ -146,6 +146,34 @@ jobs:
           dotnet tool install wix --version 5.0.2 --tool-path ops/local/packaging/tools
           dotnet tool install vpk --version 0.0.1053 --tool-path ops/local/packaging/tools
 
+      - name: Verify hardware-backed signing credentials are provisioned (fail-closed)
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_PROFILE }}
+          SM_HOST: ${{ vars.SM_HOST }}
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_KEYPAIR_ALIAS: ${{ vars.SM_KEYPAIR_ALIAS }}
+        run: |
+          $missing = @()
+          if ($env:ARKHE_SIGNING_PROVIDER -eq 'azure-trusted-signing') {
+            foreach ($name in @('AZURE_CLIENT_ID','AZURE_TENANT_ID','AZURE_SUBSCRIPTION_ID','AZURE_TRUSTED_SIGNING_ENDPOINT','AZURE_TRUSTED_SIGNING_ACCOUNT','AZURE_TRUSTED_SIGNING_PROFILE')) {
+              if ([string]::IsNullOrWhiteSpace((Get-Item "Env:$name" -ErrorAction SilentlyContinue).Value)) { $missing += $name }
+            }
+          } elseif ($env:ARKHE_SIGNING_PROVIDER -eq 'digicert-keylocker') {
+            foreach ($name in @('SM_HOST','SM_API_KEY','SM_KEYPAIR_ALIAS')) {
+              if ([string]::IsNullOrWhiteSpace((Get-Item "Env:$name" -ErrorAction SilentlyContinue).Value)) { $missing += $name }
+            }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Error "FAIL_CLOSED: Missing hardware-backed Windows signing credentials for provider '$env:ARKHE_SIGNING_PROVIDER' in environment 'windows-release': $($missing -join ', ')"
+            exit 1
+          }
+
       - name: Azure OIDC login for Trusted Signing
         if: env.ARKHE_SIGNING_PROVIDER == 'azure-trusted-signing'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
@@ -249,6 +277,22 @@ jobs:
             }
             cosign sign-blob --yes --new-bundle-format --bundle "$artifact.sigstore.json" "$artifact"
           }
+          $certId = "https://github.com/$env:GITHUB_REPOSITORY/.github/workflows/windows-release.yml@$env:GITHUB_REF"
+          $ledgerBundle = "dist/windows-release-ledger-bundle.json"
+          python scripts/intake_release_evidence.py build-windows `
+            --release-tag "$env:ARKHE_RELEASE_VERSION" `
+            --version "$ver" `
+            --commit-sha "$env:GITHUB_SHA" `
+            --ci-run-id "$env:GITHUB_RUN_ID" `
+            --signing-provider "$env:ARKHE_SIGNING_PROVIDER" `
+            --sha256sums "dist/SHA256SUMS.json" `
+            --authenticode-verified `
+            --cosign-attestation-verified `
+            --signer-identity "github-actions[bot]@users.noreply.github.com" `
+            --certificate-identity "$certId" `
+            --out "$ledgerBundle"
+          cosign sign-blob --yes --new-bundle-format --bundle "$ledgerBundle.sigstore.json" "$ledgerBundle"
+          python scripts/verify_release_evidence.py --bundle "$ledgerBundle" --json
 
       - name: Attest Windows release artifacts via Sigstore OIDC
         id: attest_windows
@@ -276,6 +320,8 @@ jobs:
             dist/SHA256SUMS.json.sigstore.json
             dist/update-manifest.json
             dist/update-manifest.json.sigstore.json
+            dist/windows-release-ledger-bundle.json
+            dist/windows-release-ledger-bundle.json.sigstore.json
             dist/velopack/**
             ${{ steps.attest_windows.outputs.bundle-path }}
           if-no-files-found: error

@@ -1,9 +1,10 @@
 name: release-train-gate
 
-# Central fail-closed release-gate aggregator.
-# Blocks release publication whenever any technical, signing, Salesforce sandbox,
-# M1 third-party audit, M4 commercial payment, or 6 on-prem operational rehearsal
-# evidence bundle is missing or fails cryptographic/schema verification.
+# Central fail-closed tier-aware release-gate aggregator.
+# Evaluates `technical_preview` (Gate 0 + M1 signed ledger) and `commercial_ga`
+# (Technical Preview + M4, live Salesforce sandbox, Windows Authenticode + Cosign,
+# 22-vector Podman crun containment, and 6 customer-host on-prem operational sign-offs)
+# independently while keeping strict fail-closed verification.
 on:
   push:
     tags:
@@ -17,8 +18,16 @@ on:
         required: true
         default: "v0.1.0"
         type: string
+      release_tier:
+        description: "Target release tier to evaluate independently"
+        required: true
+        type: choice
+        options:
+          - technical_preview
+          - commercial_ga
+        default: technical_preview
       signing_provider:
-        description: "Hardware-backed Windows signing provider"
+        description: "Hardware-backed Windows signing provider (used for commercial_ga)"
         type: choice
         options: [azure-trusted-signing, digicert-keylocker]
         default: azure-trusted-signing
@@ -31,12 +40,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve-tier:
+    name: resolve-release-tier
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tier: ${{ steps.tier.outputs.tier }}
+      release_tag: ${{ steps.tier.outputs.release_tag }}
+    steps:
+      - name: Resolve effective release tier and candidate tag
+        id: tier
+        shell: bash
+        env:
+          INPUT_TIER: ${{ inputs.release_tier }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [ -n "$INPUT_TIER" ]; then
+            TIER="$INPUT_TIER"
+          elif [[ "$TAG" == arkhe-verify-v* ]] || [[ "$TAG" == *-alpha* ]] || [[ "$TAG" == *-preview* ]]; then
+            TIER="technical_preview"
+          else
+            TIER="commercial_ga"
+          fi
+          echo "tier=${TIER}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
   gate0-report-verify:
     name: gate0-and-manifest-governance
+    needs: [resolve-tier]
     uses: ./.github/workflows/gate0-report-verify.yml
 
   salesforce-crm-bridge:
     name: salesforce-live-sandbox-gate
+    needs: [resolve-tier]
+    if: needs.resolve-tier.outputs.tier == 'commercial_ga'
     uses: ./.github/workflows/salesforce-crm-bridge.yml
     with:
       release_train: true
@@ -44,15 +84,34 @@ jobs:
 
   windows-release:
     name: windows-signed-release-and-cosign
+    needs: [resolve-tier]
+    if: needs.resolve-tier.outputs.tier == 'commercial_ga'
     uses: ./.github/workflows/windows-release.yml
     with:
-      version: ${{ inputs.release_tag || github.ref_name }}
+      version: ${{ needs.resolve-tier.outputs.release_tag }}
       signing_provider: ${{ inputs.signing_provider || 'azure-trusted-signing' }}
       publish_release: false
     secrets: inherit
 
+  podman-containment-verify:
+    name: podman-22-vector-crun-gate
+    needs: [resolve-tier]
+    if: needs.resolve-tier.outputs.tier == 'commercial_ga'
+    uses: ./.github/workflows/podman-containment-verify.yml
+    with:
+      release_tag: ${{ needs.resolve-tier.outputs.release_tag }}
+
+  onprem-staging-rehearsal:
+    name: onprem-ephemeral-staging-rehearsal
+    needs: [resolve-tier]
+    if: needs.resolve-tier.outputs.tier == 'commercial_ga'
+    uses: ./.github/workflows/onprem-staging-rehearsal.yml
+    with:
+      release_tag: ${{ needs.resolve-tier.outputs.release_tag }}
+
   evidence-ledger-gate:
     name: cryptographic-evidence-ledger-gate
+    needs: [resolve-tier]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -64,12 +123,14 @@ jobs:
           python-version: "3.12"
       - name: Verify zero drift on config/release-gates.json and docs/STATUS.md
         run: python scripts/check_release_gates.py --check
-      - name: Evaluate signed release evidence ledger (M1, M4, Salesforce, 6 On-Prem rehearsals)
+      - name: Evaluate tier-scoped signed release evidence ledger
         env:
-          CANDIDATE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          CANDIDATE_TAG: ${{ needs.resolve-tier.outputs.release_tag }}
+          RELEASE_TIER: ${{ needs.resolve-tier.outputs.tier }}
         run: |
           python scripts/verify_release_evidence.py \
             --evaluate-release-train \
+            --tier "$RELEASE_TIER" \
             --tag "$CANDIDATE_TAG" \
             --json \
             --report-out release-train-gate-report.json
@@ -77,7 +138,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-train-gate-report-${{ github.run_attempt }}
+          name: release-train-gate-report-${{ needs.resolve-tier.outputs.tier }}-${{ github.run_attempt }}
           path: release-train-gate-report.json
           if-no-files-found: warn
           retention-days: 30
@@ -85,25 +146,50 @@ jobs:
   release-train-verdict:
     name: release-train-promotion-verdict
     needs:
+      - resolve-tier
       - gate0-report-verify
       - salesforce-crm-bridge
       - windows-release
+      - podman-containment-verify
+      - onprem-staging-rehearsal
       - evidence-ledger-gate
+    if: >-
+      always() &&
+      needs.resolve-tier.result == 'success' &&
+      needs.gate0-report-verify.result == 'success' &&
+      needs.evidence-ledger-gate.result == 'success' &&
+      (
+        needs.resolve-tier.outputs.tier == 'technical_preview' ||
+        (
+          needs.salesforce-crm-bridge.result == 'success' &&
+          needs.windows-release.result == 'success' &&
+          needs.podman-containment-verify.result == 'success' &&
+          needs.onprem-staging-rehearsal.result == 'success'
+        )
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: production
     steps:
-      - name: Emit verified release-train promotion summary
+      - name: Emit verified tier-aware release-train promotion summary
         env:
-          CANDIDATE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          CANDIDATE_TAG: ${{ needs.resolve-tier.outputs.release_tag }}
+          RELEASE_TIER: ${{ needs.resolve-tier.outputs.tier }}
         run: |
-          echo "PASS: All release-train technical, signing, Salesforce sandbox, and external evidence gates verified for ${CANDIDATE_TAG}."
+          echo "PASS: Release-train gates verified for tier=${RELEASE_TIER}, tag=${CANDIDATE_TAG}."
           {
-            echo "### Release Train Gate Verdict: PASS"
+            echo "### Release Train Gate Verdict: PASS (\`${RELEASE_TIER}\`)"
             echo ""
             echo "- Candidate tag: \`${CANDIDATE_TAG}\`"
+            echo "- Release tier: \`${RELEASE_TIER}\`"
             echo "- Gate 0 & manifest governance: **PASS**"
-            echo "- Salesforce live sandbox & Cosign attestation: **PASS**"
-            echo "- Windows Authenticode & Cosign OIDC release: **PASS**"
-            echo "- Cryptographic evidence ledger (M1, M4, Salesforce, 6 On-Prem rehearsals): **PASS**"
+            echo "- Cryptographic evidence ledger (\`${RELEASE_TIER}\`): **PASS**"
+            if [ "$RELEASE_TIER" = "commercial_ga" ]; then
+              echo "- Salesforce live sandbox & Cosign attestation: **PASS**"
+              echo "- Windows Authenticode & Cosign OIDC release: **PASS**"
+              echo "- Podman 22-vector crun containment (\`runtime_verified: true\`): **PASS**"
+              echo "- Ephemeral on-prem staging rehearsal + 6 customer-host sign-offs: **PASS**"
+            else
+              echo "- Scope notice: Technical Preview evaluation only; never claims Commercial GA or production readiness."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
