@@ -295,6 +295,27 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let _sp1_prover_worker =
+        match governance_sidecar::BftQuorumProofDispatcher::try_spawn_from_env(1, [0u8; 20]) {
+            Ok(Some((dispatcher, handle))) => {
+                tracing::info!(
+                    service = "governance-sidecar",
+                    program_vkey = %hex::encode(dispatcher.program_vkey()),
+                    "Worker SP1 Groth16 de quórum BFT iniciado em segundo plano"
+                );
+                Some((dispatcher, handle))
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::error!(
+                    service = "governance-sidecar",
+                    error = %err,
+                    "Falha ao inicializar worker SP1 Groth16 no governance-sidecar"
+                );
+                arkhe_telemetry::shutdown(telemetry).await;
+                std::process::exit(1);
+            }
+        };
     let pubkey_hex = engine.sidecar_pubkey_hex();
     let server = match SidecarServer::bind(&socket_path, engine) {
         Ok(server) => server,

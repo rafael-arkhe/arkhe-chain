@@ -2,6 +2,7 @@ pub mod gate;
 pub mod ipc;
 pub mod lease;
 pub mod ledger;
+pub mod prover;
 pub mod quorum;
 
 pub use gate::{
@@ -16,6 +17,7 @@ pub use lease::{
     HUMAN_QUORUM_SIG_DOMAIN,
 };
 pub use ledger::{AuditEventType, AuditLedger, AuditLedgerEntry, LedgerError};
+pub use prover::BftQuorumProofDispatcher;
 pub use quorum::{
     current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
     ProposalEvaluationResult, ProposalRecord,

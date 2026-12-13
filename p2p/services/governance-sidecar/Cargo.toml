@@ -9,6 +9,7 @@ arkhe-ann-spec.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-openclaw.workspace = true
+arkhe-sp1-prover.workspace = true
 arkhe-telemetry.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
@@ -19,3 +20,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

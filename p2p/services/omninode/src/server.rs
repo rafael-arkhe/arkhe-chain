@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 
+use crate::prover::InferenceProofDispatcher;
 use crate::storage::ChunkStorage;
 
 /// Limite máximo de bytes por requisição JSON-line recebida via TCP.
@@ -61,6 +62,7 @@ pub struct OmniNodeServer {
     pub storage: ChunkStorage,
     pub port: u16,
     router: Arc<Mutex<SemanticInferenceRouter>>,
+    sp1_prover: Option<InferenceProofDispatcher>,
 }
 
 impl OmniNodeServer {
@@ -75,7 +77,14 @@ impl OmniNodeServer {
             storage,
             port,
             router: Arc::new(Mutex::new(router)),
+            sp1_prover: None,
         }
+    }
+
+    /// Anexa um despachante SP1 em segundo plano para provar atestações de inferência roteadas.
+    pub fn with_sp1_prover(mut self, prover: InferenceProofDispatcher) -> Self {
+        self.sp1_prover = Some(prover);
+        self
     }
 
     pub async fn router_snapshot(&self) -> (Digest32, usize) {
@@ -102,7 +111,19 @@ impl OmniNodeServer {
                 .route_inference_async(&session_id, input_digest, output_digest, proof)
                 .await
             {
-                Ok(envelope) => OmniNodeResponse::Routed { envelope },
+                Ok(envelope) => {
+                    if let Some(prover) = &self.sp1_prover {
+                        if let Err(err) = prover.submit_routed_inference(&envelope, &session_id) {
+                            tracing::warn!(
+                                service = "omninode",
+                                session_id = %session_id,
+                                error = %err,
+                                "Falha ao enfileirar prova SP1 de inferência em segundo plano"
+                            );
+                        }
+                    }
+                    OmniNodeResponse::Routed { envelope }
+                }
                 Err(err) => OmniNodeResponse::Error {
                     message: err.to_string(),
                 },
