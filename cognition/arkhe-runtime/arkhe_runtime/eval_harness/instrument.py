@@ -1,11 +1,15 @@
-from typing import Callable, Dict, Any
+from collections.abc import Callable
+from typing import Any
+
 from .decomposition import TaskResult
+
 
 class EvaluatorInstrument:
     """
     Main instrumenting tool to run a task on both bare and scaffolded models,
     collecting results for decomposition.
     """
+
     def __init__(self, bare_model_runner: Callable, scaffolded_model_runner: Callable):
         self.bare_model_runner = bare_model_runner
         self.scaffolded_model_runner = scaffolded_model_runner
@@ -20,5 +24,5 @@ class EvaluatorInstrument:
         return TaskResult(
             task_name=task_name,
             bare_model_score=bare_score,
-            scaffolded_model_score=scaffolded_score
+            scaffolded_model_score=scaffolded_score,
         )
