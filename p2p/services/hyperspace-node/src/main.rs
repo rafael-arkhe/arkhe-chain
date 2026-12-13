@@ -7,6 +7,11 @@ async fn main() {
     let telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
         .await
         .expect("falha ao inicializar telemetria do Hyperspace Node");
+    let _ = arkhe_observability::prometheus_handle();
+    metrics::describe_histogram!(
+        "hyperspace_message_duration_seconds",
+        "Latência de processamento de mensagens P2P do Hyperspace Node em segundos."
+    );
     tracing::info!(
         service = "hyperspace-node",
         "Iniciando serviço Arkhe Hyperspace Node"
@@ -58,7 +63,7 @@ async fn main() {
                 error = %err,
                 "Erro ao iniciar servidor de saúde em loopback do Hyperspace Node"
             );
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -76,7 +81,7 @@ async fn main() {
                 error = %err,
                 "Erro ao vincular listener TCP do Hyperspace Node"
             );
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -98,11 +103,11 @@ async fn main() {
         );
         health.clear_listener_addr();
         health.mark_unhealthy();
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         std::process::exit(1);
     }
 
     health.clear_listener_addr();
     health.mark_unhealthy();
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
 }

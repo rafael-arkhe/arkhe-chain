@@ -8,6 +8,11 @@ async fn main() {
     let telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
         .await
         .expect("falha ao inicializar telemetria do OmniNode");
+    let _ = arkhe_observability::prometheus_handle();
+    metrics::describe_histogram!(
+        "omninode_request_duration_seconds",
+        "Latência das requisições TCP do OmniNode em segundos."
+    );
     tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
 
     let port: u16 = std::env::var("OMNINODE_PORT")
@@ -108,10 +113,11 @@ async fn main() {
             error = %err,
             "Erro ao executar servidor OmniNode"
         );
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         std::process::exit(1);
     }
+
     health.clear_listener_addr();
     health.mark_unhealthy();
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
 }
