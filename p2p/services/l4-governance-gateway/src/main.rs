@@ -29,14 +29,12 @@ async fn main() {
 
     if bearer_token.is_empty() {
         tracing::warn!(
-            service = "l4-governance-gateway",
-            "ARKHE_GATEWAY_BEARER_TOKEN vazio; requisições de ingestão falharão fechadas (401)."
+            "ARKHE_GATEWAY_BEARER_TOKEN vazio; requisições de ingestão falharão fechadas (401)"
         );
     }
     if trusted_pubkeys.is_empty() {
         tracing::warn!(
-            service = "l4-governance-gateway",
-            "ARKHE_TRUSTED_NOSTR_PUBKEYS vazio; eventos Nostr falharão fechados (403)."
+            "ARKHE_TRUSTED_NOSTR_PUBKEYS vazio; eventos Nostr falharão fechados (403)"
         );
     }
 
@@ -58,12 +56,7 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("falha ao abrir socket TCP do gateway L4");
-    tracing::info!(
-        service = "l4-governance-gateway",
-        gateway_id = %gateway_id,
-        listen = %addr,
-        "L4 Governance Gateway escutando"
-    );
+    tracing::info!(%gateway_id, %addr, "L4 Governance Gateway escutando");
     axum::serve(listener, router)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await

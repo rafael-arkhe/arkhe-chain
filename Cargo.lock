@@ -498,21 +498,19 @@ dependencies = [
  "arkhe-rag",
  "arkhe-runtime",
  "arkhe-supervisor",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "arkhe-wormgraph",
  "async-trait",
  "axum 0.8.9",
  "axum-keycloak-auth",
- "axum-prometheus",
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "hex",
  "http-body-util",
  "jsonwebtoken",
  "metrics",
- "metrics-exporter-prometheus",
  "opentelemetry",
- "opentelemetry-otlp",
  "opentelemetry_sdk",
  "pgvector",
  "rand 0.8.8",
@@ -525,8 +523,6 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -573,9 +569,6 @@ dependencies = [
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -583,8 +576,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -919,16 +910,11 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
  "hex",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1291,9 +1277,6 @@ dependencies = [
  "hex",
  "metrics",
  "metrics-exporter-prometheus",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "rcgen 0.14.12",
  "reqwest 0.12.28",
  "rustls",
@@ -1308,8 +1291,6 @@ dependencies = [
  "tonic",
  "tower 0.5.3",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -1325,16 +1306,11 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "hex",
  "libc",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -4551,7 +4527,17 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
+]
+
+[[package]]
+name = "group"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
+dependencies = [
+ "ff 0.13.1",
+ "rand_core 0.6.4",
+ "subtle",
 ]
 
 [[package]]
@@ -5070,8 +5056,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -5710,8 +5694,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -6919,8 +6901,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]

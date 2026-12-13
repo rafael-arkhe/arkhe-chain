@@ -30,16 +30,12 @@ fn dev_corpus() -> Vec<StoredChunk> {
 fn select_llm() -> (Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>) {
     match AzureOpenAiProvider::from_env() {
         Ok(provider) => {
-            tracing::info!(
-                service = "arkhe-ask",
-                llm = "azure-openai",
-                "selected LLM provider"
-            );
+            tracing::info!(provider = "azure-openai", "configured LLM provider");
             let embedder: Arc<dyn Embedder> = Arc::new(provider.clone());
             (Box::new(provider), Some(embedder))
         }
         Err(reason) => {
-            tracing::warn!(service = "arkhe-ask", llm = "grounded-echo", %reason, "falling back to grounded echo provider");
+            tracing::warn!(provider = "grounded-echo", %reason, "falling back to grounded echo provider");
             (Box::new(EchoProvider), None)
         }
     }
@@ -84,20 +80,15 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
             )
             .expect("valid invariant snapshot");
             tracing::info!(
-                service = "arkhe-ask",
                 store = "hybrid-invariants",
-                "selected hybrid-invariants store (BM25 + pgvector + RRF + overlap; immutable local snapshot)"
+                "configured BM25 + pgvector + RRF + overlap retriever"
             );
             return Box::new(store);
         }
         mode => panic!("unknown ARKHE_RETRIEVER: {mode}"),
     }
     if database_url.is_empty() {
-        tracing::info!(
-            service = "arkhe-ask",
-            store = "in-memory",
-            "selected in-memory dev corpus"
-        );
+        tracing::info!(store = "in-memory", "configured dev corpus store");
         return Box::new(InMemoryStore {
             chunks: dev_corpus(),
         });
@@ -106,7 +97,6 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
         // No embedder means no way to index or search vectors: fail loudly
         // into the dev store rather than silently mis-answering.
         tracing::warn!(
-            service = "arkhe-ask",
             store = "in-memory",
             "DATABASE_URL is set but no AZURE_OPENAI_* embedder; falling back to in-memory (pgvector needs embeddings)"
         );
@@ -114,11 +104,7 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
             chunks: dev_corpus(),
         });
     };
-    tracing::info!(
-        service = "arkhe-ask",
-        store = "pgvector",
-        "selected pgvector store"
-    );
+    tracing::info!(store = "pgvector", "configured pgvector store");
     Box::new(PgVectorStore::lazy(database_url, embedder))
 }
 
@@ -139,16 +125,11 @@ async fn main() {
             let auth = arkhe_ask::auth::KeycloakAuth::from_env()
                 .await
                 .unwrap_or_else(|e| panic!("Keycloak authentication configuration: {e}"));
-            tracing::info!(
-                service = "arkhe-ask",
-                auth = "keycloak-jwt",
-                "configured authentication"
-            );
+            tracing::info!(auth = "keycloak-jwt", "configured authentication mode");
             Some(auth)
         }
         "dev-header" => {
             tracing::warn!(
-                service = "arkhe-ask",
                 auth = "dev-header",
                 "explicit development X-Tenant-Id mode enabled"
             );
@@ -263,7 +244,7 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .unwrap_or_else(|e| panic!("cannot bind {listen}: {e}"));
-    tracing::info!(service = "arkhe-ask", %listen, "arkhe-ask listening");
+    tracing::info!(%listen, "arkhe-ask listening");
     axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
@@ -277,7 +258,5 @@ async fn main() {
             "supervised workers did not drain cleanly"
         );
     }
-    if let Some(guard) = telemetry {
-        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
-    }
+    telemetry.shutdown().await;
 }
