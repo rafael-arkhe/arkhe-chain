@@ -1,3 +1,4 @@
+import ast
 from collections import Counter
 from pathlib import Path
 import tomllib
@@ -5,6 +6,8 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CARGO_LOCK = REPO_ROOT / "Cargo.lock"
+CARGO_TOML = REPO_ROOT / "Cargo.toml"
+COGNITION_CONFORMANCE = REPO_ROOT / "scripts" / "cognition_conformance.py"
 
 
 def find_ambiguous_lockfile_dependencies(lockfile_data: dict) -> list[str]:
@@ -230,6 +233,140 @@ class CargoLockIntegrityTests(unittest.TestCase):
         self.assertEqual(
             find_ambiguous_lockfile_dependencies(same_version_multi_source_qualified),
             [],
+        )
+
+
+def extract_check_call_commands(script_source: str) -> list[list[str]]:
+    """Return tokenized command lists from subprocess.check_call(...) calls."""
+    tree = ast.parse(script_source)
+    commands: list[list[str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "subprocess"
+            and func.attr == "check_call"
+            and node.args
+            and isinstance(node.args[0], ast.List)
+        ):
+            tokens: list[str] = []
+            for elt in node.args[0].elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    tokens.append(elt.value)
+                else:
+                    tokens.append(ast.unparse(elt))
+            commands.append(tokens)
+    return commands
+
+
+class WorkspaceManifestAndConformanceTests(unittest.TestCase):
+    def test_all_workspace_member_manifests_parse_cleanly(self):
+        root_manifest = tomllib.loads(CARGO_TOML.read_text(encoding="utf-8"))
+        members = root_manifest.get("workspace", {}).get("members", [])
+        self.assertGreater(len(members), 0)
+
+        parse_errors: list[str] = []
+        for member in members:
+            manifest_path = REPO_ROOT / member / "Cargo.toml"
+            if not manifest_path.is_file():
+                parse_errors.append(f"{member}: missing Cargo.toml")
+                continue
+            try:
+                tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError as exc:
+                parse_errors.append(f"{member}/Cargo.toml: {exc}")
+
+        self.assertEqual(
+            parse_errors,
+            [],
+            "Found invalid workspace Cargo.toml manifests:\n"
+            + "\n".join(parse_errors),
+        )
+
+    def test_cognition_conformance_covers_all_cognition_crates_without_duplicates(self):
+        root_manifest = tomllib.loads(CARGO_TOML.read_text(encoding="utf-8"))
+        members = root_manifest.get("workspace", {}).get("members", [])
+        cognition_crates = []
+        for member in members:
+            if not member.startswith("cognition/"):
+                continue
+            manifest = tomllib.loads(
+                (REPO_ROOT / member / "Cargo.toml").read_text(encoding="utf-8")
+            )
+            cognition_crates.append(manifest["package"]["name"])
+
+        self.assertGreater(len(cognition_crates), 0)
+
+        commands = extract_check_call_commands(
+            COGNITION_CONFORMANCE.read_text(encoding="utf-8")
+        )
+        self.assertGreater(len(commands), 0)
+
+        # Ensure no identical subprocess.check_call commands are duplicated.
+        cmd_tuples = [tuple(cmd) for cmd in commands]
+        self.assertEqual(
+            len(cmd_tuples),
+            len(set(cmd_tuples)),
+            f"Duplicate subprocess.check_call commands found: {cmd_tuples}",
+        )
+
+        # Collect all crates tested via `cargo test -p <crate>` (excluding targeted --test runs).
+        tested_cognition_crates: list[str] = []
+        runtime_conformance_runs = 0
+        python_bridge_builds = 0
+        pytest_runs = 0
+
+        for cmd in commands:
+            if len(cmd) >= 2 and cmd[0] == "cargo" and cmd[1] == "test":
+                if "--test" in cmd and "cognition_conformance" in cmd:
+                    runtime_conformance_runs += 1
+                    continue
+                for idx, token in enumerate(cmd):
+                    if token == "-p" and idx + 1 < len(cmd):
+                        tested_cognition_crates.append(cmd[idx + 1])
+            elif (
+                len(cmd) >= 2
+                and cmd[0] == "cargo"
+                and cmd[1] == "build"
+                and "arkhe-python-bridge" in cmd
+            ):
+                python_bridge_builds += 1
+            elif "pytest" in cmd:
+                pytest_runs += 1
+
+        self.assertEqual(
+            set(cognition_crates) - set(tested_cognition_crates),
+            set(),
+            "scripts/cognition_conformance.py is missing cognition workspace crates",
+        )
+        crate_counts = Counter(tested_cognition_crates)
+        duplicated_crates = {
+            crate: count
+            for crate, count in crate_counts.items()
+            if crate in cognition_crates and count > 1
+        }
+        self.assertEqual(
+            duplicated_crates,
+            {},
+            f"Duplicate cognition crate test runs found: {duplicated_crates}",
+        )
+        self.assertEqual(
+            python_bridge_builds,
+            1,
+            "arkhe-python-bridge should be built exactly once",
+        )
+        self.assertEqual(
+            runtime_conformance_runs,
+            1,
+            "arkhe-runtime cognition_conformance test should run exactly once",
+        )
+        self.assertEqual(
+            pytest_runs,
+            1,
+            "Python cognition runtime pytest suite should run exactly once",
         )
 
 
