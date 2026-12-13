@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IChatModel} from "./IChatModel.sol";
 import {IERC1271} from "./IERC1271.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
@@ -10,6 +11,10 @@ import {ModelRegistry} from "./ModelRegistry.sol";
 import {PinnedSkillRegistry} from "./PinnedSkillRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 import {WormGraphReceiptAnchor} from "./WormGraphReceiptAnchor.sol";
+
+interface IPolicyRegistryProvider {
+    function policyRegistry() external view returns (AegisPolicyRegistry);
+}
 
 /// @title ActionGate
 /// @notice Portão de execução on-chain do AGIEVM.
@@ -64,6 +69,7 @@ contract ActionGate {
     event PinnedSkillRegistryUpdated(
         address indexed previousRegistry, address indexed newRegistry
     );
+    event PolicyRegistryUpdated(address indexed previousRegistry, address indexed newRegistry);
 
     event ReceiptAnchored(
         bytes32 indexed receiptHash,
@@ -116,6 +122,7 @@ contract ActionGate {
     bytes32 public immutable policyId;
     WormGraphReceiptAnchor public receiptAnchor;
     PinnedSkillRegistry public pinnedSkillRegistry;
+    AegisPolicyRegistry public policyRegistry;
 
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
@@ -207,6 +214,28 @@ contract ActionGate {
         address previous = address(pinnedSkillRegistry);
         pinnedSkillRegistry = pinnedSkillRegistry_;
         emit PinnedSkillRegistryUpdated(previous, address(pinnedSkillRegistry_));
+    }
+
+    /// @notice Configura explicitamente o contrato `AegisPolicyRegistry` para verificação fail-closed de skills.
+    function setPolicyRegistry(AegisPolicyRegistry policyRegistry_) external onlyDeployer {
+        if (address(policyRegistry_) == address(0)) revert ZeroAddress();
+        address previous = address(policyRegistry);
+        policyRegistry = policyRegistry_;
+        emit PolicyRegistryUpdated(previous, address(policyRegistry_));
+    }
+
+    /// @notice Resolve o `AegisPolicyRegistry` vinculado diretamente ou exposto por `safetyPlane`.
+    function resolvePolicyRegistry() public view returns (AegisPolicyRegistry) {
+        if (address(policyRegistry) != address(0)) {
+            return policyRegistry;
+        }
+        try IPolicyRegistryProvider(address(safetyPlane)).policyRegistry() returns (
+            AegisPolicyRegistry resolved
+        ) {
+            return resolved;
+        } catch {
+            return AegisPolicyRegistry(address(0));
+        }
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de ação tipada (inclui `actionType`, `dappName` e `skillHash`).
@@ -650,6 +679,28 @@ contract ActionGate {
             }
             if (skillHash == bytes32(0)) {
                 return (false, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        }
+    }
+
+    /// @dev Valida `(skillId, skillHash)` em modo fail-closed no `AegisPolicyRegistry` resolvido.
+    function _verifyAegisSkill(bytes32 skillId, bytes32 skillHash)
+        internal
+        view
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        AegisPolicyRegistry registry = resolvePolicyRegistry();
+        address registryAddr = address(registry);
+        if (registryAddr == address(0) || registryAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        }
+
+        try registry.verifySkill(skillId, skillHash) returns (bool ok, bytes32 reason) {
+            if (!ok) {
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_UNPINNED_SKILL : reason);
             }
             return (true, ReasonCodes.APPROVED);
         } catch {

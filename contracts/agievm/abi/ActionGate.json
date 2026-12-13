@@ -550,10 +550,36 @@
     },
     {
       "inputs": [],
+      "name": "policyRegistry",
+      "outputs": [
+        {
+          "internalType": "contract AegisPolicyRegistry",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "receiptAnchor",
       "outputs": [
         {
           "internalType": "contract WormGraphReceiptAnchor",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "resolvePolicyRegistry",
+      "outputs": [
+        {
+          "internalType": "contract AegisPolicyRegistry",
           "name": "",
           "type": "address"
         }
@@ -622,6 +648,19 @@
         }
       ],
       "name": "setPinnedSkillRegistry",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "contract AegisPolicyRegistry",
+          "name": "policyRegistry_",
+          "type": "address"
+        }
+      ],
+      "name": "setPolicyRegistry",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -830,6 +869,25 @@
         }
       ],
       "name": "PinnedSkillRegistryUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousRegistry",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newRegistry",
+          "type": "address"
+        }
+      ],
+      "name": "PolicyRegistryUpdated",
       "type": "event"
     },
     {
