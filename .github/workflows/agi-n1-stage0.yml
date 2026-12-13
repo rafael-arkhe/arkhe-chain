@@ -33,7 +33,15 @@ on:
       - '.gitmodules'
       - '.github/actions/setup-foundry/**'
       - '.github/workflows/agi-n1-stage0.yml'
+  schedule:
+    - cron: '0 4 * * *'
   workflow_dispatch:
+    inputs:
+      pinned_block:
+        description: 'Número do bloco pinado na Arbitrum Sepolia para verificação fork M4 do AGI-N1'
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -44,7 +52,7 @@ permissions:
 
 jobs:
   agi-n1-foundry:
-    name: Build & Test (AGI-N1 Stage 0)
+    name: Build, Test & Verify ABIs (AGI-N1 Stage 0)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -59,13 +67,13 @@ jobs:
       - name: Setup SHA-256 verified Foundry
         uses: ./.github/actions/setup-foundry
 
-      - name: Build and run AGI-N1 Stage 0 tests
+      - name: Build and run AGI-N1 Stage 0 unit tests
         working-directory: contracts/agi-n1
         run: |
           forge build --force
-          forge test -vv
+          forge test -vv --no-match-path "**/fork/*"
 
-      - name: Verify Foundry ABI drift
+      - name: Verify deterministic AGI-N1 ABI exports have no drift
         run: python3 contracts/agi-n1/scripts/export_abis.py --check
 
   agi-n1-copilot-python:
@@ -96,3 +104,33 @@ jobs:
 
       - name: Run AGI-N1 copilot unit and live Anvil tests
         run: python3 -m pytest cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v
+
+  agi-n1-m4-fork:
+    name: M4 Arbitrum Sepolia Fork Verification (AGI-N1)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository with pinned Foundry submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup SHA-256 verified Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Run fail-closed M4 Arbitrum Sepolia fork verification
+        working-directory: contracts/agi-n1
+        env:
+          RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+          PINNED_BLOCK: ${{ inputs.pinned_block || vars.AGI_N1_M4_PINNED_BLOCK || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RPC_URL}" ] || [ -z "${PINNED_BLOCK}" ]; then
+            echo "::error::Falha fechada no teste fork M4: configure ARBITRUM_SEPOLIA_RPC_URL (RPC_URL) e PINNED_BLOCK."
+            exit 1
+          fi
+          forge test -vv --match-path "**/fork/AgiN1Fork.t.sol"

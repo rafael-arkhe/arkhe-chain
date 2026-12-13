@@ -1,22 +1,29 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a",
-      "contract": "AgiN1ActionGate",
+      "abi_sha256": "866dd11a0015cb76c8d1d5e6f386e5a0bfd1d8f1a40fa49a64eb964575e8517f",
       "file": "ActionGate.json",
+      "file_sha256": "f3961418960d6a3d6dbcac1fd6d3a528f1fbe97ce27b20d3f2163ed5d58a206d"
+    },
+    "AgiN1ActionGate": {
+      "abi_sha256": "4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a",
+      "file": "AgiN1ActionGate.json",
       "file_sha256": "3664ea1eea99ec096d5d555e139917813486b0c2e99a08e37a89231b4ced5e9c"
+    },
+    "AgiN1SafetyPlane": {
+      "abi_sha256": "d3d6590190f74a8eebd473bbd0d9fad3fcfe64bccfb38a18c819d2dc738e3b7e",
+      "file": "AgiN1SafetyPlane.json",
+      "file_sha256": "4c907941b90b547d447e144d9e5b3a10150803cfd501881fc8bf3c11fbed12b8"
     },
     "ModelVersionRegistry": {
       "abi_sha256": "a8570b0ee94df85d7e360ce066b967639f581ec16266dc2c50122b316457b513",
-      "contract": "ModelVersionRegistry",
       "file": "ModelVersionRegistry.json",
       "file_sha256": "3ab2801f0547f0fa075bb58849b09c3b9b2d01b40040453d8562bf319b37cd57"
     },
     "SafetyPlane": {
-      "abi_sha256": "d3d6590190f74a8eebd473bbd0d9fad3fcfe64bccfb38a18c819d2dc738e3b7e",
-      "contract": "AgiN1SafetyPlane",
+      "abi_sha256": "56f6f28bc30336c867966f72be971bd800e79971011bfd6dc06f6b3aa07d3e06",
       "file": "SafetyPlane.json",
-      "file_sha256": "4c907941b90b547d447e144d9e5b3a10150803cfd501881fc8bf3c11fbed12b8"
+      "file_sha256": "4198118394d3449e1a5480c7504a5f51cb5e0e961b62be193162913d0e25cadd"
     }
   },
   "evm_version": "cancun",

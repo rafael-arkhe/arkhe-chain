@@ -3,10 +3,8 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Check,
   CheckCircle2,
   Clock3,
-  Copy,
   Download,
   Eye,
   EyeOff,
@@ -17,12 +15,13 @@ import {
   ShieldCheck,
   Trash2,
   UserPlus,
-  X,
   XCircle,
 } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
 import { Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { SlideOverDialog } from '@/components/slide-over-dialog';
+import { useAnnounce } from '@/components/providers';
 
 type RoleHistoryEntry = {
   role: 'owner' | 'author' | 'reviewer';
@@ -167,11 +166,14 @@ function formatDateShort(iso: string | null): string {
 
 export default function EquipePage() {
   const queryClient = useQueryClient();
+  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const isOwner = user.data?.role === 'owner';
 
   const [activeTab, setActiveTab] = useState<EquipeTab>('members');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const lastMemberTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const lastBatchTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   // Members filters & pagination
   const [memberSearch, setMemberSearch] = useState('');
@@ -179,7 +181,6 @@ export default function EquipePage() {
   const [memberStatus, setMemberStatus] = useState('all');
   const [memberPage, setMemberPage] = useState(1);
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
-  const [drawerDismissed, setDrawerDismissed] = useState(false);
 
   // Invitations filters & pagination
   const [inviteSearch, setInviteSearch] = useState('');
@@ -189,6 +190,9 @@ export default function EquipePage() {
 
   // Batch invite composer state
   const [showBatchForm, setShowBatchForm] = useState(false);
+  const batchToggleRef = useRef<HTMLButtonElement>(null);
+  const batchTriggerRef = useRef<HTMLElement | null>(null);
+  const batchCloseBtnRef = useRef<HTMLButtonElement>(null);
   const [batchRows, setBatchRows] = useState<Array<{ email: string; role: 'author' | 'reviewer' }>>([
     { email: '', role: 'author' },
     { email: '', role: 'reviewer' },
@@ -196,7 +200,6 @@ export default function EquipePage() {
   const [issuedInvites, setIssuedInvites] = useState<IssuedInvitation[]>([]);
   const [batchErrors, setBatchErrors] = useState<Array<{ email: string; role: string; error: string }>>([]);
   const [revealedTokens, setRevealedTokens] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<string>('');
 
   // Drawer role change & account action state
   const [targetRole, setTargetRole] = useState<'author' | 'reviewer'>('reviewer');
@@ -224,18 +227,6 @@ export default function EquipePage() {
       setShowBatchForm(true);
     }
   }, []);
-
-  // Close slide-over drawer on Escape
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && selectedMemberId) {
-        setSelectedMemberId(null);
-        setDrawerDismissed(true);
-      }
-    }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedMemberId]);
 
   const memberParams = new URLSearchParams({
     page: String(memberPage),
@@ -271,16 +262,7 @@ export default function EquipePage() {
     enabled: isOwner && activeTab === 'activations',
   });
 
-  // Auto-select first non-owner member (or first member) on initial load so drawer matches approved mockup
   const membersList = membersQuery.data?.members || [];
-  useEffect(() => {
-    if (drawerDismissed || selectedMemberId || membersList.length === 0) return;
-    const initial = membersList.find(m => m.role !== 'owner') || membersList[0];
-    if (initial) {
-      setSelectedMemberId(initial.id);
-      setTargetRole(initial.role === 'author' ? 'reviewer' : 'author');
-    }
-  }, [membersList, selectedMemberId, drawerDismissed]);
 
   const selectedMember = membersList.find(m => m.id === selectedMemberId) || null;
   const memberRecoveries =
@@ -317,10 +299,11 @@ export default function EquipePage() {
     }
   }
 
-  async function copyText(text: string, id: string) {
+  async function copyText(text: string, id: string, announcement?: string) {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
+      announce(announcement || 'Copiado para a área de transferência.');
       setTimeout(() => setCopiedId(prev => (prev === id ? '' : prev)), 1800);
     } catch {
       setError('Não foi possível copiar para a área de transferência.');
@@ -364,15 +347,20 @@ export default function EquipePage() {
             Exportar confiança v2
           </a>
           <button
+            ref={batchToggleBtnRef}
             type="button"
             className="button"
-            onClick={() => {
+            aria-expanded={showBatchForm}
+            aria-controls={showBatchForm ? 'equipe-batch-dialog' : undefined}
+            aria-haspopup="dialog"
+            onClick={event => {
+              lastBatchTriggerRef.current = event.currentTarget;
               setShowBatchForm(open => !open);
               setError('');
               setSuccess('');
             }}
           >
-            <UserPlus size={16} />
+            <UserPlus size={16} aria-hidden="true" />
             Convidar em lote
           </button>
         </div>
@@ -380,179 +368,191 @@ export default function EquipePage() {
       <p className="equipe-subtitle">
         Gestão de membros, papéis fiduciários e chaves criptográficas locais.
       </p>
+      <span className="sr-only" role="status" aria-live="polite">
+        {copyAnnouncement}
+      </span>
 
       {error ? <Notice error>{error}</Notice> : null}
       {success ? <Notice>{success}</Notice> : null}
 
-      {/* Batch Invitation Panel */}
-      {showBatchForm ? (
-        <section className="panel equipe-batch-panel" aria-label="Convite em lote">
-          <div className="equipe-batch-header">
-            <div>
-              <h2>Convidar em lote</h2>
-              <p>
-                Emita códigos de uso único para autores e revisores de uma só vez. Nenhum convite
-                concede governança.
-              </p>
-            </div>
-            <button
-              type="button"
-              className="equipe-icon-btn"
-              aria-label="Fechar convite em lote"
-              onClick={() => setShowBatchForm(false)}
-            >
-              <X size={18} />
-            </button>
-          </div>
-          <form
-            onSubmit={event => {
-              event.preventDefault();
-              const items = batchRows
-                .map(row => ({ email: row.email.trim(), role: row.role }))
-                .filter(row => row.email.length > 0);
-              if (items.length === 0) {
-                setError('Informe ao menos um e-mail corporativo.');
-                return;
-              }
-              void runOperation(async () => {
-                const result = await api<BatchInviteResponse>('team/invitations/batch', { items });
-                setIssuedInvites(result.issued);
-                setBatchErrors(result.errors || []);
-                setRevealedTokens({});
-                setBatchRows([
-                  { email: '', role: 'author' },
-                  { email: '', role: 'reviewer' },
-                ]);
-                setSuccess(
-                  `${result.issued.length} convite(s) emitido(s). Copie e entregue cada código por canal confiável.`,
-                );
-              });
-            }}
-          >
-            <div className="equipe-batch-rows">
-              {batchRows.map((row, idx) => (
+      {/* Batch Invitation Slide-over Dialog */}
+      <SlideOverDialog
+        id="equipe-batch-dialog"
+        open={showBatchForm}
+        onOpenChange={setShowBatchForm}
+        title="Convidar em lote"
+        description="Emita códigos de uso único para autores e revisores de uma só vez. Nenhum convite concede governança."
+        closeLabel="Fechar convite em lote"
+        className="equipe-batch-dialog"
+        returnFocusTo={lastBatchTriggerRef}
+      >
+        {error ? <Notice error>{error}</Notice> : null}
+        {success ? <Notice>{success}</Notice> : null}
+        <form
+          onSubmit={event => {
+            event.preventDefault();
+            const items = batchRows
+              .map(row => ({ email: row.email.trim(), role: row.role }))
+              .filter(row => row.email.length > 0);
+            if (items.length === 0) {
+              setError('Informe ao menos um e-mail corporativo.');
+              return;
+            }
+            void runOperation(async () => {
+              const result = await api<BatchInviteResponse>('team/invitations/batch', { items });
+              setIssuedInvites(result.issued);
+              setBatchErrors(result.errors || []);
+              setRevealedTokens({});
+              setBatchRows([
+                { email: '', role: 'author' },
+                { email: '', role: 'reviewer' },
+              ]);
+              setSuccess(
+                `${result.issued.length} convite(s) emitido(s). Copie e entregue cada código por canal confiável.`,
+              );
+            });
+          }}
+        >
+          <div className="equipe-batch-rows">
+            {batchRows.map((row, idx) => {
+              const emailId = `batch-invite-email-${idx}`;
+              const roleId = `batch-invite-role-${idx}`;
+              return (
                 <div className="equipe-batch-row" key={idx}>
-                  <input
-                    type="email"
-                    aria-label={`E-mail do convite ${idx + 1}`}
-                    placeholder="pessoa@empresa.com"
-                    maxLength={254}
-                    value={row.email}
-                    disabled={busy}
-                    onChange={event => {
-                      const next = [...batchRows];
-                      next[idx] = { ...next[idx], email: event.target.value };
-                      setBatchRows(next);
-                    }}
-                  />
-                  <select
-                    aria-label={`Papel do convite ${idx + 1}`}
-                    value={row.role}
-                    disabled={busy}
-                    onChange={event => {
-                      const next = [...batchRows];
-                      next[idx] = {
-                        ...next[idx],
-                        role: event.target.value as 'author' | 'reviewer',
-                      };
-                      setBatchRows(next);
-                    }}
-                  >
-                    <option value="author">Autoria</option>
-                    <option value="reviewer">Revisão</option>
-                  </select>
+                  <div className="equipe-batch-field">
+                    <label htmlFor={emailId}>E-mail do convite {idx + 1}</label>
+                    <input
+                      id={emailId}
+                      type="email"
+                      placeholder="pessoa@empresa.com"
+                      maxLength={254}
+                      value={row.email}
+                      disabled={busy}
+                      onChange={event => {
+                        const next = [...batchRows];
+                        next[idx] = { ...next[idx], email: event.target.value };
+                        setBatchRows(next);
+                      }}
+                    />
+                  </div>
+                  <div className="equipe-batch-field">
+                    <label htmlFor={roleId}>Papel do convite {idx + 1}</label>
+                    <select
+                      id={roleId}
+                      value={row.role}
+                      disabled={busy}
+                      onChange={event => {
+                        const next = [...batchRows];
+                        next[idx] = {
+                          ...next[idx],
+                          role: event.target.value as 'author' | 'reviewer',
+                        };
+                        setBatchRows(next);
+                      }}
+                    >
+                      <option value="author">Autoria</option>
+                      <option value="reviewer">Revisão</option>
+                    </select>
+                  </div>
                   <button
                     type="button"
-                    className="equipe-icon-btn"
+                    className="equipe-icon-btn equipe-batch-remove-btn"
                     aria-label={`Remover linha ${idx + 1}`}
                     disabled={busy || batchRows.length <= 1}
                     onClick={() => setBatchRows(rows => rows.filter((_, i) => i !== idx))}
                   >
-                    <Trash2 size={16} />
+                    <Trash2 size={16} aria-hidden="true" />
                   </button>
                 </div>
+              );
+            })}
+          </div>
+          <div className="equipe-batch-footer">
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy || batchRows.length >= 50}
+              onClick={() => setBatchRows(rows => [...rows, { email: '', role: 'author' }])}
+            >
+              <Plus size={15} />
+              Adicionar linha
+            </button>
+            <button type="submit" className="button" disabled={busy}>
+              <UserPlus size={15} />
+              {busy ? 'Emitindo convites…' : 'Gerar convites em lote'}
+            </button>
+          </div>
+        </form>
+
+        {batchErrors.length > 0 ? (
+          <div style={{ marginTop: 14 }}>
+            <Notice error>
+              {batchErrors.map((item, i) => (
+                <div key={i}>
+                  <strong>{item.email || 'Linha inválida'}</strong>: {item.error}
+                </div>
               ))}
-            </div>
-            <div className="equipe-batch-footer">
-              <button
-                type="button"
-                className="button secondary"
-                disabled={busy || batchRows.length >= 50}
-                onClick={() => setBatchRows(rows => [...rows, { email: '', role: 'author' }])}
-              >
-                <Plus size={15} />
-                Adicionar linha
-              </button>
-              <button type="submit" className="button" disabled={busy}>
-                <UserPlus size={15} />
-                {busy ? 'Emitindo convites…' : 'Gerar convites em lote'}
-              </button>
-            </div>
-          </form>
+            </Notice>
+          </div>
+        ) : null}
 
-          {batchErrors.length > 0 ? (
-            <div style={{ marginTop: 14 }}>
-              <Notice error>
-                {batchErrors.map((item, i) => (
-                  <div key={i}>
-                    <strong>{item.email || 'Linha inválida'}</strong>: {item.error}
-                  </div>
-                ))}
-              </Notice>
-            </div>
-          ) : null}
-
-          {issuedInvites.length > 0 ? (
-            <div className="equipe-issued-list" aria-label="Códigos de convite emitidos">
-              {issuedInvites.map(item => {
-                const visible = Boolean(revealedTokens[item.id]);
-                const isCopied = copiedId === item.id;
-                return (
-                  <div className="equipe-issued-item" key={item.id}>
-                    <div>
-                      <strong>{item.email}</strong>{' '}
-                      <span className={`equipe-role-badge role-${item.role}`}>
-                        {roleLabel(item.role)}
-                      </span>
-                      <div className="equipe-member-email">
-                        Válido até {new Date(item.expiresAt).toLocaleString('pt-BR')} · oriente a
-                        pessoa a abrir <strong>/registro</strong>
-                      </div>
-                    </div>
-                    <div className="equipe-issued-code-wrap">
-                      <input
-                        type={visible ? 'text' : 'password'}
-                        readOnly
-                        aria-label={`Código de convite para ${item.email}`}
-                        value={item.token}
-                        autoComplete="off"
-                      />
-                      <button
-                        type="button"
-                        className="equipe-icon-btn"
-                        aria-label={visible ? 'Ocultar código' : 'Mostrar código'}
-                        onClick={() =>
-                          setRevealedTokens(prev => ({ ...prev, [item.id]: !prev[item.id] }))
-                        }
-                      >
-                        {visible ? <EyeOff size={16} /> : <Eye size={16} />}
-                      </button>
-                      <button
-                        type="button"
-                        className="button secondary"
-                        onClick={() => void copyText(item.token, item.id)}
-                      >
-                        {isCopied ? <Check size={14} /> : <Copy size={14} />}
-                        {isCopied ? 'Copiado' : 'Copiar código'}
-                      </button>
+        {issuedInvites.length > 0 ? (
+          <div className="equipe-issued-list" aria-label="Códigos de convite emitidos">
+            {issuedInvites.map(item => {
+              const visible = Boolean(revealedTokens[item.id]);
+              const isCopied = copiedId === item.id;
+              return (
+                <div className="equipe-issued-item" key={item.id}>
+                  <div>
+                    <strong>{item.email}</strong>{' '}
+                    <span className={`equipe-role-badge role-${item.role}`}>
+                      {roleLabel(item.role)}
+                    </span>
+                    <div className="equipe-member-email">
+                      Válido até {new Date(item.expiresAt).toLocaleString('pt-BR')} · oriente a
+                      pessoa a abrir <strong>/registro</strong>
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
+                  <div className="equipe-issued-code-wrap">
+                    <input
+                      type={visible ? 'text' : 'password'}
+                      readOnly
+                      aria-label={`Código de convite para ${item.email}`}
+                      value={item.token}
+                      autoComplete="off"
+                    />
+                    <button
+                      type="button"
+                      className="equipe-icon-btn"
+                      aria-label={visible ? 'Ocultar código' : 'Mostrar código'}
+                      aria-pressed={visible}
+                      onClick={() =>
+                        setRevealedTokens(prev => ({ ...prev, [item.id]: !prev[item.id] }))
+                      }
+                    >
+                      {visible ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() =>
+                        void copyText(
+                          item.token,
+                          item.id,
+                          `Código de convite para ${item.email} copiado.`,
+                        )
+                      }
+                    >
+                      {isCopied ? <Check size={14} /> : <Copy size={14} />}
+                      {isCopied ? 'Copiado' : 'Copiar código'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+      </SlideOverDialog>
 
       {/* Sub-tab Bar */}
       <div className="equipe-tabs" role="tablist" aria-label="Abas de gestão da equipe">
@@ -612,7 +612,7 @@ export default function EquipePage() {
           role="tabpanel"
           id="panel-members"
           aria-labelledby="tab-members"
-          className={'equipe-split' + (selectedMember ? ' has-drawer' : '')}
+          className="equipe-split"
         >
           <section className="equipe-primary">
             <div className="equipe-toolbar">
@@ -681,24 +681,27 @@ export default function EquipePage() {
                     <tbody>
                       {membersList.map(member => {
                         const isSelected = selectedMember?.id === member.id;
-                        const fpCopyKey = `fp-${member.id}`;
                         return (
-                          <tr
-                            key={member.id}
-                            className={'clickable' + (isSelected ? ' selected' : '')}
-                            onClick={() => {
-                              setSelectedMemberId(member.id);
-                              setDrawerDismissed(false);
-                              setTargetRole(member.role === 'author' ? 'reviewer' : 'author');
-                              setRecoveryRequestId('');
-                              setRecoveryToken('');
-                              setError('');
-                              setSuccess('');
-                            }}
-                          >
+                          <tr key={member.id} className={isSelected ? 'selected' : undefined}>
                             <td>
-                              <div className="equipe-member-name">{member.name}</div>
-                              <div className="equipe-member-email">{member.email}</div>
+                              <button
+                                type="button"
+                                className="equipe-member-trigger"
+                                aria-haspopup="dialog"
+                                aria-expanded={isSelected}
+                                onClick={event => {
+                                  lastMemberTriggerRef.current = event.currentTarget;
+                                  setSelectedMemberId(member.id);
+                                  setTargetRole(member.role === 'author' ? 'reviewer' : 'author');
+                                  setRecoveryRequestId('');
+                                  setRecoveryToken('');
+                                  setError('');
+                                  setSuccess('');
+                                }}
+                              >
+                                <span className="equipe-member-name">{member.name}</span>
+                                <span className="equipe-member-email">{member.email}</span>
+                              </button>
                             </td>
                             <td>
                               <span className={`equipe-role-badge role-${member.role}`}>
@@ -713,15 +716,18 @@ export default function EquipePage() {
                             <td>
                               <div className="equipe-fp-cell">
                                 <span>{shortFingerprint(member.fingerprint)}</span>
-                                <button
-                                  type="button"
+                                <CopyButton
+                                  value={member.fingerprint}
                                   className="equipe-icon-btn"
                                   title="Copiar fingerprint"
                                   aria-label={`Copiar fingerprint de ${member.name}`}
-                                  onClick={event => {
-                                    event.stopPropagation();
-                                    void copyText(member.fingerprint, fpCopyKey);
-                                  }}
+                                  onClick={() =>
+                                    void copyText(
+                                      member.fingerprint,
+                                      fpCopyKey,
+                                      `Fingerprint de ${member.name} copiado.`,
+                                    )
+                                  }
                                 >
                                   {copiedId === fpCopyKey ? <Check size={14} /> : <Copy size={14} />}
                                 </button>
@@ -761,53 +767,57 @@ export default function EquipePage() {
             )}
           </section>
 
-          {/* Right-hand Slide-over Member Inspection Drawer */}
-          {selectedMember ? (
-            <aside className="panel equipe-drawer" aria-label="Inspeção do membro">
-              <div className="equipe-drawer-header">
-                <div>
-                  <div className="equipe-drawer-title-row">
-                    <h2>{selectedMember.name}</h2>
-                    <span className={`equipe-status-pill status-${selectedMember.status}`}>
-                      {selectedMember.status === 'active' ? 'Ativa' : 'Revogada'}
-                    </span>
-                  </div>
-                  <p className="equipe-drawer-email">{selectedMember.email}</p>
-                </div>
-                <button
-                  type="button"
-                  className="equipe-icon-btn"
-                  aria-label="Fechar painel"
-                  onClick={() => {
-                    setSelectedMemberId(null);
-                    setDrawerDismissed(true);
-                  }}
-                >
-                  <X size={18} />
-                </button>
-              </div>
-
-              <div className="equipe-drawer-meta-row">
-                <span>Papel atual</span>
-                <span className={`equipe-role-badge role-${selectedMember.role}`}>
-                  {roleLabel(selectedMember.role)}
+          {/* Right-hand Slide-over Member Inspection Dialog */}
+          <SlideOverDialog
+            id="equipe-member-dialog"
+            open={Boolean(selectedMember)}
+            onOpenChange={open => {
+              if (!open) {
+                setSelectedMemberId(null);
+              }
+            }}
+            title={selectedMember?.name ?? ''}
+            headerExtra={
+              selectedMember ? (
+                <span className={`equipe-status-pill status-${selectedMember.status}`}>
+                  {selectedMember.status === 'active' ? 'Ativa' : 'Revogada'}
                 </span>
-              </div>
-
-              <div className="equipe-fp-box">
-                <div className="equipe-fp-box-head">
-                  <span>FINGERPRINT BLAKE3</span>
-                  <button
-                    type="button"
-                    className="equipe-fp-copy-link"
-                    onClick={() => void copyText(selectedMember.fingerprint, 'drawer-fp')}
-                  >
-                    {copiedId === 'drawer-fp' ? <Check size={13} /> : <Copy size={13} />}
-                    {copiedId === 'drawer-fp' ? 'Copiado' : 'Copiar'}
-                  </button>
+              ) : null
+            }
+            description={selectedMember?.email}
+            closeLabel="Fechar painel"
+            className="equipe-drawer"
+            returnFocusTo={lastMemberTriggerRef}
+          >
+            {selectedMember ? (
+              <>
+                <div className="equipe-drawer-meta-row">
+                  <span>Papel atual</span>
+                  <span className={`equipe-role-badge role-${selectedMember.role}`}>
+                    {roleLabel(selectedMember.role)}
+                  </span>
                 </div>
-                <p className="equipe-fp-value">b3:{selectedMember.fingerprint}</p>
-              </div>
+
+                <div className="equipe-fp-box">
+                  <div className="equipe-fp-box-head">
+                    <span>FINGERPRINT BLAKE3</span>
+                    <button
+                      type="button"
+                      className="equipe-fp-copy-link"
+                      onClick={() =>
+                        void copyText(
+                          selectedMember.fingerprint,
+                          'drawer-fp',
+                          `Fingerprint de ${selectedMember.name} copiado.`,
+                        )
+                      }
+                    >
+                      {copiedId === 'drawer-fp' ? <Check size={13} /> : <Copy size={13} />}
+                      {copiedId === 'drawer-fp' ? 'Copiado' : 'Copiar'}
+                    </button>
+                  </div>
+                  <p className="equipe-fp-value">b3:{selectedMember.fingerprint}</p>
+                </div>
 
               {/* Role History Timeline */}
               <div className="equipe-drawer-section">
@@ -1039,10 +1049,20 @@ export default function EquipePage() {
                             Oriente a pessoa a abrir <strong>/recuperar</strong>.
                           </div>
                         </div>
-                        <button
-                          type="button"
+                        <CopyButton
+                          value={recoveryToken}
+                          label="Copiar código"
+                          copiedLabel="Copiado"
+                          copiedAnnouncement="Código de recuperação copiado."
+                          failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
-                          onClick={() => void copyText(recoveryToken, 'recovery-token')}
+                          onClick={() =>
+                            void copyText(
+                              recoveryToken,
+                              'recovery-token',
+                              'Código de recuperação copiado.',
+                            )
+                          }
                         >
                           {copiedId === 'recovery-token' ? <Check size={14} /> : <Copy size={14} />}
                           {copiedId === 'recovery-token' ? 'Copiado' : 'Copiar código'}
@@ -1059,8 +1079,9 @@ export default function EquipePage() {
                   </Notice>
                 </div>
               )}
-            </aside>
-          ) : null}
+              </>
+            ) : null}
+          </SlideOverDialog>
         </div>
       ) : null}
 
@@ -1192,7 +1213,8 @@ export default function EquipePage() {
                                   type="button"
                                   className="equipe-action-btn"
                                   disabled={busy}
-                                  onClick={() =>
+                                  onClick={event => {
+                                    lastBatchTriggerRef.current = event.currentTarget;
                                     void runOperation(async () => {
                                       const res = await api<BatchInviteResponse>(
                                         'team/invitations/batch',
@@ -1202,8 +1224,8 @@ export default function EquipePage() {
                                       setBatchErrors(res.errors || []);
                                       setShowBatchForm(true);
                                       setSuccess(`Novo convite emitido para ${inv.email}.`);
-                                    })
-                                  }
+                                    });
+                                  }}
                                 >
                                   <RefreshCw size={12} style={{ marginRight: 4 }} />
                                   Reemitir
@@ -1271,6 +1293,7 @@ export default function EquipePage() {
                     <button
                       key={row.id}
                       type="button"
+                      aria-pressed={selectedActivationId === row.id}
                       className={
                         'credential-request-item ' +
                         (selectedActivationId === row.id ? 'selected' : '')

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exporta ABIs JSON determinísticos e versionados da AGI-N1 Stage 0 via `forge inspect`.
+"""Exporta ABIs JSON determinísticos e versionados do AGI-N1 Stage 0 via `forge inspect`.
 
 Uso:
   python3 contracts/agi-n1/scripts/export_abis.py          # regenera contracts/agi-n1/abi/
@@ -20,11 +20,12 @@ from pathlib import Path
 SCHEMA_VERSION = "agi-n1-abi-v1"
 SOLC_VERSION = "0.8.28"
 EVM_VERSION = "cancun"
-# Mapeia o nome lógico de arquivo ABI (padrão ActionGate.json) para o nome do contrato Solidity.
 CONTRACTS: tuple[tuple[str, str], ...] = (
-    ("ActionGate", "AgiN1ActionGate"),
-    ("SafetyPlane", "AgiN1SafetyPlane"),
-    ("ModelVersionRegistry", "ModelVersionRegistry"),
+    ("ActionGate", "src/ActionGate.sol:ActionGate"),
+    ("SafetyPlane", "src/SafetyPlane.sol:SafetyPlane"),
+    ("AgiN1ActionGate", "AgiN1ActionGate.sol:AgiN1ActionGate"),
+    ("AgiN1SafetyPlane", "AgiN1SafetyPlane.sol:AgiN1SafetyPlane"),
+    ("ModelVersionRegistry", "ModelVersionRegistry.sol:ModelVersionRegistry"),
 )
 
 AGI_N1_ROOT = Path(__file__).resolve().parent.parent
@@ -41,10 +42,10 @@ def _find_forge() -> str:
     raise RuntimeError("binário `forge` não encontrado no PATH nem em ~/.local/bin")
 
 
-def inspect_abi(contract_name: str) -> list[dict]:
+def inspect_abi(contract_ref: str) -> list[dict]:
     """Executa `forge inspect <contrato> abi --json` no workspace contracts/agi-n1/."""
     result = subprocess.run(
-        [_find_forge(), "inspect", contract_name, "abi", "--json"],
+        [_find_forge(), "inspect", contract_ref, "abi", "--json"],
         cwd=AGI_N1_ROOT,
         check=True,
         capture_output=True,
@@ -78,13 +79,12 @@ def render_all() -> dict[Path, str]:
     outputs: dict[Path, str] = {}
     manifest_contracts: dict[str, dict[str, str]] = {}
 
-    for logical_name, sol_contract in CONTRACTS:
-        abi = inspect_abi(sol_contract)
-        rendered, abi_sha256 = render_contract_payload(sol_contract, abi)
-        rel_file = f"{logical_name}.json"
+    for contract_name, contract_ref in CONTRACTS:
+        abi = inspect_abi(contract_ref)
+        rendered, abi_sha256 = render_contract_payload(contract_name, abi)
+        rel_file = f"{contract_name}.json"
         outputs[ABI_DIR / rel_file] = rendered
-        manifest_contracts[logical_name] = {
-            "contract": sol_contract,
+        manifest_contracts[contract_name] = {
             "file": rel_file,
             "abi_sha256": abi_sha256,
             "file_sha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
@@ -102,7 +102,7 @@ def render_all() -> dict[Path, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Exporta ou valida ABIs JSON determinísticos da AGI-N1 Stage 0."
+        description="Exporta ou valida ABIs JSON determinísticos do AGI-N1 Stage 0."
     )
     parser.add_argument(
         "--check",
@@ -133,9 +133,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-        print(
-            "ABIs AGI-N1 verificados sem drift (ActionGate, SafetyPlane, ModelVersionRegistry, manifest)."
-        )
+        names = ", ".join(name for name, _ in CONTRACTS)
+        print(f"ABIs AGI-N1 verificados sem drift ({names}, manifest).")
         return 0
 
     ABI_DIR.mkdir(parents=True, exist_ok=True)

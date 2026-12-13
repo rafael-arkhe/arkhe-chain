@@ -27,7 +27,7 @@ contract P256Verifier is ISignatureVerifier {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external view override returns (bool valid, bytes32 reasonCode) {
-        if (signatureScheme != ReasonCodes.SCHEME_P256) {
+        if (signatureScheme != ReasonCodes.SCHEME_P256_SECP256R1) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }
 

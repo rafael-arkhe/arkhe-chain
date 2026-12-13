@@ -31,12 +31,22 @@ describe('EditorTabComponent', () => {
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('arkhe_preflight_v23.py');
     expect(el.textContent).toContain('ARKHE PREFLIGHT v23 — PASS');
-    expect(el.querySelector('[role="alert"]')?.textContent).toContain('JSON inválido');
+    const errorEl = el.querySelector('#ledger-json-error[role="alert"]');
+    expect(errorEl?.textContent).toContain('JSON inválido');
 
     const textarea = el.querySelector('#ledger-json-editor') as HTMLTextAreaElement;
+    expect(textarea.classList.contains('preflight-input-border')).toBe(true);
+    expect(textarea.getAttribute('aria-invalid')).toBe('true');
+    expect(textarea.getAttribute('aria-describedby')).toBe('ledger-json-error');
+
     textarea.value = '{"ok":true}';
     textarea.dispatchEvent(new Event('input'));
     expect(jsonSpy).toHaveBeenCalledWith('{"ok":true}');
+
+    fixture.componentRef.setInput('jsonError', null);
+    fixture.detectChanges();
+    expect(textarea.getAttribute('aria-invalid')).toBeNull();
+    expect(textarea.getAttribute('aria-describedby')).toBeNull();
 
     const buttons = Array.from(el.querySelectorAll('button'));
     buttons.find(b => b.textContent?.includes('Recalcular Hashes Canônicos'))!.click();

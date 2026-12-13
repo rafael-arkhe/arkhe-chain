@@ -1,7 +1,7 @@
 """Cliente do copiloto AGI-N1 para submissão de propostas ao `AgiN1ActionGate` em Anvil.
 
 Reutiliza a camada JSON-RPC e assinatura secp256k1 de `arkhe_runtime.action_gate_client`,
-consome o ABI gerado por Foundry (`contracts/agi-n1/abi/ActionGate.json`) e garante que
+consome o ABI gerado por Foundry (`contracts/agi-n1/abi/AgiN1ActionGate.json`) e garante que
 propostas rejeitadas sejam descartadas antes de alcançar `HumanDecision`.
 """
 
@@ -434,10 +434,10 @@ def compute_receipt_hash_local(
 
 def _default_abi_candidates() -> tuple[Path, ...]:
     here = Path(__file__).resolve()
-    candidates = [here.parent / "abi" / "ActionGate.json"]
-    # Em checkout do monorepo arkhe-chain, prioriza contracts/agi-n1/abi/ActionGate.json.
+    candidates = [here.parent / "abi" / "AgiN1ActionGate.json"]
+    # Em checkout do monorepo arkhe-chain, prioriza contracts/agi-n1/abi/AgiN1ActionGate.json.
     if len(here.parents) >= 5:
-        repo_abi = here.parents[4] / "contracts" / "agi-n1" / "abi" / "ActionGate.json"
+        repo_abi = here.parents[4] / "contracts" / "agi-n1" / "abi" / "AgiN1ActionGate.json"
         candidates.insert(0, repo_abi)
     return tuple(candidates)
 
@@ -447,7 +447,7 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
     if abi_path is not None:
         path = Path(abi_path)
         if not path.is_file():
-            raise FileNotFoundError(f"ABI ActionGate não encontrado em {path}")
+            raise FileNotFoundError(f"ABI AgiN1ActionGate não encontrado em {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     else:
         payload = None
@@ -457,7 +457,7 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
                 break
         if payload is None:
             raise FileNotFoundError(
-                "ABI ActionGate.json não encontrado em contracts/agi-n1/abi nem no pacote"
+                "ABI AgiN1ActionGate.json não encontrado em contracts/agi-n1/abi nem no pacote"
             )
 
     abi = payload.get("abi")

@@ -95,13 +95,13 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
 
     def test_foundry_abi_loaded_and_in_sync_with_packaged_copy(self) -> None:
         repo_root = Path(__file__).resolve().parents[3]
-        foundry_abi = repo_root / "contracts" / "agi-n1" / "abi" / "ActionGate.json"
+        foundry_abi = repo_root / "contracts" / "agi-n1" / "abi" / "AgiN1ActionGate.json"
         packaged_abi = (
             Path(__file__).resolve().parents[1]
             / "arkhe_runtime"
             / "agi_n1_copilot"
             / "abi"
-            / "ActionGate.json"
+            / "AgiN1ActionGate.json"
         )
         self.assertTrue(foundry_abi.is_file(), f"ABI Foundry ausente: {foundry_abi}")
         self.assertTrue(packaged_abi.is_file(), f"ABI empacotado ausente: {packaged_abi}")
@@ -230,7 +230,7 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                         )
 
     def test_live_anvil_agi_n1_action_gate_end_to_end(self) -> None:
-        """Executa submissão real contra `contracts/agi-n1/ActionGate.sol` em Anvil."""
+        """Executa submissão real contra `contracts/agi-n1/AgiN1ActionGate.sol` em Anvil."""
         anvil_bin = _find_binary("anvil")
         forge_bin = _find_binary("forge")
         if not anvil_bin or not forge_bin:
