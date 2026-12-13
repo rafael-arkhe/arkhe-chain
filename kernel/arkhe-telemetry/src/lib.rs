@@ -517,5 +517,17 @@ pub mod http {
     }
 }
 
+/// Flush pending spans and shut down the OpenTelemetry tracer provider with a bounded timeout.
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
 #[cfg(feature = "axum")]
-pub use http::{instrument, instrument_layers, metrics_handle, render_metrics};
+pub mod http {
+    pub use crate::http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+}
+
+#[cfg(feature = "axum")]
+pub use http::{
+    instrument, instrument_layers, instrument_with_service, metrics_handle, render_metrics,
+};
