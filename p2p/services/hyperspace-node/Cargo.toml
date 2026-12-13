@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
-arkhe-telemetry = { package = "arkhe-orchestration-telemetry", path = "../../../orchestration/arkhe-telemetry" }
+arkhe-telemetry.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
 arkhe-crypto.workspace = true
 arkhe-afir.workspace = true

@@ -11,7 +11,10 @@ pub use gate::{
     InterruptSignal, L4GovernanceGate, MetacognitiveProfile, TeleologicalVerdict,
     VerificationOutcome,
 };
-pub use ipc::{dispatch_request, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer};
+pub use ipc::{
+    dispatch_request, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer,
+    MAX_IPC_FRAME_BYTES, MAX_WEIGHT_PAYLOAD_BYTES,
+};
 pub use lease::{
     verify_ed25519_hex, verifying_key_from_hex, GateDecisionLease, HumanQuorumCertificate,
     HumanQuorumSignature, LeaseError, SidecarVerifier, GATE_LEASE_DOMAIN, HUMAN_QUORUM_CERT_DOMAIN,
@@ -20,5 +23,6 @@ pub use lease::{
 pub use ledger::{AuditEventType, AuditLedger, AuditLedgerEntry, LedgerError};
 pub use quorum::{
     current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
-    ProposalEvaluationResult, ProposalRecord,
+    ProposalEvaluationResult, ProposalRecord, WeightGateEvaluationResult, WeightGateStateSnapshot,
+    DEFAULT_WEIGHT_GATE_ID,
 };

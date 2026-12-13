@@ -25,7 +25,7 @@ arkhe-world-model = { path = "../../cognition/arkhe-world-model", optional = tru
 arkhe-learning = { path = "../../cognition/arkhe-learning", optional = true }
 arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
-arkhe-telemetry = { workspace = true, features = ["axum"] }
+arkhe-telemetry = { workspace = true, features = ["axum", "http"] }
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal"] }
 tonic = { version = "0.12", features = ["transport", "tls"] }
 tracing.workspace = true
@@ -44,13 +44,11 @@ async-trait.workspace = true
 clap.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
-tracing-subscriber.workspace = true
 tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
 metrics = "0.24"
-axum-prometheus = "0.10.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 
 [features]

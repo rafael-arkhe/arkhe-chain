@@ -3,8 +3,10 @@
 use arkhe_cognition_sdk::{
     worker::WorkerExecutionRecord, CanonicalEncode, Digest32, EvidenceReader,
 };
-use serde::Serialize;
-use std::collections::HashSet;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 
 pub mod gate;
 pub mod self_model;

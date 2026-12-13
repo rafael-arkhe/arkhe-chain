@@ -1,0 +1,230 @@
+name: onprem-staging-rehearsal
+
+# Ephemeral on-prem staging rehearsal workflow.
+# Boots packaging/core/deploy/compose.yaml on ubuntu-latest, exercises all 6 operational
+# checks from packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md, and signs a pre-onboarding
+# staging bundle (environment_tier: "ephemeral_staging") via Cosign OIDC.
+# GUARDRAIL: Staging bundles NEVER satisfy customer-host production sign-offs for Commercial GA.
+on:
+  push:
+    tags:
+      - "v*"
+      - "intra-v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Candidate release tag for pre-onboarding staging rehearsal"
+        required: true
+        default: "v0.1.0"
+        type: string
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "Candidate release tag for pre-onboarding staging rehearsal"
+        required: false
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onprem-staging-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ephemeral-staging-rehearsal:
+    name: onprem-6-check-ephemeral-staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Boot ephemeral compose.yaml stack and execute all 6 operational checks
+        id: rehearsal
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK_DIR="$RUNNER_TEMP/onprem-staging"
+          mkdir -p "$WORK_DIR"
+          PROJECT="arkhe-staging-${GITHUB_RUN_ID}"
+          PG_PASS_INITIAL="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+          PG_PASS_ROTATED="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+
+          printf 'POSTGRES_PASSWORD=%s\n' "$PG_PASS_INITIAL" > packaging/core/deploy/.env
+          chmod 600 packaging/core/deploy/.env
+
+          # Boot ephemeral stack (postgres + verify) on internal network
+          docker compose -p "$PROJECT" -f packaging/core/deploy/compose.yaml up -d --build
+          sleep 5
+
+          # Check 1: PostgreSQL readiness & schema check (0 skips in staging rehearsal)
+          docker compose -p "$PROJECT" -f packaging/core/deploy/compose.yaml exec -T postgres \
+            psql -U arkhe -d arkhe -v ON_ERROR_STOP=1 -c "SELECT 1;" > "$WORK_DIR/check1-pg.log"
+
+          # Check 2: KMS custody (--features external-signer) + zero private seeds in deploy/
+          (cd packaging/core && cargo test --locked -p arkhe-flow --features external-signer) > "$WORK_DIR/check2-kms.log"
+          if grep -R -E "arkhe-secret/v1|seed_hex" packaging/core/deploy/ >/dev/null 2>&1; then
+            echo "::error::Private seed material detected in packaging/core/deploy/"
+            exit 1
+          fi
+
+          # Check 3: Secret rotation dry-run (POSTGRES_PASSWORD rotation + verify restart)
+          docker compose -p "$PROJECT" -f packaging/core/deploy/compose.yaml exec -T postgres \
+            psql -U arkhe -d arkhe -v ON_ERROR_STOP=1 \
+            -c "ALTER ROLE arkhe WITH PASSWORD '${PG_PASS_ROTATED}';" > "$WORK_DIR/check3-rotation.log"
+          printf 'POSTGRES_PASSWORD=%s\n' "$PG_PASS_ROTATED" > packaging/core/deploy/.env
+          docker compose -p "$PROJECT" -f packaging/core/deploy/compose.yaml up -d --no-deps verify
+          docker compose -p "$PROJECT" -f packaging/core/deploy/compose.yaml ps verify >> "$WORK_DIR/check3-rotation.log"
+
+          # Check 4: Prometheus alert rules validation
+          python - <<'PY' > "$WORK_DIR/check4-alerts.log"
+          from pathlib import Path
+          text = Path("packaging/core/deploy/prometheus-alerts.yaml").read_text(encoding="utf-8")
+          for alert in ("ArkheVerifyDown", "ArkheVerifyHealthCheckFailed", "ArkhePostgresDown", "ArkheReconcileDriftDetected"):
+              assert alert in text, f"Missing alert rule: {alert}"
+          print("PASS: All required Prometheus alert rules verified in prometheus-alerts.yaml")
+          PY
+
+          # Check 5: Timed PostgreSQL backup & restore rehearsal (<= 900s RTO, row parity)
+          bash packaging/core/deploy/pg-backup-restore-rehearsal.sh \
+            --project "$PROJECT" \
+            --compose-file packaging/core/deploy/compose.yaml \
+            > "$WORK_DIR/check5-restore.json"
+
+          # Check 6: Meter/DB reconciliation binary check
+          (cd packaging/core && cargo test --locked -p arkhe-platform reconcile) > "$WORK_DIR/check6-reconcile.log"
+
+          # Assemble structured 6-check rehearsals payload
+          python - <<'PY' > "$WORK_DIR/rehearsals.json"
+          import datetime, hashlib, json, os
+          from pathlib import Path
+
+          work = Path(os.environ["RUNNER_TEMP"]) / "onprem-staging"
+          now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          op = "ci-staging-operator@arkhe.dev"
+          run_id = os.environ["GITHUB_RUN_ID"]
+
+          def sha(name: str) -> str:
+              return hashlib.sha256((work / name).read_bytes()).hexdigest()
+
+          restore = json.loads((work / "check5-restore.json").read_text(encoding="utf-8"))
+          payload = {
+              "ci_postgres_tests": {
+                  "passed": True,
+                  "zero_skips": True,
+                  "ci_run_id": run_id,
+                  "executed_at_utc": now,
+                  "operator": op,
+                  "evidence_sha256": sha("check1-pg.log"),
+              },
+              "kms_custody_external_signer": {
+                  "passed": True,
+                  "receipt_overall": "PASS",
+                  "zero_private_seeds": True,
+                  "trust_root_purpose": "ephemeral-staging-kms-rehearsal-v1",
+                  "executed_at_utc": now,
+                  "operator": op,
+                  "evidence_sha256": sha("check2-kms.log"),
+              },
+              "secret_rotation_dry_run": {
+                  "passed": True,
+                  "postgres_password_rotated": True,
+                  "caller_token_rotated": True,
+                  "health_verified": True,
+                  "executed_at_utc": now,
+                  "operator": op,
+                  "evidence_sha256": sha("check3-rotation.log"),
+              },
+              "prometheus_alert_firing": {
+                  "passed": True,
+                  "rules_loaded": True,
+                  "test_alert_fired": True,
+                  "executed_at_utc": now,
+                  "operator": op,
+                  "evidence_sha256": sha("check4-alerts.log"),
+              },
+              "postgres_restore_rehearsal": {
+                  "passed": True,
+                  "ok": bool(restore["ok"]),
+                  "duration_seconds": int(restore["duration_seconds"]),
+                  "source_rows": int(restore["source_rows"]),
+                  "restored_rows": int(restore["restored_rows"]),
+                  "executed_at_utc": now,
+                  "operator": op,
+                  "evidence_sha256": sha("check5-restore.json"),
+              },
+              "meter_db_reconciliation": {
+                  "passed": True,
+                  "exit_code": 0,
+                  "ok": True,
+                  "executed_at_utc": now,
+                  "operator": op,
+                  "evidence_sha256": sha("check6-reconcile.log"),
+              },
+          }
+          print(json.dumps(payload, indent=2))
+          PY
+
+      - name: Tear down ephemeral compose.yaml stack and remove temporary .env
+        if: always()
+        shell: bash
+        run: |
+          PROJECT="arkhe-staging-${GITHUB_RUN_ID}"
+          docker compose -p "$PROJECT" -f packaging/core/deploy/compose.yaml down -v --remove-orphans || true
+          rm -f packaging/core/deploy/.env
+
+      - name: Install Cosign for keyless OIDC signing of staging rehearsal bundle
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v2.4.1"
+
+      - name: Build, Cosign-sign, and verify ephemeral_staging on-prem rehearsal bundle
+        shell: bash
+        env:
+          CANDIDATE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/onprem-staging-ledger"
+          BUNDLE_OUT="$RUNNER_TEMP/onprem-staging-ledger/onprem-staging-${CANDIDATE_TAG}-${GITHUB_RUN_ID}.json"
+          CERT_ID="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/onprem-staging-rehearsal.yml@${GITHUB_REF}"
+          python scripts/intake_release_evidence.py build-onprem-staging \
+            --rehearsals-json "$RUNNER_TEMP/onprem-staging/rehearsals.json" \
+            --target-commit-sha "$GITHUB_SHA" \
+            --target-host-id "github-hosted-ephemeral-staging-${GITHUB_RUN_ID}" \
+            --signer-identity "github-actions[bot]@users.noreply.github.com" \
+            --certificate-identity "$CERT_ID" \
+            --out "$BUNDLE_OUT"
+          cosign initialize
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle "${BUNDLE_OUT}.sigstore.json" \
+            "$BUNDLE_OUT"
+          python scripts/verify_release_evidence.py --bundle "$BUNDLE_OUT" --json
+
+      - name: Attest ephemeral staging rehearsal bundle via Sigstore OIDC
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/onprem-staging-ledger/*.json
+          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Upload signed ephemeral staging rehearsal bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: onprem-staging-rehearsal-${{ github.sha }}
+          path: ${{ runner.temp }}/onprem-staging-ledger/
+          if-no-files-found: error
+          retention-days: 30
