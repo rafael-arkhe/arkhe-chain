@@ -55,6 +55,11 @@ test('Express SSR server wires strict offline Content-Security-Policy headers', 
     const directives = parseCsp(cspHeader);
     assert.deepEqual(directives.get('font-src'), ["'self'"]);
     assert.deepEqual(directives.get('style-src'), ["'self'", "'unsafe-inline'"]);
+    assert.deepEqual(directives.get('script-src'), ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"]);
+    assert.ok(
+      !directives.get('script-src')?.includes("'unsafe-eval'"),
+      'script-src must not permit unsafe-eval',
+    );
     assert.ok(
       directives.get('connect-src')?.includes('http://127.0.0.1:*'),
       'Expected connect-src to allow localhost Solana RPC calls',

@@ -1,7 +1,7 @@
 import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
-import {ArkheLedger, C2PAManifestDetail, PreflightCheck, PreflightVerificationReport} from '../models/arkhe.types';
-import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
+import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
+import {C2paVerifiedStatus, LocalJumbfNotice} from '../models/tab-views.types';
 import {SampleScenario} from '../services/sample-ledgers';
 import {AccessibleFileUploadComponent} from './accessible-file-upload.component';
 
@@ -11,318 +11,103 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
   imports: [MatIconModule, AccessibleFileUploadComponent],
   template: `
     <div class="space-y-6">
-      <!-- Split-Pane Landing Verification Bar (Asymmetric 7/5 Grid) -->
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch" data-testid="landing-verification-bar">
-        <!-- Left Column (7 cols): Drag-and-Drop Intake + File Queue -->
-        <div class="lg:col-span-7 flex flex-col gap-4">
-          <section class="bg-slate-900/75 backdrop-blur-md border border-slate-800 rounded-2xl p-5 flex flex-col gap-4">
-            <div class="flex items-center justify-between gap-2">
-              <h2 class="text-sm font-semibold text-white">Enviar Arquivos para Inspeção Local</h2>
-              <span class="text-[11px] font-mono text-slate-400">SHA-256 · C2PA v2.4</span>
-            </div>
+      <!-- Compact Horizontal Intake Strip (Drag & Drop Audio + JSON Ledger) -->
+      <app-accessible-file-upload
+        inputId="landing-intake-file-input"
+        variant="dropzone"
+        label="Importar Arquivos"
+        srLabelSuffix="de áudio ou Ledger JSON para verificação rápida"
+        tooltip="Arraste ou selecione arquivos WAV, MP3, FLAC, M4A ou Ledger JSON"
+        accept="audio/*,.json,application/json"
+        [multiple]="true"
+        dropHint="Arraste áudio ou Ledger JSON aqui para verificação rápida"
+        formatHint="WAV · MP3 · FLAC · M4A · JSON"
+        (filesSelected)="intakeFilesSelected.emit($event)"
+        (unsupportedFilesDropped)="unsupportedIntakeFiles.emit($event)" />
 
-            <app-accessible-file-upload
-              variant="dropzone"
-              inputId="landing-multi-upload-input"
-              icon="cloud_upload"
-              [multiple]="true"
-              accept="audio/*,.wav,.flac,.mp3,.ogg,.m4a,.aac,application/json,.json"
-              label="Solte faixas de áudio (WAV, FLAC, MP3) ou Ledger JSON (máx. 25 MB)"
-              subtitle="Processamento local sem envio de mídia para servidores externos"
-              buttonLabel="Procurar no Computador"
-              tooltip="Arraste ou selecione arquivos de áudio e Ledger JSON para verificação local"
-              srLabelSuffix="áudio ou ledger JSON para inspeção C2PA local"
-              (filesDropped)="landingFilesDropped.emit($event)">
-            </app-accessible-file-upload>
-
-            @if (dropzoneError()) {
-              <div
-                role="alert"
-                data-testid="dropzone-error-banner"
-                class="rounded-xl bg-rose-950/40 border border-rose-500/40 px-3.5 py-2.5 flex items-start justify-between gap-3 text-xs text-rose-200">
-                <div class="flex items-start gap-2">
-                  <mat-icon class="text-rose-400 text-base shrink-0 mt-0.5" svgIcon="error_outline"></mat-icon>
-                  <span>{{ dropzoneError() }}</span>
-                </div>
-                <button
-                  type="button"
-                  (click)="dismissDropzoneError.emit()"
-                  aria-label="Fechar aviso de upload"
-                  class="text-rose-300 hover:text-white cursor-pointer shrink-0">
-                  <mat-icon class="text-sm" svgIcon="close"></mat-icon>
-                </button>
-              </div>
-            }
-
-            @if (!c2paBackendAvailable()) {
-              <div
-                role="status"
-                data-testid="c2pa-unavailable-banner"
-                class="rounded-xl bg-amber-950/35 border border-amber-500/40 px-3.5 py-3 flex items-start gap-2.5 text-xs text-amber-100">
-                <mat-icon class="text-amber-400 text-base shrink-0 mt-0.5" svgIcon="warning"></mat-icon>
-                <div class="space-y-1">
-                  <p class="font-semibold text-amber-200">{{ c2paBackendMessage() }}</p>
-                  @if (c2paBackendRemediation()) {
-                    <p class="text-[11px] text-amber-100/85 font-mono">{{ c2paBackendRemediation() }}</p>
-                  }
-                </div>
-              </div>
-            }
-          </section>
-
-          <!-- File Queue -->
-          <section class="bg-slate-900/75 backdrop-blur-md border border-slate-800 rounded-2xl p-5 flex flex-col gap-3 flex-1">
-            <div class="flex items-center justify-between">
-              <h3 class="text-sm font-semibold text-white">Fila de Inspeção</h3>
-              <span class="text-[11px] font-mono text-emerald-400 tabular-nums">{{ readyArtifactsCount() }}/3 Prontos</span>
-            </div>
-
-            <div class="divide-y divide-slate-800/70">
-              <!-- Target A -->
-              <button
-                type="button"
-                (click)="selectInspectorTarget.emit('A')"
-                class="w-full py-2.5 px-2 -mx-2 rounded-lg flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
-                [class.bg-cyan-950/25]="activeInspectorTarget() === 'A'"
-                [class.hover:bg-slate-800/50]="activeInspectorTarget() !== 'A'">
-                <div class="flex items-center gap-3 min-w-0">
-                  <span
-                    class="inline-flex shrink-0"
-                    [class.text-emerald-400]="c2paAInspectState() === 'verified' || c2paAInspectState() === 'demo'"
-                    [class.text-cyan-400]="c2paAInspectState() === 'inspecting'"
-                    [class.text-amber-400]="c2paAInspectState() === 'unavailable'"
-                    [class.text-rose-400]="c2paAInspectState() === 'failed'">
-                    <mat-icon
-                      class="text-lg"
-                      [svgIcon]="c2paAInspectState() === 'failed' ? 'error' : c2paAInspectState() === 'unavailable' ? 'warning' : 'check_circle'">
-                    </mat-icon>
-                  </span>
-                  <div class="min-w-0">
-                    <p class="text-xs font-medium text-slate-100 truncate">{{ audioAName() }} (Alvo A)</p>
-                    <p class="text-[11px] font-mono text-slate-400 tabular-nums">44.1 kHz · {{ audioASizeKb() }} KB</p>
-                  </div>
-                </div>
-                <span
-                  class="text-[10px] font-mono font-semibold px-2 py-0.5 rounded border shrink-0 uppercase"
-                  [class.bg-emerald-950/60]="c2paAInspectState() === 'verified' || c2paAInspectState() === 'demo'"
-                  [class.text-emerald-300]="c2paAInspectState() === 'verified' || c2paAInspectState() === 'demo'"
-                  [class.border-emerald-700/50]="c2paAInspectState() === 'verified' || c2paAInspectState() === 'demo'"
-                  [class.bg-cyan-950/60]="c2paAInspectState() === 'inspecting'"
-                  [class.text-cyan-300]="c2paAInspectState() === 'inspecting'"
-                  [class.border-cyan-700/50]="c2paAInspectState() === 'inspecting'"
-                  [class.bg-amber-950/60]="c2paAInspectState() === 'unavailable'"
-                  [class.text-amber-300]="c2paAInspectState() === 'unavailable'"
-                  [class.border-amber-700/50]="c2paAInspectState() === 'unavailable'"
-                  [class.bg-rose-950/60]="c2paAInspectState() === 'failed'"
-                  [class.text-rose-300]="c2paAInspectState() === 'failed'"
-                  [class.border-rose-700/50]="c2paAInspectState() === 'failed'">
-                  @switch (c2paAInspectState()) {
-                    @case ('inspecting') { Verificando… }
-                    @case ('unavailable') { SHA-256 Local }
-                    @case ('failed') { C2PA Falha }
-                    @default { C2PA OK }
-                  }
-                </span>
-              </button>
-
-              <!-- Target B -->
-              <button
-                type="button"
-                (click)="selectInspectorTarget.emit('B')"
-                class="w-full py-2.5 px-2 -mx-2 rounded-lg flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
-                [class.bg-cyan-950/25]="activeInspectorTarget() === 'B'"
-                [class.hover:bg-slate-800/50]="activeInspectorTarget() !== 'B'">
-                <div class="flex items-center gap-3 min-w-0">
-                  <span
-                    class="inline-flex shrink-0"
-                    [class.text-emerald-400]="c2paBInspectState() === 'verified' || c2paBInspectState() === 'demo'"
-                    [class.text-cyan-400]="c2paBInspectState() === 'inspecting'"
-                    [class.text-amber-400]="c2paBInspectState() === 'unavailable'"
-                    [class.text-rose-400]="c2paBInspectState() === 'failed'">
-                    <mat-icon
-                      class="text-lg"
-                      [svgIcon]="c2paBInspectState() === 'failed' ? 'error' : c2paBInspectState() === 'unavailable' ? 'warning' : 'check_circle'">
-                    </mat-icon>
-                  </span>
-                  <div class="min-w-0">
-                    <p class="text-xs font-medium text-slate-100 truncate">{{ audioBName() }} (Alvo B)</p>
-                    <p class="text-[11px] font-mono text-slate-400 tabular-nums">44.1 kHz · {{ audioBSizeKb() }} KB</p>
-                  </div>
-                </div>
-                <span
-                  class="text-[10px] font-mono font-semibold px-2 py-0.5 rounded border shrink-0 uppercase"
-                  [class.bg-emerald-950/60]="c2paBInspectState() === 'verified' || c2paBInspectState() === 'demo'"
-                  [class.text-emerald-300]="c2paBInspectState() === 'verified' || c2paBInspectState() === 'demo'"
-                  [class.border-emerald-700/50]="c2paBInspectState() === 'verified' || c2paBInspectState() === 'demo'"
-                  [class.bg-cyan-950/60]="c2paBInspectState() === 'inspecting'"
-                  [class.text-cyan-300]="c2paBInspectState() === 'inspecting'"
-                  [class.border-cyan-700/50]="c2paBInspectState() === 'inspecting'"
-                  [class.bg-amber-950/60]="c2paBInspectState() === 'unavailable'"
-                  [class.text-amber-300]="c2paBInspectState() === 'unavailable'"
-                  [class.border-amber-700/50]="c2paBInspectState() === 'unavailable'"
-                  [class.bg-rose-950/60]="c2paBInspectState() === 'failed'"
-                  [class.text-rose-300]="c2paBInspectState() === 'failed'"
-                  [class.border-rose-700/50]="c2paBInspectState() === 'failed'">
-                  @switch (c2paBInspectState()) {
-                    @case ('inspecting') { Verificando… }
-                    @case ('unavailable') { SHA-256 Local }
-                    @case ('failed') { C2PA Falha }
-                    @default { C2PA OK }
-                  }
-                </span>
-              </button>
-
-              <!-- Ledger JSON -->
-              <div class="py-2.5 flex items-center justify-between gap-3">
-                <div class="flex items-center gap-3 min-w-0">
-                  <span
-                    class="inline-flex shrink-0"
-                    [class.text-emerald-400]="!jsonError()"
-                    [class.text-rose-400]="!!jsonError()">
-                    <mat-icon
-                      class="text-lg"
-                      [svgIcon]="jsonError() ? 'error' : 'check_circle'">
-                    </mat-icon>
-                  </span>
-                  <div class="min-w-0">
-                    <p class="text-xs font-medium text-slate-100 truncate">{{ ledgerFileName() }}</p>
-                    <p class="text-[11px] font-mono text-slate-400 tabular-nums">
-                      Manifesto MMR ({{ currentLedger().anchor?.leaf_count || 0 }} folhas) · {{ ledgerSizeKb() }} KB
-                    </p>
-                  </div>
-                </div>
-                <span
-                  class="text-[10px] font-mono font-semibold px-2 py-0.5 rounded border shrink-0 uppercase"
-                  [class.bg-emerald-950/60]="!jsonError()"
-                  [class.text-emerald-300]="!jsonError()"
-                  [class.border-emerald-700/50]="!jsonError()"
-                  [class.bg-rose-950/60]="!!jsonError()"
-                  [class.text-rose-300]="!!jsonError()"
-                  [class.border-rose-700/50]="!!jsonError()">
-                  {{ jsonError() ? 'INVÁLIDO' : 'VÁLIDO' }}
-                </span>
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <!-- Right Column (5 cols): Live C2PA Inspector Card -->
-        <div class="lg:col-span-5 flex flex-col">
+      <!-- JUMBF Structural Notice Bar(s) for Locally Uploaded Audio -->
+      @for (notice of localJumbfNotices(); track notice.target) {
+        @if (notice.scan.detected) {
           <section
-            data-testid="c2pa-inspector-card"
-            class="bg-slate-900/75 backdrop-blur-md border border-cyan-500/35 rounded-2xl p-5 flex flex-col justify-between h-full gap-5">
-            <div class="flex flex-col gap-4">
-              <div class="flex flex-col gap-2.5">
-                <div class="flex items-center justify-between gap-2">
-                  <h2 class="text-sm font-semibold text-white">Inspetor C2PA (API Local)</h2>
-                  <div class="flex items-center gap-2">
-                    <div class="inline-flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[10px] font-mono">
-                      <button
-                        type="button"
-                        (click)="selectInspectorTarget.emit('A')"
-                        class="px-2 py-0.5 rounded cursor-pointer transition-colors"
-                        [class.bg-cyan-500/20]="activeInspectorTarget() === 'A'"
-                        [class.text-cyan-300]="activeInspectorTarget() === 'A'"
-                        [class.text-slate-400]="activeInspectorTarget() !== 'A'">
-                        Alvo A
-                      </button>
-                      <button
-                        type="button"
-                        (click)="selectInspectorTarget.emit('B')"
-                        class="px-2 py-0.5 rounded cursor-pointer transition-colors"
-                        [class.bg-cyan-500/20]="activeInspectorTarget() === 'B'"
-                        [class.text-cyan-300]="activeInspectorTarget() === 'B'"
-                        [class.text-slate-400]="activeInspectorTarget() !== 'B'">
-                        Alvo B
-                      </button>
-                    </div>
-                    <span
-                      class="w-2 h-2 rounded-full shrink-0"
-                      [class.bg-emerald-400]="c2paBackendAvailable() && activeInspectorSignatureVerified()"
-                      [class.bg-amber-400]="!c2paBackendAvailable()"
-                      [class.bg-rose-400]="c2paBackendAvailable() && !activeInspectorSignatureVerified()">
-                    </span>
-                  </div>
-                </div>
-                <div class="inline-flex items-center gap-2 self-start px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800">
-                  <span class="text-[11px] font-mono text-cyan-300 tabular-nums" data-testid="c2pa-verifier-badge">
-                    @if (c2paBackendAvailable()) {
-                      API Local · {{ c2paVerifierName() }} v{{ c2paInstalledVersion() || '—' }}
-                    } @else {
-                      API Local · Verificador indisponível (503)
-                    }
+            aria-label="Aviso de leitura estrutural JUMBF"
+            [attr.data-testid]="'jumbf-notice-' + notice.target"
+            class="rounded-2xl border border-amber-500/40 bg-amber-500/10 backdrop-blur-md px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div class="flex items-start lg:items-center gap-3 min-w-0">
+              <mat-icon class="text-[20px] text-amber-400 mt-0.5 lg:mt-0 shrink-0" svgIcon="warning"></mat-icon>
+              <div class="space-y-0.5 min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-xs font-semibold text-amber-300">Leitura Estrutural JUMBF (Navegador)</span>
+                  <span class="text-[11px] font-mono text-slate-200 bg-slate-950/70 border border-slate-700/70 px-2 py-0.5 rounded-lg">
+                    Alvo {{ notice.target }} · {{ notice.fileName }}
+                  </span>
+                  <span class="text-[10px] font-mono uppercase text-amber-200 bg-amber-950/60 border border-amber-700/50 px-1.5 py-0.5 rounded">
+                    {{ notice.scan.container }} / {{ notice.scan.boxType || 'jumb' }}
                   </span>
                 </div>
-              </div>
-
-              <!-- Certificate & Manifest Readout -->
-              <div class="bg-slate-950/80 border border-slate-800 rounded-xl divide-y divide-slate-800/80">
-                <div class="p-3.5 flex flex-col gap-1">
-                  <span class="text-[11px] font-mono text-slate-400">Claim Generator</span>
-                  <span class="text-xs font-mono text-slate-100 truncate">
-                    {{ activeInspectorManifest()?.claimGenerator || 'Sem manifesto C2PA embutido' }}
+                <p class="text-xs text-slate-200">
+                  Manifesto C2PA detectado
+                  · Gerador: <span class="font-medium text-white">{{ notice.scan.claimGenerator || 'Não informado' }}</span>
+                  @if (notice.scan.title) {
+                    · Título: <span class="font-medium text-white">{{ notice.scan.title }}</span>
+                  }
+                  · Hard Binding SHA-256:
+                  <span
+                    class="font-mono font-semibold"
+                    [class.text-emerald-300]="notice.status.hard_binding === 'match'"
+                    [class.text-rose-300]="notice.status.hard_binding === 'mismatch'"
+                    [class.text-amber-300]="notice.status.hard_binding === 'not_checked'">
+                    {{ notice.status.hard_binding === 'match' ? 'compatível' : notice.status.hard_binding === 'mismatch' ? 'divergente' : 'não presente' }}
                   </span>
-                </div>
-                <div class="p-3.5 flex flex-col gap-1">
-                  <span class="text-[11px] font-mono text-slate-400">Hard Binding</span>
-                  <div class="flex items-center justify-between gap-2">
-                    <span
-                      class="text-xs font-mono tabular-nums"
-                      [class.text-emerald-400]="activeInspectorStatus().hard_binding === 'match'"
-                      [class.text-rose-400]="activeInspectorStatus().hard_binding !== 'match'">
-                      {{ activeInspectorStatus().hard_binding === 'match' ? 'SHA-256 Match' : activeInspectorStatus().hard_binding }}
-                    </span>
-                    <span class="text-[11px] font-mono text-slate-400 tabular-nums truncate max-w-[140px]">
-                      {{ (activeInspectorManifest()?.hardBindingSha256 || activeInspectorSha()).slice(0, 8) }}…{{ (activeInspectorManifest()?.hardBindingSha256 || activeInspectorSha()).slice(-4) }}
-                    </span>
-                  </div>
-                </div>
-                <div class="p-3.5 flex flex-col gap-1">
-                  <span class="text-[11px] font-mono text-slate-400">Certificate Issuer</span>
-                  <span class="text-xs font-mono text-slate-100 truncate">
-                    {{ activeInspectorManifest()?.certificate?.issuer || '—' }}
-                  </span>
-                </div>
-                <div class="p-3.5 flex flex-col gap-1">
-                  <span class="text-[11px] font-mono text-slate-400">Trust Context</span>
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="text-xs font-mono text-slate-100 tabular-nums" data-testid="c2pa-trust-context-summary">
-                      {{ currentLedger().trust_policy }} · I10ctx {{ i10ctxCheck()?.result || '—' }}
-                    </span>
-                    <span
-                      class="text-[11px] font-mono font-semibold"
-                      [class.text-emerald-400]="i10ctxCheck()?.result === 'PASS'"
-                      [class.text-rose-400]="i10ctxCheck()?.result === 'FAIL'"
-                      [class.text-slate-400]="i10ctxCheck()?.result !== 'PASS' && i10ctxCheck()?.result !== 'FAIL'">
-                      {{ i10ctxCheck()?.result || '—' }}
-                    </span>
-                  </div>
-                </div>
+                </p>
               </div>
             </div>
-
-            <!-- Footer Status Pill -->
-            <div class="pt-3 border-t border-slate-800/80">
-              @if (!c2paBackendAvailable()) {
-                <div class="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-950/40 border border-amber-500/40 text-amber-300 w-full justify-center">
-                  <mat-icon class="text-base" svgIcon="warning"></mat-icon>
-                  <span class="text-xs font-mono font-semibold">Modo Degradado: SHA-256 &amp; MMR Locais</span>
-                </div>
-              } @else if (activeInspectorSignatureVerified()) {
-                <div class="flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 w-full justify-center">
-                  <mat-icon class="text-base" svgIcon="verified"></mat-icon>
-                  <span class="text-xs font-mono font-semibold">Assinatura X.509 Verificada</span>
-                </div>
-              } @else {
-                <div class="flex items-center gap-2 px-3 py-2 rounded-lg bg-rose-950/40 border border-rose-500/40 text-rose-300 w-full justify-center">
-                  <mat-icon class="text-base" svgIcon="gpp_bad"></mat-icon>
-                  <span class="text-xs font-mono font-semibold">Assinatura C2PA Inválida ou Não Confiável</span>
-                </div>
-              }
+            <div class="flex flex-wrap items-center gap-2.5 lg:shrink-0">
+              <span class="text-[11px] font-mono text-amber-300 bg-slate-950/70 border border-amber-500/30 px-2.5 py-1 rounded-lg">
+                Assinatura X.509 requer validação via CLI
+              </span>
+              <button
+                type="button"
+                [attr.data-testid]="'jumbf-download-cli-btn-' + notice.target"
+                (click)="downloadPythonScript.emit()"
+                class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer">
+                <mat-icon class="text-sm text-amber-400" svgIcon="download"></mat-icon>
+                <span>Baixar Script Python</span>
+              </button>
             </div>
           </section>
-        </div>
-      </div>
+        } @else {
+          <section
+            aria-label="Aviso de manifesto C2PA ausente"
+            [attr.data-testid]="'jumbf-missing-' + notice.target"
+            class="rounded-2xl border border-rose-500/40 bg-rose-950/30 backdrop-blur-md px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div class="flex items-start lg:items-center gap-3 min-w-0">
+              <mat-icon class="text-[20px] text-rose-400 mt-0.5 lg:mt-0 shrink-0" svgIcon="error_outline"></mat-icon>
+              <div class="space-y-0.5 min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-xs font-semibold text-rose-300">Manifesto C2PA Ausente (Leitura JUMBF)</span>
+                  <span class="text-[11px] font-mono text-slate-200 bg-slate-950/70 border border-slate-700/70 px-2 py-0.5 rounded-lg">
+                    Alvo {{ notice.target }} · {{ notice.fileName }}
+                  </span>
+                </div>
+                <p class="text-xs text-slate-200">
+                  Nenhum superbox JUMBF C2PA encontrado no contêiner <span class="font-mono text-rose-200">{{ notice.scan.container }}</span>.
+                  Os sinalizadores de demonstração C2PA foram limpos e <span class="font-mono text-rose-300">I10v{{ notice.target }}</span> foi marcado como ausente.
+                </p>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2.5 lg:shrink-0">
+              <button
+                type="button"
+                [attr.data-testid]="'jumbf-download-cli-btn-' + notice.target"
+                (click)="downloadPythonScript.emit()"
+                class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer">
+                <mat-icon class="text-sm text-rose-300" svgIcon="download"></mat-icon>
+                <span>Baixar Script Python</span>
+              </button>
+            </div>
+          </section>
+        }
+      }
 
       <!-- Status Banner -->
       @if (verificationReport(); as rep) {
@@ -643,32 +428,11 @@ export class CockpitTabComponent {
   readonly audioAComputedSha = input.required<string>();
   readonly audioBComputedSha = input.required<string>();
   readonly currentlyPlaying = input<'A' | 'B' | null>(null);
-  readonly audioAName = input<string>('audio_a.wav');
-  readonly audioBName = input<string>('audio_b.wav');
-  readonly ledgerFileName = input<string>('arkhe_ledger.json');
-  readonly ledgerSizeKb = input<string>('0');
-  readonly jsonError = input<string | null>(null);
-  readonly dropzoneError = input<string | null>(null);
-  readonly c2paBackendAvailable = input<boolean>(true);
-  readonly c2paBackendMessage = input<string | null>(null);
-  readonly c2paBackendRemediation = input<string | null>(null);
-  readonly c2paVerifierName = input<string>('encypher-c2pa');
-  readonly c2paInstalledVersion = input<string | null>('1.0.0');
-  readonly c2paAInspectState = input<C2paInspectState>('demo');
-  readonly c2paBInspectState = input<C2paInspectState>('demo');
-  readonly activeInspectorTarget = input<'A' | 'B'>('A');
-  readonly activeInspectorStatus = input<C2paVerifiedStatus>({
-    integrity: 'valid',
-    signature: 'valid',
-    hard_binding: 'match',
-    trust: 'trusted',
-  });
-  readonly activeInspectorManifest = input<C2PAManifestDetail | null>(null);
-  readonly activeInspectorSha = input<string>('—');
-  readonly i10ctxCheck = input<PreflightCheck | null>(null);
-  readonly activeInspectorSignatureVerified = input<boolean>(true);
-  readonly readyArtifactsCount = input<number>(3);
+  readonly localJumbfNotices = input<readonly LocalJumbfNotice[]>([]);
 
+  readonly intakeFilesSelected = output<File[]>();
+  readonly unsupportedIntakeFiles = output<string[]>();
+  readonly downloadPythonScript = output<void>();
   readonly copyCli = output<void>();
   readonly downloadLedger = output<void>();
   readonly selectScenario = output<string>();

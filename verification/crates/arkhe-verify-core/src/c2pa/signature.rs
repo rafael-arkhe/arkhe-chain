@@ -1,4 +1,5 @@
 use crate::c2pa::claim::canonicalize_claim_v2;
+#[cfg(feature = "c2pa-standard")]
 use crate::c2pa::cose::{
     cose_sig_structure, parse_cose_sign1, verify_cose_and_x509, AnchorCert, MAX_CERT_DER_BYTES,
     MAX_COSE_BYTES, MAX_TRUST_ANCHORS,
@@ -6,11 +7,14 @@ use crate::c2pa::cose::{
 use crate::cbor::canonical::encode_json;
 use crate::error::VerifyError;
 use crate::hash::blake3_256;
+#[cfg(feature = "c2pa-standard")]
 use der::Decode;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(feature = "c2pa-standard")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "c2pa-standard")]
 use x509_cert::Certificate;
 
 pub const PROFILE: &str = "arkhe-c2pa-claim-signature-v1";
@@ -163,6 +167,7 @@ fn rejected(
 /// Offline, deterministic verification of a standard C2PA COSE_Sign1 signature and
 /// X.509 certificate chain against caller-supplied trust anchors.
 /// Grants no execution authority (`authority: false` always).
+#[cfg(feature = "c2pa-standard")]
 pub fn verify_standard(
     envelope_json: &str,
     trust_roots_json: &str,
@@ -272,7 +277,16 @@ pub fn verify(
     }
     if let Ok(raw) = serde_json::from_str::<Value>(envelope_json) {
         if raw.get("profile").and_then(Value::as_str) == Some(STANDARD_PROFILE) {
-            return verify_standard(envelope_json, trust_roots_json);
+            #[cfg(feature = "c2pa-standard")]
+            {
+                return verify_standard(envelope_json, trust_roots_json);
+            }
+            #[cfg(not(feature = "c2pa-standard"))]
+            {
+                return Err(VerifyError::Unsupported(format!(
+                    "standard C2PA profile {STANDARD_PROFILE} requires the c2pa-standard feature"
+                )));
+            }
         }
     }
 
@@ -494,4 +508,23 @@ pub fn verify_with_sidecar_verdict(
     }
     base.findings.extend(sidecar.findings);
     Ok(base)
+}
+
+#[cfg(all(test, not(feature = "c2pa-standard")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_profile_rejected_without_c2pa_standard_feature() {
+        let envelope = json!({
+            "schema": 1,
+            "profile": STANDARD_PROFILE,
+            "claim": { "dc:title": "demo" },
+            "cose_sign1_hex": "00"
+        })
+        .to_string();
+        let err =
+            verify(&envelope, "{}").expect_err("must reject standard profile without feature");
+        assert!(matches!(err, VerifyError::Unsupported(_)), "got {err:?}");
+    }
 }

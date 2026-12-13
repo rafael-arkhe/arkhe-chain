@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readdirSync, readFileSync, statSync} from 'node:fs';
 import {join, resolve} from 'node:path';
+import {OFFLINE_CSP} from '../src/security-headers.ts';
 
 const appRoot = resolve(import.meta.dirname, '..');
 const srcRoot = join(appRoot, 'src');
@@ -106,5 +107,5 @@ test('all <mat-icon> usages in Preflight use registered svgIcon names with zero 
     }
   }
 
-  assert.equal(matIconCount, 90, `Expected 90 <mat-icon> usages in Preflight, found ${matIconCount}`);
+  assert.equal(matIconCount, 87, `Expected 87 <mat-icon> usages in Preflight, found ${matIconCount}`);
 });

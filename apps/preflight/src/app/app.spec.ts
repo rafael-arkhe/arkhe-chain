@@ -1,10 +1,13 @@
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
-import {App} from './app';
+import {App, MAX_LOCAL_AUDIO_BYTES} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {generateMusicalWav} from './services/audio-synth';
+import {embedC2paManifestInWav} from './services/c2pa-wasm-parser';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
+import {buildTestC2paJumbfSuperbox, wrapInWav} from './services/jumbf-c2pa-scanner.spec';
 
 const flushMicrotasks = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
@@ -616,182 +619,138 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(document.activeElement).toBe(tabs[0]);
   });
 
-  it('drops ledger JSON and audio files on the landing Cockpit, calls /api/c2pa/inspect, and drives I10vA/I10vB/I10c/I10ctx', async () => {
+  it('renders the landing Cockpit intake dropzone accepting audio and JSON files', () => {
     const fixture = TestBed.createComponent(App);
-    const app = fixture.componentInstance;
-    await vi.waitFor(() => {
-      expect(app.isVerifying()).toBe(false);
-    });
-    fixture.detectChanges();
-
-    const scenario = app.scenarios()[0];
-    const ledgerJson = JSON.stringify(scenario.ledger);
-    const ledgerFile = {
-      name: 'release_ledger.json',
-      type: 'application/json',
-      size: ledgerJson.length,
-      text: async () => ledgerJson,
-      arrayBuffer: async () => new TextEncoder().encode(ledgerJson).buffer,
-    } as unknown as File;
-
-    const audioAFile = {
-      name: 'vivaldi_master.wav',
-      type: 'audio/wav',
-      size: scenario.audioABytes.byteLength,
-      arrayBuffer: async () => scenario.audioABytes.buffer.slice(0),
-    } as unknown as File;
-
-    const audioBFile = {
-      name: 'richter_recomposed.wav',
-      type: 'audio/wav',
-      size: scenario.audioBBytes.byteLength,
-      arrayBuffer: async () => scenario.audioBBytes.buffer.slice(0),
-    } as unknown as File;
-
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url === '/api/c2pa/inspect') {
-        return new Response(
-          JSON.stringify({
-            available: true,
-            verifier: 'encypher-c2pa',
-            installedVersion: '1.0.0',
-            status: {
-              integrity: 'valid',
-              signature: 'valid',
-              hard_binding: 'match',
-              trust: 'trusted',
-            },
-            manifestDetail: {
-              claimGenerator: 'Arkhe Mastering Studio v23',
-              title: 'Master Recording',
-              format: 'audio/wav',
-              hardBindingSha256: scenario.ledger.target_a.sha256,
-              certificate: {
-                subject: 'CN=Arkhe Vault',
-                issuer: 'DigiCert Content Credentials CA',
-                serialNumber: '01:02:03',
-                validFrom: '2026-01-01T00:00:00Z',
-                validTo: '2028-12-31T23:59:59Z',
-                fingerprintSha256: 'ab'.repeat(32),
-                status: 'trusted',
-              },
-              assertions: [],
-            },
-          }),
-          {status: 200, headers: {'Content-Type': 'application/json'}},
-        );
-      }
-      return new Response('{}', {status: 404});
-    });
-
-    await app.handleLandingFiles([ledgerFile, audioAFile, audioBFile]);
-    await vi.waitFor(() => {
-      expect(app.isVerifying()).toBe(false);
-      expect(app.c2paAInspectState()).toBe('verified');
-      expect(app.c2paBInspectState()).toBe('verified');
-    });
-    fixture.detectChanges();
-
-    expect(fetchSpy).toHaveBeenCalledWith(
-      '/api/c2pa/inspect',
-      expect.objectContaining({method: 'POST'}),
-    );
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
-
-    const report = app.verificationReport();
-    expect(report).toBeTruthy();
-    expect(report?.checks.find(c => c.id === 'I10vA')?.result).toBe('PASS');
-    expect(report?.checks.find(c => c.id === 'I10vB')?.result).toBe('PASS');
-    expect(report?.checks.find(c => c.id === 'I10c')?.result).toBe('PASS');
-    expect(report?.checks.find(c => c.id === 'I10ctx')?.result).toBe('PASS');
-
-    const el = fixture.nativeElement as HTMLElement;
-    const inspector = el.querySelector('[data-testid="c2pa-inspector-card"]');
-    expect(inspector?.textContent).toContain('encypher-c2pa v1.0.0');
-    expect(inspector?.textContent).toContain('DigiCert Content Credentials CA');
-    expect(inspector?.textContent).toContain('I10ctx PASS');
-  });
-
-  it('degrades gracefully on 503 C2PA verifier unavailable while keeping SHA-256 and MMR checks active', async () => {
-    const fixture = TestBed.createComponent(App);
-    const app = fixture.componentInstance;
-    await vi.waitFor(() => {
-      expect(app.isVerifying()).toBe(false);
-    });
-
-    const scenario = app.scenarios()[0];
-    const audioAFile = {
-      name: 'vivaldi_master.wav',
-      type: 'audio/wav',
-      size: scenario.audioABytes.byteLength,
-      arrayBuffer: async () => scenario.audioABytes.buffer.slice(0),
-    } as unknown as File;
-
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          available: false,
-          code: 'C2PA_VERIFIER_UNAVAILABLE',
-          error: 'Verificador C2PA local indisponível.',
-          remediation: 'Instale com pip install encypher-c2pa.',
-          verifier: null,
-          installedVersion: null,
-        }),
-        {status: 503, headers: {'Content-Type': 'application/json'}},
-      ),
-    );
-
-    await app.handleLandingFiles([audioAFile]);
-    await vi.waitFor(() => {
-      expect(app.isVerifying()).toBe(false);
-      expect(app.c2paBackendAvailable()).toBe(false);
-    });
-    fixture.detectChanges();
-
-    const report = app.verificationReport();
-    expect(report?.checks.find(c => c.id === 'I1a')?.result).toBe('PASS');
-    expect(report?.checks.find(c => c.id === 'I8b')?.result).toBe('PASS');
-    expect(report?.checks.find(c => c.id === 'I10vA')?.result).toBe('FAIL');
-    expect(report?.checks.find(c => c.id === 'I10ctx')?.result).toBe('FAIL');
-
-    const el = fixture.nativeElement as HTMLElement;
-    const banner = el.querySelector('[data-testid="c2pa-unavailable-banner"]');
-    expect(banner?.textContent).toContain('Verificador C2PA local indisponível');
-    expect(banner?.textContent).toContain('pip install encypher-c2pa');
-  });
-
-  it('handles dragover, dragleave, and drop on the landing dropzone and surfaces 413 payload limits', async () => {
-    const fixture = TestBed.createComponent(App);
-    const app = fixture.componentInstance;
-    await vi.waitFor(() => {
-      expect(app.isVerifying()).toBe(false);
-    });
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const dropzone = el.querySelector('[data-testid="landing-dropzone"]') as HTMLElement | null;
+    const dropzone = el.querySelector('[data-testid="landing-intake-dropzone"]');
     expect(dropzone).toBeTruthy();
 
-    dropzone!.dispatchEvent(new Event('dragover', {bubbles: true, cancelable: true}));
-    fixture.detectChanges();
-    expect(dropzone!.classList.contains('border-cyan-400')).toBe(true);
+    const input = dropzone?.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(input).toBeTruthy();
+    expect(input?.getAttribute('accept')).toContain('audio/*');
+    expect(input?.getAttribute('accept')).toContain('.json');
+    expect(input?.multiple).toBe(true);
+    expect(input?.classList.contains('sr-only')).toBe(true);
+  });
 
-    dropzone!.dispatchEvent(new Event('dragleave', {bubbles: true, cancelable: true}));
-    fixture.detectChanges();
-    expect(dropzone!.classList.contains('border-cyan-400')).toBe(false);
+  it('imports a valid .json ledger via parseJsonRejectingDuplicates and rejects duplicate keys', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
 
-    const oversizedFile = {
-      name: 'huge_master.wav',
-      type: 'audio/wav',
-      size: 26 * 1024 * 1024,
-      arrayBuffer: async () => new ArrayBuffer(0),
+    const cloned = JSON.parse(app.rawJsonString());
+    cloned.target_a.title = 'Sinfonia Importada via Drop';
+    const validJsonText = JSON.stringify(cloned, null, 2);
+
+    const validFile = {
+      name: 'custom-ledger.json',
+      type: 'application/json',
+      text: async () => validJsonText
     } as unknown as File;
 
-    await app.handleLandingFiles([oversizedFile]);
+    await app.handleIntakeFiles([validFile]);
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    expect(app.currentLedger().target_a.title).toBe('Sinfonia Importada via Drop');
+    expect(app.rawJsonString()).toContain('Sinfonia Importada via Drop');
+    expect(app.jsonError()).toBeNull();
+
+    // Duplicate key JSON must be rejected without overwriting currentLedger
+    const duplicateJson = '{"target_a":{"title":"A"},"target_a":{"title":"B"},"target_b":{"title":"C"}}';
+    const duplicateFile = {
+      name: 'duplicate.json',
+      type: 'application/json',
+      text: async () => duplicateJson
+    } as unknown as File;
+
+    const ok = await app.importLedgerJsonFile(duplicateFile);
+    expect(ok).toBe(false);
+    expect(app.jsonError()).toContain('duplicate');
+    expect(app.currentLedger().target_a.title).toBe('Sinfonia Importada via Drop');
+  });
+
+  it('detects embedded JUMBF C2PA metadata on uploaded WAV, marks I10vA WARN (never trusted), and exposes CLI download', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const jumbf = buildTestC2paJumbfSuperbox({
+      claimGenerator: 'Arkhe Studio/2.3',
+      title: 'vivaldi_master.wav',
+    });
+    const wavBytes = wrapInWav('C2PA', jumbf);
+    const c2paWavFile = {
+      name: 'vivaldi_master.wav',
+      type: 'audio/wav',
+      arrayBuffer: async () => wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength),
+    } as unknown as File;
+
+    await app.handleIntakeFiles([c2paWavFile]);
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+      expect(app.audioAJumbfScan()?.detected).toBe(true);
+    });
     fixture.detectChanges();
 
-    const errorBanner = el.querySelector('[data-testid="dropzone-error-banner"]');
-    expect(errorBanner?.textContent).toContain('25 MB');
+    // Must never report trusted or signature=valid from structural browser scan
+    expect(app.c2paAVerified().trust).not.toBe('trusted');
+    expect(app.c2paAVerified().trust).not.toBe('signer_trusted');
+    expect(app.c2paAVerified().signature).not.toBe('valid');
+
+    const i10va = app.verificationReport()?.checks.find(c => c.id === 'I10vA');
+    expect(i10va?.result).toBe('WARN');
+    expect(i10va?.detail).toContain('Arkhe Studio/2.3');
+    expect(i10va?.detail).toContain('NOT_CHECKED');
+
+    const el = fixture.nativeElement as HTMLElement;
+    const notice = el.querySelector('[data-testid="jumbf-notice-A"]');
+    expect(notice).toBeTruthy();
+    expect(notice?.textContent).toContain('Arkhe Studio/2.3');
+    expect(notice?.textContent).toContain('vivaldi_master.wav');
+    expect(el.querySelector('[data-testid="jumbf-download-cli-btn-A"]')).toBeTruthy();
+  });
+
+  it('clears demo C2PA flags and marks I10vA FAIL (missing manifest) when an unsigned WAV is uploaded', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const unsignedBytes = wrapInWav(null);
+    const unsignedFile = {
+      name: 'unsigned-recording.wav',
+      type: 'audio/wav',
+      arrayBuffer: async () => unsignedBytes.buffer.slice(unsignedBytes.byteOffset, unsignedBytes.byteOffset + unsignedBytes.byteLength),
+    } as unknown as File;
+
+    await app.handleIntakeFiles([unsignedFile]);
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+      expect(app.audioAJumbfScan()?.detected).toBe(false);
+    });
+    fixture.detectChanges();
+
+    expect(app.c2paAVerified().trust).toBe('missing_manifest');
+    expect(app.c2paAVerified().signature).toBe('missing_manifest');
+
+    const i10va = app.verificationReport()?.checks.find(c => c.id === 'I10vA');
+    expect(i10va?.result).toBe('FAIL');
+    expect(i10va?.detail).toContain('manifesto C2PA ausente');
+
+    const el = fixture.nativeElement as HTMLElement;
+    const missingBanner = el.querySelector('[data-testid="jumbf-missing-A"]');
+    expect(missingBanner).toBeTruthy();
+    expect(missingBanner?.textContent).toContain('unsigned-recording.wav');
   });
 });

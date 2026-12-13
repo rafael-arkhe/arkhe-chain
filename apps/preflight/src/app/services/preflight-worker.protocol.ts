@@ -1,5 +1,6 @@
 import {
   ArkheLedger,
+  JumbfScanResult,
   PreflightVerificationReport,
   TrustPolicy,
   VerificationMode
@@ -52,6 +53,7 @@ export interface AudioRegisteredResponse {
   requestId: number;
   audioId: string;
   sha256: string;
+  jumbfScan: JumbfScanResult;
 }
 
 export interface VerificationResultResponse {

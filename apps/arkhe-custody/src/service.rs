@@ -362,7 +362,12 @@ impl CustodyService {
             embed_revocation_collateral_into_token(&raw_token_der, &revocation_collateral)?;
 
         // 5. Verify RFC 3161 token + embedded CRLs offline before accepting the seal.
-        if self.verify_tsa_on_commit && !self.tsa_trust_anchors_der.is_empty() {
+        if self.verify_tsa_on_commit {
+            if self.tsa_trust_anchors_der.is_empty() {
+                return Err(CustodyError::Tsa(
+                    "verify_tsa_on_commit is enabled but tsa_trust_anchors_der is empty".into(),
+                ));
+            }
             let extra_crls = revocation_collateral.decode_crls()?;
             verify_rfc3161_cms_token_with_crls(
                 &sealed_token_der,

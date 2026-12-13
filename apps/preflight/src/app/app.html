@@ -141,15 +141,9 @@
               [failCount]="failCount()" [warnCount]="warnCount()" [currentLedger]="currentLedger()"
               [c2paAVerified]="c2paAVerified()" [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
               [audioAComputedSha]="audioAComputedSha()" [audioBComputedSha]="audioBComputedSha()" [currentlyPlaying]="currentlyPlaying()"
-              [audioAName]="audioAName()" [audioBName]="audioBName()" [ledgerFileName]="ledgerFileName()"
-              [ledgerSizeKb]="ledgerSizeKb()" [jsonError]="jsonError()" [dropzoneError]="dropzoneError()"
-              [c2paBackendAvailable]="c2paBackendAvailable()" [c2paBackendMessage]="c2paBackendMessage()"
-              [c2paBackendRemediation]="c2paBackendRemediation()" [c2paVerifierName]="c2paVerifierName()"
-              [c2paInstalledVersion]="c2paInstalledVersion()" [c2paAInspectState]="c2paAInspectState()"
-              [c2paBInspectState]="c2paBInspectState()" [activeInspectorTarget]="activeInspectorTarget()"
-              [activeInspectorStatus]="activeInspectorStatus()" [activeInspectorManifest]="activeInspectorManifest()"
-              [activeInspectorSha]="activeInspectorSha()" [i10ctxCheck]="i10ctxCheck()"
-              [activeInspectorSignatureVerified]="activeInspectorSignatureVerified()" [readyArtifactsCount]="readyArtifactsCount()"
+              [localJumbfNotices]="localJumbfNotices()"
+              (intakeFilesSelected)="handleIntakeFiles($event)" (unsupportedIntakeFiles)="handleUnsupportedIntakeFiles($event)"
+              (downloadPythonScript)="downloadPythonScript()"
               (copyCli)="copyCliText()" (downloadLedger)="downloadLedgerJson()" (selectScenario)="selectScenario($event)"
               (toggleArtifactTrustPolicy)="toggleArtifactTrustPolicy()" (openAudioTab)="setTab('audio')"
               (playAudio)="playAudio($event)" (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)"
@@ -164,6 +158,7 @@
               [audioAWaveformPoints]="audioAWaveformPoints()" [audioBWaveformPoints]="audioBWaveformPoints()"
               (playAudio)="playAudio($event)" (downloadWav)="downloadWav($event)"
               (audioFileSelected)="handleAudioFileUpload($event.target, $event.event)"
+              (audioFilesDropped)="handleAudioFilesDrop($event.target, $event.files)"
               (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)" />
           }
           @case ('matrix') {
@@ -172,7 +167,8 @@
               [matrixSearchQuery]="matrixSearchQuery()" [passCount]="passCount()" [failCount]="failCount()" [warnCount]="warnCount()"
               [selectedCheck]="selectedCheck()" [appVersion]="appVersion()" [releaseDate]="releaseDate()"
               (matrixFilterChange)="matrixFilter.set($event)" (matrixSearchQueryChange)="matrixSearchQuery.set($event)"
-              (openCheck)="openCheckModal($event)" (closeCheck)="closeCheckModal()" />
+              (openCheck)="openCheckModal($event)" (closeCheck)="closeCheckModal()"
+              (downloadPythonScript)="downloadPythonScript()" />
           }
           @case ('mmr') {
             <app-mmr-tab
