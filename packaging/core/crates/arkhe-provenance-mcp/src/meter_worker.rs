@@ -14,7 +14,7 @@ use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Semaphore};
@@ -23,8 +23,22 @@ use tokio::task::JoinSet;
 /// Default upper bound on concurrent in-flight Stripe meter event API calls.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 
+/// Default tenant sync lease duration (must exceed maximum `RetryPolicy` window).
+pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(60);
+
 /// Cap concurrent database operations to protect the 5-connection `PgPool`.
 const MAX_CONCURRENT_DB_OPS: usize = 2;
+
+static WORKER_INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn default_worker_id() -> String {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("pid-{}", std::process::id()));
+    let seq = WORKER_INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{host}-worker-{seq}")
+}
 
 /// Exponential retry backoff policy for transient Stripe API failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +64,16 @@ impl RetryPolicy {
         let shift = attempt.min(16);
         let factor = 1u32 << shift;
         self.base_delay.saturating_mul(factor).min(self.max_delay)
+    }
+
+    /// Maximum cumulative backoff sleep window across all retries for a single event.
+    pub fn max_retry_window(&self) -> Duration {
+        let retries = self.max_attempts.saturating_sub(1);
+        let mut total = Duration::ZERO;
+        for attempt in 0..retries {
+            total = total.saturating_add(self.delay_for_attempt(attempt));
+        }
+        total
     }
 }
 
@@ -147,6 +171,8 @@ pub struct MeterSyncWorker {
     pub retry_policy: RetryPolicy,
     pub batch_size: usize,
     pub max_concurrency: usize,
+    pub worker_id: String,
+    pub lease_duration: Duration,
 }
 
 impl MeterSyncWorker {
@@ -166,6 +192,8 @@ impl MeterSyncWorker {
             retry_policy: RetryPolicy::default(),
             batch_size: 100,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            worker_id: default_worker_id(),
+            lease_duration: DEFAULT_LEASE_DURATION,
         }
     }
 
@@ -179,27 +207,50 @@ impl MeterSyncWorker {
         self
     }
 
-    /// Compatibility hook for consumers notifying the worker of active tenants;
-    /// PostgreSQL mode discovers unsent tenants directly via `arkhe_discover_unsent_meter_tenants`.
-    pub fn register_tenant(&self, _tenant_id: &str) {}
+    pub fn with_worker_id(mut self, worker_id: impl Into<String>) -> Self {
+        self.worker_id = worker_id.into();
+        self
+    }
+
+    pub fn with_lease_duration(mut self, lease_duration: Duration) -> Self {
+        self.lease_duration = lease_duration;
+        self
+    }
+
+    /// Returns a lease duration guaranteed to exceed `retry_policy.max_retry_window()`
+    /// so healthy workers never lose their tenant lease mid-retry.
+    pub fn effective_lease_duration(&self) -> Duration {
+        let min_safe = self
+            .retry_policy
+            .max_retry_window()
+            .saturating_add(Duration::from_millis(250));
+        self.lease_duration.max(min_safe)
+    }
 
     /// Execute one flush pass across all unsent meter events.
     pub async fn flush_once(&self) -> SyncPassReport {
         let mut report = SyncPassReport::default();
         let stripe_sem = Arc::new(Semaphore::new(self.max_concurrency.max(1)));
 
-        // 1. When PostgreSQL is attached, discover tenants with unsent rows via the
-        //    controlled SQL discovery function (survives pod restarts with empty memory),
-        //    submit Stripe meter events concurrently up to `max_concurrency`, and batch
-        //    PostgreSQL sync updates into one `SET LOCAL app.tenant_id` transaction per tenant.
+        // 1. When PostgreSQL is attached, atomically claim tenants with unsent rows via
+        //    `arkhe_claim_unsent_meter_tenants` (`FOR UPDATE SKIP LOCKED`) in a short transaction,
+        //    release the DB connection before calling Stripe, batch-mark synced rows in a final
+        //    short transaction, and release each tenant's lease.
         if let Some(pool) = &self.pool {
             let db_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DB_OPS));
+            let lease_duration = self.effective_lease_duration();
             let tenants_res = {
                 let _db_permit = db_sem
                     .acquire()
                     .await
                     .expect("db semaphore should never be closed");
-                billing_api::pg_discover_unsent_meter_tenants(pool, self.batch_size as i32).await
+                billing_api::pg_claim_unsent_meter_tenants(
+                    pool,
+                    &self.worker_id,
+                    lease_duration,
+                    self.batch_size as i32,
+                )
+                .await
             };
             match tenants_res {
                 Ok(tenants) => {
@@ -212,6 +263,7 @@ impl MeterSyncWorker {
                         let metrics = Arc::clone(&self.metrics);
                         let retry_policy = self.retry_policy;
                         let batch_size = self.batch_size;
+                        let worker_id = self.worker_id.clone();
                         let stripe_sem = Arc::clone(&stripe_sem);
                         let db_sem = Arc::clone(&db_sem);
 
@@ -239,6 +291,16 @@ impl MeterSyncWorker {
                                     );
                                     tenant_report.failed += 1;
                                     metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                                    let _db_permit = db_sem
+                                        .acquire()
+                                        .await
+                                        .expect("db semaphore should never be closed");
+                                    let _ = billing_api::pg_release_meter_tenant_lease(
+                                        &pool,
+                                        &tenant_id,
+                                        &worker_id,
+                                    )
+                                    .await;
                                     return tenant_report;
                                 }
                             };
@@ -347,6 +409,27 @@ impl MeterSyncWorker {
                                 }
                             }
 
+                            {
+                                let _db_permit = db_sem
+                                    .acquire()
+                                    .await
+                                    .expect("db semaphore should never be closed");
+                                if let Err(err) = billing_api::pg_release_meter_tenant_lease(
+                                    &pool,
+                                    &tenant_id,
+                                    &worker_id,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        tenant_id = %tenant_id,
+                                        worker_id = %worker_id,
+                                        error = %err,
+                                        "failed to release tenant meter sync lease; will expire automatically"
+                                    );
+                                }
+                            }
+
                             tenant_report
                         });
                     }
@@ -375,7 +458,7 @@ impl MeterSyncWorker {
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
-                        "failed to discover unsent meter tenants from PostgreSQL"
+                        "failed to claim unsent meter tenants from PostgreSQL"
                     );
                     report.failed += 1;
                     self.metrics

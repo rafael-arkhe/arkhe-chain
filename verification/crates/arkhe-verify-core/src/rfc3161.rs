@@ -1566,8 +1566,8 @@ pub fn build_p256_tsa_leaf_cert_der(
 
     let subject = Name::from_str(&format!("CN={subject_cn}"))
         .map_err(|_| "invalid subject CN".to_string())?;
-    let issuer = Name::from_str(&format!("CN={issuer_cn}"))
-        .map_err(|_| "invalid issuer CN".to_string())?;
+    let issuer =
+        Name::from_str(&format!("CN={issuer_cn}")).map_err(|_| "invalid issuer CN".to_string())?;
     let nb = DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix))
         .map_err(|_| "invalid not_before".to_string())?;
     let na = DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix))
@@ -2108,10 +2108,8 @@ mod tests {
                 oid: OID_EC_PUBLIC_KEY,
                 parameters: Some(curve_any),
             },
-            subject_public_key: BitString::from_bytes(
-                subject_vk.to_sec1_point(false).as_bytes(),
-            )
-            .unwrap(),
+            subject_public_key: BitString::from_bytes(subject_vk.to_sec1_point(false).as_bytes())
+                .unwrap(),
         };
         let bc_der = BasicConstraints {
             ca: is_ca,

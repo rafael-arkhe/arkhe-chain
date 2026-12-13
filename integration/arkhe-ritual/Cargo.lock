@@ -316,6 +316,9 @@ dependencies = [
 [[package]]
 name = "arkhe-gate"
 version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+]
 
 [[package]]
 name = "arkhe-governance"
@@ -339,8 +342,13 @@ dependencies = [
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-safety-core",
+ "arkhe-safety-mcu",
  "arkhe-verify-core",
  "async-trait",
+ "blake3",
+ "ed25519-dalek",
+ "hex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -391,6 +399,18 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "arkhe-safety-core"
+version = "0.1.0"
+
+[[package]]
+name = "arkhe-safety-mcu"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+ "ed25519-dalek",
 ]
 
 [[package]]
@@ -490,6 +510,8 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
+ "arkhe-safety-core",
+ "arkhe-safety-mcu",
  "arkhe-sql",
  "arkhe-verify-core",
  "async-trait",

@@ -43,8 +43,8 @@ tokio = { workspace = true, features = ["signal"] }
 base64 = "0.22"
 ed25519-dalek.workspace = true
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
 jsonwebtoken = "9.3"
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
-tracing-opentelemetry.workspace = true
-tracing-subscriber.workspace = true

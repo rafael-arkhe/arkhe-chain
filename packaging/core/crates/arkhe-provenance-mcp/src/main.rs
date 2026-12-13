@@ -228,8 +228,8 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            let mut bg_handles = Vec::new();
+            let mut supervisor = arkhe_provenance_mcp::WorkerSupervisor::from_env();
+            let shutdown_rx = supervisor.shutdown_receiver();
             let (broker, entitlement_cache, meter_publisher) = match std::env::var("ARKHE_BROKER_URL") {
                 Ok(url) if !url.trim().is_empty() => {
                     let broker: std::sync::Arc<dyn arkhe_platform::BillingEventBroker> =
@@ -266,12 +266,15 @@ async fn main() -> anyhow::Result<()> {
                             })
                             .collect::<String>()
                     );
-                    bg_handles.push(arkhe_provenance_mcp::cloud::spawn_entitlement_subscriber(
-                        std::sync::Arc::clone(&broker),
-                        std::sync::Arc::clone(&cache),
-                        consumer_name,
-                        shutdown_rx.clone(),
-                    ));
+                    supervisor.register(
+                        "entitlement_subscriber",
+                        arkhe_provenance_mcp::cloud::spawn_entitlement_subscriber(
+                            std::sync::Arc::clone(&broker),
+                            std::sync::Arc::clone(&cache),
+                            consumer_name,
+                            shutdown_rx.clone(),
+                        ),
+                    );
 
                     if let Some(pg) = &pool {
                         let reconcile_secs: u64 = std::env::var("ARKHE_ENTITLEMENT_RECONCILE_SECS")
@@ -279,13 +282,16 @@ async fn main() -> anyhow::Result<()> {
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(60)
                             .max(5);
-                        bg_handles.push(arkhe_provenance_mcp::cloud::spawn_entitlement_reconciler(
-                            pg.clone(),
-                            std::sync::Arc::clone(&cache),
-                            roster_tenants,
-                            std::time::Duration::from_secs(reconcile_secs),
-                            shutdown_rx.clone(),
-                        ));
+                        supervisor.register(
+                            "entitlement_reconciler",
+                            arkhe_provenance_mcp::cloud::spawn_entitlement_reconciler(
+                                pg.clone(),
+                                std::sync::Arc::clone(&cache),
+                                roster_tenants,
+                                std::time::Duration::from_secs(reconcile_secs),
+                                shutdown_rx.clone(),
+                            ),
+                        );
                     }
 
                     let outage_policy = match std::env::var("ARKHE_BROKER_OUTAGE_POLICY")
@@ -297,7 +303,7 @@ async fn main() -> anyhow::Result<()> {
                         "bounded_spill" => {
                             let path = PathBuf::from(
                                 std::env::var("ARKHE_BROKER_SPILL_PATH")
-                                    .unwrap_or_else(|_| "/tmp/arkhe-meter-spill.jsonl".into()),
+                                    .unwrap_or_else(|_| "/tmp/arkhe-meter-spill".into()),
                             );
                             let max_events: usize = std::env::var("ARKHE_BROKER_SPILL_MAX_EVENTS")
                                 .ok()
@@ -317,11 +323,15 @@ async fn main() -> anyhow::Result<()> {
                         outage_policy,
                     ));
                     if is_spill {
-                        bg_handles.push(arkhe_provenance_mcp::cloud::spawn_spill_drainer(
-                            std::sync::Arc::clone(&publisher),
-                            std::time::Duration::from_secs(10),
-                            shutdown_rx.clone(),
-                        ));
+                        supervisor.set_meter_publisher(std::sync::Arc::clone(&publisher));
+                        supervisor.register(
+                            "spill_drainer",
+                            arkhe_provenance_mcp::cloud::spawn_spill_drainer(
+                                std::sync::Arc::clone(&publisher),
+                                std::time::Duration::from_secs(10),
+                                shutdown_rx.clone(),
+                            ),
+                        );
                     }
                     (Some(broker), Some(cache), Some(publisher))
                 }
@@ -486,25 +496,85 @@ async fn main() -> anyhow::Result<()> {
                         .and_then(|v| v.parse().ok())
                         .filter(|&s| s > 0)
                         .unwrap_or(15);
+                    let lease_secs: u64 = std::env::var("ARKHE_BILLING_LEASE_SECS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&s| s > 0)
+                        .unwrap_or(60);
                     let worker = arkhe_provenance_mcp::MeterSyncWorker::new(
                         pool.clone(),
                         std::sync::Arc::clone(ledger),
                         cfg.clone(),
                         std::sync::Arc::clone(client),
                         std::sync::Arc::clone(&metrics),
-                    );
+                    )
+                    .with_lease_duration(std::time::Duration::from_secs(lease_secs));
                     tracing::info!(
                         sync_interval_secs = sync_secs,
+                        lease_secs,
+                        worker_id = %worker.worker_id,
                         "starting background billing meter sync worker"
                     );
-                    bg_handles.push(worker.clone().spawn_background_loop(
-                        std::time::Duration::from_secs(sync_secs),
-                        shutdown_rx.clone(),
-                    ));
+                    supervisor.register(
+                        "meter_sync_worker",
+                        worker.clone().spawn_background_loop(
+                            std::time::Duration::from_secs(sync_secs),
+                            shutdown_rx.clone(),
+                        ),
+                    );
                     Some(worker)
                 }
                 _ => None,
             };
+            let billing_alerts_enabled = std::env::var("ARKHE_BILLING_ALERTS_ENABLED")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+                .unwrap_or(true);
+            if billing_alerts_enabled {
+                if let Some(ledger) = &billing_ledger {
+                    let alert_secs: u64 = std::env::var("ARKHE_QUOTA_ALERT_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&s| s > 0)
+                        .unwrap_or(60);
+                    let currency = stripe_billing
+                        .as_ref()
+                        .map(|c| c.currency.as_str())
+                        .unwrap_or("USD");
+                    let plans = match &stripe_checkout {
+                        Some(cfg) => arkhe_platform::commercial_plans(
+                            currency,
+                            cfg.starter_price_id.clone(),
+                            cfg.pro_price_id.clone(),
+                            cfg.enterprise_price_id.clone(),
+                        ),
+                        None => arkhe_platform::commercial_plans(
+                            currency,
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        ),
+                    };
+                    let evaluator = arkhe_provenance_mcp::QuotaAlertEvaluator::new(
+                        pool.clone(),
+                        std::sync::Arc::clone(ledger),
+                        plans,
+                        std::sync::Arc::clone(&quota_alerts),
+                        std::sync::Arc::new(arkhe_provenance_mcp::LoggingAlertNotifier),
+                        std::sync::Arc::clone(&metrics),
+                    );
+                    tracing::info!(
+                        alert_interval_secs = alert_secs,
+                        "starting background billing quota alert evaluator"
+                    );
+                    supervisor.register(
+                        "quota_alert_evaluator",
+                        evaluator.spawn_background_loop(
+                            std::time::Duration::from_secs(alert_secs),
+                            shutdown_rx.clone(),
+                        ),
+                    );
+                }
+            }
             if let (Some(broker_arc), Some(ledger)) = (&broker, &billing_ledger) {
                 let consumer = arkhe_provenance_mcp::consumer::MeterEventConsumer::new(
                     std::sync::Arc::clone(broker_arc),
@@ -517,7 +587,10 @@ async fn main() -> anyhow::Result<()> {
                     consumer_group = %consumer.consumer_group,
                     "starting durable billing meter event consumer"
                 );
-                bg_handles.push(consumer.spawn_background_loop(shutdown_rx.clone()));
+                supervisor.register(
+                    "meter_event_consumer",
+                    consumer.spawn_background_loop(shutdown_rx.clone()),
+                );
             }
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
@@ -553,10 +626,14 @@ async fn main() -> anyhow::Result<()> {
             )
             .with_graceful_shutdown(arkhe_platform::telemetry::shutdown_signal())
             .await?;
-            let _ = shutdown_tx.send(true);
-            for handle in bg_handles {
-                let _ = handle.await;
-            }
+            let shutdown_report = supervisor.shutdown().await;
+            tracing::info!(
+                completed = shutdown_report.completed,
+                panicked = shutdown_report.panicked,
+                aborted = shutdown_report.aborted,
+                final_spill_drained = shutdown_report.final_spill_drained,
+                "background worker supervisor shutdown complete"
+            );
             arkhe_platform::telemetry::shutdown(telemetry).await;
         }
         Command::Mcp => serve_stdio()?,
