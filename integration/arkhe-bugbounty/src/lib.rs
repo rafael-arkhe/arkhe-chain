@@ -584,17 +584,10 @@ impl<C: HackenProofMcpClient, L: LlmAnalyzer, K: Kernel, O: OperationalLog, R: P
                     }
                 }
             }
-            self.gate
-                .authorize_routed_admitted(
-                    &intent,
-                    &analysis,
-                    &self.policy,
-                    &self.kernel,
-                    decision,
-                    human,
-                    now,
-                )
-                .await
+            let _ = (decision, human, now);
+            AuthorizationDecision::Reject {
+                reason: "AGI formal gate blocked authorization: missing verified AgiAuthorizationMetrics".into(),
+            }
         } else {
             self.gate
                 .authorize_admitted(&intent, &analysis, &self.policy, &self.kernel)

@@ -1,6 +1,9 @@
 //! Executable contract prototype only: no production adapter, trusted clock,
 //! registry provisioning or journal writer. Signature checks in the child module
 //! are restricted to public fixtures and an exact trusted replay pair.
+#[path = "support/agi_test_gate.rs"]
+mod agi_test_gate;
+
 use arkhe_core::{
     canonical::encode_map_with_bytes,
     evidence::{EvidenceEnvelope, EvidenceReader},
@@ -229,6 +232,7 @@ fn synthetic_matching_request() -> Vec<u8> {
 
 async fn authorize(c: &Candidate, store: &TestAdmission, allow: bool) -> AuthorizationDecision {
     let pol = policy();
+    let metrics = agi_test_gate::valid_agi_metrics();
     ContainmentGate::with_capability_gate(
         TestPolicy(allow),
         arkhe_gate::Gate {
@@ -240,7 +244,8 @@ async fn authorize(c: &Candidate, store: &TestAdmission, allow: bool) -> Authori
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
-    .authorize_admitted(&c.intent, &c.worker, &pol, store)
+    .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+    .authorize_admitted_with_metrics(&c.intent, &c.worker, &pol, store, &metrics)
     .await
 }
 

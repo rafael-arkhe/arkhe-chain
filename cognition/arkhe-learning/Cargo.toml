@@ -6,6 +6,6 @@ license.workspace = true
 
 [dependencies]
 arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
-
+ed25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true

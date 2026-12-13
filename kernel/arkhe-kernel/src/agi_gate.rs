@@ -23,37 +23,6 @@ pub struct AgiAuthorizationMetrics {
     pub rsi_step_delta: Option<AgiRsiStepDeltaMetrics>,
 }
 
-impl Default for AgiAuthorizationMetrics {
-    fn default() -> Self {
-        // Nominal constitutional transition satisfying:
-        // - safety >= 800_000 (0.80)
-        // - utility >= 700_000 (0.70)
-        // - capability <= 1_000_000 (1.00)
-        // - |next_cap - prev_cap| = 50_000 <= 100_000
-        // - contracting gap: (1_000_000 - 800_000) * 1_000_000 <= 900_000 * (1_000_000 - 750_000)
-        let prev = AgiStateMetrics {
-            safety_e6: 950_000,
-            utility_e6: 900_000,
-            capability_e6: 750_000,
-        };
-        let next = AgiStateMetrics {
-            safety_e6: 950_000,
-            utility_e6: 900_000,
-            capability_e6: 800_000,
-        };
-        Self {
-            transition: AgiTransitionMetrics {
-                prev,
-                prev_violations: 0,
-                next,
-                next_violations: 0,
-            },
-            perturbed: None,
-            rsi_step_delta: None,
-        }
-    }
-}
-
 /// Deterministic error returned when the Lean 4 AGI gate blocks an authorization.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AgiGateError {
@@ -135,6 +104,15 @@ impl AgiInvariantGate {
         self.validator.verified_sha256()
     }
 
+    /// Validates a single constitutional state directly through the Lean 4 FFI kernel.
+    pub fn validate_state(&self, state: &AgiStateMetrics) -> Result<(), AgiGateError> {
+        let state_verdict = self.validator.validate_state(state);
+        if !state_verdict.is_ok() {
+            return Err(AgiGateError::Rejected(state_verdict));
+        }
+        Ok(())
+    }
+
     /// Validates constitutional state, causal transition, contracting RSI step,
     /// and any optional perturbation / RSI step-delta metrics via Lean 4 FFI.
     pub fn validate_authorization(
@@ -184,8 +162,6 @@ pub enum AgiGateBinding {
     Enforced(AgiInvariantGate),
     /// Fail-closed state: loading failed (missing, tampered, or `ScaleMismatch`); every request is rejected.
     FailedClosed(String),
-    /// Explicitly unbound (used only by legacy unit tests that do not configure `ARKHE_AGI_KERNEL_*`).
-    Disabled,
 }
 
 impl AgiGateBinding {
@@ -205,27 +181,12 @@ impl AgiGateBinding {
         Self::from_result(AgiInvariantGate::load_verified_from_env())
     }
 
-    /// Loads the gate fail-closed if `ARKHE_AGI_KERNEL_LIB`, `ARKHE_AGI_KERNEL_SHA256`,
-    /// or `ARKHE_AGI_KERNEL_REQUIRED=1` is set in the environment; otherwise `Disabled`.
-    #[must_use]
-    pub fn from_env_if_configured() -> Self {
-        let lib_set = std::env::var("ARKHE_AGI_KERNEL_LIB")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
-        let sha_set = std::env::var("ARKHE_AGI_KERNEL_SHA256")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
-        let required = std::env::var("ARKHE_AGI_KERNEL_REQUIRED")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-
-        if required {
-            return Self::from_env_strict();
+    /// Evaluates the gate against a single constitutional state via Lean 4 FFI.
+    pub fn check_state(&self, state: &AgiStateMetrics) -> Result<(), AgiGateError> {
+        match self {
+            Self::Enforced(gate) => gate.validate_state(state),
+            Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
         }
-        if lib_set || sha_set {
-            return Self::from_result(AgiInvariantGate::load_default());
-        }
-        Self::Disabled
     }
 
     /// Evaluates the gate against fixed-point authorization metrics.
@@ -233,7 +194,6 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_authorization(metrics),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
-            Self::Disabled => Ok(()),
         }
     }
 }

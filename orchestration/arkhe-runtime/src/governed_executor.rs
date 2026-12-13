@@ -116,7 +116,7 @@ impl AllowlistedCapabilityExecutor {
         config.validate()?;
         Ok(Self {
             config,
-            agi_gate: AgiGateBinding::from_env_if_configured(),
+            agi_gate: AgiGateBinding::from_env_strict(),
         })
     }
 
@@ -130,14 +130,17 @@ impl AllowlistedCapabilityExecutor {
         self.config.target_for(intent_type).is_some()
     }
 
-    /// Execute an allowlisted capability for `intent` and `action_input`, propagating
-    /// deterministic `intent.operation_id().to_hex()` as the upstream idempotency key.
+    /// Rejects fail-closed when called without verified Lean 4 `AgiAuthorizationMetrics`.
+    /// Callers must pass verified metrics via `execute_with_agi_metrics`.
     pub fn execute_with_input(
         &self,
-        intent: &WorkIntent,
-        action_input: &[u8],
+        _intent: &WorkIntent,
+        _action_input: &[u8],
     ) -> Result<Vec<u8>, String> {
-        self.execute_with_agi_metrics(intent, action_input, &AgiAuthorizationMetrics::default())
+        Err(
+            "AGI formal gate blocked capability execution: missing verified AgiAuthorizationMetrics (use execute_with_agi_metrics)"
+                .into(),
+        )
     }
 
     /// Execute an allowlisted capability only after the bound Lean 4 `AGIKernel` gate
