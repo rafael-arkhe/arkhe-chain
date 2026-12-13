@@ -1,0 +1,30 @@
+[package]
+name = "zkvm-prover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dedicated asynchronous RISC Zero 3.1.0 BN254 Groth16 prover service and typed client for Arkhe P2P settlement, BFT governance, and inference attestation."
+
+[features]
+default = ["local-prover"]
+local-prover = ["risc0-zkvm/prove"]
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+ciborium.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+risc0-binfmt = { version = "3.0.6", default-features = false }
+risc0-groth16 = { version = "3.0.6", default-features = false }
+risc0-zkos-v1compat = "2.2.3"
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std", "disable-dev-mode"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

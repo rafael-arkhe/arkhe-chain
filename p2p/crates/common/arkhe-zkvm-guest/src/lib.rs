@@ -12,9 +12,15 @@ pub const AFIR_RECEIPT_DOMAIN: &[u8] = b"ARKHE:AFIR:INFERENCE_CLAIM:v1";
 
 pub const MLDSA65_PK_LEN: usize = 1952;
 pub const MLDSA65_SIG_LEN: usize = 3309;
+/// Strict upper bound on a single CBOR guest witness frame (4 MiB).
+pub const MAX_GUEST_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum GuestError {
+    #[error(
+        "Quadro de entrada do guest zkVM vazio ou acima do limite máximo ({size} > {max} bytes)"
+    )]
+    InputFrameOutOfBounds { size: usize, max: usize },
     #[error("Lote de vouchers de liquidação não pode estar vazio")]
     EmptySettlementBatch,
     #[error("Chave pública ML-DSA-65 inválida ou incompatível com o hash fixado")]
@@ -787,4 +793,18 @@ pub fn execute_guest_request(request: &GuestRequest) -> Result<Vec<u8>, GuestErr
         GuestRequest::BftQuorum(input) => Ok(verify_openclaw_bft_quorum(input)?.abi_encode()),
         GuestRequest::InferenceClaim(input) => Ok(verify_inference_claim(input)?.abi_encode()),
     }
+}
+
+/// Decodes a bounded CBOR `GuestRequest` frame and executes the corresponding verifier,
+/// returning the Solidity ABI-encoded public values for commitment to the RISC Zero journal.
+pub fn decode_and_execute_guest_frame(raw_input: &[u8]) -> Result<Vec<u8>, GuestError> {
+    if raw_input.is_empty() || raw_input.len() > MAX_GUEST_INPUT_BYTES {
+        return Err(GuestError::InputFrameOutOfBounds {
+            size: raw_input.len(),
+            max: MAX_GUEST_INPUT_BYTES,
+        });
+    }
+    let request: GuestRequest =
+        ciborium::from_reader(raw_input).map_err(|e| GuestError::Serialization(e.to_string()))?;
+    execute_guest_request(&request)
 }

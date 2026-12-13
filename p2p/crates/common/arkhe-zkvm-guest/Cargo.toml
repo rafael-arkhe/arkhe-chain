@@ -11,17 +11,23 @@ description = "Deterministic zkVM guest program verifying ML-DSA-65 StreamingSet
 blake3 = "1.5"
 ciborium = "0.2"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["alloc"] }
-fips204 = "=0.4.6"
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std"] }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 
 [dev-dependencies]
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+fips204 = { version = "=0.4.6", features = ["ml-dsa-65"] }
 rand = "0.8"
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
+debug = false
 panic = "abort"
-strip = true
+
+[patch.crates-io]
+crypto-bigint = { git = "https://github.com/risc0/RustCrypto-crypto-bigint", rev = "3ab63a6f1048833f7047d5a50532e4a4cc789384" }
+curve25519-dalek = { git = "https://github.com/risc0/curve25519-dalek", rev = "385adda1fa3b66d9aaa8b8fcc99ddc324d33ba32" }

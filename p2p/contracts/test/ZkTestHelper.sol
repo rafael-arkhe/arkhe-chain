@@ -15,9 +15,8 @@ interface Vm {
 
 /**
  * @title ZkTestHelper
- * @notice Generates mathematically valid BN254 Groth16 verifying keys and proofs against
- *         EVM BN254 precompiles (0x06, 0x07, 0x08) for deterministic Foundry verification
- *         and real gas measurement.
+ * @notice Provides production RISC Zero v3.0/v3.1 Groth16 verifying keys, golden real
+ *         RISC Zero BN254 Groth16 receipts, and algebraic test proofs for Foundry testing.
  */
 abstract contract ZkTestHelper {
     Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
@@ -39,7 +38,13 @@ abstract contract ZkTestHelper {
     uint256 internal constant SNARK_SCALAR_FIELD =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
-    uint256 internal constant PUBLIC_VALUES_MASK = (uint256(1) << 253) - 1;
+    // Golden real RISC Zero v3.1.0 BN254 Groth16 proof verified against the production v3.1 verifying key.
+    bytes internal constant GOLDEN_RISC0_SEAL =
+        hex"e71e662021a0c81a5cc1c5cddabc3eefe6a3841315ad1a1cd74da3f34db1db91d01240a70b220d069e774da52f06c0d0ca166b219f0e1b0548a08270fa88f5e71a55bb2911fba8d9c52968295894f9b6e1804afcda16b66956ad973a290cb8d6736813502b336b4ec0382ab1a7508781f3e1a8d7ea73d4491382cae39ec9f14aff07f53623bc5d3d6a718a686588bd6027b1713110031c85fa34117a4fed94d98a41fe8e0bcf572d3389eedcc34ec00bd1aa571b0bcaa80af13b30bf3cb26741e56deabb23d1abf7efdfba3f55523687ce10ef220c8d6d879f2e9161684f044e6e3597a2087d050b687d2242476dde08f789d726635f51ccd6fc216091297f0b7b416a6a";
+    bytes internal constant GOLDEN_RISC0_JOURNAL =
+        hex"6a75737420612073696d706c652072656365697074";
+    bytes32 internal constant GOLDEN_RISC0_IMAGE_ID =
+        0xc92414d80cdeb43ba0f4ff4882447c21f18b547d41ffa506a84da164e8e31f7d;
 
     function _testVerifyingKey() internal pure returns (ArkheZkVerifier.VerifyingKey memory vk) {
         uint256[2] memory g1 = [G1_X, G1_Y];
@@ -52,41 +57,62 @@ abstract contract ZkTestHelper {
         vk.ic0 = g1;
         vk.ic1 = g1;
         vk.ic2 = g1;
+        vk.ic3 = g1;
+        vk.ic4 = g1;
+        vk.ic5 = g1;
+        vk.controlRoot = keccak256("arkhe-test-control-root");
+        vk.bn254ControlId = bytes32(uint256(1));
     }
 
-    /**
-     * @notice Derives a valid BN254 scalar vkey from an arbitrary label.
-     */
     function _vkey(string memory label) internal pure returns (bytes32) {
-        return bytes32(uint256(keccak256(bytes(label))) & PUBLIC_VALUES_MASK);
+        return keccak256(bytes(label));
     }
 
+    ArkheZkVerifier private _cachedTestVerifier;
+
     /**
-     * @notice Produces a mathematically valid 256-byte BN254 Groth16 proof for `_testVerifyingKey()`
-     *         over `(programVKey, publicValues)` such that EVM precompile 0x08 returns 1.
+     * @notice Produces a mathematically valid 260-byte RISC Zero seal (`selector || 256B proof`)
+     *         for `_testVerifyingKey()` over `(programVKey, publicValues)`.
      */
     function _makeGroth16Proof(bytes32 programVKey, bytes memory publicValues)
         internal
-        view
         returns (bytes memory)
     {
-        uint256 publicDigest = uint256(sha256(publicValues)) & PUBLIC_VALUES_MASK;
-        uint256 vkeyScalar = uint256(programVKey);
+        if (address(_cachedTestVerifier) == address(0)) {
+            _cachedTestVerifier = new ArkheZkVerifier(address(this), _testVerifyingKey());
+        }
+        return _makeGroth16Proof(_cachedTestVerifier, programVKey, publicValues);
+    }
 
-        // With alpha = G1, IC0 = IC1 = IC2 = G1, C = G1, B = beta = gamma = delta = G2:
-        // A = (1 + 1 + vkeyScalar + publicDigest + 1) * G1 = (3 + vkeyScalar + publicDigest) * G1
-        uint256 scalarA = addmod(3, addmod(vkeyScalar, publicDigest, SNARK_SCALAR_FIELD), SNARK_SCALAR_FIELD);
+    /**
+     * @notice Produces a mathematically valid 260-byte RISC Zero seal (`selector || 256B proof`)
+     *         for the given test verifier over `(programVKey, publicValues)`.
+     */
+    function _makeGroth16Proof(
+        ArkheZkVerifier verifier,
+        bytes32 programVKey,
+        bytes memory publicValues
+    ) internal view returns (bytes memory) {
+        bytes32 claimDigest = verifier.computeClaimDigest(programVKey, publicValues);
+        (bytes16 c0, bytes16 c1) = verifier.splitDigest(claimDigest);
+
+        uint256 sumInputs = addmod(
+            uint256(uint128(verifier.CONTROL_ROOT_0())),
+            uint256(uint128(verifier.CONTROL_ROOT_1())),
+            SNARK_SCALAR_FIELD
+        );
+        sumInputs = addmod(sumInputs, uint256(uint128(c0)), SNARK_SCALAR_FIELD);
+        sumInputs = addmod(sumInputs, uint256(uint128(c1)), SNARK_SCALAR_FIELD);
+        sumInputs = addmod(sumInputs, uint256(verifier.BN254_CONTROL_ID()), SNARK_SCALAR_FIELD);
+
+        // With alpha = IC0..IC5 = C = G1 and B = beta = gamma = delta = G2:
+        // A = (1 + 1 + sumInputs + 1) * G1 = (3 + sumInputs) * G1
+        uint256 scalarA = addmod(3, sumInputs, SNARK_SCALAR_FIELD);
         uint256[2] memory pointA = _g1Mul(scalarA);
 
-        return abi.encode(
-            pointA[0],
-            pointA[1],
-            G2_X1,
-            G2_X2,
-            G2_Y1,
-            G2_Y2,
-            G1_X,
-            G1_Y
+        return abi.encodePacked(
+            verifier.SELECTOR(),
+            abi.encode(pointA[0], pointA[1], G2_X1, G2_X2, G2_Y1, G2_Y2, G1_X, G1_Y)
         );
     }
 

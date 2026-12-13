@@ -7,7 +7,9 @@ use k256::ecdsa::{RecoveryId, Signature as Secp256k1Signature, SigningKey, Verif
 use serde::{Deserialize, Serialize};
 use sha3::{Digest as Sha3Digest, Keccak256};
 
-const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v1";
+pub const SETTLEMENT_DOMAIN_V1: &[u8] = b"arkhe.hyperspace.payment_settlement.v1";
+pub const SETTLEMENT_DOMAIN_V2: &[u8] = b"arkhe.hyperspace.payment_settlement.v2";
+pub const SETTLEMENT_DOMAIN: &[u8] = SETTLEMENT_DOMAIN_V2;
 const EIP191_PREFIX_32: &[u8] = b"\x19Ethereum Signed Message:\n32";
 
 /// Vinculação do canal de pagamento ao contrato EVM `PaymentChannel.sol`.
@@ -345,7 +347,8 @@ pub struct StreamingSettlement {
 }
 
 impl StreamingSettlement {
-    /// Retorna os bytes canônicos com separação de domínio assinados pelo remetente.
+    /// Retorna os bytes canônicos com separação de domínio `v2` assinados pelo remetente
+    /// (compatível com `arkhe-zkvm-guest::SETTLEMENT_DOMAIN`).
     pub fn canonical_payload(
         chain_id: u64,
         verifying_contract: &[u8; 20],
@@ -353,8 +356,44 @@ impl StreamingSettlement {
         cumulative_amount: u64,
         nonce: u64,
     ) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(SETTLEMENT_DOMAIN.len() + 8 + 20 + 32 + 8 + 8);
-        payload.extend_from_slice(SETTLEMENT_DOMAIN);
+        Self::canonical_payload_for_domain(
+            SETTLEMENT_DOMAIN_V2,
+            chain_id,
+            verifying_contract,
+            channel_id,
+            cumulative_amount,
+            nonce,
+        )
+    }
+
+    /// Retorna os bytes canônicos legados (`v1`) para verificação retrocompatível de vouchers antigos.
+    pub fn canonical_payload_v1(
+        chain_id: u64,
+        verifying_contract: &[u8; 20],
+        channel_id: &Digest32,
+        cumulative_amount: u64,
+        nonce: u64,
+    ) -> Vec<u8> {
+        Self::canonical_payload_for_domain(
+            SETTLEMENT_DOMAIN_V1,
+            chain_id,
+            verifying_contract,
+            channel_id,
+            cumulative_amount,
+            nonce,
+        )
+    }
+
+    fn canonical_payload_for_domain(
+        domain: &[u8],
+        chain_id: u64,
+        verifying_contract: &[u8; 20],
+        channel_id: &Digest32,
+        cumulative_amount: u64,
+        nonce: u64,
+    ) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(domain.len() + 8 + 20 + 32 + 8 + 8);
+        payload.extend_from_slice(domain);
         payload.extend_from_slice(&chain_id.to_be_bytes());
         payload.extend_from_slice(verifying_contract);
         payload.extend_from_slice(channel_id.as_bytes());
@@ -364,19 +403,34 @@ impl StreamingSettlement {
     }
 
     /// Verifica o resumo da liquidação, a assinatura ML-DSA-65 contra um
-    /// [`TrustRootRegistry`] fixado e, quando presente, o envelope secp256k1 EIP-191.
+    /// [`TrustRootRegistry`] fixado (aceitando `v2` e mantendo retrocompatibilidade `v1`)
+    /// e, quando presente, o envelope secp256k1 EIP-191.
     pub fn verify_offline(&self, trust_roots: &TrustRootRegistry) -> Result<(), ChannelError> {
-        let canonical = Self::canonical_payload(
+        let canonical_v2 = Self::canonical_payload(
             self.chain_id,
             &self.verifying_contract,
             &self.channel_id,
             self.cumulative_amount,
             self.nonce,
         );
-        let expected_digest = arkhe_core::hash_blake3(&canonical);
-        if self.settlement_digest != expected_digest {
-            return Err(ChannelError::InvalidSettlementDigest);
-        }
+        let digest_v2 = arkhe_core::hash_blake3(&canonical_v2);
+        let canonical = if self.settlement_digest == digest_v2 {
+            canonical_v2
+        } else {
+            let canonical_v1 = Self::canonical_payload_v1(
+                self.chain_id,
+                &self.verifying_contract,
+                &self.channel_id,
+                self.cumulative_amount,
+                self.nonce,
+            );
+            let digest_v1 = arkhe_core::hash_blake3(&canonical_v1);
+            if self.settlement_digest == digest_v1 {
+                canonical_v1
+            } else {
+                return Err(ChannelError::InvalidSettlementDigest);
+            }
+        };
         if self.sender_pubkey.key_bytes.len() != MLDSA65_PUBLIC_KEY_LEN
             || self.signature.sig_bytes.len() != MLDSA65_SIGNATURE_LEN
         {
@@ -656,5 +710,60 @@ mod tests {
             hex::encode(env.eth_signed_message_hash)
         );
         println!("CROSS_LANG_SIGNATURE=0x{}", hex::encode(&env.signature));
+    }
+
+    #[test]
+    fn test_v2_settlement_domain_signing_and_v1_backward_compat_verification() {
+        let sender_kp = MlDsa65KeyPair::generate();
+        let mut trust_roots = TrustRootRegistry::new();
+        trust_roots
+            .register_mldsa65(sender_kp.public.clone())
+            .unwrap();
+
+        let verifying_contract = [0x55u8; 20];
+        let mut chan = PaymentChannel::new_with_domain(
+            "agent_v2".into(),
+            sender_kp.public.clone(),
+            "worker_v2".into(),
+            500,
+            31337,
+            verifying_contract,
+        );
+        let voucher_v2 = chan.stream_payment(125, &sender_kp).unwrap();
+        let expected_v2_payload = StreamingSettlement::canonical_payload(
+            voucher_v2.chain_id,
+            &voucher_v2.verifying_contract,
+            &voucher_v2.channel_id,
+            voucher_v2.cumulative_amount,
+            voucher_v2.nonce,
+        );
+        assert!(expected_v2_payload.starts_with(SETTLEMENT_DOMAIN_V2));
+        assert_eq!(
+            voucher_v2.settlement_digest,
+            arkhe_core::hash_blake3(&expected_v2_payload)
+        );
+        assert!(voucher_v2.verify_offline(&trust_roots).is_ok());
+
+        // Construct a legacy v1-signed voucher and verify backward compatibility.
+        let legacy_payload = StreamingSettlement::canonical_payload_v1(
+            voucher_v2.chain_id,
+            &voucher_v2.verifying_contract,
+            &voucher_v2.channel_id,
+            voucher_v2.cumulative_amount,
+            voucher_v2.nonce,
+        );
+        assert!(legacy_payload.starts_with(SETTLEMENT_DOMAIN_V1));
+        let legacy_voucher = StreamingSettlement {
+            chain_id: voucher_v2.chain_id,
+            verifying_contract: voucher_v2.verifying_contract,
+            channel_id: voucher_v2.channel_id,
+            cumulative_amount: voucher_v2.cumulative_amount,
+            nonce: voucher_v2.nonce,
+            settlement_digest: arkhe_core::hash_blake3(&legacy_payload),
+            sender_pubkey: sender_kp.public.clone(),
+            signature: sender_kp.sign(&legacy_payload),
+            evm_envelope: None,
+        };
+        assert!(legacy_voucher.verify_offline(&trust_roots).is_ok());
     }
 }

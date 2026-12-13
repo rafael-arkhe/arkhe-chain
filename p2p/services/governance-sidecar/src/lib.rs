@@ -2,6 +2,7 @@ pub mod gate;
 pub mod ipc;
 pub mod lease;
 pub mod ledger;
+pub mod prover;
 pub mod quorum;
 
 pub use gate::{

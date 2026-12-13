@@ -3,7 +3,6 @@ resolver = "2"
 members = [
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
-  "kernel/arkhe-telemetry",
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-kernel",
@@ -41,6 +40,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
+  "orchestration/arkhe-health",
   "orchestration/arkhe-telemetry",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
@@ -97,6 +97,7 @@ members = [
   "p2p/services/omninode",
   "p2p/services/governance-sidecar",
   "p2p/services/l4-governance-gateway",
+  "p2p/services/zkvm-prover",
   "p2p/arkhe-p2p-test",
   "p2p/tests",
 ]
@@ -113,6 +114,8 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
@@ -133,6 +136,7 @@ arkhe-mobile-verify = { path = "p2p/crates/l3-evidence/arkhe-mobile-verify" }
 arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
+zkvm-prover = { path = "p2p/services/zkvm-prover", default-features = false }
 
 # Unified shared external dependencies
 anyhow = "1"
