@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 
+use crate::health::OmniNodeHealthState;
 use crate::storage::ChunkStorage;
 
 /// Limite máximo de bytes por requisição JSON-line recebida via TCP.
@@ -81,6 +82,21 @@ impl OmniNodeServer {
     pub async fn router_snapshot(&self) -> (Digest32, usize) {
         let router = self.router.lock().await;
         (router.current_inference_root(), router.chain_len())
+    }
+
+    /// Non-blocking availability check for `SemanticInferenceRouter`.
+    pub fn is_router_available(&self) -> bool {
+        self.router.try_lock().is_ok()
+    }
+
+    /// Creates an [`OmniNodeHealthState`] wired with non-blocking availability checks
+    /// for both [`ChunkStorage`] and [`SemanticInferenceRouter`].
+    pub fn health_state(&self) -> OmniNodeHealthState {
+        let storage = self.storage.clone();
+        let server = self.clone();
+        OmniNodeHealthState::new()
+            .with_state_check(move || storage.is_available())
+            .with_state_check(move || server.is_router_available())
     }
 
     pub async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
@@ -177,15 +193,66 @@ impl OmniNodeServer {
     pub async fn serve_until(
         &self,
         listener: TcpListener,
-        mut shutdown: oneshot::Receiver<()>,
+        shutdown: oneshot::Receiver<()>,
     ) -> std::io::Result<()> {
+        self.serve_until_inner(listener, shutdown, None).await
+    }
+
+    /// Aceita conexões até receber `shutdown`, atualizando o estado de prontidão
+    /// após o bind e renovando periodicamente o heartbeat do loop de aceite.
+    pub async fn serve_until_with_health(
+        &self,
+        listener: TcpListener,
+        shutdown: oneshot::Receiver<()>,
+        health: OmniNodeHealthState,
+    ) -> std::io::Result<()> {
+        self.serve_until_inner(listener, shutdown, Some(health))
+            .await
+    }
+
+    async fn serve_until_inner(
+        &self,
+        listener: TcpListener,
+        mut shutdown: oneshot::Receiver<()>,
+        health: Option<OmniNodeHealthState>,
+    ) -> std::io::Result<()> {
+        struct BoundGuard(Option<OmniNodeHealthState>);
+        impl Drop for BoundGuard {
+            fn drop(&mut self) {
+                if let Some(ref state) = self.0 {
+                    state.set_listener_bound(false);
+                }
+            }
+        }
+
+        if let Some(ref state) = health {
+            state.set_listener_bound(true);
+            state.record_heartbeat();
+        }
+        let _guard = BoundGuard(health.clone());
+
+        let interval_duration = health
+            .as_ref()
+            .map(OmniNodeHealthState::heartbeat_interval)
+            .unwrap_or(crate::health::DEFAULT_HEARTBEAT_INTERVAL);
+        let mut heartbeat = tokio::time::interval(interval_duration);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 _ = &mut shutdown => {
                     break;
                 }
+                _ = heartbeat.tick() => {
+                    if let Some(ref state) = health {
+                        state.record_heartbeat();
+                    }
+                }
                 accepted = listener.accept() => {
                     let (stream, _addr) = accepted?;
+                    if let Some(ref state) = health {
+                        state.record_heartbeat();
+                    }
                     let server = self.clone();
                     tokio::spawn(async move {
                         Self::handle_connection(server, stream).await;
@@ -196,16 +263,37 @@ impl OmniNodeServer {
         Ok(())
     }
 
-    pub async fn run(&self) -> std::io::Result<()> {
+    pub async fn run(&self, health: OmniNodeHealthState) -> std::io::Result<()> {
+        struct BoundGuard(OmniNodeHealthState);
+        impl Drop for BoundGuard {
+            fn drop(&mut self) {
+                self.0.set_listener_bound(false);
+            }
+        }
+
         let listener = self.bind().await?;
         let local_addr = listener.local_addr()?;
+        health.set_listener_bound(true);
+        health.record_heartbeat();
+        let _guard = BoundGuard(health.clone());
+
         tracing::info!(service = "omninode", listen = %local_addr, "Servidor OmniNode escutando");
+        let mut heartbeat = tokio::time::interval(health.heartbeat_interval());
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let (stream, _addr) = listener.accept().await?;
-            let server = self.clone();
-            tokio::spawn(async move {
-                Self::handle_connection(server, stream).await;
-            });
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    health.record_heartbeat();
+                }
+                accepted = listener.accept() => {
+                    let (stream, _addr) = accepted?;
+                    health.record_heartbeat();
+                    let server = self.clone();
+                    tokio::spawn(async move {
+                        Self::handle_connection(server, stream).await;
+                    });
+                }
+            }
         }
     }
 }
@@ -387,5 +475,37 @@ mod tests {
 
         let _ = tx.send(());
         server_task.await.expect("server join").expect("clean exit");
+    }
+
+    #[tokio::test]
+    async fn server_readiness_tracks_listener_bind_router_lock_and_shutdown() {
+        let server = OmniNodeServer::new(ChunkStorage::new(), 0);
+        let health = server.health_state();
+
+        // Not ready before listener binds
+        assert!(!health.is_ready());
+
+        let listener = server.bind_loopback().await.expect("bind loopback");
+        let (tx, rx) = oneshot::channel();
+        let server_task = tokio::spawn({
+            let server = server.clone();
+            let health = health.clone();
+            async move { server.serve_until_with_health(listener, rx, health).await }
+        });
+
+        // Wait briefly for serve_until_with_health to mark listener bound and record heartbeat
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(health.is_ready());
+
+        // Holding the router lock simulates an unavailable SemanticInferenceRouter
+        let router_guard = server.router.lock().await;
+        assert!(!health.is_ready());
+        drop(router_guard);
+        assert!(health.is_ready());
+
+        // Stopping the accept loop flips readiness back to false
+        let _ = tx.send(());
+        server_task.await.expect("server join").expect("clean exit");
+        assert!(!health.is_ready());
     }
 }

@@ -5,8 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-arkhe-ann-spec.workspace = true
-arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
+arkhe-telemetry = { path = "../../../kernel/arkhe-telemetry" }
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
 arkhe-crypto.workspace = true
 arkhe-afir.workspace = true
@@ -14,7 +13,6 @@ arkhe-spice.workspace = true
 arkhe-inference-router.workspace = true
 arkhe-omninode-client.workspace = true
 arkhe-observability = { path = "../../../probes/arkhe-observability", default-features = false, features = ["tokio-server"] }
-hyperspace-node-service = { path = "../hyperspace-node" }
 metrics = "0.24"
 ed25519-dalek.workspace = true
 hex.workspace = true
