@@ -1,31 +1,111 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { local } from './paths.mjs';
-import { applyAccountState } from './account-state.mjs';
+import { cloneAccount, indexOwners, replayAccountLifecycle } from './account-state.mjs';
 import { db } from './store.mjs';
 import { verifySignature } from './crypto.mjs';
-export function accounts() {
-  const bootstrap = JSON.parse(readFileSync(join(local, 'accounts.json'), 'utf8'));
-  const enrolled = db().prepare("SELECT a.value,r.approval_statement,r.approval_signature FROM enrolled_accounts a JOIN credential_requests r ON r.id=a.id WHERE r.status='approved'").all().map(row => {
-    const account = JSON.parse(row.value), statement = JSON.parse(row.approval_statement);
-    const authority = bootstrap.find(user => user.id === statement.actorId && user.role === 'owner');
-    const valid = authority && statement.domain === 'arkhe-intra/credential-approval/v1' && ['author', 'reviewer'].includes(account.role)
-      && statement.requestId === account.id && ['name', 'email', 'role', 'publicKey'].every(key => statement[key] === account[key])
-      && statement.accessCommitment === hash(account.salt + ':' + account.passwordHash)
-      && verifySignature(row.approval_statement, row.approval_signature, authority.publicKey);
-    if (!valid) throw new Error('Invalid credential approval evidence.');
-    return account;
-  });
-  return applyAccountState([...bootstrap, ...enrolled]);
-}
+
 const hash = value => createHash('sha256').update(value).digest('hex');
+const accountCache = new WeakMap();
+
+function sameFileStat(a, b) {
+  return a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.size === b.size && a.ino === b.ino;
+}
+
+function indexByEmail(byId) {
+  const byEmail = new Map();
+  for (const user of byId.values()) {
+    const email = user.email.toLowerCase();
+    if (!byEmail.has(email)) byEmail.set(email, user);
+  }
+  return byEmail;
+}
+
+function loadAccountSnapshot() {
+  const connection = db();
+  const accountsPath = join(local, 'accounts.json');
+  const fileStat = statSync(accountsPath, { bigint: true });
+  const enrollmentVersion = connection.prepare('SELECT version FROM account_state_meta WHERE id = 1').get()?.version ?? 0;
+  const lifecycle = connection.prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM account_lifecycle').get();
+  const cached = accountCache.get(connection);
+  const baseMatches = Boolean(cached && sameFileStat(cached.fileStat, fileStat) && cached.enrollmentVersion === enrollmentVersion);
+
+  if (baseMatches) {
+    if (lifecycle.count === cached.lifecycleCount && lifecycle.maxSeq === cached.lifecycleSeq) {
+      return cached;
+    }
+    if (lifecycle.count > cached.lifecycleCount && lifecycle.maxSeq > cached.lifecycleSeq) {
+      const deltaRows = connection.prepare('SELECT * FROM account_lifecycle WHERE seq > ? ORDER BY seq').all(cached.lifecycleSeq);
+      if (deltaRows.length === lifecycle.count - cached.lifecycleCount) {
+        try {
+          const replayed = replayAccountLifecycle(cached.byId, cached.owners, deltaRows);
+          const next = {
+            fileStat,
+            enrollmentVersion,
+            lifecycleCount: lifecycle.count,
+            lifecycleSeq: replayed.lastSeq,
+            owners: cached.owners,
+            byId: replayed.accounts,
+            byEmail: indexByEmail(replayed.accounts),
+          };
+          if (!connection.isTransaction) accountCache.set(connection, next);
+          return next;
+        } catch (error) {
+          if (!connection.isTransaction) accountCache.delete(connection);
+          throw error;
+        }
+      }
+    }
+    if (!connection.isTransaction) accountCache.delete(connection);
+  } else if (cached && !connection.isTransaction) {
+    accountCache.delete(connection);
+  }
+
+  try {
+    const bootstrap = JSON.parse(readFileSync(accountsPath, 'utf8'));
+    const owners = indexOwners(bootstrap);
+    const enrolled = connection.prepare("SELECT a.value,r.approval_statement,r.approval_signature FROM enrolled_accounts a JOIN credential_requests r ON r.id=a.id WHERE r.status='approved'").all().map(row => {
+      const account = JSON.parse(row.value), statement = JSON.parse(row.approval_statement);
+      const authority = owners.get(statement.actorId);
+      const valid = authority && statement.domain === 'arkhe-intra/credential-approval/v1' && ['author', 'reviewer'].includes(account.role)
+        && statement.requestId === account.id && ['name', 'email', 'role', 'publicKey'].every(key => statement[key] === account[key])
+        && statement.accessCommitment === hash(account.salt + ':' + account.passwordHash)
+        && verifySignature(row.approval_statement, row.approval_signature, authority.publicKey);
+      if (!valid) throw new Error('Invalid credential approval evidence.');
+      return account;
+    });
+    const base = [...bootstrap, ...enrolled];
+    const initial = new Map(base.map(user => [user.id, { ...user, revision: 0, revoked: false, keyHistory: [] }]));
+    const rows = connection.prepare('SELECT * FROM account_lifecycle ORDER BY seq').all();
+    const replayed = replayAccountLifecycle(initial, owners, rows);
+    const snapshot = {
+      fileStat,
+      enrollmentVersion,
+      lifecycleCount: rows.length,
+      lifecycleSeq: replayed.lastSeq,
+      owners,
+      byId: replayed.accounts,
+      byEmail: indexByEmail(replayed.accounts),
+    };
+    if (!connection.isTransaction) accountCache.set(connection, snapshot);
+    return snapshot;
+  } catch (error) {
+    if (!connection.isTransaction) accountCache.delete(connection);
+    throw error;
+  }
+}
+
+export function accounts() {
+  return [...loadAccountSnapshot().byId.values()].map(cloneAccount);
+}
 export function login(email, password) {
-  const subject = hash('login:' + (typeof email === 'string' ? email.trim().toLowerCase() : ''));
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const subject = hash('login:' + normalizedEmail);
   db().prepare('DELETE FROM login_attempts WHERE until_ms <= ?').run(Date.now());
   const attempts = db().prepare('SELECT * FROM login_attempts WHERE subject=?').get(subject);
   if (attempts && attempts.until_ms > Date.now() && attempts.count >= 10) throw Object.assign(new Error('Muitas tentativas. Aguarde 15 minutos.'), { status: 429 });
-  const user = accounts().find(user => user.email.toLowerCase() === (typeof email === 'string' ? email.trim().toLowerCase() : ''));
+  const user = loadAccountSnapshot().byEmail.get(normalizedEmail);
   const actual = scryptSync(typeof password === 'string' ? password : '', user?.salt || 'invalid-account', 64);
   const expected = user ? Buffer.from(user.passwordHash, 'hex') : Buffer.alloc(64);
   if (!user || user.revoked || !timingSafeEqual(actual, expected)) {
@@ -43,7 +123,8 @@ export function publicUser(user) { return { id: user.id, name: user.name, email:
 export function session(token) {
   if (!token || !/^[a-f0-9]{64}$/.test(token)) return null;
   const row = db().prepare('SELECT user_id FROM sessions WHERE hash=? AND expires>?').get(hash(token), Date.now());
-  const user = row && accounts().find(user => user.id === row.user_id);
+  if (!row) return null;
+  const user = loadAccountSnapshot().byId.get(row.user_id);
   return user && !user.revoked ? publicUser(user) : null;
 }
 export function logout(token) { if (token) db().prepare('DELETE FROM sessions WHERE hash=?').run(hash(token)); }

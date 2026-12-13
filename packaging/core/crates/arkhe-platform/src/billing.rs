@@ -43,6 +43,15 @@ pub fn is_valid_subscription_status(status: &str) -> bool {
     VALID_SUBSCRIPTION_STATUSES.contains(&status)
 }
 
+/// Returns `true` when a tenant's Stripe subscription status permits verification requests.
+/// Explicitly blocks `canceled`, `unpaid`, `incomplete_expired`, and `paused`.
+pub fn is_entitled_status(status: &str) -> bool {
+    !matches!(
+        status,
+        "canceled" | "unpaid" | "incomplete_expired" | "paused"
+    )
+}
+
 /// One commercial tier exposed by `GET /v1/billing/plans` (mapped to `arkhe/README.md` §12).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BillingPlan {
@@ -343,6 +352,14 @@ impl StripeBillingWebhookEvent {
                 let sub = parse_subscription_webhook_data(obj, None)?;
                 StripeWebhookKind::SubscriptionChanged(sub)
             }
+            "customer.subscription.paused" => {
+                let sub = parse_subscription_webhook_data(obj, Some("paused"))?;
+                StripeWebhookKind::SubscriptionChanged(sub)
+            }
+            "customer.subscription.resumed" => {
+                let sub = parse_subscription_webhook_data(obj, Some("active"))?;
+                StripeWebhookKind::SubscriptionChanged(sub)
+            }
             "customer.subscription.deleted" => {
                 let sub = parse_subscription_webhook_data(obj, Some("canceled"))?;
                 StripeWebhookKind::SubscriptionDeleted(sub)
@@ -368,6 +385,14 @@ fn json_str(obj: &serde_json::Value, key: &str) -> Option<String> {
 
 fn json_metadata_str(obj: &serde_json::Value, key: &str) -> Option<String> {
     obj.get("metadata").and_then(|m| json_str(m, key))
+}
+
+fn json_nested_metadata_str(obj: &serde_json::Value, path: &[&str], key: &str) -> Option<String> {
+    let mut cur = obj;
+    for segment in path {
+        cur = cur.get(*segment)?;
+    }
+    json_metadata_str(cur, key)
 }
 
 fn json_datetime(val: &serde_json::Value) -> Option<DateTime<Utc>> {
@@ -398,18 +423,13 @@ fn parse_invoice_webhook_data(
         .or_else(|| {
             obj.get("parent")
                 .and_then(|p| p.get("subscription_details"))
-                .and_then(|s| json_str(s, "subscription"))
+                .and_then(|sd| json_str(sd, "subscription"))
         });
     let tenant_id = json_str(obj, "tenant_id")
         .or_else(|| json_metadata_str(obj, "tenant_id"))
+        .or_else(|| json_nested_metadata_str(obj, &["subscription_details"], "tenant_id"))
         .or_else(|| {
-            obj.get("subscription_details")
-                .and_then(|s| json_metadata_str(s, "tenant_id"))
-        })
-        .or_else(|| {
-            obj.get("parent")
-                .and_then(|p| p.get("subscription_details"))
-                .and_then(|s| json_metadata_str(s, "tenant_id"))
+            json_nested_metadata_str(obj, &["parent", "subscription_details"], "tenant_id")
         })
         .or_else(|| {
             obj.get("lines")
@@ -420,9 +440,9 @@ fn parse_invoice_webhook_data(
         .unwrap_or_default();
     let plan_tier = json_str(obj, "plan_tier")
         .or_else(|| json_metadata_str(obj, "plan_tier"))
+        .or_else(|| json_nested_metadata_str(obj, &["subscription_details"], "plan_tier"))
         .or_else(|| {
-            obj.get("subscription_details")
-                .and_then(|s| json_metadata_str(s, "plan_tier"))
+            json_nested_metadata_str(obj, &["parent", "subscription_details"], "plan_tier")
         });
     let subscription_status = json_str(obj, "subscription_status");
     let currency = json_str(obj, "currency")
@@ -1229,12 +1249,40 @@ impl BillingLedger {
         if event.id.trim().is_empty() {
             anyhow::bail!("stripe webhook event id must be non-empty");
         }
+        {
+            let guard = self.inner.lock().expect("billing ledger lock");
+            if guard.processed_webhooks.contains(&event.id) {
+                let (invoice, account) = match &event.kind {
+                    StripeWebhookKind::Invoice(inv) => {
+                        (guard.invoices.get(&inv.stripe_invoice_id).cloned(), None)
+                    }
+                    StripeWebhookKind::CheckoutSessionCompleted(data) => {
+                        (None, guard.accounts.get(&data.tenant_id).cloned())
+                    }
+                    StripeWebhookKind::SubscriptionChanged(data)
+                    | StripeWebhookKind::SubscriptionDeleted(data) => {
+                        let tid = data
+                            .tenant_id
+                            .clone()
+                            .or_else(|| guard.customer_to_tenant.get(&data.stripe_customer_id).cloned());
+                        (None, tid.and_then(|t| guard.accounts.get(&t).cloned()))
+                    }
+                };
+                return Ok(WebhookApplyOutcome::Replayed { invoice, account });
+            }
+        }
         match &event.kind {
             StripeWebhookKind::Invoice(inv) => {
+                let mut inv_resolved = inv.clone();
+                if inv_resolved.tenant_id.trim().is_empty() {
+                    if let Some(tid) = self.tenant_for_customer(&inv_resolved.stripe_customer_id) {
+                        inv_resolved.tenant_id = tid;
+                    }
+                }
                 let flat = StripeWebhookEvent {
                     id: event.id.clone(),
                     event_type: event.event_type.clone(),
-                    data: inv.clone(),
+                    data: inv_resolved,
                 };
                 match self.apply_webhook(&flat, config)? {
                     Some(settled) => Ok(WebhookApplyOutcome::Invoice(settled)),
@@ -1917,6 +1965,137 @@ mod tests {
             last_window <= first_window * 5 + Duration::from_millis(20),
             "expected constant per-write latency; first_{window}={first_window:?}, last_{window}={last_window:?}"
         );
+    }
+
+    #[test]
+    fn stripe_data_object_envelopes_parse_and_apply_idempotently() {
+        let ledger = BillingLedger::new();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+
+        // 1. Real Stripe checkout.session.completed data.object payload.
+        let chk_json = serde_json::json!({
+            "id": "evt_real_chk_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_live_1",
+                    "customer": "cus_real_acme",
+                    "subscription": "sub_real_acme",
+                    "client_reference_id": "acme",
+                    "status": "complete",
+                    "metadata": {
+                        "tenant_id": "acme",
+                        "plan_tier": "pro"
+                    }
+                }
+            }
+        });
+        let chk_ev = StripeBillingWebhookEvent::parse(&chk_json).unwrap();
+        let outcome = ledger.apply_billing_webhook(&chk_ev, &cfg()).unwrap();
+        match outcome {
+            WebhookApplyOutcome::Account(acc) => {
+                assert_eq!(acc.tenant_id, "acme");
+                assert_eq!(acc.stripe_customer_id, "cus_real_acme");
+                assert_eq!(acc.stripe_subscription_id.as_deref(), Some("sub_real_acme"));
+                assert_eq!(acc.plan_tier, "pro");
+                assert_eq!(acc.status, "active");
+            }
+            other => panic!("expected Account, got {other:?}"),
+        }
+        // Replay returns Replayed without mutating state.
+        let replay = ledger.apply_billing_webhook(&chk_ev, &cfg()).unwrap();
+        assert!(matches!(replay, WebhookApplyOutcome::Replayed { .. }));
+
+        // 2. Real Stripe customer.subscription.updated data.object payload (status -> unpaid).
+        let sub_upd_json = serde_json::json!({
+            "id": "evt_real_sub_upd_1",
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_real_acme",
+                    "customer": "cus_real_acme",
+                    "status": "unpaid",
+                    "metadata": { "plan_tier": "enterprise" }
+                }
+            }
+        });
+        let sub_upd_ev = StripeBillingWebhookEvent::parse(&sub_upd_json).unwrap();
+        let outcome = ledger.apply_billing_webhook(&sub_upd_ev, &cfg()).unwrap();
+        match outcome {
+            WebhookApplyOutcome::Account(acc) => {
+                assert_eq!(acc.tenant_id, "acme");
+                assert_eq!(acc.plan_tier, "enterprise");
+                assert_eq!(acc.status, "unpaid");
+                assert!(!is_entitled_status(&acc.status));
+            }
+            other => panic!("expected Account, got {other:?}"),
+        }
+
+        // 3. Real Stripe customer.subscription.deleted data.object payload.
+        let sub_del_json = serde_json::json!({
+            "id": "evt_real_sub_del_1",
+            "type": "customer.subscription.deleted",
+            "data": {
+                "object": {
+                    "id": "sub_real_acme",
+                    "customer": "cus_real_acme"
+                }
+            }
+        });
+        let sub_del_ev = StripeBillingWebhookEvent::parse(&sub_del_json).unwrap();
+        let outcome = ledger.apply_billing_webhook(&sub_del_ev, &cfg()).unwrap();
+        match outcome {
+            WebhookApplyOutcome::Account(acc) => {
+                assert_eq!(acc.status, "canceled");
+                assert!(!is_entitled_status(&acc.status));
+            }
+            other => panic!("expected Account, got {other:?}"),
+        }
+
+        // 4. Real Stripe invoice.paid data.object payload (with 1 metered unit @ 25 minor).
+        ledger
+            .record_event(LedgerMeterEvent {
+                tenant_id: "acme".into(),
+                seat: "acme-prod".into(),
+                idempotency_key: "inv-real-1".into(),
+                receipt_id: "dd".repeat(32),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at: now,
+                stripe_usage_record_id: None,
+            })
+            .unwrap();
+        let inv_json = serde_json::json!({
+            "id": "evt_real_inv_paid_1",
+            "type": "invoice.paid",
+            "data": {
+                "object": {
+                    "id": "in_real_1",
+                    "customer": "cus_real_acme",
+                    "payment_intent": "pi_real_1",
+                    "subscription": "sub_real_acme",
+                    "currency": "usd",
+                    "amount_paid": 25,
+                    "status_transitions": {
+                        "paid_at": now.timestamp()
+                    }
+                }
+            }
+        });
+        let inv_ev = StripeBillingWebhookEvent::parse(&inv_json).unwrap();
+        let outcome = ledger.apply_billing_webhook(&inv_ev, &cfg()).unwrap();
+        match outcome {
+            WebhookApplyOutcome::Invoice(inv) => {
+                assert_eq!(inv.tenant_id, "acme");
+                assert_eq!(inv.stripe_invoice_id, "in_real_1");
+                assert_eq!(inv.stripe_customer_id, "cus_real_acme");
+                assert_eq!(inv.stripe_payment_intent_id.as_deref(), Some("pi_real_1"));
+                assert_eq!(inv.status, "paid");
+                assert_eq!(inv.total_minor, 25);
+                assert_eq!(inv.settled_at, Some(now));
+            }
+            other => panic!("expected Invoice, got {other:?}"),
+        }
     }
 
     #[test]

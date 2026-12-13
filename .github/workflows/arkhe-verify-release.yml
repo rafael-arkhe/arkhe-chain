@@ -62,6 +62,7 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy -p arkhe-flow --features external-signer --all-targets --locked -- -D warnings
           python -B audit_receipt.py fixtures/gate0
+          python -B deploy/cloud/validate_cloud_manifests.py
       - name: Build deterministic release binaries
         working-directory: packaging/core
         env:
@@ -79,12 +80,26 @@ jobs:
         run: |
           python -B scripts/package_buyer_kit.py --profile release --out dist/arkhe-verify-gate0-${{ matrix.target }}
           python -B scripts/verify_release.py --kit dist/arkhe-verify-gate0-${{ matrix.target }} --run-gate0
+      - name: Generate and verify release SPDX-2.3 and CycloneDX 1.5 SBOMs
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/generate-sbom.sh packaging/core/dist/sbom "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip"
+          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
+            --spdx packaging/core/dist/sbom/arkhe-os.spdx.json \
+            --artifact "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip" \
+            --policy-bundle config/license-policy.signed.json \
+            --trust config/license-policy-trust.json \
+            --allow-unsigned-sbom
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arkhe-verify-${{ matrix.target }}
           path: |
             packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip
             packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}/SHA256SUMS
+            packaging/core/dist/sbom/arkhe-os.spdx.json
+            packaging/core/dist/sbom/arkhe-os.cdx.json
           retention-days: 30
 
   docker-image:
@@ -230,9 +245,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p signed-bundle
-          find release-assets -type f \( -name '*.zip' -o -name 'docker-image-digest.txt' -o -name 'oci-image-ref.txt' \) -exec cp {} signed-bundle/ \;
+          find release-assets -type f \( -name '*.zip' -o -name '*.spdx.json' -o -name '*.cdx.json' -o -name 'docker-image-digest.txt' -o -name 'oci-image-ref.txt' \) -exec cp {} signed-bundle/ \;
           cd signed-bundle
-          sha256sum *.zip docker-image-digest.txt oci-image-ref.txt | tee RELEASE-SHA256SUMS
+          sha256sum *.zip *.spdx.json *.cdx.json docker-image-digest.txt oci-image-ref.txt | tee RELEASE-SHA256SUMS
           sha256sum --check --strict RELEASE-SHA256SUMS
           IMAGE_REF=$(tr -d '\r\n' < oci-image-ref.txt)
           [[ "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._-]+/arkhe-provenance-mcp@sha256:[0-9a-f]{64}$ ]]
@@ -248,6 +263,12 @@ jobs:
           cosign sign-blob --yes --new-bundle-format \
             --bundle signed-bundle/RELEASE-SHA256SUMS.sigstore.json \
             signed-bundle/RELEASE-SHA256SUMS
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle signed-bundle/arkhe-os.spdx.json.sigstore.json \
+            signed-bundle/arkhe-os.spdx.json
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle signed-bundle/arkhe-os.cdx.json.sigstore.json \
+            signed-bundle/arkhe-os.cdx.json
           cp "$HOME/.sigstore/root/targets/trusted_root.json" signed-bundle/trusted_root.json
       - name: Attest release archives and checksums via Sigstore OIDC
         id: attest
@@ -281,8 +302,10 @@ jobs:
           name: arkhe-verify-release-assets
           path: |
             signed-bundle/*.zip
+            signed-bundle/*.spdx.json
+            signed-bundle/*.cdx.json
+            signed-bundle/*.sigstore.json
             signed-bundle/RELEASE-SHA256SUMS
-            signed-bundle/RELEASE-SHA256SUMS.sigstore.json
             signed-bundle/oci-image-ref.txt
             signed-bundle/docker-image-digest.txt
             signed-bundle/trusted_root.json

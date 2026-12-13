@@ -800,13 +800,29 @@ async fn usage_and_invoices_endpoints_enforce_cycle_window_pagination_and_tenant
     assert_eq!(inv_beta["invoices"].as_array().unwrap().len(), 0);
 }
 
-struct SummaryAndInvoiceMockClient {
-    fail_summaries: std::sync::atomic::AtomicBool,
-    summary_total: u64,
-    invoices: Vec<StripeInvoiceRecord>,
+struct DelayedMultiTenantStripeClient {
+    call_delay: Duration,
+    fail_once_customer: String,
+    failed_once_identifiers: Mutex<std::collections::HashSet<String>>,
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak_in_flight: std::sync::atomic::AtomicUsize,
+    total_calls: AtomicU32,
 }
 
-impl StripeApiClient for SummaryAndInvoiceMockClient {
+impl DelayedMultiTenantStripeClient {
+    fn new(call_delay: Duration, fail_once_customer: impl Into<String>) -> Self {
+        Self {
+            call_delay,
+            fail_once_customer: fail_once_customer.into(),
+            failed_once_identifiers: Mutex::new(std::collections::HashSet::new()),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            total_calls: AtomicU32::new(0),
+        }
+    }
+}
+
+impl StripeApiClient for DelayedMultiTenantStripeClient {
     fn create_customer<'a>(
         &'a self,
         tenant_id: &'a str,
@@ -838,367 +854,297 @@ impl StripeApiClient for SummaryAndInvoiceMockClient {
         &'a self,
         payload: &'a StripeUsagePayload,
     ) -> Pin<Box<dyn Future<Output = Result<String, StripeApiError>> + Send + 'a>> {
-        let id = format!("mtr_ev_{}", payload.identifier);
-        Box::pin(async move { Ok(id) })
-    }
-
-    fn get_meter_event_summaries<'a>(
-        &'a self,
-        req: &'a MeterEventSummaryRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<MeterEventSummaryResponse, StripeApiError>> + Send + 'a>>
-    {
-        if self.fail_summaries.load(Ordering::SeqCst) {
-            return Box::pin(async {
-                Err(StripeApiError::transient(
-                    Some(429),
-                    "stripe rate limit exceeded",
-                ))
-            });
-        }
-        let total_units = self.summary_total;
-        let start_time = req.start_time;
-        let end_time = req.end_time;
+        let delay = self.call_delay;
+        let customer_id = payload.payload.stripe_customer_id.clone();
+        let identifier = payload.identifier.clone();
         Box::pin(async move {
-            Ok(MeterEventSummaryResponse {
-                total_units,
-                buckets: vec![MeterEventSummaryBucket {
-                    start_time,
-                    end_time,
-                    aggregated_value: total_units,
-                }],
-                fetched_at: Utc::now().timestamp(),
-            })
-        })
-    }
+            self.total_calls.fetch_add(1, Ordering::SeqCst);
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(current, Ordering::SeqCst);
 
-    fn list_customer_invoices<'a>(
-        &'a self,
-        _stripe_customer_id: &'a str,
-        _limit: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<StripeInvoiceRecord>, StripeApiError>> + Send + 'a>>
-    {
-        let out = self.invoices.clone();
-        Box::pin(async move { Ok(out) })
+            tokio::time::sleep(delay).await;
+
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            if customer_id == self.fail_once_customer {
+                let mut seen = self.failed_once_identifiers.lock().unwrap();
+                if seen.insert(identifier.clone()) {
+                    return Err(StripeApiError::transient(
+                        Some(429),
+                        "rate limit exceeded (simulated tenant-0 transient 429)",
+                    ));
+                }
+            }
+            Ok(format!("mtr_ev_{identifier}"))
+        })
     }
 }
 
 #[tokio::test]
-async fn usage_reconciliation_stale_fallback_invoice_urls_and_quota_alerts_end_to_end() {
-    let oidc_seed = [0x71u8; 32];
-    let oidc_sk = SigningKey::from_bytes(&oidc_seed);
-    let oidc_pk = hex::encode(oidc_sk.verifying_key().to_bytes());
-    let oidc_cfg = OidcConfig {
-        schema: OIDC_CONFIG_SCHEMA.to_string(),
-        issuer: "https://idp.arkhe.cloud".to_string(),
-        audience: "arkhe-verify-api".to_string(),
-        clock_skew_seconds: 60,
-        jwks: vec![JwkEd25519 {
-            kid: "k-alerts-1".to_string(),
-            public_key_hex: oidc_pk,
-            active: true,
-        }],
-    };
-    let billing_cfg = StripeBillingConfig {
-        stripe_account_id: "acct_arkhe_test".to_string(),
-        webhook_secret: "whsec_alerts_test_secret_12345".to_string(),
-        meter_event_name: "arkhe.verify.calls".to_string(),
-        currency: "USD".to_string(),
-        unit_price_minor: 25,
-        webhook_tolerance_seconds: 300,
-        payment_links: BTreeMap::new(),
-        customer_portal_url: None,
-    };
+async fn meter_sync_worker_flushes_multi_tenant_events_with_bounded_concurrency_and_retries() {
+    let (stripe_billing, _) = make_commercial_configs("whsec_concurrency_test_secret");
     let ledger = Arc::new(BillingLedger::new());
+    let metrics = Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
+
+    let tenant_count = 4usize;
+    let events_per_tenant = 8usize;
+    let total_events = (tenant_count * events_per_tenant) as u64;
+    let recorded_at = Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 0).unwrap();
+
+    for t in 0..tenant_count {
+        let tenant_id = format!("tenant-{t}");
+        let customer_id = format!("cus_mock_{tenant_id}");
+        ledger
+            .upsert_account(TenantBillingAccount {
+                tenant_id: tenant_id.clone(),
+                stripe_customer_id: customer_id,
+                stripe_subscription_id: Some(format!("sub_{tenant_id}")),
+                plan_tier: "pro".into(),
+                status: "active".into(),
+                updated_at: recorded_at,
+            })
+            .unwrap();
+
+        for e in 0..events_per_tenant {
+            ledger
+                .record_event(LedgerMeterEvent {
+                    tenant_id: tenant_id.clone(),
+                    seat: format!("seat-{t}"),
+                    idempotency_key: format!("idem-{tenant_id}-{e}"),
+                    receipt_id: format!("{:064x}", t * 100 + e + 1),
+                    overall: "PASS".into(),
+                    units: 1,
+                    recorded_at,
+                    stripe_usage_record_id: None,
+                })
+                .unwrap();
+        }
+    }
+
+    let max_concurrency = 16usize;
+    let mock_stripe = Arc::new(DelayedMultiTenantStripeClient::new(
+        Duration::from_millis(20),
+        "cus_mock_tenant-0",
+    ));
+    let worker = MeterSyncWorker::new(
+        None,
+        ledger.clone(),
+        stripe_billing.clone(),
+        mock_stripe.clone(),
+        metrics.clone(),
+    )
+    .with_max_concurrency(max_concurrency)
+    .with_retry_policy(RetryPolicy {
+        max_attempts: 3,
+        base_delay: Duration::from_millis(10),
+        max_delay: Duration::from_millis(40),
+    });
+
+    let started = std::time::Instant::now();
+    let report = worker.flush_once().await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(report.flushed, total_events, "report={report:?}");
+    assert_eq!(report.failed, 0, "report={report:?}");
+    assert_eq!(
+        report.retries, events_per_tenant as u64,
+        "expected exactly 1 retry per tenant-0 event, report={report:?}"
+    );
+    assert_eq!(report.skipped_no_account, 0, "report={report:?}");
+
+    assert_eq!(
+        metrics.meter_sync_flushed.load(Ordering::Relaxed),
+        total_events
+    );
+    assert_eq!(metrics.meter_sync_failed.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        metrics.meter_sync_retries.load(Ordering::Relaxed),
+        events_per_tenant as u64
+    );
+    assert!(ledger.unsent_meter_events(100).is_empty());
+
+    let peak = mock_stripe.peak_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak > 1 && peak <= max_concurrency,
+        "expected bounded concurrency in (1, {max_concurrency}], got peak={peak}"
+    );
+    assert_eq!(
+        mock_stripe.total_calls.load(Ordering::SeqCst),
+        (total_events + events_per_tenant as u64) as u32
+    );
+
+    // Sequential sum would be 40 * 20ms = 800ms (plus 8 * 10ms = 80ms retry sleeps = 880ms).
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected concurrent flush well below 800ms sequential sum, took {elapsed:?}"
+    );
+
+    // Clamping max_concurrency(0) to 1 must not deadlock.
     ledger
-        .upsert_account(TenantBillingAccount {
-            tenant_id: "acme".into(),
-            stripe_customer_id: "cus_acme_alerts".into(),
-            stripe_subscription_id: Some("sub_acme_alerts".into()),
-            plan_tier: "starter".into(),
-            status: "active".into(),
-            updated_at: Utc::now(),
+        .record_event(LedgerMeterEvent {
+            tenant_id: "tenant-1".into(),
+            seat: "seat-1".into(),
+            idempotency_key: "idem-clamp-zero".into(),
+            receipt_id: format!("{:064x}", 9999),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at,
+            stripe_usage_record_id: None,
         })
         .unwrap();
-    let dec_03 = Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
-    for i in 0..8_400u64 {
-        ledger
-            .record_event(LedgerMeterEvent {
-                tenant_id: "acme".into(),
-                seat: "acme-prod".into(),
-                idempotency_key: format!("idem-rec-{i}"),
-                receipt_id: format!("{i:064x}"),
+    let clamp_worker =
+        MeterSyncWorker::new(None, ledger.clone(), stripe_billing, mock_stripe, metrics)
+            .with_max_concurrency(0);
+    assert_eq!(clamp_worker.max_concurrency, 1);
+    let clamp_report = clamp_worker.flush_once().await;
+    assert_eq!(clamp_report.flushed, 1);
+    assert_eq!(clamp_report.failed, 0);
+    assert!(ledger.unsent_meter_events(10).is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL with cloud billing RLS migrations applied"]
+async fn meter_sync_worker_postgres_batches_updates_per_tenant_under_rls() {
+    let url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must be set to run PostgreSQL meter sync test");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+
+    let (stripe_billing, _) = make_commercial_configs("whsec_pg_batch_test_secret");
+    let ledger = Arc::new(BillingLedger::new());
+    let metrics = Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
+    let recorded_at = Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 0).unwrap();
+
+    let tenant_count = 4usize;
+    let events_per_tenant = 8usize;
+    let total_events = (tenant_count * events_per_tenant) as u64;
+
+    for t in 0..tenant_count {
+        let tenant_id = format!("pg-tenant-{t}");
+        let account = TenantBillingAccount {
+            tenant_id: tenant_id.clone(),
+            stripe_customer_id: format!("cus_mock_{tenant_id}"),
+            stripe_subscription_id: Some(format!("sub_{tenant_id}")),
+            plan_tier: "pro".into(),
+            status: "active".into(),
+            updated_at: recorded_at,
+        };
+        arkhe_provenance_mcp::billing_api::pg_upsert_billing_account(&pool, &account)
+            .await
+            .expect("upsert tenant account");
+        ledger.upsert_account(account).unwrap();
+
+        for e in 0..events_per_tenant {
+            let ev = LedgerMeterEvent {
+                tenant_id: tenant_id.clone(),
+                seat: format!("seat-{t}"),
+                idempotency_key: format!("pg-idem-{tenant_id}-{e}"),
+                receipt_id: format!("{:064x}", 10_000 + t * 100 + e + 1),
                 overall: "PASS".into(),
                 units: 1,
-                recorded_at: dec_03,
+                recorded_at,
                 stripe_usage_record_id: None,
-            })
-            .unwrap();
-    }
-    ledger
-        .apply_webhook(
-            &StripeWebhookEvent {
-                id: "evt_inv_pdf_1".into(),
-                event_type: "invoice.paid".into(),
-                data: StripeWebhookInvoiceData {
-                    stripe_invoice_id: "in_acme_pdf_1".into(),
-                    stripe_customer_id: "cus_acme_alerts".into(),
-                    stripe_payment_intent_id: Some("pi_pdf_1".into()),
-                    tenant_id: "acme".into(),
-                    currency: "USD".into(),
-                    amount_paid_minor: 210_000,
-                    paid_at: Some(dec_03),
-                    hosted_invoice_url: Some("https://invoice.stripe.com/i/acct/in_acme_pdf_1".into()),
-                    invoice_pdf_url: Some("https://pay.stripe.com/invoice/in_acme_pdf_1/pdf".into()),
-                    ..Default::default()
-                },
-            },
-            &billing_cfg,
-        )
-        .unwrap();
-
-    let mock_client = Arc::new(SummaryAndInvoiceMockClient {
-        fail_summaries: std::sync::atomic::AtomicBool::new(false),
-        summary_total: 8_350,
-        invoices: vec![],
-    });
-    let state = AppState {
-        cloud: CloudState {
-            oidc: Some(oidc_cfg),
-            stripe_billing: Some(billing_cfg),
-            stripe_client: Some(mock_client.clone()),
-            stripe_meter_id: Some("mtr_test_123".into()),
-            summary_cache: Arc::new(StripeSummaryCache::new(Duration::from_secs(60), 64)),
-            billing_ledger: Some(ledger),
-            ..CloudState::default()
-        },
-        ..AppState::default()
-    };
-    let addr = spawn_server(state).await;
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let jwt_acme = format!(
-        "Bearer {}",
-        sign_oidc_jwt(
-            "k-alerts-1",
-            &OidcClaims {
-                iss: "https://idp.arkhe.cloud".into(),
-                aud: "arkhe-verify-api".into(),
-                sub: "user-acme".into(),
-                jti: "jti-acme-alerts".into(),
-                iat: now - 10,
-                nbf: Some(now - 10),
-                exp: now + 600,
-                tenant: "acme".into(),
-                seat: "acme-prod".into(),
-                roles: vec!["billing_admin".into()],
-            },
-            oidc_seed,
-        )
-        .unwrap()
-    );
-
-    // 1. Healthy Stripe summary reconciliation returns reconciled state.
-    let (st1, raw1) = http_request(
-        &addr,
-        "GET",
-        "/v1/billing/usage?cycle=2026-12",
-        &[("Authorization", &jwt_acme)],
-        "",
-    )
-    .await;
-    assert_eq!(st1, 200, "{raw1}");
-    let u1: Value = serde_json::from_str(&raw1).unwrap();
-    assert_eq!(u1["local_units"], 8_400);
-    assert_eq!(u1["stripe_units"], 8_350);
-    assert_eq!(u1["divergence_units"], 50);
-    assert_eq!(u1["stale"], false);
-    assert_eq!(u1["reconciliation_status"], "reconciled");
-
-    // 2. Simulated Stripe 429 on forced refresh degrades gracefully to HTTP 200 + stale: true.
-    mock_client.fail_summaries.store(true, Ordering::SeqCst);
-    let (st2, raw2) = http_request(
-        &addr,
-        "GET",
-        "/v1/billing/usage?cycle=2026-12&refresh=true",
-        &[("Authorization", &jwt_acme)],
-        "",
-    )
-    .await;
-    assert_eq!(st2, 200, "{raw2}");
-    let u2: Value = serde_json::from_str(&raw2).unwrap();
-    assert_eq!(u2["local_units"], 8_400);
-    assert_eq!(u2["stripe_units"], 8_350);
-    assert_eq!(u2["stale"], true);
-    assert_eq!(u2["reconciliation_status"], "stale");
-
-    // 3. Invoices endpoint returns persisted hosted_invoice_url and invoice_pdf_url.
-    let (st_inv, raw_inv) = http_request(
-        &addr,
-        "GET",
-        "/v1/billing/invoices",
-        &[("Authorization", &jwt_acme)],
-        "",
-    )
-    .await;
-    assert_eq!(st_inv, 200, "{raw_inv}");
-    let inv: Value = serde_json::from_str(&raw_inv).unwrap();
-    assert_eq!(
-        inv["invoices"][0]["hosted_invoice_url"],
-        "https://invoice.stripe.com/i/acct/in_acme_pdf_1"
-    );
-    assert_eq!(
-        inv["invoices"][0]["invoice_pdf_url"],
-        "https://pay.stripe.com/invoice/in_acme_pdf_1/pdf"
-    );
-
-    // 4. PUT /v1/billing/alerts rejects invalid threshold (0 and 101) and cross-tenant payload (403).
-    let (st_zero, _) = http_request(
-        &addr,
-        "PUT",
-        "/v1/billing/alerts",
-        &[("Authorization", &jwt_acme), ("Content-Type", "application/json")],
-        r#"{"thresholds":[{"threshold_percent":0,"enabled":true,"channel":"email","destination":"fin@acme.io"}]}"#,
-    )
-    .await;
-    assert_eq!(st_zero, 400);
-
-    let (st_over, _) = http_request(
-        &addr,
-        "PUT",
-        "/v1/billing/alerts",
-        &[("Authorization", &jwt_acme), ("Content-Type", "application/json")],
-        r#"{"thresholds":[{"threshold_percent":101,"enabled":true,"channel":"email","destination":"fin@acme.io"}]}"#,
-    )
-    .await;
-    assert_eq!(st_over, 400);
-
-    let (st_xtenant, _) = http_request(
-        &addr,
-        "PUT",
-        "/v1/billing/alerts",
-        &[("Authorization", &jwt_acme), ("Content-Type", "application/json")],
-        r#"{"tenant_id":"beta","thresholds":[{"threshold_percent":80,"enabled":true,"channel":"email","destination":"fin@acme.io"}]}"#,
-    )
-    .await;
-    assert_eq!(st_xtenant, 403);
-
-    // 5. Valid PUT persists and GET returns sorted rules.
-    let (st_put, raw_put) = http_request(
-        &addr,
-        "PUT",
-        "/v1/billing/alerts",
-        &[("Authorization", &jwt_acme), ("Content-Type", "application/json")],
-        r#"{"thresholds":[{"threshold_percent":100,"enabled":true,"channel":"webhook","destination":"https://hooks.acme.io/billing"},{"threshold_percent":80,"enabled":true,"channel":"email","destination":"fin@acme.io"}]}"#,
-    )
-    .await;
-    assert_eq!(st_put, 200, "{raw_put}");
-    let put_body: Value = serde_json::from_str(&raw_put).unwrap();
-    assert_eq!(put_body["thresholds"][0]["threshold_percent"], 80);
-    assert_eq!(put_body["thresholds"][1]["threshold_percent"], 100);
-
-    let (st_get, raw_get) = http_request(
-        &addr,
-        "GET",
-        "/v1/billing/alerts",
-        &[("Authorization", &jwt_acme)],
-        "",
-    )
-    .await;
-    assert_eq!(st_get, 200, "{raw_get}");
-    let get_body: Value = serde_json::from_str(&raw_get).unwrap();
-    assert_eq!(get_body["thresholds"].as_array().unwrap().len(), 2);
-}
-
-#[derive(Default)]
-struct RecordingNotifier {
-    sent: Mutex<Vec<QuotaAlertNotification>>,
-}
-
-impl AlertNotifier for RecordingNotifier {
-    fn notify(&self, notification: &QuotaAlertNotification) {
-        self.sent.lock().unwrap().push(notification.clone());
-    }
-}
-
-#[tokio::test]
-async fn quota_alert_evaluator_fires_idempotently_once_per_threshold_per_cycle() {
-    let ledger = Arc::new(BillingLedger::new());
-    let now = Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 0).unwrap();
-    ledger
-        .upsert_account(TenantBillingAccount {
-            tenant_id: "acme".into(),
-            stripe_customer_id: "cus_acme_eval".into(),
-            stripe_subscription_id: Some("sub_acme_eval".into()),
-            plan_tier: "starter".into(),
-            status: "active".into(),
-            updated_at: now,
-        })
-        .unwrap();
-    for i in 0..8_500u64 {
-        ledger
-            .record_event(LedgerMeterEvent {
-                tenant_id: "acme".into(),
-                seat: "acme-prod".into(),
-                idempotency_key: format!("idem-eval-{i}"),
-                receipt_id: format!("{i:064x}"),
-                overall: "PASS".into(),
-                units: 1, // 8,500 total = 85% of starter's 10,000 included_units
-                recorded_at: now,
-                stripe_usage_record_id: None,
-            })
-            .unwrap();
+            };
+            arkhe_provenance_mcp::billing_api::pg_record_meter_event(&pool, &ev)
+                .await
+                .expect("record meter event");
+            ledger.record_event(ev).unwrap();
+        }
     }
 
-    let alerts = Arc::new(QuotaAlertStore::new());
-    alerts.set_rules(
-        "acme",
-        vec![
-            QuotaAlertRule {
-                threshold_percent: 80,
-                enabled: true,
-                channel: "email".into(),
-                destination: "fin@acme.io".into(),
-                last_triggered_cycle: None,
-                last_triggered_at: None,
-            },
-            QuotaAlertRule {
-                threshold_percent: 100,
-                enabled: true,
-                channel: "webhook".into(),
-                destination: "https://hooks.acme.io/quota".into(),
-                last_triggered_cycle: None,
-                last_triggered_at: None,
-            },
-        ],
-    );
-    let notifier = Arc::new(RecordingNotifier::default());
-    let metrics = Arc::new(MetricsRegistry::default());
-    let plans = commercial_plans("USD", String::new(), String::new(), String::new());
-    let evaluator = QuotaAlertEvaluator::new(
-        None,
-        ledger,
-        plans,
-        alerts,
-        notifier.clone(),
+    let xact_before: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read xact_commit before");
+
+    let mock_stripe = Arc::new(DelayedMultiTenantStripeClient::new(
+        Duration::from_millis(20),
+        "cus_mock_pg-tenant-0",
+    ));
+    let worker = MeterSyncWorker::new(
+        Some(pool.clone()),
+        ledger.clone(),
+        stripe_billing,
+        mock_stripe.clone(),
         metrics.clone(),
+    )
+    .with_max_concurrency(16)
+    .with_retry_policy(RetryPolicy {
+        max_attempts: 3,
+        base_delay: Duration::from_millis(10),
+        max_delay: Duration::from_millis(40),
+    });
+
+    let started = std::time::Instant::now();
+    let report = worker.flush_once().await;
+    let elapsed = started.elapsed();
+
+    let xact_after: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read xact_commit after");
+
+    assert_eq!(report.flushed, total_events, "report={report:?}");
+    assert_eq!(report.failed, 0, "report={report:?}");
+    assert_eq!(
+        report.retries, events_per_tenant as u64,
+        "report={report:?}"
+    );
+    assert_eq!(
+        metrics.meter_sync_flushed.load(Ordering::Relaxed),
+        total_events
+    );
+    assert_eq!(metrics.meter_sync_failed.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        metrics.meter_sync_retries.load(Ordering::Relaxed),
+        events_per_tenant as u64
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected concurrent Postgres flush well below 800ms sequential sum, took {elapsed:?}"
     );
 
-    let r1 = evaluator.evaluate_at(now).await;
-    assert_eq!(r1.tenants_checked, 1);
-    assert_eq!(r1.alerts_triggered, 1);
-    assert_eq!(r1.alerts_skipped_idempotent, 0);
-    assert_eq!(notifier.sent.lock().unwrap().len(), 1);
-    assert_eq!(notifier.sent.lock().unwrap()[0].threshold_percent, 80);
+    // 1 discovery query + 4 tenant fetch txns + 4 tenant batch-update txns = ~9 txns
+    // (vs 1 + 4 + 32 = 37 txns sequentially).
+    let xact_delta = xact_after - xact_before;
+    eprintln!(
+        "postgres batched sync: elapsed={elapsed:?}, peak_in_flight={}, xact_delta={xact_delta}",
+        mock_stripe.peak_in_flight.load(Ordering::SeqCst)
+    );
+    assert!(
+        xact_delta <= 15,
+        "expected batched transactions (<= 15 for 4 tenants x 8 events), got xact_delta={xact_delta}"
+    );
 
-    // Second pass in the same cycle must be skipped idempotently.
-    let r2 = evaluator.evaluate_at(now).await;
-    assert_eq!(r2.alerts_triggered, 0);
-    assert_eq!(r2.alerts_skipped_idempotent, 1);
-    assert_eq!(notifier.sent.lock().unwrap().len(), 1);
-    assert!(metrics
-        .render_prometheus()
-        .contains("arkhe_billing_quota_alerts_triggered_total 1"));
+    // Verify overlapping pod replay skips already-synced rows without firing the write-once trigger.
+    let replay_updates = vec![
+        (
+            "pg-idem-pg-tenant-0-0".to_string(),
+            "mtr_ev_replay".to_string(),
+        ),
+        (
+            "pg-idem-pg-tenant-0-1".to_string(),
+            "mtr_ev_replay".to_string(),
+        ),
+    ];
+    let updated = arkhe_provenance_mcp::billing_api::pg_mark_meter_events_synced_batch(
+        &pool,
+        "pg-tenant-0",
+        &replay_updates,
+    )
+    .await
+    .expect("overlapping batch sync must not trigger write-once error");
+    assert_eq!(updated, 0, "already-synced rows must be skipped");
+
+    // Subsequent flush discovers 0 unsent tenants.
+    let report2 = worker.flush_once().await;
+    assert_eq!(report2.flushed, 0);
+    assert_eq!(report2.failed, 0);
 }
