@@ -2,7 +2,7 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::error::ChainError;
-use crate::ethereum::post_json_authenticated;
+use crate::ethereum::{post_json_authenticated, post_json_with_config, RpcAuth};
 use arkhe_verify_core::anchor_attestation::{AnchorAttestation, AnchorChain, AnchorTrustPolicy};
 
 pub const BTC_OP_RETURN_LEN: usize = 37;
@@ -467,6 +467,8 @@ pub struct AnchorPlan {
     pub broadcast: bool,
     /// Atestação k-of-n verificada offline retornada pelo gateway de ancoragem.
     pub attestation: Option<AnchorAttestation>,
+    /// Offline-verifiable Bitcoin SPV inclusion proof when broadcast via `publish_bitcoin`.
+    pub proof: Option<AnchorProof>,
 }
 
 /// Cliente do gateway unificado de ancoragem (`arkhe-anchor-gateway`).
@@ -537,6 +539,31 @@ impl AnchorPublisher {
             evm_contract_address: self.evm_contract_address.clone(),
             broadcast: false,
             attestation: None,
+            proof: None,
+        })
+    }
+
+    /// Broadcast the 37-byte `ARKHE` `OP_RETURN` anchor via `transport`, verify the returned
+    /// SPV Merkle inclusion proof and header chain offline, and mark `broadcast: true` only
+    /// after verification succeeds.
+    pub fn publish_bitcoin<T: BitcoinAnchorTransport>(
+        &self,
+        state_root: &[u8; 32],
+        min_confirmations: u32,
+        transport: &T,
+    ) -> Result<AnchorPlan, ChainError> {
+        if !evm_address(&self.evm_contract_address) {
+            return Err(ChainError::AnchorAddress);
+        }
+        let op_return = check_btc_op_return(&btc_op_return(state_root), state_root)?;
+        let proof = transport.broadcast_op_return(&op_return, min_confirmations)?;
+        proof.verify(state_root, min_confirmations)?;
+        Ok(AnchorPlan {
+            op_return,
+            evm_contract_address: self.evm_contract_address.clone(),
+            broadcast: true,
+            attestation: None,
+            proof: Some(proof),
         })
     }
 
@@ -667,14 +694,14 @@ mod tests {
         // AbsentBitcoinTransport fails closed.
         assert_eq!(
             publisher
-                .publish(&state_root, 3, &AbsentBitcoinTransport)
+                .publish_bitcoin(&state_root, 3, &AbsentBitcoinTransport)
                 .unwrap_err(),
             ChainError::RpcAbsent
         );
 
         let proof = build_valid_proof(&state_root, 3);
         let plan = publisher
-            .publish(
+            .publish_bitcoin(
                 &state_root,
                 3,
                 &MockTransport {
@@ -697,7 +724,7 @@ mod tests {
         let short_proof = build_valid_proof(&state_root, 1);
         assert_eq!(
             publisher
-                .publish(&state_root, 2, &MockTransport { proof: short_proof })
+                .publish_bitcoin(&state_root, 2, &MockTransport { proof: short_proof })
                 .unwrap_err(),
             ChainError::BitcoinProof("insufficient_confirmations")
         );
@@ -706,7 +733,7 @@ mod tests {
         let wrong_root_proof = build_valid_proof(&[0x99; 32], 2);
         assert_eq!(
             publisher
-                .publish(
+                .publish_bitcoin(
                     &state_root,
                     2,
                     &MockTransport {
@@ -808,17 +835,19 @@ mod tests {
         let publisher = AnchorPublisher {
             evm_contract_address: "0x2222222222222222222222222222222222222222".into(),
         };
-        // Unauthenticated client rejected with RpcAuth.
+        // Unauthenticated client rejected with GatewayAuth.
         let unauth = HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}"));
         assert_eq!(
-            publisher.publish(&state_root, 2, &unauth).unwrap_err(),
-            ChainError::RpcAuth
+            publisher
+                .publish_bitcoin(&state_root, 2, &unauth)
+                .unwrap_err(),
+            ChainError::GatewayAuth
         );
 
         // Authenticated client succeeds and validates SPV proof.
         let authed =
             HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}")).with_bearer_token("btc-secret");
-        let plan = publisher.publish(&state_root, 2, &authed).unwrap();
+        let plan = publisher.publish_bitcoin(&state_root, 2, &authed).unwrap();
         assert!(plan.broadcast);
         assert_eq!(plan.proof.as_ref().unwrap().confirmations, 2);
     }
