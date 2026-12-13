@@ -1,0 +1,73 @@
+name: Observability Config Validation
+
+on:
+  pull_request:
+    paths:
+      - "ops/prometheus/**"
+      - "ops/otel/**"
+      - "docker-compose.yml"
+      - "scripts/check_telemetry_deps.py"
+      - ".github/workflows/observability-validate.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "ops/prometheus/**"
+      - "ops/otel/**"
+      - "docker-compose.yml"
+      - "scripts/check_telemetry_deps.py"
+      - ".github/workflows/observability-validate.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate-observability:
+    name: Validate Prometheus, SLO Rules, and OTel Collector
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate Prometheus configuration
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/ops/prometheus:/etc/prometheus:ro" \
+            --entrypoint promtool \
+            docker.io/prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3 \
+            check config /etc/prometheus/prometheus.yml
+
+      - name: Validate Prometheus SLO rules
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/ops/prometheus:/etc/prometheus:ro" \
+            --entrypoint promtool \
+            docker.io/prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3 \
+            check rules \
+            /etc/prometheus/rules/slo-recording-rules.yml \
+            /etc/prometheus/rules/slo-burn-rate-alerts.yml
+
+      - name: Run Prometheus SLO rule unit tests
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/ops/prometheus:/etc/prometheus:ro" \
+            --entrypoint promtool \
+            docker.io/prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3 \
+            test rules /etc/prometheus/rules/slo-rules-test.yml
+
+      - name: Validate OpenTelemetry Collector configuration
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/ops/otel/collector-config.yaml:/etc/otelcol/config.yaml:ro" \
+            docker.io/otel/opentelemetry-collector-contrib:0.135.0@sha256:89107a3a8f4636a396927edf7025bb9614b8da2d92f4cc3f43109e8d115736e2 \
+            validate --config=/etc/otelcol/config.yaml
+
+      - name: Verify telemetry dependency boundaries
+        run: python3 scripts/check_telemetry_deps.py
