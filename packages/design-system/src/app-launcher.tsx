@@ -55,7 +55,6 @@ export function AppLauncher({ current, urls }: AppLauncherProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const itemRefs = useRef<Array<HTMLAnchorElement | null>>([]);
   const pendingFocusIndexRef = useRef<number | null>(null);
-  const surfaces = getArkheSurfaces(urls);
 
   useEffect(() => {
     if (!open) return;
@@ -87,7 +86,7 @@ export function AppLauncher({ current, urls }: AppLauncherProps) {
   function openMenuAt(index: number) {
     const clamped = Math.max(0, Math.min(index, surfaces.length - 1));
     setActiveIndex(clamped);
-    pendingFocusIndex.current = clamped;
+    pendingFocusIndexRef.current = clamped;
     setOpen(true);
   }
 
