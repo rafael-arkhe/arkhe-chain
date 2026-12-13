@@ -1,6 +1,66 @@
 global:
   scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - rules/slo-recording.yml
+  - rules/slo-alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
 scrape_configs:
+  # --- Serviços Tier-1 instrumentados ---
   - job_name: arkhe
+    metrics_path: /metrics
     static_configs:
       - targets: ["mcp:8787"]
+        labels:
+          tier: tier1
+
+  - job_name: arkhe-runtime
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["runtime:8080"]
+        labels:
+          tier: tier1
+
+  - job_name: arkhe-billing-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["billing-api:8081"]
+        labels:
+          tier: tier1
+
+  - job_name: arkhe-verify
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["verify:8080"]
+        labels:
+          tier: tier1
+
+  - job_name: arkhe-ask
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["ask:3000"]
+        labels:
+          tier: tier1
+
+  - job_name: l4-governance-gateway
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["l4-governance-gateway:8082"]
+        labels:
+          tier: tier1
+
+  # --- Placeholders Tier-2 (adiados para sprint seguinte) ---
+  # - job_name: arkhe-os-core
+  # - job_name: arkhe-ai-mcp
+  # - job_name: arkhe-evidence-service
+  # - job_name: omninode
+  # - job_name: hyperspace-node
+  # - job_name: arkhe-license-issuer
+  # - job_name: apps-preflight
+  # - job_name: apps-melodic-lab

@@ -495,7 +495,7 @@ pub fn router(state: Arc<GovernedGatewayState>) -> Router {
             post(admin_reconcile_uncertain),
         );
 
-    base.with_state(state)
+    crate::http_telemetry::instrument(base.with_state(state))
 }
 
 /// Replay any locally retained SQLite receipt/checkpoint mirror envelopes into the

@@ -36,6 +36,7 @@ pub mod governed_executor;
 pub mod governed_gateway;
 pub mod http_error;
 pub mod http_routes;
+pub mod http_telemetry;
 pub mod lean_bridge;
 pub mod pg_broker;
 pub mod policy;
@@ -43,6 +44,7 @@ pub mod portable_wer;
 pub mod preview;
 pub mod run_report;
 pub mod server;
+pub mod telemetry;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_gateway;
 #[cfg(feature = "sqlite-activation")]

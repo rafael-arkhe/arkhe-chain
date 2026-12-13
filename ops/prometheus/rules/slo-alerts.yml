@@ -1,0 +1,97 @@
+# Alertas SLO multi-janela (burn-rate) para serviços Tier-1 do arkhe-chain.
+#
+# Cobertura Tier-1:
+#   arkhe-runtime, arkhe-billing-api, arkhe-verify (arkhe-provenance-mcp),
+#   arkhe-ask, arkhe-solana-swap-gateway e l4-governance-gateway.
+#
+# Placeholders Tier-2 (adiados para sprint seguinte):
+#   arkhe-os-core, arkhe-ai-mcp, arkhe-evidence-service, omninode,
+#   hyperspace-node, arkhe-license-issuer, apps/preflight e apps/melodic-lab.
+
+groups:
+  - name: arkhe_tier1_slo_alerts
+    interval: 30s
+    rules:
+      # Disponibilidade SLO 99.9% (error budget = 0.001) — burn-rate rápido 14.4x (5m + 1h).
+      - alert: ArkheTier1AvailabilityFastBurn
+        expr: |
+          arkhe:http_errors:ratio_rate5m > (14.4 * 0.001)
+          and
+          arkhe:http_errors:ratio_rate1h > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+          slo: availability
+          tier: tier1
+        annotations:
+          summary: "Queima rápida do error budget de disponibilidade em {{ $labels.job }}"
+          description: "A taxa de erros HTTP 5xx do serviço {{ $labels.job }} excede 14.4x o error budget (SLO 99.9%) nas janelas de 5m e 1h."
+
+      # Disponibilidade SLO 99.9% (error budget = 0.001) — burn-rate lento 6x (30m + 6h).
+      - alert: ArkheTier1AvailabilitySlowBurn
+        expr: |
+          arkhe:http_errors:ratio_rate30m > (6 * 0.001)
+          and
+          arkhe:http_errors:ratio_rate6h > (6 * 0.001)
+        for: 15m
+        labels:
+          severity: warning
+          slo: availability
+          tier: tier1
+        annotations:
+          summary: "Queima sustentada do error budget de disponibilidade em {{ $labels.job }}"
+          description: "A taxa de erros HTTP 5xx do serviço {{ $labels.job }} excede 6x o error budget (SLO 99.9%) nas janelas de 30m e 6h."
+
+      # Latência SLO 99% <= 250ms (error budget = 0.01) — burn-rate rápido 14.4x (5m + 1h).
+      - alert: ArkheTier1LatencyFastBurn
+        expr: |
+          arkhe:http_latency_slow:ratio_rate5m > (14.4 * 0.01)
+          and
+          arkhe:http_latency_slow:ratio_rate1h > (14.4 * 0.01)
+        for: 2m
+        labels:
+          severity: critical
+          slo: latency
+          tier: tier1
+        annotations:
+          summary: "Queima rápida do error budget de latência em {{ $labels.job }}"
+          description: "Mais de 14.4% das requisições HTTP de {{ $labels.job }} excederam 250ms nas janelas de 5m e 1h."
+
+      # Latência SLO 99% <= 250ms (error budget = 0.01) — burn-rate lento 6x (30m + 6h).
+      - alert: ArkheTier1LatencySlowBurn
+        expr: |
+          arkhe:http_latency_slow:ratio_rate30m > (6 * 0.01)
+          and
+          arkhe:http_latency_slow:ratio_rate6h > (6 * 0.01)
+        for: 15m
+        labels:
+          severity: warning
+          slo: latency
+          tier: tier1
+        annotations:
+          summary: "Queima sustentada do error budget de latência em {{ $labels.job }}"
+          description: "Mais de 6% das requisições HTTP de {{ $labels.job }} excederam 250ms nas janelas de 30m e 6h."
+
+      # Alerta direto de p99 > 500ms para detecção rápida de degradação de cauda.
+      - alert: ArkheTier1HighLatencyP99
+        expr: arkhe:http_request_duration_seconds:p99_5m > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          slo: latency
+          tier: tier1
+        annotations:
+          summary: "Latência HTTP p99 acima de 500ms em {{ $labels.job }}"
+          description: "A latência HTTP p99 de {{ $labels.job }} permaneceu acima de 500ms por 5 minutos."
+
+      # Alvo Tier-1 inacessível.
+      - alert: ArkheTier1TargetDown
+        expr: up{tier="tier1"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          slo: availability
+          tier: tier1
+        annotations:
+          summary: "Serviço Tier-1 {{ $labels.job }} indisponível"
+          description: "O alvo Prometheus {{ $labels.job }} ({{ $labels.instance }}) está inacessível há mais de 1 minuto."

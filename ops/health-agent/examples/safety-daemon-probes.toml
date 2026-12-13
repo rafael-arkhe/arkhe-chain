@@ -1,0 +1,22 @@
+# Manifesto declarativo de sondas para o daemon de seguranca arkhe-safety-daemon (Unix-IPC + heartbeat).
+service = "arkhe-safety-daemon"
+listen = "127.0.0.1:9091"
+probe_interval_ms = 5000
+shutdown_grace_ms = 1000
+
+[[probes]]
+name = "safety-ipc"
+type = "unix"
+scope = "both"
+path = "/run/arkhe/arkhe-safety-daemon.sock"
+payload = '{"command":"status"}'
+expected_response_contains = '"ok":true'
+timeout_ms = 1000
+
+[[probes]]
+name = "watchdog-heartbeat"
+type = "heartbeat"
+scope = "readiness"
+path = "/run/arkhe/safety.heartbeat"
+max_age_secs = 10
+timeout_ms = 500

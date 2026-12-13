@@ -668,7 +668,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             )],
         },
     }));
-    http_routes::versioned_routes(
+    let router = http_routes::versioned_routes_raw(
         get(health),
         post(commit),
         get(read),
@@ -678,5 +678,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     .with_state(state)
     .merge(runs)
     .merge(tasks)
-    .layer(DefaultBodyLimit::max(262144))
+    .layer(DefaultBodyLimit::max(262144));
+    crate::http_telemetry::instrument(router)
 }

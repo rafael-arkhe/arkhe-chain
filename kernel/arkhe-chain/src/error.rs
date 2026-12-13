@@ -202,7 +202,9 @@ mod tests {
         assert_eq!(err.code(), "VERIFIER_ABSENT");
         assert_eq!(err.to_string(), "FAIL_CLOSED: VERIFIER_ABSENT");
         assert!(err.localized_message(Locale::PtBr).contains("Verificador"));
-        assert!(err.localized_message(Locale::EnUs).contains("Proof verifier"));
+        assert!(err
+            .localized_message(Locale::EnUs)
+            .contains("Proof verifier"));
 
         let seal = ChainError::InvalidSealLength {
             expected: 260,
@@ -213,8 +215,12 @@ mod tests {
             seal.to_string(),
             "FAIL_CLOSED: INVALID_SEAL_LENGTH expected 260 got 12"
         );
-        assert!(seal.localized_message(Locale::PtBr).contains("esperado 260"));
-        assert!(seal.localized_message(Locale::EnUs).contains("expected 260"));
+        assert!(seal
+            .localized_message(Locale::PtBr)
+            .contains("esperado 260"));
+        assert!(seal
+            .localized_message(Locale::EnUs)
+            .contains("expected 260"));
     }
 
     #[test]

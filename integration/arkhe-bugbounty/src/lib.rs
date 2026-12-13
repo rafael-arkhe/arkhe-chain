@@ -584,6 +584,8 @@ impl<C: HackenProofMcpClient, L: LlmAnalyzer, K: Kernel, O: OperationalLog, R: P
                     }
                 }
             }
+            let agi_metrics =
+                arkhe_kernel::agi_gate::AgiAuthorizationMetrics::from_admitted_worker(&analysis);
             self.gate
                 .authorize_routed_admitted(
                     &intent,
@@ -593,6 +595,7 @@ impl<C: HackenProofMcpClient, L: LlmAnalyzer, K: Kernel, O: OperationalLog, R: P
                     decision,
                     human,
                     now,
+                    &agi_metrics,
                 )
                 .await
         } else {
