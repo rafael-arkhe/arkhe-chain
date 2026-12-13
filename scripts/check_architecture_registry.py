@@ -52,11 +52,58 @@ def load_registry(registry_path: Path) -> dict:
     return data
 
 
-def scan_cargo_manifests(repo_root: Path) -> list[tuple[str, str]]:
+def is_canonical_git_submodule(repo_root: Path, rel_path: str, expected_repo: str) -> bool:
+    """Retorna True se `rel_path` for um submódulo git canônico apontando para `expected_repo`."""
+    gitmodules = repo_root / ".gitmodules"
+    if not gitmodules.is_file():
+        return False
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(gitmodules, encoding="utf-8")
+    except Exception:
+        return False
+
+    matched = False
+    for section in parser.sections():
+        if not section.startswith("submodule "):
+            continue
+        path_val = parser.get(section, "path", fallback="").strip().rstrip("/")
+        url_val = parser.get(section, "url", fallback="").strip()
+        if path_val != rel_path:
+            continue
+        match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url_val)
+        if match and match.group(1) == expected_repo:
+            matched = True
+            break
+
+    if not matched:
+        return False
+
+    if (repo_root / ".git").exists():
+        try:
+            out = subprocess.check_output(
+                ["git", "-C", str(repo_root), "ls-files", "--stage", "--", rel_path],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except Exception:
+            return False
+        lines = [line for line in out.splitlines() if line.strip()]
+        if len(lines) != 1 or not lines[0].startswith("160000 "):
+            return False
+
+    return True
+
+
+def scan_cargo_manifests(repo_root: Path, skip_top_dirs: set[str] | None = None) -> list[tuple[str, str]]:
     """Retorna lista de `(crate_name, relative_dir)` para todos os Cargo.toml."""
     found: list[tuple[str, str]] = []
+    skip_top = skip_top_dirs or set()
     for dirpath, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        is_root = Path(dirpath) == repo_root
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in IGNORED_DIRS and not (is_root and d in skip_top)
+        )
         if "Cargo.toml" not in filenames:
             continue
         manifest_path = Path(dirpath) / "Cargo.toml"
@@ -76,7 +123,14 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
     errors: list[str] = []
     registry = load_registry(registry_path)
     reserved: dict[str, dict] = registry["reserved_crates"]
-    manifests = scan_cargo_manifests(repo_root)
+    os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
+    os_is_submodule = bool(
+        os_repo
+        and repo_name != os_repo
+        and is_canonical_git_submodule(repo_root, "os", os_repo)
+    )
+    skip_top_dirs = {"os"} if os_is_submodule else set()
+    manifests = scan_cargo_manifests(repo_root, skip_top_dirs=skip_top_dirs)
 
     seen_canonical: set[str] = set()
     for crate_name, rel_dir in manifests:
@@ -105,7 +159,6 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
             )
 
     domain_crates: dict[str, dict] = registry.get("domain_crates", {})
-    os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
     for crate_name, rel_dir in manifests:
         if crate_name == "arkhe-solana-billing" and crate_name in domain_crates:
             owner_repo = domain_crates[crate_name]["owner_repo"]
@@ -131,7 +184,7 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
             f"repositório Solana canônico único: {solana_repo}"
         )
 
-    if os_repo and repo_name != os_repo and (repo_root / "os").exists():
+    if os_repo and repo_name != os_repo and not os_is_submodule and (repo_root / "os").exists():
         errors.append(
             f"Espelho OS (AGPL-3.0-only) proibido em {repo_name} (diretório 'os/' encontrado); "
             f"repositório OS canônico único: {os_repo}"
