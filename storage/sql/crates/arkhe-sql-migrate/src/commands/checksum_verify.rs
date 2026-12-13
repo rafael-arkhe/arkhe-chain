@@ -84,6 +84,47 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations")
     }
 
+    fn migrations_lockfile_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../config/migrations.lock.json")
+    }
+
+    fn load_locked_migrations() -> BTreeMap<String, String> {
+        let path = migrations_lockfile_path();
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let mut locked = BTreeMap::new();
+        for raw_line in text.lines() {
+            let line = raw_line.trim().trim_end_matches(',');
+            if line.is_empty() || line == "{" || line == "}" {
+                continue;
+            }
+            let (raw_key, raw_val) = line
+                .split_once(':')
+                .unwrap_or_else(|| panic!("invalid lockfile line: {line}"));
+            let key = raw_key
+                .trim()
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("invalid lockfile key: {raw_key}"))
+                .to_string();
+            let val = raw_val
+                .trim()
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("invalid lockfile value: {raw_val}"))
+                .to_string();
+            assert!(
+                locked.insert(key.clone(), val).is_none(),
+                "duplicate entry in migrations.lock.json: {key}"
+            );
+        }
+        assert!(
+            !locked.is_empty(),
+            "config/migrations.lock.json must not be empty"
+        );
+        locked
+    }
+
     fn collect_expected_rows(dir: &Path) -> Vec<(i64, Vec<u8>)> {
         let mut rows = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -110,9 +151,34 @@ mod tests {
 
     #[tokio::test]
     async fn verifies_all_published_migrations_and_rejects_tamper_or_missing() {
+        use sha2::Sha256;
+
         let dir = migrations_dir();
+        let locked = load_locked_migrations();
+        let mut actual_sha256: BTreeMap<String, String> = BTreeMap::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".sql") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            actual_sha256.insert(name.to_string(), hex::encode(Sha256::digest(&bytes)));
+        }
+        assert_eq!(
+            actual_sha256, locked,
+            "storage/sql/migrations must match config/migrations.lock.json"
+        );
+
         let rows = collect_expected_rows(&dir);
-        assert_eq!(rows.len(), 32, "expected all 32 published SQL migrations");
+        assert_eq!(
+            rows.len(),
+            locked.len(),
+            "expected all {} locked SQL migrations from config/migrations.lock.json",
+            locked.len()
+        );
         verify_checksums_in_dir(&dir, &rows).await.unwrap();
 
         let mut tampered = rows.clone();
