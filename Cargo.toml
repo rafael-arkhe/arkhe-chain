@@ -170,6 +170,9 @@ arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-j
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
 arkhe-zkvm-prover = { path = "p2p/crates/common/arkhe-zkvm-prover", default-features = false }
+arkhe-pix-bcb = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb" }
+arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-native" }
+arkhe-pix-receipt = { path = "integration/arkhe-pix/crates/arkhe-pix-receipt" }
 
 # Unified shared external dependencies
 anyhow = "1"

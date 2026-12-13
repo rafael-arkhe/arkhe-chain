@@ -114,6 +114,7 @@ def generate_mgate_report(commit_sha: str, generated_at_utc: str) -> dict[str, A
             "title": title,
             "requirement": req,
             "status": status,
+            "verification_mode": "REAL_PIPELINE",
             "evidence": {
                 "files": [
                     "cognition/arkhe-runtime/arkhe_runtime/gate.py",
@@ -271,6 +272,7 @@ def generate_containment_report(commit_sha: str, generated_at_utc: str) -> dict[
             "title": title,
             "requirement": req,
             "status": status,
+            "verification_mode": "REAL_PIPELINE",
             "wave": wave,
             "evidence": {
                 "files": [

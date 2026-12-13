@@ -13,6 +13,8 @@ determinística, auditável e em modo fail-closed:
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -763,6 +765,13 @@ class MetacognitiveGate:
         delta_tolerance: float = 1e-6,
         initial_weights: Any = None,
         initial_model_hash: str | None = None,
+        trusted_evaluator_pubkeys: Iterable[str] | None = None,
+        revoked_evaluator_pubkeys: Iterable[str] | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        require_evaluator_receipt: bool = True,
+        forgetting_probe: Any = None,
+        forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
+        allow_unverified_forgetting_for_lab: bool = False,
         authority_client: RustAuthorityClient | None = None,
         sidecar_socket_path: str | os.PathLike[str] | None = None,
         pinned_sidecar_pubkey_hex: str | None = None,
