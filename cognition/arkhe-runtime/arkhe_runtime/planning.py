@@ -308,6 +308,11 @@ class PlanningCore:
         recalled_tuple = context["recalled_receipts"]
         plans = []
         for action in available:
+            spec = self._spec_by_name.get(action["name"])
+            weight = spec.receipt_utility_weight if spec is not None else 15.0
+            receipt_adj = compute_receipt_utility_adjustment(
+                action["name"], recalled_receipts, weight=weight
+            )
             expected, immediate, rollout_utilities = self._rollout_utility(
                 action,
                 available,
@@ -317,12 +322,9 @@ class PlanningCore:
                 transition_model=transition_model,
                 action_embeddings=action_embeddings,
             )
-            spec = self._spec_by_name.get(action["name"])
-            weight = spec.receipt_utility_weight if spec is not None else 15.0
             receipt_adj = compute_receipt_utility_adjustment(
                 action["name"],
-                recalled_tuple,
-                weight=weight,
+                recalled_receipts,
             )
             plans.append(
                 {

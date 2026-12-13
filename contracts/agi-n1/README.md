@@ -7,60 +7,56 @@ Esta subárvore reutiliza integralmente os contratos canônicos da AGIEVM (`@agi
 ## Contratos Implementados (`contracts/agi-n1/`)
 
 - **`AgiN1Types.sol`**:
-  - Biblioteca `AgiN1ReasonCodes` com os códigos canônicos: `APPROVED`, `REJECTED_INVALID_SIGNATURE`, `REJECTED_SAFETY_VETO`, `REJECTED_POLICY_VIOLATION`, `REJECTED_INSUFFICIENT_EVIDENCE` e `REJECTED_INDETERMINATE`.
-  - Estruturas `Proposal`, `SafetyDecision`, `SealedReceipt`, `GateDecision` e interfaces `IModelVersionRegistry` e `IAgiN1SafetyPlane`.
+  - Biblioteca `AgiN1ReasonCodes` com os códigos canônicos: `APPROVED`, `REJECTED_INVALID_SIGNATURE`, `REJECTED_SAFETY_VETO`, `REJECTED_POLICY_VIOLATION`, `REJECTED_INSUFFICIENT_EVIDENCE`, `REJECTED_INDETERMINATE`, `REJECTED_MODEL_NOT_PINNED` e `REJECTED_COMPLIANCE_VIOLATION`.
+  - Estruturas `Proposal`, `ComplianceContext` (LGPD + Decreto 13.135/2026), `SafetyDecision`, `SealedReceipt` (schema único N1 com `consent_scope`, `pii_commitment`, `regulatory_trail_hash` e `pinned_model_id`), `GateDecision`, `HumanDecisionRecord` e interfaces `IModelVersionRegistry`, `IAgiN1SafetyPlane` e `IAgiN1SafetyPlaneCompliance`.
 - **`ModelVersionRegistry.sol`**:
   - Adaptador de versionamento exato (`model_name` + `model_version`) que compõe o `ModelRegistry` canônico da AGIEVM como `gateAdapter`.
-  - Expõe `registerModel(modelName, modelVersion, modelAddress)`, `promote(modelName, modelVersion)` e `resolve(modelName, modelVersion)`.
-  - Rejeita strings vazias e aliases mutáveis (`latest`, `current`, `stable`, `prod`, `production`, `default`, `canary`, `staging`, `head`, `main`).
+  - Expõe ciclo completo `registerModel(modelName, modelVersion, modelAddress)`, `pin(modelName, modelVersion)`, `unpin(modelName)`, `promote(modelName, modelVersion)`, `resolve(modelName, modelVersion)` e `resolveGovernance(modelName, modelVersion)`.
+  - Rejeita strings vazias, aliases mutáveis (`latest`, `current`, `stable`, `prod`, `production`, `default`, `canary`, `staging`, `head`, `main`) e drift para versões divergentes quando há `pin` ativo.
 - **`AgiN1SafetyPlane.sol` (`AgiN1SafetyPlane`)**:
-  - Contrato independente (portão **G2**) que expõe `evaluate(Proposal) returns (SafetyDecision)`.
-  - Emite veto assinado não sobrescrevível (`SAFETY_VETO` com `approved = false`, `veto_hash` determinístico e `signature`) quando:
-    1. `risk_score > maxRiskScore`,
-    2. `action_type` está fora da lista de permissão (`allowedActionTypes`), ou
-    3. `pii_exposed == true` sem `consent_scope` (`consent_scope == bytes32(0)`).
+  - Contrato independente (portão **G2**) que expõe `evaluate(Proposal)` e `evaluateCompliance(Proposal, ComplianceContext)`.
+  - Emite veto assinado não sobrescrevível (`SAFETY_VETO` em modo *fail-closed*) para risco excedido, ação fora da lista de permissão, PII exposto sem consentimento, PII proibido ou não sanitizado, `consent_scope` revogado/expirado/não concedido e ausência de supervisão humana do Decreto 13.135/2026.
   - Suporta registro opcional de assinatura ECDSA do `safetySigner` validada via `ISignatureVerifier` (sem `ecrecover` direto).
 - **`AgiN1ActionGate.sol` (`AgiN1ActionGate`)**:
-  - Expõe `evaluate(Proposal, bytes signature) returns (GateDecision)` impondo os portões **G1 → G2 → G3 → G4** em ordem estrita e modo **fail-closed**:
-    - **G1:** Verificação de assinatura via `ISignatureVerifier` sobre `context_hash + payload` e resolução exata `model_name + model_version` em `IModelVersionRegistry` → falha retorna `REJECTED_INVALID_SIGNATURE` (ou `REJECTED_INDETERMINATE` se a dependência estiver indisponível ou reverter).
-    - **G2:** Avaliação não sobrescrevível em `SafetyPlane.evaluate(Proposal)` → veto retorna `REJECTED_SAFETY_VETO` (ou `REJECTED_INDETERMINATE` se o `SafetyPlane` estiver indisponível ou reverter).
-    - **G3:** Política de risco (`risk_score <= maxRiskScore`) e lista de permissão para ações de escrita (`is_write_action`) → violação retorna `REJECTED_POLICY_VIOLATION`.
-    - **G4:** Evidências obrigatórias (`evidence_refs` não vazio / mínimo da política e `evidence_coverage >= minEvidenceCoverage`) → falha retorna `REJECTED_INSUFFICIENT_EVIDENCE`.
-  - Emite o evento `ReceiptSealed` e retorna `SealedReceipt` contendo `model_name`, `model_version` exata (nunca alias), `policy_id`, `policy_version`, `context_hash`, `evidence_coverage`, `risk_score`, `safety_plane_decision` (incluindo `veto_hash`), `decision_code` e `receipt_hash`.
+  - Expõe `evaluate(Proposal, bytes signature)` e `evaluateWithCompliance(Proposal, ComplianceContext, bytes signature)` impondo **G1 → G2 → G3 → G4** em ordem estrita e modo *fail-closed*.
+  - Emite `ReceiptSealed` e `ReceiptComplianceSealed`, selando vínculo imutável a `consent_scope`, `pii_commitment`, `regulatory_trail_hash` e `pinned_model_id` já no Estágio 1 sem migração posterior.
+- **`WormGraphN1Anchor.sol`**:
+  - Compõe `@agievm/WormGraphReceiptAnchor.sol` sem duplicá-lo para ancorar recibos N1 aprovados e episódios `HumanDecision` assinados exclusivamente por atendentes humanos via `ISignatureVerifier`.
+  - Propostas vetadas (PII proibido ou consentimento revogado) nunca podem ser ancoradas nem gerar `HumanDecision`.
 
-## Suíte de Testes (`test/agi-n1/AgiN1Stage0.t.sol`)
+## Suítes de Testes (`test/agi-n1/`)
 
-Inclui os 7 testes obrigatórios do M1 (além de testes complementares de cobertura de borda):
+- `test/agi-n1/AgiN1Stage0.t.sol` (13 testes do Stage 0 — M0 + M1)
+- `test/agi-n1/AgiN1GovernanceCompliance.t.sol` (7 testes de governança N1 `pin`/`promote`/`resolve`, guarda de PII *fail-closed*, `consent_scope`, conformidade M6 e ancoragem WormGraph N1 + `HumanDecision`)
 
-1. `test_g1_invalid_signature_rejects`
-2. `test_g2_safety_veto_blocks_approval`
-3. `test_g3_policy_violation_rejects`
-4. `test_g4_empty_evidence_rejects`
-5. `test_indeterminate_on_unavailable_dependency`
-6. `test_receipt_contains_model_version`
-7. `test_safety_veto_hash_in_receipt`
+- **`test/agi-n1/AgiN1Stage0.t.sol`**: 13 testes de baseline do Estágio 0 (M1).
+- **`test/agi-n1/AgiN1Stage1To3.t.sol`**: testes Foundry cobrindo ancoragem MMR + `HumanDecision` (Estágio 1), guarda de PII e `consent_scope` (Estágio 3) e ciclo `pin`/`promote`/`resolve` com integridade de replay histórico (Estágio 3).
 
-## Como Executar Localmente
+## ABIs Publicados (`contracts/agi-n1/abi/`)
+
+Os arquivos `contracts/agi-n1/abi/*.abi.json`, `contracts/agi-n1/abi/stages-manifest.json` e `contracts/agi-n1/abi/manifest.json` (validado por `scripts/export_abis.py --check`) publicam as interfaces canônicas (`solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`) consumidas pelo repositório `rafael-arkhe/quadratic-agi` sem duplicação de código Solidity:
 
 ```bash
 # 1. Inicializar os submódulos Foundry fixados (compartilhados com contracts/agievm)
 git submodule update --init --recursive contracts/agievm/lib/openzeppelin-contracts contracts/agievm/lib/forge-std
 
-# 2. Compilar e executar toda a suíte AGI-N1 Stage 0
+# 2. Compilar e executar toda a suíte AGI-N1 (Estágios 0 a 3)
 cd contracts/agi-n1
 forge build --force
-forge test -vv
+forge test -vv --no-match-path "**/fork/*"
 ```
 
-## Hashes Canônicos de ABI (`keccak256` e `SHA-256`)
+## Hashes Canônicos de ABI (`SHA-256`)
 
-Calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8, `solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`). Os consumidores (incluindo o copiloto Python e o verificador independente em `rafael-arkhe/quadratic-agi`) devem referenciar os artefatos `AgiN1ActionGate.json` e `AgiN1SafetyPlane.json`, evitando qualquer ambiguidade com `ActionGate.json` de `contracts/agievm`.
+Calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8, `solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`). Os consumidores (incluindo o copiloto Python e o verificador independente em `rafael-arkhe/quadratic-agi`) devem referenciar os artefatos abaixo evitando ambiguidade com `ActionGate.json` de `contracts/agievm`.
 
-| Contrato | Artefato ABI | `keccak256` | `SHA-256` |
-| --- | --- | --- | --- |
-| `AgiN1ActionGate` (`AgiN1ActionGate.sol`) | `out/AgiN1ActionGate.sol/AgiN1ActionGate.json` | `0xf95449087998275fe6daab5f2ff4126a83ca48b6bfcb180239b5487b2d838b24` | `4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a` |
-| `AgiN1SafetyPlane` (`AgiN1SafetyPlane.sol`) | `out/AgiN1SafetyPlane.sol/AgiN1SafetyPlane.json` | `0x60326ee07ebe7e61384825fe19e2e435cb73a36f52f7e889adf954837fa0edc8` | `d3d6590190f74a8eebd473bbd0d9fad3fcfe64bccfb38a18c819d2dc738e3b7e` |
-| `ModelVersionRegistry` (`ModelVersionRegistry.sol`) | `out/ModelVersionRegistry.sol/ModelVersionRegistry.json` | `0x69e58de8eb9bbdcdf783e944c1799263e5a79b0732a431af866558785deef2a0` | `a8570b0ee94df85d7e360ce066b967639f581ec16266dc2c50122b316457b513` |
+| Contrato | Arquivo ABI | `SHA-256` (JSON canônico minificado) |
+| --- | --- | --- |
+| `AgiN1ActionGate` (`AgiN1ActionGate.sol`) | `abi/AgiN1ActionGate.abi.json` | `4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a` |
+| `AgiN1SafetyPlane` (`AgiN1SafetyPlane.sol`) | `abi/AgiN1SafetyPlane.abi.json` | `936129e791b68e8072e0e15fc78fae2e2c855c88932f304ae51008af9e35690c` |
+| `AgiN1Stage3SafetyPlane` (`AgiN1SafetyPlane.sol`) | `abi/AgiN1Stage3SafetyPlane.abi.json` | `936129e791b68e8072e0e15fc78fae2e2c855c88932f304ae51008af9e35690c` |
+| `ModelVersionRegistry` (`ModelVersionRegistry.sol`) | `abi/ModelVersionRegistry.abi.json` | `fcc690285bc4b61b69791cf3403f2bac6d62eed218ce39169f8abfeb4897f83f` |
+| `N1EpisodeAnchor` (`N1EpisodeAnchor.sol`) | `abi/N1EpisodeAnchor.abi.json` | `e2c1249a2d00f5e9defd71f21dee9967330757a9bf6830ce552af356dfea5a81` |
 
 ## Fora de Escopo deste PR
 

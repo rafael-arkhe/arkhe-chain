@@ -173,8 +173,7 @@ contract MetacognitiveGateTest {
         assert(d1.status == ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
         assert(registry.activeModelId() == MODEL_V1_ID);
         assert(registry.resolve(MODEL_V1_ID) == address(modelV1));
-        (, address activeAddrV1) = registry.resolveActive();
-        assert(activeAddrV1 == address(modelV1));
+        assert(registry.resolveActive() == address(modelV1));
         assert(registry.modelCount() == 1);
 
         // Captura recibo histórico da versão 1 antes do upgrade para versão 2.
@@ -193,8 +192,7 @@ contract MetacognitiveGateTest {
         assert(d2.approved);
         assert(d2.status == ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
         assert(registry.activeModelId() == MODEL_V2_ID);
-        (, address activeAddrV2) = registry.resolveActive();
-        assert(activeAddrV2 == address(modelV2));
+        assert(registry.resolveActive() == address(modelV2));
         assert(registry.modelCount() == 2);
 
         // Versão 1 ainda resolve ao endereço imutável original e replay() retorna exatamente o mesmo resultado.
@@ -385,7 +383,7 @@ contract MetacognitiveGateTest {
 
     /// 6. ModelRegistry restringe registro exclusivamente ao MetacognitiveGate e impede sobrescrita.
     function test_model_registry_only_gate_can_register_and_never_overwrites() public {
-        // Deployer não pode mais chamar setModel nem registerModel após setMetacognitiveGate.
+        // Deployer não pode mais chamar setModel nem registerModel após setGateAdapter.
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.setModel(MODEL_V1_ID, address(modelV1));
 

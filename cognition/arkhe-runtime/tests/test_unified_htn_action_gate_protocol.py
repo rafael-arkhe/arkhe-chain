@@ -1,0 +1,211 @@
+"""Testes de regressão para o protocolo unificado HTN, memória episódica e ActionGate."""
+
+from __future__ import annotations
+
+import hashlib
+
+import numpy as np
+from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
+from arkhe_runtime.embodiment import SimulatedBody
+from arkhe_runtime.episodic_memory import (
+    ZERO_BYTES32_HEX,
+    AnchoredReceipt,
+    EpisodicMemoryAdapter,
+    keccak256_hex,
+)
+from arkhe_runtime.hierarchy import (
+    HierarchicalPlanner,
+    HTNMethod,
+    HTNPrecondition,
+    normalize_episodic_record,
+)
+from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+from arkhe_runtime.wormgraph_client import (
+    AnchoredEpisode,
+    InMemoryWormGraphClient,
+    LocalActionGateClient,
+)
+
+NOMINAL = {
+    "cpu_usage": 35.0,
+    "network_latency": 25.0,
+    "active_connections": 150.0,
+    "memory_usage": 45.0,
+}
+
+CRITICAL = {
+    "cpu_usage": 95.0,
+    "network_latency": 440.0,
+    "active_connections": 920.0,
+    "memory_usage": 88.0,
+}
+
+
+def _tx_hash(seed: int) -> str:
+    return "0x" + hashlib.sha256(f"tx-{seed}".encode()).hexdigest()
+
+
+def test_default_instantiation_succeeds_without_errors() -> None:
+    planner = HierarchicalPlanner()
+    cycle = AgenticCognitiveCycle()
+    report = cycle.step(NOMINAL)
+    assert planner is not None
+    assert report["halted"] is False
+    assert report["plan"]["selected_action"] is not None
+
+
+def test_unified_htn_method_accepts_both_task_and_goal_signatures() -> None:
+    functional = HTNMethod(
+        name="fn_method",
+        task="VIABILITY",
+        subtasks=("HOLD_STABILITY",),
+        precondition=lambda st: st.anchor == "NOMINAL_ACTIVE",
+        priority=10,
+    )
+    declarative = HTNMethod(
+        name="decl_method",
+        goal="VIABILITY",
+        anchor="CRITICAL_STRESS",
+        subtasks=("RESTORE_HEADROOM",),
+        preconditions=(HTNPrecondition(name="p1", min_anchored_episodes=1),),
+        priority=20,
+    )
+    assert functional.task == "VIABILITY" and functional.goal == "VIABILITY"
+    assert declarative.task == "VIABILITY" and declarative.goal == "VIABILITY"
+
+
+def test_episodic_normalization_and_summarize_recalled_support_both_record_types() -> None:
+    tx = _tx_hash(42)
+    receipt = AnchoredReceipt(
+        receipt_hash=keccak256_hex(b"r1"),
+        parent_hash=ZERO_BYTES32_HEX,
+        model_id=keccak256_hex(b"m1"),
+        chat_seed=keccak256_hex(b"s1"),
+        sequence=1,
+        mmr_root=keccak256_hex(b"mmr1"),
+        tx_hash=tx,
+        action="COLLECT_METRICS",
+        goal="COMPETENCE",
+        outcome="APPROVED",
+        reward=0.4,
+    )
+    episode = AnchoredEpisode(
+        record_hash=hashlib.sha256(b"ep1").hexdigest(),
+        goal="VIABILITY",
+        anchor_state="CRITICAL_STRESS",
+        action="SHED_LIGHT_LOAD",
+        outcome="APPROVED",
+        mmr_leaf_count=2,
+        mmr_root=hashlib.sha256(b"mmr2").hexdigest(),
+        evm_tx_hash=tx,
+        finalized_onchain=True,
+    )
+    assert normalize_episodic_record(receipt).is_onchain_finalized is True
+    assert normalize_episodic_record(episode).is_onchain_finalized is True
+
+    pre = HTNPrecondition(
+        name="needs_collect_metrics",
+        require_onchain_finality=True,
+        min_anchored_episodes=1,
+        required_prior_action="COLLECT_METRICS",
+    )
+    ok, reason = pre.evaluate({"anchor": "NOMINAL_ACTIVE"}, [receipt], force_onchain_finality=True)
+    assert ok is True and reason == "ok"
+
+    summary = HierarchicalPlanner._summarize_recalled([receipt, episode])
+    assert "COLLECT_METRICS" in summary
+    assert "SHED_LIGHT_LOAD" in summary
+    assert summary["COLLECT_METRICS"]["count"] == 1
+    assert summary["SHED_LIGHT_LOAD"]["count"] == 1
+
+
+def test_cyclic_compound_subtasks_terminate_safely() -> None:
+    planner = HierarchicalPlanner(
+        htn_methods=[
+            HTNMethod(
+                name="cyclic_decl",
+                goal="VIABILITY",
+                anchor="CRITICAL_STRESS",
+                priority=50,
+                preconditions=(HTNPrecondition(name="always", require_onchain_finality=False),),
+                subtasks=("LOOP_A",),
+            )
+        ],
+        compound_subtasks={
+            "LOOP_A": ("LOOP_B",),
+            "LOOP_B": ("LOOP_A", "REDUCE_LOAD"),
+        },
+        max_htn_depth=3,
+        max_branching=4,
+    )
+    plan = planner.plan(
+        goal="VIABILITY",
+        anchor="CRITICAL_STRESS",
+        telemetry=CRITICAL,
+        latent=np.array([0.8, 0.8], dtype=float),
+        curiosity_bonus={},
+        alpha=0.1,
+        anchored_episodes=[],
+        strict_onchain_finality=False,
+    )
+    assert plan["htn_method"] == "cyclic_decl"
+    assert plan["htn"]["max_depth_reached"] is True
+
+
+def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() -> None:
+    # 1. Cliente EVM ActionGateClient deve ser invocado exatamente 1 vez por passo.
+    evm_calls = 0
+    sim = LocalActionGateSimulator()
+
+    def _counting_exec(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        nonlocal evm_calls
+        evm_calls += 1
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+    evm_client = ActionGateClient(executor=_counting_exec)
+    cycle_evm = AgenticCognitiveCycle(
+        body=SimulatedBody(),
+        episodic_memory=memory,
+        action_gate_client=evm_client,
+    )
+    r_evm = cycle_evm.step(NOMINAL, external_goal="COMPETENCE")
+    assert evm_calls == 1
+    assert r_evm["actuation_allowed"] is True
+    assert r_evm["action_gate"] is not None
+    assert r_evm["action_gate_receipt"] is not None
+    assert r_evm["action_gate"]["approved"] is True
+    assert r_evm["action_gate_receipt"]["approved"] is True
+
+    # 2. Cliente WormGraph LocalActionGateClient deve ser invocado exatamente 1 vez por passo.
+    wg_client = LocalActionGateClient()
+    cycle_wg = AgenticCognitiveCycle(
+        body=SimulatedBody(),
+        wormgraph_client=InMemoryWormGraphClient(),
+        action_gate_client=wg_client,
+    )
+    r_wg = cycle_wg.step(CRITICAL, external_goal="VIABILITY")
+    assert len(wg_client.history) == 1
+    assert r_wg["actuation_allowed"] is True
+    assert r_wg["action_gate"]["approved"] is True
+    assert r_wg["action_gate_receipt"]["approved"] is True
+
+
+def test_decide_mutate_false_is_side_effect_free_with_episodic_clients() -> None:
+    sim = LocalActionGateSimulator()
+    memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+    wormgraph = InMemoryWormGraphClient()
+    cycle = AgenticCognitiveCycle(
+        body=SimulatedBody(),
+        episodic_memory=memory,
+        wormgraph_client=wormgraph,
+    )
+    w1_before = cycle.projector.W1.copy()
+    fast_t_before = cycle.curiosity.fast.T.copy()
+    step_before = cycle.step_index
+
+    decision = cycle.decide(NOMINAL, mutate=False)
+    assert decision["action"] is not None
+    assert np.array_equal(cycle.projector.W1, w1_before)
+    assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
+    assert cycle.step_index == step_before
