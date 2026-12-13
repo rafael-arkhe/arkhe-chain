@@ -7,7 +7,7 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 pub mod certificates;
@@ -20,7 +20,7 @@ pub use arkhe_pix_bcb::cob::{
     CobCalendario, CobCalendarioResponse, CobDevedor, CobInfoAdicional, CobRequest, CobResponse,
     CobStatus, CobValor,
 };
-pub use psp::{OAuth2TokenConfig, OAuth2TokenResponse, PixDevolucao, PixSettlementResponse};
+pub use psp::{OAuth2Config, OAuth2TokenResponse, PixDevolucao, PixSettlementResponse};
 
 #[derive(Debug, Error)]
 pub enum NativeBcbError {
@@ -52,9 +52,9 @@ pub struct OAuth2Config {
 }
 
 #[derive(Debug, Clone)]
-struct CachedBearerToken {
-    token: String,
-    expires_at: Option<u64>,
+struct CachedOAuthToken {
+    access_token: String,
+    expires_at: u64,
 }
 
 /// Operator-managed native BCB Pix client combining HSM/KMS message signing
@@ -388,7 +388,7 @@ impl NativeBcbClient {
 
     /// Creates an immediate Pix charge with a caller-specified `txid` via
     /// BCB Pix API v2.10.0 `PUT /cob/{txid}`.
-    pub fn create_cob_with_txid(
+    pub fn put_cob(
         &self,
         registry: &certificates::NativeCertificateRegistry,
         channel_fingerprint: &[u8; 32],
@@ -533,7 +533,7 @@ impl NativeBcbClient {
     }
 
     /// Queries a settled Pix transaction by `e2eid` via BCB Pix API v2.10.0 `GET /pix/{e2eid}`.
-    pub fn get_pix(
+    pub fn get_pix_settlement(
         &self,
         registry: &certificates::NativeCertificateRegistry,
         channel_fingerprint: &[u8; 32],
