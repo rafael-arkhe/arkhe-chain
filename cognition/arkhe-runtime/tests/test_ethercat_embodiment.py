@@ -229,12 +229,29 @@ class EtherCatEmbodimentTests(unittest.TestCase):
             self.assertNotIn(forbidden, emb_src)
             self.assertNotIn(forbidden, orch_src)
 
+    def test_missing_bridge_library_fails_closed_unless_fallback_opted_in(self):
+        with mock.patch.object(embodiment, "_discover_bridge_library", return_value=None):
+            with self.assertRaises(RuntimeError):
+                EtherCatHumanoidBody()
+
+            fallback_body = EtherCatHumanoidBody(allow_python_fallback=True)
+            self.assertEqual(fallback_body.backend, "in-memory-fallback")
+            snap = fallback_body.apply(NOMINAL, "MAINTAIN_STEADY_STATE")["ethercat_33dof"]
+            self.assertEqual(snap["transport_mode"], "simulation")
+            self.assertFalse(snap["energized"])
+            self.assertFalse(snap["barrier_permitted"])
+
     def test_single_cable_break_and_barrier_preemption_via_bridge(self):
         self._start_sim_daemon(export_auth=True)
         body = EtherCatHumanoidBody()
         # Verifica se a biblioteca nativa Rust compilada foi carregada
         self.assertEqual(body.backend, "rust-ethercat-bridge")
         body.authorize_barrier_json(_build_test_barrier_auth_request())
+
+        initial = body.apply(NOMINAL, "MAINTAIN_STEADY_STATE")["ethercat_33dof"]
+        self.assertEqual(initial["transport_mode"], "simulation")
+        self.assertFalse(initial["energized"])
+        self.assertFalse(initial["barrier_permitted"])
 
         body.inject_cable_break(18)
         degraded = body.apply(NOMINAL, "SCALE_UP_RESOURCES")["ethercat_33dof"]
