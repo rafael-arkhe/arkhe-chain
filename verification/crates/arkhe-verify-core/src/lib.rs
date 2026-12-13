@@ -39,6 +39,8 @@ pub mod memo_reconciliation;
 #[cfg(feature = "full")]
 pub mod mmr;
 #[cfg(feature = "full")]
+pub mod ots;
+#[cfg(feature = "full")]
 pub mod output_proof;
 #[cfg(feature = "full")]
 pub mod payment;

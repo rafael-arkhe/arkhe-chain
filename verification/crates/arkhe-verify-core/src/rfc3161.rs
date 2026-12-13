@@ -8,6 +8,7 @@
 use const_oid::ObjectIdentifier;
 use der::{referenced::OwnedToRef, Decode, Encode};
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
+use num_bigint::BigUint;
 use p256::ecdsa::{
     signature::{hazmat::PrehashVerifier as _, Verifier as _},
     Signature as P256Signature, VerifyingKey as P256VerifyingKey,
@@ -16,6 +17,7 @@ use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
 use rsa::{pkcs1::DecodeRsaPublicKey, traits::PublicKeyParts as _, Pkcs1v15Sign, Pss, RsaPublicKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use spki::SubjectPublicKeyInfoRef;
+use subtle::ConstantTimeEq;
 use x509_cert::{
     crl::CertificateList,
     ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages},
@@ -81,8 +83,7 @@ const OID_EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29
 pub const OID_KP_TIMESTAMPING: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
 /// OID 1.3.6.1.4.1.99999.1 (Arkhe default TSA policy OID)
-const OID_ARKHE_TSA_POLICY: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1");
+const OID_ARKHE_TSA_POLICY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1");
 
 /// Verified metadata extracted from an RFC 3161 CMS `TimeStampToken`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,21 +221,31 @@ pub fn parse_generalized_time(bytes: &[u8]) -> Result<u64, String> {
     }
     // Optional fractional seconds before 'Z'
     let tail = &s[14..s.len() - 1];
-    if !tail.is_empty() && (!tail.starts_with('.') || !tail[1..].bytes().all(|b| b.is_ascii_digit()))
+    if !tail.is_empty()
+        && (!tail.starts_with('.') || !tail[1..].bytes().all(|b| b.is_ascii_digit()))
     {
         return Err("invalid fractional seconds in GeneralizedTime".into());
     }
     let year: i64 = core[0..4].parse().map_err(|_| "invalid year".to_string())?;
-    let month: u32 = core[4..6].parse().map_err(|_| "invalid month".to_string())?;
+    let month: u32 = core[4..6]
+        .parse()
+        .map_err(|_| "invalid month".to_string())?;
     let day: u32 = core[6..8].parse().map_err(|_| "invalid day".to_string())?;
-    let hour: u64 = core[8..10].parse().map_err(|_| "invalid hour".to_string())?;
+    let hour: u64 = core[8..10]
+        .parse()
+        .map_err(|_| "invalid hour".to_string())?;
     let minute: u64 = core[10..12]
         .parse()
         .map_err(|_| "invalid minute".to_string())?;
     let second: u64 = core[12..14]
         .parse()
         .map_err(|_| "invalid second".to_string())?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return Err("out-of-range GeneralizedTime component".into());
     }
     let y = if month <= 2 { year - 1 } else { year };
@@ -252,7 +263,10 @@ pub fn parse_generalized_time(bytes: &[u8]) -> Result<u64, String> {
 
 /// Build an RFC 3161 `TimeStampReq` DER payload requesting a SHA-256 timestamp
 /// with `certReq = true`.
-pub fn build_timestamp_req_der(message_imprint: &[u8; 32], nonce: Option<u64>) -> Result<Vec<u8>, String> {
+pub fn build_timestamp_req_der(
+    message_imprint: &[u8; 32],
+    nonce: Option<u64>,
+) -> Result<Vec<u8>, String> {
     let version = encode_integer_u64(1);
     let sha256_alg = encode_alg_id(&OID_SHA256, true)?;
     let mut imprint_body = sha256_alg;
@@ -289,7 +303,9 @@ pub fn parse_timestamp_resp_der(resp_der: &[u8]) -> Result<Vec<u8>, String> {
         return Err("unsupported PKIStatus integer length".into());
     };
     if status != 0 && status != 1 {
-        return Err(format!("RFC 3161 TSA rejected request with PKIStatus={status}"));
+        return Err(format!(
+            "RFC 3161 TSA rejected request with PKIStatus={status}"
+        ));
     }
     if status_info.rest.is_empty() {
         return Err("TimeStampResp missing TimeStampToken".into());
@@ -661,6 +677,183 @@ fn verify_sig_with_spki(
     }
 }
 
+fn check_tsa_eku(leaf: &Certificate) -> Result<(), String> {
+    let Some(exts) = &leaf.tbs_certificate.extensions else {
+        return Err("TSA leaf certificate missing ExtendedKeyUsage extension".into());
+    };
+    for ext in exts.iter() {
+        if ext.extn_id == OID_EXT_KEY_USAGE {
+            let seq = expect_tag(ext.extn_value.as_bytes(), 0x30, "ExtendedKeyUsage")?;
+            if !seq.rest.is_empty() {
+                return Err("trailing bytes in ExtendedKeyUsage".into());
+            }
+            let mut cursor = seq.value;
+            while !cursor.is_empty() {
+                let oid_tlv = expect_tag(cursor, 0x06, "KeyPurposeId")?;
+                let oid = ObjectIdentifier::from_der(oid_tlv.raw)
+                    .map_err(|_| "invalid OID in ExtendedKeyUsage".to_string())?;
+                if oid == OID_KP_TIMESTAMPING {
+                    return Ok(());
+                }
+                cursor = oid_tlv.rest;
+            }
+            return Err("TSA leaf ExtendedKeyUsage missing id-kp-timeStamping".into());
+        }
+    }
+    Err("TSA leaf certificate missing ExtendedKeyUsage (id-kp-timeStamping)".into())
+}
+
+fn cert_matches_sid(cert: &Certificate, sid: Tlv<'_>) -> Result<bool, String> {
+    match sid.tag {
+        // IssuerAndSerialNumber ::= SEQUENCE { issuer Name, serialNumber CertificateSerialNumber }
+        0x30 => {
+            let issuer_tlv = expect_tag(sid.value, 0x30, "IssuerAndSerialNumber.issuer")?;
+            let serial_tlv =
+                expect_tag(issuer_tlv.rest, 0x02, "IssuerAndSerialNumber.serialNumber")?;
+            if !serial_tlv.rest.is_empty() {
+                return Err("trailing bytes in IssuerAndSerialNumber".into());
+            }
+            let cert_issuer_der = cert
+                .tbs_certificate
+                .issuer
+                .to_der()
+                .map_err(|_| "failed to encode cert issuer".to_string())?;
+            let cert_serial_der = cert
+                .tbs_certificate
+                .serial_number
+                .to_der()
+                .map_err(|_| "failed to encode cert serial".to_string())?;
+            Ok(cert_issuer_der.as_slice() == issuer_tlv.raw
+                && cert_serial_der.as_slice() == serial_tlv.raw)
+        }
+        // [0] IMPLICIT SubjectKeyIdentifier
+        0x80 => {
+            let Some(exts) = &cert.tbs_certificate.extensions else {
+                return Ok(false);
+            };
+            for ext in exts.iter() {
+                if ext.extn_id == OID_SUBJECT_KEY_IDENTIFIER {
+                    let ski_oct =
+                        expect_tag(ext.extn_value.as_bytes(), 0x04, "SubjectKeyIdentifier")?;
+                    return Ok(ski_oct.value == sid.value);
+                }
+            }
+            Ok(false)
+        }
+        other => Err(format!("unsupported CMS SignerInfo.sid tag 0x{other:02x}")),
+    }
+}
+
+fn build_ordered_chain_for_signer(
+    certs: &[Certificate],
+    sid: Tlv<'_>,
+) -> Result<Vec<Certificate>, String> {
+    let mut signer_idx = None;
+    for (idx, cert) in certs.iter().enumerate() {
+        if cert_matches_sid(cert, sid)? {
+            signer_idx = Some(idx);
+            break;
+        }
+    }
+    let signer_idx = signer_idx.ok_or_else(|| {
+        "RFC 3161 SignerInfo.sid does not match any embedded CMS certificate".to_string()
+    })?;
+
+    let mut ordered = vec![certs[signer_idx].clone()];
+    let mut used = vec![false; certs.len()];
+    used[signer_idx] = true;
+
+    while ordered.len() < MAX_CERT_CHAIN_LEN {
+        let current = ordered.last().expect("non-empty chain");
+        if current.tbs_certificate.issuer == current.tbs_certificate.subject {
+            break;
+        }
+        let next = certs.iter().enumerate().find(|(idx, c)| {
+            !used[*idx] && c.tbs_certificate.subject == current.tbs_certificate.issuer
+        });
+        let Some((next_idx, next_cert)) = next else {
+            break;
+        };
+        used[next_idx] = true;
+        ordered.push(next_cert.clone());
+    }
+    Ok(ordered)
+}
+
+fn verify_embedded_crls(
+    crls: &[CertificateList],
+    ordered_chain: &[Certificate],
+    pinned_root_certs_der: &[Vec<u8>],
+    gen_time: u64,
+) -> Result<(), String> {
+    if crls.is_empty() {
+        return Ok(());
+    }
+    let mut issuers: Vec<Certificate> = ordered_chain.to_vec();
+    for root_der in pinned_root_certs_der {
+        let root = Certificate::from_der(root_der)
+            .map_err(|_| "invalid pinned root X.509 DER certificate".to_string())?;
+        issuers.push(root);
+    }
+
+    for crl in crls {
+        let issuer_cert = issuers
+            .iter()
+            .find(|c| c.tbs_certificate.subject == crl.tbs_cert_list.issuer)
+            .ok_or_else(|| {
+                "embedded CMS CRL issuer not found in verified chain or pinned roots".to_string()
+            })?;
+
+        if let Some(exts) = &issuer_cert.tbs_certificate.extensions {
+            for ext in exts.iter() {
+                if ext.extn_id == OID_KEY_USAGE {
+                    let ku = KeyUsage::from_der(ext.extn_value.as_bytes())
+                        .map_err(|_| "malformed KeyUsage on CRL issuer".to_string())?;
+                    if !ku.0.contains(KeyUsages::CRLSign) {
+                        return Err("CRL issuer certificate missing CRLSign KeyUsage".into());
+                    }
+                }
+            }
+        }
+
+        let tbs_der = crl
+            .tbs_cert_list
+            .to_der()
+            .map_err(|_| "failed to encode TBSCertList".to_string())?;
+        let sig_bytes = crl
+            .signature
+            .as_bytes()
+            .ok_or_else(|| "malformed CRL signature bitstring".to_string())?;
+        verify_sig_with_spki(
+            crl.signature_algorithm.oid,
+            issuer_cert
+                .tbs_certificate
+                .subject_public_key_info
+                .owned_to_ref(),
+            &tbs_der,
+            sig_bytes,
+        )
+        .map_err(|e| format!("embedded CMS CRL signature verification failed: {e}"))?;
+
+        if let Some(revoked_list) = &crl.tbs_cert_list.revoked_certificates {
+            for cert in ordered_chain {
+                if cert.tbs_certificate.issuer != crl.tbs_cert_list.issuer {
+                    continue;
+                }
+                for entry in revoked_list.iter() {
+                    if entry.serial_number == cert.tbs_certificate.serial_number {
+                        let rev_unix = entry.revocation_date.to_unix_duration().as_secs();
+                        if rev_unix <= gen_time {
+                            return Err("TSA certificate is revoked in embedded CMS CRL".into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verify an X.509 certificate chain `[leaf, intermediate...]` against a set of
 /// pinned root CA DER certificates at deterministic `evaluation_time_unix`.
 /// Zero wall-clock or network I/O is performed.
@@ -811,9 +1004,7 @@ pub fn verify_x509_chain(
 /// RFC 3161 CMS `TimeStampToken` (`ContentInfo` wrapping `SignedData`).
 /// Callers must still verify the token cryptographically via
 /// [`verify_rfc3161_cms_token`] against pinned X.509 roots.
-pub fn extract_rfc3161_cms_tst_info(
-    token_der: &[u8],
-) -> Result<([u8; 32], u64, Vec<u8>), String> {
+pub fn extract_rfc3161_cms_tst_info(token_der: &[u8]) -> Result<([u8; 32], u64, Vec<u8>), String> {
     if token_der.is_empty() || token_der.len() > MAX_RFC3161_DER_BYTES {
         return Err("RFC 3161 CMS token outside size bounds".into());
     }

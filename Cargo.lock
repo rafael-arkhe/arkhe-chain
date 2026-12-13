@@ -512,6 +512,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "pgvector",
+ "rand 0.8.8",
  "reqwest 0.12.28",
  "rskafka",
  "serde",
@@ -1482,6 +1483,7 @@ dependencies = [
  "sha3",
  "spdx",
  "spki 0.7.3",
+ "subtle",
  "thiserror 2.0.21",
  "x509-cert 0.2.5",
 ]

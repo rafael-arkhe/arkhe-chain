@@ -136,6 +136,31 @@ fn hybrid_hit_grounds_and_an_indexed_non_hit_does_not() {
     );
 }
 
+fn sign_snapshot(
+    tenant: &str,
+    leaf_count: usize,
+    root: [u8; 32],
+    seed: u8,
+) -> (SignedSnapshotCheckpoint, SnapshotTrust) {
+    let sk = SigningKey::from_bytes(&[seed; 32]);
+    let checkpoint = SignedSnapshotCheckpoint::sign(
+        tenant,
+        leaf_count,
+        root,
+        1_750_000_000,
+        Some("snapshot-key-1".into()),
+        &sk,
+    )
+    .unwrap();
+    let trust = SnapshotTrust {
+        public_key: sk.verifying_key().to_bytes(),
+        tenant_id: tenant.into(),
+        earliest_issued_at: 1_749_999_000,
+        latest_issued_at: 1_750_001_000,
+    };
+    (checkpoint, trust)
+}
+
 #[test]
 fn included_hit_grounds_and_a_different_root_does_not() {
     let documents = vec![
@@ -310,7 +335,7 @@ fn empty_hit_and_blank_identity_fail_closed() {
 }
 
 #[test]
-fn zero_mmr_root_is_not_a_checkpoint() {
+fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
     let documents = vec![Document {
         id: "pay".into(),
         text: "pagamento exige aprovacao humana".into(),

@@ -51,6 +51,7 @@ pub trait ChunkStore: Send + Sync {
         Ok(RetrievalBatch {
             chunks: self.retrieve(tenant_id, query, k).await?,
             evidence: vec![],
+            snapshot_trust: None,
         })
     }
 }
@@ -58,6 +59,7 @@ pub trait ChunkStore: Send + Sync {
 pub struct RetrievalBatch {
     pub chunks: Vec<StoredChunk>,
     pub evidence: Vec<crate::providers::invariant::ChunkEvidence>,
+    pub snapshot_trust: Option<arkhe_rag::SnapshotTrust>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +121,8 @@ pub struct AskResponse {
     pub answer: String,
     pub claims: Vec<ClaimData>,
     pub citation_proof: CitationProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_receipt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunk_evidence: Vec<crate::providers::invariant::ChunkEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,8 +177,13 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
             .await
             .map_err(AskError::Store)?;
         let chunks = retrieved.chunks;
-        if !retrieved.evidence.is_empty()
-            && (retrieved.evidence.len() != chunks.len()
+        if !retrieved.evidence.is_empty() {
+            let Some(ref snapshot_trust) = retrieved.snapshot_trust else {
+                return Err(AskError::Store(
+                    "unauthenticated retrieval snapshot: missing snapshot trust".into(),
+                ));
+            };
+            if retrieved.evidence.len() != chunks.len()
                 || retrieved.evidence.iter().zip(&chunks).any(|(e, c)| {
                     if e.id != c.id || e.text != c.text {
                         return true;
