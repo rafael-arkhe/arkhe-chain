@@ -364,6 +364,7 @@ async fn transactional_preview_outbox_and_real_cli() {
             std::fs::write(&trust_path, serde_json::to_vec(&trust).unwrap()).unwrap();
             let config = arkhe_runtime::preview::executor::ExecutorConfig {
                 authority: None,
+                agi_metrics: None,
                 podman: dir.join("absent-podman"),
                 connection: "test".into(),
                 artifact_store: dir.join("artifacts"),

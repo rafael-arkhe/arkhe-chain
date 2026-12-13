@@ -18,14 +18,18 @@ from arkhe_runtime.stylus_gate import (
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-STYLUS_CRATE_DIR = Path(__file__).resolve().parents[3] / "contracts" / "agievm" / "stylus-metacognitive-gate"
+STYLUS_CRATE_DIR = (
+    Path(__file__).resolve().parents[3] / "contracts" / "agievm" / "stylus-metacognitive-gate"
+)
 
 
 def test_lifelong_projector_submits_signed_ewc_and_replay_transitions_to_stylus_abi():
     signing_key = Ed25519PrivateKey.from_private_bytes(bytes([0x42] * 32))
     captured: list[tuple[str, bytes, StylusTransitionPayload]] = []
 
-    def mock_transport(contract_addr: str, calldata: bytes, payload: StylusTransitionPayload) -> StylusSubmissionResult:
+    def mock_transport(
+        contract_addr: str, calldata: bytes, payload: StylusTransitionPayload
+    ) -> StylusSubmissionResult:
         captured.append((contract_addr, calldata, payload))
         assert calldata[:4] == SUBMIT_TRANSITION_SELECTOR
         # Verifica paridade de L2 em ponto fixo
@@ -100,14 +104,22 @@ def test_lifelong_projector_submits_signed_ewc_and_replay_transitions_to_stylus_
         env = dict(os.environ)
         env["ARKHE_STYLUS_PROPOSAL_JSON"] = tmp_path
         proc = subprocess.run(
-            ["cargo", "test", "validates_external_python_or_jax_proposal_json_if_provided", "--", "--nocapture"],
+            [
+                "cargo",
+                "test",
+                "validates_external_python_or_jax_proposal_json_if_provided",
+                "--",
+                "--nocapture",
+            ],
             cwd=STYLUS_CRATE_DIR,
             env=env,
             capture_output=True,
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, f"Validação Rust falhou:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        assert proc.returncode == 0, (
+            f"Validação Rust falhou:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
     finally:
         Path(tmp_path).unlink(missing_ok=True)
 
@@ -115,7 +127,9 @@ def test_lifelong_projector_submits_signed_ewc_and_replay_transitions_to_stylus_
 def test_lifelong_projector_rejects_and_halves_lr_when_stylus_gate_rejects():
     signing_key = Ed25519PrivateKey.from_private_bytes(bytes([0x99] * 32))
 
-    def reject_transport(_addr: str, calldata: bytes, payload: StylusTransitionPayload) -> StylusSubmissionResult:
+    def reject_transport(
+        _addr: str, calldata: bytes, payload: StylusTransitionPayload
+    ) -> StylusSubmissionResult:
         return StylusSubmissionResult(
             approved=False,
             status_code=8,
@@ -138,7 +152,9 @@ def test_lifelong_projector_rejects_and_halves_lr_when_stylus_gate_rejects():
     )
     w1_before = projector.W1.copy()
 
-    res = projector.propose_and_apply(np.array([0.5, 0.5, 0.5, 0.5]), proposal_id="reject-step", reward=1.0)
+    res = projector.propose_and_apply(
+        np.array([0.5, 0.5, 0.5, 0.5]), proposal_id="reject-step", reward=1.0
+    )
     assert res["applied"] is False
     assert res["status"] == "REJECTED_DELTA_NORM_VIOLATION"
     assert res["stylus_status_code"] == 8

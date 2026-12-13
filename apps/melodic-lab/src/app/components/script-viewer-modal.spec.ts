@@ -1,0 +1,133 @@
+import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
+import { ScriptViewerModal } from './script-viewer-modal';
+import { NativeDialogRef } from '../shared/accessible-dialog';
+
+const SAMPLE_PIPELINE_SCRIPT = [
+  '# arkhe_melodic_pipeline.py',
+  'def fingerprint_acoustid(path):',
+  '    return None',
+  '',
+  'def clap_embed(path):',
+  '    return []',
+  '',
+  'def extract_skyline(midi_path):',
+  '    return [60, 62]',
+  '',
+  'def intervals_from_pitches(pitches):',
+  '    return [2]',
+  '',
+  'def smith_waterman(a, b):',
+  '    return 1.0',
+  '',
+  'def calibrate_threshold(pairs):',
+  '    return 0.5',
+].join('\n');
+
+describe('ScriptViewerModal', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('disables function jump buttons while loading and ignores jump calls safely', async () => {
+    let resolveFetch!: (value: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(
+      new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const jumpButtons = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).filter((btn) =>
+      btn.textContent?.trim().endsWith('()'),
+    );
+    expect(jumpButtons.length).toBe(6);
+    for (const btn of jumpButtons) {
+      expect(btn.disabled).toBe(true);
+    }
+
+    expect(() => fixture.componentInstance.jumpToFunction('smith_waterman')).not.toThrow();
+    expect(fixture.componentInstance.highlightedLine()).toBeNull();
+
+    resolveFetch(new Response(SAMPLE_PIPELINE_SCRIPT, { status: 200 }));
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.scriptLoaded()).toBe(true);
+    });
+    fixture.detectChanges();
+
+    for (const btn of jumpButtons) {
+      expect(btn.disabled).toBe(false);
+    }
+  });
+
+  it('scrolls to and highlights the matching def line when a jump button is clicked', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(SAMPLE_PIPELINE_SCRIPT, { status: 200 }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.scriptLoaded()).toBe(true);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const targetLine = el.querySelector<HTMLElement>('[data-line-number="14"]');
+    expect(targetLine?.textContent).toContain('def smith_waterman(');
+
+    const scrollSpy = vi.fn();
+    targetLine!.scrollIntoView = scrollSpy;
+
+    const smithBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'smith_waterman()',
+    );
+    expect(smithBtn).toBeTruthy();
+    smithBtn!.click();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.highlightedLine()).toBe(14);
+    expect(fixture.componentInstance.activeFunction()).toBe('smith_waterman');
+    expect(smithBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(targetLine?.classList.contains('bg-amber-500/20')).toBe(true);
+    expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
+  });
+
+  it('keeps jump buttons disabled when /api/script fails', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network error'));
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const jumpButtons = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).filter((btn) =>
+      btn.textContent?.trim().endsWith('()'),
+    );
+    expect(jumpButtons.length).toBe(6);
+    for (const btn of jumpButtons) {
+      expect(btn.disabled).toBe(true);
+    }
+    expect(() => fixture.componentInstance.jumpToFunction('extract_skyline')).not.toThrow();
+    expect(fixture.componentInstance.highlightedLine()).toBeNull();
+  });
+});

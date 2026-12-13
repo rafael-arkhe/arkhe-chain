@@ -22,6 +22,7 @@ amostragem, nao prova. Com 300 entradas por mutante, um mutante que difere
 so em entrada rarissima passa por equivalente e e descartado -- erra pro lado
 seguro, que e descartar exercicio bom, nao ensinar coisa errada.
 """
+
 from __future__ import annotations
 
 import random

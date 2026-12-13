@@ -4,14 +4,29 @@ on:
   pull_request:
     paths:
       - 'contracts/agievm/**'
+      - '.gitmodules'
       - '.github/workflows/agievm-contracts.yml'
   push:
     branches:
       - main
     paths:
       - 'contracts/agievm/**'
+      - '.gitmodules'
       - '.github/workflows/agievm-contracts.yml'
+  schedule:
+    - cron: '0 4 * * *'
   workflow_dispatch:
+    inputs:
+      pinned_block:
+        description: 'Arbitrum Sepolia block number pinned for M4 fork replay verification'
+        required: false
+        type: string
+        default: ''
+      chatevm_address:
+        description: 'ChatEVM front door address on Arbitrum Sepolia (0x3165ad...)'
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,17 +37,42 @@ permissions:
 
 jobs:
   agievm-foundry:
-    name: Build & Test AGIEVM Stage 0 Contracts
+    name: Build, Test & Verify ABIs (AGIEVM Stage 0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository with pinned AGIEVM submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Build and run Stage 0 unit and fuzz tests
+        working-directory: contracts/agievm
+        run: |
+          forge build --force
+          forge test -vv --no-match-path "test/fork/*"
+
+      - name: Verify deterministic ABI exports have no drift
+        run: python3 contracts/agievm/scripts/export_abis.py --check
+
+  agievm-m4-fork:
+    name: M4 Arbitrum Sepolia ChatEVM Fork Verification
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       FOUNDRY_VERSION: v1.10.1
       FOUNDRY_SHA256: 577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc
     steps:
-      - name: Checkout repository
+      - name: Checkout repository with pinned AGIEVM submodules
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: recursive
 
       - name: Install SHA-256 verified Foundry
         run: |
@@ -45,8 +85,16 @@ jobs:
           tar -xzf /tmp/foundry.tar.gz -C "${HOME}/.local/bin" forge cast anvil
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
-      - name: Build and test contracts/agievm
+      - name: Run M4 Arbitrum Sepolia replay() fork verification
         working-directory: contracts/agievm
+        env:
+          RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+          PINNED_BLOCK: ${{ inputs.pinned_block || vars.AGIEVM_M4_PINNED_BLOCK || '' }}
+          CHATEVM_ADDRESS: ${{ inputs.chatevm_address || vars.AGIEVM_M4_CHATEVM_ADDRESS || '' }}
         run: |
-          forge build --force
-          forge test -vv
+          set -euo pipefail
+          if [ -z "${RPC_URL}" ] || [ -z "${CHATEVM_ADDRESS}" ]; then
+            echo "::notice::Pulando teste fork M4: configure secret ARBITRUM_SEPOLIA_RPC_URL e CHATEVM_ADDRESS."
+            exit 0
+          fi
+          forge test -vv --match-path "test/fork/ChatEvmFork.t.sol"

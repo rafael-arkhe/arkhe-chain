@@ -248,7 +248,9 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
             self.assertEqual(drift_errors, [], msg=drift_errors)
 
             # Technical Preview passes, Commercial GA stays blocked
-            tp_eval = ev.evaluate_release_train(repo, release_tag="arkhe-verify-v0.2.0-alpha.1", tier="technical_preview")
+            tp_eval = ev.evaluate_release_train(
+                repo, release_tag="arkhe-verify-v0.2.0-alpha.1", tier="technical_preview"
+            )
             self.assertTrue(tp_eval["eligible_for_release"], msg=tp_eval)
             ga_eval = ev.evaluate_release_train(repo, release_tag="v0.2.0", tier="commercial_ga")
             self.assertFalse(ga_eval["eligible_for_release"])
@@ -273,18 +275,24 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
             bad_path.write_text(json.dumps(bad), encoding="utf-8")
             bad_res = intake.ingest_verified_bundle(bad_path, root=repo, sync_design_partners=True)
             self.assertFalse(bad_res["ok"])
-            self.assertIn("EVIDENCE_DRAFT_INVOICE_FORBIDDEN", bad_res["verification"]["error_codes"])
+            self.assertIn(
+                "EVIDENCE_DRAFT_INVOICE_FORBIDDEN", bad_res["verification"]["error_codes"]
+            )
 
             good_path = Path(td) / "m4-acme.json"
             good_path.write_text(json.dumps(_make_m4_bundle()), encoding="utf-8")
-            good_res = intake.ingest_verified_bundle(good_path, root=repo, sync_design_partners=True)
+            good_res = intake.ingest_verified_bundle(
+                good_path, root=repo, sync_design_partners=True
+            )
             self.assertTrue(good_res["ok"], msg=good_res)
             self.assertTrue(good_res["design_partners_updated"])
             partners_text = (repo / rg.DESIGN_PARTNERS_REL).read_text(encoding="utf-8")
             self.assertIn("wire-2026-991", partners_text)
             self.assertIn("prod-rcpt-8841", partners_text)
 
-    def test_podman_and_windows_validation_and_onprem_staging_vs_production_ga_promotion(self) -> None:
+    def test_podman_and_windows_validation_and_onprem_staging_vs_production_ga_promotion(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _copy_minimal_repo(Path(td))
             tmp = Path(td)
@@ -305,7 +313,11 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
 
             # 2. M4
             (tmp / "m4.json").write_text(json.dumps(_make_m4_bundle()), encoding="utf-8")
-            self.assertTrue(intake.ingest_verified_bundle(tmp / "m4.json", root=repo, sync_design_partners=True)["ok"])
+            self.assertTrue(
+                intake.ingest_verified_bundle(
+                    tmp / "m4.json", root=repo, sync_design_partners=True
+                )["ok"]
+            )
 
             # 3. Salesforce
             sf_val = tmp / "validation.json"
@@ -427,7 +439,9 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
             self.assertTrue(staging_res["ok"], msg=staging_res)
             self.assertEqual(staging_res["gate"], "onprem_staging_rehearsal")
 
-            ga_before_prod = ev.evaluate_release_train(repo, release_tag="v0.2.0", tier="commercial_ga")
+            ga_before_prod = ev.evaluate_release_train(
+                repo, release_tag="v0.2.0", tier="commercial_ga"
+            )
             self.assertFalse(ga_before_prod["eligible_for_release"])
             self.assertEqual(ga_before_prod["missing_gates"], ["onprem_production_profile"])
             self.assertEqual(len(ga_before_prod["staging_rehearsals"]), 1)
@@ -448,7 +462,9 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
             )
             spoof_check = ev.verify_evidence_bundle(spoof_prod)
             self.assertFalse(spoof_check["ok"])
-            self.assertIn("EVIDENCE_STAGING_HOST_FORBIDDEN_FOR_PRODUCTION", spoof_check["error_codes"])
+            self.assertIn(
+                "EVIDENCE_STAGING_HOST_FORBIDDEN_FOR_PRODUCTION", spoof_check["error_codes"]
+            )
 
             # 6c. Valid customer-host production on-prem bundle closes commercial_ga!
             prod_onprem = _make_signed(
@@ -465,9 +481,13 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer="ops@acme.org",
             )
             (tmp / "onprem-prod.json").write_text(json.dumps(prod_onprem), encoding="utf-8")
-            self.assertTrue(intake.ingest_verified_bundle(tmp / "onprem-prod.json", root=repo)["ok"])
+            self.assertTrue(
+                intake.ingest_verified_bundle(tmp / "onprem-prod.json", root=repo)["ok"]
+            )
 
-            ga_after_prod = ev.evaluate_release_train(repo, release_tag="v0.2.0", tier="commercial_ga")
+            ga_after_prod = ev.evaluate_release_train(
+                repo, release_tag="v0.2.0", tier="commercial_ga"
+            )
             self.assertTrue(ga_after_prod["eligible_for_release"], msg=ga_after_prod)
             self.assertEqual(ga_after_prod["missing_gates"], [])
 
@@ -490,7 +510,11 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                     continue
                 self.assertRegex(action, sha_re, msg=f"Unpinned action {action!r} in {rel}")
             if "actions/checkout@" in text:
-                self.assertIn("persist-credentials: false", text, msg=f"Missing persist-credentials: false in {rel}")
+                self.assertIn(
+                    "persist-credentials: false",
+                    text,
+                    msg=f"Missing persist-credentials: false in {rel}",
+                )
 
         # Self-hosted Podman, Windows signing, and Evidence Intake must never trigger on pull_request
         for isolated in (
@@ -499,7 +523,9 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
             ".github/workflows/evidence-intake.yml",
         ):
             text = (ROOT / isolated).read_text(encoding="utf-8")
-            self.assertNotRegex(text, r"(?m)^\s+pull_request(_target)?:", msg=f"{isolated} must not trigger on PRs")
+            self.assertNotRegex(
+                text, r"(?m)^\s+pull_request(_target)?:", msg=f"{isolated} must not trigger on PRs"
+            )
 
 
 if __name__ == "__main__":

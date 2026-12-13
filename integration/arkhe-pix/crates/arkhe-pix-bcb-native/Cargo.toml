@@ -42,6 +42,7 @@ kms-aws = [
     "dep:sha2",
     "dep:ureq",
 ]
+cloud-kms = ["kms-aws"]
 
 [dependencies]
 arkhe-pix-bcb = { workspace = true }

@@ -10,6 +10,7 @@ Cobre o que uma credencial de aluno precisa resistir:
   - forjar a raiz de confianca
   - provar inclusao de uma tentativa sem revelar as outras
 """
+
 from __future__ import annotations
 
 import copy
@@ -64,9 +65,11 @@ def main():
     check("node_id recomputa", r["node_ids_recomputed_ok"])
     check("cadeia de pais intacta", r["parent_chain_ok"])
     check("compromissos de resposta conferem", r["answer_commitments_ok"])
-    check("calibracao foi medida, nao zerada",
-          ovb["calibration_summary"]["samples"] > 0,
-          f"ECE={ovb['calibration_summary']['ece']}")
+    check(
+        "calibracao foi medida, nao zerada",
+        ovb["calibration_summary"]["samples"] > 0,
+        f"ECE={ovb['calibration_summary']['ece']}",
+    )
 
     print("\nviolacao 1: inflar a confianca depois de ver o veredito")
     t = copy.deepcopy(ovb)
@@ -76,14 +79,23 @@ def main():
     nd["content"] = A.canon(c)
     nd["state_id"] = A.h(nd["content"])
     nd["node_id"] = A.build_node(
-        nd["state_id"], nd["intent_id"], nd["verdict"], nd["transition_id"],
-        nd["reject_reason"], nd["parent_ids"], nd["timestamp"],
-        nd["content"])["node_id"]
+        nd["state_id"],
+        nd["intent_id"],
+        nd["verdict"],
+        nd["transition_id"],
+        nd["reject_reason"],
+        nd["parent_ids"],
+        nd["timestamp"],
+        nd["content"],
+    )["node_id"]
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
     r = A.verify(t)
     check("verificacao FALHA", not r["ok"])
-    check("  o compromisso denuncia", not r["answer_commitments_ok"],
-          "intent_id nao bate com o commit recomputado")
+    check(
+        "  o compromisso denuncia",
+        not r["answer_commitments_ok"],
+        "intent_id nao bate com o commit recomputado",
+    )
 
     print("\nviolacao 2: promover um erro a acerto")
     t = copy.deepcopy(ovb)
@@ -98,8 +110,7 @@ def main():
 
     print("\nviolacao 3: apagar uma tentativa ruim")
     t = copy.deepcopy(ovb)
-    t["wormgraph_nodes"] = [
-        nd for nd in t["wormgraph_nodes"] if nd["verdict"] == "Allow"]
+    t["wormgraph_nodes"] = [nd for nd in t["wormgraph_nodes"] if nd["verdict"] == "Allow"]
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
     r = A.verify(t)
     check("verificacao FALHA", not r["ok"])
@@ -118,33 +129,37 @@ def main():
     t["trust_root_id"] = A.CREATOR_KEY_ID
     r = A.verify(t)
     check("verificacao FALHA (INV-CONSCIOUSNESS-04)", not r["ok"])
-    check("  erro nomeia o invariante",
-          any("CONSCIOUSNESS-04" in e for e in r.get("errors", [])))
+    check("  erro nomeia o invariante", any("CONSCIOUSNESS-04" in e for e in r.get("errors", [])))
 
     print("\nviolacao 6: mexer no array `attempts` sem tocar nos nos")
     t = copy.deepcopy(ovb)
     t["attempts"][3]["confianca"] = 0.5
     r = A.verify(t)
     check("verificacao FALHA", not r["ok"])
-    check("  attempts deixa de bater com os nos",
-          not r["attempts_match_nodes"])
+    check("  attempts deixa de bater com os nos", not r["attempts_match_nodes"])
 
     print("\nprova de inclusao: provar uma tentativa sem mostrar as outras")
     idx = 7
     proof = mmr.gen_proof(leaves, idx)
-    check("prova valida verifica",
-          mmr.verify_proof(leaves[idx], proof, root_b))
-    check("leaf forjado e rejeitado",
-          not mmr.verify_proof(mmr.leaf_hash("tentativa inventada"), proof, root_b))
-    check("prova contra raiz errada e rejeitada",
-          not mmr.verify_proof(leaves[idx], proof,
-                               bytes.fromhex(A.h("outra raiz"))[:32]))
+    check("prova valida verifica", mmr.verify_proof(leaves[idx], proof, root_b))
+    check(
+        "leaf forjado e rejeitado",
+        not mmr.verify_proof(mmr.leaf_hash("tentativa inventada"), proof, root_b),
+    )
+    check(
+        "prova contra raiz errada e rejeitada",
+        not mmr.verify_proof(leaves[idx], proof, bytes.fromhex(A.h("outra raiz"))[:32]),
+    )
     size = len(proof["path"]) + len(proof["peaks_left"]) + len(proof["peaks_right"])
-    check("prova e logaritmica, nao linear", size < len(leaves) // 2,
-          f"{size} hashes para {len(leaves)} tentativas")
+    check(
+        "prova e logaritmica, nao linear",
+        size < len(leaves) // 2,
+        f"{size} hashes para {len(leaves)} tentativas",
+    )
     blob = json.dumps(proof)
-    leaked = [nd for i, nd in enumerate(ovb["wormgraph_nodes"])
-              if i != idx and nd["content"][:40] in blob]
+    leaked = [
+        nd for i, nd in enumerate(ovb["wormgraph_nodes"]) if i != idx and nd["content"][:40] in blob
+    ]
     check("a prova nao revela o conteudo de outra tentativa", not leaked)
 
     print("\nviolacao 7: forja completa, recomputando tudo em cascata")
@@ -153,8 +168,7 @@ def main():
     # Tem de ser um no que era REJECT, senao a "forja" nao muda nada e o
     # teste passa por engano -- foi o que aconteceu na primeira versao, que
     # pegou o indice 4 fixo e ele ja era um acerto.
-    target = next(i for i, x in enumerate(t["wormgraph_nodes"])
-                  if x["verdict"] == "Reject")
+    target = next(i for i, x in enumerate(t["wormgraph_nodes"]) if x["verdict"] == "Reject")
     nd = t["wormgraph_nodes"][target]
     c = json.loads(nd["content"])
     assert c["resposta"] != c["gabarito"], "o no escolhido ja era acerto"
@@ -169,9 +183,15 @@ def main():
     for x in t["wormgraph_nodes"]:
         x["parent_ids"] = [prev] if prev else []
         x["node_id"] = A.build_node(
-            x["state_id"], x["intent_id"], x["verdict"], x["transition_id"],
-            x["reject_reason"], x["parent_ids"], x["timestamp"],
-            x["content"])["node_id"]
+            x["state_id"],
+            x["intent_id"],
+            x["verdict"],
+            x["transition_id"],
+            x["reject_reason"],
+            x["parent_ids"],
+            x["timestamp"],
+            x["content"],
+        )["node_id"]
         prev = x["node_id"]
     for a in t["attempts"]:
         if a["k"] == target:
@@ -186,10 +206,11 @@ def main():
     t["trust_root_id"] = "rekor:dryrun:" + A.h(t["mmr_root"])
     t["signatures"] = [A.h(f"selfsig|{t['agent_identity']}")]
     r = A.verify(t)
-    check("a forja completa PASSA offline", r["ok"],
-          "esperado: DryRun nao tem ancora externa")
-    check("mas a identidade mudou, e e isso que denuncia",
-          t["agent_identity"] != ovb["agent_identity"])
+    check("a forja completa PASSA offline", r["ok"], "esperado: DryRun nao tem ancora externa")
+    check(
+        "mas a identidade mudou, e e isso que denuncia",
+        t["agent_identity"] != ovb["agent_identity"],
+    )
     print("  -> Mesma conclusao de sempre: a verificacao offline prova")
     print("     CONSISTENCIA INTERNA. Pra credencial valer pra terceiro, o")
     print("     agent_identity tem de ser publicado num log de transparencia")

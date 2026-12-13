@@ -464,7 +464,9 @@ class StylusGateClient:
             raise RuntimeError(f"Erro RPC ao invocar StylusMetacognitiveGate: {parsed['error']}")
         result_hex = str(parsed["result"])
         raw = bytes.fromhex(result_hex[2:] if result_hex.startswith("0x") else result_hex)
-        approved, status_code, delta_fp, model_hash_after, proof_hash = decode_submit_transition_return(raw)
+        approved, status_code, delta_fp, model_hash_after, proof_hash = (
+            decode_submit_transition_return(raw)
+        )
         return StylusSubmissionResult(
             approved=approved,
             status_code=status_code,

@@ -7,6 +7,7 @@
 
 use arkhe_agi_lean_bridge::AgiVerdictCode;
 use arkhe_core::{
+    enforcement::{ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalVerdict},
     ArkheInvariant, Digest32, VerificationOutcome, CONSTITUTIONAL_MANIFEST_SHA256,
     CONSTITUTIONAL_MANIFEST_VERSION,
 };
@@ -366,6 +367,33 @@ impl ConstitutionalEnforcementMatrix {
         Ok(())
     }
 
+    /// Executa os verificadores registrados no [`ConstitutionalEnforcer`] para todos os
+    /// 18 invariantes vinculados na matriz e constrói um [`ConstitutionalAuthorizationReceipt`]
+    /// estritamente a partir dos vereditos discretos reais produzidos pelos verificadores.
+    ///
+    /// Falha fechado se a matriz estiver incompleta, se qualquer invariante não possuir
+    /// verificador registrado ou se qualquer verificador retornar `Fail` ou `Inconclusive`.
+    pub fn evaluate_and_build_receipt(
+        &self,
+        enforcer: &ConstitutionalEnforcer,
+        ctx: &ConstitutionalContext<'_>,
+        authorization_ref: Digest32,
+    ) -> Result<ConstitutionalAuthorizationReceipt, String> {
+        self.validate_completeness()
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+
+        let outcomes = enforcer
+            .evaluate_invariants(ArkheInvariant::ALL, ctx)
+            .map_err(|verdict| match verdict {
+                ConstitutionalVerdict::Denied { reason, .. } => reason,
+                ConstitutionalVerdict::Allowed { .. } => {
+                    "FAIL_CLOSED: unexpected constitutional verdict".to_string()
+                }
+            })?;
+
+        self.build_receipt(authorization_ref, &outcomes)
+    }
+
     /// Constrói um [`ConstitutionalAuthorizationReceipt`] exigindo 100% de cobertura e
     /// veredito discreto `VerificationOutcome::Pass` para todos os 18 invariantes.
     pub fn build_receipt(
@@ -475,5 +503,54 @@ mod tests {
             .build_receipt(Digest32::ZERO, &outcomes)
             .expect_err("Inconclusive outcome must be rejected");
         assert!(err.contains("INV-ARKHE-16"));
+    }
+
+    #[test]
+    fn evaluate_and_build_receipt_fails_closed_on_default_signals_and_empty_enforcer() {
+        use crate::constitutional::default_constitutional_enforcer;
+        use arkhe_core::{
+            enforcement::{ConstitutionalContext, ConstitutionalSignals, OperationClass},
+            work::{RequestIdentity, WorkIntent, WorkIntentType},
+        };
+
+        let matrix = ConstitutionalEnforcementMatrix::canonical();
+        let intent = WorkIntent {
+            requested_by: "tester".into(),
+            intent_type: WorkIntentType::DraftDocument,
+            target: Digest32::blake3(b"TEST:MATRIX:TARGET", b"t1"),
+            parameters_digest: Digest32::blake3(b"TEST:MATRIX:PARAMS", b"p1"),
+            context: vec![],
+            context_refs: vec![],
+            request_identity: RequestIdentity::new(b"req-matrix-1"),
+            claimed_created_at: 100,
+        };
+        let ctx = ConstitutionalContext {
+            operation_class: OperationClass::ReadOnly,
+            intent: &intent,
+            worker_record: None,
+            policy_id: "pol-1",
+            policy_digest: Digest32::blake3(b"TEST:MATRIX:POL", b"pol-1"),
+            evidence_admitted: false,
+            policy_allowed: true,
+            emergency_stop_active: false,
+            capability_granted: true,
+            now_epoch: Some(100),
+            signals: ConstitutionalSignals::default(),
+        };
+
+        let enforcer = default_constitutional_enforcer();
+        let err = matrix
+            .evaluate_and_build_receipt(&enforcer, &ctx, Digest32::ZERO)
+            .expect_err("default signals must fail closed");
+        assert!(err.contains("INV-ARKHE-01"), "unexpected error: {err}");
+
+        let empty = ConstitutionalEnforcer::new();
+        let err_empty = matrix
+            .evaluate_and_build_receipt(&empty, &ctx, Digest32::ZERO)
+            .expect_err("empty enforcer must fail closed");
+        assert!(
+            err_empty.contains("INV-ARKHE-03"),
+            "unexpected error: {err_empty}"
+        );
     }
 }

@@ -129,7 +129,24 @@ async fn capability_gate_attached_to_containment_gate_enforces_principal_action_
     let store = WormGraph::new();
     let source_hash = Digest32([0x10; 32]);
     let worker = sample_worker(source_hash, Digest32([0x20; 32]));
-    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
+    let metrics = AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     let mut allowed_intent = sample_intent("agent-1", WorkIntentType::DraftDocument, now);
     allowed_intent.context = vec![
         ContextEntry {

@@ -11,10 +11,10 @@ test('standalone GovTech shell uses shared design system topbar and preserves of
   const shell = readFileSync(resolve(root, 'components/govtech-shell.tsx'), 'utf8');
   const nextConfig = readFileSync(resolve(root, 'next.config.mjs'), 'utf8');
 
-  assert.match(layout, /<html lang="pt-BR">/);
-  assert.match(layout, /@arkhe\/design-system\/styles\/tokens\.css/);
-  assert.match(layout, /@arkhe\/design-system\/styles\/base\.css/);
-  assert.match(layout, /@arkhe\/design-system\/styles\/govtech\.css/);
+  assert.match(layout, /<html lang="pt-BR"[^>]*>/);
+  assert.match(layout, /@arkhe\/ui\/tokens\.css/);
+  assert.match(layout, /@arkhe\/ui\/styles\/base\.css/);
+  assert.match(layout, /@arkhe\/ui\/styles\/govtech\.css/);
   assert.match(shell, /ArkheTopbar/);
   assert.match(shell, /currentSurface="govtech"/);
   assert.doesNotMatch(shell, /gov-account-bar/);
@@ -24,7 +24,7 @@ test('standalone GovTech shell uses shared design system topbar and preserves of
   assert.match(nextConfig, /connect-src 'none'/);
 });
 
-test('Arkhe GovTech ships App Router error, not-found, and loading boundaries wired to @arkhe/design-system', () => {
+test('Arkhe GovTech ships App Router error, not-found, and loading boundaries wired to @arkhe/ui', () => {
   const errorFile = readFileSync(resolve(root, 'app/error.tsx'), 'utf8');
   const notFoundFile = readFileSync(resolve(root, 'app/not-found.tsx'), 'utf8');
   const loadingFile = readFileSync(resolve(root, 'app/loading.tsx'), 'utf8');
