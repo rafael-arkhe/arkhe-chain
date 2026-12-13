@@ -275,17 +275,18 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
 
     // 5. Cohort-calibrated metacognition fails closed when history is insufficient
     let cohort = Digest32::blake3(b"AKG:COHORT:v1\0", b"ops");
-    let (meta_assessment, cal_report, meta_wer) = arkhe_metacognition::assess_calibrated(
-        plan_wer.input_digest,
-        plan_wer.output_digest,
-        plan_ref,
-        8000,
-        cohort,
-        5,
-        &[],
-        &reader,
-    )
-    .unwrap();
+    let (meta_assessment, cal_report, meta_wer) =
+        arkhe_metacognition::assess_cohort_with_calibration(
+            plan_wer.input_digest,
+            plan_wer.output_digest,
+            vec![plan_ref],
+            cohort,
+            8000,
+            5,
+            &[],
+            &reader,
+        )
+        .unwrap();
     assert_eq!(
         cal_report.status(),
         self_model::HistoryStatus::InsufficientHistory

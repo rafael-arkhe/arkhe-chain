@@ -374,6 +374,30 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
     }
 
+    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate,
+    /// checking `policy.policy_id` scope first before falling back on `NoCapability` to
+    /// `intent.target` / `"*"` via [`Self::check_work_capability`]. An expired capability
+    /// in any checked scope always fails closed as `Expired`.
+    pub fn check_work_capability_for_policy(
+        &self,
+        intent: &WorkIntent,
+        policy: &PolicyBinding,
+        now: u64,
+    ) -> GateDecision {
+        let action = intent_action_name(&intent.intent_type);
+        match self.capability_gate.decide(
+            intent.requested_by.as_str(),
+            action,
+            policy.policy_id.as_str(),
+            now,
+        ) {
+            GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            } => self.check_work_capability(intent, now),
+            other => other,
+        }
+    }
+
     /// Read-only observation of the external safety plane E-stop state.
     pub fn safety_state(&self) -> EStopState {
         self.safety_state
@@ -573,7 +597,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     ) -> AuthorizationDecision {
         let now = u64::try_from(intent.claimed_created_at).unwrap_or(0);
         if self.enforce_capability_gate {
-            if let GateDecision::Deny { reason } = self.check_work_capability(intent, now) {
+            if let GateDecision::Deny { reason } =
+                self.check_work_capability_for_policy(intent, policy, now)
+            {
                 return AuthorizationDecision::Reject {
                     reason: format!("capability gate denied: {reason:?}"),
                 };
@@ -641,7 +667,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 Ok(ts) => ts,
                 Err(_) => return reject("capability gate denied: negative timestamp"),
             };
-            if let GateDecision::Deny { reason } = self.check_work_capability(intent, now_u64) {
+            if let GateDecision::Deny { reason } =
+                self.check_work_capability_for_policy(intent, policy, now_u64)
+            {
                 return reject(&format!("capability gate denied: {reason:?}"));
             }
         }
@@ -718,7 +746,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence: &E,
         metrics: &agi_gate::AgiAuthorizationMetrics,
-        _now: Option<i64>,
+        now: Option<i64>,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
@@ -905,7 +933,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy,
             proof_digest,
             formal_digest,
-            None,
+            now,
         )
     }
 
@@ -969,12 +997,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                         };
                     }
                 };
-                match self.capability_gate.decide(
-                    intent.requested_by.as_str(),
-                    intent_action_name(&intent.intent_type),
-                    policy.policy_id.as_str(),
-                    now_u64,
-                ) {
+                match self.check_work_capability_for_policy(intent, policy, now_u64) {
                     GateDecision::Allow { .. } => {}
                     GateDecision::Deny { reason } => {
                         return AuthorizationDecision::Reject {

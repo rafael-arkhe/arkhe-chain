@@ -207,7 +207,9 @@ impl<R: PolicyResolver> Runtime<R> {
                     };
                 }
             };
-            if let GateDecision::Deny { reason } = self.gate.check_work_capability(intent, now_u64)
+            if let GateDecision::Deny { reason } = self
+                .gate
+                .check_work_capability_for_policy(intent, policy, now_u64)
             {
                 return AuthorizationDecision::Reject {
                     reason: format!("capability gate denied: {reason:?}"),

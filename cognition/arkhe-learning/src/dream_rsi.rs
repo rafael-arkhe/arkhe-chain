@@ -575,11 +575,19 @@ fn compute_metrics(
         if entry.task_id.trim().is_empty() {
             return Err("invalid shadow trace entry");
         }
-        evidence.verify_payload(
+        if let Err(err) = evidence.verify_payload(
             entry.evidence_ref,
             SHADOW_TRACE_PAYLOAD_DOMAIN,
             &entry.payload_bytes,
-        )?;
+        ) {
+            evidence
+                .verify_payload(
+                    entry.evidence_ref,
+                    arkhe_cognition_sdk::MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+                    &entry.payload_bytes,
+                )
+                .map_err(|_| err)?;
+        }
         let payload: ShadowTracePayload = serde_json::from_slice(&entry.payload_bytes)
             .map_err(|_| "malformed shadow trace evidence payload")?;
         if payload.task_id != entry.task_id || payload.predicted_bps > 10_000 {
