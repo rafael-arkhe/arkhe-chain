@@ -494,6 +494,7 @@ dependencies = [
  "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-custody",
+ "arkhe-observability",
  "arkhe-rag",
  "arkhe-runtime",
  "arkhe-supervisor",
@@ -566,6 +567,7 @@ dependencies = [
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",
+ "arkhe-telemetry",
  "async-trait",
  "blake3",
  "clap",
@@ -909,6 +911,7 @@ name = "arkhe-license-issuer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-observability",
  "arkhe-verify-core",
  "axum 0.8.9",
  "chrono",
@@ -1038,6 +1041,19 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-observability"
+version = "0.1.0"
+dependencies = [
+ "axum 0.8.9",
+ "http-body-util",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "subtle",
+ "tokio",
+ "tower 0.5.3",
 ]
 
 [[package]]
@@ -1258,10 +1274,12 @@ dependencies = [
  "arkhe-l10n",
  "arkhe-learning",
  "arkhe-metacognition",
+ "arkhe-observability",
  "arkhe-perception",
  "arkhe-rag",
  "arkhe-safety-daemon",
  "arkhe-sql",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "arkhe-world-model",
  "arkhe-wormgraph",
@@ -1301,6 +1319,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-gate",
  "arkhe-kernel",
+ "arkhe-telemetry",
  "blake3",
  "clap",
  "ed25519-dalek 2.2.0",
@@ -1413,6 +1432,26 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-telemetry"
+version = "0.1.0"
+dependencies = [
+ "axum 0.8.9",
+ "axum-prometheus",
+ "http-body-util",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "serde_json",
+ "tokio",
+ "tower 0.5.3",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -4502,6 +4541,7 @@ dependencies = [
  "arkhe-ann-spec",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-telemetry",
  "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -5014,10 +5054,13 @@ dependencies = [
  "arkhe-afir",
  "arkhe-crypto",
  "arkhe-hyperspace-sdk",
+ "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-telemetry",
  "ed25519-dalek 2.2.0",
  "hex",
+ "metrics",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -5649,15 +5692,14 @@ version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
  "arkhe-crypto",
+ "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-telemetry",
  "axum 0.8.9",
- "axum-prometheus",
  "ed25519-dalek 2.2.0",
  "hex",
  "k256",
- "metrics",
- "metrics-exporter-prometheus",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -6857,14 +6899,17 @@ dependencies = [
  "arkhe-ann-spec",
  "arkhe-crypto",
  "arkhe-inference-router",
+ "arkhe-observability",
  "arkhe-omninode-client",
  "arkhe-p2p-core",
  "arkhe-spice",
  "arkhe-tee",
+ "arkhe-telemetry",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",
  "hyperspace-node-service",
+ "metrics",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

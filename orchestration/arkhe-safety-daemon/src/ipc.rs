@@ -80,6 +80,7 @@ pub enum SafetyIpcCommand {
         now: u64,
     },
     Status,
+    Health,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +609,32 @@ impl SafetyPlaneEngine {
                 capability_decision: None,
                 error: None,
             },
+            SafetyIpcCommand::Health => {
+                let healthy = inner.safety_state == EStopState::Nominal
+                    && inner.watchdog_level == WatchdogLevel::Healthy;
+                SafetyIpcResponse {
+                    ok: healthy,
+                    code: if healthy {
+                        "OK".into()
+                    } else {
+                        "DEGRADED".into()
+                    },
+                    safety_state: inner.safety_state,
+                    watchdog_level: inner.watchdog_level,
+                    clamps_active: true,
+                    pinned_cpu: self.pinned_cpu,
+                    peer_uid: Some(peer_uid),
+                    audit_events: inner.audit_log.len(),
+                    command_evaluation: None,
+                    active_stop_telemetry: inner.last_active_stop.clone(),
+                    capability_decision: None,
+                    error: if healthy {
+                        None
+                    } else {
+                        Some("safety_plane_degraded".into())
+                    },
+                }
+            }
         }
     }
 }

@@ -409,7 +409,7 @@ impl AgiGateBinding {
         )
     }
 
-    /// Ensures the bound gate is available (fails closed if `FailedClosed`).
+    /// Ensures the gate is available (rejecting fail-closed bindings).
     pub fn ensure_available(&self) -> Result<(), AgiGateError> {
         match self {
             Self::Enforced(_) | Self::Disabled => Ok(()),
