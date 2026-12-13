@@ -48,7 +48,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
-# Optional: shared crypto/encoding for psp-http and cloud-kms
+# Optional: kms-aws (AWS KMS SigV4 signing adapter)
 hex = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }
 
