@@ -1,27 +1,149 @@
 {
   "profile": "arkhe-validity-slash-v1",
   "phase": 3,
-  "system": "multi-scheme-router",
-  "default_proof_scheme_id": "PROOF_SCHEME_BN254_GROTH16",
-  "image_id": "0x7b9e4f1a2c8d3e6f5a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f",
-  "requires_tee_co_attestation": true,
-  "tee_co_attestation_domain": "ARKHE-TEE-COATTEST-V1",
-  "supported_schemes": [
-    "schemes/bn254_groth16_juno_v30.json",
-    "schemes/bls12_381_groth16.json",
-    "schemes/pq_hash_stark.json"
-  ],
-  "test_vectors": "schemes/test_vectors.json",
+  "system": "bn254-groth16-tee-v1",
+  "proof_scheme_id": "PROOF_SCHEME_BN254_GROTH16_TEE_V1",
+  "image_id": "0x7c9e2f4b8a1d6053c4e89b72a0f31d568e9c4a21b7d0e3f6a8c1b5d9e2f40a13",
   "verifier": {
-    "chain": "juno-mainnet-v30-v31",
-    "selector_hex": "73c457ba",
-    "seal_bytes": 260,
-    "max_gas": 187000
+    "evm": {
+      "contract": "contracts/Groth16Verifier.sol",
+      "bridge_contract": "contracts/ArkheValidityBridge.sol",
+      "tee_verifier_contract": "contracts/WavsSgxTeeVerifier.sol",
+      "selector_hex": "73c457ba",
+      "seal_bytes": 260,
+      "max_gas": 276000
+    },
+    "juno": {
+      "chain": "juno-mainnet-v30-v31",
+      "contract": "contracts/cosmwasm/bn254-groth16-verifier",
+      "estimated_bn254_gas": 172300,
+      "max_gas": 187000
+    }
+  },
+  "tee_binding": {
+    "domain": "ARKHE-TEE",
+    "report_data_bytes": 64,
+    "hash_algorithm": "BLAKE3",
+    "requires_simultaneous_zk_and_tee": true
   },
   "journal_encoding": "u64be||bytes32||bytes32",
   "public_inputs": [
     { "name": "target_block_number", "type": "u64be" },
     { "name": "claimed_root", "type": "bytes32" },
     { "name": "parent_hash", "type": "bytes32" }
-  ]
+  ],
+  "test_vectors": {
+    "verifying_key": {
+      "alpha1": [
+        "0x17072b2ed3bb8d759a5325f477629386cb6fc6ecb801bd76983a6b86abffe078",
+        "0x168ada6cd130dd52017bb54bfa19377aadfe3bf05d18f41b77809f7f60d4af9e"
+      ],
+      "beta2": [
+        [
+          "0x228b515a17f28b89920873207477f8c7fc05582debaf3184febf1cfdedc5ce88",
+          "0x12bb1156a9f6b360fcb2614e15d8a3ff07f2c699dc69ca830b20d2df91fe9cd3"
+        ],
+        [
+          "0x2b15dc62a5c9e36597914ddbbfde48806a8eabe45c8d3cccf9578ad08e058f92",
+          "0x02a4fd764f52470e2fcfff325fb9692f55d6b8b077eefeaa04e07152b4d1fa94"
+        ]
+      ],
+      "gamma2": [
+        [
+          "0x009edaf0698a8c56f51139588acc094cee3c37d427bb6d2eab830aae529097d1",
+          "0x23ad66f3a7cca9dc75049635faebd124316244b91de5fb2764cd151572a905f7"
+        ],
+        [
+          "0x2700e8a29b7bb45f3022a18a07bdc66d0254559e17cce64e3b4ad21578fcf410",
+          "0x1ad4f87d3b4375a39988ac099b042b1e7c0c715678e4c2bea8905f607cf950f8"
+        ]
+      ],
+      "delta2": [
+        [
+          "0x227071bba5ff3b47ed8b504bb5b215bc701d7a3259b933bff1a4164eae499c2c",
+          "0x0c51a367b61d3119677b29739ddccbb78002b5558d8f49ff16e299c1b41f8098"
+        ],
+        [
+          "0x08bb188b2a6187bb1e87834c85a6a917763d65b98febf2c45ea339dd77fac415",
+          "0x18fd2fd13be8494c39e8a91325d1ef3ba7d1a205d10788e38bc9e09d9be87769"
+        ]
+      ],
+      "ic": [
+        [
+          "0x15514de6a136158ef7b2bc22bed59866743bc401edd63ae857d44f4c71edc28d",
+          "0x095e28f5ba5d73440c0e504b624afabfedb9387320817b62e9168b6868d8952e"
+        ],
+        [
+          "0x1e28260f0ee971dec1e84cf81ff2776ad314d2cfb9ef81d4c970620c29b811f1",
+          "0x28fc8a72d4ff12654c3c39dab54eaef9638d28de738959779fcd3e7ac918b396"
+        ],
+        [
+          "0x1605ffc1ea2e1aef15d774d3207176420c5cc454b19b55558562b0c7ddf00a7d",
+          "0x0cf605873faa8028df38ec2d0800d5ddc67f1776338d675491fe87f6bb7354b3"
+        ]
+      ]
+    },
+    "valid_bn254_proof": {
+      "a": [
+        "0x24f253a56d4badbe5f105ae102f14cf23ecb3a3892640ed1edb49c9d9e45d063",
+        "0x1392ab50e020ade3c6069f16bf09d1ac4ebe686a3063ce392a0ea2b7ec03f6b1"
+      ],
+      "b": [
+        [
+          "0x112481cb92f08c33f3b41dd04d01cccc74ea26dd31f17f3da66b624dd5ccc074",
+          "0x14550237c376595b16cb8a6107729731c341634464ba1a15c239e2047f0cc083"
+        ],
+        [
+          "0x2d6a1707745972d09054b5098b7abe2433d727e336a1f9933f9aa14748ad594e",
+          "0x255420d4a7200beb753a7ea90439f5790e06d7082c75c77ea40771acdc81643e"
+        ]
+      ],
+      "c": [
+        "0x2021969d1cd45d72a95faad17f234ad34692d1dd74b9f314441943502707824b",
+        "0x1748c5485ac67483b1ee386c9d8fd8e0464a97a8a1136ef2891055b54b61bddf"
+      ],
+      "public_inputs": [
+        "0x000000000000000000000000000000000000000000000000123456789abcdef0",
+        "0x000000000000000000000000000000000000000000000000000000000000002a"
+      ],
+      "expected_valid": true
+    },
+    "tampered_bn254_proof_1bit": {
+      "a": [
+        "0x24f253a56d4badbe5f105ae102f14cf23ecb3a3892640ed1edb49c9d9e45d062",
+        "0x1392ab50e020ade3c6069f16bf09d1ac4ebe686a3063ce392a0ea2b7ec03f6b1"
+      ],
+      "b": [
+        [
+          "0x112481cb92f08c33f3b41dd04d01cccc74ea26dd31f17f3da66b624dd5ccc074",
+          "0x14550237c376595b16cb8a6107729731c341634464ba1a15c239e2047f0cc083"
+        ],
+        [
+          "0x2d6a1707745972d09054b5098b7abe2433d727e336a1f9933f9aa14748ad594e",
+          "0x255420d4a7200beb753a7ea90439f5790e06d7082c75c77ea40771acdc81643e"
+        ]
+      ],
+      "c": [
+        "0x2021969d1cd45d72a95faad17f234ad34692d1dd74b9f314441943502707824b",
+        "0x1748c5485ac67483b1ee386c9d8fd8e0464a97a8a1136ef2891055b54b61bddf"
+      ],
+      "public_inputs": [
+        "0x000000000000000000000000000000000000000000000000123456789abcdef0",
+        "0x000000000000000000000000000000000000000000000000000000000000002a"
+      ],
+      "expected_valid": false
+    },
+    "tee_attestation_vectors": {
+      "digest": "0x4242424242424242424242424242424242424242424242424242424242424242",
+      "pinned_mr_enclave": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "pinned_mr_signer": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "unpinned_mr_enclave": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "tcb_status_valid": "UpToDate",
+      "tcb_status_rejected": "Revoked",
+      "max_collateral_age_secs": 3600,
+      "fresh_collateral_fetched_at": 1797156900,
+      "evaluation_timestamp": 1797156960,
+      "stale_collateral_fetched_at": 1797149760
+    }
+  }
 }

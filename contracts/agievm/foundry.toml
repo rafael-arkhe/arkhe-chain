@@ -4,7 +4,7 @@ test = "test"
 script = "script"
 out = "out"
 libs = ["lib"]
-allow_paths = [".."]
+allow_paths = ["../agi-n1"]
 solc = "0.8.28"
 evm_version = "cancun"
 optimizer = true
@@ -14,5 +14,6 @@ bytecode_hash = "ipfs"
 remappings = [
     "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
     "forge-std/=lib/forge-std/src/",
-    "@root-contracts/=../",
+    "@agievm/=src/",
+    "@agi-n1/=../agi-n1/",
 ]

@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IChatModel} from "./IChatModel.sol";
+import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
@@ -144,6 +145,7 @@ contract ActionGate {
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
     uint256 internal constant P256_STYLUS_GAS_CAP = 250_000;
     address internal constant RIP7212_PRECOMPILE = address(0x0100);
+    uint64 public constant MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 30;
 
     // Parâmetros canônicos da curva NIST P-256 (secp256r1) para defesa em profundidade.
     uint256 internal constant P256_P =
@@ -169,8 +171,22 @@ contract ActionGate {
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
     bool public rip7212Enabled;
+    address public zkVerifier;
+    address public teeVerifier;
+
+    // Supervisão de vivacidade Juno x/clock v2 (ADR-020).
+    bool public heartbeatEnforced;
+    uint64 public heartbeatTtlSeconds;
+    uint64 public lastHeartbeatTimestamp;
+    uint64 public lastHeartbeatBlockHeight;
+    bytes32 public lastHeartbeatProofHash;
+    address public heartbeatRelayer;
 
     mapping(bytes32 => uint256) public lastNonce;
+    mapping(bytes32 => TrustRecord) public signerTrustRecords;
+    bool public trustDecayEnabled;
+    uint256 public trustDecayLambda;
+    uint256 public minEffectiveTrust;
 
     uint256 public trustDecayLambdaWad;
     uint256 public minEffectiveTrust;
@@ -502,6 +518,11 @@ contract ActionGate {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external returns (GateResult memory result) {
+        // 0. Guarda fail-closed de vivacidade por heartbeat Juno x/clock v2 (antes do SafetyPlane)
+        if (!isHeartbeatFresh()) {
+            return _rejected(ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
         bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
 
         // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
@@ -536,19 +557,23 @@ contract ActionGate {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
 
-        // 4. Resolução do modelo via ModelRegistry e verificação de sunset/depreciação do esquema vinculado
+        // 3b. Verificação de decaimento monotônico de confiança (somente aumenta rigor, nunca relaxa SafetyPlane)
+        if (trustDecayEnabled) {
+            (bool trustOk, bytes32 trustReason) = _verifyTrustDecay(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
+        // 4. Resolução do modelo via ModelRegistry
         address modelAddr = modelRegistry.resolve(modelId);
         if (modelAddr == address(0)) {
             return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
         }
         {
-            bytes32 boundScheme = modelRegistry.modelProofScheme(modelId);
-            if (boundScheme != bytes32(0)) {
-                (bool schemeActive, bytes32 schemeReason,) =
-                    modelRegistry.evaluateProofScheme(boundScheme);
-                if (!schemeActive) {
-                    return _rejected(schemeReason);
-                }
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(modelId, false);
+            if (!schemeOk) {
+                return _rejected(schemeReason);
             }
         }
 
@@ -825,6 +850,11 @@ contract ActionGate {
         external
         returns (TypedGateResult memory result)
     {
+        // 0. Guarda fail-closed de vivacidade por heartbeat Juno x/clock v2 (antes do SafetyPlane)
+        if (!isHeartbeatFresh()) {
+            return _rejectedTyped(ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
         bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
 
         // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
@@ -867,6 +897,14 @@ contract ActionGate {
             return _rejectedTyped(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
 
+        // 3b. Verificação de decaimento monotônico de confiança (somente aumenta rigor, nunca relaxa SafetyPlane)
+        if (trustDecayEnabled) {
+            (bool trustOk, bytes32 trustReason) = _verifyTrustDecay(signerKey);
+            if (!trustOk) {
+                return _rejectedTyped(trustReason);
+            }
+        }
+
         // 4. Verificação fail-closed de pin de skill para ActionType.TOOL_CALL
         {
             (bool skillValid, bytes32 skillReason) =
@@ -876,19 +914,15 @@ contract ActionGate {
             }
         }
 
-        // 5. Resolução do modelo via ModelRegistry e verificação de sunset/depreciação do esquema vinculado
+        // 5. Resolução do modelo via ModelRegistry e verificação de ciclo de vida do esquema de prova
         address modelAddr = modelRegistry.resolve(req.modelId);
         if (modelAddr == address(0)) {
             return _rejectedTyped(ReasonCodes.REJECTED_UNKNOWN_MODEL);
         }
         {
-            bytes32 boundScheme = modelRegistry.modelProofScheme(req.modelId);
-            if (boundScheme != bytes32(0)) {
-                (bool schemeActive, bytes32 schemeReason,) =
-                    modelRegistry.evaluateProofScheme(boundScheme);
-                if (!schemeActive) {
-                    return _rejectedTyped(schemeReason);
-                }
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(req.modelId, false);
+            if (!schemeOk) {
+                return _rejectedTyped(schemeReason);
             }
         }
 
@@ -1481,6 +1515,68 @@ contract ActionGate {
 
         if (!stylusOk || stylusRetSize != 32 || stylusWord != 1) {
             return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        }
+
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Verifica o ciclo de vida do `proofSchemeId` do modelo em modo fail-closed.
+    ///      Se o esquema estiver `DEPRECATED` ou `REVOKED` (não `ACTIVE`), retorna `REJECTED_DEPRECATED_PROOF_SCHEME`.
+    ///      Se o esquema exigir duplo fator e a chamada não fornecer prova dupla (`hasDualFactor == false`),
+    ///      retorna `REJECTED_MISSING_TEE_ATTESTATION`.
+    function _checkModelProofScheme(bytes32 modelId, bool hasDualFactor)
+        internal
+        view
+        returns (bool valid, bytes32 reasonCode)
+    {
+        bytes32 schemeId = modelRegistry.proofSchemeOf(modelId);
+        if (schemeId == bytes32(0)) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        if (modelRegistry.proofSchemeStatus(schemeId) != ModelRegistry.ProofSchemeStatus.ACTIVE) {
+            return (false, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        }
+        if (!hasDualFactor && modelRegistry.proofSchemeRequiresDualFactor(schemeId)) {
+            return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Exige verificação simultânea de prova BN254 Groth16 e atestação TEE WAVS/SGX
+    ///      vinculadas ao mesmo digest `messageHash`. Falha fechada em qualquer erro.
+    function _verifyDualFactor(
+        bytes32 messageHash,
+        bytes32 modelId,
+        DualFactorProof calldata dualFactor
+    ) internal view returns (bool valid, bytes32 reasonCode) {
+        if (dualFactor.teeAttestation.length == 0 || teeVerifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        if (zkVerifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+
+        uint256 expectedMsgField = uint256(messageHash) % BN254_SCALAR_FIELD;
+        uint256 expectedModelField = uint256(modelId) % BN254_SCALAR_FIELD;
+        if (
+            dualFactor.publicInputs[0] != expectedMsgField
+                || dualFactor.publicInputs[1] != expectedModelField
+        ) {
+            return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+
+        bool zkOk = IDualFactorGroth16Verifier(zkVerifier).verifyProof(
+            dualFactor.a, dualFactor.b, dualFactor.c, dualFactor.publicInputs
+        );
+        if (!zkOk) {
+            return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+
+        bool teeOk = IDualFactorTeeVerifier(teeVerifier).verifyAttestation(
+            messageHash, dualFactor.teeAttestation
+        );
+        if (!teeOk) {
+            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
         return (true, ReasonCodes.APPROVED);
