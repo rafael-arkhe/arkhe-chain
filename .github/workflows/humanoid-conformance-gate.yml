@@ -110,6 +110,9 @@ jobs:
       - name: Test Rust dual-tier perception & TensorRT backend contract (PC-1..PC-6)
         run: cargo test -p arkhe-perception -- --nocapture
 
+      - name: Test AuthorizedActionExecutor release suite (AAE-1..AAE-6, p99 <= 100 us)
+        run: cargo test --release -p arkhe-kernel --features sqlite-broker --test authorized_action_executor -- --nocapture
+
       - name: Generate live PerceptionCore audit report and verify HEAD freshness & PC-5 NOT_VERIFIED on CPU
         shell: bash
         env:
