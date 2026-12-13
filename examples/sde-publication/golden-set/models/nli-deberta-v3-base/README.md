@@ -31,11 +31,20 @@ For futher evaluation results, see [SBERT.net - Pretrained Cross-Encoder](https:
 Pre-trained models can be used like this:
 ```python
 from sentence_transformers import CrossEncoder
-model = CrossEncoder('cross-encoder/nli-deberta-v3-base')
-scores = model.predict([('A man is eating pizza', 'A man eats something'), ('A black race car starts up in front of a crowd of people.', 'A man is driving down a lonely road.')])
 
-#Convert scores to labels
-label_mapping = ['contradiction', 'entailment', 'neutral']
+model = CrossEncoder("cross-encoder/nli-deberta-v3-base")
+scores = model.predict(
+    [
+        ("A man is eating pizza", "A man eats something"),
+        (
+            "A black race car starts up in front of a crowd of people.",
+            "A man is driving down a lonely road.",
+        ),
+    ]
+)
+
+# Convert scores to labels
+label_mapping = ["contradiction", "entailment", "neutral"]
 labels = [label_mapping[score_max] for score_max in scores.argmax(axis=1)]
 ```
 
@@ -45,15 +54,21 @@ You can use the model also directly with Transformers library (without SentenceT
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 import torch
 
-model = AutoModelForSequenceClassification.from_pretrained('cross-encoder/nli-deberta-v3-base')
-tokenizer = AutoTokenizer.from_pretrained('cross-encoder/nli-deberta-v3-base')
+model = AutoModelForSequenceClassification.from_pretrained("cross-encoder/nli-deberta-v3-base")
+tokenizer = AutoTokenizer.from_pretrained("cross-encoder/nli-deberta-v3-base")
 
-features = tokenizer(['A man is eating pizza', 'A black race car starts up in front of a crowd of people.'], ['A man eats something', 'A man is driving down a lonely road.'],  padding=True, truncation=True, return_tensors="pt")
+features = tokenizer(
+    ["A man is eating pizza", "A black race car starts up in front of a crowd of people."],
+    ["A man eats something", "A man is driving down a lonely road."],
+    padding=True,
+    truncation=True,
+    return_tensors="pt",
+)
 
 model.eval()
 with torch.no_grad():
     scores = model(**features).logits
-    label_mapping = ['contradiction', 'entailment', 'neutral']
+    label_mapping = ["contradiction", "entailment", "neutral"]
     labels = [label_mapping[score_max] for score_max in scores.argmax(dim=1)]
     print(labels)
 ```
@@ -63,7 +78,7 @@ This model can also be used for zero-shot-classification:
 ```python
 from transformers import pipeline
 
-classifier = pipeline("zero-shot-classification", model='cross-encoder/nli-deberta-v3-base')
+classifier = pipeline("zero-shot-classification", model="cross-encoder/nli-deberta-v3-base")
 
 sent = "Apple just announced the newest iPhone X"
 candidate_labels = ["technology", "sports", "politics"]

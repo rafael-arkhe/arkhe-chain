@@ -17,10 +17,12 @@ tokio.workspace = true
 [features]
 default = []
 pccs = ["arkhe-spice/pccs"]
+zkml-halo2 = ["arkhe-spice/zkml-halo2"]
 zkml-risc0 = ["arkhe-spice/zkml-risc0"]
 
 [dev-dependencies]
 arkhe-tee.workspace = true
 async-trait.workspace = true
 dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+rand.workspace = true
 scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }

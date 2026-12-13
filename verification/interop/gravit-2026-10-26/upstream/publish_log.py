@@ -9,6 +9,7 @@ receipt once published cannot be removed or changed without changing every later
   4. writes <web>/log/heads/<size>.json and <web>/log/latest.json.
 Run daily from cron:  python3.12 ~/verifier-service/publish_log.py ~/www/gravitverifier.space/log
 """
+
 import base64
 import hashlib
 import json
@@ -37,7 +38,9 @@ def leaves(db_path):
 
 
 def service_key():
-    kp = base64.b64decode((HERE / "data" / "service.key").read_text().strip())  # libsodium keypair: seed(32) + pk(32) + pk(32)
+    kp = base64.b64decode(
+        (HERE / "data" / "service.key").read_text().strip()
+    )  # libsodium keypair: seed(32) + pk(32) + pk(32)
     sk = Ed25519PrivateKey.from_private_bytes(kp[:32])
     return sk, hashlib.sha256(kp[64:96]).hexdigest()[:16]
 
@@ -49,9 +52,14 @@ def main(out_dir):
     if not ls:
         return print("no receipts yet")
     sk, key_id = service_key()
-    head = {"format": "gravit-receipt-log-head-1", "service": "gravitverifier.space", "service_key_id": key_id,
-            "tree_size": len(ls), "root": merkle.root(ls).hex(),
-            "written_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    head = {
+        "format": "gravit-receipt-log-head-1",
+        "service": "gravitverifier.space",
+        "service_key_id": key_id,
+        "tree_size": len(ls),
+        "root": merkle.root(ls).hex(),
+        "written_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
     signature = base64.b64encode(sk.sign(canon(head).encode())).decode()
     digest = hashlib.sha256((canon(head) + signature).encode()).digest()
     anchors = []
@@ -60,8 +68,13 @@ def main(out_dir):
             anchors.append(verify_rfc3161(request_rfc3161(digest, op, url), digest))
         except Exception as e:  # one authority down must not stop the others
             print(f"{op}: {e}", file=sys.stderr)
-    doc = {"head": head, "signature": signature, "anchored_digest": digest.hex(),
-           "anchors": [a.as_dict() for a in anchors], "time": time_fact(anchors)}
+    doc = {
+        "head": head,
+        "signature": signature,
+        "anchored_digest": digest.hex(),
+        "anchors": [a.as_dict() for a in anchors],
+        "time": time_fact(anchors),
+    }
     text = json.dumps(doc, indent=1, sort_keys=True) + "\n"
     (out / "heads" / f"{len(ls)}.json").write_text(text)
     (out / "latest.json").write_text(text)
