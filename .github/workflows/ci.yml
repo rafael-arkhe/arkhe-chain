@@ -89,6 +89,25 @@ jobs:
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
       - run: python scripts/record_gate.py rust-workspaces -- python scripts/check_rust_workspaces.py
       - run: python scripts/record_gate.py lockfile-integrity -- cargo metadata --format-version 1 --locked
+      - name: Verify arkhe-kernel normal dependencies exclude RISC Zero prover circuit crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE=$(cargo tree --locked -p arkhe-kernel -e normal)
+          if echo "$TREE" | grep -E 'risc0-circuit-(keccak|rv32im|recursion)-sys'; then
+            echo "ERROR: arkhe-kernel normal dependency tree reintroduced risc0-circuit-*-sys prover crates" >&2
+            exit 1
+          fi
+          FEATURES=$(cargo tree --locked -p arkhe-kernel -e normal -e features -i risc0-zkvm)
+          echo "$FEATURES"
+          echo "$FEATURES" | grep -q 'risc0-zkvm feature "disable-dev-mode"' || {
+            echo "ERROR: arkhe-kernel must retain risc0-zkvm disable-dev-mode" >&2
+            exit 1
+          }
+          if echo "$FEATURES" | grep -E 'risc0-zkvm feature "(prove|client)"'; then
+            echo "ERROR: arkhe-kernel normal dependency tree must not enable risc0-zkvm prove or client features" >&2
+            exit 1
+          fi
       - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
       - run: python scripts/record_gate.py runtime-router-probes -- cargo test --locked -p arkhe-runtime --lib probe_tests
       - run: python scripts/record_gate.py clippy -- cargo clippy --workspace --all-targets --locked -- -D warnings
