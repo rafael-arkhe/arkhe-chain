@@ -10,8 +10,9 @@
 //!    Stripe 429/5xx failures and Prometheus metrics accounting.
 
 use arkhe_platform::{
-    sign_oidc_jwt, sign_stripe_webhook_payload, BillingLedger, JwkEd25519, OidcClaims, OidcConfig,
-    StripeBillingConfig, StripeCheckoutConfig, StripeUsagePayload, OIDC_CONFIG_SCHEMA,
+    sign_oidc_jwt, sign_stripe_webhook_payload, BillingLedger, JwkEd25519, LedgerMeterEvent,
+    OidcClaims, OidcConfig, StripeBillingConfig, StripeCheckoutConfig, StripeUsagePayload,
+    StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount, OIDC_CONFIG_SCHEMA,
 };
 use arkhe_provenance_mcp::billing_api::{
     CreateCheckoutParams, StripeApiClient, StripeApiError, StripeCheckoutSession, StripeCustomer,
@@ -19,6 +20,7 @@ use arkhe_provenance_mcp::billing_api::{
 };
 use arkhe_provenance_mcp::meter_worker::{MeterSyncWorker, RetryPolicy};
 use arkhe_provenance_mcp::{router_with, AppState, CloudState};
+use chrono::{TimeZone, Utc};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -528,4 +530,267 @@ async fn offline_on_premise_deployment_serves_verify_without_stripe_config() {
     assert_eq!(status, 200, "offline /v1/verify must succeed without Stripe: {body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["overall"], "INCONCLUSIVE");
+}
+
+#[tokio::test]
+async fn usage_and_invoices_endpoints_enforce_cycle_window_pagination_and_tenant_isolation() {
+    let oidc_seed = [0x61u8; 32];
+    let oidc_sk = SigningKey::from_bytes(&oidc_seed);
+    let oidc_pk = hex::encode(oidc_sk.verifying_key().to_bytes());
+    let oidc_cfg = OidcConfig {
+        schema: OIDC_CONFIG_SCHEMA.to_string(),
+        issuer: "https://idp.arkhe.cloud".to_string(),
+        audience: "arkhe-verify-api".to_string(),
+        clock_skew_seconds: 60,
+        jwks: vec![JwkEd25519 {
+            kid: "k-usage-1".to_string(),
+            public_key_hex: oidc_pk,
+            active: true,
+        }],
+    };
+    let billing_cfg = StripeBillingConfig {
+        stripe_account_id: "acct_arkhe_test".to_string(),
+        webhook_secret: "whsec_usage_test_secret_12345".to_string(),
+        meter_event_name: "arkhe.verify.calls".to_string(),
+        currency: "USD".to_string(),
+        unit_price_minor: 25,
+        webhook_tolerance_seconds: 300,
+        payment_links: BTreeMap::new(),
+        customer_portal_url: None,
+    };
+    let ledger = Arc::new(BillingLedger::new());
+    ledger
+        .upsert_account(TenantBillingAccount {
+            tenant_id: "acme".into(),
+            stripe_customer_id: "cus_acme_usage".into(),
+            stripe_subscription_id: Some("sub_acme_usage".into()),
+            plan_tier: "pro".into(),
+            status: "active".into(),
+            updated_at: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        })
+        .unwrap();
+
+    let dec_02 = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+    let dec_05 = Utc.with_ymd_and_hms(2026, 12, 5, 14, 30, 0).unwrap();
+    let nov_18 = Utc.with_ymd_and_hms(2026, 11, 18, 9, 0, 0).unwrap();
+    for (idx, ts) in [dec_02, dec_02, dec_05, nov_18].into_iter().enumerate() {
+        ledger
+            .record_event(LedgerMeterEvent {
+                tenant_id: "acme".into(),
+                seat: "acme-prod".into(),
+                idempotency_key: format!("idem-u-{idx}"),
+                receipt_id: format!("{:064x}", idx + 1),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at: ts,
+                stripe_usage_record_id: None,
+            })
+            .unwrap();
+    }
+    ledger
+        .record_event(LedgerMeterEvent {
+            tenant_id: "beta".into(),
+            seat: "beta-prod".into(),
+            idempotency_key: "idem-beta-1".into(),
+            receipt_id: "cc".repeat(32),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at: dec_02,
+            stripe_usage_record_id: None,
+        })
+        .unwrap();
+
+    let inv_nov_ts = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+    let inv_dec_ts = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+    for (ev_id, inv_id, paid_at) in [
+        ("evt_inv_1", "in_acme_nov", inv_nov_ts),
+        ("evt_inv_2", "in_acme_dec", inv_dec_ts),
+    ] {
+        ledger
+            .apply_webhook(
+                &StripeWebhookEvent {
+                    id: ev_id.into(),
+                    event_type: "invoice.paid".into(),
+                    data: StripeWebhookInvoiceData {
+                        stripe_invoice_id: inv_id.into(),
+                        stripe_customer_id: "cus_acme_usage".into(),
+                        stripe_payment_intent_id: Some(format!("pi_{inv_id}")),
+                        tenant_id: "acme".into(),
+                        currency: "USD".into(),
+                        amount_paid_minor: 100,
+                        paid_at: Some(paid_at),
+                        ..Default::default()
+                    },
+                },
+                &billing_cfg,
+            )
+            .unwrap();
+    }
+
+    let state = AppState {
+        cloud: CloudState {
+            oidc: Some(oidc_cfg),
+            stripe_billing: Some(billing_cfg),
+            billing_ledger: Some(ledger),
+            ..CloudState::default()
+        },
+        ..AppState::default()
+    };
+    let addr = spawn_server(state).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let make_jwt = |tenant: &str| {
+        format!(
+            "Bearer {}",
+            sign_oidc_jwt(
+                "k-usage-1",
+                &OidcClaims {
+                    iss: "https://idp.arkhe.cloud".into(),
+                    aud: "arkhe-verify-api".into(),
+                    sub: format!("user-{tenant}"),
+                    jti: format!("jti-{tenant}-usage"),
+                    iat: now - 10,
+                    nbf: Some(now - 10),
+                    exp: now + 600,
+                    tenant: tenant.into(),
+                    seat: format!("{tenant}-prod"),
+                    roles: vec!["billing_admin".into()],
+                },
+                oidc_seed,
+            )
+            .unwrap()
+        )
+    };
+    let jwt_acme = make_jwt("acme");
+    let jwt_beta = make_jwt("beta");
+
+    // 1. Cycle-windowed daily usage for December 2026 returns 3 units (2 on Dec 2, 1 on Dec 5).
+    let (st, raw) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-12-01&to=2026-12-31&granularity=day",
+        &[("Authorization", &jwt_acme)],
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{raw}");
+    let body: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["schema"], "arkhe-billing-usage/v1");
+    assert_eq!(body["tenant_id"], "acme");
+    assert_eq!(body["plan_tier"], "pro");
+    assert_eq!(body["total_units"], 3);
+    assert_eq!(body["included_units"], 100_000);
+    assert_eq!(body["monthly_base_minor"], 29_900);
+    assert_eq!(body["estimated_cost_minor"], 29_900);
+    assert_eq!(body["buckets"].as_array().unwrap().len(), 2);
+    assert_eq!(body["buckets"][0]["bucket"], "2026-12-02");
+    assert_eq!(body["buckets"][0]["units"], 2);
+    assert_eq!(body["buckets"][1]["bucket"], "2026-12-05");
+    assert_eq!(body["buckets"][1]["units"], 1);
+
+    // 2. Monthly granularity across Nov-Dec returns 2 monthly buckets.
+    let (st_m, raw_m) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-11-01&to=2026-12-31&granularity=month",
+        &[("Authorization", &jwt_acme)],
+        "",
+    )
+    .await;
+    assert_eq!(st_m, 200, "{raw_m}");
+    let body_m: Value = serde_json::from_str(&raw_m).unwrap();
+    assert_eq!(body_m["total_units"], 4);
+    assert_eq!(body_m["buckets"][0]["bucket"], "2026-11");
+    assert_eq!(body_m["buckets"][0]["units"], 1);
+    assert_eq!(body_m["buckets"][1]["bucket"], "2026-12");
+    assert_eq!(body_m["buckets"][1]["units"], 3);
+
+    // 3. Invalid granularity or inverted range returns 400.
+    let (st_bad_g, _) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?granularity=hour",
+        &[("Authorization", &jwt_acme)],
+        "",
+    )
+    .await;
+    assert_eq!(st_bad_g, 400);
+
+    let (st_bad_range, _) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-12-20&to=2026-12-10",
+        &[("Authorization", &jwt_acme)],
+        "",
+    )
+    .await;
+    assert_eq!(st_bad_range, 400);
+
+    // 4. Cross-tenant X-Arkhe-Tenant header is rejected with 403 on both endpoints.
+    let (st_spoof_u, _) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage",
+        &[("Authorization", &jwt_beta), ("X-Arkhe-Tenant", "acme")],
+        "",
+    )
+    .await;
+    assert_eq!(st_spoof_u, 403);
+
+    let (st_spoof_i, _) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/invoices",
+        &[("Authorization", &jwt_beta), ("X-Arkhe-Tenant", "acme")],
+        "",
+    )
+    .await;
+    assert_eq!(st_spoof_i, 403);
+
+    // 5. Paginated invoices for acme return newest first, and beta sees empty list.
+    let (st_inv1, raw_inv1) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/invoices?limit=1",
+        &[("Authorization", &jwt_acme)],
+        "",
+    )
+    .await;
+    assert_eq!(st_inv1, 200, "{raw_inv1}");
+    let inv1: Value = serde_json::from_str(&raw_inv1).unwrap();
+    assert_eq!(inv1["schema"], "arkhe-billing-invoices/v1");
+    assert_eq!(inv1["invoices"].as_array().unwrap().len(), 1);
+    assert_eq!(inv1["invoices"][0]["stripe_invoice_id"], "in_acme_dec");
+    assert_eq!(inv1["has_more"], true);
+    let cursor = inv1["next_cursor"].as_str().unwrap();
+
+    let (st_inv2, raw_inv2) = http_request(
+        &addr,
+        "GET",
+        &format!("/v1/billing/invoices?limit=1&cursor={cursor}"),
+        &[("Authorization", &jwt_acme)],
+        "",
+    )
+    .await;
+    assert_eq!(st_inv2, 200, "{raw_inv2}");
+    let inv2: Value = serde_json::from_str(&raw_inv2).unwrap();
+    assert_eq!(inv2["invoices"].as_array().unwrap().len(), 1);
+    assert_eq!(inv2["invoices"][0]["stripe_invoice_id"], "in_acme_nov");
+    assert_eq!(inv2["has_more"], false);
+    assert!(inv2["next_cursor"].is_null());
+
+    let (st_inv_beta, raw_inv_beta) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/invoices",
+        &[("Authorization", &jwt_beta)],
+        "",
+    )
+    .await;
+    assert_eq!(st_inv_beta, 200, "{raw_inv_beta}");
+    let inv_beta: Value = serde_json::from_str(&raw_inv_beta).unwrap();
+    assert_eq!(inv_beta["invoices"].as_array().unwrap().len(), 0);
 }

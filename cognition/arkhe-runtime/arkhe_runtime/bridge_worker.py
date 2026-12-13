@@ -55,13 +55,20 @@ def handle_request(payload: dict) -> dict:
         external_goal=external_goal,
         mutate=False,
     )
+    l4_gate = cycle.evaluate_l4_gate_readonly(decision)
+    action = (
+        str(decision["action"] or "MAINTAIN_STEADY_STATE")
+        if l4_gate["allowed"]
+        else "HALT"
+    )
     return {
         "anchor": str(decision["anchor"]),
-        "action": str(decision["action"] or "MAINTAIN_STEADY_STATE"),
+        "action": action,
         "saturation": float(decision["saturation"]),
         "goal": str(decision["goal"]["goal"]),
         "prediction_error": float(decision["prediction_error"]),
         "horizon": int(decision["plan"].get("horizon", cycle.meta.horizon)),
+        "l4_gate": l4_gate,
         "env_keys_seen": sorted(os.environ.keys()),
     }
 

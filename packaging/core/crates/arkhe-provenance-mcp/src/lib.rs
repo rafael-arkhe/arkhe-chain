@@ -234,6 +234,8 @@ pub fn router_with(state: AppState) -> Router {
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
         .route("/v1/billing/plans", get(billing_api::billing_plans_http))
         .route("/v1/billing/account", get(billing_api::billing_account_http))
+        .route("/v1/billing/usage", get(billing_api::billing_usage_http))
+        .route("/v1/billing/invoices", get(billing_api::billing_invoices_http))
         .route(
             "/v1/billing/checkout-sessions",
             post(billing_api::create_checkout_session_http),

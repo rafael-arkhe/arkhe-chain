@@ -1,15 +1,15 @@
-# Cognitive Module Lifecycle
+# Ciclo de Vida de Módulo Cognitivo
 
-1. Proposal
-2. Review by containment/governance
-3. Shadow staging
-4. Promotion
-5. Monitoring
-6. Retirement / rollback
+1. Proposta
+2. Revisão por contenção/governança
+3. Homologação em modo sombra (shadow staging)
+4. Promoção
+5. Monitoramento
+6. Aposentadoria / rollback
 
-Rules:
-- no proposal evidence -> no review;
-- no shadow run -> no promotion;
-- no rollback plan -> no apply;
-- retirement never deletes historical evidence;
-- promotion and rollback are evidence events.
+Regras:
+- sem evidência de proposta -> sem revisão;
+- sem execução em modo sombra -> sem promoção;
+- sem plano de rollback -> sem aplicação;
+- aposentadoria nunca exclui evidências históricas;
+- promoção e rollback são eventos de evidência.
