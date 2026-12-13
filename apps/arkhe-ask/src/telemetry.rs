@@ -1,15 +1,17 @@
 //! Public low-cardinality HTTP metrics and OTLP request/pipeline spans.
 //! Query strings, bodies, JWTs and tenant identifiers are not telemetry attributes.
 
-use axum::Router;
-use std::sync::Once;
+use axum::{routing::get, Router};
+use axum_prometheus::{EndpointLabel, PrometheusMetricLayerBuilder};
+use metrics_exporter_prometheus::PrometheusHandle;
+use std::sync::OnceLock;
 
 pub use arkhe_telemetry::{capture_context, restore_parent, shutdown_signal, TelemetryGuard};
 
-fn describe_ask_metrics() {
-    static DESCRIBED: Once = Once::new();
-    DESCRIBED.call_once(|| {
-        let _ = arkhe_telemetry::metrics_handle();
+fn metrics() -> &'static PrometheusHandle {
+    let handle = arkhe_observability::prometheus_handle();
+    static DESCRIBED: OnceLock<()> = OnceLock::new();
+    DESCRIBED.get_or_init(|| {
         metrics::describe_counter!(
             "arkhe_gate_decisions_total",
             "Citation support gate outcomes, independent of HTTP journal success"
@@ -27,6 +29,7 @@ fn describe_ask_metrics() {
             "Kafka consumer offset lag between partition high watermark and durable cursor"
         );
     });
+    handle
 }
 
 pub fn record_outbox_pending_rows(pending: u64) {
@@ -42,8 +45,31 @@ pub fn record_kafka_consumer_offset_lag(lag: u64) {
 }
 
 pub fn instrument(app: Router) -> Router {
-    describe_ask_metrics();
-    arkhe_telemetry::instrument(app)
+    let handle = metrics().clone();
+    let layer = PrometheusMetricLayerBuilder::new()
+        .with_endpoint_label_type(EndpointLabel::MatchedPathWithFallbackFn(|_| {
+            "unmatched".into()
+        }))
+        .build();
+    let app = app.route(
+        "/metrics",
+        get(move || {
+            let handle = handle.clone();
+            async move {
+                handle.run_upkeep();
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        arkhe_observability::PROMETHEUS_CONTENT_TYPE,
+                    )],
+                    handle.render(),
+                )
+            }
+        }),
+    );
+    arkhe_telemetry::instrument_tracing(
+        arkhe_observability::apply_http_metrics_layer(app, "arkhe-ask").layer(layer),
+    )
 }
 
 pub async fn init() -> Result<TelemetryGuard, String> {

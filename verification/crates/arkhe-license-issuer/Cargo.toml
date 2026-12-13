@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 arkhe-telemetry = { workspace = true, features = ["axum"] }
+arkhe-observability.workspace = true
 arkhe-verify-core = { path = "../arkhe-verify-core" }
 axum.workspace = true
 chrono.workspace = true

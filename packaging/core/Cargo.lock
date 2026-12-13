@@ -134,6 +134,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-observability"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "subtle",
+]
+
+[[package]]
 name = "arkhe-platform"
 version = "0.1.0"
 dependencies = [
@@ -177,6 +187,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-flow",
  "arkhe-l10n",
+ "arkhe-observability",
  "arkhe-platform",
  "arkhe-telemetry",
  "arkhe-verify-core",

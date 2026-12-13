@@ -4,7 +4,6 @@ use arkhe_kernel::{
     AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker, kill_switch_model::EStopState,
 };
 use arkhe_runtime::{
-    Runtime,
     ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
     control_plane::{
         self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
@@ -277,7 +276,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
-    let app = arkhe_telemetry::instrument_layers(app);
+    let app = arkhe_telemetry::instrument_tracing(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )

@@ -4,7 +4,12 @@
 
 use anyhow::Context;
 use arkhe_verify_core::entitlement::{self, Entitlement, PROFILE};
-use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
@@ -209,13 +214,56 @@ async fn activate(
     }
 }
 
-pub fn router(cfg: Arc<Config>) -> Router {
-    arkhe_telemetry::instrument(
-        Router::new()
-            .route("/v1/activate", post(activate))
-            .layer(axum::extract::DefaultBodyLimit::max(4096))
-            .with_state((cfg, reqwest::Client::new())),
+async fn healthz() -> Reply {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "service": "arkhe-license-issuer",
+        })),
     )
+}
+
+async fn readyz(State((cfg, _http)): State<(Arc<Config>, reqwest::Client)>) -> Reply {
+    let probe = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        !cfg.products.is_empty()
+            && !cfg.creem_key.trim().is_empty()
+            && !cfg.creem_base.trim().is_empty()
+            && cfg.signing.verifying_key().to_bytes() != [0u8; 32]
+    })
+    .await;
+
+    match probe {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ready": true,
+                "service": "arkhe-license-issuer",
+                "products_count": cfg.products.len(),
+            })),
+        ),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ready": false,
+                "service": "arkhe-license-issuer",
+                "config": "unavailable",
+            })),
+        ),
+    }
+}
+
+pub fn router(cfg: Arc<Config>) -> Router {
+    let app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/v1/activate", post(activate))
+        .layer(axum::extract::DefaultBodyLimit::max(4096))
+        .with_state((cfg, reqwest::Client::new()));
+    arkhe_telemetry::instrument_tracing(arkhe_observability::instrument_router(
+        app,
+        "arkhe-license-issuer",
+    ))
 }
 
 #[tokio::main]
@@ -416,12 +464,65 @@ mod tests {
         assert_eq!(metrics_resp.status(), 200);
         let body = metrics_resp.text().await.unwrap();
         assert!(
-            body.contains("axum_http_requests"),
+            body.contains("http_requests_total") || body.contains("axum_http_requests"),
             "expected Prometheus HTTP metrics, got: {body}"
         );
         assert!(
             !body.contains("secret_token") && !body.contains("do_not_leak"),
             "query string leaked into Prometheus metrics: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn healthz_and_readyz_reflect_issuer_readiness() {
+        let healthy_cfg = Arc::new(cfg("https://api.creem.io".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(healthy_cfg)).await;
+        });
+
+        let http = reqwest::Client::new();
+        let health = http
+            .get(format!("http://{addr}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let health_json: serde_json::Value = health.json().await.unwrap();
+        assert_eq!(health_json["status"], "ok");
+
+        let ready = http
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        let ready_json: serde_json::Value = ready.json().await.unwrap();
+        assert_eq!(ready_json["ready"], true);
+        assert!(!ready_json.to_string().contains("creem_test_mock"));
+        server.abort();
+
+        let degraded_cfg = Arc::new(Config {
+            creem_base: String::new(),
+            creem_key: String::new(),
+            signing: SigningKey::from_bytes(&[5; 32]),
+            products: HashMap::new(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(degraded_cfg)).await;
+        });
+
+        let not_ready = http
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let not_ready_json: serde_json::Value = not_ready.json().await.unwrap();
+        assert_eq!(not_ready_json["ready"], false);
+        server.abort();
     }
 }

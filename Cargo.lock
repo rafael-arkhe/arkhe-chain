@@ -494,6 +494,7 @@ dependencies = [
  "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-custody",
+ "arkhe-observability",
  "arkhe-rag",
  "arkhe-runtime",
  "arkhe-supervisor",
@@ -901,6 +902,7 @@ name = "arkhe-license-issuer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-observability",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "axum 0.8.9",
@@ -1026,6 +1028,19 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-observability"
+version = "0.1.0"
+dependencies = [
+ "axum 0.8.9",
+ "http-body-util",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "subtle",
+ "tokio",
+ "tower 0.5.3",
 ]
 
 [[package]]
@@ -1246,6 +1261,7 @@ dependencies = [
  "arkhe-l10n",
  "arkhe-learning",
  "arkhe-metacognition",
+ "arkhe-observability",
  "arkhe-perception",
  "arkhe-rag",
  "arkhe-safety-daemon",
@@ -5014,11 +5030,13 @@ dependencies = [
  "arkhe-afir",
  "arkhe-crypto",
  "arkhe-hyperspace-sdk",
+ "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-telemetry",
  "ed25519-dalek 2.2.0",
  "hex",
+ "metrics",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -5645,16 +5663,14 @@ version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
  "arkhe-crypto",
+ "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-telemetry",
  "axum 0.8.9",
- "axum-prometheus",
  "ed25519-dalek 2.2.0",
  "hex",
  "k256",
- "metrics",
- "metrics-exporter-prometheus",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -6849,6 +6865,7 @@ dependencies = [
  "arkhe-ann-spec",
  "arkhe-crypto",
  "arkhe-inference-router",
+ "arkhe-observability",
  "arkhe-omninode-client",
  "arkhe-p2p-core",
  "arkhe-spice",
@@ -6858,6 +6875,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "hex",
  "hyperspace-node-service",
+ "metrics",
  "rand 0.8.8",
  "serde",
  "serde_json",

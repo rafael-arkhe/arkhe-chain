@@ -409,7 +409,7 @@ impl AgiGateBinding {
         )
     }
 
-    /// Returns `Ok(())` if the gate is enforced or explicitly disabled, or `Err` if failed-closed.
+    /// Ensures the gate is available (rejecting fail-closed bindings).
     pub fn ensure_available(&self) -> Result<(), AgiGateError> {
         match self {
             Self::Enforced(_) | Self::Disabled => Ok(()),

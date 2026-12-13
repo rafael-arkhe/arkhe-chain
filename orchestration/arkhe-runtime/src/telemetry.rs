@@ -22,5 +22,5 @@ pub async fn init(service_name: &'static str) -> Result<Option<TelemetryGuard>, 
 }
 
 pub fn instrument_http(app: Router) -> Router {
-    arkhe_telemetry::instrument_layers(app)
+    arkhe_telemetry::instrument_tracing(app)
 }

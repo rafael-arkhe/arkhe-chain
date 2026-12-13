@@ -414,6 +414,15 @@ mod http_axum {
         app.layer(layer).layer(middleware::from_fn(http_span))
     }
 
+    /// Applies only the W3C `traceparent` extraction and OpenTelemetry `http.server`
+    /// span middleware without installing a Prometheus recorder or mounting `/metrics`.
+    ///
+    /// Use this when a service already installs the shared `arkhe-observability`
+    /// Prometheus recorder and metrics layers.
+    pub fn instrument_tracing(app: Router) -> Router {
+        app.layer(middleware::from_fn(http_span))
+    }
+
     struct Headers<'a>(&'a axum::http::HeaderMap);
 
     impl Extractor for Headers<'_> {
@@ -515,4 +524,6 @@ mod http_axum {
 }
 
 #[cfg(feature = "axum")]
-pub use http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+pub use http_axum::{
+    instrument, instrument_layers, instrument_tracing, metrics_handle, render_metrics,
+};

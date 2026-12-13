@@ -48,7 +48,7 @@ async fn main() {
             .expect("falha ao inicializar L4GatewayService"),
     );
 
-    let router = arkhe_telemetry::instrument(build_router(HttpGatewayState {
+    let router = arkhe_telemetry::instrument_tracing(build_router(HttpGatewayState {
         service,
         bearer_token,
     }));
