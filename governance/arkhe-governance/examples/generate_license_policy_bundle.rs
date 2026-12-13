@@ -5,8 +5,8 @@
 //! Usage:
 //!   ARKHE_GOV_SIGNING_KEY_HEX=<64-hex> ARKHE_SBOM_ISSUER_PUBKEY_HEX=<64-hex> \
 //!     cargo run -p arkhe-governance --example generate_license_policy_bundle -- \
-//!     governance/license-policy/spdx23-obligations.bundle.json \
-//!     governance/license-policy/trust-store.json
+//!     config/license-policy.signed.json \
+//!     config/license-policy-trust.json
 
 use arkhe_core::formal_proof::LicensePolicy;
 use arkhe_governance::license_policy::{adopted_obligation_table, sign_license_policy_bundle};
@@ -44,6 +44,8 @@ fn main() {
         permitted_obligations,
         require_zk: false,
         zk_config: None,
+        require_tee: false,
+        tee_config: None,
         trusted_sbom_issuers: BTreeMap::from([("arkhe-release-sbom-issuer-v1".into(), issuer_pk)]),
         sbom_issuer_threshold: 1,
     };
@@ -66,13 +68,7 @@ fn main() {
     .expect("sign_license_policy_bundle");
 
     let trust_store = serde_json::json!({
-        "version": 1,
-        "anchors": [
-            {
-                "key_id": key_id,
-                "public_key_hex": hex::encode(gov_key.verifying_key().to_bytes()),
-            }
-        ]
+        key_id: hex::encode(gov_key.verifying_key().to_bytes()),
     });
 
     for path in [&args[1], &args[2]] {

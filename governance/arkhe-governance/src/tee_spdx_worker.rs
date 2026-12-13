@@ -37,11 +37,38 @@ pub struct TdxQuoteAttestation {
     pub collateral: Option<TeeSpdxCollateral>,
 }
 
-/// Hardware quote generation interface implemented by the TDX enclave runtime
-/// (e.g. Linux `/dev/tdx-guest` or configfs-tsm).
+/// Hardware quote generation interface that MUST be supplied by an external
+/// Intel TDX enclave runtime implementation (e.g. Linux `configfs-tsm` or
+/// `/dev/tdx-guest`).
+///
+/// This crate does not bundle a production Intel TDX hardware quote driver;
+/// callers without a configured hardware provider MUST use
+/// [`UnavailableTdxQuoteProvider`] (returned by [`default_runtime_quote_provider`]),
+/// which fails closed with an explicit error.
 pub trait TdxQuoteProvider {
     /// Generate an Intel TDX DCAP quote binding the 64-byte `report_data`.
     fn attest_report_data(&self, report_data: [u8; 64]) -> Result<TdxQuoteAttestation, String>;
+}
+
+/// Fail-closed default runtime [`TdxQuoteProvider`] used when no external
+/// production Intel TDX hardware quote driver (e.g. `configfs-tsm`) is wired.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UnavailableTdxQuoteProvider;
+
+impl TdxQuoteProvider for UnavailableTdxQuoteProvider {
+    fn attest_report_data(&self, _report_data: [u8; 64]) -> Result<TdxQuoteAttestation, String> {
+        Err(
+            "Intel TDX hardware quote generation is unavailable: configure an external \
+             TdxQuoteProvider backed by production TDX hardware (e.g. configfs-tsm)"
+                .to_string(),
+        )
+    }
+}
+
+/// Returns the fail-closed default runtime [`TdxQuoteProvider`] until a
+/// production Intel TDX hardware provider is configured.
+pub fn default_runtime_quote_provider() -> UnavailableTdxQuoteProvider {
+    UnavailableTdxQuoteProvider
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,5 +512,37 @@ mod tests {
             ),
             Err(TeeSpdxWorkerError::PolicyLoad(_))
         ));
+    }
+
+    #[test]
+    fn prove_spdx_in_tee_fails_closed_with_default_runtime_provider() {
+        let gov_key = SigningKey::from_bytes(&[71u8; 32]);
+        let issuer_key = SigningKey::from_bytes(&[72u8; 32]);
+        let mr_td = [0xbbu8; 48];
+        let rtmrs = [[0x11u8; 48], [0x22u8; 48], [0x33u8; 48], [0x44u8; 48]];
+        let (bundle, operator_policy, trust) =
+            signed_tee_bundle(&gov_key, &issuer_key, mr_td, rtmrs);
+        let input = make_signed_input(b"artifact-bytes", "MIT", &issuer_key);
+
+        let provider = default_runtime_quote_provider();
+        let err = prove_spdx_in_tee(
+            &input,
+            &bundle,
+            &operator_policy,
+            &trust,
+            1,
+            1_500,
+            &provider,
+        )
+        .unwrap_err();
+        match err {
+            TeeSpdxWorkerError::QuoteGeneration(msg) => {
+                assert!(
+                    msg.contains("Intel TDX hardware quote generation is unavailable"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected QuoteGeneration fail-closed error, got {other:?}"),
+        }
     }
 }

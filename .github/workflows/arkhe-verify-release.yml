@@ -80,26 +80,40 @@ jobs:
         run: |
           python -B scripts/package_buyer_kit.py --profile release --out dist/arkhe-verify-gate0-${{ matrix.target }}
           python -B scripts/verify_release.py --kit dist/arkhe-verify-gate0-${{ matrix.target }} --run-gate0
-      - name: Generate and verify release SPDX-2.3 and CycloneDX 1.5 SBOMs
-        if: matrix.os == 'ubuntu-latest'
+      - name: Generate release SPDX-2.3 shards and CycloneDX 1.5 SBOMs
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/generate-sbom.sh packaging/core/dist/sbom "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip"
-          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
-            --spdx packaging/core/dist/sbom/arkhe-os.spdx.json \
-            --artifact "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip" \
+      - name: Verify generated SPDX-2.3 shards against governance policy bundle
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          shards=(packaging/core/dist/sbom/arkhe-verify-gate0-${{ matrix.target }}.part-*.spdx.json)
+          test ${#shards[@]} -gt 0
+          cargo build --locked -p arkhe-verify-cli
+          ./target/debug/arkhe-verify verify-spdx \
             --policy-bundle config/license-policy.signed.json \
             --trust config/license-policy-trust.json \
-            --allow-unsigned-sbom
+            --verify-bundle-only
+          for spdx_file in "${shards[@]}"; do
+            ./target/debug/arkhe-verify verify-spdx \
+              --spdx "$spdx_file" \
+              --artifact "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip" \
+              --policy-bundle config/license-policy.signed.json \
+              --trust config/license-policy-trust.json \
+              --allow-unsigned-sbom
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arkhe-verify-${{ matrix.target }}
           path: |
             packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip
             packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}/SHA256SUMS
-            packaging/core/dist/sbom/arkhe-os.spdx.json
-            packaging/core/dist/sbom/arkhe-os.cdx.json
+            packaging/core/dist/sbom/*.spdx.json
+            packaging/core/dist/sbom/*.cdx.json
           retention-days: 30
 
   docker-image:
@@ -263,12 +277,14 @@ jobs:
           cosign sign-blob --yes --new-bundle-format \
             --bundle signed-bundle/RELEASE-SHA256SUMS.sigstore.json \
             signed-bundle/RELEASE-SHA256SUMS
-          cosign sign-blob --yes --new-bundle-format \
-            --bundle signed-bundle/arkhe-os.spdx.json.sigstore.json \
-            signed-bundle/arkhe-os.spdx.json
-          cosign sign-blob --yes --new-bundle-format \
-            --bundle signed-bundle/arkhe-os.cdx.json.sigstore.json \
-            signed-bundle/arkhe-os.cdx.json
+          shopt -s nullglob
+          sbom_files=(signed-bundle/*.spdx.json signed-bundle/*.cdx.json)
+          test ${#sbom_files[@]} -gt 0
+          for sbom_file in "${sbom_files[@]}"; do
+            cosign sign-blob --yes --new-bundle-format \
+              --bundle "${sbom_file}.sigstore.json" \
+              "$sbom_file"
+          done
           cp "$HOME/.sigstore/root/targets/trusted_root.json" signed-bundle/trusted_root.json
       - name: Attest release archives, SBOMs, and checksums via Sigstore OIDC
         id: attest
@@ -388,15 +404,26 @@ jobs:
           ARKHE_SBOM_ISSUER_KEY_HEX: ${{ secrets.ARKHE_SBOM_ISSUER_KEY_HEX }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          if [[ -z "${ARKHE_SBOM_ISSUER_KEY_HEX:-}" ]]; then
+            echo "ERROR: ARKHE_SBOM_ISSUER_KEY_HEX secret is required to sign and verify release SPDX shards" >&2
+            exit 1
+          fi
           cargo build --locked --release -p arkhe-verify-cli
           ./target/release/arkhe-verify verify-spdx \
-            --policy-bundle governance/policies/spdx-obligations-v1.bundle.json \
-            --trust-store governance/policies/spdx-trust-store.json \
+            --policy-bundle config/license-policy.signed.json \
+            --trust config/license-policy-trust.json \
             --verify-bundle-only
-          for spdx_file in verified-release-assets/*.spdx.json; do
-            zip_file="${spdx_file%.spdx.json}.zip"
-            test -f "$zip_file"
-            if [[ -n "${ARKHE_SBOM_ISSUER_KEY_HEX:-}" ]]; then
+          zips=(verified-release-assets/arkhe-verify-gate0-*.zip)
+          test ${#zips[@]} -gt 0
+          for zip_file in "${zips[@]}"; do
+            stem="${zip_file%.zip}"
+            shards=("${stem}".part-*.spdx.json)
+            if [[ ${#shards[@]} -eq 0 ]]; then
+              echo "ERROR: missing SPDX-2.3 shard manifests for release archive ${zip_file}" >&2
+              exit 1
+            fi
+            for spdx_file in "${shards[@]}"; do
               ./target/release/arkhe-verify sign-sbom \
                 --spdx "$spdx_file" \
                 --artifact "$zip_file" \
@@ -404,60 +431,12 @@ jobs:
                 --signing-key-env ARKHE_SBOM_ISSUER_KEY_HEX \
                 --out "${spdx_file}.sig.json"
               ./target/release/arkhe-verify verify-spdx \
-                --policy-bundle governance/policies/spdx-obligations-v1.bundle.json \
-                --trust-store governance/policies/spdx-trust-store.json \
+                --policy-bundle config/license-policy.signed.json \
+                --trust config/license-policy-trust.json \
                 --spdx "$spdx_file" \
                 --artifact "$zip_file" \
-                --signatures "${spdx_file}.sig.json"
-            else
-              python3 - "$spdx_file" "$zip_file" <<'PY'
-          import json, os, subprocess, sys, tempfile, time
-          spdx_file, zip_file = sys.argv[1], sys.argv[2]
-          with tempfile.TemporaryDirectory() as td:
-              gov_key = os.path.join(td, "gov.key")
-              sbom_key = os.path.join(td, "sbom.key")
-              with open(gov_key, "w") as f: f.write(os.urandom(32).hex())
-              with open(sbom_key, "w") as f: f.write(os.urandom(32).hex())
-              tmp_b, tmp_t = os.path.join(td, "tmp.b"), os.path.join(td, "tmp.t")
-              subprocess.run([
-                  "./target/release/arkhe-verify", "sign-license-policy",
-                  "--key-id", "tmp", "--sbom-issuer-key-id", "tmp",
-                  "--sbom-issuer-pubkey-hex", "01" * 32,
-                  "--issued-at", "1700000000", "--expires-at", "1900000000",
-                  "--signing-key-file", sbom_key,
-                  "--out-bundle", tmp_b, "--out-trust-store", tmp_t,
-              ], check=True)
-              with open(tmp_t) as f:
-                  sbom_pub = json.load(f)["anchors"][0]["public_key_hex"]
-              now = int(time.time())
-              bundle, trust = os.path.join(td, "bundle.json"), os.path.join(td, "trust.json")
-              subprocess.run([
-                  "./target/release/arkhe-verify", "sign-license-policy",
-                  "--key-id", "release-verify-gov-v1", "--sbom-issuer-key-id", "release-verify-sbom-v1",
-                  "--sbom-issuer-pubkey-hex", sbom_pub,
-                  "--issued-at", str(now - 60), "--expires-at", str(now + 3600),
-                  "--signing-key-file", gov_key,
-                  "--out-bundle", bundle, "--out-trust-store", trust,
-              ], check=True)
-              sigs = os.path.join(td, "sigs.json")
-              subprocess.run([
-                  "./target/release/arkhe-verify", "sign-sbom",
-                  "--spdx", spdx_file,
-                  "--artifact", zip_file,
-                  "--key-id", "release-verify-sbom-v1",
-                  "--signing-key-file", sbom_key,
-                  "--out", sigs,
-              ], check=True)
-              subprocess.run([
-                  "./target/release/arkhe-verify", "verify-spdx",
-                  "--policy-bundle", bundle,
-                  "--trust-store", trust,
-                  "--spdx", spdx_file,
-                  "--artifact", zip_file,
-                  "--signatures", sigs,
-              ], check=True)
-          PY
-            fi
+                --signature "${spdx_file}.sig.json"
+            done
           done
 
   publish-release:

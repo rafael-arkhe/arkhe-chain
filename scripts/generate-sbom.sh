@@ -8,21 +8,21 @@ set -euo pipefail
 # - Extracts workspace crates and resolved dependencies from `cargo metadata --locked`
 #   and `Cargo.lock` checksums.
 # - Emits:
-#   - $OUTPUT_DIR/arkhe-os.spdx.json (SPDX-2.3 bounded subset verifiable by arkhe-verify-cli)
-#   - $OUTPUT_DIR/arkhe-os.cdx.json  (CycloneDX 1.5 full dependency inventory)
+#   - $OUTPUT_DIR/<prefix>.part-001.spdx.json, <prefix>.part-002.spdx.json, ...
+#     (complete deterministic SPDX-2.3 shards of at most 256 packages each,
+#      every shard binding the target artifact SHA-256)
+#   - $OUTPUT_DIR/<prefix>.cdx.json  (CycloneDX 1.5 full dependency inventory)
 
 OUTPUT_DIR="${1:-dist/sbom}"
 ARTIFACT_PATH="${2:-Cargo.lock}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+PYTHON_BIN="$(command -v python3 || command -v python)"
 
 mkdir -p "$OUTPUT_DIR"
 
-SPDX_FILE="$OUTPUT_DIR/arkhe-os.spdx.json"
-CYCLONEDX_FILE="$OUTPUT_DIR/arkhe-os.cdx.json"
-
-python3 - "$REPO_ROOT" "$ARTIFACT_PATH" "$SPDX_FILE" "$CYCLONEDX_FILE" <<'PY'
+"$PYTHON_BIN" - "$REPO_ROOT" "$ARTIFACT_PATH" "$OUTPUT_DIR" <<'PY'
 import datetime
 import hashlib
 import json
@@ -41,8 +41,9 @@ if not artifact_path.is_file():
 if not artifact_path.is_file():
     raise SystemExit(f"ERROR: artifact not found: {sys.argv[2]}")
 
-spdx_file = Path(sys.argv[3])
-cdx_file = Path(sys.argv[4])
+output_dir = Path(sys.argv[3])
+prefix = artifact_path.stem if artifact_path.suffix == ".zip" else "arkhe-os"
+cdx_file = output_dir / f"{prefix}.cdx.json"
 
 # 1. Real SHA-256 digest of the target artifact.
 h = hashlib.sha256()
@@ -81,11 +82,17 @@ def sanitize_spdx_id(raw: str) -> str:
     return re.sub(r"[^A-Za-z0-9.-]", "-", raw)
 
 
-def normalize_spdx_license(raw: str | None) -> str:
-    if not raw or not raw.strip():
-        return "Apache-2.0 OR MIT"
+def normalize_spdx_license(raw: str | None, pkg_name: str, pkg_version: str) -> str:
+    if raw is None or not raw.strip():
+        raise SystemExit(
+            f"ERROR: crate {pkg_name}@{pkg_version} is missing a declared SPDX license field"
+        )
     # Normalize legacy Cargo slash syntax ("MIT/Apache-2.0") to valid SPDX-2.3 OR.
     parts = [part.strip() for part in raw.split("/") if part.strip()]
+    if not parts:
+        raise SystemExit(
+            f"ERROR: crate {pkg_name}@{pkg_version} has an empty SPDX license expression"
+        )
     expr = " OR ".join(parts)
     # Collapse excess whitespace.
     return re.sub(r"\s+", " ", expr).strip()
@@ -109,62 +116,44 @@ def pkg_copyright(pkg: dict) -> str:
     return f"Copyright {pkg['name']} contributors"
 
 
-# Prioritize all workspace members first, then direct workspace dependencies,
-# staying within arkhe-verify-core's strict 256-package SPDX-2.3 verification bound.
-direct_dep_ids: set[str] = set()
-for wm_id in workspace_member_ids:
-    node = resolve_nodes.get(wm_id)
-    if node:
-        for dep_id in node.get("dependencies", []):
-            if dep_id not in workspace_member_ids:
-                direct_dep_ids.add(dep_id)
-
+# Include all workspace members first, then every remaining resolved transitive
+# crate, sorted deterministically so no dependency is silently dropped.
 ordered_workspace = sorted(
     (packages_by_id[i] for i in workspace_member_ids if i in packages_by_id),
-    key=lambda p: (p["name"], p["version"]),
+    key=lambda p: (p["name"], p["version"], p["id"]),
 )
-ordered_direct = sorted(
-    (packages_by_id[i] for i in direct_dep_ids if i in packages_by_id),
-    key=lambda p: (p["name"], p["version"]),
+ordered_transitive = sorted(
+    (p for p in meta["packages"] if p["id"] not in workspace_member_ids),
+    key=lambda p: (p["name"], p["version"], p["id"]),
 )
+all_ordered_packages = ordered_workspace + ordered_transitive
 
-spdx_packages = [
-    {
-        "SPDXID": "SPDXRef-Package-arkhe-chain-root",
-        "name": artifact_path.name,
-        "versionInfo": "0.1.0",
-        "downloadLocation": "https://github.com/rafael-arkhe/arkhe-chain",
-        "filesAnalyzed": False,
-        "licenseConcluded": "Apache-2.0 OR MIT",
-        "licenseDeclared": "Apache-2.0 OR MIT",
-        "copyrightText": "Copyright Arkhe Contributors",
-        "checksums": [
-            {
-                "algorithm": "SHA256",
-                "checksumValue": artifact_sha256,
-            }
-        ],
-    }
-]
-spdx_relationships = [
-    {
-        "spdxElementId": "SPDXRef-DOCUMENT",
-        "relationshipType": "DESCRIBES",
-        "relatedSpdxElement": "SPDXRef-Package-arkhe-chain-root",
-    }
-]
+root_package = {
+    "SPDXID": "SPDXRef-Package-arkhe-chain-root",
+    "name": artifact_path.name,
+    "versionInfo": "0.1.0",
+    "downloadLocation": "https://github.com/rafael-arkhe/arkhe-chain",
+    "filesAnalyzed": False,
+    "licenseConcluded": "Apache-2.0 OR MIT",
+    "licenseDeclared": "Apache-2.0 OR MIT",
+    "copyrightText": "Copyright Arkhe Contributors",
+    "checksums": [
+        {
+            "algorithm": "SHA256",
+            "checksumValue": artifact_sha256,
+        }
+    ],
+}
 
 seen_spdx_ids = {"SPDXRef-DOCUMENT", "SPDXRef-Package-arkhe-chain-root"}
-MAX_SPDX_PACKAGES = 256
+dep_entries: list[dict] = []
 
-for pkg in ordered_workspace + ordered_direct:
-    if len(spdx_packages) >= MAX_SPDX_PACKAGES:
-        break
+for pkg in all_ordered_packages:
     spdx_id = f"SPDXRef-Package-{sanitize_spdx_id(pkg['name'])}-{sanitize_spdx_id(pkg['version'])}"
     if spdx_id in seen_spdx_ids:
-        continue
+        spdx_id = f"{spdx_id}-{hashlib.sha256(pkg['id'].encode()).hexdigest()[:8]}"
     seen_spdx_ids.add(spdx_id)
-    lic = normalize_spdx_license(pkg.get("license"))
+    lic = normalize_spdx_license(pkg.get("license"), pkg["name"], pkg["version"])
     entry: dict = {
         "SPDXID": spdx_id,
         "name": pkg["name"],
@@ -178,31 +167,64 @@ for pkg in ordered_workspace + ordered_direct:
     checksum = lock_checksums.get((pkg["name"], pkg["version"]))
     if checksum:
         entry["checksums"] = [{"algorithm": "SHA256", "checksumValue": checksum}]
-    spdx_packages.append(entry)
-    spdx_relationships.append(
+    dep_entries.append(entry)
+
+# Partition into deterministic SPDX-2.3 shard files of at most 256 packages each
+# (1 root package binding artifact_sha256 + up to 255 resolved crates), matching
+# arkhe-spdx-eval's pinned 256-package limit without dropping any crate.
+MAX_SPDX_PACKAGES = 256
+MAX_DEPS_PER_SHARD = MAX_SPDX_PACKAGES - 1
+chunks = [
+    dep_entries[i : i + MAX_DEPS_PER_SHARD]
+    for i in range(0, len(dep_entries), MAX_DEPS_PER_SHARD)
+] or [[]]
+
+# Remove any stale shard or monolithic SPDX files for this prefix.
+for stale in output_dir.glob(f"{prefix}.part-*.spdx.json"):
+    stale.unlink()
+monolithic = output_dir / f"{prefix}.spdx.json"
+if monolithic.exists():
+    monolithic.unlink()
+
+total_parts = len(chunks)
+shard_paths: list[Path] = []
+for part_idx, chunk in enumerate(chunks, start=1):
+    spdx_packages = [root_package, *chunk]
+    assert len(spdx_packages) <= MAX_SPDX_PACKAGES
+    spdx_relationships = [
         {
-            "spdxElementId": "SPDXRef-Package-arkhe-chain-root",
-            "relationshipType": "DEPENDS_ON",
-            "relatedSpdxElement": spdx_id,
+            "spdxElementId": "SPDXRef-DOCUMENT",
+            "relationshipType": "DESCRIBES",
+            "relatedSpdxElement": "SPDXRef-Package-arkhe-chain-root",
         }
-    )
-
-spdx_doc = {
-    "spdxVersion": "SPDX-2.3",
-    "dataLicense": "CC0-1.0",
-    "SPDXID": "SPDXRef-DOCUMENT",
-    "name": f"arkhe-chain-{artifact_path.name}",
-    "documentNamespace": f"https://arkhe.os/spdx/arkhe-chain-{artifact_sha256[:16]}",
-    "creationInfo": {
-        "creators": ["Tool: arkhe-sbom-generator-2.0"],
-        "created": created_utc,
-    },
-    "documentDescribes": ["SPDXRef-Package-arkhe-chain-root"],
-    "packages": spdx_packages,
-    "relationships": spdx_relationships,
-}
-
-spdx_file.write_text(json.dumps(spdx_doc, indent=2) + "\n", encoding="utf-8")
+    ]
+    for entry in chunk:
+        spdx_relationships.append(
+            {
+                "spdxElementId": "SPDXRef-Package-arkhe-chain-root",
+                "relationshipType": "DEPENDS_ON",
+                "relatedSpdxElement": entry["SPDXID"],
+            }
+        )
+    spdx_doc = {
+        "spdxVersion": "SPDX-2.3",
+        "dataLicense": "CC0-1.0",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": f"arkhe-chain-{artifact_path.name}-part-{part_idx:03d}-of-{total_parts:03d}",
+        "documentNamespace": (
+            f"https://arkhe.os/spdx/arkhe-chain-{artifact_sha256[:16]}-part-{part_idx:03d}"
+        ),
+        "creationInfo": {
+            "creators": ["Tool: arkhe-sbom-generator-2.0"],
+            "created": created_utc,
+        },
+        "documentDescribes": ["SPDXRef-Package-arkhe-chain-root"],
+        "packages": spdx_packages,
+        "relationships": spdx_relationships,
+    }
+    shard_file = output_dir / f"{prefix}.part-{part_idx:03d}.spdx.json"
+    shard_file.write_text(json.dumps(spdx_doc, indent=2) + "\n", encoding="utf-8")
+    shard_paths.append(shard_file)
 
 # 4. Build full CycloneDX 1.5 SBOM with every resolved package and real hashes.
 all_packages = sorted(meta["packages"], key=lambda p: (p["name"], p["version"], p["id"]))
@@ -214,7 +236,7 @@ for pkg in all_packages:
     if bom_ref in bom_ref_by_id.values():
         bom_ref = f"{bom_ref}#{hashlib.sha256(pkg['id'].encode()).hexdigest()[:8]}"
     bom_ref_by_id[pkg["id"]] = bom_ref
-    lic = normalize_spdx_license(pkg.get("license"))
+    lic = normalize_spdx_license(pkg.get("license"), pkg["name"], pkg["version"])
     comp: dict = {
         "type": "library",
         "bom-ref": bom_ref,
@@ -270,8 +292,8 @@ cdx_doc = {
 cdx_file.write_text(json.dumps(cdx_doc, indent=2) + "\n", encoding="utf-8")
 
 print(
-    f"Generated SPDX-2.3 ({len(spdx_packages)} packages) and CycloneDX 1.5 "
-    f"({len(cdx_components)} components) for {artifact_path.name} "
-    f"(sha256={artifact_sha256}) at {spdx_file.parent}"
+    f"Generated {len(shard_paths)} SPDX-2.3 shard(s) covering {len(dep_entries)} crates "
+    f"and CycloneDX 1.5 ({len(cdx_components)} components) for {artifact_path.name} "
+    f"(sha256={artifact_sha256}) at {output_dir}"
 )
 PY

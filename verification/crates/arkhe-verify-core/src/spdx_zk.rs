@@ -304,6 +304,8 @@ mod tests {
                 gov_key.verifying_key().to_bytes(),
                 registry.digest(),
             )),
+            require_tee: false,
+            tee_config: None,
             trusted_sbom_issuers: BTreeMap::new(),
             sbom_issuer_threshold: 1,
         };

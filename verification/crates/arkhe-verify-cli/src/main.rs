@@ -67,19 +67,19 @@ enum Command {
     },
     /// Verify an SPDX-2.3 SBOM and artifact against a governance-signed SignedPolicyBundle.
     VerifySpdx {
-        /// Path to the SPDX-2.3 JSON SBOM file.
+        /// Path to the SPDX-2.3 JSON SBOM file (required unless `--verify-bundle-only` is set).
         #[arg(long)]
-        spdx: String,
-        /// Path to the artifact whose SHA-256 must match the SPDX root package.
+        spdx: Option<String>,
+        /// Path to the artifact whose SHA-256 must match the SPDX root package (required unless `--verify-bundle-only` is set).
         #[arg(long)]
-        artifact: String,
+        artifact: Option<String>,
         /// Path to the governance-signed SignedPolicyBundle JSON file.
         #[arg(long)]
         policy_bundle: String,
         /// Path to the deployment TrustStore JSON file (`{ "key_id": "<hex_ed25519_pubkey>" }`).
         #[arg(long)]
         trust: String,
-        /// Path to a JSON array of `SbomIssuerSignature` entries (required unless `--allow-unsigned-sbom` is set).
+        /// Path to a JSON array of `SbomIssuerSignature` entries (required unless `--allow-unsigned-sbom` or `--verify-bundle-only` is set).
         #[arg(long)]
         signature: Option<String>,
         /// Verification timestamp in Unix seconds (defaults to current UTC time).
@@ -92,6 +92,30 @@ enum Command {
         /// governance SignedPolicyBundle signature is still strictly verified).
         #[arg(long, default_value_t = false)]
         allow_unsigned_sbom: bool,
+        /// Verify only the governance-signed policy bundle against the trust store and exit.
+        #[arg(long, default_value_t = false)]
+        verify_bundle_only: bool,
+    },
+    /// Sign an SPDX-2.3 SBOM and bound artifact using an Ed25519 SBOM issuer key.
+    SignSbom {
+        /// Path to the SPDX-2.3 JSON SBOM file.
+        #[arg(long)]
+        spdx: String,
+        /// Path to the artifact bound by the SPDX root package.
+        #[arg(long)]
+        artifact: String,
+        /// SBOM issuer key identifier registered in the governance policy bundle.
+        #[arg(long)]
+        key_id: String,
+        /// Environment variable containing the 64-hex-char Ed25519 signing seed.
+        #[arg(long)]
+        signing_key_env: Option<String>,
+        /// File path containing the 64-hex-char Ed25519 signing seed.
+        #[arg(long)]
+        signing_key_file: Option<String>,
+        /// Output path for the JSON array of SbomIssuerSignature entries (stdout if omitted).
+        #[arg(long)]
+        out: Option<String>,
     },
     /// Manage the offline entitlement for paid kits.
     License {
@@ -266,74 +290,37 @@ fn main() -> anyhow::Result<()> {
             now,
             current_version,
             allow_unsigned_sbom,
+            verify_bundle_only,
         } => {
-            use arkhe_core::formal_proof::{LicenseInput, SbomIssuerSignature};
-            use arkhe_governance::{
-                license_policy::{load_trust_store_from_json, load_verified_license_policy},
-                policy_bundle::SignedPolicyBundle,
-            };
-            use arkhe_verify_core::license::{
-                evaluate, evaluate_spdx_document, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES,
-            };
-
-            let spdx_bytes = bounded_release_read(&spdx, MAX_SBOM_BYTES)?;
-            let spdx_json =
-                String::from_utf8(spdx_bytes).context("SPDX SBOM file is not valid UTF-8")?;
-            let artifact_bytes = bounded_release_read(&artifact, MAX_ARTIFACT_BYTES)?;
-            let bundle_bytes = bounded_release_read(&policy_bundle, 256 * 1024)?;
-            let bundle: SignedPolicyBundle = serde_json::from_slice(&bundle_bytes)
-                .context("parse SignedPolicyBundle JSON")?;
-            let trust_bytes = bounded_release_read(&trust, 64 * 1024)?;
-            let trust_json =
-                std::str::from_utf8(&trust_bytes).context("trust store is not valid UTF-8")?;
-            let trust_store =
-                load_trust_store_from_json(trust_json).map_err(anyhow::Error::new)?;
-
-            let effective_now = match now {
-                Some(ts) => ts,
-                None => i64::try_from(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_secs(),
-                )?,
-            };
-
-            let (binding, policy) =
-                load_verified_license_policy(&bundle, &trust_store, current_version, effective_now)
-                    .map_err(anyhow::Error::new)?;
-
-            let sbom_signatures: Vec<SbomIssuerSignature> = match signature {
-                Some(sig_path) => {
-                    let sig_bytes = bounded_release_read(&sig_path, 64 * 1024)?;
-                    serde_json::from_slice(&sig_bytes)
-                        .context("parse SBOM issuer signatures JSON")?
-                }
-                None => Vec::new(),
-            };
-
-            let input = LicenseInput {
-                spdx_json,
-                artifact: artifact_bytes,
-                sbom_signatures,
-            };
-
-            let output = if allow_unsigned_sbom && input.sbom_signatures.is_empty() {
-                evaluate_spdx_document(&input, &policy.obligations, &policy.permitted_obligations)
-                    .map_err(anyhow::Error::msg)?
-            } else {
-                evaluate(&input, &policy).map_err(anyhow::Error::msg)?
-            };
-
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "policy_id": binding.policy_id,
-                    "policy_version": binding.version,
-                    "compatible": output.compatible,
-                    "sbom_digest": output.sbom_digest,
-                    "artifact_digest": output.artifact_digest,
-                }))?
-            );
+            let verdict = run_verify_spdx(
+                &policy_bundle,
+                &trust,
+                spdx.as_deref(),
+                artifact.as_deref(),
+                signature.as_deref(),
+                current_version,
+                now,
+                verify_bundle_only,
+                allow_unsigned_sbom,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&verdict)?);
+        }
+        Command::SignSbom {
+            spdx,
+            artifact,
+            key_id,
+            signing_key_env,
+            signing_key_file,
+            out,
+        } => {
+            run_sign_sbom(
+                &spdx,
+                &artifact,
+                &key_id,
+                signing_key_env.as_deref(),
+                signing_key_file.as_deref(),
+                out.as_deref(),
+            )?;
         }
         Command::License { command } => license(command)?,
     }
@@ -462,44 +449,6 @@ fn bounded_release_read(path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrustStoreFile {
-    version: u16,
-    anchors: Vec<TrustStoreAnchorEntry>,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrustStoreAnchorEntry {
-    key_id: String,
-    public_key_hex: String,
-}
-
-fn load_trust_store_file(
-    path: &str,
-) -> anyhow::Result<arkhe_governance::policy_bundle::TrustStore> {
-    let raw = bounded_release_read(path, 65_536)?;
-    let parsed: TrustStoreFile =
-        serde_json::from_slice(&raw).with_context(|| format!("parse trust store {path}"))?;
-    anyhow::ensure!(
-        parsed.version == 1,
-        "unsupported trust store version: {}",
-        parsed.version
-    );
-    let mut store = arkhe_governance::policy_bundle::TrustStore::new();
-    for entry in parsed.anchors {
-        let key_bytes: [u8; 32] = hex::decode(entry.public_key_hex.trim())
-            .with_context(|| format!("decode public_key_hex for {}", entry.key_id))?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("public key for {} must be 32 bytes", entry.key_id))?;
-        store
-            .insert(entry.key_id.clone(), key_bytes)
-            .map_err(|err| anyhow::anyhow!("invalid trust anchor {}: {err:?}", entry.key_id))?;
-    }
-    Ok(store)
-}
-
 fn load_signing_key(
     signing_key_env: Option<&str>,
     signing_key_file: Option<&str>,
@@ -532,16 +481,20 @@ fn run_verify_spdx(
     trust_store_path: &str,
     spdx_path: Option<&str>,
     artifact_path: Option<&str>,
-    signatures_path: Option<&str>,
+    signature_path: Option<&str>,
     min_version: u64,
     now: Option<i64>,
     verify_bundle_only: bool,
+    allow_unsigned_sbom: bool,
 ) -> anyhow::Result<serde_json::Value> {
     use arkhe_core::formal_proof::{LicenseInput, SbomIssuerSignature};
     use arkhe_governance::{
-        license_policy::load_verified_license_policy, policy_bundle::SignedPolicyBundle,
+        license_policy::{load_trust_store_from_json, load_verified_license_policy},
+        policy_bundle::SignedPolicyBundle,
     };
-    use arkhe_verify_core::license::{evaluate, CHECKER, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
+    use arkhe_verify_core::license::{
+        evaluate, evaluate_spdx_document, CHECKER, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES,
+    };
 
     let now_ts = match now {
         Some(ts) => ts,
@@ -555,7 +508,10 @@ fn run_verify_spdx(
     let bundle_bytes = bounded_release_read(policy_bundle_path, 512 * 1024)?;
     let bundle: SignedPolicyBundle = serde_json::from_slice(&bundle_bytes)
         .with_context(|| format!("parse policy bundle {policy_bundle_path}"))?;
-    let trust_store = load_trust_store_file(trust_store_path)?;
+    let trust_bytes = bounded_release_read(trust_store_path, 65_536)?;
+    let trust_json =
+        std::str::from_utf8(&trust_bytes).context("trust store file is not valid UTF-8")?;
+    let trust_store = load_trust_store_from_json(trust_json).map_err(anyhow::Error::new)?;
     let (binding, policy) =
         load_verified_license_policy(&bundle, &trust_store, min_version, now_ts)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
@@ -568,6 +524,7 @@ fn run_verify_spdx(
             "policy_version": binding.version,
             "policy_digest": hex::encode(binding.policy_digest.0),
             "require_zk": policy.require_zk,
+            "require_tee": policy.require_tee,
             "trusted_sbom_issuer_count": policy.trusted_sbom_issuers.len(),
             "sbom_issuer_threshold": policy.sbom_issuer_threshold,
         }));
@@ -576,22 +533,35 @@ fn run_verify_spdx(
     let spdx_path = spdx_path.context("--spdx is required unless --verify-bundle-only is set")?;
     let artifact_path =
         artifact_path.context("--artifact is required unless --verify-bundle-only is set")?;
-    let signatures_path =
-        signatures_path.context("--signatures is required unless --verify-bundle-only is set")?;
 
     let spdx_bytes = bounded_release_read(spdx_path, MAX_SBOM_BYTES)?;
     let spdx_json = String::from_utf8(spdx_bytes).context("SPDX SBOM is not valid UTF-8")?;
     let artifact = bounded_release_read(artifact_path, MAX_ARTIFACT_BYTES)?;
-    let sig_bytes = bounded_release_read(signatures_path, 65_536)?;
-    let sbom_signatures: Vec<SbomIssuerSignature> = serde_json::from_slice(&sig_bytes)
-        .with_context(|| format!("parse SBOM signatures {signatures_path}"))?;
+    let sbom_signatures: Vec<SbomIssuerSignature> = match signature_path {
+        Some(sig_path) => {
+            let sig_bytes = bounded_release_read(sig_path, 65_536)?;
+            serde_json::from_slice(&sig_bytes)
+                .with_context(|| format!("parse SBOM signatures {sig_path}"))?
+        }
+        None if allow_unsigned_sbom => Vec::new(),
+        None => {
+            anyhow::bail!(
+                "--signature is required unless --allow-unsigned-sbom or --verify-bundle-only is set"
+            )
+        }
+    };
 
     let input = LicenseInput {
         spdx_json,
         artifact,
         sbom_signatures,
     };
-    let output = evaluate(&input, &policy).map_err(anyhow::Error::msg)?;
+    let output = if allow_unsigned_sbom && input.sbom_signatures.is_empty() {
+        evaluate_spdx_document(&input, &policy.obligations, &policy.permitted_obligations)
+            .map_err(anyhow::Error::msg)?
+    } else {
+        evaluate(&input, &policy).map_err(anyhow::Error::msg)?
+    };
     Ok(serde_json::json!({
         "status": "verified",
         "checker": CHECKER,
@@ -640,6 +610,7 @@ fn run_sign_sbom(
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_sign_license_policy(
     key_id: &str,
@@ -671,6 +642,8 @@ fn run_sign_license_policy(
         permitted_obligations,
         require_zk: false,
         zk_config: None,
+        require_tee: false,
+        tee_config: None,
         trusted_sbom_issuers: BTreeMap::from([(sbom_issuer_key_id.to_string(), sbom_pubkey)]),
         sbom_issuer_threshold: 1,
     };
@@ -697,13 +670,9 @@ fn run_sign_license_policy(
     .with_context(|| format!("write {out_bundle}"))?;
 
     if let Some(ts_path) = out_trust_store {
-        let ts = TrustStoreFile {
-            version: 1,
-            anchors: vec![TrustStoreAnchorEntry {
-                key_id: key_id.to_string(),
-                public_key_hex: hex::encode(gov_key.verifying_key().to_bytes()),
-            }],
-        };
+        let ts = serde_json::json!({
+            key_id: hex::encode(gov_key.verifying_key().to_bytes()),
+        });
         if let Some(parent) = std::path::Path::new(ts_path).parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -745,6 +714,31 @@ mod tests {
             "--trust",
             "config/license-policy-trust.json",
             "--allow-unsigned-sbom"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "arkhe-verify",
+            "verify-spdx",
+            "--policy-bundle",
+            "config/license-policy.signed.json",
+            "--trust",
+            "config/license-policy-trust.json",
+            "--verify-bundle-only"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "arkhe-verify",
+            "sign-sbom",
+            "--spdx",
+            "sbom.part-001.spdx.json",
+            "--artifact",
+            "arkhe-verify-gate0.zip",
+            "--key-id",
+            "arkhe-release-sbom-issuer-v1",
+            "--signing-key-env",
+            "ARKHE_SBOM_ISSUER_KEY_HEX",
+            "--out",
+            "sbom.part-001.spdx.json.sig.json"
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["arkhe-verify", "nonexistent"]).is_err());
@@ -859,6 +853,22 @@ mod tests {
         )
         .unwrap();
 
+        // Bundle-only verification passes without --spdx/--artifact.
+        let bundle_only = run_verify_spdx(
+            bundle_path.to_str().unwrap(),
+            trust_path.to_str().unwrap(),
+            None,
+            None,
+            None,
+            1,
+            Some(1_500),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(bundle_only["status"], serde_json::json!("bundle_verified"));
+        assert_eq!(bundle_only["policy_version"], serde_json::json!(2));
+
         // Valid signed SBOM passes.
         let verdict = run_verify_spdx(
             bundle_path.to_str().unwrap(),
@@ -868,6 +878,7 @@ mod tests {
             Some(sig_path.to_str().unwrap()),
             1,
             Some(1_500),
+            false,
             false,
         )
         .unwrap();
@@ -884,6 +895,7 @@ mod tests {
             1,
             Some(2_000),
             false,
+            false,
         )
         .unwrap_err();
         assert!(expired_err.to_string().contains("Expired"));
@@ -899,6 +911,7 @@ mod tests {
             Some(sig_path.to_str().unwrap()),
             1,
             Some(1_500),
+            false,
             false,
         )
         .is_err());
@@ -924,6 +937,7 @@ mod tests {
             Some(gpl_sig.to_str().unwrap()),
             1,
             Some(1_500),
+            false,
             false,
         )
         .is_err());
