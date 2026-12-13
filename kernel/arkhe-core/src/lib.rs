@@ -15,6 +15,12 @@ pub mod work;
 pub mod worker;
 
 pub use digest::Digest32;
+pub use error::CoreCompatError;
+
+#[cfg(feature = "compat-l4")]
+pub mod compat_l4;
+#[cfg(feature = "compat-l4")]
+pub use compat_l4::{from_canonical_cbor, hash_blake3, hash_domain, to_canonical_cbor};
 
 pub mod canonical;
 pub use canonical::CanonicalEncode;
