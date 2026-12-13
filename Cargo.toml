@@ -127,12 +127,13 @@ members = [
   "verification/c2pa-sidecar",
 ]
 
-# Bindings FFI nativos Android JNI e o guest SP1 (riscv32im-succinct-zkvm-elf) permanecem isolados do workspace raiz.
+# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf) e o verificador Stylus Ed25519 permanecem isolados do workspace raiz.
 exclude = [
   "p2p/mobile/native",
   "p2p/crates/common/arkhe-zkvm-guest",
   "verification/spdx-zk-guest",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
+  "contracts/agievm/stylus-ed25519",
 ]
 
 [workspace.package]
