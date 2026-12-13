@@ -56,15 +56,6 @@ pub struct SigstoreOidcPolicy {
     pub trusted_root_sha256: String,
 }
 
-/// Pinned RISC Zero zkVM guest ELF image ID for `arkhe/spdx23-obligations/v2-zk`.
-///
-/// Updated deterministically by `scripts/build-spdx-zk-guest.sh` and verified in CI
-/// against `risc0_binfmt::compute_image_id(SPDX_ZK_GUEST_ELF)`.
-pub const PINNED_SPDX_ZK_IMAGE_ID: [u8; 32] = [
-    0x2e, 0x9a, 0xf1, 0x02, 0xed, 0xb7, 0x7a, 0x1f, 0x66, 0xf3, 0xdc, 0xfe, 0x2b, 0xa1, 0x4d, 0xa0,
-    0xeb, 0xbd, 0x65, 0x7f, 0xbd, 0xc9, 0x00, 0x03, 0x2b, 0xc7, 0x34, 0x36, 0x56, 0xf9, 0x2b, 0x45,
-];
-
 /// Collateral freshness posture for TEE-attested SPDX verification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

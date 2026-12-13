@@ -60,7 +60,9 @@ def sha256_file(path: Path) -> str:
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
     payload = {k: v for k, v in bundle.items() if k != "signature"}
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -110,7 +112,9 @@ def _run_command_capture_json(cmd: list[str], output_file: Path) -> tuple[dict[s
     output_file.write_text(proc.stdout or proc.stderr, encoding="utf-8")
     digest = sha256_file(output_file)
     if proc.returncode != 0:
-        raise RuntimeError(f"Command failed (exit={proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}")
+        raise RuntimeError(
+            f"Command failed (exit={proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}"
+        )
     parsed = json.loads(proc.stdout)
     if not isinstance(parsed, dict):
         raise ValueError(f"Command did not emit a JSON object: {' '.join(cmd)}")
@@ -151,7 +155,9 @@ def build_onprem_rehearsals_bundle(
         "passed": True,
         "zero_skips": True,
         "executed_at_utc": _normalize_timestamp(ci_pg.get("executed_at_utc")),
-        "operator": _reject_forbidden("ci_postgres_tests.operator", str(ci_pg.get("operator") or clean_default_op)),
+        "operator": _reject_forbidden(
+            "ci_postgres_tests.operator", str(ci_pg.get("operator") or clean_default_op)
+        ),
         "evidence_sha256": ci_pg_sha,
     }
     ci_run_id = ci_pg.get("ci_run_id")
@@ -168,8 +174,12 @@ def build_onprem_rehearsals_bundle(
         or kms.get("receipt_overall") != "PASS"
         or kms.get("zero_private_seeds") is not True
     ):
-        raise ValueError("kms_custody_external_signer requires passed=true, receipt_overall='PASS', zero_private_seeds=true")
-    purpose = _reject_forbidden("kms_custody_external_signer.trust_root_purpose", str(kms.get("trust_root_purpose") or ""))
+        raise ValueError(
+            "kms_custody_external_signer requires passed=true, receipt_overall='PASS', zero_private_seeds=true"
+        )
+    purpose = _reject_forbidden(
+        "kms_custody_external_signer.trust_root_purpose", str(kms.get("trust_root_purpose") or "")
+    )
     if len(purpose) < 3:
         raise ValueError("kms_custody_external_signer.trust_root_purpose must be >= 3 chars")
     kms_entry: dict[str, Any] = {
@@ -178,7 +188,9 @@ def build_onprem_rehearsals_bundle(
         "zero_private_seeds": True,
         "trust_root_purpose": purpose,
         "executed_at_utc": _normalize_timestamp(kms.get("executed_at_utc")),
-        "operator": _reject_forbidden("kms_custody_external_signer.operator", str(kms.get("operator") or clean_default_op)),
+        "operator": _reject_forbidden(
+            "kms_custody_external_signer.operator", str(kms.get("operator") or clean_default_op)
+        ),
         "evidence_sha256": kms_sha,
     }
 
@@ -193,7 +205,9 @@ def build_onprem_rehearsals_bundle(
         "caller_token_rotated": True,
         "health_verified": True,
         "executed_at_utc": _normalize_timestamp(rot.get("executed_at_utc")),
-        "operator": _reject_forbidden("secret_rotation_dry_run.operator", str(rot.get("operator") or clean_default_op)),
+        "operator": _reject_forbidden(
+            "secret_rotation_dry_run.operator", str(rot.get("operator") or clean_default_op)
+        ),
         "evidence_sha256": rot_sha,
     }
 
@@ -207,7 +221,9 @@ def build_onprem_rehearsals_bundle(
         "rules_loaded": True,
         "test_alert_fired": True,
         "executed_at_utc": _normalize_timestamp(prom.get("executed_at_utc")),
-        "operator": _reject_forbidden("prometheus_alert_firing.operator", str(prom.get("operator") or clean_default_op)),
+        "operator": _reject_forbidden(
+            "prometheus_alert_firing.operator", str(prom.get("operator") or clean_default_op)
+        ),
         "evidence_sha256": prom_sha,
     }
 
@@ -228,7 +244,9 @@ def build_onprem_rehearsals_bundle(
     if pg_res.get("ok") is not True:
         raise ValueError("postgres_restore_rehearsal requires ok=true")
     if not isinstance(dur, int) or isinstance(dur, bool) or dur < 0 or dur > 900:
-        raise ValueError(f"postgres_restore_rehearsal duration_seconds must be 0..900 (<= 15m RTO), got {dur!r}")
+        raise ValueError(
+            f"postgres_restore_rehearsal duration_seconds must be 0..900 (<= 15m RTO), got {dur!r}"
+        )
     if (
         not isinstance(src_rows, int)
         or isinstance(src_rows, bool)
@@ -237,7 +255,9 @@ def build_onprem_rehearsals_bundle(
         or src_rows < 0
         or src_rows != dst_rows
     ):
-        raise ValueError(f"postgres_restore_rehearsal row mismatch: source={src_rows!r}, restored={dst_rows!r}")
+        raise ValueError(
+            f"postgres_restore_rehearsal row mismatch: source={src_rows!r}, restored={dst_rows!r}"
+        )
     pg_entry: dict[str, Any] = {
         "passed": True,
         "ok": True,
@@ -245,7 +265,9 @@ def build_onprem_rehearsals_bundle(
         "source_rows": src_rows,
         "restored_rows": dst_rows,
         "executed_at_utc": _normalize_timestamp(pg_res.get("executed_at_utc")),
-        "operator": _reject_forbidden("postgres_restore_rehearsal.operator", str(pg_res.get("operator") or clean_default_op)),
+        "operator": _reject_forbidden(
+            "postgres_restore_rehearsal.operator", str(pg_res.get("operator") or clean_default_op)
+        ),
         "evidence_sha256": pg_sha,
     }
 
@@ -254,18 +276,24 @@ def build_onprem_rehearsals_bundle(
         rec, rec_sha = _load_json_evidence(reconcile_path)
         rec_exit = rec.get("exit_code", 0 if rec.get("ok") is True else 1)
     elif reconcile_cmd:
-        rec, rec_sha, rec_exit = _run_command_capture_json(reconcile_cmd, tmp_dir / "meter-db-reconcile.json")
+        rec, rec_sha, rec_exit = _run_command_capture_json(
+            reconcile_cmd, tmp_dir / "meter-db-reconcile.json"
+        )
     else:
         raise ValueError("Provide either --reconcile-json or --run-reconcile-cmd")
 
     if rec_exit != 0 or rec.get("ok") is not True:
-        raise ValueError(f"meter_db_reconciliation requires exit_code=0 and ok=true (got exit_code={rec_exit!r}, ok={rec.get('ok')!r})")
+        raise ValueError(
+            f"meter_db_reconciliation requires exit_code=0 and ok=true (got exit_code={rec_exit!r}, ok={rec.get('ok')!r})"
+        )
     rec_entry: dict[str, Any] = {
         "passed": True,
         "exit_code": 0,
         "ok": True,
         "executed_at_utc": _normalize_timestamp(rec.get("executed_at_utc")),
-        "operator": _reject_forbidden("meter_db_reconciliation.operator", str(rec.get("operator") or clean_default_op)),
+        "operator": _reject_forbidden(
+            "meter_db_reconciliation.operator", str(rec.get("operator") or clean_default_op)
+        ),
         "evidence_sha256": rec_sha,
     }
 
@@ -298,19 +326,67 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Execute or ingest all 6 on-prem operational rehearsals and emit an arkhe-evidence-onprem-rehearsals/v1 bundle."
     )
-    parser.add_argument("--commit-sha", required=True, help="Target 40-char lowercase hex commit SHA.")
-    parser.add_argument("--host-id", required=True, help="Target customer host identifier (no forbidden tokens).")
-    parser.add_argument("--operator", required=True, help="Default operator identity for rehearsals.")
-    parser.add_argument("--ci-postgres-json", type=Path, required=True, help="JSON output for CI PostgreSQL tests (0 skips).")
-    parser.add_argument("--kms-custody-json", type=Path, required=True, help="JSON output for KMS external-signer custody check.")
-    parser.add_argument("--secret-rotation-json", type=Path, required=True, help="JSON output for secret rotation dry-run.")
-    parser.add_argument("--prometheus-alert-json", type=Path, required=True, help="JSON output for Prometheus alert firing check.")
-    parser.add_argument("--pg-restore-json", type=Path, help="Existing JSON output from pg-backup-restore-rehearsal.sh.")
-    parser.add_argument("--run-pg-restore-project", help="Execute pg-backup-restore-rehearsal.sh live against this compose project.")
-    parser.add_argument("--reconcile-json", type=Path, help="Existing JSON output from arkhe-platform reconcile.")
-    parser.add_argument("--run-reconcile-cmd", nargs="+", help="Execute arkhe-platform reconcile live with these command tokens.")
-    parser.add_argument("--signature-json", type=Path, help="Optional signature envelope JSON to attach (payload_sha256 filled automatically).")
-    parser.add_argument("--out", type=Path, required=True, help="Output path for the arkhe-evidence-onprem-rehearsals/v1 JSON bundle.")
+    parser.add_argument(
+        "--commit-sha", required=True, help="Target 40-char lowercase hex commit SHA."
+    )
+    parser.add_argument(
+        "--host-id", required=True, help="Target customer host identifier (no forbidden tokens)."
+    )
+    parser.add_argument(
+        "--operator", required=True, help="Default operator identity for rehearsals."
+    )
+    parser.add_argument(
+        "--ci-postgres-json",
+        type=Path,
+        required=True,
+        help="JSON output for CI PostgreSQL tests (0 skips).",
+    )
+    parser.add_argument(
+        "--kms-custody-json",
+        type=Path,
+        required=True,
+        help="JSON output for KMS external-signer custody check.",
+    )
+    parser.add_argument(
+        "--secret-rotation-json",
+        type=Path,
+        required=True,
+        help="JSON output for secret rotation dry-run.",
+    )
+    parser.add_argument(
+        "--prometheus-alert-json",
+        type=Path,
+        required=True,
+        help="JSON output for Prometheus alert firing check.",
+    )
+    parser.add_argument(
+        "--pg-restore-json",
+        type=Path,
+        help="Existing JSON output from pg-backup-restore-rehearsal.sh.",
+    )
+    parser.add_argument(
+        "--run-pg-restore-project",
+        help="Execute pg-backup-restore-rehearsal.sh live against this compose project.",
+    )
+    parser.add_argument(
+        "--reconcile-json", type=Path, help="Existing JSON output from arkhe-platform reconcile."
+    )
+    parser.add_argument(
+        "--run-reconcile-cmd",
+        nargs="+",
+        help="Execute arkhe-platform reconcile live with these command tokens.",
+    )
+    parser.add_argument(
+        "--signature-json",
+        type=Path,
+        help="Optional signature envelope JSON to attach (payload_sha256 filled automatically).",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="Output path for the arkhe-evidence-onprem-rehearsals/v1 JSON bundle.",
+    )
     args = parser.parse_args(argv)
 
     sig_env: dict[str, Any] | None = None
@@ -336,7 +412,9 @@ def main(argv: list[str] | None = None) -> int:
     payload_sha = compute_canonical_payload_sha256(bundle)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"PASS: wrote {args.out} (schema={SCHEMA_ONPREM}, payload_sha256={payload_sha}, signed={'signature' in bundle})")
+    print(
+        f"PASS: wrote {args.out} (schema={SCHEMA_ONPREM}, payload_sha256={payload_sha}, signed={'signature' in bundle})"
+    )
     return 0
 
 

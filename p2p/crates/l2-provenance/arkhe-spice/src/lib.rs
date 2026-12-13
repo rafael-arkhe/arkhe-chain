@@ -17,12 +17,6 @@ pub use tee::{
     TeeVerifierBackend, TeeVerifierConfig, VerifiedTeeAttestation,
 };
 pub use zkml::{
-    commit_quantized_input, commit_quantized_model, commit_quantized_output,
-    evaluate_quantized_mlp, Halo2IpaZkmlBackend, Halo2IpaZkmlProver, QuantizedMlpWeights,
-    QuantizedModelArchitecture, VerifiedQuantizedInferenceProof, QUANTIZED_MLP_HIDDEN_DIM,
-    QUANTIZED_MLP_INPUT_DIM, QUANTIZED_MLP_OUTPUT_DIM,
-};
-pub use zkml::{
     FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier, HALO2_IPA_PROOF_SYSTEM,
     LEGACY_HALO2_KZG_PROOF_SYSTEM, RISC0_PROOF_SYSTEM,
 };

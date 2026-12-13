@@ -272,11 +272,15 @@ export function validateCspHeader(
   }
 
   const fontSrc = directives.get("font-src");
-  if (!fontSrc || fontSrc.length !== 1 || fontSrc[0] !== "'self'") {
+  if (
+    !fontSrc ||
+    fontSrc.length !== 1 ||
+    (fontSrc[0] !== "'self'" && fontSrc[0] !== "'none'")
+  ) {
     violations.push({
       rule: "csp-strict-font-src",
       file: sourceLabel,
-      message: `Diretiva font-src deve ser exatamente "'self'" (atual: ${fontSrc?.join(" ") ?? "ausente"}).`,
+      message: `Diretiva font-src deve ser exatamente "'self'" ou "'none'" (atual: ${fontSrc?.join(" ") ?? "ausente"}).`,
       severity: "error",
     });
   }

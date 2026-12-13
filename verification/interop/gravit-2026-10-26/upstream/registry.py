@@ -17,7 +17,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -43,7 +43,7 @@ class RegisteredKey:
     # Optional references to the evidence behind this operator assignment (e.g. the signed
     # independence statement under registry/POLICY.md section 3). Informative only: the kernel's
     # decisions do not depend on it; gravit_verifier.explain reports it.
-    independence_evidence: Tuple[Dict[str, str], ...] = ()
+    independence_evidence: tuple[dict[str, str], ...] = ()
 
 
 def key_id_for(public_key: bytes) -> str:
@@ -51,7 +51,7 @@ def key_id_for(public_key: bytes) -> str:
     return hashlib.sha256(public_key).hexdigest()[:16]
 
 
-def b64decode_strict(s: Any) -> Optional[bytes]:
+def b64decode_strict(s: Any) -> bytes | None:
     """Standard base64 with padding; None unless `s` is its canonical encoding."""
     if not isinstance(s, str):
         return None
@@ -67,12 +67,12 @@ def _is_exact_int(value: Any, expected: int) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value == expected
 
 
-def _public_key_entries(entries: Any, what: str) -> List[Tuple[str, bytes, Dict[str, Any]]]:
+def _public_key_entries(entries: Any, what: str) -> list[tuple[str, bytes, dict[str, Any]]]:
     """Validate a list of {key_id, public_key, ...}: canonical base64 of 32
     bytes, key_id derived from the key, no duplicates."""
     if not isinstance(entries, list):
         raise RegistryError(f"'{what}' must be a list")
-    out: List[Tuple[str, bytes, Dict[str, Any]]] = []
+    out: list[tuple[str, bytes, dict[str, Any]]] = []
     seen_ids: set = set()
     seen_public: set = set()
     for i, v in enumerate(entries):
@@ -92,7 +92,7 @@ def _public_key_entries(entries: Any, what: str) -> List[Tuple[str, bytes, Dict[
     return out
 
 
-def _independence_evidence(value: Any, i: int) -> Tuple[Dict[str, str], ...]:
+def _independence_evidence(value: Any, i: int) -> tuple[dict[str, str], ...]:
     """Optional list of {"type", "sha256", "ref"?} entries; sha256 is the digest of the evidence document."""
     if value is None:
         return ()
@@ -101,10 +101,18 @@ def _independence_evidence(value: Any, i: int) -> Tuple[Dict[str, str], ...]:
     out = []
     for j, e in enumerate(value):
         if not isinstance(e, dict) or not isinstance(e.get("type"), str) or not e["type"]:
-            raise RegistryError(f"verifiers[{i}].independence_evidence[{j}] needs a non-empty 'type'")
+            raise RegistryError(
+                f"verifiers[{i}].independence_evidence[{j}] needs a non-empty 'type'"
+            )
         digest = e.get("sha256")
-        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-            raise RegistryError(f"verifiers[{i}].independence_evidence[{j}].sha256 must be 64 lowercase hex characters")
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+        ):
+            raise RegistryError(
+                f"verifiers[{i}].independence_evidence[{j}].sha256 must be 64 lowercase hex characters"
+            )
         ref = e.get("ref", "")
         if not isinstance(ref, str):
             raise RegistryError(f"verifiers[{i}].independence_evidence[{j}].ref must be a string")
@@ -124,13 +132,13 @@ class TrustRoot:
     """Pinned root public keys and the number of them that must sign a
     registry. Comes from deployment configuration, never from the registry."""
 
-    def __init__(self, keys: Dict[str, bytes], threshold: int, digest: str) -> None:
+    def __init__(self, keys: dict[str, bytes], threshold: int, digest: str) -> None:
         self.keys = keys
         self.threshold = threshold
         self.digest = digest  # SHA-256 hex of the trust root file bytes
 
     @classmethod
-    def from_bytes(cls, data: bytes) -> "TrustRoot":
+    def from_bytes(cls, data: bytes) -> TrustRoot:
         try:
             doc = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -148,7 +156,7 @@ class TrustRoot:
         return cls({kid: pk for kid, pk, _ in entries}, threshold, hashlib.sha256(data).hexdigest())
 
     @classmethod
-    def from_file(cls, path: str | Path) -> "TrustRoot":
+    def from_file(cls, path: str | Path) -> TrustRoot:
         return cls.from_bytes(Path(path).read_bytes())
 
 
@@ -157,7 +165,7 @@ def registry_signing_message(registry_bytes: bytes) -> bytes:
     return REGISTRY_SIGNING_DOMAIN + registry_bytes
 
 
-def verify_registry_signatures(data: bytes, signatures: str, root: TrustRoot) -> List[str]:
+def verify_registry_signatures(data: bytes, signatures: str, root: TrustRoot) -> list[str]:
     """Check the detached signature file (one `<root key_id> <base64 signature>`
     per line; blank lines and lines starting with '#' are ignored). Returns the
     sorted key_ids of distinct root keys with a valid signature; raises
@@ -187,7 +195,11 @@ def verify_registry_signatures(data: bytes, signatures: str, root: TrustRoot) ->
 
 class VerifierRegistry:
     def __init__(
-        self, keys: Dict[str, RegisteredKey], digest: str, trust_root_digest: str, signers: List[str]
+        self,
+        keys: dict[str, RegisteredKey],
+        digest: str,
+        trust_root_digest: str,
+        signers: list[str],
     ) -> None:
         self.keys = keys
         self.digest = digest  # SHA-256 hex of the registry file bytes
@@ -195,7 +207,7 @@ class VerifierRegistry:
         self.signers = signers  # root key_ids whose signatures verified
 
     @classmethod
-    def from_bytes(cls, data: bytes, signatures: str, trust_root: TrustRoot) -> "VerifierRegistry":
+    def from_bytes(cls, data: bytes, signatures: str, trust_root: TrustRoot) -> VerifierRegistry:
         """Accept the registry only if enough root keys signed these exact bytes."""
         signers = verify_registry_signatures(data, signatures, trust_root)
         try:
@@ -205,7 +217,7 @@ class VerifierRegistry:
         if not isinstance(doc, dict) or not _is_exact_int(doc.get("registry_version"), 1):
             raise RegistryError("registry_version must be 1")
 
-        keys: Dict[str, RegisteredKey] = {}
+        keys: dict[str, RegisteredKey] = {}
         for i, (kid, pk, v) in enumerate(_public_key_entries(doc.get("verifiers"), "verifiers")):
             operator = v.get("operator")
             if not isinstance(operator, str) or not operator:
@@ -213,11 +225,17 @@ class VerifierRegistry:
             revoked = v.get("revoked", False)
             if not isinstance(revoked, bool):
                 raise RegistryError(f"verifiers[{i}].revoked must be true or false")
-            keys[kid] = RegisteredKey(kid, pk, operator, revoked, _independence_evidence(v.get("independence_evidence"), i))
+            keys[kid] = RegisteredKey(
+                kid,
+                pk,
+                operator,
+                revoked,
+                _independence_evidence(v.get("independence_evidence"), i),
+            )
         return cls(keys, hashlib.sha256(data).hexdigest(), trust_root.digest, signers)
 
     @classmethod
-    def from_file(cls, path: str | Path, trust_root: TrustRoot) -> "VerifierRegistry":
+    def from_file(cls, path: str | Path, trust_root: TrustRoot) -> VerifierRegistry:
         """Reads `path` and its detached signatures from `path` + '.sig'."""
         path = Path(path)
         sig_path = path.with_name(path.name + ".sig")
@@ -267,12 +285,12 @@ def signing_message(artifact_id: str, record: Any) -> bytes:
 
 
 def screen_evidence(
-    registry: VerifierRegistry, artifact_id: str, evidence: List[Any]
-) -> Tuple[List[Tuple[Any, str]], List[Dict[str, str]]]:
+    registry: VerifierRegistry, artifact_id: str, evidence: list[Any]
+) -> tuple[list[tuple[Any, str]], list[dict[str, str]]]:
     """Split evidence into admissible (record, operator) pairs and excluded
     {record_id, reason} entries. Check order is fixed (see design §5)."""
-    admissible: List[Tuple[Any, str]] = []
-    excluded: List[Dict[str, str]] = []
+    admissible: list[tuple[Any, str]] = []
+    excluded: list[dict[str, str]] = []
     for e in evidence:
         reason = _exclusion_reason(registry, artifact_id, e)
         if reason is None:
@@ -282,7 +300,7 @@ def screen_evidence(
     return admissible, excluded
 
 
-def _exclusion_reason(registry: VerifierRegistry, artifact_id: str, e: Any) -> Optional[str]:
+def _exclusion_reason(registry: VerifierRegistry, artifact_id: str, e: Any) -> str | None:
     if not e.key_id or not e.signature:
         return "unsigned"
     key = registry.keys.get(e.key_id)

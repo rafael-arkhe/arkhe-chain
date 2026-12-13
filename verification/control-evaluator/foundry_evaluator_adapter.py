@@ -73,6 +73,7 @@ Usage:
 Produce forge evidence with:
     forge test --json > out.json
 """
+
 import argparse
 import datetime
 import hashlib
@@ -116,8 +117,7 @@ class Provenance:
 
 
 def git(repo_dir, *args):
-    p = subprocess.run(["git", "-C", repo_dir, *args],
-                       capture_output=True, text=True)
+    p = subprocess.run(["git", "-C", repo_dir, *args], capture_output=True, text=True)
     return p.stdout.strip() if p.returncode == 0 else None
 
 
@@ -127,12 +127,12 @@ def run_forge(repo_dir):
     porcelain = git(repo_dir, "status", "--porcelain")
     dirty = bool(porcelain) if porcelain is not None else None
     try:
-        p = subprocess.run(["forge", "test", "--json"], cwd=repo_dir,
-                           capture_output=True, text=True, timeout=3600)
+        p = subprocess.run(
+            ["forge", "test", "--json"], cwd=repo_dir, capture_output=True, text=True, timeout=3600
+        )
         out = p.stdout.strip()
         if not out:
-            return None, None, (f"forge produced no JSON (exit {p.returncode}): "
-                                f"{p.stderr[:300]}")
+            return None, None, (f"forge produced no JSON (exit {p.returncode}): {p.stderr[:300]}")
         prov = Provenance(now(), head, "git HEAD of --run-forge repo", dirty)
         return out, prov, f"forge exit {p.returncode}"
     except FileNotFoundError:
@@ -176,7 +176,7 @@ def lookup(suites, file_path, fn):
     if suite is None:
         return "missing"
     if fn:
-        statuses = suite.get(fn)          # exact base-name match, no prefixes
+        statuses = suite.get(fn)  # exact base-name match, no prefixes
         if statuses is None:
             return "missing"
         return "pass" if all(s == "Success" for s in statuses) else "fail"
@@ -190,21 +190,33 @@ def lookup(suites, file_path, fn):
 def check_commit_binding(assessment, prov):
     """Returns (ok, reason_or_None, detail)."""
     boundary = assessment.get("boundary", {}) or {}
-    accepted = [c for c in (boundary.get("source_commit"),
-                            boundary.get("snapshot_commit")) if c]
+    accepted = [c for c in (boundary.get("source_commit"), boundary.get("snapshot_commit")) if c]
     if not accepted:
         return False, "commit_unbound", "assessment declares no commit to bind to"
     if prov is None or not prov.commit:
-        return False, "commit_unbound", (
-            "evidence carries no commit; pass --evidence-commit when ingesting "
-            "a forge JSON, or use --run-forge")
+        return (
+            False,
+            "commit_unbound",
+            (
+                "evidence carries no commit; pass --evidence-commit when ingesting "
+                "a forge JSON, or use --run-forge"
+            ),
+        )
     if prov.commit not in accepted:
-        return False, "commit_mismatch", (
-            f"evidence commit {prov.commit} is not {' or '.join(accepted)}")
+        return (
+            False,
+            "commit_mismatch",
+            (f"evidence commit {prov.commit} is not {' or '.join(accepted)}"),
+        )
     if prov.dirty:
-        return False, "worktree_dirty", (
-            "forge ran against a worktree with uncommitted changes, so the "
-            "commit does not describe what was tested")
+        return (
+            False,
+            "worktree_dirty",
+            (
+                "forge ran against a worktree with uncommitted changes, so the "
+                "commit does not describe what was tested"
+            ),
+        )
     return True, None, f"evidence bound to {prov.commit} via {prov.commit_source}"
 
 
@@ -245,21 +257,22 @@ def check_threat_gating(assessment):
         if not [m for m in th.get("mitigated_by", []) or [] if m in inv_ids]:
             accepted = bool(th.get("accepted_residual"))
             eligible = th.get("eligible", None)
-            ungated.append({
-                "threat": th["id"],
-                "mitigated_by": th.get("mitigated_by", []),
-                "accepted_residual": accepted,
-                "eligible": eligible,
-                # marked out of scope for the venue, but nobody has said the
-                # risk itself is accepted
-                "scope_not_acceptance": (eligible is False) and not accepted,
-            })
+            ungated.append(
+                {
+                    "threat": th["id"],
+                    "mitigated_by": th.get("mitigated_by", []),
+                    "accepted_residual": accepted,
+                    "eligible": eligible,
+                    # marked out of scope for the venue, but nobody has said the
+                    # risk itself is accepted
+                    "scope_not_acceptance": (eligible is False) and not accepted,
+                }
+            )
     return ungated
 
 
 # ---------------------------------------------------------------------------
-def evaluate(assessment, suites, evidence_hash, ttl_hours, prov,
-             strict_threats=False):
+def evaluate(assessment, suites, evidence_hash, ttl_hours, prov, strict_threats=False):
     events = []
     evidence = []
     evaluated = now()
@@ -277,18 +290,27 @@ def evaluate(assessment, suites, evidence_hash, ttl_hours, prov,
             if st == "pass" and expired:
                 st = "expired"
         test_status[t["id"]] = st
-        evidence.append({
-            "test_id": t["id"], "file": t["file"], "function": t.get("function"),
-            "result": st, "evidence_sha256": evidence_hash,
-            "evidence_commit": prov.commit if prov else None,
-            "produced_at": iso(produced), "expires_at": iso(expires),
-            "evaluated_at": iso(evaluated),
-        })
+        evidence.append(
+            {
+                "test_id": t["id"],
+                "file": t["file"],
+                "function": t.get("function"),
+                "result": st,
+                "evidence_sha256": evidence_hash,
+                "evidence_commit": prov.commit if prov else None,
+                "produced_at": iso(produced),
+                "expires_at": iso(expires),
+                "evaluated_at": iso(evaluated),
+            }
+        )
     if expired and suites is not None:
-        events.append({"type": "evidence_expired",
-                       "reason": f"evidence produced {iso(produced)} is past "
-                                 f"its {ttl_hours}h TTL",
-                       "ts": iso(evaluated)})
+        events.append(
+            {
+                "type": "evidence_expired",
+                "reason": f"evidence produced {iso(produced)} is past its {ttl_hours}h TTL",
+                "ts": iso(evaluated),
+            }
+        )
 
     # 2. roll up invariants (fail-closed)
     unmet_kinds = ("missing", "undetermined", "expired")
@@ -297,39 +319,55 @@ def evaluate(assessment, suites, evidence_hash, ttl_hours, prov,
         bound = inv.get("bound_tests", []) or []
         if not bound:
             inv_status[inv["id"]] = "untested"
-            events.append({"type": "untested_invariant", "reason": "no bound tests",
-                           "invariant": inv["id"], "ts": iso(evaluated)})
+            events.append(
+                {
+                    "type": "untested_invariant",
+                    "reason": "no bound tests",
+                    "invariant": inv["id"],
+                    "ts": iso(evaluated),
+                }
+            )
         else:
             statuses = [test_status.get(b, "missing") for b in bound]
             if any(s == "fail" for s in statuses):
                 inv_status[inv["id"]] = "violated"
-                events.append({"type": "invariant_violated",
-                               "reason": "a bound test failed",
-                               "invariant": inv["id"],
-                               "failing_tests": [b for b in bound
-                                                 if test_status.get(b) == "fail"],
-                               "ts": iso(evaluated)})
+                events.append(
+                    {
+                        "type": "invariant_violated",
+                        "reason": "a bound test failed",
+                        "invariant": inv["id"],
+                        "failing_tests": [b for b in bound if test_status.get(b) == "fail"],
+                        "ts": iso(evaluated),
+                    }
+                )
             elif any(s in unmet_kinds for s in statuses):
                 inv_status[inv["id"]] = "untested"
-                events.append({"type": "untested_invariant",
-                               "reason": "a bound test has no fresh passing evidence",
-                               "invariant": inv["id"],
-                               "unmet_tests": [b for b in bound
-                                               if test_status.get(b) in unmet_kinds],
-                               "ts": iso(evaluated)})
+                events.append(
+                    {
+                        "type": "untested_invariant",
+                        "reason": "a bound test has no fresh passing evidence",
+                        "invariant": inv["id"],
+                        "unmet_tests": [b for b in bound if test_status.get(b) in unmet_kinds],
+                        "ts": iso(evaluated),
+                    }
+                )
             else:
                 inv_status[inv["id"]] = "verified"
         inv["status"] = inv_status[inv["id"]]
 
     # 3. bypass_confirmed: a violated invariant that mitigates a modeled threat
     for th in assessment.get("threat_model", []):
-        broken = [i for i in th.get("mitigated_by", []) or []
-                  if inv_status.get(i) == "violated"]
+        broken = [i for i in th.get("mitigated_by", []) or [] if inv_status.get(i) == "violated"]
         if broken:
-            events.append({"type": "bypass_confirmed",
-                           "reason": "mitigating invariant violated",
-                           "threat": th["id"], "via_invariants": broken,
-                           "ts": iso(evaluated)})
+            events.append(
+                {
+                    "type": "bypass_confirmed",
+                    "reason": "mitigating invariant violated",
+                    "threat": th["id"],
+                    "via_invariants": broken,
+                    "ts": iso(evaluated),
+                }
+            )
 
     reasons = []
 
@@ -337,41 +375,53 @@ def evaluate(assessment, suites, evidence_hash, ttl_hours, prov,
     commit_ok, commit_reason, commit_detail = check_commit_binding(assessment, prov)
     if not commit_ok and suites is not None:
         reasons.append(commit_reason)
-        events.append({"type": "evidence_unbound", "reason": commit_detail,
-                       "ts": iso(evaluated)})
+        events.append({"type": "evidence_unbound", "reason": commit_detail, "ts": iso(evaluated)})
 
     # 5. binding-direction agreement
     covers_only, bound_only, dangling = check_binding_directions(assessment)
     if covers_only or bound_only or dangling:
         reasons.append("binding_inconsistent")
-        events.append({"type": "binding_inconsistent",
-                       "reason": "tests[].covers and invariants[].bound_tests disagree",
-                       "covers_only": covers_only, "bound_only": bound_only,
-                       "dangling_bound_tests": dangling, "ts": iso(evaluated)})
+        events.append(
+            {
+                "type": "binding_inconsistent",
+                "reason": "tests[].covers and invariants[].bound_tests disagree",
+                "covers_only": covers_only,
+                "bound_only": bound_only,
+                "dangling_bound_tests": dangling,
+                "ts": iso(evaluated),
+            }
+        )
 
     # 6. threat gating (reported always; blocking only under --strict-threats)
     ungated = check_threat_gating(assessment)
     for u in ungated:
-        reason = ("no invariant in mitigated_by, so no test can ever falsify "
-                  "this threat")
+        reason = "no invariant in mitigated_by, so no test can ever falsify this threat"
         if u["scope_not_acceptance"]:
-            reason += ("; eligible:false marks it out of scope for the venue, "
-                       "which is not a claim that the risk is accepted -- set "
-                       "accepted_residual:true for that")
-        events.append({"type": "ungated_threat", "reason": reason,
-                       "threat": u["threat"], "mitigated_by": u["mitigated_by"],
-                       "accepted_residual": u["accepted_residual"],
-                       "eligible": u["eligible"],
-                       "scope_not_acceptance": u["scope_not_acceptance"],
-                       "ts": iso(evaluated)})
+            reason += (
+                "; eligible:false marks it out of scope for the venue, "
+                "which is not a claim that the risk is accepted -- set "
+                "accepted_residual:true for that"
+            )
+        events.append(
+            {
+                "type": "ungated_threat",
+                "reason": reason,
+                "threat": u["threat"],
+                "mitigated_by": u["mitigated_by"],
+                "accepted_residual": u["accepted_residual"],
+                "eligible": u["eligible"],
+                "scope_not_acceptance": u["scope_not_acceptance"],
+                "ts": iso(evaluated),
+            }
+        )
     if strict_threats and any(not u["accepted_residual"] for u in ungated):
         reasons.append("ungated_threat")
 
     # 7. structural gate
     undetermined = assessment.get("coverage", {}).get("undetermined", [])
     structural_checks_passed = (
-        len(undetermined) == 0 and not covers_only and not bound_only
-        and not dangling)
+        len(undetermined) == 0 and not covers_only and not bound_only and not dangling
+    )
 
     # 8. fail-closed verdict
     if any(s == "violated" for s in inv_status.values()):
@@ -391,18 +441,23 @@ def evaluate(assessment, suites, evidence_hash, ttl_hours, prov,
     assessment["evidence"] = evidence
     assessment["events"] = events
     assessment["structural_checks_passed"] = structural_checks_passed
-    assessment["verdict"] = {"status": verdict, "reasons": sorted(set(reasons)),
-                             "evaluated_at": iso(evaluated),
-                             "ttl_hours": ttl_hours,
-                             "invariant_status": inv_status}
+    assessment["verdict"] = {
+        "status": verdict,
+        "reasons": sorted(set(reasons)),
+        "evaluated_at": iso(evaluated),
+        "ttl_hours": ttl_hours,
+        "invariant_status": inv_status,
+    }
 
     # 9. construction_root over the canonical assessment (root field excluded)
     root_input = dict(assessment)
     root_input.pop("construction_root", None)
     canon = json.dumps(root_input, sort_keys=True, separators=(",", ":")).encode()
     assessment["construction_root"] = {
-        "alg": "sha256", "value": sha256_hex(canon),
-        "anchor": "opentimestamps (pending)", "computed_at": iso(evaluated),
+        "alg": "sha256",
+        "value": sha256_hex(canon),
+        "anchor": "opentimestamps (pending)",
+        "computed_at": iso(evaluated),
     }
     return assessment
 
@@ -411,18 +466,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--assessment", required=True)
     ap.add_argument("--forge-json", help="output of `forge test --json`")
-    ap.add_argument("--run-forge", metavar="REPO_DIR",
-                    help="run forge in REPO_DIR instead of ingesting a file")
-    ap.add_argument("--evidence-commit",
-                    help="commit the ingested forge JSON was produced from; "
-                         "required with --forge-json")
-    ap.add_argument("--evidence-produced-at",
-                    help="ISO-8601 time the forge run happened; defaults to the "
-                         "forge file's mtime when ingesting")
+    ap.add_argument(
+        "--run-forge", metavar="REPO_DIR", help="run forge in REPO_DIR instead of ingesting a file"
+    )
+    ap.add_argument(
+        "--evidence-commit",
+        help="commit the ingested forge JSON was produced from; required with --forge-json",
+    )
+    ap.add_argument(
+        "--evidence-produced-at",
+        help="ISO-8601 time the forge run happened; defaults to the "
+        "forge file's mtime when ingesting",
+    )
     ap.add_argument("--ttl-hours", type=int, default=168)
-    ap.add_argument("--strict-threats", action="store_true",
-                    help="block on threats that no invariant can falsify unless "
-                         "they carry accepted_residual: true")
+    ap.add_argument(
+        "--strict-threats",
+        action="store_true",
+        help="block on threats that no invariant can falsify unless "
+        "they carry accepted_residual: true",
+    )
     ap.add_argument("--out")
     args = ap.parse_args()
 
@@ -444,19 +506,21 @@ def main():
             src = "--evidence-produced-at"
         else:
             produced = datetime.datetime.fromtimestamp(
-                os.path.getmtime(args.forge_json), datetime.timezone.utc)
+                os.path.getmtime(args.forge_json), datetime.timezone.utc
+            )
             src = "mtime of the forge JSON"
-        prov = Provenance(produced, args.evidence_commit,
-                          "--evidence-commit" if args.evidence_commit else None)
+        prov = Provenance(
+            produced, args.evidence_commit, "--evidence-commit" if args.evidence_commit else None
+        )
         note = f"ingested {args.forge_json}; production time from {src}"
 
     suites = parse_forge(forge_text) if forge_text else None
     if forge_text and suites is None:
         note += "  [forge output could not be parsed -> treated as no evidence]"
-    evidence_hash = (sha256_hex(forge_text.encode()) if forge_text
-                     else "sha256:undetermined")
-    result = evaluate(assessment, suites, evidence_hash, args.ttl_hours, prov,
-                      strict_threats=args.strict_threats)
+    evidence_hash = sha256_hex(forge_text.encode()) if forge_text else "sha256:undetermined"
+    result = evaluate(
+        assessment, suites, evidence_hash, args.ttl_hours, prov, strict_threats=args.strict_threats
+    )
 
     out = args.out or (args.assessment.replace(".json", "") + ".evaluated.json")
     with open(out, "w", encoding="utf-8") as f:
@@ -469,16 +533,17 @@ def main():
     print(f"structural_checks_passed: {result['structural_checks_passed']}")
     if result["evidence_provenance"]:
         p = result["evidence_provenance"]
-        print(f"evidence: produced {p['produced_at']} commit {p['commit']} "
-              f"({p['commit_source']}) dirty={p['worktree_dirty']}")
+        print(
+            f"evidence: produced {p['produced_at']} commit {p['commit']} "
+            f"({p['commit_source']}) dirty={p['worktree_dirty']}"
+        )
     print("invariants:")
     for iid, st in v["invariant_status"].items():
         print(f"  {iid}: {st}")
     if result["events"]:
         print(f"events: {len(result['events'])}")
         for e in result["events"][:12]:
-            print(f"  - {e['type']}: {e.get('invariant') or e.get('threat') or ''} "
-                  f"({e['reason']})")
+            print(f"  - {e['type']}: {e.get('invariant') or e.get('threat') or ''} ({e['reason']})")
     print(f"construction_root: {result['construction_root']['value']}")
     print(f"wrote {out}")
     sys.exit(0 if v["status"] == "ADMITTED" else 2)

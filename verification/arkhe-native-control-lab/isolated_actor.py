@@ -1,11 +1,11 @@
 """Narrow Linux OS isolation probe. Run only through the namespace launcher on Linux."""
+
 import errno
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
-
+from pathlib import Path
 
 if __name__ == "__main__":
     target = Path(sys.argv[1])
