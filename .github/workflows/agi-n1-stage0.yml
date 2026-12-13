@@ -1,4 +1,4 @@
-name: AGI-N1 Stage 0 Contracts (Foundry)
+name: AGI-N1 Stage 0 Contracts & Copilot (Foundry + Python)
 
 on:
   pull_request:
@@ -9,6 +9,10 @@ on:
       - 'contracts/agievm/src/ECDSAVerifier.sol'
       - 'contracts/agievm/src/ModelRegistry.sol'
       - 'contracts/agievm/src/ReasonCodes.sol'
+      - 'cognition/arkhe-runtime/pyproject.toml'
+      - 'cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py'
+      - 'cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot/**'
+      - 'cognition/arkhe-runtime/tests/test_agi_n1_copilot.py'
       - '.gitmodules'
       - '.github/actions/setup-foundry/**'
       - '.github/workflows/agi-n1-stage0.yml'
@@ -22,6 +26,10 @@ on:
       - 'contracts/agievm/src/ECDSAVerifier.sol'
       - 'contracts/agievm/src/ModelRegistry.sol'
       - 'contracts/agievm/src/ReasonCodes.sol'
+      - 'cognition/arkhe-runtime/pyproject.toml'
+      - 'cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py'
+      - 'cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot/**'
+      - 'cognition/arkhe-runtime/tests/test_agi_n1_copilot.py'
       - '.gitmodules'
       - '.github/actions/setup-foundry/**'
       - '.github/workflows/agi-n1-stage0.yml'
@@ -56,3 +64,35 @@ jobs:
         run: |
           forge build --force
           forge test -vv
+
+      - name: Verify Foundry ABI drift
+        run: python3 contracts/agi-n1/scripts/export_abis.py --check
+
+  agi-n1-copilot-python:
+    name: Python Copilot & Live Anvil (AGI-N1 Stage 0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository with pinned Foundry submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Setup SHA-256 verified Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Install arkhe-runtime with AGI-N1 extras
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest -e "./cognition/arkhe-runtime[agi-n1]"
+
+      - name: Run AGI-N1 copilot unit and live Anvil tests
+        run: python3 -m pytest cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v
