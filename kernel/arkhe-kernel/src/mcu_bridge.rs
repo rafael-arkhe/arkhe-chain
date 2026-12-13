@@ -399,7 +399,29 @@ mod tests {
         }
     }
 
+    struct PassAllConstitutionalVerifier;
+
+    impl arkhe_core::ConstitutionalVerifier for PassAllConstitutionalVerifier {
+        fn name(&self) -> &str {
+            "test-mcu-bridge-pass-all"
+        }
+
+        fn covered_invariants(&self) -> &[arkhe_core::ArkheInvariant] {
+            &arkhe_core::ArkheInvariant::ALL
+        }
+
+        fn verify_invariant(
+            &self,
+            _invariant: arkhe_core::ArkheInvariant,
+            _ctx: &arkhe_core::ConstitutionalContext<'_>,
+        ) -> arkhe_core::VerificationOutcome {
+            arkhe_core::VerificationOutcome::Pass
+        }
+    }
+
     fn test_gate() -> ContainmentGate<AllowAllPolicy> {
+        let mut enforcer = arkhe_core::ConstitutionalEnforcer::new();
+        enforcer.register(std::sync::Arc::new(PassAllConstitutionalVerifier));
         ContainmentGate::with_capability_gate(
             AllowAllPolicy,
             crate::CapabilityGate {
@@ -413,6 +435,7 @@ mod tests {
             crate::kill_switch_model::EStopState::Nominal,
         )
         .with_agi_gate_binding(crate::AgiGateBinding::embedded_wasm())
+        .with_constitutional_enforcer(enforcer)
     }
 
     #[test]

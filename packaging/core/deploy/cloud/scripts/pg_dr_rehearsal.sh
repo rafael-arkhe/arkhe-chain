@@ -13,7 +13,7 @@ if [[ -z "$ADMIN_URL" ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MIGRATION_SQL="${SCRIPT_DIR}/../migrations/001_cloud_billing_rls.sql"
+MIGRATION_SQL="${SCRIPT_DIR}/../migrations/20261201000001_cloud_billing_rls.sql"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../../.." && pwd)"
 
 echo "[1/4] Applying multi-tenant FORCE RLS + append-only cloud billing migration..."

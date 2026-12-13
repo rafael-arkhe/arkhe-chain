@@ -81,7 +81,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
               <p class="text-slate-300 italic text-[11px]">
                 "{{ targetA().hookLyrics || 'Melodia do motivo principal' }}"
               </p>
-              <p class="text-[10px] text-slate-400">
+              <p class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">
                 Tonalidade: {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notas analisadas
               </p>
             </div>
@@ -135,7 +135,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
               <p class="text-slate-300 italic text-[11px]">
                 "{{ targetB().hookLyrics || 'Resposta melódica disputada' }}"
               </p>
-              <p class="text-[10px] text-slate-400">
+              <p class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">
                 Tonalidade: {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notas analisadas
               </p>
             </div>
