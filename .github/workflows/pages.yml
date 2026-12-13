@@ -30,6 +30,7 @@ jobs:
       - name: Install and build
         working-directory: site
         run: |
+          node ../packages/i18n-pt-br/scripts/build.mjs
           npm ci
           npm run build
 

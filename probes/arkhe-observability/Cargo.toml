@@ -1,0 +1,23 @@
+[package]
+name = "arkhe-observability"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared Prometheus metrics exposition, low-cardinality Axum HTTP middleware, and internal metrics listeners for Arkhe runtime services."
+
+[features]
+default = ["axum"]
+axum = ["dep:axum"]
+tokio-server = ["dep:tokio"]
+
+[dependencies]
+axum = { version = "0.8", optional = true }
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+subtle = "2"
+tokio = { version = "1", features = ["io-util", "net", "rt"], optional = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+tower = { version = "0.5", features = ["util"] }

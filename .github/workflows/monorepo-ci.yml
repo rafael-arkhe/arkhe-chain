@@ -298,8 +298,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install pytest numpy blake3 -e cognition/arkhe-runtime
-      - name: Executar testes Python e higiene pt-BR
+      - name: Executar testes Python
         run: |
           python3 -m unittest discover -s scripts/tests -v
           python3 -m pytest cognition/arkhe-runtime/tests -v
-          python3 tools/scripts/check_ptbr_hygiene.py

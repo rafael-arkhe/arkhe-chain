@@ -27,6 +27,7 @@ pub fn prove_license(
         output: propose_output(&input),
         input: Some(input),
         zk_receipt: None,
+        tee_receipt: None,
     }))
 }
 
@@ -53,5 +54,6 @@ pub fn package_license_zk(
         input: None,
         output,
         zk_receipt: Some(receipt),
+        tee_receipt: None,
     }))
 }
