@@ -93,8 +93,8 @@ fn default_stripe_api_base_url() -> String {
 }
 
 fn canonical_http_origin(raw: &str) -> anyhow::Result<String> {
-    let parsed = url::Url::parse(raw.trim())
-        .map_err(|err| anyhow::anyhow!("invalid URL '{raw}': {err}"))?;
+    let parsed =
+        url::Url::parse(raw.trim()).map_err(|err| anyhow::anyhow!("invalid URL '{raw}': {err}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         anyhow::bail!("redirect URL scheme must be http or https");
     }
@@ -302,8 +302,8 @@ impl StripeBillingWebhookEvent {
                     })?;
                 let stripe_subscription_id = json_str(obj, "stripe_subscription_id")
                     .or_else(|| json_str(obj, "subscription"));
-                let plan_tier = json_str(obj, "plan_tier")
-                    .or_else(|| json_metadata_str(obj, "plan_tier"));
+                let plan_tier =
+                    json_str(obj, "plan_tier").or_else(|| json_metadata_str(obj, "plan_tier"));
                 let status = json_str(obj, "subscription_status")
                     .or_else(|| json_str(obj, "status"))
                     .map(|s| match s.as_str() {
@@ -403,9 +403,13 @@ pub const ALLOWED_SUBSCRIPTION_STATUSES: [&str; 8] = [
 /// `https://` and an allowed Stripe hosted domain (`buy.stripe.com` or `billing.stripe.com`).
 pub fn validate_stripe_hosted_url(raw_url: &str) -> anyhow::Result<()> {
     if raw_url.is_empty()
-        || raw_url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || raw_url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
-        anyhow::bail!("stripe hosted url must be non-empty without whitespace or control characters");
+        anyhow::bail!(
+            "stripe hosted url must be non-empty without whitespace or control characters"
+        );
     }
     let Some(without_scheme) = raw_url.strip_prefix("https://") else {
         anyhow::bail!("stripe hosted url must use https://");
@@ -883,9 +887,10 @@ impl BillingLedger {
             anyhow::bail!("invalid subscription status '{}'", account.status);
         }
         let mut guard = self.inner.lock().expect("billing ledger lock");
-        guard
-            .customer_to_tenant
-            .insert(account.stripe_customer_id.clone(), account.tenant_id.clone());
+        guard.customer_to_tenant.insert(
+            account.stripe_customer_id.clone(),
+            account.tenant_id.clone(),
+        );
         guard
             .accounts
             .insert(account.tenant_id.clone(), account.clone());
@@ -1027,6 +1032,44 @@ impl BillingLedger {
             .filter(|e| e.tenant_id == tenant_id)
             .map(|e| e.units)
             .sum()
+    }
+
+    /// Aggregate metered units for `tenant_id` in `[from, to)` grouped by UTC day (`YYYY-MM-DD`)
+    /// or UTC month (`YYYY-MM`).
+    pub fn meter_usage_buckets_for_tenant(
+        &self,
+        tenant_id: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        monthly: bool,
+    ) -> Vec<(String, u64)> {
+        let guard = self.inner.lock().expect("billing ledger lock");
+        let mut buckets: BTreeMap<String, u64> = BTreeMap::new();
+        for ev in guard
+            .events
+            .iter()
+            .filter(|e| e.tenant_id == tenant_id && e.recorded_at >= from && e.recorded_at < to)
+        {
+            let key = if monthly {
+                ev.recorded_at.format("%Y-%m").to_string()
+            } else {
+                ev.recorded_at.format("%Y-%m-%d").to_string()
+            };
+            let entry = buckets.entry(key).or_insert(0);
+            *entry = entry.saturating_add(ev.units);
+        }
+        buckets.into_iter().collect()
+    }
+
+    /// List settled/recorded invoices belonging to `tenant_id`.
+    pub fn list_invoices_for_tenant(&self, tenant_id: &str) -> Vec<SettledInvoice> {
+        let guard = self.inner.lock().expect("billing ledger lock");
+        guard
+            .invoices
+            .values()
+            .filter(|inv| inv.tenant_id == tenant_id)
+            .cloned()
+            .collect()
     }
 
     /// List all known tenant billing accounts.
@@ -1275,7 +1318,8 @@ impl BillingLedger {
             })
             .collect();
 
-        let mut db_counts: BTreeMap<(String, String, String, Option<String>), usize> = BTreeMap::new();
+        let mut db_counts: BTreeMap<(String, String, String, Option<String>), usize> =
+            BTreeMap::new();
         let mut by_seat: BTreeMap<String, SeatReconcileSummary> = BTreeMap::new();
 
         for row in &filtered_obs {
@@ -1381,9 +1425,13 @@ mod tests {
             ts
         );
         // Tampered payload rejected.
-        assert!(verify_stripe_webhook_signature(&sig, b"tampered", "whsec_test", ts + 10, 300).is_err());
+        assert!(
+            verify_stripe_webhook_signature(&sig, b"tampered", "whsec_test", ts + 10, 300).is_err()
+        );
         // Outside replay tolerance rejected.
-        assert!(verify_stripe_webhook_signature(&sig, payload, "whsec_test", ts + 600, 300).is_err());
+        assert!(
+            verify_stripe_webhook_signature(&sig, payload, "whsec_test", ts + 600, 300).is_err()
+        );
     }
 
     #[test]
@@ -1400,8 +1448,14 @@ mod tests {
             recorded_at: now,
             stripe_usage_record_id: None,
         };
-        assert_eq!(ledger.record_event(ev1.clone()).unwrap(), MeterOutcome::Appended);
-        assert_eq!(ledger.record_event(ev1.clone()).unwrap(), MeterOutcome::Replay);
+        assert_eq!(
+            ledger.record_event(ev1.clone()).unwrap(),
+            MeterOutcome::Appended
+        );
+        assert_eq!(
+            ledger.record_event(ev1.clone()).unwrap(),
+            MeterOutcome::Replay
+        );
         // Conflicting receipt for same idempotency key fails.
         assert!(ledger
             .record_event(LedgerMeterEvent {
@@ -1565,25 +1619,43 @@ mod tests {
         };
 
         // Same idempotency_key across different tenants must both append.
-        assert_eq!(ledger.record_event(acme_ev.clone()).unwrap(), MeterOutcome::Appended);
-        assert_eq!(ledger.record_event(beta_ev.clone()).unwrap(), MeterOutcome::Appended);
+        assert_eq!(
+            ledger.record_event(acme_ev.clone()).unwrap(),
+            MeterOutcome::Appended
+        );
+        assert_eq!(
+            ledger.record_event(beta_ev.clone()).unwrap(),
+            MeterOutcome::Appended
+        );
 
         // Exact replay per tenant returns Replay without inflating event counts.
-        assert_eq!(ledger.record_event(acme_ev.clone()).unwrap(), MeterOutcome::Replay);
-        assert_eq!(ledger.record_event(beta_ev.clone()).unwrap(), MeterOutcome::Replay);
+        assert_eq!(
+            ledger.record_event(acme_ev.clone()).unwrap(),
+            MeterOutcome::Replay
+        );
+        assert_eq!(
+            ledger.record_event(beta_ev.clone()).unwrap(),
+            MeterOutcome::Replay
+        );
 
         // Conflict on receipt_id or seat within a tenant is rejected.
         let seat_conflict = ledger.record_event(LedgerMeterEvent {
             seat: "acme-staging".into(),
             ..acme_ev.clone()
         });
-        assert!(seat_conflict.unwrap_err().to_string().contains("another receipt"));
+        assert!(seat_conflict
+            .unwrap_err()
+            .to_string()
+            .contains("another receipt"));
 
         let receipt_conflict = ledger.record_event(LedgerMeterEvent {
             receipt_id: "cc".repeat(32),
             ..beta_ev.clone()
         });
-        assert!(receipt_conflict.unwrap_err().to_string().contains("another receipt"));
+        assert!(receipt_conflict
+            .unwrap_err()
+            .to_string()
+            .contains("another receipt"));
 
         // Invoice and reconciliation parity per tenant.
         let acme_inv = ledger

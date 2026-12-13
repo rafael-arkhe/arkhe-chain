@@ -6,7 +6,7 @@ use arkhe_ann_spec::{
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
-use arkhe_openclaw::SelfImprovementProposal;
+use arkhe_openclaw::{ProposalScope, SelfImprovementProposal};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
@@ -33,6 +33,8 @@ pub struct IngestRsiRequest {
     pub proposer_id: String,
     pub description: String,
     pub new_weights_cid: String,
+    #[serde(default)]
+    pub scope: ProposalScope,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -142,13 +144,14 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             store.check_and_record(&event_id_hex, &final_acc_hex, &publisher_pubkey, created_at)?;
         }
 
-        // 3. Construct canonical SelfImprovementProposal bound to final_accumulator_hash
-        let proposal = SelfImprovementProposal::new(
+        // 3. Construct canonical scope-bound SelfImprovementProposal bound to final_accumulator_hash
+        let proposal = SelfImprovementProposal::new_with_scope(
             req.proposer_id,
             req.description,
             req.new_weights_cid,
             final_accumulator_hash,
             created_at,
+            ProposalScope::ProtectedWeights,
         );
 
         // 4. Issue domain-separated DistributedHybridSignature admission certificate

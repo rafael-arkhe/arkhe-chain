@@ -364,6 +364,7 @@ async fn main() -> anyhow::Result<()> {
                     stripe_checkout,
                     stripe_client,
                     billing_ledger,
+                    api_keys: std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new()),
                     metrics: std::sync::Arc::new(arkhe_provenance_mcp::MetricsRegistry::default()),
                 },
             }));
