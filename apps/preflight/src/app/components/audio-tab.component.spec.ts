@@ -53,5 +53,10 @@ describe('AudioTabComponent', () => {
     );
     tamperButtons[0].click();
     expect(tamperSpy).toHaveBeenCalledWith('A');
+
+    const restoreA = el.querySelector('button[aria-label="Restaurar áudio padrão do Deck A"]');
+    const restoreB = el.querySelector('button[aria-label="Restaurar áudio padrão do Deck B"]');
+    expect(restoreA?.querySelector('mat-icon')?.getAttribute('aria-hidden')).toBe('true');
+    expect(restoreB?.querySelector('mat-icon')?.getAttribute('aria-hidden')).toBe('true');
   });
 });

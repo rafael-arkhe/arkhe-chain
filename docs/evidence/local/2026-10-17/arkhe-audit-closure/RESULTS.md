@@ -1,10 +1,10 @@
-# Execution results
+# Resultados de execução
 
-Local execution only; no remote CI, protocol freeze or production attestation
+Execução local apenas; sem CI remoto, congelamento de protocolo ou atestação de produção
 
-Latest attempt per gate; earlier failures remain in results.json.
+Última tentativa por portão; falhas anteriores permanecem em `results.json`.
 
-| Gate | Result | Exit | Log |
+| Portão | Resultado | Saída | Log |
 |---|---|---|---|
 | audit-regressions | PASS | 0 | [01-audit-regressions.log](01-audit-regressions.log) |
 | embedded-assets | PASS | 0 | [02-embedded-assets.log](02-embedded-assets.log) |

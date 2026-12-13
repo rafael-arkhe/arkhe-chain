@@ -13,14 +13,23 @@ on:
       - "tests/test_humanoid_conformance_gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/perception.py"
+      - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
+      - "cognition/arkhe-metacognition-py/**"
       - "cognition/arkhe-perception/**"
+      - "barrier/arkhe-barrier/**"
+      - "evidence/arkhe-wormgraph/**"
+      - "governance/arkhe-governance/**"
+      - "kernel/arkhe-agi-lean-bridge/**"
+      - "kernel/arkhe-core/**"
       - "kernel/arkhe-gate/**"
+      - "kernel/arkhe-kernel/**"
       - "kernel/arkhe-safety-core/**"
-      - "kernel/arkhe-kernel/src/mcu_bridge.rs"
       - "firmware/arkhe-safety-mcu/**"
       - "integration/arkhe-ethercat-bus/**"
-      - "evidence/arkhe-wormgraph/src/mcu_audit.rs"
+      - "storage/sql/crates/arkhe-sql/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
       - ".github/workflows/humanoid-conformance-gate.yml"
   push:
     branches:
@@ -122,6 +131,12 @@ jobs:
               )
           PY
 
+      - name: Build and install Rust canonical MetacognitiveGate PyO3 wheel
+        run: |
+          python3 -m pip install maturin numpy
+          maturin build --release --manifest-path cognition/arkhe-metacognition-py/Cargo.toml --out /tmp/arkhe-wheels
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_metacognition_py-*.whl -e cognition/arkhe-runtime
+
       - name: Test signed Ed25519 consolidator, HEAD freshness, tamper/replay/TTL checks, and Wave 1 blockers
         run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
 
@@ -215,6 +230,9 @@ jobs:
       - name: Consolidate signed attestations and enforce fail-closed hardware release gate
         env:
           GITHUB_SHA: ${{ github.sha }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          ENFORCE_HARDWARE_RELEASE_GATE: ${{ inputs.enforce_hardware_release_gate }}
           HIL_JOB_RESULT: ${{ needs.jetson-orin-hil-vision.result }}
           MAX_AGE_SECONDS: ${{ inputs.max_attestation_age_seconds || '86400' }}
         run: |
@@ -231,7 +249,7 @@ jobs:
             --require-hil-runner
             --write
           )
-          if [ "${{ github.event_name }}" = "release" ] || [[ "${{ github.ref }}" == refs/tags/hardware-* ]] || [ "${{ inputs.enforce_hardware_release_gate }}" = "true" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "release" ] || [[ "$GITHUB_REF" == refs/tags/hardware-* ]] || [ "$ENFORCE_HARDWARE_RELEASE_GATE" = "true" ]; then
             GATE_ARGS+=(--require-ready-for-hardware)
           fi
           python3 scripts/consolidate_humanoid_conformance.py "${GATE_ARGS[@]}"

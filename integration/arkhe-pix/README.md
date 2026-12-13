@@ -19,7 +19,7 @@ python -m http.server 8789 --bind 127.0.0.1 --directory site
 
 Abra http://127.0.0.1:8789/ e cole o JSON da fixture e a chave acima. O browser usa o mesmo núcleo Rust. A página não obtém a chave do recibo e não envia os dados a terceiros. Depois de carregar JS/WASM, a verificação não consulta rede. A UI devolve “Não verificável” em falhas. O site ainda não está publicado.
 
-Para emitir uma fixture nova, sem sobrescrever ficheiros existentes:
+Para emitir uma fixture nova, sem sobrescrever arquivos existentes:
 
 ```powershell
 cargo run --locked -p arkhe-pix-cli -- issue-fixture --out tests/fixtures/new-demo.json
@@ -30,11 +30,11 @@ Geração, JCS e assinatura são executados em Rust. `canonicalize` imprime hex 
 
 ## Contrato criptográfico e limites
 
-Digest = BLAKE3(`ARKHE:PIX:RECEIPT:v1\0` || JCS(receipt)); assinatura Ed25519 sobre esses 32 bytes, verificada com verify_strict. Tipo de prova e identificador explícito `ed25519-pubkey-hex:<hex>` devem coincidir com a chave externa. Chaves/digests são hex minúsculo; assinatura base64url sem padding, canónica. A chave prova posse, não identidade jurídica.
+Digest = BLAKE3(`ARKHE:PIX:RECEIPT:v1\0` || JCS(receipt)); assinatura Ed25519 sobre esses 32 bytes, verificada com verify_strict. Tipo de prova e identificador explícito `ed25519-pubkey-hex:<hex>` devem coincidir com a chave externa. Chaves/digests são hex minúsculo; assinatura base64url sem padding, canônica. A chave prova posse, não identidade jurídica.
 
 Entrada JSON até 32 KiB, campos desconhecidos e duplicados rejeitados (incluindo metadata). Montante entre 1 e 999999999999 centavos, BRL; timestamp entre 0 e 2^53-1 segundos; metadata até 16 entradas, chave até 64 bytes e valor até 256; referências de partes até 128 bytes. Estes são limites locais, não validação fiscal, cadastral ou dos formatos de chave Pix.
 
-E2E: exatamente 32 caracteres ASCII alfanuméricos segundo [API Pix BCB 2.10.0, EndToEndId](https://github.com/bacen/pix-api/blob/2.10.0/openapi.yaml). O regex de 20 caracteres do esboço foi corrigido. Txid neste perfil é obrigatório, 26–35 alfanuméricos (cobrança); não se afirma suporte a todos os tipos Pix. Sintaxe não verifica existência, unicidade ou liquidação. A API Pix padroniza serviços do PSP recebedor; não oferece aqui um registo público consultável apenas com E2E.
+E2E: exatamente 32 caracteres ASCII alfanuméricos segundo [API Pix BCB 2.10.0, EndToEndId](https://github.com/bacen/pix-api/blob/2.10.0/openapi.yaml). O regex de 20 caracteres do esboço foi corrigido. Txid neste perfil é obrigatório, 26–35 alfanuméricos (cobrança); não se afirma suporte a todos os tipos Pix. Sintaxe não verifica existência, unicidade ou liquidação. A API Pix padroniza serviços do PSP recebedor; não oferece aqui um registro público consultável apenas com E2E.
 
 Golden vectors em tests/fixtures fixam recibo, bytes JCS, assinatura, chave e resultado. Foram gerados pelo próprio código Rust, não constituem validação por implementação independente. Não mudar silenciosamente vetores para mascarar regressão.
 

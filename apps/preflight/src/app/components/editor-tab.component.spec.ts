@@ -51,5 +51,10 @@ describe('EditorTabComponent', () => {
     expect(recalcSpy).toHaveBeenCalledTimes(1);
     expect(formatSpy).toHaveBeenCalledTimes(1);
     expect(copySpy).toHaveBeenCalledTimes(1);
+
+    fixture.componentRef.setInput('jsonError', null);
+    fixture.detectChanges();
+    expect(textarea.getAttribute('aria-invalid')).toBeNull();
+    expect(textarea.getAttribute('aria-describedby')).toBeNull();
   });
 });

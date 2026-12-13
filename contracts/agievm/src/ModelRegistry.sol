@@ -14,6 +14,7 @@ contract ModelRegistry {
     error GateAdapterAlreadySet();
     error ModelAlreadyRegistered(bytes32 modelId);
 
+    event StylusGateBound(address indexed stylusGate);
     event ModelRegistered(bytes32 indexed modelId, address indexed model);
     event ActiveModelUpdated(
         bytes32 indexed previousModelId,
