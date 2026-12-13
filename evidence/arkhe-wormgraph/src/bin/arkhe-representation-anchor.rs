@@ -87,7 +87,7 @@ async fn run(input: Input) -> Result<serde_json::Value, String> {
         "declarationDigest":declaration_digest.to_hex(),
         "root":snapshot.root.to_hex(), "leafCount":snapshot.leaf_count,
         "mmrSize":snapshot.mmr_size,
-        "profileDigest":arkhe_verify_core::mmr::profile::PROFILE_DIGEST_HEX,
+        "profileDigest":arkhe_mmr::PROFILE_DIGEST_HEX,
         "recordHashes":hashes.iter().map(|hash| hash.to_hex()).collect::<Vec<_>>(),
         "envelopes":envelopes,
     }))

@@ -64,8 +64,16 @@ pub const BIP340_PUBLIC_KEY_LEN: usize = 32;
 /// Byte length of a BIP-340 Schnorr signature.
 pub const BIP340_SIGNATURE_LEN: usize = 64;
 
-/// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
-const ML_DSA_CONTEXT: &[u8] = &[];
+/// Contexto canônico não vazio de separação de domínio FIPS 204 para
+/// assinaturas PQC híbridas (`b"arkhe-hybrid-pqc-v1"`).
+pub const FIPS204_CTX_HYBRID_PQC_V1: &[u8] = b"arkhe-hybrid-pqc-v1";
+
+/// Contexto canônico não vazio de separação de domínio FIPS 204 para
+/// recibos AFiR v2 (`b"arkhe-afir-v2"`).
+pub const FIPS204_CTX_AFIR_V2: &[u8] = b"arkhe-afir-v2";
+
+/// Contexto padrão não vazio para assinatura e verificação ML-DSA-65.
+const ML_DSA_CONTEXT: &[u8] = FIPS204_CTX_HYBRID_PQC_V1;
 
 /// ML-DSA-65 (FIPS 204) post-quantum digital signature (3309 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,9 +109,18 @@ impl MlDsa65KeyPair {
     }
 
     pub fn sign(&self, message: &[u8]) -> MlDsa65Signature {
+        self.sign_with_context(message, ML_DSA_CONTEXT)
+    }
+
+    /// Assina `message` usando um contexto FIPS 204 explícito e não vazio.
+    pub fn sign_with_context(&self, message: &[u8], context: &[u8]) -> MlDsa65Signature {
+        assert!(
+            !context.is_empty() && context.len() <= 255,
+            "FIPS 204 context must be non-empty and at most 255 bytes"
+        );
         let sig = self
             .private
-            .try_sign(message, ML_DSA_CONTEXT)
+            .try_sign(message, context)
             .expect("FIPS 204 ML-DSA-65 signing failed");
         MlDsa65Signature {
             sig_bytes: sig.to_vec(),
@@ -113,6 +130,20 @@ impl MlDsa65KeyPair {
 
 impl MlDsa65PublicKey {
     pub fn verify(&self, message: &[u8], signature: &MlDsa65Signature) -> bool {
+        self.verify_with_context(message, signature, ML_DSA_CONTEXT)
+    }
+
+    /// Verifica `signature` sob um contexto FIPS 204 explícito, rejeitando
+    /// contexto vazio (`b""`) em modo fail-closed.
+    pub fn verify_with_context(
+        &self,
+        message: &[u8],
+        signature: &MlDsa65Signature,
+        context: &[u8],
+    ) -> bool {
+        if context.is_empty() || context.len() > 255 {
+            return false;
+        }
         let Ok(pk_bytes): Result<[u8; ml_dsa_65::PK_LEN], _> = self.key_bytes.as_slice().try_into()
         else {
             return false;
@@ -128,7 +159,7 @@ impl MlDsa65PublicKey {
             return false;
         };
 
-        pk.verify(message, &sig_bytes, ML_DSA_CONTEXT)
+        pk.verify(message, &sig_bytes, context)
     }
 }
 
