@@ -2,7 +2,14 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { randomBytes, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { publicAddress, rpc, RPC, transaction } from './e01_solana_transport.mjs';
+import {
+  publicAddress,
+  resolveCluster,
+  rpc,
+  RPC,
+  sha256,
+  transaction,
+} from './e01_solana_transport.mjs';
 import {
   MMR_PROFILE,
   encodeAnchor,
@@ -14,7 +21,7 @@ import {
   datasetSigningPreimage,
 } from './e02_memo_commitment.mjs';
 import { createMmr, loadNodeVerifier } from './e02_mmr.mjs';
-import { artifactFromLeaf, receiptFacts } from './e02_verify.mjs';
+import { artifactFromLeaf, QUORUM_RECEIPT_SCHEMA, receiptFacts } from './e02_verify.mjs';
 
 const wasm = loadNodeVerifier();
 const blake3Hex = (bytes) => wasm.blake3_hex(bytes);
@@ -23,6 +30,18 @@ const PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const KEY_CHECK = Buffer.from('arkhe-e02-key-check', 'ascii');
 const DEFAULT_SLEEP = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export const devnetRpc = (method, params = []) => rpc(method, params, RPC);
+
+export function createClusterRpc({ cluster = 'devnet', endpoint, auth, fetch: fetchImpl } = {}) {
+  const profile = resolveCluster(cluster);
+  const target = endpoint ?? profile.defaultEndpoints[0];
+  return (method, params = []) =>
+    rpc(method, params, target, {
+      cluster: profile.name,
+      allowCustomEndpoint: Boolean(endpoint),
+      auth,
+      fetch: fetchImpl,
+    });
+}
 
 export function signerFromSeed(seedHex) {
   if (typeof seedHex !== 'string' || !isHex64(seedHex)) throw new Error('invalid seed');
@@ -114,10 +133,10 @@ export async function confirmSignature(
     ]);
     const entry = status?.value?.[0];
     if (entry?.err) throw new Error('transaction failed');
-    if (entry?.confirmationStatus === 'confirmed' || entry?.confirmationStatus === 'finalized') {
+    if (entry?.confirmationStatus === 'finalized') {
       return entry;
     }
-    if (now() >= deadline) throw new Error('confirmation timeout');
+    if (now() >= deadline) throw new Error('finalized confirmation timeout');
     await sleep(intervalMs);
   }
 }
@@ -131,7 +150,7 @@ export async function fetchReceipt(
   for (let attempt = 0; attempt < tries; attempt += 1) {
     const receipt = await rpcCall('getTransaction', [
       signature,
-      { encoding: 'json', commitment: 'confirmed', maxSupportedTransactionVersion: 0 },
+      { encoding: 'json', commitment: 'finalized', maxSupportedTransactionVersion: 0 },
     ]);
     if (receipt) return receipt;
     await sleep(intervalMs);
@@ -139,24 +158,123 @@ export async function fetchReceipt(
   throw new Error('receipt unavailable');
 }
 
-export async function sendMemo({ signer, memo, rpcCall = devnetRpc, sleep = DEFAULT_SLEEP }) {
+export async function fetchQuorumReceipt({
+  signature,
+  quorumRpcCalls,
+  cluster = 'devnet',
+  minQuorum = 2,
+  sleep = DEFAULT_SLEEP,
+  tries = 40,
+  intervalMs = 500,
+}) {
+  resolveCluster(cluster);
+  if (!isSignature(signature)) throw new Error('invalid signature');
+  if (!Array.isArray(quorumRpcCalls) || quorumRpcCalls.length < minQuorum) {
+    throw new Error(`RPC_QUORUM_UNMET: need at least ${minQuorum} independent RPC providers`);
+  }
+  const distinct = [];
+  const seen = new Set();
+  for (const item of quorumRpcCalls) {
+    if (!item || typeof item.endpoint !== 'string' || typeof item.rpcCall !== 'function') {
+      throw new Error('invalid quorum RPC provider entry');
+    }
+    if (seen.has(item.endpoint)) continue;
+    seen.add(item.endpoint);
+    distinct.push(item);
+  }
+  if (distinct.length < minQuorum) {
+    throw new Error(`RPC_QUORUM_UNMET: need at least ${minQuorum} distinct RPC endpoints`);
+  }
+  const observations = await Promise.all(
+    distinct.map(async ({ endpoint, rpcCall }) => {
+      await confirmSignature(rpcCall, signature, { sleep, intervalMs });
+      const receipt = await fetchReceipt(rpcCall, signature, { tries, intervalMs, sleep });
+      const facts = receiptFacts(receipt, signature, { verifySignatures: true });
+      if (!facts.ok) {
+        throw new Error(`quorum receipt invalid from ${endpoint}: ${facts.error}`);
+      }
+      return {
+        endpoint,
+        receipt,
+        facts,
+        receipt_sha256: sha256(Buffer.from(JSON.stringify(receipt), 'utf8')),
+      };
+    }),
+  );
+  const primary = observations[0];
+  for (let i = 1; i < observations.length; i += 1) {
+    const other = observations[i];
+    if (other.receipt.slot !== primary.receipt.slot) {
+      throw new Error(
+        `QUORUM_SLOT_MISMATCH: ${primary.endpoint}=${primary.receipt.slot} vs ${other.endpoint}=${other.receipt.slot}`,
+      );
+    }
+    if (!other.facts.bytes.equals(primary.facts.bytes) || other.facts.payer !== primary.facts.payer) {
+      throw new Error(`QUORUM_RECEIPT_MISMATCH: ${other.endpoint} disagreed with ${primary.endpoint}`);
+    }
+  }
+  return {
+    schema: QUORUM_RECEIPT_SCHEMA,
+    cluster,
+    commitment: 'finalized',
+    quorum_threshold: minQuorum,
+    receipt: primary.receipt,
+    quorum_attestations: observations.map((obs) => ({
+      endpoint: obs.endpoint,
+      slot: obs.receipt.slot,
+      confirmation_status: 'finalized',
+      signature,
+      receipt_sha256: primary.receipt_sha256,
+    })),
+  };
+}
+
+export async function sendMemo({
+  signer,
+  memo,
+  rpcCall = devnetRpc,
+  quorumRpcCalls,
+  cluster = 'devnet',
+  minQuorum = 2,
+  sleep = DEFAULT_SLEEP,
+}) {
+  resolveCluster(cluster);
   if (Buffer.byteLength(memo, 'ascii') > 566) throw new Error('MEMO_TOO_LARGE');
-  const latest = await rpcCall('getLatestBlockhash', [{ commitment: 'confirmed' }]);
+  const latest = await rpcCall('getLatestBlockhash', [{ commitment: 'finalized' }]);
   const blockhash = latest?.value?.blockhash;
   if (typeof blockhash !== 'string') throw new Error('missing blockhash');
   const built = transaction(signer, blockhash, Buffer.from(memo, 'ascii'));
   const wire = built.bytes.toString('base64');
   await rpcCall('sendTransaction', [
     wire,
-    { encoding: 'base64', preflightCommitment: 'confirmed' },
+    { encoding: 'base64', preflightCommitment: 'finalized' },
   ]);
   await confirmSignature(rpcCall, built.signature, { sleep });
+  if (Array.isArray(quorumRpcCalls) && quorumRpcCalls.length > 0) {
+    const bundle = await fetchQuorumReceipt({
+      signature: built.signature,
+      quorumRpcCalls,
+      cluster,
+      minQuorum,
+      sleep,
+    });
+    const facts = receiptFacts(bundle.receipt, built.signature, { verifySignatures: true });
+    if (!facts.ok || !facts.bytes.equals(Buffer.from(memo, 'ascii'))) {
+      throw new Error(`receipt mismatch:${facts.ok ? 'memo' : facts.error}`);
+    }
+    return {
+      signature: built.signature,
+      slot: bundle.receipt.slot,
+      receipt: bundle.receipt,
+      quorumBundle: bundle,
+    };
+  }
   const receipt = await fetchReceipt(rpcCall, built.signature, { sleep });
   const facts = receiptFacts(receipt, built.signature);
   if (!facts.ok || !facts.bytes.equals(Buffer.from(memo, 'ascii'))) {
     throw new Error(`receipt mismatch:${facts.ok ? 'memo' : facts.error}`);
   }
-  return { signature: built.signature, slot: receipt.slot, receipt };
+  return { signature: built.signature, slot: receipt.slot, receipt, quorumBundle: null };
 }
 
 export async function airdrop({ signer, lamports, rpcCall = devnetRpc, sleep = DEFAULT_SLEEP }) {
@@ -175,9 +293,13 @@ export async function commitDataset({
   datasetBytes,
   signer,
   rpcCall = devnetRpc,
+  quorumRpcCalls,
+  cluster = 'devnet',
+  minQuorum = 2,
   index = 0,
   sleep = DEFAULT_SLEEP,
 }) {
+  resolveCluster(cluster);
   const bytes = Buffer.isBuffer(datasetBytes) ? datasetBytes : Buffer.from(datasetBytes, 'utf8');
   const parsed = parseDataset(bytes.toString('utf8'));
   if (!parsed.ok) throw new Error(`DATASET_INVALID:${parsed.detail}`);
@@ -205,6 +327,9 @@ export async function commitDataset({
     signer,
     memo: encodeAnchor({ root, n: dataset.n, datasetDigest }),
     rpcCall,
+    quorumRpcCalls,
+    cluster,
+    minQuorum,
     sleep,
   });
   let reference = null;
@@ -219,12 +344,15 @@ export async function commitDataset({
         anchorRef: anchor.signature,
       }),
       rpcCall,
+      quorumRpcCalls,
+      cluster,
+      minQuorum,
       sleep,
     });
     reference.index = prepared.index;
     reference.artifact = prepared.artifact;
   }
-  return { root, n: dataset.n, datasetDigest, anchor, reference };
+  return { cluster, root, n: dataset.n, datasetDigest, anchor, reference };
 }
 
 function parseArgs(argv) {
@@ -239,8 +367,8 @@ function parseArgs(argv) {
       continue;
     }
     i += 1;
-    if (name === 'artifact') {
-      options.artifact = [...(options.artifact ?? []), next];
+    if (name === 'artifact' || name === 'rpc') {
+      options[name] = [...(options[name] ?? []), next];
     } else {
       options[name] = next;
     }
@@ -254,13 +382,41 @@ function requireOption(options, name) {
   return value;
 }
 
+function resolveCliRpcConfig(options) {
+  const cluster = options.cluster ?? 'devnet';
+  const profile = resolveCluster(cluster);
+  const auth = {};
+  if (typeof options['rpc-bearer'] === 'string') auth.bearerToken = options['rpc-bearer'];
+  if (typeof options['rpc-api-key'] === 'string') auth.apiKey = options['rpc-api-key'];
+  const endpoints = options.rpc && options.rpc.length > 0
+    ? options.rpc
+    : [...profile.defaultEndpoints];
+  const allowUnauthenticated = options['allow-unauthenticated-rpc'] === true;
+  const distinctEndpoints = [...new Set(endpoints)];
+  if (!allowUnauthenticated && distinctEndpoints.length < 2) {
+    throw new Error(
+      'FAIL_CLOSED: at least 2 independent --rpc endpoints are required for finalized quorum anchoring (or pass --allow-unauthenticated-rpc for devnet-only testing)',
+    );
+  }
+  const rpcCall = createClusterRpc({ cluster, endpoint: distinctEndpoints[0], auth });
+  const quorumRpcCalls = distinctEndpoints.length >= 2
+    ? distinctEndpoints.map((endpoint) => ({
+        endpoint,
+        rpcCall: createClusterRpc({ cluster, endpoint, auth }),
+      }))
+    : undefined;
+  return { cluster, rpcCall, quorumRpcCalls };
+}
+
 const USAGE = [
   'node scripts/e02_anchor.mjs init --keypair <seed.txt>',
   'node scripts/e02_anchor.mjs dataset --out <dataset.json> --artifact <a.json> [--artifact <b.json> ...]',
   '  [--keypair <seed.txt>] (optional Ed25519 dataset provenance)',
   'node scripts/e02_anchor.mjs anchor --keypair <seed.txt> --dataset <dataset.json> --out <dir>',
-  '  [--artifact <a.json>] [--index <n>] [--no-reference] [--airdrop <lamports>]',
+  '  [--cluster devnet|testnet|mainnet-beta] [--rpc <url> --rpc <url2>] [--rpc-bearer <tok>] [--rpc-api-key <key>]',
+  '  [--allow-unauthenticated-rpc] [--artifact <a.json>] [--index <n>] [--no-reference] [--airdrop <lamports>]',
   'node scripts/e02_anchor.mjs fetch --signature <base58> --out <receipt.json>',
+  '  [--cluster devnet|testnet|mainnet-beta] [--rpc <url> --rpc <url2>] [--allow-unauthenticated-rpc]',
 ].join('\n');
 
 async function main() {
@@ -305,6 +461,7 @@ async function main() {
     const signer = loadSigner(requireOption(options, 'keypair'));
     const datasetPath = requireOption(options, 'dataset');
     const outDir = requireOption(options, 'out');
+    const { cluster, rpcCall, quorumRpcCalls } = resolveCliRpcConfig(options);
     const { bytes, dataset } = loadDataset(datasetPath);
     let index = options['no-reference'] ? null : Number(options.index ?? 0);
     if (options.artifact) {
@@ -314,22 +471,33 @@ async function main() {
     }
     if (options.airdrop !== undefined) {
       const lamports = Number(options.airdrop);
-      await airdrop({ signer, lamports });
+      await airdrop({ signer, lamports, rpcCall });
     }
-    const result = await commitDataset({ datasetBytes: bytes, signer, index });
+    const result = await commitDataset({
+      datasetBytes: bytes,
+      signer,
+      rpcCall,
+      quorumRpcCalls,
+      cluster,
+      index,
+    });
     mkdirSync(outDir, { recursive: true });
     const anchorPath = join(outDir, 'anchor.json');
-    writeFileSync(anchorPath, `${JSON.stringify(result.anchor.receipt, null, 2)}\n`);
+    const anchorPayload = result.anchor.quorumBundle ?? result.anchor.receipt;
+    writeFileSync(anchorPath, `${JSON.stringify(anchorPayload, null, 2)}\n`);
     const files = { anchor: anchorPath };
     if (result.reference) {
       const refPath = join(outDir, 'ref.json');
-      writeFileSync(refPath, `${JSON.stringify(result.reference.receipt, null, 2)}\n`);
+      const refPayload = result.reference.quorumBundle ?? result.reference.receipt;
+      writeFileSync(refPath, `${JSON.stringify(refPayload, null, 2)}\n`);
       files.ref = refPath;
     }
     console.log(
       JSON.stringify(
         {
-          cluster: 'devnet',
+          cluster,
+          commitment: 'finalized',
+          quorum_providers: quorumRpcCalls ? quorumRpcCalls.length : 1,
           address: publicAddress(signer),
           root: result.root,
           n: result.n,
@@ -355,12 +523,40 @@ async function main() {
   if (command === 'fetch') {
     const signature = requireOption(options, 'signature');
     const out = requireOption(options, 'out');
-    const receipt = await fetchReceipt(devnetRpc, signature);
+    const { cluster, rpcCall, quorumRpcCalls } = resolveCliRpcConfig(options);
+    if (quorumRpcCalls) {
+      const bundle = await fetchQuorumReceipt({ signature, quorumRpcCalls, cluster });
+      const facts = receiptFacts(bundle.receipt, signature, { verifySignatures: true });
+      if (!facts.ok) throw new Error(facts.error);
+      writeFileSync(out, `${JSON.stringify(bundle, null, 2)}\n`);
+      console.log(
+        JSON.stringify(
+          {
+            out,
+            cluster,
+            commitment: 'finalized',
+            quorum_providers: quorumRpcCalls.length,
+            signature,
+            slot: facts.slot,
+            payer: facts.payer,
+            bytes: facts.bytes.length,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    const receipt = await fetchReceipt(rpcCall, signature);
     const facts = receiptFacts(receipt, signature);
     if (!facts.ok) throw new Error(facts.error);
     writeFileSync(out, `${JSON.stringify(receipt, null, 2)}\n`);
     console.log(
-      JSON.stringify({ out, signature, slot: facts.slot, payer: facts.payer, bytes: facts.bytes.length }, null, 2),
+      JSON.stringify(
+        { out, cluster, commitment: 'finalized', signature, slot: facts.slot, payer: facts.payer, bytes: facts.bytes.length },
+        null,
+        2,
+      ),
     );
     return;
   }

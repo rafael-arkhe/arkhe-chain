@@ -95,6 +95,12 @@ pub enum ChainError {
     RpcTimeout,
     #[error("FAIL_CLOSED: RPC_UNAVAILABLE")]
     RpcUnavailable,
+    #[error("FAIL_CLOSED: RPC_AUTH")]
+    RpcAuth,
+    #[error("FAIL_CLOSED: BITCOIN_PROOF: {0}")]
+    BitcoinProof(&'static str),
+    #[error("FAIL_CLOSED: ETHEREUM_PROOF: {0}")]
+    EthereumProof(&'static str),
     #[error("FAIL_CLOSED: EMERGENCY_HALT")]
     EmergencyHalt,
     #[error("FAIL_CLOSED: HALT_CONFIG")]
@@ -156,6 +162,9 @@ impl ChainError {
             Self::RpcAbsent => "RPC_ABSENT",
             Self::RpcTimeout => "RPC_TIMEOUT",
             Self::RpcUnavailable => "RPC_UNAVAILABLE",
+            Self::RpcAuth => "RPC_AUTH",
+            Self::BitcoinProof(_) => "BITCOIN_PROOF",
+            Self::EthereumProof(_) => "ETHEREUM_PROOF",
             Self::EmergencyHalt => "EMERGENCY_HALT",
             Self::HaltConfig => "HALT_CONFIG",
             Self::P2p(_) => "P2P",
@@ -171,6 +180,8 @@ impl ChainError {
             | Self::Attest(detail)
             | Self::AuditBundle(detail)
             | Self::ExternalAnchorRekor(detail)
+            | Self::BitcoinProof(detail)
+            | Self::EthereumProof(detail)
             | Self::P2p(detail) => arkhe_l10n::t_fmt_for(locale, &key, &[("detail", detail)]),
             Self::InvalidSealLength { expected, got } => {
                 let expected_str = expected.to_string();
@@ -202,7 +213,9 @@ mod tests {
         assert_eq!(err.code(), "VERIFIER_ABSENT");
         assert_eq!(err.to_string(), "FAIL_CLOSED: VERIFIER_ABSENT");
         assert!(err.localized_message(Locale::PtBr).contains("Verificador"));
-        assert!(err.localized_message(Locale::EnUs).contains("Proof verifier"));
+        assert!(err
+            .localized_message(Locale::EnUs)
+            .contains("Proof verifier"));
 
         let seal = ChainError::InvalidSealLength {
             expected: 260,
@@ -213,8 +226,12 @@ mod tests {
             seal.to_string(),
             "FAIL_CLOSED: INVALID_SEAL_LENGTH expected 260 got 12"
         );
-        assert!(seal.localized_message(Locale::PtBr).contains("esperado 260"));
-        assert!(seal.localized_message(Locale::EnUs).contains("expected 260"));
+        assert!(seal
+            .localized_message(Locale::PtBr)
+            .contains("esperado 260"));
+        assert!(seal
+            .localized_message(Locale::EnUs)
+            .contains("expected 260"));
     }
 
     #[test]
@@ -270,6 +287,9 @@ mod tests {
             ChainError::RpcAbsent,
             ChainError::RpcTimeout,
             ChainError::RpcUnavailable,
+            ChainError::RpcAuth,
+            ChainError::BitcoinProof("merkle_mismatch"),
+            ChainError::EthereumProof("storage_mismatch"),
             ChainError::EmergencyHalt,
             ChainError::HaltConfig,
             ChainError::P2p("disconnected"),

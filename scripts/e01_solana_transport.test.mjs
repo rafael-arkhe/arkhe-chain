@@ -41,3 +41,77 @@ test('receipt matching rejects wrong status, signature, payer, blockhash, progra
 test('RPC refuses mainnet and custom endpoints before network access',async()=>{
   await assert.rejects(rpc('getVersion',[],'https://api.mainnet-beta.solana.com'),/allowlist/);
 });
+test('cluster profiles, authenticated RPC headers, and multi-endpoint quorum work fail-closed', async () => {
+  const { CLUSTER_PROFILES, resolveCluster, buildRpcHeaders, rpcQuorum, verifyTransactionSignatures } = await import('./e01_solana_transport.mjs');
+  assert.equal(resolveCluster('devnet').genesis, CLUSTER_PROFILES.devnet.genesis);
+  assert.equal(resolveCluster('testnet').genesis, CLUSTER_PROFILES.testnet.genesis);
+  assert.equal(resolveCluster('mainnet-beta').genesis, CLUSTER_PROFILES['mainnet-beta'].genesis);
+  assert.throws(() => resolveCluster('unknown-cluster'), /unsupported Solana cluster/);
+
+  const headers = buildRpcHeaders({ bearerToken: 'tok-123', apiKey: 'key-456' });
+  assert.equal(headers.authorization, 'Bearer tok-123');
+  assert.equal(headers['x-api-key'], 'key-456');
+  assert.throws(() => buildRpcHeaders({ bearerToken: 'bad\r\nheader' }));
+
+  const seenHeaders = [];
+  const okFetch = async (url, init) => {
+    seenHeaders.push({ url, headers: init.headers });
+    return { ok: true, json: async () => ({ jsonrpc: '2.0', id: 1, result: { slot: 99 } }) };
+  };
+  const q = await rpcQuorum('getSlot', [{ commitment: 'finalized' }], {
+    cluster: 'mainnet-beta',
+    endpoints: ['https://rpc-a.example.com', 'https://rpc-b.example.com'],
+    auth: { bearerToken: 'secret-token', apiKey: 'k-1' },
+    fetch: okFetch,
+  });
+  assert.equal(q.result.slot, 99);
+  assert.equal(q.agreed.length, 2);
+  assert.equal(seenHeaders[0].headers.authorization, 'Bearer secret-token');
+  assert.equal(seenHeaders[0].headers['x-api-key'], 'k-1');
+
+  // Disagreement between endpoints fails closed.
+  let idx = 0;
+  const splitFetch = async () => ({
+    ok: true,
+    json: async () => ({ jsonrpc: '2.0', id: 1, result: { slot: ++idx } }),
+  });
+  await assert.rejects(
+    rpcQuorum('getSlot', [], {
+      cluster: 'mainnet-beta',
+      endpoints: ['https://rpc-a.example.com', 'https://rpc-b.example.com'],
+      fetch: splitFetch,
+    }),
+    /RPC_QUORUM_UNMET/,
+  );
+
+  // Duplicate endpoints cannot satisfy quorum.
+  await assert.rejects(
+    rpcQuorum('getSlot', [], {
+      endpoints: ['https://rpc-a.example.com', 'https://rpc-a.example.com'],
+      fetch: okFetch,
+    }),
+    /RPC_QUORUM_UNMET/,
+  );
+
+  // Ed25519 receipt signature verification passes valid tx and rejects tampered signature.
+  const signer = newSigner();
+  const memo = payload({ ...args, cluster: 'mainnet-beta' });
+  const tx = transaction(signer, base58(Buffer.alloc(32, 9)), memo);
+  const receipt = {
+    slot: 100,
+    meta: { err: null, fee: 5000 },
+    transaction: {
+      signatures: [tx.signature],
+      message: {
+        recentBlockhash: tx.blockhash,
+        header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 1 },
+        accountKeys: [publicAddress(signer), MEMO],
+        instructions: [{ programIdIndex: 1, accounts: [0], data: base58(memo) }],
+      },
+    },
+  };
+  assert.equal(verifyTransactionSignatures(receipt).ok, true);
+  const badSig = structuredClone(receipt);
+  badSig.transaction.signatures[0] = base58(Buffer.alloc(64, 1));
+  assert.equal(verifyTransactionSignatures(badSig).ok, false);
+});

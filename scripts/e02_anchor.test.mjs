@@ -98,6 +98,7 @@ function receiptFor(signature, memo, payer) {
     transaction: {
       signatures: [signature],
       message: {
+        recentBlockhash: BLOCKHASH,
         accountKeys: [payer, MEMO],
         header: {
           numRequiredSignatures: 1,
@@ -116,7 +117,7 @@ function receiptFor(signature, memo, payer) {
   };
 }
 
-function rpcMock(memos, address) {
+function rpcMock(memos, address, { confirmationStatus = 'finalized' } = {}) {
   const sent = [];
   const receipts = new Map();
   const calls = [];
@@ -136,7 +137,7 @@ function rpcMock(memos, address) {
     if (method === 'getSignatureStatuses') {
       return {
         context: { slot: 2 },
-        value: [{ slot: 2, confirmationStatus: 'confirmed', err: null }],
+        value: [{ slot: 2, confirmationStatus, err: null }],
       };
     }
     if (method === 'getTransaction') return receipts.get(params[0]) ?? null;
@@ -271,6 +272,13 @@ test('confirmation fails closed on error and timeout', async () => {
     }),
     /confirmation timeout/,
   );
+  await assert.rejects(
+    confirmSignature(async () => ({ value: [{ slot: 2, confirmationStatus: 'confirmed', err: null }] }), anchorSig, {
+      timeoutMs: 0,
+      sleep: async () => {},
+    }),
+    /finalized confirmation timeout/,
+  );
   await assert.rejects(confirmSignature(async () => ({ value: [] }), 'nope'), /invalid signature/);
   await assert.rejects(confirmSignature(async () => { throw new DOMException('RPC timeout', 'TimeoutError'); }, anchorSig), /RPC timeout/);
 });
@@ -332,30 +340,78 @@ test('the dataset CLI writes a loadable dataset', (t) => {
   assert.equal(loadDataset(out).digest, summary.digest);
 });
 
-test('anchor receipts feed the verifier CLI', async (t) => {
+test('anchor receipts feed the verifier CLI with quorum by default and reject unauthenticated single-RPC unless opted in', async (t) => {
   const dir = tempDir(t);
   const { signer, address, bytes, anchorMemo, refMemo } = fixture();
   const mock = rpcMock([anchorMemo, refMemo], address);
-  const result = await commitDataset({ datasetBytes: bytes, signer, index: 1, rpcCall: mock.rpcCall });
+  const result = await commitDataset({
+    datasetBytes: bytes,
+    signer,
+    index: 1,
+    cluster: 'mainnet-beta',
+    rpcCall: mock.rpcCall,
+    quorumRpcCalls: [
+      { endpoint: 'https://rpc-1.example.com', rpcCall: mock.rpcCall },
+      { endpoint: 'https://rpc-2.example.com', rpcCall: mock.rpcCall },
+    ],
+  });
   const datasetPath = join(dir, 'dataset.json');
-  const anchorPath = join(dir, 'anchor.json');
-  const refPath = join(dir, 'ref.json');
+  const anchorQuorumPath = join(dir, 'anchor-quorum.json');
+  const refQuorumPath = join(dir, 'ref-quorum.json');
+  const anchorSinglePath = join(dir, 'anchor-single.json');
+  const refSinglePath = join(dir, 'ref-single.json');
   writeFileSync(datasetPath, bytes);
-  writeFileSync(anchorPath, JSON.stringify(result.anchor.receipt));
-  writeFileSync(refPath, JSON.stringify(result.reference.receipt));
+  writeFileSync(anchorQuorumPath, JSON.stringify(result.anchor.quorumBundle));
+  writeFileSync(refQuorumPath, JSON.stringify(result.reference.quorumBundle));
+  writeFileSync(anchorSinglePath, JSON.stringify(result.anchor.receipt));
+  writeFileSync(refSinglePath, JSON.stringify(result.reference.receipt));
+
+  // Quorum bundle verifies on mainnet-beta without --allow-unauthenticated-rpc.
   const stdout = execFileSync(
     process.execPath,
     [
       verifyPath,
-      '--receipt', refPath,
-      '--anchor', anchorPath,
+      '--receipt', refQuorumPath,
+      '--anchor', anchorQuorumPath,
       '--dataset', datasetPath,
+      '--cluster', 'mainnet-beta',
     ],
     { encoding: 'utf8' },
   );
   const verdict = JSON.parse(stdout);
   assert.equal(verdict.outcome, 'VERIFIED');
+  assert.equal(verdict.observed.cluster, 'mainnet-beta');
   assert.equal(verdict.observed.anchor_ref, result.anchor.signature);
   assert.equal(verdict.observed.anchor_slot, 42);
   assert.match(verdict.statement, /run-b/);
+
+  // Single-RPC unauthenticated receipt is rejected by default in CLI.
+  assert.throws(() => {
+    execFileSync(
+      process.execPath,
+      [
+        verifyPath,
+        '--receipt', refSinglePath,
+        '--anchor', anchorSinglePath,
+        '--dataset', datasetPath,
+        '--cluster', 'mainnet-beta',
+      ],
+      { encoding: 'utf8' },
+    );
+  });
+
+  // Single-RPC receipt passes only when --allow-unauthenticated-rpc is explicitly set.
+  const devStdout = execFileSync(
+    process.execPath,
+    [
+      verifyPath,
+      '--receipt', refSinglePath,
+      '--anchor', anchorSinglePath,
+      '--dataset', datasetPath,
+      '--cluster', 'mainnet-beta',
+      '--allow-unauthenticated-rpc',
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.equal(JSON.parse(devStdout).outcome, 'VERIFIED');
 });

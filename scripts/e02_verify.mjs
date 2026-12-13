@@ -1,17 +1,76 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { MEMO, unbase58 } from './e01_solana_transport.mjs';
+import {
+  CLUSTERS,
+  MEMO,
+  sha256,
+  unbase58,
+  verifyTransactionSignatures,
+} from './e01_solana_transport.mjs';
 import { MAX_MEMO_BYTES, isSignature, parseArtifact, parseDataset, parseMemo } from './e02_memo_commitment.mjs';
 import { createMmr, loadNodeVerifier, wasmVerify, toWasmProof } from './e02_mmr.mjs';
 
 const DEVNET = 'devnet';
+export const QUORUM_RECEIPT_SCHEMA = 'arkhe:e02:quorum-receipt:v1';
 export const OBSERVATION_WARNING = 'O verificador E02 não autentica recibos RPC. A verificação offline é reprodutível, mas a fidelidade ao estado on-chain depende do canal de observação. Um adversário que controle esse canal pode fabricar recibos e um dataset coerentes.';
 const wasm = loadNodeVerifier();
 const blake3Hex = (bytes) => wasm.blake3_hex(bytes);
 const mmr = createMmr(blake3Hex);
 const LEAF_PREFIX = Buffer.from('AKG:E02:LEAF:v1\0', 'ascii');
 
-export function receiptFacts(receipt, signature) {
+export function isQuorumBundle(candidate) {
+  return Boolean(
+    candidate
+    && typeof candidate === 'object'
+    && candidate.schema === QUORUM_RECEIPT_SCHEMA,
+  );
+}
+
+export function verifyQuorumBundle(bundle, expectedSignature, expectedCluster, minQuorum = 2) {
+  if (!isQuorumBundle(bundle)) {
+    return { ok: false, error: 'UNAUTHENTICATED_RPC_RECEIPT' };
+  }
+  if (bundle.commitment !== 'finalized') {
+    return { ok: false, error: 'NOT_FINALIZED' };
+  }
+  if (bundle.cluster !== expectedCluster) {
+    return { ok: false, error: 'CLUSTER_NOT_ALLOWED' };
+  }
+  const receipt = bundle.receipt;
+  if (!receipt || typeof receipt !== 'object' || !Number.isSafeInteger(receipt.slot)) {
+    return { ok: false, error: 'RECEIPT_MISMATCH' };
+  }
+  const attestations = bundle.quorum_attestations;
+  if (!Array.isArray(attestations) || attestations.length < minQuorum) {
+    return { ok: false, error: 'UNAUTHENTICATED_RPC_RECEIPT' };
+  }
+  const expectedDigest = sha256(Buffer.from(JSON.stringify(receipt), 'utf8'));
+  const distinctEndpoints = new Set();
+  for (const att of attestations) {
+    if (!att || typeof att !== 'object' || typeof att.endpoint !== 'string' || !att.endpoint.trim()) {
+      return { ok: false, error: 'UNAUTHENTICATED_RPC_RECEIPT' };
+    }
+    if (att.confirmation_status !== 'finalized') {
+      return { ok: false, error: 'NOT_FINALIZED' };
+    }
+    if (!Number.isSafeInteger(att.slot) || att.slot !== receipt.slot) {
+      return { ok: false, error: 'QUORUM_SLOT_MISMATCH' };
+    }
+    if (att.signature !== expectedSignature) {
+      return { ok: false, error: 'RECEIPT_MISMATCH' };
+    }
+    if (att.receipt_sha256 !== expectedDigest) {
+      return { ok: false, error: 'QUORUM_RECEIPT_MISMATCH' };
+    }
+    distinctEndpoints.add(att.endpoint.trim());
+  }
+  if (distinctEndpoints.size < minQuorum) {
+    return { ok: false, error: 'UNAUTHENTICATED_RPC_RECEIPT' };
+  }
+  return { ok: true, receipt, quorumCount: distinctEndpoints.size };
+}
+
+export function receiptFacts(receipt, signature, { verifySignatures = false } = {}) {
   if (!receipt || typeof receipt !== 'object') return { ok: false, error: 'RECEIPT_MISSING' };
   if (!receipt.meta || typeof receipt.meta !== 'object') return { ok: false, error: 'RECEIPT_MISSING' };
   if (receipt.meta.err !== null) return { ok: false, error: 'TX_FAILED' };
@@ -50,6 +109,10 @@ export function receiptFacts(receipt, signature) {
   if (bytes.length === 0 || bytes.length > MAX_MEMO_BYTES) {
     return { ok: false, error: 'MEMO_TOO_LARGE' };
   }
+  if (verifySignatures) {
+    const sigCheck = verifyTransactionSignatures(receipt);
+    if (!sigCheck.ok) return { ok: false, error: sigCheck.error };
+  }
   return { ok: true, slot: receipt.slot, payer: keys[0], bytes };
 }
 
@@ -84,6 +147,9 @@ function verifyReferenceUnchecked({
   cluster = DEVNET,
   datasetOrigin = '<memory>',
   expectedLeafCount,
+  requireAuthenticatedQuorum = false,
+  verifySignatures = false,
+  minQuorum = 2,
 }) {
   const observed = {
     root: null,
@@ -106,9 +172,22 @@ function verifyReferenceUnchecked({
   });
 
   if (!isSignature(signature)) return failure('INVALID_INPUT');
-  if (cluster !== DEVNET) return failure('CLUSTER_NOT_ALLOWED');
+  if (!CLUSTERS.includes(cluster)) return failure('CLUSTER_NOT_ALLOWED');
 
-  const refFacts = receiptFacts(receipt, signature);
+  let refReceipt = receipt;
+  let refHasQuorum = false;
+  if (isQuorumBundle(receipt)) {
+    const checked = verifyQuorumBundle(receipt, signature, cluster, minQuorum);
+    if (!checked.ok) return failure(checked.error);
+    refReceipt = checked.receipt;
+    refHasQuorum = true;
+  } else if (requireAuthenticatedQuorum) {
+    return failure('UNAUTHENTICATED_RPC_RECEIPT');
+  }
+
+  const refFacts = receiptFacts(refReceipt, signature, {
+    verifySignatures: verifySignatures || requireAuthenticatedQuorum || refHasQuorum,
+  });
   if (!refFacts.ok) return failure(refFacts.error);
 
   const memo = parseMemo(refFacts.bytes);
@@ -150,7 +229,21 @@ function verifyReferenceUnchecked({
 
   const anchorRef = memo.fields.anchorRef;
   if (!anchorReceipt) return failure('ANCHOR_NOT_FOUND');
-  const anchorFacts = receiptFacts(anchorReceipt, anchorRef);
+
+  let unwrappedAnchor = anchorReceipt;
+  let anchorHasQuorum = false;
+  if (isQuorumBundle(anchorReceipt)) {
+    const checked = verifyQuorumBundle(anchorReceipt, anchorRef, cluster, minQuorum);
+    if (!checked.ok) return failure(checked.error);
+    unwrappedAnchor = checked.receipt;
+    anchorHasQuorum = true;
+  } else if (requireAuthenticatedQuorum) {
+    return failure('UNAUTHENTICATED_RPC_RECEIPT');
+  }
+
+  const anchorFacts = receiptFacts(unwrappedAnchor, anchorRef, {
+    verifySignatures: verifySignatures || requireAuthenticatedQuorum || anchorHasQuorum,
+  });
   if (!anchorFacts.ok) {
     return failure(anchorFacts.error === 'RECEIPT_MISMATCH' ? 'ANCHOR_NOT_FOUND' : anchorFacts.error);
   }
@@ -195,7 +288,7 @@ function verifyReferenceUnchecked({
 
 const USAGE = [
   'node scripts/e02_verify.mjs --receipt <ref.json> --anchor <anchor.json> --dataset <dataset.json>',
-  '  [--signature <base58>] [--cluster devnet] [--origin <path>]',
+  '  [--signature <base58>] [--cluster devnet|testnet|mainnet-beta] [--origin <path>] [--allow-unauthenticated-rpc]',
 ].join('\n');
 
 function option(args, name) {
@@ -223,7 +316,9 @@ function main() {
     return;
   }
   const receipt = readJson(receiptPath);
-  const signature = option(args, '--signature') ?? receipt.transaction?.signatures?.[0];
+  const rawReceipt = isQuorumBundle(receipt) ? receipt.receipt : receipt;
+  const signature = option(args, '--signature') ?? rawReceipt?.transaction?.signatures?.[0];
+  const allowUnauthenticatedRpc = args.includes('--allow-unauthenticated-rpc');
   const result = verifyReference({
     signature,
     receipt,
@@ -231,6 +326,7 @@ function main() {
     datasetText: readFileSync(datasetPath),
     cluster: option(args, '--cluster') ?? DEVNET,
     datasetOrigin: option(args, '--origin') ?? datasetPath,
+    requireAuthenticatedQuorum: !allowUnauthenticatedRpc,
   });
   console.log(JSON.stringify(result, null, 2));
   process.exitCode = result.outcome === 'VERIFIED' ? 0 : 1;

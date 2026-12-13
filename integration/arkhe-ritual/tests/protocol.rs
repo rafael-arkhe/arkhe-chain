@@ -615,6 +615,14 @@ async fn signed_checkpoint_offline_wrong_root_and_key(pool: PgPool) {
         .unwrap();
     let key = SigningKey::from_bytes(&[20; 32]);
     let log = [21; 32];
+    let attester = anchor::WitnessQuorumAttester::new(
+        vec![
+            SigningKey::from_bytes(&[31; 32]),
+            SigningKey::from_bytes(&[32; 32]),
+        ],
+        2,
+    )
+    .unwrap();
     let mut p = anchor::append_receipt(
         f.store.pool(),
         f.request.tenant,
@@ -622,6 +630,7 @@ async fn signed_checkpoint_offline_wrong_root_and_key(pool: PgPool) {
         log,
         &key,
         &f.store.audit_key(),
+        &attester,
     )
     .await
     .unwrap();
@@ -634,6 +643,10 @@ async fn signed_checkpoint_offline_wrong_root_and_key(pool: PgPool) {
         maximum_leaf_count: 100,
         earliest_issued_at: 0,
         latest_issued_at: u64::MAX,
+        rotated_keys: vec![],
+        witness_quorum: Some(attester.trust()),
+        timestamp_trust: None,
+        timestamp_authority: None,
     };
     anchor::verify(&p, &trust, &f.store.audit_key()).unwrap();
     anchor::verify_authorization(&p, &trust, &f.store.audit_key(), &f.issuer.public_key()).unwrap();
