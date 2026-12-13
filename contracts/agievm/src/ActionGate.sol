@@ -331,7 +331,9 @@ contract ActionGate {
         returns (bool valid, bytes32 reasonCode)
     {
         if (!rip7212Enabled && p256StylusVerifier == address(0)) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+            return signatureVerifier.verify(
+                messageHash, signature, pubkey, ReasonCodes.SCHEME_P256_SECP256R1
+            );
         }
 
         if (signature.length != 64 || pubkey.length != 64) {

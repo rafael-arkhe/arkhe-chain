@@ -3,20 +3,35 @@ pragma solidity 0.8.28;
 
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
+import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title SafetyPlane
-/// @notice Plano de segurança on-chain de produção (Stage 3) que substitui SafetyPlaneStub atrás de ISafetyPlane.
+/// @notice Plano de segurança on-chain de produção (Stage 3 + fachada AGI-N1) atrás de ISafetyPlane.
 /// @dev Totalmente desacoplado dos grampos de atuadores robóticos off-chain em kernel/arkhe-gate.
-///      Avalia disjuntor de guardiões, vetos, versão ativa de política Aegis, lista de permissão de modelos
-///      e orçamento de ações por janela antes de ActionGate executar assinaturas ou IChatModel.chat().
+///      Avalia vetos assinados irreversíveis (SAFETY_VETO), disjuntor de guardiões, vetos legados,
+///      versão ativa de política Aegis, lista de permissão de modelos e orçamento de ações por janela.
 contract SafetyPlane is ISafetyPlane {
     error Unauthorized();
     error ZeroAddress();
     error PolicyNotActive(bytes32 reasonCode);
+    error SignatureVerifierNotSet();
+    error InvalidVetoSignature();
+    error SignedVetoIrreversible(bytes32 proposalHash);
+
+    struct SignedSafetyVeto {
+        bool active;
+        bytes32 vetoHash;
+        address guardian;
+        bytes32 reasonCode;
+        bytes32 signatureScheme;
+        bytes signature;
+        uint64 recordedAt;
+    }
 
     event GuardianUpdated(address indexed guardian, bool enabled);
     event AuthorizedGateUpdated(address indexed gate);
+    event SignatureVerifierUpdated(address indexed verifier);
     event ActivePolicyUpdated(bytes32 indexed policyId, uint256 indexed version);
     event CircuitBreakerUpdated(bool tripped, address indexed guardian);
     event ModelPausedUpdated(bytes32 indexed modelId, bool paused, address indexed guardian);
@@ -24,6 +39,14 @@ contract SafetyPlane is ISafetyPlane {
     event ModelAllowlistUpdated(bytes32 indexed modelId, bool allowed);
     event WindowConfigUpdated(uint64 windowDuration, uint256 defaultWindowBudget);
     event ModelWindowBudgetUpdated(bytes32 indexed modelId, uint256 budget);
+
+    event SignedSafetyVetoRecorded(
+        bytes32 indexed proposalHash,
+        bytes32 indexed vetoHash,
+        address indexed guardian,
+        bytes32 reasonCode,
+        bytes32 signatureScheme
+    );
 
     event SafetyVetoRecorded(
         bytes32 indexed proposalHash,
@@ -41,6 +64,7 @@ contract SafetyPlane is ISafetyPlane {
 
     mapping(address => bool) public guardians;
     address public authorizedGate;
+    ISignatureVerifier public signatureVerifier;
 
     bytes32 public activePolicyId;
     uint256 public activePolicyVersion;
@@ -48,6 +72,8 @@ contract SafetyPlane is ISafetyPlane {
     bool public circuitBreakerTripped;
     mapping(bytes32 => bool) public pausedModel;
     mapping(bytes32 => bool) public vetoedProposal;
+    mapping(bytes32 => bool) public permanentSafetyVeto;
+    mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
     mapping(bytes32 => bool) public allowedModels;
 
     uint64 public windowDuration;
@@ -86,6 +112,13 @@ contract SafetyPlane is ISafetyPlane {
         emit AuthorizedGateUpdated(gate);
     }
 
+    /// @notice Configura o contrato ISignatureVerifier usado para validar vetos assinados irreversíveis.
+    function setSignatureVerifier(ISignatureVerifier verifier) external onlyAdmin {
+        if (address(verifier) == address(0)) revert ZeroAddress();
+        signatureVerifier = verifier;
+        emit SignatureVerifierUpdated(address(verifier));
+    }
+
     /// @notice Define a versão ativa de política Aegis exigida para aprovar ações.
     function setActivePolicy(bytes32 policyId, uint256 version) external onlyAdmin {
         (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(policyId, version);
@@ -110,9 +143,97 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @notice Veta ou libera uma proposta específica sob controle de guardião.
+    /// @dev Nunca permite remover um `SAFETY_VETO` assinado já gravado no mapeamento append-only.
     function setProposalVeto(bytes32 proposalHash, bool vetoed) external onlyGuardian {
+        if (!vetoed && permanentSafetyVeto[proposalHash]) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
         vetoedProposal[proposalHash] = vetoed;
         emit ProposalVetoUpdated(proposalHash, vetoed, msg.sender);
+    }
+
+    /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO` irreversível.
+    function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode)
+        public
+        view
+        returns (bytes32)
+    {
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
+        return keccak256(
+            abi.encode("SAFETY_VETO", block.chainid, address(this), proposalHash, effectiveReason)
+        );
+    }
+
+    /// @notice Registra um `SAFETY_VETO` assinado irreversível validado via `ISignatureVerifier`.
+    /// @dev Append-only: uma vez gravado para `proposalHash`, nenhum mutador `onlyGuardian` pode removê-lo
+    ///      nem sobrescrever seu registro assinado.
+    function recordSignedSafetyVeto(
+        bytes32 proposalHash,
+        bytes32 reasonCode,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme
+    ) external returns (bytes32 vetoHash) {
+        if (address(signatureVerifier) == address(0)) revert SignatureVerifierNotSet();
+        if (proposalHash == bytes32(0) || signature.length == 0 || pubkey.length == 0) {
+            revert InvalidVetoSignature();
+        }
+        if (permanentSafetyVeto[proposalHash]) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
+
+        address guardianSigner;
+        if (pubkey.length == 20) {
+            // Conversão segura para bytes20 porque pubkey.length == 20 foi validado acima.
+            // forge-lint: disable-next-line(unsafe-typecast)
+            guardianSigner = address(bytes20(pubkey));
+            if (!guardians[guardianSigner]) revert Unauthorized();
+        } else {
+            if (!guardians[msg.sender]) revert Unauthorized();
+            guardianSigner = msg.sender;
+        }
+
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
+        bytes32 digest = computeSignedVetoDigest(proposalHash, effectiveReason);
+
+        (bool valid, bytes32 verifyReason) =
+            signatureVerifier.verify(digest, signature, pubkey, signatureScheme);
+        if (!valid || verifyReason != ReasonCodes.APPROVED) {
+            revert InvalidVetoSignature();
+        }
+
+        vetoHash = digest;
+        permanentSafetyVeto[proposalHash] = true;
+        vetoedProposal[proposalHash] = true;
+        _signedSafetyVetos[proposalHash] = SignedSafetyVeto({
+            active: true,
+            vetoHash: vetoHash,
+            guardian: guardianSigner,
+            reasonCode: effectiveReason,
+            signatureScheme: signatureScheme,
+            signature: signature,
+            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            recordedAt: uint64(block.timestamp)
+        });
+
+        emit SignedSafetyVetoRecorded(
+            proposalHash, vetoHash, guardianSigner, effectiveReason, signatureScheme
+        );
+    }
+
+    /// @notice Retorna verdadeiro se a proposta possuir um `SAFETY_VETO` assinado irreversível.
+    function hasPermanentSafetyVeto(bytes32 proposalHash) external view returns (bool) {
+        return permanentSafetyVeto[proposalHash];
+    }
+
+    /// @notice Retorna o registro imutável do `SAFETY_VETO` assinado para uma proposta.
+    function getSignedSafetyVeto(bytes32 proposalHash)
+        external
+        view
+        returns (SignedSafetyVeto memory)
+    {
+        return _signedSafetyVetos[proposalHash];
     }
 
     /// @notice Inclui ou remove um modelId da lista de permissão (allowlist).
@@ -142,6 +263,11 @@ contract SafetyPlane is ISafetyPlane {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
+        // 0. Veto assinado irreversível (SAFETY_VETO) — prioridade máxima, imune a setProposalVeto
+        if (permanentSafetyVeto[proposalHash]) {
+            return (false, ReasonCodes.SAFETY_VETO);
+        }
+
         // 1. Disjuntor global de guardiões (fail-closed)
         if (circuitBreakerTripped) {
             return (false, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
@@ -209,6 +335,16 @@ contract SafetyPlane is ISafetyPlane {
         }
 
         return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @dev Delegação compatível com ActionGate M1.
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32)
+        external
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        return isActionAllowed(proposalHash, modelId);
     }
 
     function _effectiveBudget(bytes32 modelId) private view returns (uint256) {
