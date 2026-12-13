@@ -1,4 +1,6 @@
 name: windows-msi
+# CI smoke-test workflow producing UNSIGNED PREVIEW artifacts only.
+# Authenticode-signed and Cosign-attested Windows releases are built exclusively by `.github/workflows/windows-release.yml`.
 on:
   push:
     branches: [main]
@@ -14,15 +16,19 @@ concurrency:
 
 jobs:
   windows-msi:
+    name: windows-msi-unsigned-ci-verify
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - name: Setup Rust CI (1.96.0 + wasm32 + wasm-pack@0.14.0 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
+          toolchain: "1.96.0"
           targets: wasm32-unknown-unknown
+          tools: wasm-pack@0.14.0
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11.25.0
@@ -81,14 +87,43 @@ jobs:
           if (Test-Path (Join-Path $installDir 'Arkhe.exe')) {
             throw 'Arkhe.exe still present after msiexec uninstall.'
           }
-      - name: Upload Windows MSI, ZIP, and SHA256SUMS artifacts
+      - name: Mark artifacts as unsigned preview builds
+        shell: pwsh
+        run: |
+          $notice = @"
+          UNSIGNED PREVIEW BUILD — NOT FOR PRODUCTION OR EXTERNAL DISTRIBUTION
+          Workflow: .github/workflows/windows-msi.yml
+          Commit: $env:GITHUB_SHA
+          Authenticode Signature: NONE (unsigned CI smoke-test build)
+          Cosign OIDC Attestation: NONE
+          For signed and attested Windows releases, use .github/workflows/windows-release.yml.
+          "@
+          Set-Content -Path 'dist/UNSIGNED-PREVIEW.txt' -Value $notice -Encoding UTF8
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Windows MSI Build: Unsigned Preview Artifact`n`n- This CI workflow produces **unsigned preview** artifacts for installer smoke-testing only.`n- Signed and Cosign-attested releases are produced exclusively by ``.github/workflows/windows-release.yml``."
+          }
+      - name: Upload unsigned preview Windows MSI, ZIP, and SHA256SUMS artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: arkhe-windows-msi-${{ github.run_attempt }}
+          name: arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}
           path: |
             dist/Arkhe-0.1.0-windows-x64.msi
             dist/Arkhe-0.1.0-windows-x64.zip
             dist/SHA256SUMS.json
             dist/Arkhe-0.1.0-windows-x64.sha256.json
+            dist/UNSIGNED-PREVIEW.txt
           if-no-files-found: error
           retention-days: 30
+
+  attest-windows-msi:
+    name: Checksum & Attest Windows MSI Artifacts
+    needs: windows-msi
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-artifact-attest.yml@bbd41831c9f3aa183146f5fcfcfd2dbbb0067d7c
+    with:
+      artifact_pattern: arkhe-windows-msi-${{ github.run_attempt }}
+      output_artifact_name: arkhe-windows-msi-attested-${{ github.run_attempt }}

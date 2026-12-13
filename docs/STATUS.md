@@ -1,20 +1,14 @@
 # Status
 
-<!-- BEGIN GENERATED:release-gates -->
-## Painel de Portões de Release (gerado automaticamente do ledger de evidências)
+## Endurecimento de portões de CI e trilhas de release em camadas (`Technical Preview` vs `Commercial GA`) — 13/12/2026
 
-> Bloco gerado automaticamente por `python scripts/check_release_gates.py --sync` a partir de [`config/release-gates.json`](../config/release-gates.json) e do verificador offline [`scripts/verify_release_evidence.py`](../scripts/verify_release_evidence.py). Edições manuais neste bloco são rejeitadas pelo CI.
-
-| Portão | Prontidão de Código | Evidência Externa | Status Geral | Evidências Verificadas |
-|---|---|---|---|---|
-| **M1 / Gate 0** — Auditoria independente | `READY` | `OPEN` | `OPEN` | `0` relatórios válidos · `0` bundles assinados |
-| **M4 / Gate 1** — Primeiro cliente pagante | `READY` | `OPEN` | `OPEN` | `0/10` entrevistas · `0` integrações de parceiros · `0` clientes pagantes · `0` bundles assinados |
-| **Salesforce CRM Bridge** — Sandbox real | `READY` | `OPEN` | `OPEN` | `org_compilation_verified=false` · `0` bundles assinados |
-| **Perfil On-Prem** — 6 ensaios operacionais | `READY` | `OPEN` | `OPEN` | `0/6` ensaios verificados · `0` bundles assinados |
-
-- **Verificador canônico Gate 0:** [`packaging/core/scripts/verify_gate0_report.py`](../packaging/core/scripts/verify_gate0_report.py) · **Workflow agregador:** [`.github/workflows/release-train-gate.yml`](../.github/workflows/release-train-gate.yml)
-- **Faturamento comercial (`M4`):** `bill_commercial` (`status: "issued"`, `collects_payment: true`) em `packaging/core/crates/arkhe-platform/src/lib.rs` e `BillingLedger::build_invoice` em `packaging/core/crates/arkhe-platform/src/billing.rs` (prontidão de código não substitui pagamento externo).
-<!-- END GENERATED:release-gates -->
+- **Fingerprint de atualidade dos portões e workflows de release**: `release-status-fingerprint: defb5ebad59c9226` (validado automaticamente por `scripts/check_release_gates.py --check` sempre que `config/release-gates.json` ou os workflows de release em `.github/workflows/` forem alterados).
+- **Normalização de erros do wrapper Gate 0 (`scripts/check_gate0_report.py`)**: corrigido `_format_legacy_error` para traduzir as mensagens em português de `packaging/core/scripts/verify_gate0_report.py`, restaurando os **17/17** testes verdes em `scripts/tests/test_check_gate0_report.py` e `scripts/tests/test_gate0_report_verify.py` (executados em [`.github/workflows/gate0-report-verify.yml`](../.github/workflows/gate0-report-verify.yml)).
+- **Workflows Windows fixados por commit SHA e atestação Cosign OIDC**: fixadas todas as ações externas em [`.github/workflows/windows-release.yml`](../.github/workflows/windows-release.yml) (`Swatinem/rust-cache` e `taiki-e/install-action`) e [`.github/workflows/windows-msi.yml`](../.github/workflows/windows-msi.yml) (`taiki-e/install-action`) em commit SHAs imutáveis de 40 caracteres. Adicionado o job `sign-and-attest-windows` sem checkout em `windows-release.yml` para assinar `SHA256SUMS.json` via Cosign OIDC keyless e emitir atestações Sigstore OIDC para `SHA256SUMS.json` e instaladores Windows; artefatos de `windows-msi.yml` agora são marcados explicitamente como builds de preview não assinados (`unsigned preview`).
+- **Salesforce CRM Bridge fail-closed em tags de release e execuções manuais**: atualizado [`.github/workflows/salesforce-crm-bridge.yml`](../.github/workflows/salesforce-crm-bridge.yml) para encerrar com erro (fail-closed) quando os segredos de `validation-qa` estiverem ausentes em tags de release, `workflow_dispatch` ou `schedule`, mantendo a validação offline não bloqueante em pull requests e preservando intactas as proteções de revisores obrigatórios dos ambientes `integration-qa` e `production`.
+- **Política de trilhas `release_tier` em [`config/release-gates.json`](../config/release-gates.json)**:
+  - **`Technical Preview` (`technical_preview`)**: prontidão de código e CI **READY** (testes Gate 0 verdes, workflows Windows fixados por SHA com assinatura Authenticode + atestação Cosign OIDC); elegibilidade geral permanece **OPEN** enquanto o portão externo **M1 / Gate 0** (`0` relatórios válidos de terceiro independente) estiver aberto. Releases **Technical Preview** nunca alegam prontidão de produção, fechamento de **M4** nem validação em org Salesforce.
+  - **`Commercial GA` (`commercial_ga`)**: permanece **OPEN** — exige fechamento prévio de `Technical Preview` mais **M4 / Gate 1** (`0/10` entrevistas de descoberta, `0` integrações de parceiros e `0` clientes pagantes em [`docs/mercado/design-partners.md`](mercado/design-partners.md)), validação real em org sandbox do **Salesforce CRM Bridge** (`org_compilation_verified: false`) e os **6 sign-offs operacionais** (`0/6` concluídos) registrados em [`packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md`](../packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md).
 
 ## Automated Cosign, kind admission, and native C2PA CI gates — 2026-12-11
 

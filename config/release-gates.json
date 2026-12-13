@@ -6,6 +6,68 @@
   "evidence_ledger_dir": "evidence/release-ledger",
   "release_train_workflow": ".github/workflows/release-train-gate.yml",
   "closeout_checklist": "docs/RELEASE-GATE-CLOSEOUT.md",
+  "release_tier": {
+    "technical_preview": {
+      "name": "Technical Preview (Alpha)",
+      "description": "Hardened signed and attested technical evaluation builds for external auditors and design partners; never claims Commercial GA, M4 closure, or Salesforce org validation.",
+      "claims_production_readiness": false,
+      "required_gates": [
+        "ci_gates_green",
+        "signed_and_attested_builds",
+        "M1"
+      ],
+      "code_readiness": {
+        "status": "READY",
+        "gate0_workflow": ".github/workflows/gate0-report-verify.yml",
+        "release_workflows": [
+          ".github/workflows/arkhe-verify-release.yml",
+          ".github/workflows/windows-release.yml"
+        ],
+        "unsigned_preview_workflows": [
+          ".github/workflows/windows-msi.yml"
+        ],
+        "windows_workflows_sha_pinned": true,
+        "cosign_oidc_attestation_configured": true,
+        "windows_msi_marked_unsigned_preview": true
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "blocking_gates": [
+          "M1"
+        ]
+      },
+      "eligible": false,
+      "status": "OPEN"
+    },
+    "commercial_ga": {
+      "name": "Commercial GA (Production)",
+      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, and all 6 on-prem operational sign-offs.",
+      "claims_production_readiness": true,
+      "required_gates": [
+        "technical_preview",
+        "M4",
+        "salesforce_crm_bridge",
+        "onprem_production_signoffs"
+      ],
+      "onprem_signoffs": {
+        "source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md#6-pre-onboarding-operational-sign-off-ledger",
+        "required_count": 6,
+        "completed_count": 0,
+        "status": "OPEN"
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "blocking_gates": [
+          "technical_preview",
+          "M4",
+          "salesforce_crm_bridge",
+          "onprem_production_signoffs"
+        ]
+      },
+      "eligible": false,
+      "status": "OPEN"
+    }
+  },
   "gates": {
     "M1": {
       "name": "Gate 0 — Independent Third-Party Verification",
@@ -68,20 +130,83 @@
       },
       "overall_status": "OPEN"
     },
-    "onprem_production_profile": {
-      "name": "On-Prem Single-Host Profile — 6 Operational Rehearsals",
+    "onprem_operational_signoffs": {
+      "name": "On-Prem Production Profile — 6 Pre-Onboarding Operational Sign-Offs",
       "code_readiness": {
         "status": "READY",
         "profile_doc": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md",
-        "rehearsal_script": "packaging/core/deploy/pg-backup-restore-rehearsal.sh",
-        "prometheus_alerts": "packaging/core/deploy/prometheus-alerts.yaml"
+        "required_signoffs_count": 6,
+        "found_signoffs_count": 6
       },
       "external_evidence": {
         "status": "OPEN",
-        "rehearsals_required_count": 6,
-        "rehearsals_verified_count": 0,
-        "signed_evidence_bundles": [],
-        "evidence_schema": "schemas/release-evidence/onprem-rehearsals.v1.schema.json"
+        "completed_signoffs_count": 0,
+        "required_signoffs_count": 6,
+        "pending_signoffs": [
+          "CI PostgreSQL tests (`0` skips)",
+          "KMS custody (`external-signer`)",
+          "Secret rotation dry-run",
+          "Prometheus alert firing",
+          "PostgreSQL restore rehearsal",
+          "Meter/DB reconciliation"
+        ],
+        "signoffs": [
+          {
+            "gate": "CI PostgreSQL tests (`0` skips)",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          },
+          {
+            "gate": "KMS custody (`external-signer`)",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          },
+          {
+            "gate": "Secret rotation dry-run",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          },
+          {
+            "gate": "Prometheus alert firing",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          },
+          {
+            "gate": "PostgreSQL restore rehearsal",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          },
+          {
+            "gate": "Meter/DB reconciliation",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          }
+        ],
+        "evidence_source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
+      },
+      "overall_status": "OPEN"
+    },
+    "windows_signed_release": {
+      "name": "Windows Signed Release — Authenticode & Cosign OIDC Attestation",
+      "code_readiness": {
+        "status": "READY",
+        "release_workflow": ".github/workflows/windows-release.yml",
+        "msi_ci_workflow": ".github/workflows/windows-msi.yml",
+        "all_actions_pinned": true,
+        "cosign_attestation_job_present": true,
+        "authenticode_verification_present": true,
+        "msi_ci_labeled_unsigned": true
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "verified_release_attestations": [],
+        "verified_release_attestation_count": 0
       },
       "overall_status": "OPEN"
     }

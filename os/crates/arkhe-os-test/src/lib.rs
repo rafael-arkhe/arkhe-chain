@@ -1,9 +1,0 @@
-//! arkhe-test: Pipeline contínuo de testes, falsificação adversarial e verificação de invariantes.
-
-pub mod afir_retrieval;
-pub mod harness;
-pub mod invariants;
-pub mod pipeline;
-pub mod policies;
-pub mod reports;
-pub mod vectors;
