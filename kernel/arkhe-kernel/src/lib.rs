@@ -433,6 +433,39 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self.enforce_capability_gate
     }
 
+    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate
+    /// across exact target digest scope, policy_id scope, or wildcard `"*"`.
+    pub fn check_work_capability_for_policy(
+        &self,
+        intent: &WorkIntent,
+        policy: &PolicyBinding,
+        now: u64,
+    ) -> GateDecision {
+        let action = intent_action_name(&intent.intent_type);
+        let target_scope = intent.target.to_hex();
+        match self
+            .capability_gate
+            .decide(&intent.requested_by, action, &target_scope, now)
+        {
+            GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            } => match self.capability_gate.decide(
+                &intent.requested_by,
+                action,
+                policy.policy_id.as_str(),
+                now,
+            ) {
+                GateDecision::Deny {
+                    reason: DenyReason::NoCapability,
+                } => self
+                    .capability_gate
+                    .decide(&intent.requested_by, action, "*", now),
+                other => other,
+            },
+            other => other,
+        }
+    }
+
     /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate.
     ///
     /// Checks exact target digest scope first; if denied as `NoCapability`, falls back
