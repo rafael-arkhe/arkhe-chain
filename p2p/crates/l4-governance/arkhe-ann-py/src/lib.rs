@@ -319,39 +319,27 @@ impl PyWindingAccumulatorState {
         }
     }
 
-    #[pyo3(signature = (state_delta, metrics = None))]
-    fn wind_step(
-        &mut self,
-        state_delta: &[u8],
-        metrics: Option<&PyStepMetrics>,
-    ) -> PyResult<String> {
-        let step_metrics = metrics
-            .map(|m| m.inner)
-            .unwrap_or_else(|| RustStepMetrics::new(0, 0, 0));
+    fn wind_step(&mut self, state_delta: &[u8], metrics: &PyStepMetrics) -> PyResult<String> {
         let next = self
             .inner
-            .wind_step(state_delta, &step_metrics)
+            .wind_step(state_delta, &metrics.inner)
             .map_err(ann_spec_error_to_py)?;
         Ok(next.to_hex())
     }
 
-    #[pyo3(signature = (previous_hash_hex, delta, expected_hash_hex, step, metrics = None))]
     fn verify_state_transition(
         &self,
         previous_hash_hex: &str,
         delta: &[u8],
         expected_hash_hex: &str,
         step: u64,
-        metrics: Option<&PyStepMetrics>,
+        metrics: &PyStepMetrics,
     ) -> PyResult<bool> {
         let prev = parse_digest_hex("previous_hash", previous_hash_hex)?;
         let expected = parse_digest_hex("expected_hash", expected_hash_hex)?;
-        let step_metrics = metrics
-            .map(|m| m.inner)
-            .unwrap_or_else(|| RustStepMetrics::new(0, 0, 0));
         Ok(self
             .inner
-            .verify_state_transition(&prev, delta, &expected, step, &step_metrics)
+            .verify_state_transition(&prev, delta, &expected, step, &metrics.inner)
             .is_ok())
     }
 

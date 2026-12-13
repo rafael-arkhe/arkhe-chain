@@ -120,14 +120,29 @@ class CheckGate0ReportTests(unittest.TestCase):
         path = self._write_temp(build_valid_report(auditor="rafael-arkhe"))
         result = checker.check_gate0_report(path, RESULTS_MD)
         self.assertFalse(result.ok)
-        self.assertTrue(any("independent third party" in e for e in result.errors))
+        self.assertIn("GATE0_AUTHOR_SELF_AUDIT", result.error_codes)
+        self.assertTrue(
+            any(
+                d["code"] == "GATE0_AUTHOR_SELF_AUDIT" and d["section"] == 1 and d["field"] == "auditor"
+                for d in result.error_details
+            )
+        )
 
     def test_rejects_wrong_sha256_digest(self) -> None:
         bad_sha = "0" * 64
         path = self._write_temp(build_valid_report(zip_sha=bad_sha))
         result = checker.check_gate0_report(path, RESULTS_MD)
         self.assertFalse(result.ok)
-        self.assertTrue(any("SHA-256 mismatch" in e for e in result.errors))
+        self.assertIn("GATE0_SHA256_MISMATCH", result.error_codes)
+        self.assertTrue(
+            any(
+                d["code"] == "GATE0_SHA256_MISMATCH"
+                and d["section"] == 2
+                and d["expected"] == LINUX_SHA
+                and d["actual"] == bad_sha
+                for d in result.error_details
+            )
+        )
 
     def test_rejects_mismatched_exit_code_or_verdict(self) -> None:
         tampered = build_valid_report().replace(
@@ -138,8 +153,20 @@ class CheckGate0ReportTests(unittest.TestCase):
         result = checker.check_gate0_report(path, RESULTS_MD)
         self.assertFalse(result.ok)
         self.assertEqual(result.commands_verified, 8)
-        self.assertTrue(any("row #9: expected overall=FAIL" in e for e in result.errors))
-        self.assertTrue(any("row #9: expected exit=1" in e for e in result.errors))
+        self.assertIn("GATE0_VERDICT_OVERALL_MISMATCH", result.error_codes)
+        self.assertIn("GATE0_VERDICT_EXIT_CODE_MISMATCH", result.error_codes)
+        self.assertTrue(
+            any(
+                d["code"] == "GATE0_VERDICT_OVERALL_MISMATCH" and d["row"] == 9 and d["expected"] == "FAIL"
+                for d in result.error_details
+            )
+        )
+        self.assertTrue(
+            any(
+                d["code"] == "GATE0_VERDICT_EXIT_CODE_MISMATCH" and d["row"] == 9 and d["expected"] == 1
+                for d in result.error_details
+            )
+        )
 
     def test_rejects_untouched_expected_exit_hint(self) -> None:
         tampered = build_valid_report().replace("`0` (esperado `0`)", "(esperado `0`)", 1)
@@ -147,7 +174,16 @@ class CheckGate0ReportTests(unittest.TestCase):
         result = checker.check_gate0_report(path, RESULTS_MD)
         self.assertFalse(result.ok)
         self.assertEqual(result.commands_verified, 8)
-        self.assertTrue(any("row #1: expected exit=0" in e for e in result.errors))
+        self.assertIn("GATE0_VERDICT_EXIT_CODE_MISMATCH", result.error_codes)
+        self.assertTrue(
+            any(
+                d["code"] == "GATE0_VERDICT_EXIT_CODE_MISMATCH"
+                and d["row"] == 1
+                and d["expected"] == 0
+                and d["actual"] is None
+                for d in result.error_details
+            )
+        )
 
     def test_require_sigstore_flag(self) -> None:
         path = self._write_temp(build_valid_report(sigstore_pass=False))
@@ -158,7 +194,7 @@ class CheckGate0ReportTests(unittest.TestCase):
 
         strict = checker.check_gate0_report(path, RESULTS_MD, require_sigstore=True)
         self.assertFalse(strict.ok)
-        self.assertTrue(any("--require-sigstore" in e for e in strict.errors))
+        self.assertIn("GATE0_SIGSTORE_REQUIRED", strict.error_codes)
 
     def test_cli_json_output(self) -> None:
         path = self._write_temp(build_valid_report())
@@ -170,9 +206,12 @@ class CheckGate0ReportTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         payload = json.loads(proc.stdout)
+        self.assertEqual(payload["schema"], "arkhe-gate0-report-check/v2")
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["commands_verified"], 9)
         self.assertEqual(payload["zip_name"], LINUX_ZIP)
+        self.assertEqual(payload["error_codes"], [])
+        self.assertEqual(payload["error_details"], [])
 
 
 if __name__ == "__main__":

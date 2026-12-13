@@ -8,7 +8,9 @@ pub use bft::{
     QuorumCertificate, ValidatorSet,
 };
 pub use gate::{
-    GovernanceExecutionGate, GovernanceGateError, HumanQuorumAttestation, ProposalScope,
+    GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
+    HumanQuorumAttestation, ProposalScope, DEFAULT_ATTESTATION_MAX_AGE_SECS,
+    DEFAULT_ATTESTATION_MAX_FUTURE_SKEW_SECS,
 };
 pub use proposal::{ProposalVerdict, SelfImprovementProposal};
 pub use reputation::{AgentReputation, AgentReputationTracker, MAX_REPUTATION_BPS};

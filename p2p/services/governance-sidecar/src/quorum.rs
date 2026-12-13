@@ -1,18 +1,16 @@
 use crate::gate::{
     GateAction, GateDecision, MetacognitiveGate, MetacognitiveProfile, VerificationOutcome,
 };
-use crate::lease::{
-    verify_ed25519_hex, GateDecisionLease, HumanQuorumCertificate, HumanQuorumSignature,
-    LeaseError, SidecarVerifier,
-};
+use crate::lease::{GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier};
 use crate::ledger::{AuditEventType, AuditLedger, LedgerError};
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
 };
 use arkhe_core::Digest32;
 use arkhe_openclaw::{
-    BftConsensusSimulator, BftError, BftRoundState, BftVote, ProposalVerdict,
-    SelfImprovementProposal,
+    BftConsensusSimulator, BftError, BftRoundState, BftVote, GovernanceExecutionGate,
+    GovernanceExecutionPermit, GovernanceGateError, HumanQuorumAttestation, ProposalVerdict,
+    SelfImprovementProposal, ValidatorSet,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -22,10 +20,15 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+pub const SIDECAR_CHAIN_ID: &str = "arkhe-governance-sidecar";
+pub const SIDECAR_INITIAL_EPOCH: u64 = 1;
+
 #[derive(Error, Debug)]
 pub enum GovernanceError {
     #[error("Erro BFT: {0}")]
     Bft(#[from] BftError),
+    #[error("Erro do portão de execução OpenClaw: {0}")]
+    Gate(#[from] GovernanceGateError),
     #[error("Erro de lease ou quórum: {0}")]
     Lease(#[from] LeaseError),
     #[error("Erro de ledger de auditoria: {0}")]
@@ -54,12 +57,12 @@ pub struct GovernanceConfig {
 pub struct ProposalRecord {
     pub proposal: SelfImprovementProposal,
     pub evidence_hash: String,
-    pub is_protected: bool,
     pub round: u64,
     pub verdict: ProposalVerdict,
     pub bft_state: BftRoundState,
-    pub human_signatures: Vec<HumanQuorumSignature>,
+    pub human_attestations: Vec<HumanQuorumAttestation>,
     pub human_quorum_certificate: Option<HumanQuorumCertificate>,
+    pub execution_permit: Option<GovernanceExecutionPermit>,
 }
 
 /// Outcome of submitting or updating a `SelfImprovementProposal`.
@@ -71,18 +74,21 @@ pub struct ProposalEvaluationResult {
     pub human_signatures_collected: usize,
     pub human_quorum_threshold: usize,
     pub human_quorum_certificate: Option<HumanQuorumCertificate>,
+    pub execution_permit: Option<GovernanceExecutionPermit>,
     pub lease: Option<GateDecisionLease>,
 }
 
 /// Unified Rust governance authority embedding:
 /// - `MetacognitiveGate` (L4 metacognitive & teleological enforcement)
 /// - `BftConsensusSimulator` (`arkhe-openclaw`)
+/// - `GovernanceExecutionGate` (`arkhe-openclaw`, fail-closed Invariant I-07)
 /// - `verify_rsi_evidence_bundle` (`arkhe-ann-spec`)
-/// - Invariant I-07 human Ed25519 quorum enforcement
 /// - Append-only hash-chained `AuditLedger`
 pub struct GovernanceEngine {
     signing_key: SigningKey,
     gate: MetacognitiveGate,
+    execution_gate: GovernanceExecutionGate,
+    validator_set: ValidatorSet,
     bft: BftConsensusSimulator,
     human_operators: HashMap<String, VerifyingKey>,
     human_quorum_threshold: usize,
@@ -96,20 +102,10 @@ pub struct GovernanceEngine {
 
 impl GovernanceEngine {
     pub fn new(config: GovernanceConfig) -> Result<Self, GovernanceError> {
-        if config.human_operators.is_empty() {
-            return Err(GovernanceError::InvalidHumanQuorumConfig(
-                "ao menos um operador humano registrado é obrigatório".to_string(),
-            ));
-        }
-        if config.human_quorum_threshold == 0
-            || config.human_quorum_threshold > config.human_operators.len()
-        {
-            return Err(GovernanceError::InvalidHumanQuorumConfig(format!(
-                "limiar de quórum humano inválido: threshold={}, operadores={}",
-                config.human_quorum_threshold,
-                config.human_operators.len()
-            )));
-        }
+        let execution_gate = GovernanceExecutionGate::new(
+            config.human_operators.clone(),
+            config.human_quorum_threshold,
+        )?;
         let trusted_telemetry_pubkeys = if config.trusted_telemetry_pubkeys.is_empty() {
             let mut keys: Vec<[u8; 32]> =
                 config.validators.values().map(|vk| vk.to_bytes()).collect();
@@ -122,13 +118,13 @@ impl GovernanceEngine {
             config.trusted_telemetry_pubkeys
         };
         let convergence_bounds = ConvergenceBounds::default();
-        let validator_set = arkhe_openclaw::ValidatorSet::new(
-            "arkhe-governance-sidecar",
-            1,
+        let validator_set = ValidatorSet::new(
+            SIDECAR_CHAIN_ID,
+            SIDECAR_INITIAL_EPOCH,
             config.validators,
             config.byzantine_nodes,
         )?;
-        let bft = BftConsensusSimulator::new(validator_set)?;
+        let bft = BftConsensusSimulator::new(validator_set.clone())?;
         let ledger = match config.ledger_path {
             Some(path) => AuditLedger::open(path)?,
             None => AuditLedger::in_memory(),
@@ -140,6 +136,8 @@ impl GovernanceEngine {
                 convergence_bounds,
                 trusted_telemetry_pubkeys.clone(),
             ),
+            execution_gate,
+            validator_set,
             bft,
             human_operators: config.human_operators,
             human_quorum_threshold: config.human_quorum_threshold,
@@ -160,12 +158,21 @@ impl GovernanceEngine {
         hex::encode(self.signing_key.verifying_key().to_bytes())
     }
 
+    pub fn validator_set(&self) -> &ValidatorSet {
+        &self.validator_set
+    }
+
+    pub fn execution_gate(&self) -> &GovernanceExecutionGate {
+        &self.execution_gate
+    }
+
     pub fn verifier(&self) -> SidecarVerifier {
         SidecarVerifier::new(
             self.signing_key.verifying_key(),
             self.human_operators.clone(),
             self.human_quorum_threshold,
         )
+        .with_chain_context(self.validator_set.chain_id(), self.validator_set.epoch())
     }
 
     pub fn validator_count(&self) -> usize {
@@ -260,28 +267,59 @@ impl GovernanceEngine {
         Ok(entry.entry_hash)
     }
 
-    /// Submits a `SelfImprovementProposal` with optional `RsiEvidenceBundle` and BFT votes.
+    /// Submete uma `SelfImprovementProposal` com `RsiEvidenceBundle` opcional e votos BFT,
+    /// delegando toda autorização de execução ao `GovernanceExecutionGate` (`arkhe-openclaw`).
     ///
-    /// - If `evidence_bundle` is supplied, verifies it via `verify_rsi_evidence_bundle` and binds
-    ///   its `final_accumulator_hash` to the proposal.
-    /// - Casts any supplied `BftVote`s into `BftConsensusSimulator`.
-    /// - Under Invariant I-07, if `is_protected` is true (e.g. weight or constitutional update)
-    ///   or `requested_verdict == Some(ProposalVerdict::ApprovedByBft)` for a protected update
-    ///   without valid human quorum signatures, the verdict is forced to
-    ///   `ProposalVerdict::RequiresHumanQuorum` and NO commit lease is issued until human
-    ///   operators submit valid Ed25519 quorum signatures.
-    #[allow(clippy::too_many_arguments)]
+    /// - Rejeita imediatamente propostas com `proposal_id` adulterado (`!proposal.verify_id()`)
+    ///   ou `eval_verdict_hash == Digest32::ZERO`, registrando a rejeição no `AuditLedger`.
+    /// - Deriva o escopo estritamente de `proposal.scope` (autenticado pelo `proposal_id`).
+    /// - Para propostas `ProposalScope::Standard` com `QuorumCertificate` BFT válido, delega a
+    ///   `GovernanceExecutionGate::authorize_execution` antes de emitir `GateDecisionLease`.
+    /// - Para escopos protegidos (`ProtectedWeights`, `ConstitutionalAmendment`), nunca emite
+    ///   lease apenas com BFT; exige atestados humanos Ed25519 via `submit_human_quorum_signatures`.
     pub fn submit_proposal(
         &mut self,
         runtime_id: &str,
         proposal: SelfImprovementProposal,
         round: u64,
-        is_protected: bool,
         evidence_bundle: Option<&RsiEvidenceBundle>,
         bft_votes: Vec<BftVote>,
-        requested_verdict: Option<ProposalVerdict>,
     ) -> Result<ProposalEvaluationResult, GovernanceError> {
         let now = current_unix_timestamp();
+
+        if !proposal.verify_id() {
+            let expected = proposal.compute_id();
+            let err = GovernanceGateError::InvalidProposalId {
+                expected,
+                actual: proposal.proposal_id,
+            };
+            self.ledger.append(
+                AuditEventType::ProposalSubmitted,
+                runtime_id,
+                json!({
+                    "proposal_id": proposal.proposal_id.to_hex(),
+                    "scope": format!("{:?}", proposal.scope),
+                    "rejected_reason": err.to_string(),
+                }),
+                now,
+            )?;
+            return Err(GovernanceError::Gate(err));
+        }
+
+        if proposal.eval_verdict_hash == Digest32::ZERO {
+            let err = GovernanceGateError::ZeroEvalVerdictHash;
+            self.ledger.append(
+                AuditEventType::ProposalSubmitted,
+                runtime_id,
+                json!({
+                    "proposal_id": proposal.proposal_id.to_hex(),
+                    "scope": format!("{:?}", proposal.scope),
+                    "rejected_reason": err.to_string(),
+                }),
+                now,
+            )?;
+            return Err(GovernanceError::Gate(err));
+        }
 
         let evidence_hash = if let Some(bundle) = evidence_bundle {
             let trusted_hex: Vec<String> = self
@@ -304,24 +342,6 @@ impl GovernanceEngine {
             proposal.eval_verdict_hash.to_hex()
         };
 
-        // Reject attempts to assert ApprovedByBft for protected updates without human quorum.
-        if is_protected && requested_verdict == Some(ProposalVerdict::ApprovedByBft) {
-            self.ledger.append(
-                AuditEventType::ProposalSubmitted,
-                runtime_id,
-                json!({
-                    "proposal_id": proposal.proposal_id.to_hex(),
-                    "evidence_hash": evidence_hash,
-                    "is_protected": is_protected,
-                    "rejected_reason": "ApprovedByBft rejeitado para atualização protegida sem quórum humano",
-                }),
-                now,
-            )?;
-            return Err(GovernanceError::Lease(
-                LeaseError::ProtectedUpdateRequiresHumanQuorum,
-            ));
-        }
-
         for vote in bft_votes {
             self.bft.cast_vote(vote.clone())?;
             self.ledger.append(
@@ -337,23 +357,9 @@ impl GovernanceEngine {
         }
 
         let bft_state = self.bft.evaluate_proposal(&proposal.proposal_id, round);
-        let verdict = match bft_state {
-            BftRoundState::FinalizedReject => ProposalVerdict::Rejected,
-            BftRoundState::FinalizedCommit => {
-                if is_protected {
-                    ProposalVerdict::RequiresHumanQuorum
-                } else {
-                    ProposalVerdict::ApprovedByBft
-                }
-            }
-            BftRoundState::InProgress | BftRoundState::Timeout => {
-                if is_protected {
-                    ProposalVerdict::RequiresHumanQuorum
-                } else {
-                    ProposalVerdict::Pending
-                }
-            }
-        };
+        let verdict = self
+            .execution_gate
+            .evaluate_verdict(&bft_state, proposal.scope);
 
         let ledger_entry = self.ledger.append(
             AuditEventType::ProposalSubmitted,
@@ -363,7 +369,7 @@ impl GovernanceEngine {
                 "proposer_id": proposal.proposer_id,
                 "new_weights_cid": proposal.new_weights_cid,
                 "evidence_hash": evidence_hash,
-                "is_protected": is_protected,
+                "scope": format!("{:?}", proposal.scope),
                 "round": round,
                 "bft_state": format!("{bft_state:?}"),
                 "verdict": format!("{verdict:?}"),
@@ -371,40 +377,56 @@ impl GovernanceEngine {
             now,
         )?;
 
-        let lease = if verdict == ProposalVerdict::ApprovedByBft && !is_protected {
-            let lease_id = self.next_lease_id(runtime_id, now);
-            Some(GateDecisionLease::new_signed(
-                lease_id,
-                runtime_id.to_string(),
-                proposal.proposal_id.to_hex(),
-                evidence_hash.clone(),
-                GateDecision {
-                    allowed: true,
-                    action: GateAction::Continue,
-                    reason: "Proposta não protegida aprovada por quórum BFT.".to_string(),
-                    interrupt_signal: None,
-                    verdict: None,
-                    evidence_accumulator_hash: Some(evidence_hash.clone()),
-                    error: None,
-                },
-                now,
-                now + self.lease_ttl_secs,
-                ledger_entry.entry_hash,
-                &self.signing_key,
-            )?)
-        } else {
-            None
-        };
+        let mut execution_permit = None;
+        let mut lease = None;
+
+        if !proposal.scope.requires_human_quorum() {
+            if let Some(qc) = self.bft.quorum_certificate(&proposal.proposal_id, round) {
+                if qc.approve {
+                    let permit = self.execution_gate.authorize_execution(
+                        &proposal,
+                        qc,
+                        &self.validator_set,
+                        &[],
+                        now,
+                    )?;
+                    let lease_id = self.next_lease_id(runtime_id, now);
+                    let issued_lease = GateDecisionLease::new_signed(
+                        lease_id,
+                        runtime_id.to_string(),
+                        proposal.proposal_id.to_hex(),
+                        evidence_hash.clone(),
+                        GateDecision {
+                            allowed: true,
+                            action: GateAction::Continue,
+                            reason:
+                                "Proposta padrão autorizada por QuorumCertificate via GovernanceExecutionGate."
+                                    .to_string(),
+                            interrupt_signal: None,
+                            verdict: None,
+                            evidence_accumulator_hash: Some(evidence_hash.clone()),
+                            error: None,
+                        },
+                        now,
+                        now + self.lease_ttl_secs,
+                        ledger_entry.entry_hash,
+                        &self.signing_key,
+                    )?;
+                    execution_permit = Some(permit);
+                    lease = Some(issued_lease);
+                }
+            }
+        }
 
         let record = ProposalRecord {
             proposal: proposal.clone(),
             evidence_hash,
-            is_protected,
             round,
             verdict: verdict.clone(),
             bft_state: bft_state.clone(),
-            human_signatures: Vec::new(),
+            human_attestations: Vec::new(),
             human_quorum_certificate: None,
+            execution_permit: execution_permit.clone(),
         };
         self.proposals.insert(proposal.proposal_id, record);
 
@@ -415,20 +437,21 @@ impl GovernanceEngine {
             human_signatures_collected: 0,
             human_quorum_threshold: self.human_quorum_threshold,
             human_quorum_certificate: None,
+            execution_permit,
             lease,
         })
     }
 
-    /// Submits human operator Ed25519 signatures for a pending `RequiresHumanQuorum` proposal.
+    /// Submete atestados humanos Ed25519 (`HumanQuorumAttestation`) para uma proposta protegida.
     ///
-    /// Once `>= human_quorum_threshold` distinct registered human operators provide valid
-    /// Ed25519 signatures (and BFT has reached `FinalizedCommit`), the sidecar issues a
-    /// signed `HumanQuorumCertificate` and a signed `GateDecisionLease`.
+    /// Valida cada atestado via `GovernanceExecutionGate::verify_attestation` e só emite
+    /// `HumanQuorumCertificate` e `GateDecisionLease` após autorização bem-sucedida de
+    /// `GovernanceExecutionGate::authorize_execution` com um `QuorumCertificate` BFT verificado.
     pub fn submit_human_quorum_signatures(
         &mut self,
         runtime_id: &str,
         proposal_id_hex: &str,
-        signatures: Vec<HumanQuorumSignature>,
+        attestations: Vec<HumanQuorumAttestation>,
     ) -> Result<ProposalEvaluationResult, GovernanceError> {
         let now = current_unix_timestamp();
         let proposal_id = Digest32::from_hex(proposal_id_hex)
@@ -448,100 +471,142 @@ impl GovernanceEngine {
         }
 
         let mut existing_signers: HashSet<String> = record
-            .human_signatures
+            .human_attestations
             .iter()
-            .map(|s| s.operator_id.clone())
+            .map(|a| a.signer_id.clone())
             .collect();
-        let mut updated_signatures = record.human_signatures.clone();
+        let mut updated_attestations = record.human_attestations.clone();
 
-        for sig in signatures {
-            let operator_key = self.human_operators.get(&sig.operator_id).ok_or_else(|| {
-                GovernanceError::Lease(LeaseError::UnregisteredHumanOperator(
-                    sig.operator_id.clone(),
-                ))
-            })?;
-
-            let digest = HumanQuorumSignature::signing_digest(
-                &sig.operator_id,
+        for att in attestations {
+            if let Err(err) = self.execution_gate.verify_attestation(
                 &record.proposal,
-                &record.evidence_hash,
-            )?;
-            verify_ed25519_hex(operator_key, digest.as_bytes(), &sig.signature_hex)?;
-
-            if existing_signers.insert(sig.operator_id.clone()) {
+                &self.validator_set,
+                &att,
+                now,
+            ) {
                 self.ledger.append(
                     AuditEventType::HumanQuorumSignature,
-                    &sig.operator_id,
+                    &att.signer_id,
                     json!({
                         "proposal_id": proposal_id_hex,
                         "evidence_hash": record.evidence_hash,
-                        "operator_id": sig.operator_id,
+                        "signer_id": att.signer_id,
+                        "rejected_reason": err.to_string(),
                     }),
                     now,
                 )?;
-                updated_signatures.push(sig);
+                return Err(GovernanceError::Gate(err));
+            }
+
+            if existing_signers.insert(att.signer_id.clone()) {
+                self.ledger.append(
+                    AuditEventType::HumanQuorumSignature,
+                    &att.signer_id,
+                    json!({
+                        "proposal_id": proposal_id_hex,
+                        "evidence_hash": record.evidence_hash,
+                        "signer_id": att.signer_id,
+                        "chain_id": att.chain_id,
+                        "epoch": att.epoch,
+                        "scope": format!("{:?}", att.scope),
+                    }),
+                    now,
+                )?;
+                updated_attestations.push(att);
             }
         }
 
         let mut cert = record.human_quorum_certificate.clone();
+        let mut execution_permit = record.execution_permit.clone();
         let mut lease = None;
 
-        if updated_signatures.len() >= self.human_quorum_threshold
-            && record.bft_state == BftRoundState::FinalizedCommit
-        {
-            let cert_entry = self.ledger.append(
-                AuditEventType::HumanQuorumCertified,
-                runtime_id,
-                json!({
-                    "proposal_id": proposal_id_hex,
-                    "new_weights_cid": record.proposal.new_weights_cid,
-                    "evidence_hash": record.evidence_hash,
-                    "signers_count": updated_signatures.len(),
-                    "threshold": self.human_quorum_threshold,
-                }),
-                now,
-            )?;
+        if updated_attestations.len() >= self.human_quorum_threshold {
+            if let Some(qc) = self
+                .bft
+                .quorum_certificate(&record.proposal.proposal_id, record.round)
+            {
+                let permit = match self.execution_gate.authorize_execution(
+                    &record.proposal,
+                    qc,
+                    &self.validator_set,
+                    &updated_attestations,
+                    now,
+                ) {
+                    Ok(permit) => permit,
+                    Err(err) => {
+                        self.ledger.append(
+                            AuditEventType::HumanQuorumCertified,
+                            runtime_id,
+                            json!({
+                                "proposal_id": proposal_id_hex,
+                                "rejected_reason": err.to_string(),
+                            }),
+                            now,
+                        )?;
+                        return Err(GovernanceError::Gate(err));
+                    }
+                };
 
-            let issued_cert = HumanQuorumCertificate::new_signed(
-                &record.proposal,
-                record.evidence_hash.clone(),
-                self.human_quorum_threshold,
-                updated_signatures.clone(),
-                now,
-                cert_entry.entry_hash.clone(),
-                &self.signing_key,
-            )?;
+                let cert_entry = self.ledger.append(
+                    AuditEventType::HumanQuorumCertified,
+                    runtime_id,
+                    json!({
+                        "proposal_id": proposal_id_hex,
+                        "new_weights_cid": record.proposal.new_weights_cid,
+                        "evidence_hash": record.evidence_hash,
+                        "scope": format!("{:?}", record.proposal.scope),
+                        "signers_count": permit.verified_human_signers.len(),
+                        "threshold": self.human_quorum_threshold,
+                    }),
+                    now,
+                )?;
 
-            let lease_id = self.next_lease_id(runtime_id, now);
-            let issued_lease = GateDecisionLease::new_signed(
-                lease_id,
-                runtime_id.to_string(),
-                proposal_id_hex.to_string(),
-                record.evidence_hash.clone(),
-                GateDecision {
-                    allowed: true,
-                    action: GateAction::Continue,
-                    reason: "Quórum humano Ed25519 e BFT verificados sob Invariante I-07."
-                        .to_string(),
-                    interrupt_signal: None,
-                    verdict: None,
-                    evidence_accumulator_hash: Some(record.evidence_hash.clone()),
-                    error: None,
-                },
-                now,
-                now + self.lease_ttl_secs,
-                cert_entry.entry_hash,
-                &self.signing_key,
-            )?;
+                let issued_cert = HumanQuorumCertificate::new_signed(
+                    self.validator_set.chain_id().to_string(),
+                    self.validator_set.epoch(),
+                    &record.proposal,
+                    record.evidence_hash.clone(),
+                    self.human_quorum_threshold,
+                    updated_attestations.clone(),
+                    now,
+                    cert_entry.entry_hash.clone(),
+                    &self.signing_key,
+                )?;
 
-            cert = Some(issued_cert);
-            lease = Some(issued_lease);
+                let lease_id = self.next_lease_id(runtime_id, now);
+                let issued_lease = GateDecisionLease::new_signed(
+                    lease_id,
+                    runtime_id.to_string(),
+                    proposal_id_hex.to_string(),
+                    record.evidence_hash.clone(),
+                    GateDecision {
+                        allowed: true,
+                        action: GateAction::Continue,
+                        reason:
+                            "Quórum humano Ed25519 e QuorumCertificate BFT verificados via GovernanceExecutionGate (I-07)."
+                                .to_string(),
+                        interrupt_signal: None,
+                        verdict: None,
+                        evidence_accumulator_hash: Some(record.evidence_hash.clone()),
+                        error: None,
+                    },
+                    now,
+                    now + self.lease_ttl_secs,
+                    cert_entry.entry_hash,
+                    &self.signing_key,
+                )?;
+
+                cert = Some(issued_cert);
+                execution_permit = Some(permit);
+                lease = Some(issued_lease);
+            }
         }
 
-        let collected = updated_signatures.len();
+        let collected = updated_attestations.len();
         let stored = self.proposals.get_mut(&proposal_id).unwrap();
-        stored.human_signatures = updated_signatures;
+        stored.human_attestations = updated_attestations;
         stored.human_quorum_certificate = cert.clone();
+        stored.execution_permit = execution_permit.clone();
 
         Ok(ProposalEvaluationResult {
             proposal_id: proposal_id_hex.to_string(),
@@ -550,6 +615,7 @@ impl GovernanceEngine {
             human_signatures_collected: collected,
             human_quorum_threshold: self.human_quorum_threshold,
             human_quorum_certificate: cert,
+            execution_permit,
             lease,
         })
     }

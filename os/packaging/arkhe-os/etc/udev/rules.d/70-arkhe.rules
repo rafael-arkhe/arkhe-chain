@@ -1,5 +1,0 @@
-# TPM 2.0 device permissions for Arkhe OS
-KERNEL=="tpm[0-9]*", MODE="0660", GROUP="tss"
-KERNEL=="tpmrm[0-9]*", MODE="0660", GROUP="tss"
-# YubiKey / HSM device rules
-SUBSYSTEM=="usb", ATTR{idVendor}=="1050", MODE="0666", GROUP="plugdev"

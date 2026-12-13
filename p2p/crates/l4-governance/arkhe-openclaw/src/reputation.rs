@@ -1,15 +1,49 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
 pub const MAX_REPUTATION_BPS: u32 = 10_000;
 const DISPUTE_WEIGHT: u128 = 5;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AgentReputation {
     agent_id: String,
     successful_inferences: u64,
     disputed_inferences: u64,
+    #[serde(default)]
+    equivocation_slashes: u64,
     reputation_bps: u32, // bounded [0, 10_000]
+}
+
+#[derive(Deserialize)]
+struct AgentReputationRaw {
+    agent_id: String,
+    successful_inferences: u64,
+    disputed_inferences: u64,
+    #[serde(default)]
+    equivocation_slashes: u64,
+    reputation_bps: u32,
+}
+
+impl<'de> Deserialize<'de> for AgentReputation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = AgentReputationRaw::deserialize(deserializer)?;
+        if raw.reputation_bps > MAX_REPUTATION_BPS {
+            return Err(serde::de::Error::custom(format!(
+                "reputation_bps ({}) excede o limite máximo permitido ({})",
+                raw.reputation_bps, MAX_REPUTATION_BPS
+            )));
+        }
+        Ok(Self {
+            agent_id: raw.agent_id,
+            successful_inferences: raw.successful_inferences,
+            disputed_inferences: raw.disputed_inferences,
+            equivocation_slashes: raw.equivocation_slashes,
+            reputation_bps: raw.reputation_bps,
+        })
+    }
 }
 
 impl AgentReputation {
@@ -18,6 +52,7 @@ impl AgentReputation {
             agent_id,
             successful_inferences: 0,
             disputed_inferences: 0,
+            equivocation_slashes: 0,
             reputation_bps: MAX_REPUTATION_BPS,
         }
     }
@@ -32,6 +67,10 @@ impl AgentReputation {
 
     pub fn disputed_inferences(&self) -> u64 {
         self.disputed_inferences
+    }
+
+    pub fn equivocation_slashes(&self) -> u64 {
+        self.equivocation_slashes
     }
 
     pub fn reputation_bps(&self) -> u32 {
@@ -60,16 +99,26 @@ impl AgentReputation {
         self.update_score();
     }
 
+    /// Aplica penalidade severa de equivocação BFT: registra uma disputa e aplica corte
+    /// cumulativo de pelo menos 50% sobre a reputação do validador.
+    pub fn slash_equivocation(&mut self) {
+        self.disputed_inferences = self.disputed_inferences.saturating_add(1);
+        self.equivocation_slashes = self.equivocation_slashes.saturating_add(1);
+        self.update_score();
+    }
+
     fn update_score(&mut self) {
         let successes = u128::from(self.successful_inferences);
         let weighted_disputes = u128::from(self.disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
         let total = successes.saturating_add(weighted_disputes);
         let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
-        let bps = scaled
+        let base_bps = scaled
             .checked_div(total)
             .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(MAX_REPUTATION_BPS);
-        self.reputation_bps = bps.min(MAX_REPUTATION_BPS);
+            .unwrap_or(MAX_REPUTATION_BPS)
+            .min(MAX_REPUTATION_BPS);
+        let shift = u32::try_from(self.equivocation_slashes).unwrap_or(u32::MAX);
+        self.reputation_bps = if shift >= 32 { 0 } else { base_bps >> shift };
     }
 }
 
@@ -165,5 +214,49 @@ mod tests {
         let decoded_max: AgentReputation = arkhe_core::from_canonical_cbor(&encoded_max)
             .expect("maxed AgentReputation must deserialize from canonical CBOR");
         assert_eq!(decoded_max, rep);
+    }
+
+    #[test]
+    fn test_reputation_deserialization_rejects_out_of_bounds_bps() {
+        #[derive(Serialize)]
+        struct ForgedReputation {
+            agent_id: String,
+            successful_inferences: u64,
+            disputed_inferences: u64,
+            equivocation_slashes: u64,
+            reputation_bps: u32,
+        }
+
+        let forged = ForgedReputation {
+            agent_id: "agent-forged".into(),
+            successful_inferences: 100,
+            disputed_inferences: 0,
+            equivocation_slashes: 0,
+            reputation_bps: MAX_REPUTATION_BPS + 1,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&forged).unwrap();
+        let decoded: Result<AgentReputation, _> = arkhe_core::from_canonical_cbor(&encoded);
+        assert!(
+            decoded.is_err(),
+            "Desserialização de AgentReputation com reputation_bps > MAX_REPUTATION_BPS deve falhar"
+        );
+    }
+
+    #[test]
+    fn test_equivocation_slash_drops_veteran_reputation_by_at_least_50_percent() {
+        let mut rep = AgentReputation::new("veteran-validator".into());
+        rep.record_successes(10_000);
+        let before = rep.reputation_bps();
+        assert_eq!(before, MAX_REPUTATION_BPS);
+
+        rep.slash_equivocation();
+        assert_eq!(rep.disputed_inferences(), 1);
+        assert_eq!(rep.equivocation_slashes(), 1);
+        assert!(
+            rep.reputation_bps() <= before / 2,
+            "Corte de equivocação deve reduzir reputação em pelo menos 50% (antes={}, depois={})",
+            before,
+            rep.reputation_bps()
+        );
     }
 }

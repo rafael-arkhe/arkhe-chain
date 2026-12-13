@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Grip, Landmark, LayoutGrid, ShieldCheck } from 'lucide-react';
 import {
   getArkheSurfaces,
@@ -18,7 +18,7 @@ const SURFACE_ICONS = {
   govtech: Landmark,
 } as const;
 
-function resolveLauncherFocusIndex(
+export function resolveLauncherFocusIndex(
   currentIndex: number,
   key: string,
   itemCount: number,
@@ -38,12 +38,115 @@ function resolveLauncherFocusIndex(
   }
 }
 
+export interface LauncherKeyTransition {
+  readonly open: boolean;
+  readonly activeIndex: number;
+  readonly focusTarget: 'none' | 'trigger' | 'item';
+  readonly preventDefault: boolean;
+  readonly stopPropagation: boolean;
+}
+
+export function resolveTriggerKeyTransition(
+  open: boolean,
+  currentIndex: number,
+  key: string,
+  itemCount: number,
+): LauncherKeyTransition | null {
+  if (itemCount <= 0) return null;
+  const clampedCurrent = Math.max(0, Math.min(currentIndex, itemCount - 1));
+  if (key === 'ArrowDown') {
+    return {
+      open: true,
+      activeIndex: 0,
+      focusTarget: 'item',
+      preventDefault: true,
+      stopPropagation: false,
+    };
+  }
+  if (key === 'ArrowUp') {
+    return {
+      open: true,
+      activeIndex: itemCount - 1,
+      focusTarget: 'item',
+      preventDefault: true,
+      stopPropagation: false,
+    };
+  }
+  if (key === 'Enter' || key === ' ') {
+    if (open) {
+      return {
+        open: false,
+        activeIndex: clampedCurrent,
+        focusTarget: 'trigger',
+        preventDefault: true,
+        stopPropagation: false,
+      };
+    }
+    return {
+      open: true,
+      activeIndex: clampedCurrent,
+      focusTarget: 'item',
+      preventDefault: true,
+      stopPropagation: false,
+    };
+  }
+  if (key === 'Escape' && open) {
+    return {
+      open: false,
+      activeIndex: clampedCurrent,
+      focusTarget: 'trigger',
+      preventDefault: true,
+      stopPropagation: true,
+    };
+  }
+  return null;
+}
+
+export function resolveMenuKeyTransition(
+  activeIndex: number,
+  key: string,
+  itemCount: number,
+): LauncherKeyTransition | null {
+  if (key === 'Escape') {
+    return {
+      open: false,
+      activeIndex,
+      focusTarget: 'trigger',
+      preventDefault: true,
+      stopPropagation: true,
+    };
+  }
+  if (key === 'Tab') {
+    return {
+      open: false,
+      activeIndex,
+      focusTarget: 'none',
+      preventDefault: false,
+      stopPropagation: false,
+    };
+  }
+  const nextIndex = resolveLauncherFocusIndex(activeIndex, key, itemCount);
+  if (nextIndex >= 0) {
+    return {
+      open: true,
+      activeIndex: nextIndex,
+      focusTarget: 'item',
+      preventDefault: true,
+      stopPropagation: false,
+    };
+  }
+  return null;
+}
+
 /**
  * Shared 9-dot app launcher menu allowing authenticated users to switch
  * cleanly between Arkhe-Intra Core, Arkhe Enterprise, and Arkhe GovTech.
  */
 export function AppLauncher({ current, urls }: AppLauncherProps) {
-  const surfaces = getArkheSurfaces(urls);
+  const surfaces = useMemo(
+    () => getArkheSurfaces(urls),
+    [urls?.core, urls?.enterprise, urls?.govtech],
+  );
   const currentIndex = Math.max(
     0,
     surfaces.findIndex(surface => surface.id === current),
@@ -99,42 +202,29 @@ export function AppLauncher({ current, urls }: AppLauncherProps) {
   }
 
   function handleTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      openMenuAt(0);
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      openMenuAt(surfaces.length - 1);
-    } else if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      if (open) {
-        closeMenu(true);
-      } else {
-        openMenuAt(currentIndex);
-      }
-    } else if (event.key === 'Escape' && open) {
-      event.preventDefault();
-      event.stopPropagation();
-      closeMenu(true);
+    const transition = resolveTriggerKeyTransition(open, currentIndex, event.key, surfaces.length);
+    if (!transition) return;
+    if (transition.preventDefault) event.preventDefault();
+    if (transition.stopPropagation) event.stopPropagation();
+    if (transition.open) {
+      openMenuAt(transition.activeIndex);
+    } else {
+      closeMenu(transition.focusTarget === 'trigger');
     }
   }
 
   function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      closeMenu(true);
+    const transition = resolveMenuKeyTransition(activeIndex, event.key, surfaces.length);
+    if (!transition) return;
+    if (transition.preventDefault) event.preventDefault();
+    if (transition.stopPropagation) event.stopPropagation();
+    if (!transition.open) {
+      closeMenu(transition.focusTarget === 'trigger');
       return;
     }
-    if (event.key === 'Tab') {
-      closeMenu(false);
-      return;
-    }
-    const nextIndex = resolveLauncherFocusIndex(activeIndex, event.key, surfaces.length);
-    if (nextIndex >= 0) {
-      event.preventDefault();
-      setActiveIndex(nextIndex);
-      itemRefs.current[nextIndex]?.focus();
+    setActiveIndex(transition.activeIndex);
+    if (transition.focusTarget === 'item') {
+      itemRefs.current[transition.activeIndex]?.focus();
     }
   }
 

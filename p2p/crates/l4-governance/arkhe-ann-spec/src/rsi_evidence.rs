@@ -20,7 +20,7 @@ pub const DEFAULT_MAX_GRAD_NORM_FP: u64 = 10_000 * FIXED_POINT_SCALE;
 /// Canonical NIP-01 Nostr event kind for RSI telemetry bindings.
 pub const NOSTR_KIND_RSI_EVIDENCE: u64 = 39000;
 
-#[derive(Error, Debug, PartialEq, Eq)]
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum RsiEvidenceError {
     #[error("versão de esquema não suportada: esperado {expected}, obtido {actual}")]
     UnsupportedSchemaVersion { expected: String, actual: String },
@@ -605,6 +605,12 @@ fn validate_step_physical_bounds(
                 reason: "consecutive_loss_delta_exceeds_max".to_string(),
             });
         }
+        if ((payload.loss_delta_e6 as i128) - delta).abs() > 1 {
+            return Err(RsiEvidenceError::ConvergenceViolation {
+                step,
+                reason: "loss_delta_inconsistent".to_string(),
+            });
+        }
     }
     Ok(())
 }
@@ -773,11 +779,7 @@ pub fn verify_rsi_evidence_bundle_with_policy(
             });
         }
 
-        let metrics = StepMetrics::new(
-            record.payload.weight_norm_e6 as u64,
-            record.payload.loss_delta_e6,
-            record.payload.entropy_e6 as u64,
-        );
+        let metrics = record.payload.to_step_metrics(expected_step)?;
         let prev_hash = acc.accumulator_hash();
         let next_hash = acc.wind_step(&canonical_delta, &metrics).map_err(|_| {
             RsiEvidenceError::ConvergenceViolation {
@@ -1115,5 +1117,77 @@ mod tests {
             "unknown_bundle_field": "reject"
         });
         assert!(serde_json::from_value::<RsiEvidenceBundle>(bundle_json).is_err());
+    }
+
+    #[test]
+    fn test_validate_step_physical_bounds_enforces_loss_delta_consistency() {
+        let zero_hex = "00".repeat(32);
+        let bounds = ConvergenceBounds::default();
+        let make_payload =
+            |step_index: u64, loss_e6: i64, loss_delta_e6: i64| RsiStepDeltaPayload {
+                effective_rank_e6: 2_000_000,
+                entropy_e6: 1_000_000,
+                grad_norm_e6: 100_000,
+                loss_delta_e6,
+                loss_e6,
+                metric_delta_hash: zero_hex.clone(),
+                mode: "sharp".to_string(),
+                optimizer: "adam".to_string(),
+                param_delta_hash: zero_hex.clone(),
+                purity_e6: 500_000,
+                schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
+                script_version: "RSI-v3.3".to_string(),
+                step_index,
+                visibility_e6: 500_000,
+                weight_norm_e6: 1_000_000,
+            };
+
+        // Step 1 (prev_loss_e6 = None): consistency check does not apply.
+        let step1 = make_payload(1, 500_000, 0);
+        assert!(validate_step_physical_bounds(
+            &step1,
+            16,
+            1,
+            DEFAULT_MAX_GRAD_NORM_FP,
+            None,
+            &bounds,
+        )
+        .is_ok());
+
+        // Step 2: exact match and +/- 1 ULP rounding tolerance are accepted.
+        for delta_e6 in [-100_001, -100_000, -99_999] {
+            let p = make_payload(2, 400_000, delta_e6);
+            assert!(
+                validate_step_physical_bounds(
+                    &p,
+                    16,
+                    2,
+                    DEFAULT_MAX_GRAD_NORM_FP,
+                    Some(500_000),
+                    &bounds,
+                )
+                .is_ok(),
+                "expected tolerance acceptance for loss_delta_e6={delta_e6}"
+            );
+        }
+
+        // Step 2: divergence > 1 ULP must fail with loss_delta_inconsistent.
+        for forged_delta in [-100_002, -99_998, 0] {
+            let p = make_payload(2, 400_000, forged_delta);
+            assert_eq!(
+                validate_step_physical_bounds(
+                    &p,
+                    16,
+                    2,
+                    DEFAULT_MAX_GRAD_NORM_FP,
+                    Some(500_000),
+                    &bounds,
+                ),
+                Err(RsiEvidenceError::ConvergenceViolation {
+                    step: 2,
+                    reason: "loss_delta_inconsistent".to_string(),
+                })
+            );
+        }
     }
 }
