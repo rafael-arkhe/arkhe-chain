@@ -1,6 +1,5 @@
 @import "tailwindcss";
 @import "@arkhe/ui-tokens/tokens.css";
-@import "@angular/cdk/overlay-prebuilt.css";
 
 @layer base {
   :root {

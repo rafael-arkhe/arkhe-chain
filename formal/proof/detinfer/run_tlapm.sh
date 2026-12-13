@@ -90,12 +90,26 @@ STATUS=${PIPESTATUS[0]}
 set -e
 
 echo
-if [ "$STATUS" -eq 0 ] && grep -q "All .* obligations proved" "$SRC_DIR/tlapm.out"; then
-  echo "[OK] $(grep -o 'All .* obligations proved' "$SRC_DIR/tlapm.out")"
-  echo "     SpecSafety is machine-checked: THEOREM, non-bounded."
+if command -v python3 >/dev/null 2>&1 && [ -f "$SRC_DIR/verify_tlapm_log.py" ]; then
+  set +e
+  python3 "$SRC_DIR/verify_tlapm_log.py" --exit-code "$STATUS" --log "$SRC_DIR/tlapm.out"
+  VERIFY_STATUS=$?
+  set -e
 else
-  echo "[FAIL] tlapm exit $STATUS. The first failing step is the map of what to"
-  echo "       adjust; see README_tlapm.md for the two historical sticking points."
+  if [ "$STATUS" -eq 0 ] && grep -qE "All [1-9][0-9]* obligations? proved" "$SRC_DIR/tlapm.out"; then
+    echo "[OK] $(grep -oE 'All [1-9][0-9]* obligations? proved' "$SRC_DIR/tlapm.out" | tail -n 1)"
+    echo "     SpecSafety is machine-checked: THEOREM, non-bounded."
+    VERIFY_STATUS=0
+  else
+    echo "[FAIL] tlapm exit $STATUS or missing 'All <N> obligations proved' confirmation." >&2
+    VERIFY_STATUS=1
+  fi
+fi
+if [ "$VERIFY_STATUS" -ne 0 ]; then
+  echo "[FAIL] tlapm exit $STATUS (verifier exit $VERIFY_STATUS). The first failing step is the map of what to" >&2
+  echo "       adjust; see README_tlapm.md for the two historical sticking points." >&2
+  echo "[*] Full log: $SRC_DIR/tlapm.out" >&2
+  exit "$VERIFY_STATUS"
 fi
 echo "[*] Full log: $SRC_DIR/tlapm.out"
-exit "$STATUS"
+exit 0
