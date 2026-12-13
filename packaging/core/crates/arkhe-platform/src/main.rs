@@ -1,14 +1,12 @@
 use arkhe_platform::{
-    bill, bill_commercial, encode_caller_token_bearer, generate_caller_token_nonce,
-    load_caller_auth_key, load_seats, observe_customer_sla, observe_sla, parse_signing_seed_hex,
-    reconcile, sign_caller_token_with_scopes, validate_caller_token_scopes,
-    validate_caller_token_ttl, verify_stripe_webhook_signature, CommercialIssuance, ExternalProbe,
-    KmsKeyRing, ObservationRow, PriceBook, Probe, ReconcileReport, SignedSlaWindow, SlaSpec,
-    DEFAULT_CALLER_TOKEN_TTL_SECONDS, MAX_CALLER_TOKEN_TTL_SECONDS, RECONCILE_SCHEMA,
+    bill, bill_commercial, load_caller_auth_key, load_seats, observe_customer_sla, observe_sla,
+    reconcile, sign_caller_token, verify_stripe_webhook_signature, CommercialIssuance,
+    ExternalProbe, KmsKeyRing, ObservationRow, PriceBook, Probe, ReconcileReport, SignedSlaWindow,
+    SlaSpec, RECONCILE_SCHEMA,
 };
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
-use ed25519_dalek::SigningKey;
+use std::io::Read;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -99,54 +97,76 @@ enum Command {
         #[arg(long)]
         to: Option<DateTime<Utc>>,
     },
-    /// Mint a short-lived Ed25519-signed CallerToken ready for `Authorization: Bearer`.
+    /// Assina um CallerToken Ed25519 para bootstrap de tenant e fluxos de CI.
     IssueToken {
-        /// Metering seat bound to this CallerToken.
+        /// Identificador do assento (seat) vinculado ao token.
         #[arg(long)]
         seat: String,
-        /// Caller subject identifier (e.g. ci-runner or developer service name).
+        /// Identificador do sujeito (subject) do chamador.
         #[arg(long)]
         subject: String,
-        /// Token lifetime in seconds (default 3600, max 86400).
-        #[arg(long, default_value_t = DEFAULT_CALLER_TOKEN_TTL_SECONDS)]
+        /// Semente privada Ed25519 em hexadecimal (64 caracteres).
+        #[arg(long, conflicts_with = "seed_file")]
+        seed_hex: Option<String>,
+        /// Arquivo contendo a semente privada Ed25519 em hexadecimal (64 caracteres).
+        #[arg(long, conflicts_with = "seed_file_env", conflicts_with = "seed_hex")]
+        seed_file: Option<PathBuf>,
+        /// Nome de variável de ambiente contendo a semente privada em hexadecimal.
+        #[arg(long, hide = true)]
+        seed_file_env: Option<String>,
+        /// Tempo de validade do token em segundos a partir da emissão (padrão: 3600).
+        #[arg(long, default_value_t = 3600)]
         ttl_seconds: i64,
-        /// Explicit scope claim(s), repeatable (default: verify:read).
-        #[arg(long = "scope")]
-        scopes: Vec<String>,
-        /// Optional explicit nonce (auto-generated when omitted).
+        /// Timestamp Unix opcional de emissão (padrão: agora).
+        #[arg(long)]
+        issued_at: Option<i64>,
+        /// Nonce único opcional (gerado aleatoriamente se omitido).
         #[arg(long)]
         nonce: Option<String>,
-        /// Path to a file containing the 64-char hex Ed25519 operator signing seed.
+        /// Grava o token gerado em arquivo opcional.
         #[arg(long)]
-        signing_seed_file: Option<PathBuf>,
-        /// Name of an environment variable holding the 64-char hex Ed25519 operator signing seed.
+        out: Option<PathBuf>,
+        /// Emite o cabeçalho pronto `Bearer <hex>` em vez de JSON.
         #[arg(long)]
-        signing_seed_env: Option<String>,
-        /// Optional operator KMS keyring file to confirm the signing seed matches the active key.
-        #[arg(long)]
-        keyring: Option<PathBuf>,
-        /// Emit structured JSON metadata alongside the hex-encoded bearer token.
-        #[arg(long)]
-        json: bool,
+        bearer: bool,
     },
-    /// Revoke a CallerToken nonce or OIDC jti via `POST /v1/auth/revoke`.
-    RevokeToken {
-        /// Token nonce or jti to revoke.
-        #[arg(long)]
-        token_id: String,
-        /// Token expiration timestamp in Unix seconds (defaults to now + 24h).
-        #[arg(long)]
-        expires_at: Option<i64>,
-        /// Base URL of the verifier service (e.g. https://verify.arkhe.cloud).
-        #[arg(long)]
-        endpoint: String,
-        /// Optional Bearer token used to authenticate against `POST /v1/auth/revoke`.
-        #[arg(long)]
-        auth_token: Option<String>,
-        /// Optional environment variable name holding the Bearer token for `POST /v1/auth/revoke`.
-        #[arg(long)]
-        auth_token_env: Option<String>,
-    },
+}
+
+fn generate_random_nonce() -> anyhow::Result<String> {
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return Ok(format!("n-{}", hex::encode(buf)));
+        }
+    }
+    let now = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let pid = std::process::id();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("{now}:{pid}").as_bytes());
+    Ok(format!("n-{}", hex::encode(&digest[..16])))
+}
+
+fn resolve_signing_seed(
+    seed_hex: Option<String>,
+    seed_file: Option<PathBuf>,
+) -> anyhow::Result<[u8; 32]> {
+    let raw = if let Some(h) = seed_hex {
+        h
+    } else if let Some(path) = seed_file {
+        std::fs::read_to_string(path)?
+    } else if let Ok(env_val) = std::env::var("ARKHE_CALLER_SIGNING_SEED_HEX") {
+        env_val
+    } else {
+        anyhow::bail!(
+            "informe --seed-hex, --seed-file ou a variável ARKHE_CALLER_SIGNING_SEED_HEX"
+        );
+    };
+    let trimmed = raw.trim();
+    let bytes = hex::decode(trimmed)
+        .map_err(|_| anyhow::anyhow!("semente Ed25519 deve estar em hexadecimal válido"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("semente Ed25519 deve ter exatamente 32 bytes (64 hex)"))?;
+    Ok(arr)
 }
 
 fn read_observation_rows(path: &std::path::Path) -> anyhow::Result<Vec<ObservationRow>> {
@@ -321,150 +341,115 @@ fn main() -> anyhow::Result<()> {
         Command::IssueToken {
             seat,
             subject,
+            seed_hex,
+            seed_file,
+            seed_file_env: _,
             ttl_seconds,
-            scopes,
+            issued_at,
             nonce,
-            signing_seed_file,
-            signing_seed_env,
-            keyring,
-            json,
+            out,
+            bearer,
         } => {
-            let ttl = validate_caller_token_ttl(ttl_seconds)?;
-            let seed_hex = match (signing_seed_file, signing_seed_env) {
-                (Some(path), None) => std::fs::read_to_string(&path).map_err(|e| {
-                    anyhow::anyhow!("failed to read signing seed file {}: {e}", path.display())
-                })?,
-                (None, Some(var_name)) => std::env::var(&var_name)
-                    .map_err(|_| anyhow::anyhow!("signing seed env var '{var_name}' is not set"))?,
-                (Some(_), Some(_)) => {
-                    anyhow::bail!("specify only one of --signing-seed-file or --signing-seed-env")
-                }
-                (None, None) => {
-                    anyhow::bail!("one of --signing-seed-file or --signing-seed-env is required")
-                }
+            if ttl_seconds <= 0 {
+                anyhow::bail!("--ttl-seconds deve ser maior que zero");
+            }
+            let seed = resolve_signing_seed(seed_hex, seed_file)?;
+            let iat = issued_at.unwrap_or_else(|| Utc::now().timestamp());
+            let exp = iat
+                .checked_add(ttl_seconds)
+                .ok_or_else(|| anyhow::anyhow!("overflow ao calcular expires_at"))?;
+            let nonce = match nonce {
+                Some(n) => n,
+                None => generate_random_nonce()?,
             };
-            let seed = parse_signing_seed_hex(&seed_hex)?;
-            let now = Utc::now().timestamp();
-            let kid = if let Some(ring_path) = keyring {
-                let ring = KmsKeyRing::load(&ring_path)?;
-                let active = ring.active_key()?;
-                let derived_pub =
-                    hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
-                if derived_pub != active.public_key_hex {
-                    anyhow::bail!(
-                        "signing seed public key does not match active KMS key '{}'",
-                        active.kid
-                    );
-                }
-                if now < active.created_at || now >= active.expires_at {
-                    anyhow::bail!(
-                        "active KMS key '{}' is outside its validity window",
-                        active.kid
-                    );
-                }
-                Some(active.kid.clone())
+            let token = sign_caller_token(&seat, &subject, iat, exp, &nonce, seed)?;
+            let rendered = if bearer {
+                format!("Bearer {}", hex::encode(serde_json::to_vec(&token)?))
             } else {
-                None
+                serde_json::to_string_pretty(&token)?
             };
-            let effective_scopes = if scopes.is_empty() {
-                vec!["verify:read".to_string()]
-            } else {
-                validate_caller_token_scopes(&scopes)?
-            };
-            let effective_nonce = nonce.unwrap_or_else(generate_caller_token_nonce);
-            let expires_at = now
-                .checked_add(ttl)
-                .ok_or_else(|| anyhow::anyhow!("expires_at timestamp overflow"))?;
-            let token = sign_caller_token_with_scopes(
-                &seat,
-                &subject,
-                now,
-                expires_at,
-                &effective_nonce,
-                &effective_scopes,
-                seed,
-            )?;
-            let bearer = encode_caller_token_bearer(&token)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "schema": token.schema,
-                        "token": bearer,
-                        "token_type": "Bearer",
-                        "kid": kid,
-                        "seat": token.seat,
-                        "subject": token.subject,
-                        "scopes": token.scopes,
-                        "nonce": token.nonce,
-                        "issued_at": token.issued_at,
-                        "expires_at": token.expires_at,
-                        "ttl_seconds": ttl,
-                    }))?
-                );
-            } else {
-                println!("{bearer}");
-            }
-        }
-        Command::RevokeToken {
-            token_id,
-            expires_at,
-            endpoint,
-            auth_token,
-            auth_token_env,
-        } => {
-            if token_id.trim().is_empty()
-                || token_id.len() > 128
-                || !token_id.bytes().all(|b| b.is_ascii_graphic())
-            {
-                anyhow::bail!("token_id is invalid");
-            }
-            let parsed_url = url::Url::parse(&endpoint)
-                .map_err(|e| anyhow::anyhow!("invalid --endpoint URL: {e}"))?;
-            if !matches!(parsed_url.scheme(), "http" | "https") {
-                anyhow::bail!("--endpoint must use http or https");
-            }
-            let now = Utc::now().timestamp();
-            let effective_expires_at = expires_at.unwrap_or(now + MAX_CALLER_TOKEN_TTL_SECONDS);
-            if effective_expires_at < 0 {
-                anyhow::bail!("--expires-at must be non-negative");
-            }
-            let bearer =
-                match (auth_token, auth_token_env) {
-                    (Some(tok), None) => Some(tok),
-                    (None, Some(var_name)) => Some(std::env::var(&var_name).map_err(|_| {
-                        anyhow::anyhow!("auth token env var '{var_name}' is not set")
-                    })?),
-                    (Some(_), Some(_)) => {
-                        anyhow::bail!("specify only one of --auth-token or --auth-token-env")
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
                     }
-                    (None, None) => None,
-                };
-            let target = format!("{}/v1/auth/revoke", endpoint.trim_end_matches('/'));
-            let client = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()?;
-            let mut req = client.post(&target).json(&serde_json::json!({
-                "token_id": token_id,
-                "expires_at": effective_expires_at,
-            }));
-            if let Some(tok) = bearer {
-                let raw = tok.trim();
-                let header_val = if raw.starts_with("Bearer ") {
-                    raw.to_string()
-                } else {
-                    format!("Bearer {raw}")
-                };
-                req = req.header(reqwest::header::AUTHORIZATION, header_val);
+                }
+                std::fs::write(&out_path, format!("{rendered}\n"))?;
             }
-            let resp = req.send()?;
-            let status = resp.status();
-            let body = resp.text()?;
-            if !status.is_success() {
-                anyhow::bail!("revoke failed with HTTP {}: {}", status.as_u16(), body);
-            }
-            println!("{body}");
+            println!("{rendered}");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_platform::{
+        parse_bearer_caller_token, verify_caller_token, CallerAuthKey, CallerToken,
+        CALLER_AUTH_KEY_SCHEMA,
+    };
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn issue_token_cli_parses_and_produces_verifiable_caller_token() {
+        let seed = [0x42u8; 32];
+        let seed_hex = hex::encode(seed);
+        let pub_hex = hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+        let auth_key = CallerAuthKey {
+            schema: CALLER_AUTH_KEY_SCHEMA.to_string(),
+            public_key_hex: pub_hex,
+        };
+
+        let cli = Cli::try_parse_from([
+            "arkhe-platform",
+            "issue-token",
+            "--seat",
+            "prod-core-01",
+            "--subject",
+            "bootstrap-ci",
+            "--seed-hex",
+            &seed_hex,
+            "--ttl-seconds",
+            "1800",
+            "--issued-at",
+            "1700000000",
+            "--nonce",
+            "nonce-bootstrap-1",
+        ])
+        .expect("parse issue-token args");
+
+        match cli.command {
+            Command::IssueToken {
+                seat,
+                subject,
+                seed_hex,
+                seed_file,
+                ttl_seconds,
+                issued_at,
+                nonce,
+                ..
+            } => {
+                let resolved_seed = resolve_signing_seed(seed_hex, seed_file).unwrap();
+                let iat = issued_at.unwrap();
+                let exp = iat + ttl_seconds;
+                let token: CallerToken = sign_caller_token(
+                    &seat,
+                    &subject,
+                    iat,
+                    exp,
+                    nonce.as_deref().unwrap(),
+                    resolved_seed,
+                )
+                .unwrap();
+                verify_caller_token(&token, &auth_key, iat + 10).unwrap();
+
+                let bearer = format!("Bearer {}", hex::encode(serde_json::to_vec(&token).unwrap()));
+                let parsed = parse_bearer_caller_token(&bearer).unwrap();
+                assert_eq!(parsed, token);
+                verify_caller_token(&parsed, &auth_key, iat + 10).unwrap();
+            }
+            _ => panic!("expected IssueToken command"),
+        }
+    }
 }

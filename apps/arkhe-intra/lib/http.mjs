@@ -16,7 +16,7 @@ import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
 import { createInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
-import { apiTokensConfig, mintApiToken, revokeApiToken } from './api-tokens.mjs';
+import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
 export const allowedOrigins = () => new Set([
   origin(),
@@ -42,7 +42,7 @@ async function body(request) {
 async function dispatch(request, segments = []) {
   try {
     const path = segments.join('/'), method = request.method;
-    demand(['GET', 'POST', 'PUT'].includes(method), 405, 'Método não permitido.');
+    demand(['GET', 'POST', 'PUT', 'DELETE'].includes(method), 405, 'Método não permitido.');
     if (path === 'metrics' && method === 'GET' && metricsAuthorized(request)) return metricsResponse();
     if (path === 'billing/webhook' && method === 'POST') return json(await stripeWebhook(request));
     if (method !== 'GET') demand(allowedOrigins().has((request.headers.get('origin') || '').replace(/\/$/, '')), 403, 'Origem inválida. Reabra o endereço local configurado.');
@@ -126,9 +126,12 @@ async function dispatch(request, segments = []) {
       if (segments[2] === 'execute') return json(executeAccountAction(user,segments[1],await body(request)));
     }
     if (path === 'credentials/me' && method === 'GET') return json({ ...user, fingerprint: keyFingerprint(user.publicKey), status: 'active' });
-    if (path === 'credentials/tokens/config' && method === 'GET') return json(apiTokensConfig());
-    if (path === 'credentials/tokens' && method === 'POST') return json(await mintApiToken(user, await body(request)), 201);
-    if (path === 'credentials/tokens/revoke' && method === 'POST') return json(await revokeApiToken(user, await body(request)));
+    if (path === 'credentials/api-keys' && method === 'GET') return json({ keys: listApiKeys(user) });
+    if (path === 'credentials/api-keys' && method === 'POST') return json(createApiKey(user, await body(request)), 201);
+    if (segments[0] === 'credentials' && segments[1] === 'api-keys' && /^[a-f0-9-]{36}$/.test(segments[2] || '')) {
+      if (segments.length === 4 && segments[3] === 'rotate' && method === 'POST') return json(rotateApiKey(user, segments[2], request.headers.get('content-type')?.startsWith('application/json') ? await body(request) : {}));
+      if (segments.length === 3 && method === 'DELETE') return json(revokeApiKey(user, segments[2]));
+    }
     if (path === 'credentials' && method === 'GET') return json(credentialOverview(user));
     if (path === 'credentials/invitations' && method === 'POST') return json(createInvitation(user, await body(request)), 201);
     if (path === 'credentials/trust' && method === 'GET') return json(exportTrust(user), 200, { 'Content-Disposition': 'attachment; filename="arkhe-trust.json"' });

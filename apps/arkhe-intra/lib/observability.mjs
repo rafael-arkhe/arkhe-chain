@@ -11,7 +11,7 @@ export function metricsAuthorized(request) {
   return actual.length === expected.length && timingSafeEqual(actual,expected);
 }
 export function observeRequest({ route, method, status, duration }, write = line => process.stdout.write(line+'\n')) {
-  const verb = ['GET','POST','PUT'].includes(method) ? method : 'OTHER';
+  const verb = ['GET','POST','PUT','DELETE'].includes(method) ? method : 'OTHER';
   const code = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 500;
   const seconds = Math.max(0,Number.isFinite(duration) ? duration : 0);
   const key = JSON.stringify([route,verb,Math.floor(code/100)+'xx']);

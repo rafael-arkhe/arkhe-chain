@@ -1,6 +1,6 @@
 'use client';
 import { AccountManagement } from '@/components/account-management';
-import { ApiTokensPanel } from '@/components/api-tokens-panel';
+import { ApiKeysTab } from '@/components/api-keys-tab';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Clock3, Copy, Download, Eye, EyeOff, Fingerprint, KeyRound, Mail, ShieldCheck, UserPlus, XCircle } from 'lucide-react';
@@ -15,6 +15,7 @@ type CurrentCredential = User & { fingerprint: string; status: 'active' };
 type CredentialsTab = 'human' | 'api-tokens';
 export default function Credentials() {
   const client = useQueryClient();
+  const [activeTab, setActiveTab] = useState<'human' | 'api-keys'>('human');
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const current = useQuery({ queryKey: ['credential-me'], queryFn: () => api<CurrentCredential>('credentials/me') });
   const owner = user.data?.role === 'owner';
@@ -31,11 +32,11 @@ export default function Credentials() {
     try { await task(); await refresh(); } catch (error) { setError((error as Error).message); } finally { setBusy(false); }
   }
   return <><PageTitle eyebrow="IDENTIDADE / ACESSO / CONFIANÇA" title="Identidade & credenciais"><span className="tag"><KeyRound size={14} />Registro local</span>{owner ? <a className="button secondary" href="/api/credentials/trust"><Download size={16} />Exportar confiança</a> : null}</PageTitle>
-    <div className="credential-tabs" role="tablist" aria-label="Seções de identidade e credenciais">
-      <button type="button" role="tab" aria-selected={activeTab === 'human'} className={'credential-tab' + (activeTab === 'human' ? ' active' : '')} onClick={() => setActiveTab('human')}>Identidade humana</button>
-      <button type="button" role="tab" aria-selected={activeTab === 'api-tokens'} className={'credential-tab' + (activeTab === 'api-tokens' ? ' active' : '')} onClick={() => setActiveTab('api-tokens')}>Tokens de API</button>
+    <div className="credential-tabs-bar" role="tablist" aria-label="Abas de credenciais">
+      <button type="button" role="tab" id="tab-human" aria-selected={activeTab === 'human'} aria-controls="panel-human" className={'credential-tab' + (activeTab === 'human' ? ' active' : '')} onClick={() => setActiveTab('human')}>Identidade humana</button>
+      <button type="button" role="tab" id="tab-api-keys" aria-selected={activeTab === 'api-keys'} aria-controls="panel-api-keys" className={'credential-tab' + (activeTab === 'api-keys' ? ' active' : '')} onClick={() => setActiveTab('api-keys')}>Chaves de API</button>
     </div>
-    {activeTab === 'api-tokens' ? <ApiTokensPanel /> : <>
+    {activeTab === 'api-keys' ? <div role="tabpanel" id="panel-api-keys" aria-labelledby="tab-api-keys"><ApiKeysTab /></div> : <div role="tabpanel" id="panel-human" aria-labelledby="tab-human">
     <p className="page-description credential-intro">Consulte sua identidade de assinatura e acompanhe como o acesso é concedido neste ambiente.</p>
     {current.isPending ? <LoadingCards /> : current.error ? <Notice error>{current.error.message}</Notice> : current.data ? <section className="panel credential-profile"><span className="credential-avatar"><Fingerprint size={30} /></span><div><p className="eyebrow">SUA CREDENCIAL</p><h2>{current.data.name}</h2><p>{current.data.email}</p><span className="role-chip">{current.data.role === 'owner' ? 'Governança' : current.data.role === 'author' ? 'Autoria' : 'Revisão independente'}</span></div><div className="credential-profile-key"><span className="credential-status active"><CheckCircle2 size={13} />Acesso ativo</span><small>Fingerprint BLAKE3 · chave Ed25519 SPKI</small><Digest value={current.data.fingerprint} /></div></section> : null}
     {error ? <Notice error>{error}</Notice> : null}{success ? <Notice>{success}</Notice> : null}
@@ -54,6 +55,6 @@ export default function Credentials() {
         {overview.data?.requests.some(row => row.status !== 'pending') ? <details className="panel credential-history"><summary>Ver decisões anteriores</summary><div className="table-wrap"><table><thead><tr><th>Identidade</th><th>Papel</th><th>Decisão</th><th>Data</th></tr></thead><tbody>{overview.data.requests.filter(row => row.status !== 'pending').map(row => <tr key={row.id}><td>{row.name}<small className="credential-table-email">{row.email}</small></td><td>{row.role === 'author' ? 'Autoria' : 'Revisão'}</td><td><span className={'credential-status ' + (row.status === 'approved' ? 'active' : 'rejected')}>{row.status === 'approved' ? 'Ativada' : 'Rejeitada'}</span></td><td>{row.reviewedAt ? new Date(row.reviewedAt).toLocaleString('pt-BR') : '—'}</td></tr>)}</tbody></table></div></details> : null}
       </section>
     </> : <section className="panel credential-help"><ShieldCheck size={28} /><h2>Seu papel acompanha sua identidade.</h2><p>Sua senha abre a sessão. Sua chave Ed25519 assina as transições permitidas pelo seu papel. Novos convites e ativações são responsabilidade da governança.</p><Notice>A chave privada não pode ser recuperada pelo Arkhe. Mantenha uma cópia segura e não compartilhe o arquivo com outras pessoas.</Notice></section>}
-    </>}
+    </div>}
   </>;
 }

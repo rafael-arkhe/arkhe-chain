@@ -8,7 +8,10 @@ export class ApiError extends Error {
 }
 
 export async function api<T = any>(path: string, data?: unknown, method = 'POST', headers: Record<string, string> = {}): Promise<T> {
-  const response = await fetch('/api/' + path, data === undefined ? { cache: 'no-store' } : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data) });
+  const init = data === undefined
+    ? (method === 'DELETE' ? { method: 'DELETE', cache: 'no-store' as const, headers } : { cache: 'no-store' as const })
+    : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data) };
+  const response = await fetch('/api/' + path, init);
   const value = await response.json();
   if (!response.ok) throw new ApiError(response.status, value.error || 'Não foi possível concluir a operação.');
   return value;

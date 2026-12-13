@@ -11,6 +11,7 @@ interface RoleCredential {
 
 interface FixtureHandle {
   origin: string;
+  govtechOrigin: string;
   dataDir: string;
   trustPath: string;
   credentials: Record<'author' | 'reviewer' | 'owner', RoleCredential>;
@@ -25,20 +26,30 @@ async function maybeCapture(page: Page, filename: string) {
   await page.screenshot({ path: join(screenshotDir, filename), fullPage: true });
 }
 
-async function loginAs(page: Page, origin: string, cred: RoleCredential, nextPath?: string) {
+async function loginAs(
+  page: Page,
+  origin: string,
+  cred: RoleCredential,
+  nextPath?: string,
+  govtechOrigin?: string,
+) {
   const url = nextPath ? `${origin}/login?next=${encodeURIComponent(nextPath)}` : `${origin}/login`;
   await page.goto(url);
   await page.locator('input[name="email"]').fill(cred.email);
   await page.locator('input[name="password"]').fill(cred.password);
   await page.getByRole('button', { name: /Acessar ambiente/i }).click();
-  if (nextPath) {
+  if (nextPath && (nextPath === '/govtech' || nextPath.startsWith('/govtech/'))) {
+    const expectedOrigin = govtechOrigin || 'http://127.0.0.1:3012';
+    const expectedPath = nextPath.slice('/govtech'.length) || '/';
+    await page.waitForURL((targetUrl) => targetUrl.origin === expectedOrigin && targetUrl.pathname === expectedPath);
+  } else if (nextPath) {
     await page.waitForURL(new RegExp(`${nextPath.replace('/', '\\/')}$`));
   } else {
     await page.waitForURL(`${origin}/`);
   }
 }
 
-test.describe('Arkhe-Intra and GovTech E2E workflows', () => {
+test.describe('Arkhe-Intra E2E workflows', () => {
   let fixture: FixtureHandle;
 
   test.beforeAll(async () => {
@@ -135,88 +146,5 @@ test.describe('Arkhe-Intra and GovTech E2E workflows', () => {
     await maybeCapture(ownerPage, 'e2e-offline-verifier.png');
 
     await ownerContext.close();
-  });
-
-  test('/govtech proposal creation, Ed25519 review signing, and offline bundle verification', async ({ browser }) => {
-    const authorContext = await browser.newContext();
-    const authorPage = await authorContext.newPage();
-
-    // 1. Author opens /govtech and creates a structured proposal.
-    await loginAs(authorPage, fixture.origin, fixture.credentials.author, '/govtech');
-    await expect(authorPage.locator('.gov-app')).toBeVisible();
-    await authorPage.getByRole('button', { name: /Novo processo/i }).click();
-
-    await authorPage.locator('input[name="title"]').fill('Aquisição Sintética E2E GovTech');
-    await authorPage.locator('input[name="reference"]').fill('PROC-E2E-2026/001');
-    await authorPage.locator('textarea[name="body"]').fill(
-      'Proposta sintética de validação E2E sem efeitos externos ou despacho estatal.',
-    );
-
-    await authorPage.locator('label:has-text("Descrição 1") input').fill('Insumo laboratorial sintético');
-    await authorPage.locator('label:has-text("Valor (R$)") input').fill('150,00');
-
-    const sourcePath = join(fixture.dataDir, 'govtech-source.txt');
-    writeFileSync(sourcePath, 'fonte-sintetica-e2e-govtech-2026', 'utf8');
-    await authorPage.locator('input[aria-label="Documento-fonte"]').setInputFiles(sourcePath);
-
-    // Wait for browser SHA-256 digest to populate before submitting.
-    const shaInput = authorPage.locator('label:has-text("SHA-256 da fonte") input');
-    await expect(shaInput).toHaveValue(/^[a-f0-9]{64}$/);
-
-    await authorPage.getByRole('button', { name: /Registrar rascunho/i }).click();
-    await expect(authorPage.getByText(/Rascunho registrado/i)).toBeVisible();
-
-    // Submit proposal for independent review.
-    await authorPage.getByRole('button', { name: /Enviar para revisão/i }).click();
-    await expect(authorPage.getByText(/Enviado para revisão independente/i)).toBeVisible();
-    await authorContext.close();
-
-    // 2. Reviewer opens /govtech, signs approval with Ed25519 key, and verifies bundle.
-    const reviewerContext = await browser.newContext();
-    const reviewerPage = await reviewerContext.newPage();
-    await loginAs(reviewerPage, fixture.origin, fixture.credentials.reviewer, '/govtech');
-    await expect(reviewerPage.locator('.gov-app')).toBeVisible();
-
-    await reviewerPage.getByRole('button', { name: 'Aquisição Sintética E2E GovTech', exact: true }).click();
-    await reviewerPage.getByRole('button', { name: /Revisar e assinar/i }).click();
-
-    const modal = reviewerPage.locator('dialog.gov-modal');
-    await expect(modal).toBeVisible();
-    await modal.locator('input[type="file"]').setInputFiles(fixture.credentials.reviewer.privateKeyPath);
-    await modal.getByRole('button', { name: /Assinar aprovação/i }).click();
-    await expect(reviewerPage.getByText(/Revisão assinada e autorização local registradas/i)).toBeVisible();
-    await maybeCapture(reviewerPage, 'e2e-govtech-authorized.png');
-
-    // Fetch exported GovTech evidence bundle and checkpoint.
-    const stateRes = await reviewerPage.request.get(`${fixture.origin}/api/govtech`);
-    expect(stateRes.status()).toBe(200);
-    const govState = await stateRes.json();
-    const createdCase = govState.cases.find((item: { reference: string }) => item.reference === 'PROC-E2E-2026/001');
-    expect(createdCase).toBeTruthy();
-
-    const exportRes = await reviewerPage.request.get(`${fixture.origin}/api/govtech/cases/${createdCase.id}/export`);
-    expect(exportRes.status()).toBe(200);
-    const bundleText = await exportRes.text();
-    const bundleJson = JSON.parse(bundleText);
-    const bundlePath = join(fixture.dataDir, `govtech-bundle-${createdCase.id}.json`);
-    writeFileSync(bundlePath, bundleText, 'utf8');
-
-    // Verify inside /govtech "Verificar pacote" tab.
-    await reviewerPage.getByRole('button', { name: /Verificar pacote/i }).click();
-    await reviewerPage.locator('input[aria-label="Selecionar pacote de evidências"]').setInputFiles(bundlePath);
-    await reviewerPage.locator('input[placeholder="64 caracteres hexadecimais"]').fill(bundleJson.checkpoint);
-    await reviewerPage.getByRole('button', { name: /Verificar integridade e assinatura/i }).click();
-    await expect(reviewerPage.locator('.gov-proof')).toContainText(/eventos verificados/i);
-
-    // Verify in standalone /govtech/offline.html without network calls.
-    await reviewerPage.goto(`${fixture.origin}/govtech/offline.html`);
-    await reviewerPage.locator('#file').setInputFiles(bundlePath);
-    await reviewerPage.locator('#checkpoint').fill(bundleJson.checkpoint);
-    await reviewerPage.locator('#verify').click();
-    await expect(reviewerPage.locator('#result')).toHaveClass(/good/);
-    await expect(reviewerPage.locator('#result')).toContainText(/eventos verificados/i);
-    await maybeCapture(reviewerPage, 'e2e-govtech-offline.png');
-
-    await reviewerContext.close();
   });
 });
