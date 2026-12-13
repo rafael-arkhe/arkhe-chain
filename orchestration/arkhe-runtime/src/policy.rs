@@ -45,6 +45,15 @@ impl RuntimePolicyResolver {
     pub fn is_authenticated(&self) -> bool {
         matches!(self, Self::Authenticated(_))
     }
+
+    /// Returns `true` when the active signed policy bundle enables AP2 verification,
+    /// requiring `ARKHE_AP2_ROLE_URL` to be configured at startup (fail-closed).
+    pub fn requires_ap2_verification(&self) -> bool {
+        match self {
+            Self::Signed(r) => r.ap2_verification_enabled(),
+            Self::Authenticated(r) => r.inner().ap2_verification_enabled(),
+        }
+    }
 }
 
 impl PolicyResolver for RuntimePolicyResolver {

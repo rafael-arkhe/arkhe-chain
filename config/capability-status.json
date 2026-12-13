@@ -54,7 +54,7 @@
       "status": "OBSERVATIONS_COMPLETE",
       "source": "config/runtime-unified-contract.json",
       "evidence": "docs/evidence/2026-10-20T134143Z-unified-dynamic-trial5/unified-results.json",
-      "claim": "22/22 native Podman observations complete; dynamic Seccomp 396/396 cases, 360/360 rules and inherited-filter review PASS; no seal, no automatic approval, no transfer to gVisor/WASM"
+      "claim": "Host containment remains rootless Podman plus Seccomp (no Landlock or Firecracker kernel isolation enforced yet); 22/22 native Podman observations complete; dynamic Seccomp 396/396 cases, 360/360 rules and inherited-filter review PASS; no seal, no automatic approval, no transfer to gVisor/WASM"
     },
     {
       "id": "rsi-general",

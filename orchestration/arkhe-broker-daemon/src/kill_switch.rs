@@ -182,20 +182,35 @@ pub async fn serve_unix_socket(
     driver: Arc<dyn PreemptionDriver>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    let supervisor = arkhe_supervisor::WorkerSupervisor::default();
-    let shutdown = supervisor.shutdown_token();
-    // Keep the watch sender alive by moving it into a background future tied to the listener.
     let listener = bind_unix_socket(socket_path)?;
     let handle = tokio::spawn(async move {
-        let _keep_alive = supervisor;
-        run_unix_socket_loop(
-            listener,
-            allowed_operator_uids,
-            controller,
-            driver,
-            shutdown,
-        )
-        .await;
+        let mut peer_tasks = tokio::task::JoinSet::new();
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            while peer_tasks.try_join_next().is_some() {}
+            tokio::select! {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _addr)) = accepted else {
+                        break;
+                    };
+                    let allowed = allowed_operator_uids.clone();
+                    let ctrl = controller.clone();
+                    let drv = driver.clone();
+                    peer_tasks.spawn(async move {
+                        let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
+                    });
+                }
+            }
+        }
+        drop(listener);
+        while peer_tasks.join_next().await.is_some() {}
     });
     Ok(handle)
 }
@@ -246,36 +261,38 @@ fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
             .map_err(|e| format!("failed to restrict kill-switch socket permissions: {e}"))?;
     }
 
-    let handle = tokio::spawn(async move {
-        let mut peer_tasks = tokio::task::JoinSet::new();
-        loop {
-            if *shutdown.borrow() {
+    Ok(listener)
+}
+
+async fn run_unix_socket_loop(
+    listener: UnixListener,
+    allowed_operator_uids: Vec<u32>,
+    controller: Arc<KillSwitchController>,
+    driver: Arc<dyn PreemptionDriver>,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) {
+    let mut peer_tasks = tokio::task::JoinSet::new();
+    loop {
+        while peer_tasks.try_join_next().is_some() {}
+        tokio::select! {
+            _ = shutdown.cancelled() => {
                 break;
             }
-            while peer_tasks.try_join_next().is_some() {}
-            tokio::select! {
-                res = shutdown.changed() => {
-                    if res.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    let Ok((stream, _addr)) = accepted else {
-                        break;
-                    };
-                    let allowed = allowed_operator_uids.clone();
-                    let ctrl = controller.clone();
-                    let drv = driver.clone();
-                    peer_tasks.spawn(async move {
-                        let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
-                    });
-                }
+            accepted = listener.accept() => {
+                let Ok((stream, _addr)) = accepted else {
+                    break;
+                };
+                let allowed = allowed_operator_uids.clone();
+                let ctrl = controller.clone();
+                let drv = driver.clone();
+                peer_tasks.spawn(async move {
+                    let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
+                });
             }
         }
-        drop(listener);
-        while peer_tasks.join_next().await.is_some() {}
-    });
-    Ok(handle)
+    }
+    drop(listener);
+    while peer_tasks.join_next().await.is_some() {}
 }
 
 async fn handle_peer(

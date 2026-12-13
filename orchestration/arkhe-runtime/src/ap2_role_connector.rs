@@ -12,6 +12,7 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_verify_core::{hash::sha256, payment};
+use async_trait::async_trait;
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -21,6 +22,7 @@ use axum::{
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -170,6 +172,7 @@ struct VerifiedSdJwt {
     jti: String,
     iat: i64,
     exp: i64,
+    kb_nonce: String,
     claims: Map<String, Value>,
 }
 
@@ -247,16 +250,12 @@ fn extract_holder_ed25519_key(payload: &Map<String, Value>) -> Result<[u8; 32], 
         .map_err(|_| "cnf.jwk.x deve decodificar para 32 bytes".into())
 }
 
-fn verify_sd_jwt<F>(
+fn verify_sd_jwt(
     compact_sd_jwt: &str,
     trusted_issuers: &BTreeMap<String, [u8; 32]>,
     expected_aud: &str,
     now: i64,
-    consume_nonce: F,
-) -> Result<VerifiedSdJwt, String>
-where
-    F: FnOnce(&str) -> Result<(), String>,
-{
+) -> Result<VerifiedSdJwt, String> {
     if compact_sd_jwt.is_empty() || compact_sd_jwt.len() > 65536 {
         return Err("SD-JWT vazio ou acima do limite de tamanho".into());
     }
@@ -341,7 +340,9 @@ where
         }
         let digest_b64u = b64url_encode(&sha256(raw_disclosure.as_bytes()));
         if !allowed_digests.contains(&digest_b64u) {
-            return Err("digest de divulgação seletiva não comprometido no array _sd do emissor".into());
+            return Err(
+                "digest de divulgação seletiva não comprometido no array _sd do emissor".into(),
+            );
         }
         if !seen_digests.insert(digest_b64u) {
             return Err("divulgação seletiva duplicada".into());
@@ -403,13 +404,12 @@ where
     if actual_sd_hash != expected_sd_hash {
         return Err("sd_hash do kb+jwt não vincula o SD-JWT apresentado".into());
     }
-    consume_nonce(kb_nonce)?;
-
     Ok(VerifiedSdJwt {
         iss,
         jti,
         iat,
         exp,
+        kb_nonce: kb_nonce.to_owned(),
         claims: merged,
     })
 }
@@ -438,15 +438,170 @@ fn current_unix_secs() -> Result<i64, String> {
     i64::try_from(secs).map_err(|_| "system clock overflow".to_owned())
 }
 
+/// Persistent or in-memory single-use `kb+jwt` challenge nonce store.
+#[async_trait]
+pub trait Ap2NonceStore: Send + Sync {
+    async fn store_nonce(
+        &self,
+        role_id: &str,
+        nonce: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<(), String>;
+
+    async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String>;
+}
+
+/// In-memory `kb+jwt` challenge nonce store (intended for unit tests and ephemeral harnesses).
+#[derive(Default)]
+pub struct InMemoryAp2NonceStore {
+    nonces: Mutex<BTreeMap<(String, String), i64>>,
+}
+
+impl InMemoryAp2NonceStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl Ap2NonceStore for InMemoryAp2NonceStore {
+    async fn store_nonce(
+        &self,
+        role_id: &str,
+        nonce: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<(), String> {
+        let mut store = self
+            .nonces
+            .lock()
+            .map_err(|_| "nonce store lock poisoned".to_owned())?;
+        store.retain(|_, exp| *exp > now);
+        store.insert((role_id.to_owned(), nonce.to_owned()), expires_at);
+        Ok(())
+    }
+
+    async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String> {
+        let mut store = self
+            .nonces
+            .lock()
+            .map_err(|_| "nonce store lock poisoned".to_owned())?;
+        let Some(expires_at) = store.remove(&(role_id.to_owned(), nonce.to_owned())) else {
+            return Err("unknown or already consumed kb+jwt nonce".into());
+        };
+        store.retain(|_, exp| *exp > now);
+        if expires_at <= now {
+            return Err("kb+jwt nonce expired".into());
+        }
+        Ok(())
+    }
+}
+
+/// PostgreSQL-backed `kb+jwt` challenge nonce store with atomic single-use
+/// consumption (`DELETE ... RETURNING`) and TTL cleanup.
+#[derive(Clone)]
+pub struct PgAp2NonceStore {
+    pool: PgPool,
+}
+
+impl PgAp2NonceStore {
+    pub async fn connect(database_url: &str) -> Result<Self, String> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(database_url)
+            .await
+            .map_err(|e| format!("failed to connect PostgreSQL AP2 nonce store: {e}"))?;
+        Ok(Self { pool })
+    }
+
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl Ap2NonceStore for PgAp2NonceStore {
+    async fn store_nonce(
+        &self,
+        role_id: &str,
+        nonce: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "DELETE FROM public.ap2_challenge_nonces WHERE role_id = $1 AND expires_at <= $2",
+        )
+        .bind(role_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to prune expired AP2 challenge nonces: {e}"))?;
+
+        sqlx::query(
+            "INSERT INTO public.ap2_challenge_nonces (role_id, nonce, issued_at, expires_at) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(role_id)
+        .bind(nonce)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to persist AP2 challenge nonce: {e}"))?;
+        Ok(())
+    }
+
+    async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String> {
+        let row = sqlx::query(
+            "DELETE FROM public.ap2_challenge_nonces \
+             WHERE role_id = $1 AND nonce = $2 \
+             RETURNING expires_at",
+        )
+        .bind(role_id)
+        .bind(nonce)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("failed to consume AP2 challenge nonce: {e}"))?;
+
+        // Opportunistic TTL cleanup for expired entries.
+        let _ = sqlx::query(
+            "DELETE FROM public.ap2_challenge_nonces WHERE role_id = $1 AND expires_at <= $2",
+        )
+        .bind(role_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await;
+
+        let Some(row) = row else {
+            return Err("unknown or already consumed kb+jwt nonce".into());
+        };
+        let expires_at: i64 = row
+            .try_get("expires_at")
+            .map_err(|e| format!("invalid AP2 challenge nonce row: {e}"))?;
+        if expires_at <= now {
+            return Err("kb+jwt nonce expired".into());
+        }
+        Ok(())
+    }
+}
+
 pub struct Ap2RoleVerifier {
     config: Ap2RoleVerifierConfig,
     challenge_ttl_secs: i64,
-    /// Single-use `kb+jwt` challenge nonce store (`nonce -> expires_at_unix_secs`).
-    nonce_store: Mutex<BTreeMap<String, i64>>,
+    /// Single-use `kb+jwt` challenge nonce store.
+    nonce_store: Arc<dyn Ap2NonceStore>,
 }
 
 impl Ap2RoleVerifier {
     pub fn new(config: Ap2RoleVerifierConfig) -> Result<Self, String> {
+        Self::with_nonce_store(config, Arc::new(InMemoryAp2NonceStore::new()))
+    }
+
+    pub fn with_nonce_store(
+        config: Ap2RoleVerifierConfig,
+        nonce_store: Arc<dyn Ap2NonceStore>,
+    ) -> Result<Self, String> {
         if config.role_id.trim().is_empty() {
             return Err("role_id must be non-empty".into());
         }
@@ -459,8 +614,15 @@ impl Ap2RoleVerifier {
         Ok(Self {
             config,
             challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
-            nonce_store: Mutex::new(BTreeMap::new()),
+            nonce_store,
         })
+    }
+
+    pub fn with_pg_nonce_store(
+        config: Ap2RoleVerifierConfig,
+        nonce_store: PgAp2NonceStore,
+    ) -> Result<Self, String> {
+        Self::with_nonce_store(config, Arc::new(nonce_store))
     }
 
     pub fn with_challenge_ttl(mut self, ttl_secs: i64) -> Result<Self, String> {
@@ -480,7 +642,7 @@ impl Ap2RoleVerifier {
     }
 
     /// Issue a fresh single-use `kb+jwt` challenge nonce bound to this role's audience.
-    pub fn issue_challenge(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
+    pub async fn issue_challenge(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
         if now < 0 {
             return Err("negative challenge timestamp".into());
         }
@@ -492,12 +654,9 @@ impl Ap2RoleVerifier {
         raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         let nonce = b64url_encode(&raw);
 
-        let mut store = self
-            .nonce_store
-            .lock()
-            .map_err(|_| "nonce store lock poisoned".to_owned())?;
-        store.retain(|_, exp| *exp > now);
-        store.insert(nonce.clone(), expires_at);
+        self.nonce_store
+            .store_nonce(&self.config.role_id, &nonce, expires_at, now)
+            .await?;
 
         Ok(Ap2ChallengeResponse {
             nonce,
@@ -507,25 +666,10 @@ impl Ap2RoleVerifier {
         })
     }
 
-    fn consume_nonce(&self, nonce: &str, now: i64) -> Result<(), String> {
-        let mut store = self
-            .nonce_store
-            .lock()
-            .map_err(|_| "nonce store lock poisoned".to_owned())?;
-        let Some(expires_at) = store.remove(nonce) else {
-            return Err("unknown or already consumed kb+jwt nonce".into());
-        };
-        store.retain(|_, exp| *exp > now);
-        if expires_at <= now {
-            return Err("kb+jwt nonce expired".into());
-        }
-        Ok(())
-    }
-
     /// Validate raw SD-JWT(s), selective disclosures, KB-JWT (including single-use
     /// challenge nonce consumption), and checkout JWT, enforce AP2 v0.2 constraints,
     /// and emit a signed `Ap2RoleAttestation`.
-    pub fn attest(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
+    pub async fn attest(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
         if req.principal.trim().is_empty() || req.policy_digest == Digest32::ZERO {
             return Err("principal inválido ou policy_digest zerado".into());
         }
@@ -537,8 +681,10 @@ impl Ap2RoleVerifier {
             &self.config.trusted_issuer_keys,
             &self.config.role_id,
             req.now,
-            |nonce| self.consume_nonce(nonce, req.now),
         )?;
+        self.nonce_store
+            .consume_nonce(&self.config.role_id, &closed.kb_nonce, req.now)
+            .await?;
 
         // Verify signed checkout_jwt against configured Shopping Agent / Merchant keys.
         let checkout_iss = peek_jws_iss(&req.checkout_jwt)?;
@@ -601,8 +747,10 @@ impl Ap2RoleVerifier {
                     &self.config.trusted_issuer_keys,
                     &self.config.role_id,
                     req.now,
-                    |nonce| self.consume_nonce(nonce, req.now),
                 )?;
+                self.nonce_store
+                    .consume_nonce(&self.config.role_id, &open.kb_nonce, req.now)
+                    .await?;
                 if open.iat >= closed.iat {
                     return Err(
                         "o mandato aberto deve ser emitido estritamente antes do mandato fechado"
@@ -614,7 +762,7 @@ impl Ap2RoleVerifier {
                 {
                     if amount_minor > max_amount {
                         return Err(
-                            "o valor do mandato fechado excede o teto do mandato aberto".into(),
+                            "o valor do mandato fechado excede o teto do mandato aberto".into()
                         );
                     }
                 }
@@ -631,7 +779,7 @@ impl Ap2RoleVerifier {
                 if let Some(open_payee) = open.claims.get("payee").and_then(Value::as_str) {
                     if open_payee != payee {
                         return Err(
-                            "o beneficiário do mandato fechado viola o mandato aberto".into(),
+                            "o beneficiário do mandato fechado viola o mandato aberto".into()
                         );
                     }
                 }
@@ -705,7 +853,7 @@ async fn challenge_handler(
             "http.error.CLOCK_UNAVAILABLE",
         )
     })?;
-    verifier.issue_challenge(now).map(Json).map_err(|_| {
+    verifier.issue_challenge(now).await.map(Json).map_err(|_| {
         HttpApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             locale,
@@ -721,7 +869,7 @@ async fn attest_handler(
     Json(req): Json<Ap2AttestRequest>,
 ) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    verifier.attest(&req).map(Json).map_err(|_| {
+    verifier.attest(&req).await.map(Json).map_err(|_| {
         HttpApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             locale,
@@ -896,11 +1044,24 @@ pub fn ap2_role_client_router(connector: HttpAp2RoleConnector, api_token: String
 
 /// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL` when set.
 pub fn build_ap2_role_router_from_env(api_token: &str) -> Result<Option<(String, Router)>, String> {
-    let Ok(url) = std::env::var("ARKHE_AP2_ROLE_URL") else {
-        return Ok(None);
-    };
-    let trimmed = url.trim();
+    build_ap2_role_router_from_env_strict(api_token, false)
+}
+
+/// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL`.
+/// When `ap2_required` is `true`, missing or blank `ARKHE_AP2_ROLE_URL` fails closed at startup.
+pub fn build_ap2_role_router_from_env_strict(
+    api_token: &str,
+    ap2_required: bool,
+) -> Result<Option<(String, Router)>, String> {
+    let url = std::env::var("ARKHE_AP2_ROLE_URL").ok();
+    let trimmed = url.as_deref().map(str::trim).unwrap_or("");
     if trimmed.is_empty() {
+        if ap2_required {
+            return Err(
+                "FAIL_CLOSED: AP2 verification is enabled in policy but ARKHE_AP2_ROLE_URL is not configured"
+                    .into(),
+            );
+        }
         return Ok(None);
     }
     let connector = HttpAp2RoleConnector::new(trimmed)?;

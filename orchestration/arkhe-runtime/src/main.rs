@@ -1,16 +1,16 @@
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
-use arkhe_kernel::ContainmentGate;
+use arkhe_kernel::{kill_switch_model::EStopState, ContainmentGate};
 use arkhe_runtime::{
-    ap2_role_connector::build_ap2_role_router_from_env,
+    ap2_role_connector::build_ap2_role_router_from_env_strict,
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
-    exec_dispatch::ExecAdapterCapabilityExecutor,
+    exec_dispatch::{BrokerRoutedCapabilityExecutor, ExecAdapterCapabilityExecutor},
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
-    policy::load_runtime_policy_from_env,
+    policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
     server::{build_router, LiveDispatchPipeline, LiveState},
     telemetry::init_json_logging,
     Runtime,
@@ -60,6 +60,18 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
     Ok(())
 }
 
+fn env_flag_true(name: &str) -> bool {
+    env::var(name)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args().nth(1).as_deref() == Some("migrate") {
@@ -104,6 +116,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (policy_resolver, policy) =
         load_runtime_policy_from_env().map_err(std::io::Error::other)?;
+    let ap2_required =
+        policy_resolver.requires_ap2_verification() || env_flag_true("ARKHE_AP2_REQUIRED");
+    let capability_gate = load_capability_gate_from_env().map_err(std::io::Error::other)?;
     let tenant_id = env::var("ARKHE_TENANT_ID")?;
     let db_url = env::var("DATABASE_URL")?;
     let store = Arc::new(
@@ -135,7 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             trust_store,
             min_policy_version,
             evidence: store.clone(),
-            queue: dispatch_queue,
+            queue: dispatch_queue.clone(),
         },
         token: token.clone(),
         actor: actor.clone(),
@@ -154,8 +169,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(std::io::Error::other)?,
     );
-    let dispatch_executor = Arc::new(ExecAdapterCapabilityExecutor::default_with_store(
-        store.clone(),
+    let local_evidence_executor =
+        Arc::new(ExecAdapterCapabilityExecutor::local_evidence_only_with_store(store.clone()));
+    let dispatch_executor = Arc::new(BrokerRoutedCapabilityExecutor::new(
+        tenant_id.clone(),
+        policy.clone(),
+        dispatch_queue,
+        local_evidence_executor,
     ));
     let dispatch_pipeline = Arc::new(LiveDispatchPipeline {
         journal: dispatch_journal,
@@ -169,7 +189,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store_for_mount = store.clone();
     let state = Arc::new(LiveState {
         runtime: Runtime {
-            gate: ContainmentGate::new(policy_resolver),
+            gate: ContainmentGate::with_capability_gate(
+                policy_resolver,
+                capability_gate,
+                EStopState::Nominal,
+            ),
         },
         store,
         policy,
@@ -180,10 +204,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
         federation: None,
+        telemetry_verifying_key: None,
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
     });
     let app = build_router(state).merge(control_plane_routes);
 
-    let app = match build_ap2_role_router_from_env(&api_token_for_mount)
+    let app = match build_ap2_role_router_from_env_strict(&api_token_for_mount, ap2_required)
         .map_err(std::io::Error::other)?
     {
         Some((role_url, ap2_router)) => {
