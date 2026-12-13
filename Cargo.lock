@@ -1525,7 +1525,9 @@ dependencies = [
  "arkhe-governance",
  "arkhe-verify-core",
  "clap",
+ "ed25519-dalek 2.2.0",
  "hex",
+ "serde",
  "serde_json",
  "ureq 2.12.1",
 ]
@@ -4548,6 +4550,17 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "group"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
+dependencies = [
+ "ff 0.13.1",
+ "rand_core 0.6.4",
+ "subtle",
 ]
 
 [[package]]
