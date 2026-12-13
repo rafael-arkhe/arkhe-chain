@@ -1,5 +1,5 @@
 @import "tailwindcss";
-@import "@arkhe/design-system/tokens.css";
+@import "@arkhe/tokens/tokens.css";
 @import "@arkhe/preflight-a11y/a11y.css";
 
 @layer base {
@@ -10,8 +10,8 @@
 
   body {
     font-family: var(--font-sans);
-    background-color: var(--arkhe-bg);
-    color: var(--arkhe-on-surface);
+    background-color: var(--surface);
+    color: var(--text-primary);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     min-height: 100vh;
@@ -23,14 +23,14 @@
     height: 6px;
   }
   ::-webkit-scrollbar-track {
-    background: var(--arkhe-surface-low);
+    background: var(--panel);
   }
   ::-webkit-scrollbar-thumb {
-    background: var(--arkhe-border-strong);
+    background: var(--control);
     border-radius: 3px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: var(--arkhe-input-border);
+    background: var(--control-strong);
   }
 }
 

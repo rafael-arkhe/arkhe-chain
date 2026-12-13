@@ -21,6 +21,8 @@ import json
 import math
 import os
 import socket
+import struct
+import time
 from typing import Any
 import uuid
 
@@ -152,6 +154,26 @@ def _encode_f64_le_hex(arr: np.ndarray) -> str:
     return np.ascontiguousarray(arr.reshape(-1), dtype="<f8").tobytes().hex()
 
 
+def compute_promotion_weights_hash(weights: Any) -> str:
+    """Calcula o SHA-256 canônico (64 dígitos hex) idêntico ao `promotion::compute_weights_hash` em Rust."""
+    tensors = _weights_to_tensor_map(weights)
+    hasher = hashlib.sha256()
+    hasher.update(b"arkhe:weights:v1")
+    for name in sorted(tensors.keys()):
+        name_bytes = name.encode("utf-8")
+        hasher.update(struct.pack("<Q", len(name_bytes)))
+        hasher.update(name_bytes)
+        tensor = tensors[name]
+        shape = tensor["shape"]
+        hasher.update(struct.pack("<Q", len(shape)))
+        for dim in shape:
+            hasher.update(struct.pack("<Q", int(dim)))
+        for val in tensor["data"]:
+            fval = 0.0 if float(val) == 0.0 else float(val)
+            hasher.update(struct.pack("<d", fval))
+    return hasher.hexdigest()
+
+
 def compute_weights_hash(weights: Any) -> str:
     """Calcula o SHA-256 canônico (64 dígitos hex) de pesos em array ou dicionário.
 
@@ -274,7 +296,7 @@ class GatePolicy:
 
 @dataclass(frozen=True)
 class GateDecision:
-    """Decisão imutável emitida pelo gate com proof_hash SHA-256 (MG-7)."""
+    """Decisão imutável emitida pelo gate com proof_hash SHA-256 e lease Ed25519 (MG-7)."""
 
     approved: bool
     status: str
@@ -422,7 +444,7 @@ def verify_forgetting_attestation(
 
 
 class SelfImprovementProposal:
-    """Proposta de alteração de pesos ou hiperparâmetros avaliada pelo gate."""
+    """Proposta de alteração de pesos ou hiperparâmetros avaliada pela autoridade Rust."""
 
     def __init__(
         self,
@@ -448,7 +470,12 @@ class SelfImprovementProposal:
 
 
 class MetacognitiveGate:
-    """Gate metacognitivo endurecido com invariantes MG-1 a MG-7."""
+    """Cliente fino fail-closed do gate metacognitivo delegado à autoridade Rust.
+
+    Não possui autoridade independente de aprovação em Python: qualquer decisão
+    ``approved=True`` exige um ``GateDecisionLease`` assinado em Ed25519 pela
+    autoridade Rust ``governance-sidecar`` e verificado contra a chave pública fixada.
+    """
 
     def __init__(
         self,
@@ -468,7 +495,10 @@ class MetacognitiveGate:
         forgetting_probe: Any = None,
         forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
         allow_unverified_forgetting_for_lab: bool = False,
+        authority_client: RustAuthorityClient | None = None,
         sidecar_socket_path: str | os.PathLike[str] | None = None,
+        pinned_sidecar_pubkey_hex: str | None = None,
+        runtime_id: str = "arkhe-runtime",
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
     ):
@@ -502,8 +532,20 @@ class MetacognitiveGate:
             if sidecar_socket_path is not None
             else os.environ.get(SIDECAR_SOCKET_ENV)
         )
+        resolved_pubkey = pinned_sidecar_pubkey_hex or os.environ.get(
+            "ARKHE_GOVERNANCE_SIDECAR_PUBKEY_HEX"
+        )
+        resolved_client = authority_client
+        if resolved_client is None and resolved_socket and resolved_pubkey:
+            resolved_client = RustAuthorityClient(
+                resolved_socket,
+                resolved_pubkey,
+                runtime_id=runtime_id,
+                timeout_secs=sidecar_timeout_secs,
+            )
+
         sidecar_client: SidecarGateClient | None = None
-        if resolved_socket:
+        if resolved_client is None and resolved_socket:
             sidecar_client = SidecarGateClient(
                 resolved_socket,
                 max_delta_norm=max_delta_norm,
@@ -519,6 +561,7 @@ class MetacognitiveGate:
             )
 
         object.__setattr__(self, "_policy", policy)
+        object.__setattr__(self, "_authority_client", resolved_client)
         object.__setattr__(self, "_sidecar_client", sidecar_client)
         object.__setattr__(self, "_active_model_hash", active_hash)
         object.__setattr__(self, "_cumulative_delta_norm", 0.0)
@@ -754,7 +797,12 @@ class MetacognitiveGate:
         record_proposal_id: bool = False,
         receipt_hash: str | None = None,
         benchmark_suite_digest: str | None = None,
+        lease: Mapping[str, Any] | None = None,
     ) -> GateDecision:
+        if approved and lease is None:
+            raise AuthorityVerificationError(
+                "Invariante de autoridade única violado: aprovação sem GateDecisionLease verificado"
+            )
         sequence = len(self._ledger)
         cumulative_after = (
             self._cumulative_delta_norm + (recomputed_delta_norm or 0.0)
@@ -767,6 +815,7 @@ class MetacognitiveGate:
                 "approved": approved,
                 "benchmark_suite_digest": benchmark_suite_digest,
                 "cumulative_delta_norm_after": cumulative_after,
+                "lease_id": lease.get("lease_id") if isinstance(lease, Mapping) else None,
                 "model_hash_after": model_hash_after,
                 "receipt_hash": receipt_hash,
                 "recomputed_delta_norm": recomputed_delta_norm,
@@ -1301,13 +1350,74 @@ class MetacognitiveGate:
                     benchmark_suite_digest=benchmark_suite_digest,
                 )
 
+            # Delegação obrigatória à autoridade única Rust: Python não tem autoridade
+            # independente para aprovar promoções nem confiar em budget_ratio/forgetting locais.
+            if self._authority_client is None:
+                return self._finalize(
+                    proposal,
+                    approved=False,
+                    status="REJECTED_AUTHORITY_UNAVAILABLE",
+                    recomputed_delta_norm=recomputed_delta,
+                    model_hash_before=computed_hash_before,
+                    model_hash_after=computed_hash_after,
+                )
+
+            try:
+                lease, metrics = self._authority_client.evaluate_promotion(proposal)
+            except AuthorityVerificationError:
+                return self._finalize(
+                    proposal,
+                    approved=False,
+                    status="REJECTED_AUTHORITY_UNAVAILABLE",
+                    recomputed_delta_norm=recomputed_delta,
+                    model_hash_before=computed_hash_before,
+                    model_hash_after=computed_hash_after,
+                )
+
+            rust_delta = metrics.get("recomputed_delta_norm")
+            effective_delta = (
+                float(rust_delta) if _is_valid_non_negative_metric(rust_delta) else recomputed_delta
+            )
+            rust_hash_after = (
+                str(metrics["model_hash_after"])
+                if isinstance(metrics.get("model_hash_after"), str) and metrics["model_hash_after"]
+                else computed_hash_after
+            )
+            rust_status = str(metrics.get("status") or "REJECTED_BY_AUTHORITY")
+            decision_obj = lease.get("decision") if isinstance(lease, Mapping) else None
+            if not isinstance(decision_obj, Mapping) or decision_obj.get("allowed") is not True:
+                return self._finalize(
+                    proposal,
+                    approved=False,
+                    status=rust_status if rust_status != "AUTHORIZED_FOR_INTEGRATION" else "REJECTED_BY_AUTHORITY",
+                    recomputed_delta_norm=effective_delta,
+                    model_hash_before=computed_hash_before,
+                    model_hash_after=rust_hash_after,
+                )
+
+            try:
+                verified_lease = verify_gate_decision_lease(
+                    lease,
+                    self._authority_client.pinned_sidecar_pubkey_hex,
+                    expected_checkpoint_digest=rust_hash_after,
+                )
+            except AuthorityVerificationError:
+                return self._finalize(
+                    proposal,
+                    approved=False,
+                    status="REJECTED_INVALID_LEASE",
+                    recomputed_delta_norm=effective_delta,
+                    model_hash_before=computed_hash_before,
+                    model_hash_after=rust_hash_after,
+                )
+
             return self._finalize(
                 proposal,
                 approved=True,
                 status="AUTHORIZED_FOR_INTEGRATION",
-                recomputed_delta_norm=recomputed_delta,
+                recomputed_delta_norm=effective_delta,
                 model_hash_before=computed_hash_before,
-                model_hash_after=computed_hash_after,
+                model_hash_after=rust_hash_after,
                 record_proposal_id=True,
                 receipt_hash=receipt_hash,
                 benchmark_suite_digest=benchmark_suite_digest,
