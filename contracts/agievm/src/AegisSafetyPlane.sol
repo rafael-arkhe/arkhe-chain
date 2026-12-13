@@ -17,6 +17,8 @@ contract AegisSafetyPlane is ISafetyPlane {
     error ClaimAlreadyExists();
     error ClaimNotFound();
     error InvalidEdge();
+    error InvalidHeartbeat();
+    error StaleHeartbeatHeight(uint64 providedHeight, uint64 lastHeight);
 
     /// @notice Quatro fases operacionais do shell AEGIS (whitepaper §25.2).
     enum AegisPhase {
@@ -111,6 +113,15 @@ contract AegisSafetyPlane is ISafetyPlane {
     event ModelAllowlistUpdated(bytes32 indexed modelId, bool allowed);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed, address indexed triggeredBy);
     event ModelVetoUpdated(bytes32 indexed modelId, bool vetoed, address indexed triggeredBy);
+    event HeartbeatConfigUpdated(bool enforced, uint64 ttlSeconds);
+    event HeartbeatRelayerUpdated(address indexed previousRelayer, address indexed newRelayer);
+    event HeartbeatRecorded(
+        uint64 indexed junoHeight,
+        uint64 junoTimestamp,
+        uint64 recordedAt,
+        bytes32 indexed proofHash,
+        address indexed relayer
+    );
     event ClaimRegistered(
         bytes32 indexed claimId,
         ClaimType claimType,
@@ -165,6 +176,14 @@ contract AegisSafetyPlane is ISafetyPlane {
     // Contadores de janela fixa: windowId = block.timestamp / windowSeconds.
     mapping(uint256 => uint32) public globalWindowCount;
     mapping(bytes32 => mapping(uint256 => uint32)) public modelWindowCount;
+
+    // Supervisão de liveness fail-closed (Juno x/clock v2 heartbeat TTL — ADR-020).
+    bool public heartbeatEnforced;
+    uint64 public heartbeatTtlSeconds;
+    uint64 public lastHeartbeatTimestamp;
+    uint64 public lastHeartbeatBlockHeight;
+    bytes32 public lastHeartbeatProofHash;
+    address public heartbeatRelayer;
 
     modifier onlyAdmin() {
         if (msg.sender != admin) revert Unauthorized();
@@ -272,6 +291,63 @@ contract AegisSafetyPlane is ISafetyPlane {
     function setModelVeto(bytes32 modelId, bool veto) external onlyAdminOrGuardian {
         vetoedModel[modelId] = veto;
         emit ModelVetoUpdated(modelId, veto, msg.sender);
+    }
+
+    /// @notice Habilita ou desabilita a exigência fail-closed de heartbeat Juno x/clock v2 e seu TTL em segundos.
+    /// @dev Quando `enforced == true` e `ttlSeconds == 0`, `_checkAction` falha fechado com `REJECTED_INDETERMINATE`.
+    function setHeartbeatConfig(bool enforced, uint64 ttlSeconds) external onlyAdmin {
+        heartbeatEnforced = enforced;
+        heartbeatTtlSeconds = ttlSeconds;
+        emit HeartbeatConfigUpdated(enforced, ttlSeconds);
+    }
+
+    /// @notice Define o endereço do relayer autorizado a publicar heartbeats da Juno via `recordHeartbeat`.
+    function setHeartbeatRelayer(address relayer) external onlyAdmin {
+        if (relayer == address(0)) revert ZeroAddress();
+        address previous = heartbeatRelayer;
+        heartbeatRelayer = relayer;
+        emit HeartbeatRelayerUpdated(previous, relayer);
+    }
+
+    /// @notice Registra um novo heartbeat monotônico proveniente do supervisor Juno `x/clock` v2.
+    /// @dev Restrito ao `heartbeatRelayer` configurado; exige altura estritamente crescente e campos não nulos.
+    function recordHeartbeat(uint64 junoHeight, uint64 junoTimestamp, bytes32 proofHash) external {
+        if (heartbeatRelayer == address(0) || msg.sender != heartbeatRelayer) {
+            revert Unauthorized();
+        }
+        if (junoHeight == 0 || junoTimestamp == 0 || proofHash == bytes32(0)) {
+            revert InvalidHeartbeat();
+        }
+        if (junoHeight <= lastHeartbeatBlockHeight) {
+            revert StaleHeartbeatHeight(junoHeight, lastHeartbeatBlockHeight);
+        }
+
+        // Conversão segura: timestamps Unix cabem em uint64 por centenas de bilhões de anos.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 nowTs = uint64(block.timestamp);
+        uint64 effectiveTs = junoTimestamp < nowTs ? junoTimestamp : nowTs;
+
+        lastHeartbeatBlockHeight = junoHeight;
+        lastHeartbeatTimestamp = effectiveTs;
+        lastHeartbeatProofHash = proofHash;
+
+        emit HeartbeatRecorded(junoHeight, junoTimestamp, effectiveTs, proofHash, msg.sender);
+    }
+
+    /// @notice Retorna verdadeiro se a supervisão de heartbeat estiver desabilitada ou se o último heartbeat estiver dentro do TTL.
+    function isHeartbeatFresh() public view returns (bool) {
+        if (!heartbeatEnforced) {
+            return true;
+        }
+        if (heartbeatTtlSeconds == 0 || lastHeartbeatTimestamp == 0 || lastHeartbeatBlockHeight == 0) {
+            return false;
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp < uint256(lastHeartbeatTimestamp)) {
+            return false;
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        return (block.timestamp - uint256(lastHeartbeatTimestamp)) <= uint256(heartbeatTtlSeconds);
     }
 
     /// @notice Registra uma alegação tipada no hipergrafo AEGIS (whitepaper §25.3-§25.4).
@@ -414,6 +490,10 @@ contract AegisSafetyPlane is ISafetyPlane {
     {
         if (paused) {
             return (false, ReasonCodes.REJECTED_GUARDIAN_PAUSED, 0);
+        }
+
+        if (!isHeartbeatFresh()) {
+            return (false, ReasonCodes.REJECTED_INDETERMINATE, 0);
         }
 
         if (vetoedProposal[proposalHash] || vetoedModel[modelId]) {

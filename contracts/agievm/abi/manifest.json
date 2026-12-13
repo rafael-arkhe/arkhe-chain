@@ -21,9 +21,9 @@
       "file_sha256": "93f9761b887d5738434760849039ee496ea30510c15b8a0ab2be5c8d1148fb5b"
     },
     "SafetyPlane": {
-      "abi_sha256": "c7453b1f5c8b4b9ae533d451764c015210eedf4f1a3c6e5301fc77569e2d36e0",
+      "abi_sha256": "8c893b4100d2ce6f91a8b792c8572efd1c544a9a50d5b50e45bc24c4467326ef",
       "file": "SafetyPlane.json",
-      "file_sha256": "ebcec542a99faeb3d69937e3feb09f13240e07ccc177292af7802f14d5b17f78"
+      "file_sha256": "03dcb0111f98c1f086c26af7171437105f63538e6de12581366f3ba38a341c56"
     }
   },
   "evm_version": "cancun",

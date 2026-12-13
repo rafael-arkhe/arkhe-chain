@@ -114,6 +114,7 @@ exclude = [
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
   "contracts/cosmwasm/receipt-anchor",
+  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
 [workspace.package]

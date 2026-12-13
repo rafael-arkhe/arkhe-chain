@@ -28,6 +28,20 @@ import tomllib
 
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", "archive"}
 IGNORED_SOLIDITY_DIRS = (IGNORED_DIRS - {"archive"}) | {"lib", "out", "cache"}
+EXCLUDED_INTEGRATION_SOURCE_EXTS = {
+    ".rs",
+    ".sol",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".go",
+    ".sh",
+    ".toml",
+    ".yml",
+    ".yaml",
+    ".json",
+}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
 SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
