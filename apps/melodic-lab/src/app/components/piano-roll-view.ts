@@ -41,7 +41,7 @@ import { PipelineService } from '../services/pipeline.service';
               <span class="w-2 h-2 rounded-full bg-amber-400"></span>
               ALVO A: {{ targetA().artist }} &mdash; "{{ targetA().title }}" ({{ targetA().year }})
             </span>
-            <span class="text-slate-500">{{ targetA().notes.length }} notas · Skyline Principal</span>
+            <span class="text-slate-400">{{ targetA().notes.length }} notas · Skyline Principal</span>
           </div>
 
           <div class="relative bg-slate-950/80 rounded-xl border border-slate-800/80 p-3 overflow-x-auto custom-scrollbar">
@@ -49,11 +49,11 @@ import { PipelineService } from '../services/pipeline.service';
               <!-- Horizontal Pitch Gridlines -->
               @for (pitch of displayPitches(); track pitch) {
                 <div
-                  class="absolute w-full border-b border-slate-800/40 text-[9px] font-mono text-slate-600 pl-1 flex items-center"
+                  class="absolute w-full border-b border-slate-800/40 text-[9px] font-mono text-slate-400 pl-1 flex items-center"
                   [style.top.px]="pitchToY(pitch)"
                   [style.height.px]="pitchHeight"
                 >
-                  <span class="opacity-60">{{ pitchToName(pitch) }}</span>
+                  <span>{{ pitchToName(pitch) }}</span>
                 </div>
               }
 
@@ -82,7 +82,7 @@ import { PipelineService } from '../services/pipeline.service';
               <span class="w-2 h-2 rounded-full bg-rose-400"></span>
               ALVO B: {{ targetB().artist }} &mdash; "{{ targetB().title }}" ({{ targetB().year }})
             </span>
-            <span class="text-slate-500">{{ targetB().notes.length }} notas · {{ targetB().source || 'Motivo Melódico' }}</span>
+            <span class="text-slate-400">{{ targetB().notes.length }} notas · {{ targetB().source || 'Motivo Melódico' }}</span>
           </div>
 
           <div class="relative bg-slate-950/80 rounded-xl border border-slate-800/80 p-3 overflow-x-auto custom-scrollbar">
@@ -90,11 +90,11 @@ import { PipelineService } from '../services/pipeline.service';
               <!-- Horizontal Pitch Gridlines -->
               @for (pitch of displayPitches(); track pitch) {
                 <div
-                  class="absolute w-full border-b border-slate-800/40 text-[9px] font-mono text-slate-600 pl-1 flex items-center"
+                  class="absolute w-full border-b border-slate-800/40 text-[9px] font-mono text-slate-400 pl-1 flex items-center"
                   [style.top.px]="pitchToY(pitch)"
                   [style.height.px]="pitchHeight"
                 >
-                  <span class="opacity-60">{{ pitchToName(pitch) }}</span>
+                  <span>{{ pitchToName(pitch) }}</span>
                 </div>
               }
 

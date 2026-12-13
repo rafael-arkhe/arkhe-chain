@@ -32,6 +32,7 @@ from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.metacognition.gate import (
     GateDecision as L4GateDecision,
     MetacognitiveGate as L4MetacognitiveGate,
+    _validate_interrupt_signal,
 )
 from arkhe_runtime.metacognition.interrupt import (
     InterruptAuthority,
@@ -155,7 +156,8 @@ class AgenticCognitiveCycle:
         self._recent_vetoes = 0
         self.step_index = 0
         self._checkpoint_seq = 0
-        self._halted = False
+        self._halted: bool = False
+        self._halt_reason: str | None = None
         self._last_checkpoint_id: str | None = None
         self.registry = Registry()
         self._register_mutable_layers(self.registry)
@@ -192,6 +194,23 @@ class AgenticCognitiveCycle:
                 self.rollback_manager._registry = self.registry
             elif self.rollback_manager._registry is not self.registry:
                 self._register_mutable_layers(self.rollback_manager._registry)
+
+    @property
+    def halted(self) -> bool:
+        return self._halted
+
+    @property
+    def halt_reason(self) -> str | None:
+        return self._halt_reason
+
+    def clear_halt(self) -> None:
+        """Explicitly clears the in-process L4 halt latch."""
+        self._halted = False
+        self._halt_reason = None
+
+    def _latch_halt(self, reason: str) -> None:
+        self._halted = True
+        self._halt_reason = reason
 
     def _capture_affect(self) -> dict[str, float]:
         return {
@@ -431,6 +450,13 @@ class AgenticCognitiveCycle:
                 "action": "halt",
                 "reason": "Fail-closed halt: l4_gate must not be None.",
                 "error": "l4_gate must not be None.",
+            }
+        if self.rollback_manager is None:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": "Fail-closed halt: rollback_manager must not be None.",
+                "error": "rollback_manager must not be None.",
             }
         effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
         gate_decision = self.l4_gate.evaluate_readonly(
@@ -680,14 +706,49 @@ class AgenticCognitiveCycle:
         metacognitive_profile: MetacognitiveProfile | None = None,
     ) -> dict:
         if self._halted:
+            reason = self._halt_reason or "Cycle halted by previous L4 halt."
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=None,
                 l4_gate_payload={
                     "allowed": False,
                     "action": "halt",
-                    "reason": "Fail-closed halt: cognitive cycle halt latch is engaged.",
-                    "error": "halt_latch_engaged",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": reason,
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        if self.l4_gate is None or self.rollback_manager is None:
+            reason = "L4 gate or rollback_manager is not configured."
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": "l4_gate and rollback_manager must not be None.",
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        if self.rollback_manager.kill_switch_engaged:
+            reason = "persisted L2 kill switch is engaged."
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": "L2 kill switch engaged.",
                     "restored_checkpoint_id": None,
                     "restored_checkpoint_digest": None,
                     "restored_handle_token": None,
@@ -698,35 +759,20 @@ class AgenticCognitiveCycle:
         checkpoint_id = f"step-pre-{self._checkpoint_seq}"
         self._last_checkpoint_id = checkpoint_id
 
-        if self.l4_gate is None or self.rollback_manager is None:
-            self._halted = True
-            return self._build_halt_payload(
-                telemetry=telemetry,
-                decision=None,
-                l4_gate_payload={
-                    "allowed": False,
-                    "action": "halt",
-                    "reason": "Fail-closed halt: L4 gate or rollback_manager is not configured.",
-                    "error": "l4_gate and rollback_manager must not be None.",
-                    "restored_checkpoint_id": None,
-                    "restored_checkpoint_digest": None,
-                    "restored_handle_token": None,
-                },
-            )
-
         try:
             pre_step_handle = self.rollback_manager.save_checkpoint(
                 checkpoint_id, self._capture_all_layers()
             )
         except Exception as exc:
-            self._halted = True
+            reason = f"pre-step checkpoint capture failed: {exc}"
+            self._latch_halt(reason)
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=None,
                 l4_gate_payload={
                     "allowed": False,
                     "action": "halt",
-                    "reason": f"Fail-closed halt: pre-step checkpoint capture failed: {exc}",
+                    "reason": f"Fail-closed halt: {reason}",
                     "error": str(exc),
                     "restored_checkpoint_id": None,
                     "restored_checkpoint_digest": None,
@@ -789,7 +835,7 @@ class AgenticCognitiveCycle:
             )
             if not gate_decision.allowed:
                 if gate_decision.action == "halt":
-                    self._halted = True
+                    self._latch_halt(gate_decision.reason)
                 return self._build_halt_payload(
                     telemetry=telemetry,
                     decision=decision,
@@ -826,7 +872,7 @@ class AgenticCognitiveCycle:
                         error=rollback_err or agi_error,
                     )
                     if agi_decision.action == "halt":
-                        self._halted = True
+                        self._latch_halt(agi_decision.reason)
                     return self._build_halt_payload(
                         telemetry=telemetry,
                         decision=decision,
@@ -914,7 +960,6 @@ class AgenticCognitiveCycle:
                 "ethics_intact": self.ethics.intact(),
             }
         except Exception as exc:
-            self._halted = True
             restored_cp = None
             rollback_err = None
             try:
@@ -922,6 +967,8 @@ class AgenticCognitiveCycle:
             except Exception as rb_exc:
                 rollback_err = str(rb_exc)
             error_msg = str(exc) if rollback_err is None else f"{exc} (rollback failed: {rollback_err})"
+            if rollback_err is not None:
+                self._latch_halt(f"cognitive step raised an error: {error_msg}")
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=decision,

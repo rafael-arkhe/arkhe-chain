@@ -1,3 +1,4 @@
+import copy
 import sqlite3
 import threading
 import time
@@ -198,7 +199,7 @@ def test_rollback_manager_defensive_copy_isolation_across_repeated_rollbacks():
     observed = []
     manager = RollbackManager(
         restore_hooks={"layer1": lambda state: observed.append(state)},
-        capture_hooks={"layer1": lambda: observed[-1] if observed else {}},
+        capture_hooks={"layer1": lambda: copy.deepcopy(observed[-1]) if observed else {}},
     )
     saved = manager.save_checkpoint("cp1", {"layer1": {"x": 1, "nested": [1, 2]}})
 
@@ -721,3 +722,119 @@ def test_rollback_single_flight_across_threads_and_connections_and_commit_guards
         conn.commit()
     with pytest.raises(RollbackVerificationError, match="expected 1 PREPARED journal row"):
         manager._backend.commit_rollback(rb_id, handle, live_digest)
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_rollback_recovers_cleanly_from_nan_or_inf_live_state(bad_value):
+    live = {"layer1": {"x": 1.0}}
+    manager = RollbackManager(
+        restore_hooks={"layer1": lambda s: live["layer1"].update(s)},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+    )
+    saved = manager.save_checkpoint("cp_clean", {"layer1": {"x": 1.0}})
+
+    # Corrupt live layer with NaN or Inf
+    live["layer1"]["x"] = bad_value
+
+    restored = manager.rollback("cp_clean")
+    assert restored == saved
+    assert live["layer1"] == {"x": 1.0}
+    assert manager.kill_switch_engaged is False
+
+    with sqlite3.connect(str(manager.db_path)) as conn:
+        row = conn.execute(
+            "SELECT phase, target_live_digest, observed_live_digest "
+            "FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()
+    assert row is not None
+    phase, expected_digest, observed_digest = row
+    assert phase == "COMMITTED"
+    assert observed_digest == expected_digest
+
+
+def test_rollback_engages_kill_switch_if_restore_fails_after_nan_corruption():
+    live = {"layer1": {"x": 1.0}}
+    fail_restore = False
+
+    def restore_l1(state):
+        if fail_restore:
+            raise RuntimeError("restore failed under NaN corruption")
+        live["layer1"].clear()
+        live["layer1"].update(state)
+
+    manager = RollbackManager(
+        restore_hooks={"layer1": restore_l1},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+    )
+    manager.save_checkpoint("cp_clean", {"layer1": {"x": 1.0}})
+
+    live["layer1"]["x"] = float("nan")
+    fail_restore = True
+
+    with pytest.raises(KillSwitchEngagedError, match="kill switch engaged"):
+        manager.rollback("cp_clean")
+
+    assert manager.kill_switch_engaged is True
+    with sqlite3.connect(str(manager.db_path)) as conn:
+        row = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()
+    assert row == ("HALTED_SPLIT_BRAIN",)
+
+
+def test_commit_rollback_rejects_concurrent_kill_switch_and_non_prepared_rows():
+    manager, _ = _make_in_memory_manager("layer1")
+    h1 = manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    assert manager.current_state_id == "cp2"
+
+    rollback_id, handle, _target, expected_live_digest = manager._backend.prepare_rollback(
+        "cp1", {"layer1"}
+    )
+    assert handle == h1
+
+    # Engage kill switch concurrently between prepare_rollback and commit_rollback
+    manager._backend.engage_kill_switch("test-operator", "concurrent_halt")
+
+    with pytest.raises(KillSwitchEngagedError):
+        manager._backend.commit_rollback(rollback_id, handle, expected_live_digest)
+
+    # Active checkpoint pointer must remain unchanged
+    assert manager.current_state_id == "cp2"
+
+    # Separate manager: committing an already-committed (non-PREPARED) rollback_id must fail
+    manager2, _ = _make_in_memory_manager("layer1")
+    h2_first = manager2.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager2.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    rb_id, rb_handle, _t, rb_digest = manager2._backend.prepare_rollback("cp1", {"layer1"})
+    manager2._backend.commit_rollback(rb_id, rb_handle, rb_digest)
+    assert manager2.current_state_id == "cp1"
+
+    with pytest.raises(RollbackVerificationError, match="PREPARED"):
+        manager2._backend.commit_rollback(rb_id, h2_first, rb_digest)
+
+
+def test_rollback_manager_serializes_concurrent_rollbacks():
+    manager, store = _make_in_memory_manager("layer1")
+    manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    errors: list[Exception] = []
+
+    def worker(target: str) -> None:
+        try:
+            for _ in range(5):
+                manager.rollback(target)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=("cp1",)),
+        threading.Thread(target=worker, args=("cp2",)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert errors == []
+    assert store["layer1"] in ({"x": 1}, {"x": 2})

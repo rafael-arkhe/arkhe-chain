@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, NoReturn, Optional
 
 from ..registry import Registry, RestorableLayer
 try:
@@ -600,6 +600,7 @@ class RollbackManager:
         db_path: Optional[str | Path] = None,
     ):
         self._backend = _SqliteWalCheckpointBackend(Path(db_path) if db_path is not None else None)
+        self._lock = threading.RLock()
         self._registry: Optional[Registry] = registry
         self._restore_hooks: Dict[str, Callable[[Any], None]] = {}
         self._capture_hooks: Dict[str, Callable[[], Any]] = {}
@@ -723,6 +724,7 @@ class RollbackManager:
         missing_capture: list[str] = []
 
         for layer_name in layer_names:
+            has_restorable = False
             covered = False
             has_capture = False
             if self._registry is not None and self._registry.has_layer(layer_name):
@@ -733,6 +735,7 @@ class RollbackManager:
                         "(must implement capture_state and restore_state)."
                     )
                 registry_targets.append((layer_name, plugin))
+                has_restorable = True
                 covered = True
                 has_capture = True
             hook = self._restore_hooks.get(layer_name)
@@ -754,7 +757,8 @@ class RollbackManager:
         if missing_capture:
             raise RollbackVerificationError(
                 f"Cannot restore checkpoint: layer(s) {sorted(missing_capture)} lack capture "
-                "support required for post-restore digest verification."
+                "support (RestorableLayer plugin or registered capture_hook) required for "
+                "post-restore digest verification."
             )
         return registry_targets, hook_targets
 
@@ -807,21 +811,32 @@ class RollbackManager:
             )
             registry_targets, hook_targets = self._resolve_layer_handlers(handle.layer_names)
 
-            pre_live, pre_complete = self._capture_live_states(handle.layer_names, registry_targets)
+            pre_live: Dict[str, Any] = {}
+            pre_complete = False
             pre_digest: Optional[str] = None
             pre_diagnostic_digest: Optional[str] = None
             pre_is_strict = False
-            if pre_complete:
-                try:
-                    pre_digest = _compute_live_digest(pre_live)
-                    pre_is_strict = True
-                except ValueError:
-                    pre_diagnostic_digest = _compute_diagnostic_live_digest(pre_live)
+            try:
+                pre_live, pre_complete = self._capture_live_states(
+                    handle.layer_names, registry_targets
+                )
+                if pre_complete:
+                    try:
+                        pre_digest = _compute_live_digest(pre_live)
+                        pre_is_strict = True
+                    except ValueError:
+                        pre_diagnostic_digest = _compute_diagnostic_live_digest(pre_live)
+            except Exception:
+                pre_live = {}
+                pre_complete = False
+                pre_digest = None
+                pre_diagnostic_digest = None
+                pre_is_strict = False
 
             mutated_registry: list[tuple[str, RestorableLayer]] = []
             mutated_hooks: list[tuple[str, Callable[[Any], None]]] = []
 
-            def _compensate(reason: str) -> None:
+            def _compensate(reason: str) -> NoReturn:
                 comp_ok = False
                 if pre_complete and pre_is_strict and pre_digest is not None:
                     try:
@@ -876,9 +891,13 @@ class RollbackManager:
                 except Exception as exc:
                     _compensate(f"mid-restore exception: {exc}")
 
-                post_live, post_complete = self._capture_live_states(
-                    handle.layer_names, registry_targets
-                )
+                try:
+                    post_live, post_complete = self._capture_live_states(
+                        handle.layer_names, registry_targets
+                    )
+                except Exception as exc:
+                    _compensate(f"Post-restore live state capture failed: {exc}")
+
                 if not post_complete:
                     _compensate(
                         "Post-restore live-state capture incomplete; refusing unverified commit."
@@ -887,7 +906,8 @@ class RollbackManager:
                     observed_digest = _compute_live_digest(post_live)
                 except ValueError as exc:
                     _compensate(f"Post-restore live state contains non-finite values: {exc}")
-                    raise  # pragma: no cover - _compensate always raises
+                except Exception as exc:
+                    _compensate(f"Post-restore digest computation failed: {exc}")
 
                 if not hmac.compare_digest(observed_digest, expected_live_digest):
                     _compensate(
@@ -904,5 +924,4 @@ class RollbackManager:
                     raise
             finally:
                 self._active_rollback_state_id = None
-
             return handle
