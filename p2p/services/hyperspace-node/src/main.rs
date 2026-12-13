@@ -1,15 +1,10 @@
-use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use hyperspace_node_service::consensus::MysticetiConsensusEngine;
 use hyperspace_node_service::health::{spawn_loopback_health_server, HyperspaceHealthState};
 use std::net::SocketAddr;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
 
 #[tokio::main]
 async fn main() {
-    let telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
+    let _telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
         .await
         .expect("falha ao inicializar telemetria do Hyperspace Node");
     tracing::info!(
@@ -58,7 +53,7 @@ async fn main() {
         eprintln!("Hyperspace metrics listener error: {err}");
     }
 
-    let engine = MysticetiConsensusEngine::new(node_id);
+    let engine = MysticetiConsensusEngine::new(node_id.clone());
     health_state.set_ready(true);
     tracing::info!(
         service = "hyperspace-node",

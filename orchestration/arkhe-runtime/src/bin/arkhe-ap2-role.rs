@@ -16,7 +16,7 @@ use arkhe_runtime::ap2_role_connector::{
     ap2_role_service_router, Ap2RoleVerifier, Ap2RoleVerifierConfig, PgAp2NonceStore,
     DEFAULT_CHALLENGE_TTL_SECS,
 };
-use arkhe_runtime::key_custody::{decode_hex_32, load_signing_key_file};
+use arkhe_runtime::key_custody::load_signing_key_file;
 use clap::Parser;
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
@@ -45,13 +45,7 @@ struct Cli {
     keys_dir: Option<PathBuf>,
     /// PostgreSQL connection URL for durable AP2 challenge nonces (or ARKHE_AP2_DATABASE_URL / DATABASE_URL).
     #[arg(long)]
-    kms_key_id: Option<String>,
-    /// Pinned Ed25519 public key (64 hex chars) of the KMS/HSM role key (or ARKHE_AP2_ROLE_KMS_PUBLIC_KEY_HEX).
-    #[arg(long)]
-    kms_public_key_hex: Option<String>,
-    /// Optional environment variable holding the bearer token for KMS authentication (or ARKHE_AP2_ROLE_KMS_TOKEN_ENV).
-    #[arg(long)]
-    kms_token_env: Option<String>,
+    database_url: Option<String>,
     /// Challenge nonce TTL in seconds (1..=3600; or ARKHE_AP2_CHALLENGE_TTL_SECS).
     #[arg(long)]
     challenge_ttl_secs: Option<i64>,

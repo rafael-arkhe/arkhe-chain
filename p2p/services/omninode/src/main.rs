@@ -5,10 +5,34 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    let telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
+    let _telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
         .await
         .expect("falha ao inicializar telemetria do OmniNode");
     tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
+    let health_addr: SocketAddr = std::env::var("OMNINODE_HEALTH_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9102".into())
+        .parse()
+        .expect("OMNINODE_HEALTH_ADDR must be a valid SocketAddr");
+    let health_state = OmniNodeHealthState::new(false);
+    let _health_task = match spawn_loopback_health_server(health_addr, health_state.clone()).await {
+        Ok((addr, handle)) => {
+            tracing::info!(
+                service = "omninode",
+                health_addr = %addr,
+                "OmniNode HTTP probes listening on /healthz and /readyz"
+            );
+            Some(handle)
+        }
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                health_addr = %health_addr,
+                error = %err,
+                "OmniNode health probe error"
+            );
+            std::process::exit(1);
+        }
+    };
     let metrics_addr: SocketAddr = std::env::var("OMNINODE_METRICS_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9101".into())
         .parse()

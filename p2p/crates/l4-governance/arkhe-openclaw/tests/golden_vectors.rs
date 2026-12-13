@@ -6,7 +6,9 @@ use arkhe_openclaw::bft::{
     BFT_APPROVAL_RECEIPT_DOMAIN, BFT_VOTE_DOMAIN, EQUIVOCATION_PROOF_DOMAIN,
     QUORUM_CERTIFICATE_DOMAIN, VALIDATOR_SET_DOMAIN,
 };
-use arkhe_openclaw::gate::HUMAN_QUORUM_DOMAIN;
+use arkhe_openclaw::gate::{
+    HUMAN_QUORUM_ATTESTATION_DOMAIN, HUMAN_QUORUM_DOMAIN, HUMAN_QUORUM_REGISTRY_DOMAIN,
+};
 use arkhe_openclaw::proposal::{ProposalScope, SelfImprovementProposal, PROPOSAL_HASH_DOMAIN};
 
 #[test]
