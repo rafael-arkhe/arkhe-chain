@@ -11,6 +11,7 @@
     "check:offline-policy": "arkhe-offline-policy-check --root . --csp-source index.html"
   },
   "dependencies": {
+    "@arkhe/design-system": "file:../packages/design-system",
     "@arkhe/i18n-pt-br": "file:../packages/i18n-pt-br",
     "@arkhe/offline-web-policy": "file:../packages/offline-web-policy",
     "@tailwindcss/vite": "^4.3.5",
