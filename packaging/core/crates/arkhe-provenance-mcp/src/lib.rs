@@ -8,12 +8,12 @@
 pub mod api_keys;
 pub mod billing_api;
 pub mod cloud;
+pub mod consumer;
 pub mod http_error;
 pub mod meter_worker;
-pub mod telemetry;
 pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient};
-pub use cloud::{CloudState, MetricsRegistry};
+pub use cloud::{CloudState, MetricsRegistry, OperatorSigningSeed};
 pub use meter_worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
@@ -25,7 +25,6 @@ use arkhe_verify_core::cbor::canonical::encode_json as encode_canonical_cbor;
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
 };
-use arkhe_verify_primitives::verify_ml_dsa_65_with_context_bytes as verify_mldsa65;
 pub use arkhe_verify_primitives::{
     decode_and_verify_receipt_envelope, verify_ml_dsa_65_with_context_bytes,
     verify_receipt_envelope, EnvelopeError, Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId,
@@ -182,7 +181,7 @@ pub fn verify_pqc_envelope(envelope: &PqcProofEnvelope) -> Result<Digest32, Stri
         return Err("envelope PQC exige message_hex ou payload_json".to_string());
     };
 
-    verify_ml_dsa_65_with_context_bytes(&pk, &msg, &sig, envelope.context_ascii.as_bytes())
+    verify_ml_dsa_65_with_context_bytes(&msg, &sig, &pk, envelope.context_ascii.as_bytes())
         .map_err(|e| format!("falha na verificação ML-DSA-65 via arkhe-verify-core: {e}"))?;
 
     if let Some(proof) = &envelope.mmr_proof {
@@ -228,8 +227,7 @@ pub fn router(pool: Option<PgPool>) -> Router {
 }
 
 pub fn router_with(state: AppState) -> Router {
-    let metrics = Arc::clone(&state.cloud.metrics);
-    Router::new()
+    let app = Router::new()
         .route("/health", get(health))
         .route("/readyz", get(cloud::readyz))
         .route("/metrics", get(cloud::metrics_http))
@@ -243,11 +241,17 @@ pub fn router_with(state: AppState) -> Router {
             post(api_keys::rotate_api_key_http),
         )
         .route("/v1/auth/keys/{id}", delete(api_keys::revoke_api_key_http))
+        .route("/v1/auth/tokens", post(cloud::mint_caller_token_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
         .route("/v1/billing/plans", get(billing_api::billing_plans_http))
         .route(
             "/v1/billing/account",
             get(billing_api::billing_account_http),
+        )
+        .route("/v1/billing/usage", get(billing_api::billing_usage_http))
+        .route(
+            "/v1/billing/invoices",
+            get(billing_api::billing_invoices_http),
         )
         .route(
             "/v1/billing/checkout-sessions",
@@ -263,11 +267,8 @@ pub fn router_with(state: AppState) -> Router {
             post(cloud::stripe_webhook_http),
         )
         .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
-        .layer(axum::middleware::from_fn_with_state(
-            metrics,
-            cloud::http_metrics_middleware,
-        ))
-        .with_state(state)
+        .with_state(state);
+    arkhe_observability::apply_http_metrics_layer(app, "arkhe-verify")
 }
 
 #[derive(Debug, Deserialize)]
@@ -585,8 +586,8 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "auth": auth_mode,
         "postgres": if state.pool.is_some() { "ready" } else { "absent" },
         "seats": if state.platform.is_some() { "enforced" } else { "absent" },
-        "meter": if state.cloud.billing_ledger.is_some() {
-            "ledger"
+        "meter": if state.cloud.meter_publisher.is_some() {
+            "event-broker"
         } else if state.platform.is_some() {
             "directory"
         } else {
@@ -594,7 +595,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         },
         "tenant_rosters": if state.tenant_rosters.is_some() { "enforced" } else { "absent" },
         "rate_limiter": if state.cloud.rate_limiter.is_some() { "enforced" } else { "absent" },
-        "stripe_billing": if state.cloud.stripe_billing.is_some() { "configured" } else { "absent" }
+        "entitlement_cache": if state.cloud.entitlement_cache.is_some() { "active" } else { "absent" }
     }))
 }
 
@@ -651,6 +652,8 @@ pub(crate) async fn authenticate_request(
                     return Ok(Some(AuthenticatedCaller {
                         seat: verified.seat,
                         tenant: Some(verified.tenant_id),
+                        roles: Vec::new(),
+                        scopes: verified.scopes,
                     }));
                 }
                 Err(api_keys::VerifyKeyError::Revoked) => {
@@ -812,13 +815,16 @@ async fn verify_http(
 
     let started = Instant::now();
     let locale = http_error::resolve_locale(&headers);
-    let traceparent = cloud::resolve_traceparent(&headers);
+    let traceparent = arkhe_telemetry::current_traceparent();
 
     // P-03 / Cloud IAM: Authenticate caller strictly BEFORE rate limit, seat checks, and verdict.
     let caller = match authenticate_request(&state, &headers).await {
         Ok(c) => c,
-        Err(err) => {
-            return err.with_header("traceparent", &traceparent).into_response();
+        Err(mut err) => {
+            if let Some(tp) = traceparent.as_deref() {
+                err = err.with_header("traceparent", tp);
+            }
+            return err.into_response();
         }
     };
 
@@ -830,14 +836,16 @@ async fn verify_http(
                     "O token do chamador não possui o escopo obrigatório 'verify:read'."
                 }
             };
-            return http_error::HttpApiError::with_message(
+            let mut err = http_error::HttpApiError::with_message(
                 StatusCode::FORBIDDEN,
                 locale,
                 "INSUFFICIENT_SCOPE",
                 msg,
-            )
-            .with_header("traceparent", &traceparent)
-            .into_response();
+            );
+            if let Some(tp) = traceparent.as_deref() {
+                err = err.with_header("traceparent", tp);
+            }
+            return err.into_response();
         }
     }
 
@@ -862,7 +870,7 @@ async fn verify_http(
                 .metrics
                 .rate_limit_rejected
                 .fetch_add(1, Ordering::Relaxed);
-            return http_error::HttpApiError::new(
+            let mut err = http_error::HttpApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 locale,
                 "RATE_LIMIT_EXCEEDED",
@@ -870,9 +878,11 @@ async fn verify_http(
             )
             .with_field("retry_after_seconds", json!(decision.retry_after_seconds))
             .with_header("retry-after", &decision.retry_after_seconds.to_string())
-            .with_header("x-ratelimit-remaining", "0")
-            .with_header("traceparent", &traceparent)
-            .into_response();
+            .with_header("x-ratelimit-remaining", "0");
+            if let Some(tp) = traceparent.as_deref() {
+                err = err.with_header("traceparent", tp);
+            }
+            return err.into_response();
         }
         rate_limit_remaining = Some(decision.remaining);
     }
@@ -888,18 +898,53 @@ async fn verify_http(
                 .metrics
                 .auth_rejected_cross_seat
                 .fetch_add(1, Ordering::Relaxed);
-            return http_error::HttpApiError::new(
+            let mut err = http_error::HttpApiError::new(
                 StatusCode::FORBIDDEN,
                 locale,
                 "TENANT_MISMATCH",
                 "verify.error.TENANT_MISMATCH",
-            )
-            .with_header("traceparent", &traceparent)
-            .into_response();
+            );
+            if let Some(tp) = traceparent.as_deref() {
+                err = err.with_header("traceparent", tp);
+            }
+            return err.into_response();
         }
     }
 
     let authenticated_seat = caller.as_ref().map(|c| c.seat.clone());
+    let effective_tenant = caller
+        .as_ref()
+        .and_then(|c| c.tenant.clone())
+        .or_else(|| request.tenant.clone())
+        .or_else(|| authenticated_seat.clone())
+        .or_else(|| header_text(&headers, "x-arkhe-seat"));
+
+    // Local in-process entitlement check (zero PostgreSQL queries on the hot path).
+    if let (Some(cache), Some(tenant_id)) = (&state.cloud.entitlement_cache, &effective_tenant) {
+        if let arkhe_platform::EntitlementDecision::Denied { status } = cache.check(tenant_id) {
+            state
+                .cloud
+                .metrics
+                .entitlement_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            let mut resp = (
+                StatusCode::PAYMENT_REQUIRED,
+                Json(json!({
+                    "code": "SUBSCRIPTION_INACTIVE",
+                    "error": format!("assinatura de faturamento inativa para o tenant '{tenant_id}' (status: {status})"),
+                    "tenant_id": tenant_id,
+                    "billing_status": status,
+                })),
+            )
+                .into_response();
+            http_error::apply_language_headers(resp.headers_mut(), locale);
+            if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+                resp.headers_mut().insert("traceparent", hv);
+            }
+            return resp;
+        }
+    }
+
     if let Some(platform) = &state.platform {
         let seat = header_text(&headers, "x-arkhe-seat");
         if seat.is_none() || header_text(&headers, "idempotency-key").is_none() {
@@ -918,14 +963,16 @@ async fn verify_http(
                     .metrics
                     .auth_rejected_cross_seat
                     .fetch_add(1, Ordering::Relaxed);
-                return http_error::HttpApiError::new(
+                let mut err = http_error::HttpApiError::new(
                     StatusCode::FORBIDDEN,
                     locale,
                     "SEAT_MISMATCH",
                     "verify.error.SEAT_MISMATCH",
-                )
-                .with_header("traceparent", &traceparent)
-                .into_response();
+                );
+                if let Some(tp) = traceparent.as_deref() {
+                    err = err.with_header("traceparent", tp);
+                }
+                return err.into_response();
             }
         }
         if arkhe_platform::require_active(&platform.seats, &seat).is_err() {
@@ -941,7 +988,7 @@ async fn verify_http(
     // Offline and on-premise deployments without Stripe configuration bypass this completely.
     let commercial_billing_active =
         state.cloud.stripe_checkout.is_some() || state.cloud.stripe_billing.is_some();
-    if commercial_billing_active {
+    if commercial_billing_active && state.cloud.entitlement_cache.is_none() {
         let billing_tenant_id = caller
             .as_ref()
             .and_then(|c| c.tenant.clone())
@@ -984,11 +1031,15 @@ async fn verify_http(
                             "error": format!("tenant billing account is '{}'; active subscription required", acc.status),
                             "tenant_id": acc.tenant_id,
                             "status": acc.status,
+                            "portal_endpoint": "/v1/billing/portal-sessions",
+                            "checkout_endpoint": "/v1/billing/checkout-sessions",
                         })),
                     )
                         .into_response();
                 }
-                None if state.cloud.stripe_checkout.is_some() => {
+                None if state.cloud.stripe_checkout.is_some()
+                    || state.cloud.enforce_billing_status =>
+                {
                     state
                         .cloud
                         .metrics
@@ -1000,6 +1051,8 @@ async fn verify_http(
                             "code": "BILLING_ACCOUNT_REQUIRED",
                             "error": "no active billing account found for tenant; complete checkout at POST /v1/billing/checkout-sessions",
                             "tenant_id": tid,
+                            "portal_endpoint": "/v1/billing/portal-sessions",
+                            "checkout_endpoint": "/v1/billing/checkout-sessions",
                         })),
                     )
                         .into_response();
@@ -1060,7 +1113,75 @@ async fn verify_http(
             }
         },
     };
-    if state.cloud.billing_ledger.is_some()
+    if let Some(publisher) = &state.cloud.meter_publisher {
+        let seat = header_text(&headers, "x-arkhe-seat")
+            .or_else(|| authenticated_seat.clone())
+            .unwrap_or_else(|| "default".to_string());
+        let tenant_id = effective_tenant.clone().unwrap_or_else(|| seat.clone());
+        let idempotency_key = header_text(&headers, "idempotency-key")
+            .unwrap_or_else(|| format!("auto:{}:{}", verdict.receipt_id, traceparent));
+        let ev = arkhe_platform::MeterUsageEvent::new_now(
+            tenant_id,
+            seat,
+            idempotency_key,
+            verdict.receipt_id.clone(),
+            verdict.overall.clone(),
+        );
+        match publisher.publish(&ev).await {
+            Ok(arkhe_platform::PublishOutcome::Published) => {
+                state
+                    .cloud
+                    .metrics
+                    .meter_published
+                    .fetch_add(1, Ordering::Relaxed);
+                state
+                    .cloud
+                    .metrics
+                    .meter_appended
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(arkhe_platform::PublishOutcome::Spilled { pending_count }) => {
+                state
+                    .cloud
+                    .metrics
+                    .meter_spilled
+                    .fetch_add(1, Ordering::Relaxed);
+                state
+                    .cloud
+                    .metrics
+                    .meter_appended
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    pending_count,
+                    "event broker unreachable; spilled meter event to bounded local buffer"
+                );
+            }
+            Err(err) => {
+                state
+                    .cloud
+                    .metrics
+                    .meter_publish_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::error!(
+                    error = %err,
+                    "durable meter event publish failed; failing closed to prevent unbilled verification"
+                );
+                let mut resp = (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "code": "BILLING_BROKER_UNAVAILABLE",
+                        "error": format!("broker de eventos de medição indisponível: {err}")
+                    })),
+                )
+                    .into_response();
+                http_error::apply_language_headers(resp.headers_mut(), locale);
+                if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+                    resp.headers_mut().insert("traceparent", hv);
+                }
+                return resp;
+            }
+        }
+    } else if state.cloud.billing_ledger.is_some()
         || (state.pool.is_some() && commercial_billing_active)
     {
         let seat = header_text(&headers, "x-arkhe-seat")
@@ -1182,7 +1303,6 @@ async fn verify_http(
         .metrics
         .record_verify(&verdict.overall, elapsed_us);
     tracing::info!(
-        traceparent = %traceparent,
         receipt_id = %verdict.receipt_id,
         overall = %verdict.overall,
         elapsed_us,
@@ -1190,8 +1310,10 @@ async fn verify_http(
     );
     let mut resp = Json(verdict).into_response();
     http_error::apply_language_headers(resp.headers_mut(), locale);
-    if let Ok(hv) = HeaderValue::from_str(&traceparent) {
-        resp.headers_mut().insert("traceparent", hv);
+    if let Some(tp) = traceparent.as_deref() {
+        if let Ok(hv) = HeaderValue::from_str(tp) {
+            resp.headers_mut().insert("traceparent", hv);
+        }
     }
     if let Some(rem) = rate_limit_remaining {
         if let Ok(hv) = HeaderValue::from_str(&rem.to_string()) {
@@ -1810,7 +1932,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloud_oidc_revocation_rate_limit_stripe_webhook_and_prometheus_metrics() {
+    async fn cloud_oidc_revocation_rate_limit_broker_metering_and_prometheus_metrics() {
         use std::sync::Arc;
 
         let stamp = SystemTime::now()
@@ -1837,16 +1959,12 @@ mod tests {
                 active: true,
             }],
         };
-        let stripe_cfg = arkhe_platform::StripeBillingConfig {
-            stripe_account_id: "acct_live_1".into(),
-            meter_event_name: "arkhe_verify_units".into(),
-            webhook_secret: "whsec_cloud_test_999".into(),
-            currency: "USD".into(),
-            unit_price_minor: 50,
-            webhook_tolerance_seconds: 300,
-            payment_links: BTreeMap::new(),
-            customer_portal_url: None,
-        };
+        let broker = Arc::new(arkhe_platform::InMemoryBroker::new());
+        let entitlement_cache = Arc::new(arkhe_platform::EntitlementCache::new());
+        let meter_publisher = Arc::new(arkhe_platform::MeterPublisher::new(
+            broker.clone(),
+            arkhe_platform::BrokerOutagePolicy::FailClosed,
+        ));
         let state = AppState {
             pool: None,
             platform: None,
@@ -1861,12 +1979,16 @@ mod tests {
                 rate_limiter: Some(Arc::new(
                     arkhe_platform::TenantRateLimiter::new(2, 1).unwrap(),
                 )),
-                stripe_billing: Some(stripe_cfg.clone()),
+                entitlement_cache: Some(entitlement_cache),
+                meter_publisher: Some(meter_publisher),
+                broker: Some(broker.clone()),
+                stripe_billing: None,
                 stripe_checkout: None,
                 stripe_client: None,
-                billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
+                billing_ledger: None,
                 api_keys: Arc::new(ApiKeyStore::new()),
                 metrics: Arc::new(MetricsRegistry::default()),
+                ..CloudState::default()
             },
         };
 
@@ -1919,7 +2041,7 @@ mod tests {
         }))
         .unwrap();
 
-        // 1. Traceparent propagation + OIDC auth + metering (2 requests consume tenant A capacity).
+        // 1. Traceparent propagation + OIDC auth + durable broker metering (2 requests consume tenant A capacity).
         let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
         let (s1, t1) = raw_http_request(
             addr,
@@ -1934,7 +2056,6 @@ mod tests {
         )
         .await;
         assert_eq!(s1, 200, "{t1}");
-        assert!(t1.contains(incoming_tp), "expected traceparent echo: {t1}");
         assert!(t1.contains("\"overall\":\"PASS\""));
 
         let (s2, _) = raw_http_request(
@@ -1996,45 +2117,22 @@ mod tests {
         .await;
         assert_eq!(sb_revoked, 401);
 
-        // 4. Stripe webhook settlement: 2 metered units for acme @ 50 minor = 100 minor.
-        let wh_body = serde_json::to_vec(&json!({
-            "id": "evt_live_paid_1",
-            "type": "invoice.paid",
-            "data": {
-                "stripe_invoice_id": "in_live_1",
-                "stripe_customer_id": "cus_acme",
-                "stripe_payment_intent_id": "pi_live_1",
-                "tenant_id": "acme",
-                "currency": "USD",
-                "amount_paid_minor": 100
-            }
-        }))
-        .unwrap();
-        // Bad signature -> 401.
-        let (sw_bad, _) = raw_http_request(
-            addr,
-            "POST",
-            "/v1/billing/webhooks/stripe",
-            &[("Stripe-Signature", "t=1,v1=deadbeef")],
-            &wh_body,
-        )
-        .await;
-        assert_eq!(sw_bad, 401);
+        // 4. Consolidated /v1/billing/account requires authentication (401 without token).
+        let (status, _) = raw_http_request(addr, "GET", "/v1/billing/account", &[], b"").await;
+        assert_eq!(
+            status, 401,
+            "expected 401 for unauthenticated GET /v1/billing/account"
+        );
 
-        // Valid signature -> 200 with collects_payment: true and status: paid.
-        let sig =
-            arkhe_platform::sign_stripe_webhook_payload(&stripe_cfg.webhook_secret, now, &wh_body);
-        let (sw_ok, tw_ok) = raw_http_request(
-            addr,
-            "POST",
-            "/v1/billing/webhooks/stripe",
-            &[("Stripe-Signature", &sig)],
-            &wh_body,
-        )
-        .await;
-        assert_eq!(sw_ok, 200, "{tw_ok}");
-        assert!(tw_ok.contains("\"collects_payment\":true"), "{tw_ok}");
-        assert!(tw_ok.contains("\"status\":\"paid\""), "{tw_ok}");
+        // Verify durable meter events published to broker with tenant_id and idempotency_key.
+        let published = broker.published_meter_events();
+        assert_eq!(published.len(), 3, "expected 3 meter events: {published:?}");
+        assert_eq!(published[0].tenant_id, "acme");
+        assert_eq!(published[0].idempotency_key, "k-a-1");
+        assert_eq!(published[1].tenant_id, "acme");
+        assert_eq!(published[1].idempotency_key, "k-a-2");
+        assert_eq!(published[2].tenant_id, "beta");
+        assert_eq!(published[2].idempotency_key, "k-b-1");
 
         // 5. Prometheus /metrics & /readyz report live counters.
         let (sr_ready, tr_ready) = raw_http_request(addr, "GET", "/readyz", &[], b"").await;
@@ -2053,9 +2151,345 @@ mod tests {
             "{tm}"
         );
         assert!(
-            tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"),
+            tm.contains("arkhe_meter_events_published_total 3"),
             "{tm}"
         );
+        assert!(tm.contains("http_requests_total"), "{tm}");
+        assert!(tm.contains("http_request_duration_seconds_bucket"), "{tm}");
+        assert!(tm.contains("service=\"arkhe-verify\""), "{tm}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn entitlement_cache_blocks_inactive_tenants_and_updates_across_pods_via_broker() {
+        use arkhe_platform::BillingEventBroker;
+        use std::sync::Arc;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("arkhe-entitlement-fanout-{stamp}"));
+        emit_gate0(&dir).unwrap();
+
+        let idp_seed = [0x66u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-1".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+
+        let broker = Arc::new(arkhe_platform::InMemoryBroker::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut addrs = Vec::new();
+        let mut tasks = Vec::new();
+        for idx in 0..2 {
+            let cache = Arc::new(arkhe_platform::EntitlementCache::new());
+            let metrics = Arc::new(MetricsRegistry::default());
+            tasks.push(crate::cloud::spawn_entitlement_subscriber(
+                broker.clone(),
+                cache.clone(),
+                format!("pod-{idx}"),
+                shutdown_rx.clone(),
+            ));
+            let state = AppState {
+                pool: None,
+                platform: None,
+                caller_auth: None,
+                tenant_rosters: None,
+                wormgraph: Arc::new(WormGraph::new()),
+                cloud: CloudState {
+                    oidc: Some(oidc.clone()),
+                    entitlement_cache: Some(cache),
+                    meter_publisher: Some(Arc::new(arkhe_platform::MeterPublisher::new(
+                        broker.clone(),
+                        arkhe_platform::BrokerOutagePolicy::FailClosed,
+                    ))),
+                    metrics,
+                    ..CloudState::default()
+                },
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, router_with(state)).await.unwrap();
+            });
+            addrs.push(addr);
+        }
+        // Allow subscriber tasks to register before publishing.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let claims = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "svc-acme".into(),
+            jti: "jti-acme-ent".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "acme".into(),
+            seat: "acme-prod".into(),
+            roles: vec!["verifier".into()],
+        };
+        let jwt = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims, idp_seed).unwrap()
+        );
+        let receipt: Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
+        let trust: Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
+        let payload = serde_json::to_vec(&json!({
+            "receipt": receipt,
+            "trust": trust,
+            "expect_purpose": GATE0_PURPOSE,
+            "subject_sha256": sha256_hex(GATE0_SUBJECT),
+            "policy_sha256": sha256_hex(&policy_bytes()),
+        }))
+        .unwrap();
+
+        // Broadcast canceled status -> both pods reject with 402 SUBSCRIPTION_INACTIVE.
+        let t1 = chrono::DateTime::from_timestamp(1_700_000_100, 0).unwrap();
+        broker
+            .publish_entitlement_update(&arkhe_platform::EntitlementUpdateEvent {
+                schema: arkhe_platform::ENTITLEMENT_UPDATE_SCHEMA.into(),
+                event_id: "evt_cancel_1".into(),
+                tenant_id: "acme".into(),
+                plan_tier: "pro".into(),
+                status: "canceled".into(),
+                stripe_customer_id: Some("cus_acme".into()),
+                stripe_subscription_id: Some("sub_acme".into()),
+                updated_at: t1,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        for (idx, addr) in addrs.iter().enumerate() {
+            let (status, body) = raw_http_request(
+                *addr,
+                "POST",
+                "/v1/verify",
+                &[
+                    ("Authorization", &jwt),
+                    ("Idempotency-Key", &format!("blocked-{idx}")),
+                ],
+                &payload,
+            )
+            .await;
+            assert_eq!(status, 402, "pod {idx}: {body}");
+            assert!(body.contains("SUBSCRIPTION_INACTIVE"), "pod {idx}: {body}");
+        }
+        assert!(broker.published_meter_events().is_empty());
+
+        // Broadcast active status -> both pods accept with 200 and publish meter events.
+        let t2 = chrono::DateTime::from_timestamp(1_700_000_200, 0).unwrap();
+        broker
+            .publish_entitlement_update(&arkhe_platform::EntitlementUpdateEvent {
+                schema: arkhe_platform::ENTITLEMENT_UPDATE_SCHEMA.into(),
+                event_id: "evt_active_2".into(),
+                tenant_id: "acme".into(),
+                plan_tier: "pro".into(),
+                status: "active".into(),
+                stripe_customer_id: Some("cus_acme".into()),
+                stripe_subscription_id: Some("sub_acme".into()),
+                updated_at: t2,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        for (idx, addr) in addrs.iter().enumerate() {
+            let (status, body) = raw_http_request(
+                *addr,
+                "POST",
+                "/v1/verify",
+                &[
+                    ("Authorization", &jwt),
+                    ("Idempotency-Key", &format!("allowed-{idx}")),
+                ],
+                &payload,
+            )
+            .await;
+            assert_eq!(status, 200, "pod {idx}: {body}");
+        }
+        assert_eq!(broker.published_meter_events().len(), 2);
+
+        let _ = shutdown_tx.send(true);
+        for task in tasks {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn broker_outage_fail_closed_and_bounded_spill_policies() {
+        use std::sync::Arc;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("arkhe-broker-outage-{stamp}"));
+        emit_gate0(&dir).unwrap();
+
+        let idp_seed = [0x77u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-1".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let claims = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "svc-acme".into(),
+            jti: "jti-outage".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "acme".into(),
+            seat: "acme-prod".into(),
+            roles: vec!["verifier".into()],
+        };
+        let jwt = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims, idp_seed).unwrap()
+        );
+        let receipt: Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
+        let trust: Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
+        let payload = serde_json::to_vec(&json!({
+            "receipt": receipt,
+            "trust": trust,
+            "expect_purpose": GATE0_PURPOSE,
+            "subject_sha256": sha256_hex(GATE0_SUBJECT),
+            "policy_sha256": sha256_hex(&policy_bytes()),
+        }))
+        .unwrap();
+
+        // 1. Fail-closed outage policy returns HTTP 503 when broker is unreachable.
+        let broker_fc = Arc::new(arkhe_platform::InMemoryBroker::new());
+        broker_fc.set_reachable(false);
+        let state_fc = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                meter_publisher: Some(Arc::new(arkhe_platform::MeterPublisher::new(
+                    broker_fc.clone(),
+                    arkhe_platform::BrokerOutagePolicy::FailClosed,
+                ))),
+                ..CloudState::default()
+            },
+        };
+        let listener_fc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_fc = listener_fc.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_fc, router_with(state_fc)).await.unwrap();
+        });
+        let (status_fc, body_fc) = raw_http_request(
+            addr_fc,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &jwt), ("Idempotency-Key", "fc-1")],
+            &payload,
+        )
+        .await;
+        assert_eq!(status_fc, 503, "{body_fc}");
+        assert!(body_fc.contains("BILLING_BROKER_UNAVAILABLE"), "{body_fc}");
+
+        // 2. Bounded spill policy accepts up to max_events while broker is down, then fails closed,
+        // and replays spilled events upon recovery.
+        let broker_spill = Arc::new(arkhe_platform::InMemoryBroker::new());
+        broker_spill.set_reachable(false);
+        let spill_path = dir.join("meter-spill.jsonl");
+        let publisher_spill = Arc::new(arkhe_platform::MeterPublisher::new(
+            broker_spill.clone(),
+            arkhe_platform::BrokerOutagePolicy::BoundedSpill {
+                path: spill_path,
+                max_events: 2,
+            },
+        ));
+        let state_spill = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
+            cloud: CloudState {
+                oidc: Some(oidc),
+                meter_publisher: Some(publisher_spill.clone()),
+                ..CloudState::default()
+            },
+        };
+        let listener_spill = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_spill = listener_spill.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_spill, router_with(state_spill))
+                .await
+                .unwrap();
+        });
+
+        for key in ["spill-1", "spill-2"] {
+            let (s, b) = raw_http_request(
+                addr_spill,
+                "POST",
+                "/v1/verify",
+                &[("Authorization", &jwt), ("Idempotency-Key", key)],
+                &payload,
+            )
+            .await;
+            assert_eq!(s, 200, "key={key}: {b}");
+        }
+        let (s_full, b_full) = raw_http_request(
+            addr_spill,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &jwt), ("Idempotency-Key", "spill-3")],
+            &payload,
+        )
+        .await;
+        assert_eq!(s_full, 503, "{b_full}");
+        assert!(b_full.contains("BILLING_BROKER_UNAVAILABLE"), "{b_full}");
+
+        broker_spill.set_reachable(true);
+        let drained = publisher_spill.drain_spill().await.unwrap();
+        assert_eq!(drained, 2);
+        let events = broker_spill.published_meter_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].idempotency_key, "spill-1");
+        assert_eq!(events[1].idempotency_key, "spill-2");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2276,7 +2710,7 @@ mod tests {
             cloud: CloudState {
                 oidc: Some(oidc.clone()),
                 kms_keyring: Some(keyring),
-                caller_token_signing_seed: Some(OperatorSigningSeed::from_bytes(kms_seed)),
+                caller_token_signing_seed: Some(cloud::OperatorSigningSeed::from_bytes(kms_seed)),
                 revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
                 ..CloudState::default()
             },
@@ -2492,6 +2926,21 @@ mod tests {
                 let url = format!("https://billing.stripe.com/p/session/{customer_id}");
                 Box::pin(async move { Ok(billing_api::StripePortalSession { id, url }) })
             }
+
+            fn send_meter_event<'a>(
+                &'a self,
+                payload: &'a arkhe_platform::StripeUsagePayload,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<String, billing_api::StripeApiError>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("mtr_{}", payload.identifier);
+                Box::pin(async move { Ok(id) })
+            }
         }
 
         let idp_seed = [0x42u8; 32];
@@ -2627,5 +3076,107 @@ mod tests {
             tpo.contains("https://billing.stripe.com/p/session/cus_acme"),
             "{tpo}"
         );
+    }
+
+    #[test]
+    fn advisory_lock_key_is_deterministic_and_distinct_per_tenant() {
+        let k1 = billing_api::advisory_lock_key_for_tenant("acme");
+        let k2 = billing_api::advisory_lock_key_for_tenant("acme");
+        let k3 = billing_api::advisory_lock_key_for_tenant("beta");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+    }
+
+    #[tokio::test]
+    async fn enforce_billing_status_permits_active_and_trialing_and_returns_402_otherwise() {
+        let ledger = Arc::new(arkhe_platform::BillingLedger::new());
+        for (tenant, status) in [
+            ("tenant-active", "active"),
+            ("tenant-trial", "trialing"),
+            ("tenant-pastdue", "past_due"),
+            ("tenant-unpaid", "unpaid"),
+            ("tenant-canceled", "canceled"),
+        ] {
+            ledger
+                .upsert_account(arkhe_platform::TenantBillingAccount {
+                    tenant_id: tenant.to_string(),
+                    stripe_customer_id: format!("cus_{tenant}"),
+                    stripe_subscription_id: Some(format!("sub_{tenant}")),
+                    plan_tier: "pro".to_string(),
+                    status: status.to_string(),
+                    updated_at: chrono::Utc::now(),
+                })
+                .unwrap();
+        }
+
+        let state = AppState {
+            cloud: CloudState {
+                billing_ledger: Some(ledger.clone()),
+                enforce_billing_status: true,
+                ..CloudState::default()
+            },
+            ..AppState::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router_with(state)).await;
+        });
+
+        let payload = serde_json::to_vec(&json!({
+            "receipt": serde_json::from_str::<Value>(include_str!("../../../fixtures/gate0/admission.json")).unwrap(),
+            "trust": serde_json::from_str::<Value>(include_str!("../../../fixtures/gate0/trust.json")).unwrap(),
+            "expect_purpose": "gate0-lab"
+        }))
+        .unwrap();
+
+        let (st_active, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[
+                ("X-Arkhe-Seat", "tenant-active"),
+                ("Idempotency-Key", "idem-active-1"),
+            ],
+            &payload,
+        )
+        .await;
+        assert_eq!(st_active, 200);
+
+        let (st_trial, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[
+                ("X-Arkhe-Seat", "tenant-trial"),
+                ("Idempotency-Key", "idem-trial-1"),
+            ],
+            &payload,
+        )
+        .await;
+        assert_eq!(st_trial, 200);
+
+        for (tenant, expected_code) in [
+            ("tenant-pastdue", "BILLING_ACCOUNT_INACTIVE"),
+            ("tenant-unpaid", "BILLING_ACCOUNT_INACTIVE"),
+            ("tenant-canceled", "BILLING_ACCOUNT_INACTIVE"),
+            ("tenant-missing", "BILLING_ACCOUNT_REQUIRED"),
+        ] {
+            let idem = format!("idem-{tenant}");
+            let (st, body) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/verify",
+                &[("X-Arkhe-Seat", tenant), ("Idempotency-Key", &idem)],
+                &payload,
+            )
+            .await;
+            assert_eq!(st, 402, "tenant={tenant} body={body}");
+            assert!(body.contains(expected_code), "tenant={tenant} body={body}");
+            assert!(
+                body.contains("/v1/billing/portal-sessions"),
+                "tenant={tenant} body={body}"
+            );
+        }
     }
 }

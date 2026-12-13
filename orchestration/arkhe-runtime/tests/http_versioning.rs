@@ -172,16 +172,12 @@ async fn versioned_routes_expose_metrics_with_bounded_cardinality() {
     )
     .unwrap();
     assert!(body.contains("http_requests_total"), "{body}");
-    assert!(body.contains("axum_http_requests_total"), "{body}");
     assert!(
         body.contains("http_request_duration_seconds_bucket"),
         "{body}"
     );
-    assert!(
-        body.contains("axum_http_requests_duration_seconds_bucket"),
-        "{body}"
-    );
-    assert!(body.contains("endpoint=\"/v1/health\""), "{body}");
-    assert!(body.contains("endpoint=\"unmatched\""), "{body}");
+    assert!(body.contains("service=\"arkhe-runtime\""), "{body}");
+    assert!(body.contains("path=\"/v1/health\""), "{body}");
+    assert!(body.contains("path=\"unmatched\""), "{body}");
     assert!(!body.contains("secret-runtime-path-999"), "{body}");
 }

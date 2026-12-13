@@ -121,7 +121,6 @@ impl AllowlistedCapabilityExecutor {
         Ok(Self {
             config,
             agi_gate: AgiGateBinding::embedded_wasm(),
-            http_client,
         })
     }
 

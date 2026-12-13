@@ -698,7 +698,11 @@ impl HttpBitcoinRpc {
             &body,
             self.auth.as_ref(),
             self.custom_root_ca_pem.as_deref(),
-        )?;
+        )
+        .map_err(|err| match err {
+            ChainError::GatewayAuth => ChainError::RpcAuth,
+            other => other,
+        })?;
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| ChainError::RpcUnavailable)?;
         if value.get("error").is_some_and(|err| !err.is_null()) {
@@ -849,7 +853,7 @@ impl BitcoinAnchorTransport for HttpBitcoinRpc {
 pub struct AnchorPlan {
     pub op_return: [u8; 37],
     pub evm_contract_address: String,
-    /// Verdadeiro somente após submissão e verificação offline da prova de ancoragem.
+    /// Verdadeiro somente após submissão e verificação offline da prova/atestação.
     pub broadcast: bool,
     /// Atestação k-of-n verificada offline retornada pelo gateway de ancoragem.
     pub attestation: Option<AnchorAttestation>,
@@ -933,9 +937,8 @@ impl AnchorPublisher {
         })
     }
 
-    /// Broadcasts the 37-byte `ARKHE` `OP_RETURN` commitment directly via a
-    /// [`BitcoinAnchorTransport`], verifies the returned SPV [`AnchorProof`]
-    /// offline against `state_root` and `min_confirmations`, and marks `broadcast: true`.
+    /// Submete o `OP_RETURN` via `BitcoinAnchorTransport` e verifica offline a prova SPV
+    /// (PoW + ramo de Merkle + confirmações mínimas) antes de marcar `broadcast: true`.
     pub fn publish_bitcoin<T: BitcoinAnchorTransport>(
         &self,
         state_root: &[u8; 32],
@@ -1218,7 +1221,7 @@ mod tests {
         let publisher = AnchorPublisher {
             evm_contract_address: "0x2222222222222222222222222222222222222222".into(),
         };
-        // Unauthenticated client rejected with RpcAuth.
+        // Unauthenticated client rejected with GatewayAuth.
         let unauth = HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}"));
         assert_eq!(
             publisher

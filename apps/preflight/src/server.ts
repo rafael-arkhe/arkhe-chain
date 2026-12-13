@@ -10,12 +10,21 @@ import preflightVersionManifest from '../../../verification/preflight/version.js
 import { preflightApi } from './preflight-api';
 import { OFFLINE_CSP as CONTENT_SECURITY_POLICY, securityHeadersMiddleware } from './security-headers';
 import { solanaApi } from './solana-api';
+import { createPrometheusMetrics } from './metrics';
 import {join} from 'node:path';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
 
 const app = express();
 const angularApp = new AngularNodeAppEngine({ allowedHosts: ['127.0.0.1', 'localhost'] });
+const prometheusMetrics = createPrometheusMetrics('arkhe-preflight', new Set([
+  '/',
+  '/metrics',
+  '/api/health',
+  '/api/verify',
+  '/api/preflight',
+  '/api/solana/rpc',
+]));
 
 export { CONTENT_SECURITY_POLICY };
 
@@ -28,6 +37,8 @@ app.use((req, res, next) => {
 });
 
 app.use(securityHeadersMiddleware);
+app.use(prometheusMetrics.middleware);
+app.get('/metrics', prometheusMetrics.handler);
 
 app.use(express.json({limit: '25mb'}));
 

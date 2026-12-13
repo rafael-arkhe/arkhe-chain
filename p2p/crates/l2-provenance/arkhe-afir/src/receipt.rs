@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 /// Current framed protocol version for AfirReceipt.
 pub const AFIR_RECEIPT_VERSION: u8 = 2;
 
+/// Canonical NIST FIPS 204 domain-separation context for AFiR v2 receipts
+/// (matches `arkhe_verify_primitives::FIPS204_CTX_AFIR_V2`).
+pub const AFIR_V2_FIPS204_CONTEXT: &[u8] = b"arkhe-afir-v2";
+
 /// Errors returned while constructing or framing an [`AfirReceipt`].
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum ReceiptError {

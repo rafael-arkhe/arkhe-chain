@@ -23,8 +23,14 @@ curl -fsS -X POST https://verify.arkhe.cloud/v1/auth/revoke \
   -d '{"token_id":"jti-compromised","expires_at":1800000000}'
 ```
 
-## 3. Stripe Billing & Reconciliation
-- Stripe webhook deliveries hit `POST /v1/billing/webhooks/stripe` and are verified with RFC 2104 HMAC-SHA256 (`Stripe-Signature`) and a 300-second replay tolerance window.
+## 3. Stripe Billing, Event Broker & Reconciliation
+- Stripe webhook deliveries hit `POST /v1/billing/webhooks/stripe` on `arkhe-billing-api` and are verified with RFC 2104 HMAC-SHA256 (`Stripe-Signature`) and a 300-second replay tolerance window.
+- **Event-Driven Decoupling (NATS JetStream)**:
+  - `arkhe-verify-api` (`/v1/verify`) performs zero synchronous PostgreSQL billing writes. It checks a locally cached tenant entitlement map (hydrated on startup, pushed via `billing.entitlement.updates`, and periodically reconciled from PostgreSQL every `ARKHE_ENTITLEMENT_RECONCILE_SECS=60`s) and publishes durable usage events to `billing.meter.events` with `tenant_id` and `idempotency_key`.
+  - **Entitlement Propagation SLA**: Webhook state transitions (`active`, `trialing`, `past_due`, `canceled`, `unpaid`) propagate across all `arkhe-verify-api` pods within <= 5 seconds via `billing.entitlement.updates` (and self-heal within 60 seconds via PostgreSQL reconciliation).
+  - **Broker Outage Policy (`ARKHE_BROKER_OUTAGE_POLICY`)**: Defaults to `fail_closed` (HTTP 503 `BILLING_BROKER_UNAVAILABLE` if JetStream is unreachable so no billable verifications are silently dropped). Optional `bounded_spill` mode spools up to `ARKHE_BROKER_SPILL_MAX_EVENTS` JSONL records to `ARKHE_BROKER_SPILL_PATH` and drains them automatically on recovery, failing closed once the cap is reached.
+  - `arkhe-billing-api` consumes `billing.meter.events` in durable consumer group `arkhe-billing-meter-consumer`, persists rows into `billing_meter_events` under `SET LOCAL app.tenant_id`, acks only after commit, and flushes unsent rows idempotently to Stripe Meter Events.
+- **Required Stripe Price IDs**: `arkhe-billing-api` refuses to start if `ARKHE_STRIPE_PRICE_STARTER`, `ARKHE_STRIPE_PRICE_PRO`, or `ARKHE_STRIPE_PRICE_ENTERPRISE` is missing, empty, lacks a `price_` prefix, or uses a placeholder value (`price_starter_replace_me`, etc.).
 - Reconcile metered usage against PostgreSQL `provenance_observations` daily via `arkhe-platform reconcile` and `BillingLedger::reconcile_with_observations`.
 
 ## 4. SLOs, Alerting & Multi-Region Synthetic Probes
