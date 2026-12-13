@@ -141,7 +141,7 @@ function SiteContent() {
           <p className="mt-3 max-w-xl text-sm leading-relaxed text-fg-muted">
             {t('gates.summary.prefix')}
             <a
-              className="font-mono text-brand underline-offset-2 hover:underline"
+              className="font-mono text-brand underline underline-offset-2 hover:text-fg"
               href={`${GITHUB}/blob/main/docs/gate-2026-11-15-a1-tree.log`}
             >
               gate-2026-11-15-a1-tree.log

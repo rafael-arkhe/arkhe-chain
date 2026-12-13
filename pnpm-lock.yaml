@@ -196,6 +196,9 @@ importers:
       '@arkhe/i18n-pt-br':
         specifier: workspace:*
         version: link:../../packages/i18n-pt-br
+      '@arkhe/preflight-a11y':
+        specifier: workspace:*
+        version: link:../../packages/preflight-a11y/dist
       '@arkhe/ui':
         specifier: file:../../vendor/arkhe-ui-0.1.0.tgz
         version: file:vendor/arkhe-ui-0.1.0.tgz(react-dom@19.3.0(react@19.3.0))(react@19.3.0)

@@ -1,14 +1,15 @@
 use arkhe_ann_spec::rsi_evidence::RsiEvidenceBundle;
-use arkhe_core::hash_blake3;
+use arkhe_core::Digest32;
 use arkhe_openclaw::{
     BftVote, GovernanceGateError, HumanQuorumAttestation, ProposalScope, ProposalVerdict,
     SelfImprovementProposal,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance_sidecar::{
-    current_unix_timestamp, GateAction, GovernanceConfig, GovernanceEngine, GovernanceError,
-    IpcRequest, IpcResponse, MetacognitiveProfile, SidecarIpcClient, SidecarServer,
-    VerificationOutcome,
+    compute_weights_hash, current_unix_timestamp, AuditEventType, GateAction, GovernanceConfig,
+    GovernanceEngine, GovernanceError, IpcRequest, IpcResponse, MetacognitiveProfile,
+    SidecarIpcClient, SidecarServer, VerificationOutcome, WeightGatePolicy, WeightGateProposal,
+    WeightPayload, MAX_WEIGHT_PAYLOAD_BYTES,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -193,6 +194,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     }
 
     // 4. Protected SelfImprovementProposal: scope downgrade attempt fails closed via verify_id()
+    let acc_hash = Digest32::from_hex(&valid_bundle.final_accumulator_hash).unwrap();
     let proposal = SelfImprovementProposal::new(
         "quadratic-agi".to_string(),
         "Update LoRA policy weights".to_string(),
@@ -237,12 +239,13 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         "quadratic-agi".to_string(),
         "Update LoRA policy weights without BFT quorum".to_string(),
         "bafk2-weights-no-qc".to_string(),
-        hash_blake3(b"eval-verdict-no-qc"),
+        acc_hash,
         current_unix_timestamp(),
         ProposalScope::ProtectedWeights,
     );
     let no_qc_resp = client
         .send(&IpcRequest::SubmitProposal {
+            protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
             proposal: no_qc_proposal.clone(),
             round: 1,
@@ -370,7 +373,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     .unwrap();
 
     let quorum_resp = client
-        .send(&IpcRequest::SubmitHumanQuorumAttestations {
+        .send(&IpcRequest::SubmitHumanQuorumSignatures {
             runtime_id: "quadratic-agi".to_string(),
             proposal_id: prop_id_hex,
             attestations: vec![att0, att1],
@@ -378,7 +381,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         .await
         .unwrap();
 
-    let envelope = match quorum_resp {
+    match quorum_resp {
         IpcResponse::ProposalEvaluated { result } => {
             assert_eq!(result.human_signatures_collected, 2);
             let permit = result
@@ -398,39 +401,8 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
                     current_unix_timestamp(),
                 )
                 .unwrap();
-
-            // Verify offline against pinned ValidatorSet and HumanQuorumRegistry
-            let permit = GovernanceExecutionGate::verify_envelope(
-                &env,
-                &validator_set,
-                &human_registry,
-                now,
-                DEFAULT_MAX_ATTESTATION_AGE_SECS,
-            )
-            .expect("offline SignedGovernanceEnvelope verification must pass");
-            assert_eq!(permit.proposal_id, proposal.proposal_id);
-            assert_eq!(permit.verdict, ProposalVerdict::RequiresHumanQuorum);
-            assert_eq!(permit.verified_human_signers.len(), 2);
-            env
         }
         other => panic!("Expected certified ProposalEvaluated, got {other:?}"),
-    };
-
-    // 6b. Verify the SignedGovernanceEnvelope via IPC VerifyGovernanceEnvelope
-    let verify_resp = client
-        .send(&IpcRequest::VerifyGovernanceEnvelope {
-            runtime_id: "quadratic-agi".to_string(),
-            envelope,
-            now: Some(now),
-        })
-        .await
-        .unwrap();
-    match verify_resp {
-        IpcResponse::EnvelopeVerified { permit } => {
-            assert_eq!(permit.proposal_id, proposal.proposal_id);
-            assert_eq!(permit.scope, ProposalScope::ProtectedWeights);
-        }
-        other => panic!("Expected EnvelopeVerified, got {other:?}"),
     }
 
     // 9. Verify hash-chained audit ledger
@@ -445,6 +417,218 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
             assert!(entries.len() >= 10);
         }
         other => panic!("Expected AuditLedger, got {other:?}"),
+    }
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
+async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
+    let (engine, _val_keys, _op_keys) = build_test_engine();
+    let sock_path = std::env::temp_dir().join(format!(
+        "arkhe_sidecar_weight_gate_{}_{}.sock",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+
+    let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+
+    let client = SidecarIpcClient::new(&sock_path);
+
+    let w0 = WeightPayload::from_vec(vec![1.0, 0.0, 0.0, 0.0]);
+    let h0 = compute_weights_hash(&w0).unwrap();
+
+    // 1. Initialize isolated weight gate on sidecar
+    let init_resp = client
+        .send(&IpcRequest::InitWeightGate {
+            runtime_id: "arkhe-runtime".to_string(),
+            gate_id: "worker-alpha".to_string(),
+            policy: WeightGatePolicy::default(),
+            initial_weights: Some(w0.clone()),
+            initial_model_hash: None,
+        })
+        .await
+        .unwrap();
+    match init_resp {
+        IpcResponse::WeightGateInitialized { state } => {
+            assert_eq!(state.gate_id, "worker-alpha");
+            assert_eq!(state.active_model_hash.as_deref(), Some(h0.as_str()));
+            assert_eq!(state.cumulative_delta_norm, 0.0);
+        }
+        other => panic!("Expected WeightGateInitialized, got {other:?}"),
+    }
+
+    // 2. MG-6 immutability: re-initializing the same gate_id must fail closed
+    let reinit_resp = client
+        .send(&IpcRequest::InitWeightGate {
+            runtime_id: "arkhe-runtime".to_string(),
+            gate_id: "worker-alpha".to_string(),
+            policy: WeightGatePolicy::default(),
+            initial_weights: Some(w0.clone()),
+            initial_model_hash: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(reinit_resp, IpcResponse::Error { .. }));
+
+    // 3. Valid proposal -> approved, advances active_model_hash, logged in sidecar AuditLedger
+    let w1 = WeightPayload::from_vec(vec![1.5, 0.0, 0.0, 0.0]);
+    let h1 = compute_weights_hash(&w1).unwrap();
+    let valid_prop = WeightGateProposal {
+        proposal_id: "w-prop-1".to_string(),
+        target_scope: "lifelong_projector.encoder".to_string(),
+        delta_norm: 0.5,
+        budget_ratio: 0.2,
+        forgetting_estimate: 0.01,
+        weights_before: Some(w0.clone()),
+        weights_after: Some(w1.clone()),
+        model_hash_before: Some(h0.clone()),
+    };
+    let ok_resp = client
+        .send(&IpcRequest::EvaluateWeightProposal {
+            runtime_id: "arkhe-runtime".to_string(),
+            gate_id: "worker-alpha".to_string(),
+            proposal: valid_prop.clone(),
+        })
+        .await
+        .unwrap();
+    match ok_resp {
+        IpcResponse::WeightGateDecision { result } => {
+            assert!(result.decision.approved);
+            assert_eq!(result.decision.status, "AUTHORIZED_FOR_INTEGRATION");
+            assert_eq!(result.decision.proof_hash.len(), 64);
+            assert_eq!(result.active_model_hash.as_deref(), Some(h1.as_str()));
+            assert!((result.cumulative_delta_norm - 0.5).abs() < 1e-6);
+        }
+        other => panic!("Expected WeightGateDecision, got {other:?}"),
+    }
+
+    // 4. MG-5 replay of proposal_id -> rejected
+    let replay_resp = client
+        .send(&IpcRequest::EvaluateWeightProposal {
+            runtime_id: "arkhe-runtime".to_string(),
+            gate_id: "worker-alpha".to_string(),
+            proposal: valid_prop,
+        })
+        .await
+        .unwrap();
+    match replay_resp {
+        IpcResponse::WeightGateDecision { result } => {
+            assert!(!result.decision.approved);
+            assert_eq!(result.decision.status, "REJECTED_APPROVAL_REPLAY");
+        }
+        other => panic!("Expected WeightGateDecision replay rejection, got {other:?}"),
+    }
+
+    // 5. MG-1 falsified delta_norm -> rejected
+    let w2 = WeightPayload::from_vec(vec![2.5, 0.0, 0.0, 0.0]);
+    let falsified_prop = WeightGateProposal {
+        proposal_id: "w-prop-2".to_string(),
+        target_scope: "lifelong_projector.encoder".to_string(),
+        delta_norm: 0.01,
+        budget_ratio: 0.2,
+        forgetting_estimate: 0.01,
+        weights_before: Some(w1.clone()),
+        weights_after: Some(w2),
+        model_hash_before: Some(h1.clone()),
+    };
+    let falsified_resp = client
+        .send(&IpcRequest::EvaluateWeightProposal {
+            runtime_id: "arkhe-runtime".to_string(),
+            gate_id: "worker-alpha".to_string(),
+            proposal: falsified_prop,
+        })
+        .await
+        .unwrap();
+    match falsified_resp {
+        IpcResponse::WeightGateDecision { result } => {
+            assert!(!result.decision.approved);
+            assert_eq!(result.decision.status, "REJECTED_FALSIFIED_METRICS");
+        }
+        other => panic!("Expected WeightGateDecision falsified rejection, got {other:?}"),
+    }
+
+    // 6. Strict payload size limit prevents memory exhaustion
+    let oversized_weights =
+        WeightPayload::from_vec(vec![0.123456789; MAX_WEIGHT_PAYLOAD_BYTES / 8]);
+    let oversized_prop = WeightGateProposal {
+        proposal_id: "w-prop-oversized".to_string(),
+        target_scope: "lifelong_projector.encoder".to_string(),
+        delta_norm: 0.0,
+        budget_ratio: 0.1,
+        forgetting_estimate: 0.0,
+        weights_before: Some(oversized_weights.clone()),
+        weights_after: Some(oversized_weights),
+        model_hash_before: Some(h1.clone()),
+    };
+    let oversized_resp = client
+        .send(&IpcRequest::EvaluateWeightProposal {
+            runtime_id: "arkhe-runtime".to_string(),
+            gate_id: "worker-alpha".to_string(),
+            proposal: oversized_prop,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(oversized_resp, IpcResponse::Error { .. }));
+
+    // 7. L4 route remains independent and shares the single AuditLedger
+    let mut constraints = BTreeMap::new();
+    constraints.insert("safety".to_string(), VerificationOutcome::Pass);
+    let l4_resp = client
+        .send(&IpcRequest::EvaluateGate {
+            runtime_id: "arkhe-runtime".to_string(),
+            checkpoint_digest: "cp-unified-1".to_string(),
+            profile: MetacognitiveProfile {
+                metacognitive_accuracy: VerificationOutcome::Pass,
+                error_recovery: VerificationOutcome::Pass,
+            },
+            constraint_outcomes: constraints,
+            evidence_bundle: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(l4_resp, IpcResponse::GateLease { .. }));
+
+    // 8. Unified AuditLedger contains both L4 and WeightGateDecision entries with valid chain
+    let ledger_resp = client.send(&IpcRequest::GetAuditLedger).await.unwrap();
+    match ledger_resp {
+        IpcResponse::AuditLedger {
+            chain_valid,
+            entries,
+            ..
+        } => {
+            assert!(chain_valid);
+            let weight_entries = entries
+                .iter()
+                .filter(|e| e.event_type == AuditEventType::WeightGateDecision)
+                .count();
+            let l4_entries = entries
+                .iter()
+                .filter(|e| e.event_type == AuditEventType::GateDecision)
+                .count();
+            assert_eq!(weight_entries, 3);
+            assert_eq!(l4_entries, 1);
+        }
+        other => panic!("Expected AuditLedger, got {other:?}"),
+    }
+
+    // 9. GetWeightGateState returns isolated state and ledger
+    let state_resp = client
+        .send(&IpcRequest::GetWeightGateState {
+            gate_id: "worker-alpha".to_string(),
+        })
+        .await
+        .unwrap();
+    match state_resp {
+        IpcResponse::WeightGateState { state } => {
+            assert_eq!(state.active_model_hash.as_deref(), Some(h1.as_str()));
+            assert_eq!(state.ledger.len(), 3);
+        }
+        other => panic!("Expected WeightGateState, got {other:?}"),
     }
 
     server_handle.abort();

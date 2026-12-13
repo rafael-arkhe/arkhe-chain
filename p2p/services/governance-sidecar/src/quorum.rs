@@ -1,12 +1,18 @@
 use crate::gate::{
-    GateAction, GateDecision, MetacognitiveGate, MetacognitiveProfile, VerificationOutcome,
+    GateAction, GateDecision, L4GovernanceGate, MetacognitiveProfile, VerificationOutcome,
 };
 use crate::lease::{GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier};
 use crate::ledger::{AuditEventType, AuditLedger, LedgerError};
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
+    RsiVerificationPolicy,
 };
 use arkhe_core::Digest32;
+use arkhe_metacognition::{
+    GateDecision as WeightGateDecision, GateLedgerEntry as WeightGateLedgerEntry,
+    GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal,
+    MetacognitiveGate as WeightMetacognitiveGate, WeightPayload,
+};
 use arkhe_openclaw::{
     BftConsensusSimulator, BftError, BftRoundState, BftVote, GovernanceExecutionGate,
     GovernanceExecutionPermit, GovernanceGateError, HumanQuorumAttestation, HumanQuorumRegistry,
@@ -23,6 +29,7 @@ use thiserror::Error;
 
 pub const SIDECAR_CHAIN_ID: &str = "arkhe-governance-sidecar";
 pub const SIDECAR_INITIAL_EPOCH: u64 = 1;
+pub const DEFAULT_WEIGHT_GATE_ID: &str = "default";
 
 #[derive(Error, Debug)]
 pub enum GovernanceError {
@@ -42,6 +49,8 @@ pub enum GovernanceError {
     InvalidHumanQuorumConfig(String),
     #[error("Falha na verificação do RsiEvidenceBundle: {0}")]
     InvalidEvidence(String),
+    #[error("Erro no portão metacognitivo de pesos (MG-1..MG-7): {0}")]
+    WeightGate(String),
 }
 
 /// Configuration for initializing the unified `GovernanceEngine`.
@@ -68,6 +77,8 @@ pub struct ProposalRecord {
     pub execution_permit: Option<GovernanceExecutionPermit>,
     #[serde(default)]
     pub governance_envelope: Option<SignedGovernanceEnvelope>,
+    #[serde(default)]
+    pub evidence_bundle: Option<RsiEvidenceBundle>,
 }
 
 /// Outcome of submitting or updating a `SelfImprovementProposal`.
@@ -85,15 +96,35 @@ pub struct ProposalEvaluationResult {
     pub governance_envelope: Option<SignedGovernanceEnvelope>,
 }
 
+/// Resultado da avaliação de uma proposta de atualização de pesos (MG-1..MG-7).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WeightGateEvaluationResult {
+    pub gate_id: String,
+    pub decision: WeightGateDecision,
+    pub active_model_hash: Option<String>,
+    pub cumulative_delta_norm: f64,
+    pub ledger_entry_hash: String,
+}
+
+/// Instantâneo somente leitura do estado de um portão de pesos hospedado no sidecar.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WeightGateStateSnapshot {
+    pub gate_id: String,
+    pub active_model_hash: Option<String>,
+    pub cumulative_delta_norm: f64,
+    pub policy: WeightGatePolicy,
+    pub ledger: Vec<WeightGateLedgerEntry>,
+}
+
 /// Unified Rust governance authority embedding:
-/// - `MetacognitiveGate` (L4 metacognitive & teleological enforcement)
+/// - `L4GovernanceGate` (L4 metacognitive & teleological enforcement)
 /// - `BftConsensusSimulator` (`arkhe-openclaw`)
 /// - `GovernanceExecutionGate` (`arkhe-openclaw`, fail-closed Invariant I-07)
 /// - `verify_rsi_evidence_bundle` (`arkhe-ann-spec`)
 /// - Append-only hash-chained `AuditLedger`
 pub struct GovernanceEngine {
     signing_key: SigningKey,
-    gate: MetacognitiveGate,
+    gate: L4GovernanceGate,
     execution_gate: GovernanceExecutionGate,
     validator_set: ValidatorSet,
     bft: BftConsensusSimulator,
@@ -147,10 +178,11 @@ impl GovernanceEngine {
 
         Ok(Self {
             signing_key: config.sidecar_signing_key,
-            gate: MetacognitiveGate::with_telemetry_policy(
+            gate: L4GovernanceGate::with_telemetry_policy(
                 convergence_bounds,
                 trusted_telemetry_pubkeys.clone(),
             ),
+            weight_gates: HashMap::new(),
             execution_gate,
             validator_set,
             bft,
@@ -221,6 +253,15 @@ impl GovernanceEngine {
         format!("lease-{runtime_id}-{now}-{}", self.lease_counter)
     }
 
+    fn rsi_verification_policy(&self) -> RsiVerificationPolicy {
+        let trusted_hex: Vec<String> = self
+            .trusted_telemetry_pubkeys
+            .iter()
+            .map(|pk| pk.iter().map(|b| format!("{b:02x}")).collect())
+            .collect();
+        RsiVerificationPolicy::new(trusted_hex, self.convergence_bounds)
+    }
+
     /// Evaluates L4 metacognitive profile, teleological constraints, and optional
     /// canonical `RsiEvidenceBundle`, records the decision in the hash-chained ledger,
     /// and returns a signed `GateDecisionLease`.
@@ -234,7 +275,7 @@ impl GovernanceEngine {
     ) -> Result<GateDecisionLease, GovernanceError> {
         let now = current_unix_timestamp();
         let decision = self
-            .gate
+            .l4_gate
             .enforce(profile, constraint_outcomes, evidence_bundle);
         let evidence_hash = decision
             .evidence_accumulator_hash
@@ -268,6 +309,113 @@ impl GovernanceEngine {
             &self.signing_key,
         )?;
         Ok(lease)
+    }
+
+    /// Inicializa uma instância isolada e imutável de `arkhe_metacognition::MetacognitiveGate`
+    /// para o `gate_id` informado. Falha em modo fail-closed se `gate_id` já existir (MG-6).
+    pub fn init_weight_gate(
+        &mut self,
+        gate_id: &str,
+        policy: WeightGatePolicy,
+        initial_weights: Option<&WeightPayload>,
+        initial_model_hash: Option<String>,
+    ) -> Result<WeightGateStateSnapshot, GovernanceError> {
+        let id = gate_id.trim();
+        if id.is_empty() {
+            return Err(GovernanceError::WeightGate(
+                "gate_id não pode ser vazio".to_string(),
+            ));
+        }
+        if self.weight_gates.contains_key(id) {
+            return Err(GovernanceError::WeightGate(format!(
+                "portão '{id}' já inicializado; política é imutável (MG-6)"
+            )));
+        }
+        let gate =
+            WeightMetacognitiveGate::with_policy(policy, initial_weights, initial_model_hash)
+                .map_err(|e| GovernanceError::WeightGate(e.to_string()))?;
+        let snapshot = WeightGateStateSnapshot {
+            gate_id: id.to_string(),
+            active_model_hash: gate.active_model_hash().map(ToString::to_string),
+            cumulative_delta_norm: gate.cumulative_delta_norm(),
+            policy: gate.policy().clone(),
+            ledger: gate.ledger().to_vec(),
+        };
+        self.weight_gates.insert(id.to_string(), gate);
+        Ok(snapshot)
+    }
+
+    /// Avalia uma proposta de atualização de pesos aplicando MG-1 a MG-7 no portão
+    /// isolado do sidecar e persiste a decisão no `AuditLedger` encadeado por hash.
+    pub fn evaluate_weight_proposal(
+        &mut self,
+        runtime_id: &str,
+        gate_id: &str,
+        proposal: &WeightGateProposal,
+    ) -> Result<WeightGateEvaluationResult, GovernanceError> {
+        let id = gate_id.trim();
+        if id.is_empty() {
+            return Err(GovernanceError::WeightGate(
+                "gate_id não pode ser vazio".to_string(),
+            ));
+        }
+        if id == DEFAULT_WEIGHT_GATE_ID && !self.weight_gates.contains_key(id) {
+            self.weight_gates
+                .insert(id.to_string(), WeightMetacognitiveGate::default());
+        }
+        let gate = self
+            .weight_gates
+            .get_mut(id)
+            .ok_or_else(|| GovernanceError::WeightGate(format!("portão '{id}' não encontrado")))?;
+
+        let decision = gate.evaluate_proposal(proposal);
+        let active_model_hash = gate.active_model_hash().map(ToString::to_string);
+        let cumulative_delta_norm = gate.cumulative_delta_norm();
+
+        let now = current_unix_timestamp();
+        let ledger_entry = self.ledger.append(
+            AuditEventType::WeightGateDecision,
+            runtime_id,
+            json!({
+                "gate_id": id,
+                "proposal_id": proposal.proposal_id,
+                "target_scope": proposal.target_scope,
+                "approved": decision.approved,
+                "status": decision.status,
+                "recomputed_delta_norm": decision.recomputed_delta_norm,
+                "model_hash_after": decision.model_hash_after,
+                "cumulative_delta_norm": cumulative_delta_norm,
+                "proof_hash": decision.proof_hash,
+            }),
+            now,
+        )?;
+
+        Ok(WeightGateEvaluationResult {
+            gate_id: id.to_string(),
+            decision,
+            active_model_hash,
+            cumulative_delta_norm,
+            ledger_entry_hash: ledger_entry.entry_hash,
+        })
+    }
+
+    /// Retorna o estado somente leitura e o ledger do portão de pesos `gate_id`.
+    pub fn weight_gate_state(
+        &self,
+        gate_id: &str,
+    ) -> Result<WeightGateStateSnapshot, GovernanceError> {
+        let id = gate_id.trim();
+        let gate = self
+            .weight_gates
+            .get(id)
+            .ok_or_else(|| GovernanceError::WeightGate(format!("portão '{id}' não encontrado")))?;
+        Ok(WeightGateStateSnapshot {
+            gate_id: id.to_string(),
+            active_model_hash: gate.active_model_hash().map(ToString::to_string),
+            cumulative_delta_norm: gate.cumulative_delta_norm(),
+            policy: gate.policy().clone(),
+            ledger: gate.ledger().to_vec(),
+        })
     }
 
     /// Records a runtime rollback event in the canonical hash-chained audit ledger.
@@ -414,10 +562,16 @@ impl GovernanceEngine {
         if !proposal.scope.requires_human_quorum() {
             if let Some(qc) = self.bft.quorum_certificate(&proposal.proposal_id, round) {
                 if qc.approve {
+                    let rsi_policy = self.rsi_verification_policy();
+                    let rsi_evidence = evidence_bundle.map(|bundle| (bundle, &rsi_policy));
                     let permit = self.execution_gate.authorize_execution(
                         &proposal,
                         qc,
                         &self.validator_set,
+                        self.bft.reputation_tracker(),
+                        self.bft.jailed_validators(),
+                        self.bft.min_reputation_bps(),
+                        rsi_evidence,
                         &[],
                         now,
                     )?;
@@ -459,6 +613,7 @@ impl GovernanceEngine {
             human_quorum_certificate: None,
             execution_permit: execution_permit.clone(),
             governance_envelope: None,
+            evidence_bundle: evidence_bundle.cloned(),
         };
         self.proposals.insert(proposal.proposal_id, record);
 
@@ -620,21 +775,32 @@ impl GovernanceEngine {
                 .quorum_certificate(&proposal_id, record.round)
                 .cloned()
             {
+                let rsi_policy = self.rsi_verification_policy();
+                let rsi_evidence = record
+                    .evidence_bundle
+                    .as_ref()
+                    .map(|bundle| (bundle, &rsi_policy));
                 let sealed = SignedGovernanceEnvelope::seal(
                     self.bft.validator_set(),
                     &self.human_registry,
                     record.proposal.clone(),
                     qc,
                     updated_attestations.clone(),
+                    self.bft.reputation_tracker(),
+                    self.bft.jailed_validators(),
+                    self.bft.min_reputation_bps(),
+                    rsi_evidence,
                     now,
                     self.max_attestation_age_secs,
                 )?;
-                GovernanceExecutionGate::verify_envelope_with_reputation(
+                self.execution_gate.verify_and_consume_envelope(
                     &sealed,
                     self.bft.validator_set(),
                     &self.human_registry,
                     self.bft.reputation_tracker(),
+                    self.bft.jailed_validators(),
                     self.bft.min_reputation_bps(),
+                    rsi_evidence,
                     now,
                     self.max_attestation_age_secs,
                 )?;
@@ -781,10 +947,19 @@ impl GovernanceEngine {
                 .bft
                 .quorum_certificate(&record.proposal.proposal_id, record.round)
             {
+                let rsi_policy = self.rsi_verification_policy();
+                let rsi_evidence = record
+                    .evidence_bundle
+                    .as_ref()
+                    .map(|bundle| (bundle, &rsi_policy));
                 let permit = match self.execution_gate.authorize_execution(
                     &record.proposal,
                     qc,
                     &self.validator_set,
+                    self.bft.reputation_tracker(),
+                    self.bft.jailed_validators(),
+                    self.bft.min_reputation_bps(),
+                    rsi_evidence,
                     &updated_attestations,
                     now,
                 ) {
