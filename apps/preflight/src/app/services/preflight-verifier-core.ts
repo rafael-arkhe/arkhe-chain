@@ -1,6 +1,7 @@
 import {
   ArkheLedger,
   GoldenVectorResult,
+  JumbfScanResult,
   MMRPeak,
   MMRPathStep,
   PreflightCheck,
@@ -61,6 +62,8 @@ export interface C2PAVerifiedStatus {
   signature: string;
   hard_binding: string;
   trust?: string;
+  source?: 'demo' | 'browser_jumbf_scan';
+  jumbf?: JumbfScanResult;
 }
 
 export interface PreflightVerificationCoreParams {
@@ -1414,6 +1417,32 @@ export async function runPreflightVerificationCore(
           severity: 'hard',
           category: 'c2pa'
         });
+      } else if (v.source === 'browser_jumbf_scan') {
+        const scan = v.jumbf;
+        if (!scan || !scan.detected) {
+          checks.push({
+            id: `I10v${suffix}`,
+            name: `C2PA verificado ${suffix}`,
+            result: 'FAIL',
+            detail: `manifesto C2PA ausente no contêiner ${scan?.container ?? 'desconhecido'} (nenhum superbox JUMBF detectado; validação X.509 requer arkhe_preflight.py CLI)`,
+            severity: 'hard',
+            category: 'c2pa'
+          });
+        } else {
+          const generator = scan.claimGenerator || 'não informado';
+          const titlePart = scan.title ? ` título="${scan.title}"` : '';
+          const digestPart = scan.hardBindingDigestHex
+            ? ` hard_binding=${v.hard_binding} (${scan.hardBindingDigestHex.slice(0, 12)}…)`
+            : ` hard_binding=${v.hard_binding}`;
+          checks.push({
+            id: `I10v${suffix}`,
+            name: `C2PA estrutural ${suffix} (JUMBF)`,
+            result: 'WARN',
+            detail: `leitura estrutural JUMBF (navegador): manifesto C2PA detectado (${scan.container}/${scan.boxType ?? 'jumb'}) | gerador=${generator}${titlePart} |${digestPart} | assinatura X.509/COSE=NOT_CHECKED (requer arkhe_preflight.py CLI)`,
+            severity: 'external',
+            category: 'c2pa'
+          });
+        }
       } else {
         const baseOk = v.integrity === 'valid' && v.signature === 'valid' && v.hard_binding === 'match';
         let ok = baseOk;
@@ -1439,20 +1468,31 @@ export async function runPreflightVerificationCore(
       const vA = verifiedData.A;
       const vB = verifiedData.B;
 
-      const matchA = declA.integrity === vA.integrity &&
-                     declA.signature === vA.signature &&
-                     declA.hard_binding === vA.hard_binding &&
-                     declA.trust === vA.trust;
-
-      const matchB = declB.integrity === vB.integrity &&
-                     declB.signature === vB.signature &&
-                     declB.hard_binding === vB.hard_binding &&
-                     declB.trust === vB.trust;
-
-      if (matchA && matchB) {
-        checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'PASS', detail: 'consistente', severity: 'hard', category: 'c2pa'});
+      if (vA.source === 'browser_jumbf_scan' || vB.source === 'browser_jumbf_scan') {
+        checks.push({
+          id: 'I10c',
+          name: 'C2PA declared == verified',
+          result: 'NOT_CHECKED',
+          detail: 'leitura estrutural no navegador; validação criptográfica X.509/COSE requer arkhe_preflight.py CLI',
+          severity: 'external',
+          category: 'c2pa'
+        });
       } else {
-        checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'declarado ≠ verificado', severity: 'hard', category: 'c2pa'});
+        const matchA = declA.integrity === vA.integrity &&
+                       declA.signature === vA.signature &&
+                       declA.hard_binding === vA.hard_binding &&
+                       declA.trust === vA.trust;
+
+        const matchB = declB.integrity === vB.integrity &&
+                       declB.signature === vB.signature &&
+                       declB.hard_binding === vB.hard_binding &&
+                       declB.trust === vB.trust;
+
+        if (matchA && matchB) {
+          checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'PASS', detail: 'consistente', severity: 'hard', category: 'c2pa'});
+        } else {
+          checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'declarado ≠ verificado', severity: 'hard', category: 'c2pa'});
+        }
       }
     } else if (ledger.c2pa) {
       checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'NOT_CHECKED', detail: 'verificação incompleta', severity: 'external', category: 'c2pa'});
