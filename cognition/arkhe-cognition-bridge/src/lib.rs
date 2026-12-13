@@ -37,6 +37,15 @@ pub struct CircuitBreakerConfig {
     pub open_cooldown: Duration,
 }
 
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+            open_cooldown: DEFAULT_CIRCUIT_OPEN_COOLDOWN,
+        }
+    }
+}
+
 /// Backend cognitive engine selected for the isolated Python IPC worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +111,9 @@ impl Default for BridgeConfig {
             Some("rsi_jax") | Some("rsi-jax") | Some("jax") => CognitionBackend::RsiJax,
             _ => CognitionBackend::AgenticCycle,
         };
+        let sidecar_socket = std::env::var_os("ARKHE_COGNITION_SIDECAR_SOCKET")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Self {
             python_bin,
             runtime_dir,

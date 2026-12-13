@@ -62,7 +62,7 @@ services:
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
     volumes:
-      - ../otel/collector-config.yaml:/etc/otelcol/config.yaml:ro
+      - ../prometheus/otel-collector.yaml:/etc/otelcol/config.yaml:ro
     networks:
       - arkhe-firewall
 
@@ -80,7 +80,7 @@ services:
         condition: service_healthy
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ../prometheus/rules:/etc/prometheus/rules:ro
+      - ../prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
       - ${PROMETHEUS_BEARER_TOKEN_FILE:-./secrets/gateway-bearer.token}:/etc/prometheus/gateway-bearer.token:ro
     ports:
       - "127.0.0.1:9090:9090"

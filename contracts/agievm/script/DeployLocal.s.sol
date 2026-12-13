@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {Script} from "forge-std/Script.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
@@ -8,15 +9,9 @@ import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {SafetyPlaneStub} from "../src/SafetyPlaneStub.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
-interface Vm {
-    function startBroadcast(uint256 privateKey) external;
-    function stopBroadcast() external;
-}
-
 /// @title DeployLocal
-/// @notice Script Foundry determinístico para deploy do AGIEVM (Stage 0 + Stage 1) no Anvil local.
-contract DeployLocal {
-    Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+/// @notice Script Foundry determinístico para deploy do AGIEVM Stage 0 no Anvil local.
+contract DeployLocal is Script {
 
     // Chave padrão da conta #0 do Anvil (uso exclusivo em desenvolvimento local).
     uint256 internal constant ANVIL_DEFAULT_PK =

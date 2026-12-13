@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 
 CLOUD_DIR = Path(__file__).resolve().parent
+REPO_ROOT = CLOUD_DIR.parents[3]
+CLOUD_MIGRATIONS_REL = "packaging/core/deploy/cloud/migrations"
 
 REQUIRED_MANIFESTS = [
     "kustomization.yaml",
@@ -224,7 +226,48 @@ def main() -> int:
             "20261201000004_meter_sync_discovery.sql must not grant BYPASSRLS to any role"
         )
 
-    errors.extend(check_migration_prefixes(CLOUD_DIR / "migrations"))
+    sql5_path = CLOUD_DIR / "migrations" / "20261201000003_api_keys_rls.sql"
+    if not sql5_path.is_file():
+        errors.append("missing migration: 20261201000003_api_keys_rls.sql")
+    else:
+        sql5 = sql5_path.read_text(encoding="utf-8")
+        for token in [
+            "api_keys",
+            "arkhe_assert_tenant()",
+            "ENABLE ROW LEVEL SECURITY",
+            "FORCE ROW LEVEL SECURITY",
+        ]:
+            if token not in sql5:
+                errors.append(
+                    f"20261201000003_api_keys_rls.sql missing required security invariant: {token}"
+                )
+
+    migrations_dir = CLOUD_DIR / "migrations"
+    errors.extend(check_migration_prefixes(migrations_dir))
+    actual_checksums: dict[str, str] = {}
+    for mig in sorted(migrations_dir.glob("*.sql")):
+        actual_checksums[mig.name] = hashlib.sha256(mig.read_bytes()).hexdigest()
+
+    lock_path = REPO_ROOT / "config" / "migrations.lock.json"
+    if not lock_path.is_file():
+        errors.append("missing config/migrations.lock.json")
+    else:
+        try:
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"invalid config/migrations.lock.json: {exc}")
+            lock_data = {}
+        cloud_suite = lock_data.get("suites", {}).get("cloud-billing", {})
+        expected_cloud = (
+            cloud_suite.get("migrations", {}) if isinstance(cloud_suite, dict) else {}
+        )
+        for key in sorted(set(actual_checksums) - set(expected_cloud)):
+            errors.append(f"unlocked cloud migration file: {CLOUD_MIGRATIONS_REL}/{key}")
+        for key in sorted(set(expected_cloud) - set(actual_checksums)):
+            errors.append(f"missing locked cloud migration file: {CLOUD_MIGRATIONS_REL}/{key}")
+        for key in sorted(set(actual_checksums) & set(expected_cloud)):
+            if actual_checksums[key] != expected_cloud[key]:
+                errors.append(f"cloud migration checksum drift: {CLOUD_MIGRATIONS_REL}/{key}")
 
     if errors:
         for err in errors:

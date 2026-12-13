@@ -241,7 +241,7 @@ class PlanningCore:
         p_stress_0 = float(np.clip(np.mean(np.abs(latent)), 0.0, 1.0))
         immediate = self._one_step_utility(action, p_stress_0)
         total = immediate
-        step_utilities = [float(immediate)]
+        rollout_utilities = [float(immediate)]
         cur_latent = latent
         cur_action_name = action["name"]
 
@@ -259,11 +259,11 @@ class PlanningCore:
                 key=lambda cand: self._one_step_utility(cand, p_stress),
             )
             step_utility = self._one_step_utility(best_next, p_stress)
-            step_utilities.append(float(step_utility))
+            rollout_utilities.append(float(step_utility))
             total += (discount**depth) * step_utility
             cur_action_name = best_next["name"]
 
-        return float(total), float(immediate), step_utilities
+        return float(total), float(immediate), rollout_utilities
 
     def generate_plans(
         self,
@@ -308,11 +308,6 @@ class PlanningCore:
 
         plans = []
         for action in available:
-            spec = self._spec_by_name.get(action["name"])
-            weight = spec.receipt_utility_weight if spec is not None else 15.0
-            receipt_adj = compute_receipt_utility_adjustment(
-                action["name"], recalled_receipts, weight=weight
-            )
             expected, immediate, rollout_utilities = self._rollout_utility(
                 action,
                 available,

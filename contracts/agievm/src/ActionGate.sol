@@ -2,17 +2,16 @@
 pragma solidity 0.8.28;
 
 import {IChatModel} from "./IChatModel.sol";
+import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
-import {SafetyPlaneStub} from "./SafetyPlaneStub.sol";
-import {WormGraphReceiptAnchor} from "./WormGraphReceiptAnchor.sol";
 
 /// @title ActionGate
-/// @notice Portão de execução on-chain do AGIEVM (Stage 0 / Stage 1).
-/// @dev Delega verificação criptográfica a ISignatureVerifier e impõe a ordem estrita:
-///      SafetyPlaneStub.isActionAllowed -> ISignatureVerifier.verify -> nonce monotônico
-///      -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes) -> WormGraphReceiptAnchor.
+/// @notice Portão de execução on-chain do AGIEVM.
+/// @dev Delega verificação criptográfica a ISignatureVerifier e impõe a ordem estrita M1:
+///      ISafetyPlane.isActionAllowed -> ISignatureVerifier.verify -> nonce monotônico
+///      -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
 contract ActionGate {
     error ZeroAddress();
     error Unauthorized();
@@ -40,8 +39,7 @@ contract ActionGate {
         bytes32 signatureScheme
     );
 
-    address public immutable deployer;
-    SafetyPlaneStub public immutable safetyPlane;
+    ISafetyPlane public immutable safetyPlane;
     ISignatureVerifier public immutable signatureVerifier;
     ModelRegistry public immutable modelRegistry;
     bytes32 public immutable gateVersion;
@@ -51,7 +49,7 @@ contract ActionGate {
     mapping(bytes32 => uint256) public lastNonce;
 
     constructor(
-        SafetyPlaneStub safetyPlane_,
+        ISafetyPlane safetyPlane_,
         ISignatureVerifier signatureVerifier_,
         ModelRegistry modelRegistry_,
         bytes32 gateVersion_,

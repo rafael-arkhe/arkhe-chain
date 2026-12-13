@@ -337,14 +337,12 @@ class HierarchicalPlanner:
         saturation: float,
         horizon: int,
         discount: float,
-    ) -> tuple[float, float, str, list[dict[str, Any]]]:
+    ) -> tuple[float, float, str, list[dict]]:
         sim_telemetry = dict(telemetry)
         sim_sat = float(saturation)
         sim_anchor = cognitive_anchor(sim_telemetry)
         accumulated = 0.0
-        trajectory: list[dict[str, Any]] = [
-            {"depth": 0, "anchor": sim_anchor, "saturation": sim_sat, "score": 0.0}
-        ]
+        trajectory: list[dict] = []
 
         for depth in range(1, horizon):
             legal_next = LEGAL_ACTIONS.get(sim_anchor, ())
@@ -363,58 +361,19 @@ class HierarchicalPlanner:
                     best_step = (cand_score, cand_nxt, cand_sat, cand)
             if best_step is None:
                 break
-            step_score, sim_telemetry, sim_sat, chosen_cand = best_step
+            step_score, sim_telemetry, sim_sat, step_action = best_step
             accumulated += (discount**depth) * step_score
             sim_anchor = cognitive_anchor(sim_telemetry)
             trajectory.append(
                 {
-                    "depth": depth,
-                    "action": chosen_cand,
+                    "step": depth + 1,
+                    "action": step_action,
                     "anchor": sim_anchor,
                     "saturation": float(sim_sat),
-                    "score": float(step_score),
                 }
             )
 
         return float(accumulated), float(sim_sat), sim_anchor, trajectory
-
-    @staticmethod
-    def _summarize_recalled(recalled_receipts: Sequence[Any] | None) -> dict[str, dict[str, Any]]:
-        if not recalled_receipts:
-            return {}
-        typed: list[AnchoredReceipt] = []
-        fallback: dict[str, dict[str, Any]] = {}
-        for item in recalled_receipts:
-            if isinstance(item, AnchoredReceipt):
-                typed.append(item)
-            elif isinstance(item, Mapping) and item.get("action"):
-                act = str(item["action"])
-                entry = fallback.setdefault(
-                    act,
-                    {
-                        "count": 0,
-                        "last_sequence": 0,
-                        "last_outcome": None,
-                        "rewards": [],
-                        "avg_reward": 0.0,
-                        "receipt_hashes": [],
-                    },
-                )
-                entry["count"] += 1
-                seq = int(item.get("sequence", entry["count"]))
-                if seq >= entry["last_sequence"]:
-                    entry["last_sequence"] = seq
-                    entry["last_outcome"] = item.get("outcome", "APPROVED")
-                if item.get("reward") is not None:
-                    entry["rewards"].append(float(item["reward"]))
-                    entry["avg_reward"] = sum(entry["rewards"]) / len(entry["rewards"])
-                if item.get("receipt_hash"):
-                    entry["receipt_hashes"].append(str(item["receipt_hash"]))
-        if typed and not fallback:
-            return EpisodicMemoryAdapter.summarize_action_outcomes(typed)
-        merged = EpisodicMemoryAdapter.summarize_action_outcomes(typed) if typed else {}
-        merged.update(fallback)
-        return merged
 
     def plan(
         self,
@@ -502,7 +461,6 @@ class HierarchicalPlanner:
                             "predicted_anchor_after": anchor,
                             "rollout_depth": effective_horizon,
                             "rollout_trajectory": [],
-                            "receipt_adjustment": 0.0,
                         }
                     )
                     continue
@@ -513,8 +471,7 @@ class HierarchicalPlanner:
                 relief = 80.0 * (saturation_now - saturation_next)
                 anchor_after = cognitive_anchor(nxt)
                 bonus = alpha * curiosity_bonus.get(action, 0.0)
-                receipt_adj = compute_receipt_utility_adjustment(action, recalled_tuple)
-                continuation, horizon_sat, horizon_anchor, rollout_traj = (
+                continuation, horizon_sat, horizon_anchor, cont_trajectory = (
                     self._rollout_continuation(
                         nxt,
                         saturation_next,
@@ -522,14 +479,16 @@ class HierarchicalPlanner:
                         discount=discount,
                     )
                 )
-                value = (
-                    utility.get(action, 0.0)
-                    + relief
-                    + bonus
-                    + continuation
-                    + receipt_adj
-                    - ethics["penalty"]
-                )
+                rollout_trajectory = [
+                    {
+                        "step": 1,
+                        "action": action,
+                        "anchor": anchor_after,
+                        "saturation": float(saturation_next),
+                    },
+                    *cont_trajectory,
+                ]
+                value = utility.get(action, 0.0) + relief + bonus + continuation - ethics["penalty"]
                 scored.append(
                     {
                         "action": action,
@@ -540,8 +499,7 @@ class HierarchicalPlanner:
                         "predicted_saturation_horizon": horizon_sat,
                         "predicted_anchor_horizon": horizon_anchor,
                         "rollout_depth": effective_horizon,
-                        "rollout_trajectory": rollout_traj,
-                        "receipt_adjustment": float(receipt_adj),
+                        "rollout_trajectory": rollout_trajectory,
                     }
                 )
             scored.sort(key=lambda item: item["value"], reverse=True)
