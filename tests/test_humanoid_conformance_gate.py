@@ -87,7 +87,6 @@ def _workflow_uri_for(repo: str, ref: str = "refs/heads/main") -> str:
 def _build_oidc_ledger_fixture(
     directory: Path,
     *,
-    arkhe_sha: str = "1" * 40,
     arkhe_chain_sha: str = "2" * 40,
     quadratic_sha: str = "3" * 40,
     generated_at_utc: str = "2026-12-13T16:00:00Z",
@@ -97,7 +96,6 @@ def _build_oidc_ledger_fixture(
 ) -> dict:
     ca_key, ca_cert, ca_pem = att.generate_test_fulcio_ca()
     repo_shas = {
-        "rafael-arkhe/arkhe": arkhe_sha,
         "rafael-arkhe/arkhe-chain": arkhe_chain_sha,
         "rafael-arkhe/quadratic-agi": quadratic_sha,
     }

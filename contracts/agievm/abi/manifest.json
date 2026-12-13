@@ -16,9 +16,9 @@
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
     "PinnedSkillRegistry": {
-      "abi_sha256": "c3caf2074bde60d82420e5159ef2883ed2ad080d16246c9f17b0ed36a6175fcd",
+      "abi_sha256": "d723284ef8f4ea53eabc7cc1c7082e1f0c7145b15ff9d9ae6ed4dce62409d430",
       "file": "PinnedSkillRegistry.json",
-      "file_sha256": "420d5774bb70cf202d58e7de8742ee9973b2d676be7850c07b7e6be407d6b2ef"
+      "file_sha256": "23122cd2074a1e6ac9d5f647ba0d90d8bb78fd5e974080ed68e703cac9084074"
     },
     "SafetyPlane": {
       "abi_sha256": "c7453b1f5c8b4b9ae533d451764c015210eedf4f1a3c6e5301fc77569e2d36e0",

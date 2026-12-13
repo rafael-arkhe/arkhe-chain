@@ -17,7 +17,7 @@ arkhe-gate = { path = "../arkhe-gate" }
 arkhe-safety-core = { path = "../arkhe-safety-core" }
 arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["kernel-verifier", "tee-tdx"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

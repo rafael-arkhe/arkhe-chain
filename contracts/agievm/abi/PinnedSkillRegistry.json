@@ -17,6 +17,58 @@
       "type": "constructor"
     },
     {
+      "inputs": [],
+      "name": "REASON_APPROVED",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "REASON_REJECTED_REVOKED_SKILL",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "REASON_REJECTED_SKILL_HASH_MISMATCH",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "REASON_REJECTED_UNPINNED_SKILL",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -270,7 +322,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "c3caf2074bde60d82420e5159ef2883ed2ad080d16246c9f17b0ed36a6175fcd",
+  "abi_sha256": "d723284ef8f4ea53eabc7cc1c7082e1f0c7145b15ff9d9ae6ed4dce62409d430",
   "contract": "PinnedSkillRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

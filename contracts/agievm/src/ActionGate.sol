@@ -333,10 +333,10 @@ contract ActionGate {
     }
 
     /// @notice Executa uma ação tipada (`CHAT` ou `TOOL_CALL`) aplicando verificação fail-closed de skill pinado para `TOOL_CALL`.
-    /// @dev Para `ActionType.TOOL_CALL`, consulta `pinnedSkillRegistry.verifySkill(dappName, skillHash)` e falha fechado
-    ///      sem consumir nonce nem invocar `IChatModel.chat()` caso o registro esteja ausente, reverta ou retorne
-    ///      código diferente de `bytes32("APPROVED")` (`REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou
-    ///      `REJECTED_SKILL_HASH_MISMATCH`).
+    /// @dev Para `ActionType.TOOL_CALL`, consulta `pinnedSkillRegistry.verifySkill(dappName, skillHash)` e exige
+    ///      `bytes32("APPROVED")` e `skillHash != bytes32(0)`; caso contrário rejeita em modo fail-closed com o
+    ///      código exato retornado (`REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou
+    ///      `REJECTED_SKILL_HASH_MISMATCH`) sem consumir nonce nem invocar `IChatModel.chat()`.
     function executeTypedAction(TypedActionRequest calldata req)
         external
         returns (TypedGateResult memory result)
@@ -461,10 +461,9 @@ contract ActionGate {
         });
     }
 
-    /// @dev Verifica em modo fail-closed o skill de ações `ActionType.TOOL_CALL` via `pinnedSkillRegistry.verifySkill`.
-    ///      Falha fechado com `REJECTED_UNPINNED_SKILL` se o registro não estiver configurado, não possuir código
-    ///      ou reverter; caso contrário rejeita com o `reasonCode` exato retornado sempre que diferente de
-    ///      `bytes32("APPROVED")` (`REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou
+    /// @dev Verifica em modo fail-closed o estado do pin e a correspondência de `skillHash` para `ActionType.TOOL_CALL`
+    ///      via `pinnedSkillRegistry.verifySkill(dappName, skillHash)`. Se o código retornado for diferente de
+    ///      `bytes32("APPROVED")`, rejeita com o código exato (`REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou
     ///      `REJECTED_SKILL_HASH_MISMATCH`). Ações diferentes de `TOOL_CALL` não exigem pin de skill.
     function _verifySkillPin(
         ActionType actionType,
@@ -474,6 +473,9 @@ contract ActionGate {
         if (actionType != ActionType.TOOL_CALL) {
             return (true, ReasonCodes.APPROVED);
         }
+        if (bytes(dappName).length == 0) {
+            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        }
         address registryAddr = address(pinnedSkillRegistry);
         if (registryAddr == address(0) || registryAddr.code.length == 0) {
             return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
@@ -481,6 +483,9 @@ contract ActionGate {
         try pinnedSkillRegistry.verifySkill(dappName, skillHash) returns (bytes32 verifyCode) {
             if (verifyCode != ReasonCodes.SKILL_APPROVED) {
                 return (false, verifyCode);
+            }
+            if (skillHash == bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
             }
             return (true, ReasonCodes.APPROVED);
         } catch {
