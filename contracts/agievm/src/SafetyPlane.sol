@@ -189,6 +189,22 @@ contract SafetyPlane is ISafetyPlane {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
+        return _consumeAndEvaluate(proposalHash, modelId);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32 /* signerKey */)
+        external
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        return _consumeAndEvaluate(proposalHash, modelId);
+    }
+
+    function _consumeAndEvaluate(bytes32 proposalHash, bytes32 modelId)
+        private
+        returns (bool allowed, bytes32 reasonCode)
+    {
         (allowed, reasonCode) = evaluateAction(proposalHash, modelId);
         if (!allowed) {
             emit SafetyVetoRecorded(
