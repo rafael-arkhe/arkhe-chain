@@ -929,9 +929,26 @@ pub struct BftConsensusSimulator {
 
 impl BftConsensusSimulator {
     /// Initializes a fail-closed BFT consensus simulator with a validated `ValidatorSet`
-    /// and the default minimum reputation eligibility threshold.
+    /// and the default minimum reputation eligibility threshold (validators start at 0 bps
+    /// until explicitly bootstrapped or earning verified inferences).
     pub fn new(validator_set: ValidatorSet) -> Result<Self, BftError> {
         Self::with_min_reputation(validator_set, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS)
+    }
+
+    /// Inicializa um simulador BFT bootstrapando explicitamente os validadores de gênese
+    /// do `validator_set` acima do limiar `DEFAULT_MIN_VALIDATOR_REPUTATION_BPS`.
+    pub fn new_with_genesis_reputation(validator_set: ValidatorSet) -> Result<Self, BftError> {
+        let mut sim = Self::new(validator_set)?;
+        sim.bootstrap_genesis_validators();
+        Ok(sim)
+    }
+
+    /// Bootstrapa explicitamente todos os validadores atualmente registrados em `validator_set`
+    /// com reputação inicial de gênese acima do limiar `3f + 1`.
+    pub fn bootstrap_genesis_validators(&mut self) {
+        let ids: Vec<String> = self.validator_set.validators().keys().cloned().collect();
+        self.reputation
+            .bootstrap_genesis_validators(ids.iter().map(String::as_str));
     }
 
     /// Initializes a fail-closed BFT consensus simulator with a custom minimum `reputation_bps`.
@@ -1324,7 +1341,7 @@ mod tests {
     #[test]
     fn test_bft_20_nodes_20_percent_byzantine() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
         let prop = arkhe_core::hash_blake3(b"proposal_weights_update");
 
         assert_eq!(sim.quorum(), 14);
@@ -1357,7 +1374,7 @@ mod tests {
     #[test]
     fn test_ballot_stuffing_deduplicated() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
         let prop = arkhe_core::hash_blake3(b"proposal_ballot_stuffing");
 
         let (voter_id, signing_key) = &keys[0];
@@ -1376,7 +1393,7 @@ mod tests {
     #[test]
     fn test_rejects_unsigned_malformed_corrupted_and_unregistered_votes() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
         let prop = arkhe_core::hash_blake3(b"proposal_forgery");
 
         let (voter_id, signing_key) = &keys[0];
@@ -1449,7 +1466,7 @@ mod tests {
     #[test]
     fn test_cross_round_isolation() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
         let prop = arkhe_core::hash_blake3(b"proposal_rounds");
 
         for (voter_id, signing_key) in &keys[0..14] {
@@ -1468,7 +1485,7 @@ mod tests {
     #[test]
     fn test_quorum_certificate_immutable_after_late_equivocation() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
         let prop = arkhe_core::hash_blake3(b"proposal_immutable_qc");
 
         // 14 validators approve -> seals QuorumCertificate
@@ -1559,8 +1576,8 @@ mod tests {
     #[test]
     fn test_portable_equivocation_proof_jails_across_peers_and_rotates_epoch() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 7, 2);
-        let mut node_a = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let mut node_b = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut node_a = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
+        let mut node_b = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
         let prop_1 = arkhe_core::hash_blake3(b"proposal_1");
         let prop_2 = arkhe_core::hash_blake3(b"proposal_2");
 
@@ -1624,8 +1641,10 @@ mod tests {
         let (vset_chain_b_e1, _) = make_validator_swarm("chain-b", 1, 4, 1);
         let (vset_chain_a_e2, _) = make_validator_swarm("chain-a", 2, 4, 1);
 
-        let mut sim_chain_b = BftConsensusSimulator::new(vset_chain_b_e1.clone()).unwrap();
-        let mut sim_epoch_2 = BftConsensusSimulator::new(vset_chain_a_e2.clone()).unwrap();
+        let mut sim_chain_b =
+            BftConsensusSimulator::new_with_genesis_reputation(vset_chain_b_e1.clone()).unwrap();
+        let mut sim_epoch_2 =
+            BftConsensusSimulator::new_with_genesis_reputation(vset_chain_a_e2.clone()).unwrap();
         let prop = arkhe_core::hash_blake3(b"proposal_replay");
 
         let vote_a_e1 = BftVote::new_signed(
@@ -1669,7 +1688,7 @@ mod tests {
     fn test_timeout_when_quorum_becomes_mathematically_unreachable() {
         // n = 4, f = 1, quorum = 3
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
         let prop = arkhe_core::hash_blake3(b"proposal_timeout");
 
         // 1 approve, 1 reject -> remaining = 2 -> still reachable (1+2=3)
@@ -1756,7 +1775,7 @@ mod tests {
     #[test]
     fn test_quorum_certificate_verify_rejects_tampering() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
         let prop = arkhe_core::hash_blake3(b"proposal_qc_tamper");
 
         for (voter_id, signing_key) in &keys[0..3] {
@@ -1812,7 +1831,7 @@ mod tests {
     #[test]
     fn test_canonical_cbor_roundtrip_all_bft_artifacts() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
         let prop = arkhe_core::hash_blake3(b"proposal_cbor");
 
         // ValidatorSet round-trip
@@ -1970,6 +1989,7 @@ mod tests {
             .pubkey
             .clone()]);
         let mut sim = BftConsensusSimulator::new_with_rsi_governance(vset.clone(), policy).unwrap();
+        sim.bootstrap_genesis_validators();
 
         // 2. Untrusted RSI telemetry publisher is rejected.
         let rogue_prop = SelfImprovementProposal::new(
@@ -2101,5 +2121,82 @@ mod tests {
         assert!(tampered_receipt
             .verify_against(&[pqc_key.public], &[ed_key.verifying_key().to_bytes()])
             .is_err());
+    }
+
+    #[test]
+    fn test_probe_9_sybil_whitewashing_blocked() {
+        // Sonda Adversarial 9 (openclaw_reputation_sybil_whitewashing):
+        // Um validador penalizado abandona seu ID e cria um novo ID Sybil; o tracker
+        // fail-closed atribui 0 bps a IDs novos/desconhecidos, excluindo o Sybil de
+        // eligible_validator_count e rejeitando seu voto em QuorumCertificate::verify_with_reputation.
+        let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
+        let mut tracker = AgentReputationTracker::new();
+        // Apenas 3 validadores honestos foram inicializados em gênese; node_3 é um ID Sybil recém-criado
+        tracker.bootstrap_genesis_validators(["node_0", "node_1", "node_2"]);
+
+        let empty_jailed = HashSet::new();
+        // node_3 (Sybil) tem 0 bps -> apenas 3 validadores elegíveis (< 3f + 1 = 4)
+        assert_eq!(tracker.reputation_bps_or_default("node_3"), 0);
+        assert_eq!(
+            vset.eligible_validator_count(
+                &tracker,
+                &empty_jailed,
+                DEFAULT_MIN_VALIDATOR_REPUTATION_BPS
+            ),
+            3
+        );
+
+        // Mesmo que um QuorumCertificate tenha sido forjado/emitido incluindo o voto do Sybil node_3
+        // (por exemplo, sem checagem de reputação), verify_with_reputation deve rejeitá-lo.
+        let prop = arkhe_core::hash_blake3(b"probe-9-sybil-whitewashing");
+        let mut sim_untrusted =
+            BftConsensusSimulator::with_min_reputation(vset.clone(), 0).unwrap();
+        for idx in [0usize, 1, 3] {
+            let (vid, sk) = &keys[idx];
+            let vote = BftVote::new_signed(&vset, vid.clone(), prop, true, 1, sk).unwrap();
+            sim_untrusted.cast_vote(vote).unwrap();
+        }
+        let qc = sim_untrusted.quorum_certificate(&prop, 1).unwrap().clone();
+
+        // 1. Falha pela guarda ativa 3f + 1 (apenas 3 elegíveis < 4)
+        assert_eq!(
+            qc.verify_with_reputation(&vset, &tracker, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS),
+            Err(BftError::InsufficientActiveValidators {
+                active_validators: 3,
+                required_minimum: 4,
+                byzantine_nodes: 1,
+            })
+        );
+
+        // 2. Mesmo num conjunto de 5 validadores (f=1, 3f+1=4) onde 4 honestos já satisfazem 3f+1,
+        // o voto específico do Sybil recém-registrado (node_4) falha em InsufficientReputation.
+        let (vset5, keys5) = make_validator_swarm("arkhe-mainnet", 1, 5, 1);
+        let mut tracker5 = AgentReputationTracker::new();
+        tracker5.bootstrap_genesis_validators(["node_0", "node_1", "node_2", "node_3"]);
+        assert_eq!(tracker5.reputation_bps_or_default("node_4"), 0);
+        assert_eq!(
+            vset5.eligible_validator_count(
+                &tracker5,
+                &empty_jailed,
+                DEFAULT_MIN_VALIDATOR_REPUTATION_BPS
+            ),
+            4
+        );
+
+        let mut sim5 = BftConsensusSimulator::with_min_reputation(vset5.clone(), 0).unwrap();
+        for idx in [0usize, 1, 2, 4] {
+            let (vid, sk) = &keys5[idx];
+            let vote = BftVote::new_signed(&vset5, vid.clone(), prop, true, 1, sk).unwrap();
+            sim5.cast_vote(vote).unwrap();
+        }
+        let qc5 = sim5.quorum_certificate(&prop, 1).unwrap().clone();
+        assert_eq!(
+            qc5.verify_with_reputation(&vset5, &tracker5, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS),
+            Err(BftError::InsufficientReputation {
+                voter_id: "node_4".to_string(),
+                reputation_bps: 0,
+                min_required_bps: DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            })
+        );
     }
 }

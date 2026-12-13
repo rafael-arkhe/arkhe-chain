@@ -4,6 +4,11 @@ use std::collections::HashMap;
 pub const MAX_REPUTATION_BPS: u32 = 10_000;
 /// Limiar mínimo padrão de reputação (em bps) para elegibilidade de voto BFT.
 pub const DEFAULT_MIN_VALIDATOR_REPUTATION_BPS: u32 = 5_000;
+/// Peso prévio bayesiano (pseudo-observações neutras/negativas iniciais) exigindo
+/// um número mínimo de inferências verificadas antes de atingir elegibilidade BFT.
+pub const REPUTATION_PRIOR_WEIGHT: u64 = 10;
+/// Número padrão de inferências iniciais atribuídas a validadores de gênese no bootstrap explícito.
+pub const GENESIS_VALIDATOR_INITIAL_INFERENCES: u64 = 100;
 const DISPUTE_WEIGHT: u128 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -38,24 +43,63 @@ impl<'de> Deserialize<'de> for AgentReputation {
                 raw.reputation_bps, MAX_REPUTATION_BPS
             )));
         }
+        let expected_bps = Self::compute_reputation_bps(
+            raw.successful_inferences,
+            raw.disputed_inferences,
+            raw.equivocation_slashes,
+        );
+        if raw.reputation_bps != expected_bps {
+            return Err(serde::de::Error::custom(format!(
+                "reputation_bps ({}) diverge do valor canônico recomputado ({})",
+                raw.reputation_bps, expected_bps
+            )));
+        }
         Ok(Self {
             agent_id: raw.agent_id,
             successful_inferences: raw.successful_inferences,
             disputed_inferences: raw.disputed_inferences,
             equivocation_slashes: raw.equivocation_slashes,
-            reputation_bps: raw.reputation_bps,
+            reputation_bps: expected_bps,
         })
     }
 }
 
 impl AgentReputation {
+    /// Inicializa um novo agente com 0 bps (fail-closed contra lavagem Sybil de reputação).
     pub fn new(agent_id: String) -> Self {
         Self {
             agent_id,
             successful_inferences: 0,
             disputed_inferences: 0,
             equivocation_slashes: 0,
-            reputation_bps: MAX_REPUTATION_BPS,
+            reputation_bps: 0,
+        }
+    }
+
+    /// Calcula determinísticamente `reputation_bps` a partir dos contadores e cortes
+    /// acumulados, aplicando o peso prévio bayesiano (`REPUTATION_PRIOR_WEIGHT`).
+    pub fn compute_reputation_bps(
+        successful_inferences: u64,
+        disputed_inferences: u64,
+        equivocation_slashes: u64,
+    ) -> u32 {
+        let successes = u128::from(successful_inferences);
+        let weighted_disputes = u128::from(disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
+        let prior = u128::from(REPUTATION_PRIOR_WEIGHT);
+        let total = successes
+            .saturating_add(weighted_disputes)
+            .saturating_add(prior);
+        let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
+        let base_bps = scaled
+            .checked_div(total)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0)
+            .min(MAX_REPUTATION_BPS);
+        let shift = u32::try_from(equivocation_slashes).unwrap_or(u32::MAX);
+        if shift >= 32 {
+            0
+        } else {
+            base_bps >> shift
         }
     }
 
@@ -110,17 +154,11 @@ impl AgentReputation {
     }
 
     fn update_score(&mut self) {
-        let successes = u128::from(self.successful_inferences);
-        let weighted_disputes = u128::from(self.disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
-        let total = successes.saturating_add(weighted_disputes);
-        let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
-        let base_bps = scaled
-            .checked_div(total)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(MAX_REPUTATION_BPS)
-            .min(MAX_REPUTATION_BPS);
-        let shift = u32::try_from(self.equivocation_slashes).unwrap_or(u32::MAX);
-        self.reputation_bps = if shift >= 32 { 0 } else { base_bps >> shift };
+        self.reputation_bps = Self::compute_reputation_bps(
+            self.successful_inferences,
+            self.disputed_inferences,
+            self.equivocation_slashes,
+        );
     }
 }
 
@@ -139,17 +177,46 @@ impl AgentReputationTracker {
         self.reputations.get(agent_id)
     }
 
-    /// Retorna a reputação atual em bps (padrão `MAX_REPUTATION_BPS` para agentes sem histórico negativo).
+    /// Retorna a reputação atual em bps (`0` para agentes desconhecidos/não registrados,
+    /// impedindo lavagem Sybil de identidade).
     pub fn reputation_bps_or_default(&self, agent_id: &str) -> u32 {
         self.reputations
             .get(agent_id)
-            .map_or(MAX_REPUTATION_BPS, AgentReputation::reputation_bps)
+            .map_or(0, AgentReputation::reputation_bps)
     }
 
     pub fn get_or_register(&mut self, agent_id: &str) -> &mut AgentReputation {
         self.reputations
             .entry(agent_id.to_string())
             .or_insert_with(|| AgentReputation::new(agent_id.to_string()))
+    }
+
+    /// Inicializa explicitamente um validador de gênese/administrativo com um histórico inicial
+    /// de inferências verificadas para que redes legítimas iniciem acima do limiar `3f + 1`.
+    pub fn bootstrap_validator(
+        &mut self,
+        agent_id: &str,
+        initial_verified_inferences: u64,
+    ) -> &mut AgentReputation {
+        let rep = self.get_or_register(agent_id);
+        if rep.successful_inferences == 0
+            && rep.disputed_inferences == 0
+            && rep.equivocation_slashes == 0
+        {
+            rep.record_successes(initial_verified_inferences);
+        }
+        rep
+    }
+
+    /// Inicializa um conjunto de validadores de gênese com [`GENESIS_VALIDATOR_INITIAL_INFERENCES`]
+    /// inferências verificadas cada, posicionando-os acima de [`DEFAULT_MIN_VALIDATOR_REPUTATION_BPS`].
+    pub fn bootstrap_genesis_validators<'a>(
+        &mut self,
+        validator_ids: impl IntoIterator<Item = &'a str>,
+    ) {
+        for validator_id in validator_ids {
+            self.bootstrap_validator(validator_id, GENESIS_VALIDATOR_INITIAL_INFERENCES);
+        }
     }
 }
 
@@ -166,21 +233,32 @@ mod tests {
     #[test]
     fn test_reputation() {
         let mut tracker = AgentReputationTracker::new();
+        // Agente desconhecido começa em 0 bps (fail-closed contra Sybil)
+        assert_eq!(tracker.reputation_bps_or_default("unknown-sybil"), 0);
+
         let rep = tracker.get_or_register("agent-007");
         assert_eq!(rep.agent_id(), "agent-007");
-        assert_eq!(rep.reputation_bps(), MAX_REPUTATION_BPS);
+        assert_eq!(rep.reputation_bps(), 0);
+        assert_eq!(rep.reputation_score(), 0.0);
 
+        // 1 sucesso com prior=10 -> 10_000 / 11 = 909 bps (abaixo do limiar BFT 5_000)
         rep.record_success();
         assert_eq!(rep.successful_inferences(), 1);
         assert_eq!(rep.disputed_inferences(), 0);
-        assert_eq!(rep.reputation_bps(), MAX_REPUTATION_BPS);
-        assert_eq!(rep.reputation_score(), 1.0);
+        assert_eq!(rep.reputation_bps(), 909);
+        assert!(rep.reputation_bps() < DEFAULT_MIN_VALIDATOR_REPUTATION_BPS);
 
+        // 9 sucessos (total 10) -> 100_000 / 20 = 5_000 bps (atinge elegibilidade BFT)
+        rep.record_successes(9);
+        assert_eq!(rep.successful_inferences(), 10);
+        assert_eq!(rep.reputation_bps(), DEFAULT_MIN_VALIDATOR_REPUTATION_BPS);
+
+        // 1 disputa (peso 5) -> 100_000 / 25 = 4_000 bps (perde elegibilidade BFT)
         rep.record_dispute();
         assert_eq!(rep.disputed_inferences(), 1);
-        assert_eq!(rep.reputation_bps(), 1_666);
-        assert!(rep.reputation_bps() < MAX_REPUTATION_BPS);
-        assert!(rep.reputation_score() < 1.0);
+        assert_eq!(rep.reputation_bps(), 4_000);
+        assert!(rep.reputation_bps() < DEFAULT_MIN_VALIDATOR_REPUTATION_BPS);
+        assert!(rep.reputation_score() < 0.5);
     }
 
     #[test]
@@ -193,7 +271,8 @@ mod tests {
         let encoded = arkhe_core::to_canonical_cbor(&rep).unwrap();
         let decoded: AgentReputation = arkhe_core::from_canonical_cbor(&encoded).unwrap();
         assert_eq!(rep, decoded);
-        assert_eq!(decoded.reputation_bps(), 2_857);
+        // 2 sucessos, 1 disputa (peso 5), prior 10 -> 20_000 / 17 = 1_176
+        assert_eq!(decoded.reputation_bps(), 1_176);
     }
 
     #[test]
@@ -226,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reputation_deserialization_rejects_out_of_bounds_bps() {
+    fn test_reputation_deserialization_rejects_out_of_bounds_and_forged_bps() {
         #[derive(Serialize)]
         struct ForgedReputation {
             agent_id: String,
@@ -236,19 +315,66 @@ mod tests {
             reputation_bps: u32,
         }
 
-        let forged = ForgedReputation {
+        let out_of_bounds = ForgedReputation {
             agent_id: "agent-forged".into(),
             successful_inferences: 100,
             disputed_inferences: 0,
             equivocation_slashes: 0,
             reputation_bps: MAX_REPUTATION_BPS + 1,
         };
-        let encoded = arkhe_core::to_canonical_cbor(&forged).unwrap();
+        let encoded = arkhe_core::to_canonical_cbor(&out_of_bounds).unwrap();
         let decoded: Result<AgentReputation, _> = arkhe_core::from_canonical_cbor(&encoded);
         assert!(
             decoded.is_err(),
             "Desserialização de AgentReputation com reputation_bps > MAX_REPUTATION_BPS deve falhar"
         );
+
+        // Payload forjado dentro da faixa [0, 10_000], mas incompatível com 0 sucessos
+        let forged_sybil = ForgedReputation {
+            agent_id: "sybil-forged".into(),
+            successful_inferences: 0,
+            disputed_inferences: 0,
+            equivocation_slashes: 0,
+            reputation_bps: MAX_REPUTATION_BPS,
+        };
+        let encoded_sybil = arkhe_core::to_canonical_cbor(&forged_sybil).unwrap();
+        let decoded_sybil: Result<AgentReputation, _> =
+            arkhe_core::from_canonical_cbor(&encoded_sybil);
+        assert!(
+            decoded_sybil.is_err(),
+            "Desserialização de AgentReputation com reputation_bps forjado deve falhar"
+        );
+
+        // Payload forjado ignorando equivocation_slashes
+        let forged_slashed = ForgedReputation {
+            agent_id: "slashed-forged".into(),
+            successful_inferences: 100,
+            disputed_inferences: 1,
+            equivocation_slashes: 1,
+            reputation_bps: 9_000,
+        };
+        let encoded_slashed = arkhe_core::to_canonical_cbor(&forged_slashed).unwrap();
+        let decoded_slashed: Result<AgentReputation, _> =
+            arkhe_core::from_canonical_cbor(&encoded_slashed);
+        assert!(
+            decoded_slashed.is_err(),
+            "Desserialização de AgentReputation ignorando equivocation_slashes deve falhar"
+        );
+    }
+
+    #[test]
+    fn test_genesis_bootstrap_enables_validators_and_roundtrips_cbor() {
+        let mut tracker = AgentReputationTracker::new();
+        tracker.bootstrap_genesis_validators(["val_0", "val_1", "val_2", "val_3"]);
+        for vid in ["val_0", "val_1", "val_2", "val_3"] {
+            let bps = tracker.reputation_bps_or_default(vid);
+            assert!(bps >= DEFAULT_MIN_VALIDATOR_REPUTATION_BPS);
+            let rep = tracker.get(vid).unwrap();
+            let encoded = arkhe_core::to_canonical_cbor(rep).unwrap();
+            let decoded: AgentReputation = arkhe_core::from_canonical_cbor(&encoded).unwrap();
+            assert_eq!(&decoded, rep);
+        }
+        assert_eq!(tracker.reputation_bps_or_default("unregistered_sybil"), 0);
     }
 
     #[test]
@@ -256,7 +382,7 @@ mod tests {
         let mut rep = AgentReputation::new("veteran-validator".into());
         rep.record_successes(10_000);
         let before = rep.reputation_bps();
-        assert_eq!(before, MAX_REPUTATION_BPS);
+        assert_eq!(before, 9_990);
 
         rep.slash_equivocation();
         assert_eq!(rep.disputed_inferences(), 1);

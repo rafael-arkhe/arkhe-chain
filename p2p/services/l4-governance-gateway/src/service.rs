@@ -165,13 +165,20 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         }
 
         // 3. Construct canonical scope-bound SelfImprovementProposal bound to final_accumulator_hash
+        // Fail-closed: nunca permite rebaixamento para Standard na ingestão de pesos RSI.
+        let effective_scope = match req.scope {
+            ProposalScope::ConstitutionalAmendment => ProposalScope::ConstitutionalAmendment,
+            ProposalScope::ProtectedWeights | ProposalScope::Standard => {
+                ProposalScope::ProtectedWeights
+            }
+        };
         let proposal = SelfImprovementProposal::new_with_scope(
             req.proposer_id,
             req.description,
             req.new_weights_cid,
             final_accumulator_hash,
             created_at,
-            ProposalScope::ProtectedWeights,
+            effective_scope,
         );
 
         // 4. Issue domain-separated DistributedHybridSignature admission certificate

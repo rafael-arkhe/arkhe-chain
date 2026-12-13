@@ -26,8 +26,13 @@ pub struct SelfImprovementProposal {
     pub proposer_id: String,
     pub description: String,
     pub new_weights_cid: String,
+    /// Metadado opcional de classificação do artefato alvo (ex.: `"runtime-heuristic"`,
+    /// `"protected-weights"`), vinculado ao `proposal_id` canônico (v3).
+    #[serde(default)]
+    pub target_class: String,
     pub eval_verdict_hash: Digest32,
     pub submitted_at: u64,
+    #[serde(default)]
     pub scope: ProposalScope,
 }
 
@@ -39,13 +44,14 @@ pub enum ProposalVerdict {
     RequiresHumanQuorum,
 }
 
-pub const PROPOSAL_HASH_DOMAIN: &str = "ARKHE:OPENCLAW:SELF_IMPROVEMENT_PROPOSAL:v2";
+pub const PROPOSAL_HASH_DOMAIN: &str = "ARKHE:OPENCLAW:SELF_IMPROVEMENT_PROPOSAL:v3";
 
 #[derive(Serialize)]
 struct ProposalHashPayload<'a> {
     proposer_id: &'a str,
     description: &'a str,
     new_weights_cid: &'a str,
+    target_class: &'a str,
     eval_verdict_hash: &'a Digest32,
     submitted_at: u64,
     scope: ProposalScope,
@@ -56,6 +62,7 @@ impl SelfImprovementProposal {
         proposer_id: &str,
         description: &str,
         new_weights_cid: &str,
+        target_class: &str,
         eval_verdict_hash: &Digest32,
         submitted_at: u64,
         scope: ProposalScope,
@@ -64,6 +71,7 @@ impl SelfImprovementProposal {
             proposer_id,
             description,
             new_weights_cid,
+            target_class,
             eval_verdict_hash,
             submitted_at,
             scope,
@@ -73,7 +81,7 @@ impl SelfImprovementProposal {
         arkhe_core::hash_domain(PROPOSAL_HASH_DOMAIN, &encoded)
     }
 
-    /// Creates a scope-bound `SelfImprovementProposal` whose `proposal_id` commits to `scope`.
+    /// Cria uma `SelfImprovementProposal` vinculada a `scope` com `target_class` não classificado (`""`).
     pub fn new(
         proposer_id: String,
         description: String,
@@ -82,17 +90,18 @@ impl SelfImprovementProposal {
         submitted_at: u64,
         scope: ProposalScope,
     ) -> Self {
-        Self::new_with_scope(
+        Self::new_with_target(
             proposer_id,
             description,
             new_weights_cid,
+            String::new(),
             eval_verdict_hash,
             submitted_at,
             scope,
         )
     }
 
-    /// Creates a scope-bound `SelfImprovementProposal` whose `proposal_id` commits to `scope`.
+    /// Cria uma `SelfImprovementProposal` vinculada a `scope` com `target_class` não classificado (`""`).
     pub fn new_with_scope(
         proposer_id: String,
         description: String,
@@ -101,10 +110,33 @@ impl SelfImprovementProposal {
         submitted_at: u64,
         scope: ProposalScope,
     ) -> Self {
+        Self::new_with_target(
+            proposer_id,
+            description,
+            new_weights_cid,
+            String::new(),
+            eval_verdict_hash,
+            submitted_at,
+            scope,
+        )
+    }
+
+    /// Cria uma `SelfImprovementProposal` vinculando explicitamente `target_class` e `scope`
+    /// no hash canônico `proposal_id` (domínio v3).
+    pub fn new_with_target(
+        proposer_id: String,
+        description: String,
+        new_weights_cid: String,
+        target_class: String,
+        eval_verdict_hash: Digest32,
+        submitted_at: u64,
+        scope: ProposalScope,
+    ) -> Self {
         let proposal_id = Self::compute_id_from_parts(
             &proposer_id,
             &description,
             &new_weights_cid,
+            &target_class,
             &eval_verdict_hash,
             submitted_at,
             scope,
@@ -115,10 +147,18 @@ impl SelfImprovementProposal {
             proposer_id,
             description,
             new_weights_cid,
+            target_class,
             eval_verdict_hash,
             submitted_at,
             scope,
         }
+    }
+
+    /// Define `target_class` e recalcula o `proposal_id` canônico vinculado.
+    pub fn with_target_class(mut self, target_class: impl Into<String>) -> Self {
+        self.target_class = target_class.into();
+        self.proposal_id = self.compute_id();
+        self
     }
 
     /// Recomputes the canonical domain-separated proposal identifier from this proposal's fields.
@@ -127,6 +167,7 @@ impl SelfImprovementProposal {
             &self.proposer_id,
             &self.description,
             &self.new_weights_cid,
+            &self.target_class,
             &self.eval_verdict_hash,
             self.submitted_at,
             self.scope,
@@ -191,6 +232,23 @@ mod tests {
         assert!(
             !downgraded.verify_id(),
             "Rebaixamento de escopo sem recálculo deve invalidar verify_id()"
+        );
+
+        let heuristic = SelfImprovementProposal::new_with_target(
+            "agent-alpha".into(),
+            "Ajuste de heurística".into(),
+            "heuristic-cid-1".into(),
+            "runtime-heuristic".into(),
+            verdict,
+            1770000000,
+            ProposalScope::Standard,
+        );
+        assert!(heuristic.verify_id());
+        let mut tampered_target = heuristic.clone();
+        tampered_target.target_class = "protected-weights".into();
+        assert!(
+            !tampered_target.verify_id(),
+            "Alteração de target_class após hash deve invalidar verify_id()"
         );
     }
 

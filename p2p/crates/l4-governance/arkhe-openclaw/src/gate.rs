@@ -510,13 +510,38 @@ impl SignedGovernanceEnvelope {
         ))
     }
 
-    /// Sela um `SignedGovernanceEnvelope` canônico e o valida integralmente antes de retorná-lo.
+    /// Sela um `SignedGovernanceEnvelope` canônico e o valida integralmente sob a política padrão fail-closed.
     pub fn seal(
         validator_set: &ValidatorSet,
         human_registry: &HumanQuorumRegistry,
         proposal: SelfImprovementProposal,
         quorum_certificate: QuorumCertificate,
+        human_attestations: Vec<HumanQuorumAttestation>,
+        now: u64,
+        max_attestation_age_secs: u64,
+    ) -> Result<Self, GovernanceGateError> {
+        let default_policy = ScopeClassificationPolicy::fail_closed_all_protected();
+        Self::seal_with_policy(
+            validator_set,
+            human_registry,
+            proposal,
+            quorum_certificate,
+            human_attestations,
+            &default_policy,
+            now,
+            max_attestation_age_secs,
+        )
+    }
+
+    /// Sela um `SignedGovernanceEnvelope` canônico e o valida integralmente sob `scope_policy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_with_policy(
+        validator_set: &ValidatorSet,
+        human_registry: &HumanQuorumRegistry,
+        proposal: SelfImprovementProposal,
+        quorum_certificate: QuorumCertificate,
         mut human_attestations: Vec<HumanQuorumAttestation>,
+        scope_policy: &ScopeClassificationPolicy,
         now: u64,
         max_attestation_age_secs: u64,
     ) -> Result<Self, GovernanceGateError> {
@@ -533,10 +558,11 @@ impl SignedGovernanceEnvelope {
             envelope_hash: Digest32::ZERO,
         };
         envelope.envelope_hash = envelope.compute_hash()?;
-        GovernanceExecutionGate::verify_envelope(
+        GovernanceExecutionGate::verify_envelope_with_policy(
             &envelope,
             validator_set,
             human_registry,
+            scope_policy,
             now,
             max_attestation_age_secs,
         )?;
@@ -572,6 +598,115 @@ pub struct GovernanceExecutionPermit {
     pub verified_human_signers: Vec<String>,
 }
 
+/// Política fail-closed de classificação de escopo de propostas para o `GovernanceExecutionGate`.
+///
+/// Apenas propostas `ProposalScope::Standard` cujo `new_weights_cid` e/ou `target_class`
+/// correspondam explicitamente a uma regra não protegida configurada (e não correspondam a
+/// nenhuma regra protegida) podem obter aprovação apenas por BFT (`ApprovedByBft`).
+/// Qualquer alvo protegido, ausente ou não classificado é escalado para
+/// `ProposalScope::ProtectedWeights`, exigindo assinaturas de quórum humano (Invariante I-07).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeClassificationPolicy {
+    /// Prefixos de `new_weights_cid` explicitamente permitidos como não protegidos (`Standard`).
+    #[serde(default)]
+    pub standard_cid_prefixes: Vec<String>,
+    /// Classes de alvo (`target_class`) explicitamente permitidas como não protegidas (`Standard`).
+    #[serde(default)]
+    pub standard_target_classes: Vec<String>,
+    /// Prefixos de `new_weights_cid` sempre protegidos (precedência sobre regras `Standard`).
+    #[serde(default)]
+    pub protected_cid_prefixes: Vec<String>,
+    /// Classes de alvo (`target_class`) sempre protegidas (precedência sobre regras `Standard`).
+    #[serde(default)]
+    pub protected_target_classes: Vec<String>,
+}
+
+impl ScopeClassificationPolicy {
+    /// Política estrita padrão (fail-closed): nenhum alvo é permitido como `Standard`.
+    pub fn fail_closed_all_protected() -> Self {
+        Self::default()
+    }
+
+    /// Política que permite `ProposalScope::Standard` apenas para alvos cujos prefixos de
+    /// `new_weights_cid` e/ou `target_class` constem explicitamente nas listas não protegidas.
+    pub fn with_standard_rules(
+        standard_cid_prefixes: Vec<String>,
+        standard_target_classes: Vec<String>,
+    ) -> Self {
+        Self {
+            standard_cid_prefixes,
+            standard_target_classes,
+            protected_cid_prefixes: Vec::new(),
+            protected_target_classes: Vec::new(),
+        }
+    }
+
+    /// Adiciona prefixos de `new_weights_cid` sempre tratados como protegidos.
+    pub fn with_protected_cid_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.protected_cid_prefixes = prefixes;
+        self
+    }
+
+    /// Adiciona classes de alvo (`target_class`) sempre tratadas como protegidas.
+    pub fn with_protected_target_classes(mut self, classes: Vec<String>) -> Self {
+        self.protected_target_classes = classes;
+        self
+    }
+
+    /// Classifica o escopo efetivo de uma proposta em modo fail-closed.
+    pub fn classify(&self, proposal: &SelfImprovementProposal) -> ProposalScope {
+        match proposal.scope {
+            ProposalScope::ConstitutionalAmendment => ProposalScope::ConstitutionalAmendment,
+            ProposalScope::ProtectedWeights => ProposalScope::ProtectedWeights,
+            ProposalScope::Standard => {
+                let cid = proposal.new_weights_cid.trim();
+                let target_class = proposal.target_class.trim();
+
+                if cid.is_empty() {
+                    return ProposalScope::ProtectedWeights;
+                }
+
+                let matches_protected_cid = self
+                    .protected_cid_prefixes
+                    .iter()
+                    .any(|prefix| !prefix.is_empty() && cid.starts_with(prefix.as_str()));
+                let matches_protected_class = !target_class.is_empty()
+                    && self
+                        .protected_target_classes
+                        .iter()
+                        .any(|cls| !cls.is_empty() && target_class == cls.as_str());
+                if matches_protected_cid || matches_protected_class {
+                    return ProposalScope::ProtectedWeights;
+                }
+
+                let has_cid_rules = self.standard_cid_prefixes.iter().any(|p| !p.is_empty());
+                let has_class_rules = self.standard_target_classes.iter().any(|c| !c.is_empty());
+                if !has_cid_rules && !has_class_rules {
+                    return ProposalScope::ProtectedWeights;
+                }
+
+                let cid_allowed = !has_cid_rules
+                    || self
+                        .standard_cid_prefixes
+                        .iter()
+                        .any(|prefix| !prefix.is_empty() && cid.starts_with(prefix.as_str()));
+                let class_allowed = !has_class_rules
+                    || (!target_class.is_empty()
+                        && self
+                            .standard_target_classes
+                            .iter()
+                            .any(|cls| !cls.is_empty() && target_class == cls.as_str()));
+
+                if cid_allowed && class_allowed {
+                    ProposalScope::Standard
+                } else {
+                    ProposalScope::ProtectedWeights
+                }
+            }
+        }
+    }
+}
+
 /// Portão de execução de governança L4 fail-closed que exige `QuorumCertificate` BFT
 /// verificado e canonificação por quórum humano Ed25519 para propostas protegidas (Invariante I-07).
 #[derive(Clone, Debug)]
@@ -580,6 +715,7 @@ pub struct GovernanceExecutionGate {
     human_quorum_threshold: usize,
     max_attestation_age_secs: u64,
     max_future_skew_secs: u64,
+    scope_policy: ScopeClassificationPolicy,
 }
 
 impl GovernanceExecutionGate {
@@ -619,6 +755,7 @@ impl GovernanceExecutionGate {
             human_quorum_threshold,
             max_attestation_age_secs: DEFAULT_ATTESTATION_MAX_AGE_SECS,
             max_future_skew_secs: DEFAULT_ATTESTATION_MAX_FUTURE_SKEW_SECS,
+            scope_policy: ScopeClassificationPolicy::fail_closed_all_protected(),
         })
     }
 
@@ -633,15 +770,46 @@ impl GovernanceExecutionGate {
         self
     }
 
+    /// Configura a política de classificação de escopo fail-closed do portão.
+    pub fn with_scope_policy(mut self, scope_policy: ScopeClassificationPolicy) -> Self {
+        self.scope_policy = scope_policy;
+        self
+    }
+
+    pub fn scope_policy(&self) -> &ScopeClassificationPolicy {
+        &self.scope_policy
+    }
+
     pub fn human_quorum_threshold(&self) -> usize {
         self.human_quorum_threshold
     }
 
-    /// Verifica offline um `SignedGovernanceEnvelope` sem exigir estado de reputação externo.
+    /// Verifica offline um `SignedGovernanceEnvelope` usando a política de escopo padrão fail-closed.
     pub fn verify_envelope(
         envelope: &SignedGovernanceEnvelope,
         validator_set: &ValidatorSet,
         human_registry: &HumanQuorumRegistry,
+        now: u64,
+        max_attestation_age_secs: u64,
+    ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        let default_policy = ScopeClassificationPolicy::fail_closed_all_protected();
+        Self::verify_envelope_inner(
+            envelope,
+            validator_set,
+            human_registry,
+            None,
+            &default_policy,
+            now,
+            max_attestation_age_secs,
+        )
+    }
+
+    /// Verifica offline um `SignedGovernanceEnvelope` aplicando uma `ScopeClassificationPolicy` explícita.
+    pub fn verify_envelope_with_policy(
+        envelope: &SignedGovernanceEnvelope,
+        validator_set: &ValidatorSet,
+        human_registry: &HumanQuorumRegistry,
+        scope_policy: &ScopeClassificationPolicy,
         now: u64,
         max_attestation_age_secs: u64,
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
@@ -650,13 +818,14 @@ impl GovernanceExecutionGate {
             validator_set,
             human_registry,
             None,
+            scope_policy,
             now,
             max_attestation_age_secs,
         )
     }
 
-    /// Verifica offline um `SignedGovernanceEnvelope` aplicando também o piso de reputação BFT
-    /// e a segurança ativa `3f + 1` sobre o `QuorumCertificate`.
+    /// Verifica offline um `SignedGovernanceEnvelope` aplicando o piso de reputação BFT,
+    /// a segurança ativa `3f + 1` e a política de escopo padrão fail-closed.
     pub fn verify_envelope_with_reputation(
         envelope: &SignedGovernanceEnvelope,
         validator_set: &ValidatorSet,
@@ -666,11 +835,37 @@ impl GovernanceExecutionGate {
         now: u64,
         max_attestation_age_secs: u64,
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        let default_policy = ScopeClassificationPolicy::fail_closed_all_protected();
         Self::verify_envelope_inner(
             envelope,
             validator_set,
             human_registry,
             Some((reputation, min_reputation_bps)),
+            &default_policy,
+            now,
+            max_attestation_age_secs,
+        )
+    }
+
+    /// Verifica offline um `SignedGovernanceEnvelope` aplicando reputação BFT, segurança ativa
+    /// `3f + 1` e uma `ScopeClassificationPolicy` explícita.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_envelope_with_reputation_and_policy(
+        envelope: &SignedGovernanceEnvelope,
+        validator_set: &ValidatorSet,
+        human_registry: &HumanQuorumRegistry,
+        reputation: &AgentReputationTracker,
+        min_reputation_bps: u32,
+        scope_policy: &ScopeClassificationPolicy,
+        now: u64,
+        max_attestation_age_secs: u64,
+    ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        Self::verify_envelope_inner(
+            envelope,
+            validator_set,
+            human_registry,
+            Some((reputation, min_reputation_bps)),
+            scope_policy,
             now,
             max_attestation_age_secs,
         )
@@ -681,6 +876,7 @@ impl GovernanceExecutionGate {
         validator_set: &ValidatorSet,
         human_registry: &HumanQuorumRegistry,
         reputation_policy: Option<(&AgentReputationTracker, u32)>,
+        scope_policy: &ScopeClassificationPolicy,
         now: u64,
         max_attestation_age_secs: u64,
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
@@ -782,10 +978,11 @@ impl GovernanceExecutionGate {
             });
         }
 
-        let scope = envelope.proposal.scope;
-        if scope.requires_human_quorum() {
+        let effective_scope = scope_policy.classify(&envelope.proposal);
+        if effective_scope.requires_human_quorum() {
             let verified_human_signers = Self::verify_registry_human_quorum(
                 &envelope.proposal,
+                effective_scope,
                 human_registry,
                 &envelope.human_attestations,
                 now,
@@ -795,7 +992,7 @@ impl GovernanceExecutionGate {
                 proposal_id: envelope.proposal.proposal_id,
                 eval_verdict_hash: envelope.proposal.eval_verdict_hash,
                 verdict: ProposalVerdict::RequiresHumanQuorum,
-                scope,
+                scope: effective_scope,
                 chain_id: envelope.chain_id.clone(),
                 epoch: envelope.epoch,
                 validator_set_hash: envelope.validator_set_hash,
@@ -809,6 +1006,7 @@ impl GovernanceExecutionGate {
             } else {
                 Self::verify_human_attestations_list(
                     &envelope.proposal,
+                    effective_scope,
                     human_registry,
                     &envelope.human_attestations,
                     now,
@@ -819,7 +1017,7 @@ impl GovernanceExecutionGate {
                 proposal_id: envelope.proposal.proposal_id,
                 eval_verdict_hash: envelope.proposal.eval_verdict_hash,
                 verdict: ProposalVerdict::ApprovedByBft,
-                scope,
+                scope: effective_scope,
                 chain_id: envelope.chain_id.clone(),
                 epoch: envelope.epoch,
                 validator_set_hash: envelope.validator_set_hash,
@@ -832,6 +1030,7 @@ impl GovernanceExecutionGate {
 
     fn verify_registry_human_quorum(
         proposal: &SelfImprovementProposal,
+        effective_scope: ProposalScope,
         registry: &HumanQuorumRegistry,
         attestations: &[HumanQuorumAttestation],
         now: u64,
@@ -839,6 +1038,7 @@ impl GovernanceExecutionGate {
     ) -> Result<Vec<String>, GovernanceGateError> {
         let verified_signers = Self::verify_human_attestations_list(
             proposal,
+            effective_scope,
             registry,
             attestations,
             now,
@@ -856,6 +1056,7 @@ impl GovernanceExecutionGate {
 
     fn verify_human_attestations_list(
         proposal: &SelfImprovementProposal,
+        effective_scope: ProposalScope,
         registry: &HumanQuorumRegistry,
         attestations: &[HumanQuorumAttestation],
         now: u64,
@@ -894,10 +1095,10 @@ impl GovernanceExecutionGate {
                     signer_id: att.signer_id.clone(),
                 });
             }
-            if att.scope != proposal.scope {
+            if att.scope != effective_scope {
                 return Err(GovernanceGateError::ScopeMismatch {
                     signer_id: att.signer_id.clone(),
-                    expected: proposal.scope,
+                    expected: effective_scope,
                     actual: att.scope,
                 });
             }
@@ -1025,10 +1226,11 @@ impl GovernanceExecutionGate {
             });
         }
 
-        if att.scope != proposal.scope {
+        let expected_scope = self.scope_policy.classify(proposal);
+        if att.scope != expected_scope {
             return Err(GovernanceGateError::ScopeMismatch {
                 signer_id: att.signer_id.clone(),
-                expected: proposal.scope,
+                expected: expected_scope,
                 actual: att.scope,
             });
         }
@@ -1130,18 +1332,19 @@ impl GovernanceExecutionGate {
             });
         }
 
+        let effective_scope = self.scope_policy.classify(proposal);
         let bft_state = quorum_cert.verdict();
-        let verdict = self.evaluate_verdict(&bft_state, proposal.scope);
+        let verdict = self.evaluate_verdict(&bft_state, effective_scope);
 
         match verdict {
             ProposalVerdict::Pending | ProposalVerdict::Rejected => {
                 Err(GovernanceGateError::ProposalNotApproved { verdict })
             }
             ProposalVerdict::ApprovedByBft => {
-                if proposal.scope.requires_human_quorum() {
+                if effective_scope.requires_human_quorum() {
                     return Err(
                         GovernanceGateError::BftApprovalInsufficientForProtectedScope {
-                            scope: proposal.scope,
+                            scope: effective_scope,
                             verdict: ProposalVerdict::RequiresHumanQuorum,
                         },
                     );
@@ -1150,7 +1353,7 @@ impl GovernanceExecutionGate {
                     proposal_id: proposal.proposal_id,
                     eval_verdict_hash: proposal.eval_verdict_hash,
                     verdict,
-                    scope: proposal.scope,
+                    scope: effective_scope,
                     chain_id: validator_set.chain_id().to_string(),
                     epoch: validator_set.epoch(),
                     validator_set_hash: validator_set.validator_set_hash(),
@@ -1173,7 +1376,7 @@ impl GovernanceExecutionGate {
                     proposal_id: proposal.proposal_id,
                     eval_verdict_hash: proposal.eval_verdict_hash,
                     verdict,
-                    scope: proposal.scope,
+                    scope: effective_scope,
                     chain_id: validator_set.chain_id().to_string(),
                     epoch: validator_set.epoch(),
                     validator_set_hash: validator_set.validator_set_hash(),
@@ -1279,7 +1482,7 @@ mod tests {
         proposal_id: Digest32,
         approve: bool,
     ) -> QuorumCertificate {
-        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let mut sim = BftConsensusSimulator::new_with_genesis_reputation(vset.clone()).unwrap();
         for (vid, sk) in &keys[0..3] {
             let vote = BftVote::new_signed(vset, vid.clone(), proposal_id, approve, 1, sk).unwrap();
             sim.cast_vote(vote).unwrap();
@@ -1348,36 +1551,125 @@ mod tests {
         let (hreg, human_keys) = make_human_registry("arkhe-mainnet", 1, 3, 2);
         let now = 1_770_000_100;
 
-        // 1. Standard scope passes with BFT QuorumCertificate alone
-        let std_prop = SelfImprovementProposal::new_with_scope(
+        // 1. Standard scope targeting an explicitly allowlisted non-protected heuristic passes with BFT alone
+        let std_policy = ScopeClassificationPolicy::with_standard_rules(
+            vec!["bafk2-std-".into()],
+            vec!["runtime-heuristic".into()],
+        )
+        .with_protected_cid_prefixes(vec!["bafk2-protected-".into()]);
+
+        let std_prop = SelfImprovementProposal::new_with_target(
             "agent-std".into(),
             "Ajuste de hiperparâmetro padrão".into(),
-            "bafk2-std".into(),
+            "bafk2-std-heuristic".into(),
+            "runtime-heuristic".into(),
             arkhe_core::hash_blake3(b"std-evidence"),
             1_770_000_000,
             ProposalScope::Standard,
         );
         let std_qc = make_quorum_cert(&vset, &val_keys, std_prop.proposal_id, true);
-        let std_env = SignedGovernanceEnvelope::seal(
+        let std_env = SignedGovernanceEnvelope::seal_with_policy(
             &vset,
             &hreg,
             std_prop.clone(),
             std_qc,
             Vec::new(),
+            &std_policy,
             now,
             DEFAULT_MAX_ATTESTATION_AGE_SECS,
         )
         .unwrap();
-        let permit = GovernanceExecutionGate::verify_envelope(
+        // Sem política explícita (fail-closed), mesmo Standard exige quórum humano
+        assert!(matches!(
+            GovernanceExecutionGate::verify_envelope(
+                &std_env,
+                &vset,
+                &hreg,
+                now,
+                DEFAULT_MAX_ATTESTATION_AGE_SECS,
+            ),
+            Err(GovernanceGateError::HumanQuorumRequired { .. })
+        ));
+        // Com política explícita permitindo o prefixo/classe não protegido, BFT basta
+        let permit = GovernanceExecutionGate::verify_envelope_with_policy(
             &std_env,
             &vset,
             &hreg,
+            &std_policy,
             now,
             DEFAULT_MAX_ATTESTATION_AGE_SECS,
         )
         .unwrap();
         assert_eq!(permit.verdict, ProposalVerdict::ApprovedByBft);
         assert_eq!(permit.proposal_id, std_prop.proposal_id);
+
+        // 2. Adversarial Standard proposal targeting protected or unknown CID fails closed without human attestations
+        let spoofed_protected = SelfImprovementProposal::new_with_target(
+            "adversary".into(),
+            "Tentativa de rebaixamento de pesos protegidos para Standard".into(),
+            "bafk2-protected-weights-v9".into(),
+            "runtime-heuristic".into(),
+            arkhe_core::hash_blake3(b"spoofed-evidence"),
+            1_770_000_000,
+            ProposalScope::Standard,
+        );
+        let spoofed_qc = make_quorum_cert(&vset, &val_keys, spoofed_protected.proposal_id, true);
+        let mut spoofed_env = SignedGovernanceEnvelope {
+            version: SIGNED_GOVERNANCE_ENVELOPE_VERSION,
+            chain_id: vset.chain_id().to_string(),
+            epoch: vset.epoch(),
+            validator_set_hash: vset.validator_set_hash(),
+            human_registry_hash: hreg.human_registry_hash(),
+            proposal: spoofed_protected,
+            quorum_certificate: spoofed_qc,
+            human_attestations: Vec::new(),
+            envelope_hash: Digest32::ZERO,
+        };
+        spoofed_env.envelope_hash = spoofed_env.compute_hash().unwrap();
+        assert!(matches!(
+            GovernanceExecutionGate::verify_envelope_with_policy(
+                &spoofed_env,
+                &vset,
+                &hreg,
+                &std_policy,
+                now,
+                DEFAULT_MAX_ATTESTATION_AGE_SECS,
+            ),
+            Err(GovernanceGateError::HumanQuorumRequired { .. })
+        ));
+
+        let unknown_target = SelfImprovementProposal::new(
+            "adversary".into(),
+            "Alvo não classificado declarado como Standard".into(),
+            "bafk2-unclassified-weights".into(),
+            arkhe_core::hash_blake3(b"unclassified-evidence"),
+            1_770_000_000,
+            ProposalScope::Standard,
+        );
+        let unknown_qc = make_quorum_cert(&vset, &val_keys, unknown_target.proposal_id, true);
+        let mut unknown_env = SignedGovernanceEnvelope {
+            version: SIGNED_GOVERNANCE_ENVELOPE_VERSION,
+            chain_id: vset.chain_id().to_string(),
+            epoch: vset.epoch(),
+            validator_set_hash: vset.validator_set_hash(),
+            human_registry_hash: hreg.human_registry_hash(),
+            proposal: unknown_target,
+            quorum_certificate: unknown_qc,
+            human_attestations: Vec::new(),
+            envelope_hash: Digest32::ZERO,
+        };
+        unknown_env.envelope_hash = unknown_env.compute_hash().unwrap();
+        assert!(matches!(
+            GovernanceExecutionGate::verify_envelope_with_policy(
+                &unknown_env,
+                &vset,
+                &hreg,
+                &std_policy,
+                now,
+                DEFAULT_MAX_ATTESTATION_AGE_SECS,
+            ),
+            Err(GovernanceGateError::HumanQuorumRequired { .. })
+        ));
         let _ = human_keys;
     }
 
@@ -1415,9 +1707,24 @@ mod tests {
     #[test]
     fn test_rejects_forged_mismatched_and_rejected_quorum_certificate() {
         let (signers, _) = make_human_signers(3);
-        let gate = GovernanceExecutionGate::new(signers, 2).unwrap();
+        let std_policy = ScopeClassificationPolicy::with_standard_rules(
+            vec!["bafk2-heuristic-".into()],
+            vec!["runtime-heuristic".into()],
+        )
+        .with_protected_cid_prefixes(vec!["bafk2-protected-".into()]);
+        let gate = GovernanceExecutionGate::new(signers, 2)
+            .unwrap()
+            .with_scope_policy(std_policy);
         let (vset, val_keys) = make_validator_swarm(TEST_CHAIN_ID, TEST_EPOCH);
-        let proposal = make_proposal(ProposalScope::Standard);
+        let proposal = SelfImprovementProposal::new_with_target(
+            "agent-alpha".into(),
+            "Ajuste heurístico não protegido".into(),
+            "bafk2-heuristic-v1".into(),
+            "runtime-heuristic".into(),
+            arkhe_core::hash_blake3(b"canonical_rsi_evidence_digest"),
+            1_770_000_000,
+            ProposalScope::Standard,
+        );
         let other_proposal = SelfImprovementProposal::new(
             "agent-beta".into(),
             "Outra proposta".into(),
@@ -1458,7 +1765,7 @@ mod tests {
             }
         );
 
-        // Proposta Standard com QC válido -> autorizada sem atestados humanos
+        // Proposta Standard explicitamente permitida pela política com QC válido -> autorizada sem atestados humanos
         let valid_qc = make_quorum_cert(&vset, &val_keys, proposal.proposal_id, true);
         let permit = gate
             .authorize_execution(&proposal, &valid_qc, &vset, &[], TEST_NOW)
@@ -1466,6 +1773,30 @@ mod tests {
         assert_eq!(permit.verdict, ProposalVerdict::ApprovedByBft);
         assert_eq!(permit.scope, ProposalScope::Standard);
         assert!(permit.verified_human_signers.is_empty());
+
+        // Proposta Standard apontando para CID protegido ou não classificado -> falha fechada exigindo quórum humano
+        let protected_spoof = make_proposal(ProposalScope::Standard);
+        let spoof_qc = make_quorum_cert(&vset, &val_keys, protected_spoof.proposal_id, true);
+        assert_eq!(
+            gate.authorize_execution(&protected_spoof, &spoof_qc, &vset, &[], TEST_NOW)
+                .unwrap_err(),
+            GovernanceGateError::HumanQuorumRequired {
+                verdict: ProposalVerdict::RequiresHumanQuorum,
+                verified: 0,
+                required: 2,
+            }
+        );
+
+        let unknown_spoof = other_proposal;
+        assert_eq!(
+            gate.authorize_execution(&unknown_spoof, &other_qc, &vset, &[], TEST_NOW)
+                .unwrap_err(),
+            GovernanceGateError::HumanQuorumRequired {
+                verdict: ProposalVerdict::RequiresHumanQuorum,
+                verified: 0,
+                required: 2,
+            }
+        );
     }
 
     #[test]

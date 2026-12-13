@@ -33,9 +33,7 @@ async fn main() {
         );
     }
     if trusted_pubkeys.is_empty() {
-        tracing::warn!(
-            "ARKHE_TRUSTED_NOSTR_PUBKEYS vazio; eventos Nostr falharão fechados (403)"
-        );
+        tracing::warn!("ARKHE_TRUSTED_NOSTR_PUBKEYS vazio; eventos Nostr falharão fechados (403)");
     }
 
     let keystore = IsolatedGatewayKeystore::generate(&gateway_id);

@@ -139,7 +139,8 @@ impl GovernanceEngine {
             config.validators,
             config.byzantine_nodes,
         )?;
-        let bft = BftConsensusSimulator::new(validator_set.clone())?;
+        let mut bft = BftConsensusSimulator::new(validator_set.clone())?;
+        bft.bootstrap_genesis_validators();
         let ledger = match config.ledger_path {
             Some(path) => AuditLedger::open(path)?,
             None => AuditLedger::in_memory(),

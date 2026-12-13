@@ -867,11 +867,12 @@ fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
     let bundle: RsiEvidenceBundle =
         serde_json::from_str(REAL_RSI_FIXTURE).expect("valid Python RsiEvidenceBundle JSON");
 
+    let trusted = vec![TRUSTED_PUBKEY_HEX.to_string()];
     // Unsigned/tampered telemetry must fail closed on the canonical entrypoint.
     let mut unsigned_bundle = bundle.clone();
     unsigned_bundle.nostr_event.sig = "00".repeat(64);
     assert!(matches!(
-        verify_rsi_evidence_bundle(&unsigned_bundle),
+        verify_rsi_evidence_bundle(&unsigned_bundle, &trusted),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
             | Err(RsiEvidenceError::StateTransitionVerificationFailed { .. })
     ));

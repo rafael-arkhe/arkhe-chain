@@ -6,14 +6,16 @@ use arkhe_openclaw::bft::{
     BFT_APPROVAL_RECEIPT_DOMAIN, BFT_VOTE_DOMAIN, EQUIVOCATION_PROOF_DOMAIN,
     QUORUM_CERTIFICATE_DOMAIN, VALIDATOR_SET_DOMAIN,
 };
-use arkhe_openclaw::gate::HUMAN_QUORUM_DOMAIN;
+use arkhe_openclaw::gate::{
+    HUMAN_QUORUM_ATTESTATION_DOMAIN, HUMAN_QUORUM_DOMAIN, HUMAN_QUORUM_REGISTRY_DOMAIN,
+};
 use arkhe_openclaw::proposal::{ProposalScope, SelfImprovementProposal, PROPOSAL_HASH_DOMAIN};
 
 #[test]
 fn test_openclaw_domain_separator_constants_are_canonical() {
     assert_eq!(
         PROPOSAL_HASH_DOMAIN,
-        "ARKHE:OPENCLAW:SELF_IMPROVEMENT_PROPOSAL:v2"
+        "ARKHE:OPENCLAW:SELF_IMPROVEMENT_PROPOSAL:v3"
     );
     assert_eq!(VALIDATOR_SET_DOMAIN, "ARKHE:OPENCLAW:VALIDATOR_SET:v1");
     assert_eq!(BFT_VOTE_DOMAIN, "ARKHE:OPENCLAW:BFT_VOTE:v2");
@@ -66,7 +68,7 @@ fn test_self_improvement_proposal_canonical_cbor_golden_vector() {
 
     assert_eq!(
         proposal.proposal_id.to_string(),
-        "62d5e064abd8e2daf1753fe78b0cf8781f49ccd112d9ef5f2ec69b37ab11b3af",
+        "580f96b792d57bdce3b7d07d6791e4cd33eb60e3237de29421607885e44a7992",
         "hash canônico da proposta divergiu do vetor de referência"
     );
 }
