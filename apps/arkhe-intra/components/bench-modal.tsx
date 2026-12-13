@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
+import { useFocusRestoration } from '@arkhe/design-system';
 
 export function BenchModal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
   const dialog = useRef<HTMLDialogElement>(null);
