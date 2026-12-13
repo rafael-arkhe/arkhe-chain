@@ -180,7 +180,7 @@ pub async fn admit(
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
-    .authorize_admitted_with_metrics(&intent, &worker, &binding, &reader, &agi_metrics)
+    .authorize_admitted(&intent, &worker, &binding, &reader)
     .await
     {
         AuthorizationDecision::Allow { authorization_ref } => Ok(authorization_ref),

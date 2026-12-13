@@ -877,6 +877,10 @@
     {
       "path": "p2p/crates/common/arkhe-zkvm-guest",
       "reason": "Programa guest determinístico zkVM (arkhe-zkvm-guest) com workspace e lockfile próprios para isolamento do perfil de compilação no_std/zkVM."
+    },
+    {
+      "path": "verification/spdx-zk-guest",
+      "reason": "Programa guest zkVM SPDX com workspace e lockfile próprios para isolamento de compilação zkVM."
     }
   ]
 }
