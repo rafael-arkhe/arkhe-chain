@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import '@arkhe/design-system/styles/tokens.css';
 import '@arkhe/design-system/styles/base.css';
 import './credentials.css';
+import './equipe.css';
 import './development.css';
 import './billing.css';
 import { Providers } from '@/components/providers';

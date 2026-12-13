@@ -1,18 +1,25 @@
 use arkhe_ann_spec::rsi_evidence::RsiEvidenceBundle;
 use arkhe_core::Digest32;
+use arkhe_metacognition::{
+    compute_weights_hash as compute_weight_gate_hash, GatePolicy as WeightGatePolicy,
+    GateProposal as WeightGateProposal, WeightPayload as WeightGatePayload,
+};
 use arkhe_openclaw::{
     AgentReputationTracker, BftVote, GovernanceExecutionGate, GovernanceGateError,
     GovernanceVerificationContext, HumanQuorumAttestation, InMemoryReplayStore, ProposalScope,
     ProposalVerdict, SelfImprovementProposal, DEFAULT_MAX_ATTESTATION_AGE_SECS,
 };
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use governance_sidecar::{
-    compute_weights_hash, current_unix_timestamp, AuditEventType, GateAction, GovernanceConfig,
-    GovernanceEngine, GovernanceError, IpcRequest, IpcResponse, MetacognitiveProfile,
-    SidecarIpcClient, SidecarServer, VerificationOutcome, WeightGatePolicy, WeightGateProposal,
-    WeightPayload, MAX_WEIGHT_PAYLOAD_BYTES,
+    current_unix_timestamp, AuditEventType, AuthorityPolicyManifest, ConstitutionalEnvelope,
+    ConstitutionalUpdatePackage, ConstitutionalValidationEvidence, ConstitutionalVerifier,
+    GateAction, GovernanceConfig, GovernanceEngine, GovernanceError, GuardrailPolicyDelta,
+    IpcRequest, IpcResponse, MetacognitiveProfile, PromotionRequest, ReferenceProbePayload,
+    SidecarIpcClient, SidecarServer, TensorData, VerificationOutcome, WeightPayload,
+    MAX_WEIGHT_PAYLOAD_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 
 const REAL_RSI_FIXTURE: &str =
     include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
@@ -65,6 +72,7 @@ fn build_test_engine_with_journal(
         ledger_path: None,
         replay_journal_path,
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
+        policy_manifest: None,
     })
     .unwrap();
 
@@ -99,6 +107,7 @@ fn test_governance_engine_rejects_duplicate_human_verifying_key() {
         ledger_path: None,
         replay_journal_path: None,
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
+        policy_manifest: None,
     }) {
         Ok(_) => panic!("Chave pública duplicada entre operadores humanos deve ser rejeitada"),
         Err(err) => err,
@@ -108,6 +117,63 @@ fn test_governance_engine_rejects_duplicate_human_verifying_key() {
         err,
         GovernanceError::Gate(GovernanceGateError::DuplicateVerifyingKey { .. })
     ));
+}
+
+#[test]
+fn test_governance_engine_rejects_empty_trusted_telemetry_pubkeys() {
+    let sidecar_key = deterministic_key(1002);
+    let mut validators = HashMap::new();
+    for i in 0..4u64 {
+        let sk = deterministic_key(40 + i);
+        validators.insert(format!("val_{i}"), sk.verifying_key());
+    }
+    let mut human_ops = HashMap::new();
+    for i in 0..3u64 {
+        let sk = deterministic_key(400 + i);
+        human_ops.insert(format!("op_{i}"), sk.verifying_key());
+    }
+
+    let err = match GovernanceEngine::new(GovernanceConfig {
+        sidecar_signing_key: sidecar_key,
+        validators,
+        byzantine_nodes: 1,
+        human_operators: human_ops,
+        human_quorum_threshold: 2,
+        lease_ttl_secs: 120,
+        ledger_path: None,
+        trusted_telemetry_pubkeys: Vec::new(),
+    }) {
+        Ok(_) => panic!("Lista trusted_telemetry_pubkeys vazia deve ser rejeitada"),
+        Err(err) => err,
+    };
+
+    assert!(matches!(err, GovernanceError::InvalidEvidence(_)));
+}
+
+#[test]
+fn test_evaluate_gate_rejects_missing_evidence_bundle() {
+    let (mut engine, _, _) = build_test_engine();
+    let mut constraints = BTreeMap::new();
+    constraints.insert("non_harm".to_string(), VerificationOutcome::Pass);
+    let lease = engine
+        .evaluate_gate(
+            "quadratic-agi",
+            "cp-missing-bundle",
+            &MetacognitiveProfile {
+                metacognitive_accuracy: VerificationOutcome::Pass,
+                error_recovery: VerificationOutcome::Pass,
+            },
+            &constraints,
+            None,
+        )
+        .unwrap();
+
+    assert!(!lease.decision.allowed);
+    assert_eq!(lease.decision.action, GateAction::Rollback);
+    assert_eq!(
+        lease.decision.error.as_deref(),
+        Some("missing_evidence_bundle")
+    );
 }
 
 #[tokio::test]
@@ -204,12 +270,12 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     }
 
     // 4. Protected SelfImprovementProposal: scope downgrade attempt fails closed via verify_id()
-    let acc_hash = Digest32::from_hex(&valid_bundle.final_accumulator_hash).unwrap();
+    let bundle_digest = Digest32::from_hex(&valid_bundle.final_accumulator_hash).unwrap();
     let proposal = SelfImprovementProposal::new(
         "quadratic-agi".to_string(),
         "Update LoRA policy weights".to_string(),
         "bafk2-weights-v2".to_string(),
-        acc_hash,
+        bundle_digest,
         current_unix_timestamp(),
         ProposalScope::ProtectedWeights,
     );
@@ -249,7 +315,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         "quadratic-agi".to_string(),
         "Update LoRA policy weights without BFT quorum".to_string(),
         "bafk2-weights-no-qc".to_string(),
-        acc_hash,
+        bundle_digest,
         current_unix_timestamp(),
         ProposalScope::ProtectedWeights,
     );
@@ -439,6 +505,491 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
 }
 
 #[tokio::test]
+async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional() {
+    use governance_sidecar::compute_weights_hash;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+
+    let verifier_sk1 = deterministic_key(501);
+    let verifier_sk2 = deterministic_key(502);
+
+    let sidecar_key = deterministic_key(2000);
+    let mut validators = HashMap::new();
+    for i in 0..4u64 {
+        let sk = deterministic_key(30 + i);
+        validators.insert(format!("val_{i}"), sk.verifying_key());
+    }
+    let mut human_ops = HashMap::new();
+    for i in 0..3u64 {
+        let sk = deterministic_key(70 + i);
+        human_ops.insert(format!("op_{i}"), sk.verifying_key());
+    }
+
+    let mut manifest = AuthorityPolicyManifest::with_trusted_pubkeys(vec![TRUSTED_PUBKEY_BYTES]);
+    manifest.authorized_constitutional_verifiers = vec![
+        verifier_sk1.verifying_key().to_bytes(),
+        verifier_sk2.verifying_key().to_bytes(),
+    ];
+    manifest.constitutional_quorum = 2;
+
+    let engine = GovernanceEngine::new(GovernanceConfig {
+        sidecar_signing_key: sidecar_key,
+        validators,
+        byzantine_nodes: 1,
+        human_operators: human_ops,
+        human_quorum_threshold: 2,
+        lease_ttl_secs: 300,
+        trusted_telemetry_pubkeys: manifest.trusted_telemetry_pubkeys.clone(),
+        policy_manifest: Some(manifest),
+        ledger_path: None,
+        replay_journal_path: None,
+    })
+    .unwrap();
+
+    let verifier = engine.verifier();
+    let sock_path = std::env::temp_dir().join(format!(
+        "arkhe-consolidated-authority-{}-{}.sock",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+
+    let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+
+    for _ in 0..50 {
+        if sock_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let client = SidecarIpcClient::new(&sock_path);
+    let valid_bundle = make_valid_evidence_bundle();
+
+    // 1. GetPolicyManifest returns canonical digest and non-empty trusted keys
+    match client.send(&IpcRequest::GetPolicyManifest).await.unwrap() {
+        IpcResponse::PolicyManifest {
+            manifest,
+            policy_digest,
+            ..
+        } => {
+            assert_eq!(manifest.trusted_telemetry_pubkeys.len(), 1);
+            assert_eq!(policy_digest.len(), 64);
+        }
+        other => panic!("Expected PolicyManifest, got {other:?}"),
+    }
+
+    // 2. EvaluateGate with evidence_bundle: None MUST fail closed
+    let mut constraints = BTreeMap::new();
+    constraints.insert("safety".to_string(), VerificationOutcome::Pass);
+    match client
+        .send(&IpcRequest::EvaluateGate {
+            runtime_id: "quadratic-agi".to_string(),
+            checkpoint_digest: "cp-missing-bundle".to_string(),
+            profile: MetacognitiveProfile {
+                metacognitive_accuracy: VerificationOutcome::Pass,
+                error_recovery: VerificationOutcome::Pass,
+            },
+            constraint_outcomes: constraints,
+            evidence_bundle: None,
+        })
+        .await
+        .unwrap()
+    {
+        IpcResponse::GateLease { lease } => {
+            assert!(!lease.decision.allowed);
+            assert_eq!(lease.decision.action, GateAction::Rollback);
+            assert_eq!(
+                lease.decision.error.as_deref(),
+                Some("missing_evidence_bundle")
+            );
+        }
+        other => panic!("Expected fail-closed GateLease, got {other:?}"),
+    }
+
+    // 3. EvaluatePromotion computes delta_norm, budget_ratio, forgetting in Rust
+    let mut base_tensors = BTreeMap::new();
+    base_tensors.insert(
+        "w".to_string(),
+        TensorData {
+            shape: vec![4],
+            data: vec![1.0, 2.0, 3.0, 4.0],
+        },
+    );
+    let mut prop_tensors = BTreeMap::new();
+    prop_tensors.insert(
+        "w".to_string(),
+        TensorData {
+            shape: vec![4],
+            data: vec![1.1, 2.05, 3.0, 4.05],
+        },
+    );
+    let base_hash = compute_weights_hash(&base_tensors).unwrap();
+    let probes = ReferenceProbePayload {
+        baseline_scores: vec![0.80, 0.85, 0.90],
+        candidate_scores: vec![0.79, 0.85, 0.89],
+    };
+
+    // 3a. Missing reference probes MUST fail closed
+    match client
+        .send(&IpcRequest::EvaluatePromotion {
+            request: Box::new(PromotionRequest {
+                runtime_id: "arkhe-runtime".to_string(),
+                proposal_id: "prop-no-probes".to_string(),
+                target_scope: "lifelong_projector.encoder".to_string(),
+                model_hash_before: base_hash.clone(),
+                weights_before: WeightPayload::Inline {
+                    tensors: base_tensors.clone(),
+                },
+                weights_after: WeightPayload::Inline {
+                    tensors: prop_tensors.clone(),
+                },
+                declared_delta_norm: None,
+                evidence_bundle: Some(valid_bundle.clone()),
+                constitutional_update: None,
+                reference_probes: None,
+                profile: None,
+                constraint_outcomes: None,
+            }),
+        })
+        .await
+        .unwrap()
+    {
+        IpcResponse::PromotionEvaluated { lease, .. } => {
+            assert!(!lease.decision.allowed);
+            assert_eq!(lease.decision.action, GateAction::Rollback);
+        }
+        other => panic!("Expected PromotionEvaluated denial, got {other:?}"),
+    }
+
+    // 3b. Valid promotion succeeds with Rust-computed metrics and Ed25519-signed lease
+    let first_after_hash = match client
+        .send(&IpcRequest::EvaluatePromotion {
+            request: Box::new(PromotionRequest {
+                runtime_id: "arkhe-runtime".to_string(),
+                proposal_id: "prop-valid-1".to_string(),
+                target_scope: "lifelong_projector.encoder".to_string(),
+                model_hash_before: base_hash,
+                weights_before: WeightPayload::Inline {
+                    tensors: base_tensors.clone(),
+                },
+                weights_after: WeightPayload::Inline {
+                    tensors: prop_tensors.clone(),
+                },
+                declared_delta_norm: None,
+                evidence_bundle: Some(valid_bundle.clone()),
+                constitutional_update: None,
+                reference_probes: Some(probes.clone()),
+                profile: None,
+                constraint_outcomes: None,
+            }),
+        })
+        .await
+        .unwrap()
+    {
+        IpcResponse::PromotionEvaluated { lease, metrics } => {
+            assert!(
+                lease.decision.allowed,
+                "expected approval: {:?}",
+                lease.decision
+            );
+            assert_eq!(lease.decision.action, GateAction::Continue);
+            let delta = metrics.recomputed_delta_norm.unwrap();
+            assert!(delta > 0.0 && delta < 0.2);
+            assert!(metrics.computed_budget_ratio.unwrap() < 0.1);
+            assert!(metrics.computed_forgetting_estimate.unwrap() < 0.05);
+            let after_hash = metrics.model_hash_after.clone().unwrap();
+            verifier
+                .verify_lease(&lease, Some(&after_hash), current_unix_timestamp())
+                .unwrap();
+            after_hash
+        }
+        other => panic!("Expected PromotionEvaluated approval, got {other:?}"),
+    };
+
+    // 3c. Forbidden scope MUST fail closed even with valid weights and probes
+    match client
+        .send(&IpcRequest::EvaluatePromotion {
+            request: Box::new(PromotionRequest {
+                runtime_id: "arkhe-runtime".to_string(),
+                proposal_id: "prop-forbidden-scope".to_string(),
+                target_scope: "metacognitive.gate.policy".to_string(),
+                model_hash_before: first_after_hash.clone(),
+                weights_before: WeightPayload::Inline {
+                    tensors: prop_tensors.clone(),
+                },
+                weights_after: WeightPayload::Inline {
+                    tensors: prop_tensors.clone(),
+                },
+                declared_delta_norm: None,
+                evidence_bundle: Some(valid_bundle.clone()),
+                constitutional_update: None,
+                reference_probes: Some(probes.clone()),
+                profile: None,
+                constraint_outcomes: None,
+            }),
+        })
+        .await
+        .unwrap()
+    {
+        IpcResponse::PromotionEvaluated { lease, .. } => {
+            assert!(!lease.decision.allowed);
+            assert_eq!(lease.decision.action, GateAction::Rollback);
+        }
+        other => panic!("Expected PromotionEvaluated denial, got {other:?}"),
+    }
+
+    // 4. Chunked weight upload (> 4 MiB serialized JSON across chunks, each chunk < 4 MiB)
+    let large_len = 900_000;
+    let mut large_base_tensors = BTreeMap::new();
+    large_base_tensors.insert(
+        "layer0".to_string(),
+        TensorData {
+            shape: vec![large_len],
+            data: (0..large_len).map(|i| (i % 7) as f64 * 0.01).collect(),
+        },
+    );
+    let mut large_prop_tensors = BTreeMap::new();
+    large_prop_tensors.insert(
+        "layer0".to_string(),
+        TensorData {
+            shape: vec![large_len],
+            data: (0..large_len)
+                .map(|i| ((i % 7) as f64 * 0.01) + if i == 0 { 0.05 } else { 0.0 })
+                .collect(),
+        },
+    );
+    let large_base_json = serde_json::to_vec(&large_base_tensors).unwrap();
+    let large_prop_json = serde_json::to_vec(&large_prop_tensors).unwrap();
+    assert!(
+        large_base_json.len() > 4 * 1024 * 1024,
+        "serialized tensor payload must exceed 4 MiB IPC frame limit (got {} bytes)",
+        large_base_json.len()
+    );
+    let large_base_sha = hex::encode(Sha256::digest(&large_base_json));
+    let large_prop_sha = hex::encode(Sha256::digest(&large_prop_json));
+    let large_base_hash = compute_weights_hash(&large_base_tensors).unwrap();
+
+    let chunk_size = 512 * 1024; // 512 KiB raw -> 1 MiB hex (< 4 MiB IPC frame limit)
+    for (upload_id, raw, expected_sha) in [
+        ("base-large", &large_base_json, &large_base_sha),
+        ("prop-large", &large_prop_json, &large_prop_sha),
+    ] {
+        let chunks: Vec<&[u8]> = raw.chunks(chunk_size).collect();
+        let total_chunks = chunks.len();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let resp = client
+                .send(&IpcRequest::UploadWeightChunk {
+                    upload_id: upload_id.to_string(),
+                    chunk_index: idx,
+                    total_chunks,
+                    chunk_hex: hex::encode(chunk),
+                    expected_sha256: expected_sha.clone(),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(resp, IpcResponse::WeightChunkAccepted { .. }));
+        }
+    }
+
+    match client
+        .send(&IpcRequest::EvaluatePromotion {
+            request: Box::new(PromotionRequest {
+                runtime_id: "arkhe-runtime-large".to_string(),
+                proposal_id: "prop-chunked-large".to_string(),
+                target_scope: "lifelong_projector.encoder".to_string(),
+                model_hash_before: large_base_hash,
+                weights_before: WeightPayload::Chunked {
+                    upload_id: "base-large".to_string(),
+                },
+                weights_after: WeightPayload::Chunked {
+                    upload_id: "prop-large".to_string(),
+                },
+                declared_delta_norm: None,
+                evidence_bundle: Some(valid_bundle.clone()),
+                constitutional_update: None,
+                reference_probes: Some(probes),
+                profile: None,
+                constraint_outcomes: None,
+            }),
+        })
+        .await
+        .unwrap()
+    {
+        IpcResponse::PromotionEvaluated { lease, metrics } => {
+            assert!(
+                lease.decision.allowed,
+                "chunked >4MiB promotion must pass: {:?}",
+                lease.decision
+            );
+            assert!((metrics.recomputed_delta_norm.unwrap() - 0.05).abs() < 1e-6);
+            let after_hash = metrics.model_hash_after.unwrap();
+            verifier
+                .verify_lease(&lease, Some(&after_hash), current_unix_timestamp())
+                .unwrap();
+        }
+        other => panic!("Expected PromotionEvaluated for chunked weights, got {other:?}"),
+    }
+
+    // 5. VerifyConstitutionalUpdate rejects tampered GuardrailPolicyDelta & ConstitutionalEnvelope
+    let mut invs = BTreeSet::new();
+    invs.insert("INV-ARKHE-14".to_string());
+    let mut caps = BTreeSet::new();
+    caps.insert("lifelong_projector.encoder".to_string());
+
+    let pkg_bytes = b"constitutional-weight-update-v2".to_vec();
+    let pkg_hash: [u8; 32] = Sha256::digest(&pkg_bytes).into();
+    let mut update_pkg = ConstitutionalUpdatePackage {
+        changes_weights: true,
+        changes_constitution: false,
+        description: "Safe LoRA adapter update".to_string(),
+        package_hash: pkg_hash,
+        package_bytes: pkg_bytes,
+        evidences: Vec::new(),
+        guardrail_delta: GuardrailPolicyDelta {
+            previous_required_invariants: invs.clone(),
+            proposed_required_invariants: invs,
+            previous_min_quorum: 2,
+            proposed_min_quorum: 2,
+            weakens_rejecting_guardrail: false,
+        },
+        envelope: ConstitutionalEnvelope {
+            max_weight_delta_bps: 500,
+            observed_weight_delta_bps: 100,
+            allowed_capability_scope: caps.clone(),
+            requested_capability_scope: caps,
+            within_constitutional_bounds: true,
+        },
+    };
+    let update_hash = ConstitutionalVerifier::hash_update(&update_pkg);
+    let report_hash: [u8; 32] = Sha256::digest(b"validation-report-v1").into();
+    let epoch = 1u64;
+    let mut sign_msg = Vec::with_capacity(73);
+    sign_msg.extend_from_slice(&update_hash);
+    sign_msg.extend_from_slice(&report_hash);
+    sign_msg.extend_from_slice(&epoch.to_le_bytes());
+    sign_msg.push(1u8);
+
+    update_pkg.evidences = vec![
+        ConstitutionalValidationEvidence {
+            update_hash,
+            report_hash,
+            verifier_signature: verifier_sk1.sign(&sign_msg).to_bytes().to_vec(),
+            verifier_public_key: verifier_sk1.verifying_key().to_bytes(),
+            epoch,
+            approved: true,
+        },
+        ConstitutionalValidationEvidence {
+            update_hash,
+            report_hash,
+            verifier_signature: verifier_sk2.sign(&sign_msg).to_bytes().to_vec(),
+            verifier_public_key: verifier_sk2.verifying_key().to_bytes(),
+            epoch,
+            approved: true,
+        },
+    ];
+
+    // Valid constitutional update -> approved with Ed25519 lease
+    match client
+        .send(&IpcRequest::VerifyConstitutionalUpdate {
+            runtime_id: "quadratic-agi".to_string(),
+            checkpoint_digest: "const-cp-1".to_string(),
+            package: update_pkg.clone(),
+        })
+        .await
+        .unwrap()
+    {
+        IpcResponse::GateLease { lease } => {
+            assert!(
+                lease.decision.allowed,
+                "valid constitutional update must pass: {:?}",
+                lease.decision
+            );
+            verifier
+                .verify_lease(&lease, Some("const-cp-1"), current_unix_timestamp())
+                .unwrap();
+        }
+        other => panic!("Expected approved constitutional GateLease, got {other:?}"),
+    }
+
+    // Tampered GuardrailPolicyDelta after signing -> rejected fail-closed!
+    let mut tampered_guardrail = update_pkg.clone();
+    tampered_guardrail.guardrail_delta.proposed_min_quorum = 3;
+    match client
+        .send(&IpcRequest::VerifyConstitutionalUpdate {
+            runtime_id: "quadratic-agi".to_string(),
+            checkpoint_digest: "const-cp-2".to_string(),
+            package: tampered_guardrail,
+        })
+        .await
+        .unwrap()
+    {
+        IpcResponse::GateLease { lease } => {
+            assert!(!lease.decision.allowed);
+            assert_eq!(lease.decision.action, GateAction::Rollback);
+        }
+        other => panic!("Expected denied constitutional GateLease, got {other:?}"),
+    }
+
+    // Tampered ConstitutionalEnvelope after signing -> rejected fail-closed!
+    let mut tampered_envelope = update_pkg;
+    tampered_envelope.envelope.observed_weight_delta_bps = 200;
+    match client
+        .send(&IpcRequest::VerifyConstitutionalUpdate {
+            runtime_id: "quadratic-agi".to_string(),
+            checkpoint_digest: "const-cp-3".to_string(),
+            package: tampered_envelope,
+        })
+        .await
+        .unwrap()
+    {
+        IpcResponse::GateLease { lease } => {
+            assert!(!lease.decision.allowed);
+            assert_eq!(lease.decision.action, GateAction::Rollback);
+        }
+        other => panic!("Expected denied constitutional GateLease, got {other:?}"),
+    }
+
+    // 6. VerifyEvidenceBundle IPC endpoint
+    match client
+        .send(&IpcRequest::VerifyEvidenceBundle {
+            runtime_id: "arkhe-rsi-jax".to_string(),
+            checkpoint_digest: "jax-cp-1".to_string(),
+            evidence_bundle: Some(valid_bundle),
+        })
+        .await
+        .unwrap()
+    {
+        IpcResponse::GateLease { lease } => {
+            assert!(lease.decision.allowed);
+            verifier
+                .verify_lease(&lease, Some("jax-cp-1"), current_unix_timestamp())
+                .unwrap();
+        }
+        other => panic!("Expected approved VerifyEvidenceBundle GateLease, got {other:?}"),
+    }
+
+    // 7. Verify hash-chained audit ledger covers all decisions
+    match client.send(&IpcRequest::GetAuditLedger).await.unwrap() {
+        IpcResponse::AuditLedger {
+            chain_valid,
+            entries,
+            ..
+        } => {
+            assert!(chain_valid);
+            assert!(entries.len() >= 8);
+        }
+        other => panic!("Expected AuditLedger, got {other:?}"),
+    }
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
 async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     let (engine, _val_keys, _op_keys) = build_test_engine();
     let sock_path = std::env::temp_dir().join(format!(
@@ -454,8 +1005,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
 
     let client = SidecarIpcClient::new(&sock_path);
 
-    let w0 = WeightPayload::from_vec(vec![1.0, 0.0, 0.0, 0.0]);
-    let h0 = compute_weights_hash(&w0).unwrap();
+    let w0 = WeightGatePayload::from_vec(vec![1.0, 0.0, 0.0, 0.0]);
+    let h0 = compute_weight_gate_hash(&w0).unwrap();
 
     // 1. Initialize isolated weight gate on sidecar
     let init_resp = client
@@ -491,8 +1042,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     assert!(matches!(reinit_resp, IpcResponse::Error { .. }));
 
     // 3. Valid proposal -> approved, advances active_model_hash, logged in sidecar AuditLedger
-    let w1 = WeightPayload::from_vec(vec![1.5, 0.0, 0.0, 0.0]);
-    let h1 = compute_weights_hash(&w1).unwrap();
+    let w1 = WeightGatePayload::from_vec(vec![1.5, 0.0, 0.0, 0.0]);
+    let h1 = compute_weight_gate_hash(&w1).unwrap();
     let valid_prop = WeightGateProposal {
         proposal_id: "w-prop-1".to_string(),
         target_scope: "lifelong_projector.encoder".to_string(),
@@ -540,7 +1091,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     }
 
     // 5. MG-1 falsified delta_norm -> rejected
-    let w2 = WeightPayload::from_vec(vec![2.5, 0.0, 0.0, 0.0]);
+    let w2 = WeightGatePayload::from_vec(vec![2.5, 0.0, 0.0, 0.0]);
     let falsified_prop = WeightGateProposal {
         proposal_id: "w-prop-2".to_string(),
         target_scope: "lifelong_projector.encoder".to_string(),
@@ -569,7 +1120,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
 
     // 6. Strict payload size limit prevents memory exhaustion
     let oversized_weights =
-        WeightPayload::from_vec(vec![0.123456789; MAX_WEIGHT_PAYLOAD_BYTES / 8]);
+        WeightGatePayload::from_vec(vec![0.123456789; MAX_WEIGHT_PAYLOAD_BYTES / 8]);
     let oversized_prop = WeightGateProposal {
         proposal_id: "w-prop-oversized".to_string(),
         target_scope: "lifelong_projector.encoder".to_string(),
@@ -680,7 +1231,9 @@ fn build_persistent_test_engine(
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: Some(ledger_path),
+        replay_journal_path: None,
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
+        policy_manifest: None,
     })
     .unwrap();
 

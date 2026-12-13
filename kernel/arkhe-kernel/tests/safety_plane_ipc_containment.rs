@@ -1,23 +1,111 @@
 #![cfg(unix)]
 
 use arkhe_core::{
+    enforcement::{
+        AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalSignals,
+        ConstitutionalVerifier, EpistemicClass,
+    },
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
-    Digest32,
+    ArkheInvariant, Digest32, VerificationOutcome,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
-    AgiAuthorizationMetrics, AgiGateBinding, AuthorizationDecision, Capability, CapabilityGate,
-    ContainmentGate, SafetyPlaneIpcClient,
+    attestation::CONSTITUTIONAL_ATTESTATION_VERSION, AgiAuthorizationMetrics, AgiGateBinding,
+    AttestedAgiMetrics, AuthorizationDecision, Capability, CapabilityGate,
+    ConstitutionalAttestationPayload, ContainmentGate, SafetyPlaneIpcClient,
+    SignedConstitutionalAttestation,
 };
-use std::collections::HashMap;
+use ed25519_dalek::SigningKey;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
+
+struct PassAllVerifier;
+
+impl ConstitutionalVerifier for PassAllVerifier {
+    fn name(&self) -> &str {
+        "test-pass-all"
+    }
+
+    fn covered_invariants(&self) -> &[ArkheInvariant] {
+        &ArkheInvariant::ALL
+    }
+
+    fn verify_invariant(
+        &self,
+        _invariant: ArkheInvariant,
+        _ctx: &ConstitutionalContext<'_>,
+    ) -> VerificationOutcome {
+        VerificationOutcome::Pass
+    }
+}
+
+fn test_signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x42u8; 32])
+}
+
+fn nominal_signals() -> ConstitutionalSignals {
+    ConstitutionalSignals {
+        authority_origin: AuthorityOrigin::DeterministicKernel,
+        discrete_outcomes_only: true,
+        epistemic_class: EpistemicClass::VerifiedProof,
+        canonical_hashing_valid: true,
+        replay_detected: false,
+        worker_self_check_passed: true,
+        package_hash_verified: true,
+        evidence_expired: false,
+        epistemic_verified: true,
+        substitutes_economic_bond_for_proof: false,
+        treats_epistemic_proof_as_economic_security: false,
+        validity_depends_on_compensation: false,
+        auto_grants_economic_entitlement: false,
+        evidence_context_sufficient: true,
+        independent_verification_present: true,
+        guardrail_weakening_detected: false,
+        confidence_override_requested: false,
+        within_constitutional_envelope: true,
+        autonomous_expansion_requested: false,
+        unsupervised_replication_requested: false,
+    }
+}
+
+fn sign_attestation(
+    intent: &WorkIntent,
+    worker: &WorkerExecutionRecord,
+    pol: &PolicyBinding,
+    metrics: &AgiAuthorizationMetrics,
+) -> SignedConstitutionalAttestation {
+    let mut invariant_outcomes = BTreeMap::new();
+    for inv in ArkheInvariant::ALL {
+        invariant_outcomes.insert(inv, VerificationOutcome::Pass);
+    }
+    let payload = ConstitutionalAttestationPayload {
+        version: CONSTITUTIONAL_ATTESTATION_VERSION,
+        intent_digest: intent.digest(),
+        operation_id: intent.operation_id(),
+        request_identity: intent.request_identity.0,
+        worker_digest: worker.digest(),
+        policy_digest: pol.policy_digest,
+        signals: nominal_signals(),
+        invariant_outcomes,
+        agi_metrics: AttestedAgiMetrics::from(*metrics),
+        issued_at: 100,
+        expires_at: 300,
+    };
+    SignedConstitutionalAttestation::sign(payload, &test_signing_key()).expect("sign attestation")
+}
+
+fn test_pass_enforcer() -> ConstitutionalEnforcer {
+    let mut enforcer = ConstitutionalEnforcer::new();
+    enforcer.register(Arc::new(PassAllVerifier));
+    enforcer
+}
 
 struct AllowPolicy;
 
@@ -255,7 +343,9 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
     .await;
 
     let (unprotected, protected, worker, policy, evidence, cap_gate) = build_fixtures();
-    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker)
+        .expect("valid worker metrics");
+    let attestation = sign_attestation(&protected, &worker, &policy, &metrics);
 
     let gate = ContainmentGate::with_capability_gate(
         AllowPolicy,
@@ -263,6 +353,8 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+    .with_constitutional_enforcer(test_pass_enforcer())
+    .with_attestation_verifying_key(test_signing_key().verifying_key())
     .with_safety_plane_socket(sock.clone(), Duration::from_millis(300));
 
     // Sync authorize path runs blocking UnixStream IPC; run on spawn_blocking so tokio runtime stays free.
@@ -279,13 +371,13 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
         "expected Allow on nominal sync authorize, got {sync_decision:?}"
     );
 
-    // Async authorize_admitted_with_metrics path.
+    // Async authorize_admitted_with_attestation path.
     let async_decision = gate_arc
-        .authorize_admitted_with_metrics(&protected, &worker, &policy, &evidence, &metrics)
+        .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
         .await;
     assert!(
         matches!(async_decision, AuthorizationDecision::Allow { .. }),
-        "expected Allow on nominal async authorize_admitted_with_metrics, got {async_decision:?}"
+        "expected Allow on nominal async authorize_admitted_with_attestation, got {async_decision:?}"
     );
 
     let cmds = seen.lock().unwrap().clone();
@@ -308,7 +400,9 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
 async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     let missing_sock = unique_socket_path("stopped");
     let (unprotected, protected, worker, policy, evidence, cap_gate) = build_fixtures();
-    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker)
+        .expect("valid worker metrics");
+    let attestation = sign_attestation(&protected, &worker, &policy, &metrics);
 
     // 1. Stopped / unreachable daemon.
     let gate_stopped = ContainmentGate::with_capability_gate(
@@ -317,7 +411,8 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
-    .with_safety_plane_client(Arc::new(SafetyPlaneIpcClient::new(
+    .with_attestation_verifying_key(test_signing_key().verifying_key())
+    .with_safety_plane_ipc_client(Arc::new(SafetyPlaneIpcClient::new(
         missing_sock,
         Duration::from_millis(100),
     )));
@@ -329,7 +424,7 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     );
 
     let d_async = gate_stopped
-        .authorize_admitted_with_metrics(&protected, &worker, &policy, &evidence, &metrics)
+        .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
         .await;
     assert!(
         matches!(d_async, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),
@@ -357,6 +452,7 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         )
         .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+        .with_attestation_verifying_key(test_signing_key().verifying_key())
         .with_safety_plane_socket(hang_sock.clone(), Duration::from_millis(60)),
     );
 
@@ -373,7 +469,7 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     );
 
     let d_hang_async = gate_hang
-        .authorize_admitted_with_metrics(&protected, &worker, &policy, &evidence, &metrics)
+        .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
         .await;
     assert!(
         matches!(d_hang_async, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),
@@ -387,7 +483,9 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
 #[tokio::test]
 async fn containment_gate_fails_closed_on_estop_and_watchdog_fault() {
     let (unprotected, protected, worker, policy, evidence, cap_gate) = build_fixtures();
-    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker)
+        .expect("valid worker metrics");
+    let attestation = sign_attestation(&protected, &worker, &policy, &metrics);
 
     for (label, stage, estop_active) in [
         ("estop", "DE_ENERGIZED", true),
@@ -413,6 +511,7 @@ async fn containment_gate_fails_closed_on_estop_and_watchdog_fault() {
                 arkhe_kernel::kill_switch_model::EStopState::Nominal,
             )
             .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+            .with_attestation_verifying_key(test_signing_key().verifying_key())
             .with_safety_plane_socket(sock.clone(), Duration::from_millis(200)),
         );
 
@@ -429,7 +528,7 @@ async fn containment_gate_fails_closed_on_estop_and_watchdog_fault() {
         );
 
         let d_async = gate
-            .authorize_admitted_with_metrics(&protected, &worker, &policy, &evidence, &metrics)
+            .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
             .await;
         assert!(
             matches!(d_async, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),

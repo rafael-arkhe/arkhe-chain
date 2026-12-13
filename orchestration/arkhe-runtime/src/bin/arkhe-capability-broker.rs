@@ -17,9 +17,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
-use arkhe_runtime::capability_broker_daemon::{
-    enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
-    HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+use arkhe_runtime::{
+    capability_broker_daemon::{
+        enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
+        HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
+    },
+    portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
 use arkhe_runtime::portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -42,6 +45,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Start the host capability broker daemon (always starts fail-closed with global kill switch engaged).
     Serve {
@@ -188,10 +192,8 @@ async fn run_serve(
     dispatch_socket: PathBuf,
     channels_config: PathBuf,
     payment_policy: PathBuf,
-    kms_url: Option<String>,
-    kms_key_id: Option<String>,
-    kms_public_key_hex: Option<String>,
-    kms_token_env: Option<String>,
+    signing_key: Option<PathBuf>,
+    keys_dir: Option<PathBuf>,
     agent_uid: u32,
     mut allowed_admin_uids: Vec<u32>,
     allowed_modules: Vec<String>,
@@ -315,10 +317,8 @@ async fn run_serve(
     _dispatch_socket: PathBuf,
     _channels_config: PathBuf,
     _payment_policy: PathBuf,
-    _kms_url: Option<String>,
-    _kms_key_id: Option<String>,
-    _kms_public_key_hex: Option<String>,
-    _kms_token_env: Option<String>,
+    _signing_key: Option<PathBuf>,
+    _keys_dir: Option<PathBuf>,
     _agent_uid: u32,
     _allowed_admin_uids: Vec<u32>,
     _allowed_modules: Vec<String>,
@@ -364,10 +364,8 @@ async fn main() {
             dispatch_socket,
             channels_config,
             payment_policy,
-            kms_url,
-            kms_key_id,
-            kms_public_key_hex,
-            kms_token_env,
+            signing_key,
+            keys_dir,
             agent_uid,
             allowed_admin_uid,
             allowed_module,
@@ -381,10 +379,8 @@ async fn main() {
                 dispatch_socket,
                 channels_config,
                 payment_policy,
-                kms_url,
-                kms_key_id,
-                kms_public_key_hex,
-                kms_token_env,
+                signing_key,
+                keys_dir,
                 agent_uid,
                 allowed_admin_uid,
                 allowed_module,

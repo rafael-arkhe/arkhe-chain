@@ -14,6 +14,7 @@ use arkhe_custody::service::{
     HttpTsaClient, LiveBitcoinRail, LiveRekorRail, RekorRail,
 };
 use arkhe_custody::store::PgCustodyStore;
+use arkhe_verify_core::rfc3161::validate_x509_cert_der;
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sqlx::postgres::PgPoolOptions;
@@ -67,6 +68,54 @@ fn require_env(name: &str) -> Result<String, String> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .ok_or_else(|| format!("missing required environment variable {name}"))
+}
+
+fn validate_der_sequence(der: &[u8]) -> Result<(), String> {
+    if der.len() < 4 || der[0] != 0x30 {
+        return Err("certificate is not a DER SEQUENCE".into());
+    }
+    let (header_len, content_len) = if der[1] & 0x80 == 0 {
+        (2usize, der[1] as usize)
+    } else {
+        let len_bytes = (der[1] & 0x7f) as usize;
+        if len_bytes == 0 || len_bytes > 4 || der.len() < 2 + len_bytes {
+            return Err("invalid DER length encoding".into());
+        }
+        let mut len = 0usize;
+        for &b in &der[2..2 + len_bytes] {
+            len = (len << 8) | (b as usize);
+        }
+        (2 + len_bytes, len)
+    };
+    if content_len == 0 || header_len.checked_add(content_len) != Some(der.len()) {
+        return Err("DER SEQUENCE length does not match buffer size".into());
+    }
+    Ok(())
+}
+
+fn parse_tsa_trust_anchors_der(raw: &str) -> Result<Vec<Vec<u8>>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ARKHE_TSA_ROOT_DER_B64 must not be empty".into());
+    }
+    let mut anchors = Vec::new();
+    for (idx, part) in trimmed.split(',').enumerate() {
+        let b64 = part.trim();
+        if b64.is_empty() {
+            return Err(format!("ARKHE_TSA_ROOT_DER_B64 entry #{idx} is empty"));
+        }
+        let der = STANDARD
+            .decode(b64)
+            .map_err(|e| format!("ARKHE_TSA_ROOT_DER_B64 entry #{idx} is not valid base64: {e}"))?;
+        validate_der_sequence(&der).map_err(|e| {
+            format!("ARKHE_TSA_ROOT_DER_B64 entry #{idx} is not a valid DER certificate: {e}")
+        })?;
+        anchors.push(der);
+    }
+    if anchors.is_empty() {
+        return Err("ARKHE_TSA_ROOT_DER_B64 must contain at least one DER certificate".into());
+    }
+    Ok(anchors)
 }
 
 #[tokio::main]
@@ -134,6 +183,20 @@ async fn main() {
         std::process::exit(1);
     }
     let snapshot_trust = SnapshotCheckpointTrust::single_key("default", snapshot_pk);
+    let tsa_root_b64 = match require_env("ARKHE_TSA_ROOT_DER_B64") {
+        Ok(v) => v,
+        Err(e) => {
+            error!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let tsa_trust_anchors_der = match parse_tsa_trust_anchors_der(&tsa_root_b64) {
+        Ok(anchors) => anchors,
+        Err(e) => {
+            error!("{e}");
+            std::process::exit(1);
+        }
+    };
 
     let pool = match PgPoolOptions::new()
         .max_connections(16)
@@ -174,14 +237,9 @@ async fn main() {
         .unwrap_or(true);
     let revocation_fetcher = Arc::new(
         HttpRevocationFetcher::new(Duration::from_secs(10), require_collateral)
-            .expect("revocation fetcher init"),
+            .expect("revocation fetcher init")
+            .with_trust_anchors(tsa_trust_anchors_der.clone()),
     );
-
-    let tsa_trust_anchors_der = std::env::var("ARKHE_TSA_ROOT_DER_B64")
-        .ok()
-        .and_then(|b64| STANDARD.decode(b64.trim()).ok())
-        .map(|der| vec![der])
-        .unwrap_or_default();
 
     let rekor_rail: Option<Arc<dyn RekorRail>> = match (
         std::env::var("ARKHE_REKOR_URL").ok(),
@@ -250,4 +308,32 @@ async fn main() {
     axum::serve(listener, app)
         .await
         .expect("serve arkhe-custody");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_verify_core::rfc3161::build_p256_tsa_chain_from_seeds;
+
+    #[test]
+    fn parse_tsa_trust_anchors_der_rejects_empty_or_invalid_and_accepts_valid_der() {
+        assert!(parse_tsa_trust_anchors_der("").is_err());
+        assert!(parse_tsa_trust_anchors_der("   ").is_err());
+        assert!(parse_tsa_trust_anchors_der("not-valid-base64!!!").is_err());
+        assert!(parse_tsa_trust_anchors_der(&STANDARD.encode(b"not-der")).is_err());
+        // Truncated DER SEQUENCE
+        assert!(parse_tsa_trust_anchors_der(&STANDARD.encode([0x30, 0x10, 0x01, 0x02])).is_err());
+
+        let (root_der, _) =
+            build_p256_tsa_chain_from_seeds(&[0x11; 32], &[0x22; 32], 1_760_000_000, 1_800_000_000)
+                .unwrap();
+        let encoded = STANDARD.encode(&root_der);
+        let parsed = parse_tsa_trust_anchors_der(&encoded).unwrap();
+        assert_eq!(parsed, vec![root_der.clone()]);
+
+        let multi = format!("{encoded}, {encoded}");
+        let parsed_multi = parse_tsa_trust_anchors_der(&multi).unwrap();
+        assert_eq!(parsed_multi.len(), 2);
+        assert_eq!(parsed_multi[0], root_der);
+    }
 }

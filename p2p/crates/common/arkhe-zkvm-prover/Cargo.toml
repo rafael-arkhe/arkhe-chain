@@ -1,0 +1,39 @@
+[package]
+name = "arkhe-zkvm-prover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded RISC Zero 3.1.0 BN254 Groth16 prover crate for Arkhe P2P services with local spawn_blocking and remote Bonsai HTTP backends."
+
+[features]
+default = []
+# Enables local RISC Zero 3.1.0 STARK + BN254 Groth16 proving with disable-dev-mode.
+local-prover = ["dep:risc0-binfmt", "dep:risc0-zkvm", "dep:risc0-zkos-v1compat"]
+# Enables async HTTP client for remote RISC Zero Bonsai Groth16 proving.
+bonsai = ["dep:reqwest"]
+# Convenience umbrella enabling both local and remote Bonsai backends.
+groth16 = ["local-prover", "bonsai"]
+
+[dependencies]
+arkhe-zkvm-guest = { path = "../arkhe-zkvm-guest" }
+ciborium.workspace = true
+hex.workspace = true
+reqwest = { workspace = true, optional = true }
+risc0-binfmt = { version = "3.0.6", default-features = false, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+risc0-zkos-v1compat = { version = "2.2.3", optional = true }
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["prove", "disable-dev-mode"], optional = true }
+
+[dev-dependencies]
+arkhe-crypto.workspace = true
+arkhe-hyperspace-sdk.workspace = true
+ed25519-dalek.workspace = true
+fips204 = "=0.4.6"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
