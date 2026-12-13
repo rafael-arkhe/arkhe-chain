@@ -41,10 +41,12 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "real-vision")]
 pub use vision::OnnxYolov8StereoBackend;
 pub use vision::{
-    camera_fault_worker_record, CameraCaptureError, CameraFaultMode, Obstacle,
-    StereoCameraCaptureAdapter, StereoFrame, SyntheticStubBackend, VerificationMode, VisionBackend,
-    VisionPipeline, VisionSnapshot, DEFAULT_VISION_STALE_THRESHOLD_NS, MAX_OBSTACLES,
-    VISION_SNAPSHOT_WORDS,
+    camera_fault_worker_record, CalibratedCpuReferenceBackend, CalibratedStereoDatasetReader,
+    CameraCaptureError, CameraFaultMode, Obstacle, StereoCalibration, StereoCameraCaptureAdapter,
+    StereoDatasetFrameEntry, StereoDatasetManifest, StereoFrame, StereoFrameSource,
+    SyntheticStubBackend, TensorRtYoloV8Config, TensorRtYoloV8GpuStereoBackend, VerificationMode,
+    VisionBackend, VisionBackendError, VisionInferenceOutput, VisionPipeline, VisionSnapshot,
+    DEFAULT_VISION_STALE_THRESHOLD_NS, MAX_OBSTACLES, VISION_SNAPSHOT_WORDS,
 };
 
 pub const MAX_OBSERVATION_BYTES: usize = 65_536;

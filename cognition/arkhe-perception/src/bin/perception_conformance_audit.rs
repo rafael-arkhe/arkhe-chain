@@ -1,53 +1,80 @@
 //! Binário de auditoria determinística de conformidade da camada de percepção (`PC-1`..`PC-6`).
 
 use arkhe_perception::audit::{
-    run_conformance_audit_with_context, write_audit_artifacts, AuditContext,
+    run_conformance_audit_with_options, write_audit_artifacts, AuditOptions,
 };
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out_dir = PathBuf::from("audits/humanoid");
-    let mut ctx = AuditContext::detect();
+    let mut options = AuditOptions::from_env();
     let mut require_all_pass = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--out-dir" => {
+            "--out-dir" | "--output-dir" => {
                 let val = args
                     .next()
-                    .ok_or("--out-dir requer um caminho de diretório")?;
+                    .ok_or("argumento ausente após --out-dir/--output-dir")?;
                 out_dir = PathBuf::from(val);
             }
             "--commit-sha" => {
-                let val = args
+                let sha = args
                     .next()
-                    .ok_or("--commit-sha requer um SHA-1 hex de 40 caracteres")?;
-                ctx.commit_sha = val.trim().to_ascii_lowercase();
-            }
-            "--branch" => {
-                let val = args.next().ok_or("--branch requer um nome de branch")?;
-                ctx.branch = val.trim().to_string();
+                    .ok_or("argumento ausente após --commit-sha")?
+                    .trim()
+                    .to_ascii_lowercase();
+                options.commit_sha = Some(sha);
             }
             "--generated-at-utc" | "--timestamp" => {
-                let val = args
+                let ts = args
                     .next()
-                    .ok_or("--generated-at-utc/--timestamp requer um timestamp ISO-8601 UTC")?;
-                ctx.generated_at_utc = val.trim().to_string();
+                    .ok_or("argumento ausente após --generated-at-utc/--timestamp")?
+                    .trim()
+                    .to_string();
+                options.generated_at_utc = Some(ts);
+            }
+            "--branch" => {
+                let branch = args
+                    .next()
+                    .ok_or("argumento ausente após --branch")?
+                    .trim()
+                    .to_string();
+                options.branch = Some(branch);
             }
             "--require-all-pass" => {
                 require_all_pass = true;
+            }
+            "--hil-orin" => {
+                options.hil_orin = true;
+            }
+            "--trt-engine" => {
+                options.trt_engine_path = Some(PathBuf::from(
+                    args.next().ok_or("argumento ausente após --trt-engine")?,
+                ));
+            }
+            "--stereo-dataset" => {
+                options.stereo_dataset_dir = Some(PathBuf::from(
+                    args.next()
+                        .ok_or("argumento ausente após --stereo-dataset")?,
+                ));
+            }
+            "--worker-cmd" => {
+                options.worker_command = Some(PathBuf::from(
+                    args.next().ok_or("argumento ausente após --worker-cmd")?,
+                ));
             }
             other if !other.starts_with("--") => {
                 out_dir = PathBuf::from(other);
             }
             unknown => {
-                return Err(format!("argumento desconhecido: {unknown}").into());
+                return Err(format!("opção desconhecida: {unknown}").into());
             }
         }
     }
 
-    let report = run_conformance_audit_with_context(ctx);
+    let report = run_conformance_audit_with_options(&options);
     write_audit_artifacts(&report, &out_dir)?;
     let not_verified_count = report
         .invariants
@@ -62,12 +89,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     println!(
-        "Auditoria de percepção concluída: {} (PASS={}/{}, NOT_VERIFIED={}, FAIL={}) commit={} em {}",
+        "Auditoria de percepção concluída: {} ({}/{} PASS, {} NOT_VERIFIED, {} FAIL, backend={}, hw_accel={}, commit={}) em {}",
         report.overall_status,
         report.passed_invariants,
         report.total_invariants,
         not_verified_count,
         failed_invariants.len(),
+        report.vision_backend,
+        report.hardware_accelerated,
         report.target.commit_sha,
         out_dir.display()
     );

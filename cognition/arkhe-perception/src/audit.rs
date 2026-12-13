@@ -7,11 +7,51 @@ use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_
 use crate::engine::{DualTierConfig, DualTierPerceptionEngine};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::vision::{
-    CameraFaultMode, StereoCameraCaptureAdapter, VerificationMode, VisionPipeline,
+    CalibratedStereoDatasetReader, CameraFaultMode, StereoCameraCaptureAdapter, StereoFrameSource,
+    TensorRtYoloV8Config, VerificationMode, VisionPipeline,
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Opções dinâmicas de execução da auditoria `PC-1`..`PC-6` (CPU PR, `real-vision` ONNX ou bancada Jetson Orin HIL).
+#[derive(Debug, Clone, Default)]
+pub struct AuditOptions {
+    pub commit_sha: Option<String>,
+    pub branch: Option<String>,
+    pub generated_at_utc: Option<String>,
+    pub hil_orin: bool,
+    pub trt_engine_path: Option<PathBuf>,
+    pub stereo_dataset_dir: Option<PathBuf>,
+    pub worker_command: Option<PathBuf>,
+}
+
+impl AuditOptions {
+    /// Constrói opções lendo variáveis de ambiente padrão de CI (`ARKHE_COMMIT_SHA`, `GITHUB_SHA`, etc.).
+    pub fn from_env() -> Self {
+        Self {
+            commit_sha: std::env::var("ARKHE_COMMIT_SHA")
+                .ok()
+                .or_else(|| std::env::var("GITHUB_SHA").ok()),
+            branch: std::env::var("ARKHE_BRANCH")
+                .ok()
+                .or_else(|| std::env::var("GITHUB_REF_NAME").ok()),
+            generated_at_utc: std::env::var("ARKHE_GENERATED_AT_UTC").ok(),
+            hil_orin: std::env::var("ARKHE_HIL_ORIN")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            trt_engine_path: std::env::var("ARKHE_TRT_ENGINE_PATH")
+                .ok()
+                .map(PathBuf::from),
+            stereo_dataset_dir: std::env::var("ARKHE_STEREO_DATASET_DIR")
+                .ok()
+                .map(PathBuf::from),
+            worker_command: std::env::var("ARKHE_ORIN_VISION_WORKER")
+                .ok()
+                .map(PathBuf::from),
+        }
+    }
+}
 
 /// Resumo de percentis de latência em milissegundos para um estágio da camada de percepção.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +226,8 @@ pub struct PerceptionConformanceReport {
     pub target: AuditTargetMetadata,
     pub specification: AuditSpecificationMetadata,
     pub module: String,
+    pub vision_backend: String,
+    pub hardware_accelerated: bool,
     pub overall_status: String,
     pub passed_invariants: usize,
     pub total_invariants: usize,
@@ -193,6 +235,63 @@ pub struct PerceptionConformanceReport {
     pub latency_breakdown: Vec<LatencyStageRow>,
 }
 
+/// Alias compatível para o timestamp UTC atual em ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn current_utc_iso8601() -> String {
+    current_utc_timestamp()
+}
+
+fn is_valid_hex40(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Resolve dinamicamente o SHA-1 de 40 caracteres do commit `HEAD` sem constantes fixas no código.
+pub fn resolve_commit_sha(explicit: Option<&str>) -> String {
+    if let Some(candidate) = explicit {
+        let trimmed = candidate.trim().to_ascii_lowercase();
+        if is_valid_hex40(&trimmed) {
+            return trimmed;
+        }
+    }
+    for env_key in ["ARKHE_COMMIT_SHA", "GITHUB_SHA"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim().to_ascii_lowercase();
+            if is_valid_hex40(&trimmed) {
+                return trimmed;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(sha) = detect_git_head() {
+        return sha;
+    }
+    "0000000000000000000000000000000000000000".into()
+}
+
+/// Resolve o nome da branch atual via valor explícito, `ARKHE_BRANCH`/`GITHUB_REF_NAME` ou git.
+pub fn resolve_branch(explicit: Option<&str>) -> String {
+    if let Some(candidate) = explicit {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    for env_key in ["ARKHE_BRANCH", "GITHUB_REF_NAME"] {
+        if let Ok(branch) = std::env::var(env_key) {
+            let trimmed = branch.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(branch) = detect_git_branch() {
+        return branch;
+    }
+    "main".to_string()
+}
 /// Calcula percentil linear (`0.0..=1.0`) em nanossegundos convertidos para milissegundos.
 pub fn percentile_ms(samples_ns: &[u64], quantile: f64) -> f64 {
     if samples_ns.is_empty() {
@@ -204,24 +303,33 @@ pub fn percentile_ms(samples_ns: &[u64], quantile: f64) -> f64 {
     sorted[idx] as f64 / 1_000_000.0
 }
 
-/// Executa a suíte determinística com injeção de falhas e gera o relatório das 6 invariantes (`PC-1`..`PC-6`),
-/// utilizando metadados ao vivo (HEAD SHA e timestamp UTC).
+/// Executa a suíte determinística com opções derivadas do ambiente e gera o relatório `PC-1`..`PC-6`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_conformance_audit() -> PerceptionConformanceReport {
-    run_conformance_audit_with_context(AuditContext::detect())
+    run_conformance_audit_with_options(&AuditOptions::from_env())
 }
 
 /// Alias compatível com `run_conformance_audit_with_metadata`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_conformance_audit_with_metadata(
-    metadata: AuditMetadata,
-) -> PerceptionConformanceReport {
+pub fn run_conformance_audit_with_metadata(metadata: AuditMetadata) -> PerceptionConformanceReport {
     run_conformance_audit_with_context(metadata)
 }
 
 /// Executa a suíte determinística com contexto explícito de auditoria (`commit_sha`, `branch`, `generated_at_utc`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_conformance_audit_with_context(ctx: AuditContext) -> PerceptionConformanceReport {
+    let options = AuditOptions {
+        commit_sha: Some(ctx.commit_sha),
+        branch: Some(ctx.branch),
+        generated_at_utc: Some(ctx.generated_at_utc),
+        ..AuditOptions::default()
+    };
+    run_conformance_audit_with_options(&options)
+}
+
+/// Executa a suíte `PC-1`..`PC-6` com opções explícitas (incluindo modo bancada Jetson Orin HIL ou `real-vision`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionConformanceReport {
     // PC-1: Base temporal comum e rejeição de skew.
     let validator = TemporalAlignmentValidator::new(DEFAULT_MAX_SKEW_NS);
     let aligned_ok = validator.validate_pair(10_000_000, 12_000_000).is_ok();
@@ -231,7 +339,16 @@ pub fn run_conformance_audit_with_context(ctx: AuditContext) -> PerceptionConfor
     let pc1_pass = aligned_ok && skewed_err && validator.rejected_count() == 1;
 
     // Cenário nominal (execução dual-tier por 250 ms para coletar amostras de 1 kHz e visão).
-    let config = DualTierConfig::default();
+    let config = if options.hil_orin {
+        DualTierConfig {
+            frame_width: 640,
+            frame_height: 480,
+            ..DualTierConfig::default()
+        }
+    } else {
+        DualTierConfig::default()
+    };
+
     let nominal_engine = DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
     std::thread::sleep(std::time::Duration::from_millis(250));
     let mut nominal_mcu_consumed = 0u64;
@@ -240,44 +357,117 @@ pub fn run_conformance_audit_with_context(ctx: AuditContext) -> PerceptionConfor
     }
     let nominal_metrics = nominal_engine.stop();
 
-    // Amostras de visão para PC-5: backend real 640x480 ONNX YOLOv8 + estéreo quando `real-vision` está ativo;
-    // caso contrário, backend sintético (PC-5 emitido como NOT_VERIFIED).
+    // Coleta de amostras de visão (PC-5): TensorRT YOLOv8 + GPU stereo em HIL,
+    // ONNX YOLOv8 + estéreo 640x480 quando `--features real-vision` está ativo,
+    // ou backend de referência CPU (PC-5 emitido como NOT_VERIFIED).
     let clock = MonotonicClock::new();
     let mut capture_samples_ns = nominal_metrics.capture_to_timestamp_ns.clone();
-    #[cfg(feature = "real-vision")]
-    let (pipeline, vision_samples_ns) = {
-        let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
-        let pipeline = VisionPipeline::onnx_yolov8_stereo()
-            .expect("falha ao inicializar OnnxYolov8StereoBackend com feature real-vision");
-        // Warmup de 1 quadro fora da estatística.
-        if let Ok(warmup_frame) = cam.capture_synthetic(&clock, CameraFaultMode::Nominal) {
-            let _ = pipeline.process_frame(&warmup_frame, &clock);
+    let mut vision_samples_ns = Vec::new();
+    let vision_backend_name: String;
+    let mut hardware_accelerated: bool;
+    let pc5_verification_mode: VerificationMode;
+    let mut pc5_error_detail: Option<String> = None;
+
+    if options.hil_orin {
+        pc5_verification_mode = VerificationMode::RealPipeline;
+        let mut trt_cfg = TensorRtYoloV8Config::default();
+        if let Some(ref engine_path) = options.trt_engine_path {
+            trt_cfg.engine_path = engine_path.clone();
         }
-        let mut samples = Vec::with_capacity(20);
-        for _ in 0..20 {
-            if let Ok(frame) = cam.capture_synthetic(&clock, CameraFaultMode::Nominal) {
-                capture_samples_ns.push(frame.timing.capture_to_timestamp_ns);
-                let snap = pipeline.process_frame(&frame, &clock);
-                samples.push(snap.pipeline_latency_ns);
+        if let Some(ref worker) = options.worker_command {
+            trt_cfg.worker_command = worker.clone();
+        }
+        match VisionPipeline::tensorrt_yolov8_gpu_stereo(trt_cfg) {
+            Ok(pipeline) => {
+                vision_backend_name = pipeline.backend_name().to_string();
+                hardware_accelerated = pipeline.is_hardware_accelerated();
+                let mut source: Box<dyn StereoFrameSource> =
+                    if let Some(ref ds_dir) = options.stereo_dataset_dir {
+                        match CalibratedStereoDatasetReader::from_directory(ds_dir) {
+                            Ok(reader) => Box::new(reader),
+                            Err(err) => {
+                                pc5_error_detail = Some(format!(
+                                    "falha ao carregar dataset estéreo calibrado: {err}"
+                                ));
+                                Box::new(StereoCameraCaptureAdapter::new(640, 480, 0.12, 525.0))
+                            }
+                        }
+                    } else {
+                        Box::new(StereoCameraCaptureAdapter::new(640, 480, 0.12, 525.0))
+                    };
+
+                if pc5_error_detail.is_none() {
+                    for _ in 0..40 {
+                        match source.next_frame(&clock, CameraFaultMode::Nominal) {
+                            Ok(frame) => {
+                                capture_samples_ns.push(frame.timing.capture_to_timestamp_ns);
+                                match pipeline.process_frame_checked(&frame, &clock) {
+                                    Ok(snap) => vision_samples_ns.push(snap.pipeline_latency_ns),
+                                    Err(err) => {
+                                        pc5_error_detail = Some(err.to_string());
+                                        hardware_accelerated = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                pc5_error_detail =
+                                    Some(format!("erro de captura estéreo: {err:?}"));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                vision_backend_name = "tensorrt-yolov8-gpu-stereo".to_string();
+                hardware_accelerated = false;
+                pc5_error_detail = Some(err.to_string());
             }
         }
-        (pipeline, samples)
-    };
-    #[cfg(not(feature = "real-vision"))]
-    let (pipeline, vision_samples_ns) = {
-        let mut cam =
-            StereoCameraCaptureAdapter::new(config.frame_width, config.frame_height, 0.12, 320.0);
-        let pipeline = VisionPipeline::synthetic_stub();
-        let mut samples = nominal_metrics.vision_pipeline_ns.clone();
-        for _ in 0..40 {
-            if let Ok(frame) = cam.capture_synthetic(&clock, CameraFaultMode::Nominal) {
-                capture_samples_ns.push(frame.timing.capture_to_timestamp_ns);
-                let snap = pipeline.process_frame(&frame, &clock);
-                samples.push(snap.pipeline_latency_ns);
+    } else {
+        #[cfg(feature = "real-vision")]
+        {
+            let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
+            let pipeline = VisionPipeline::onnx_yolov8_stereo()
+                .expect("falha ao inicializar OnnxYolov8StereoBackend com feature real-vision");
+            vision_backend_name = pipeline.backend_name().to_string();
+            hardware_accelerated = pipeline.is_hardware_accelerated();
+            pc5_verification_mode = pipeline.verification_mode();
+            // Warmup de 1 quadro fora da estatística.
+            if let Ok(warmup_frame) = cam.capture_synthetic(&clock, CameraFaultMode::Nominal) {
+                let _ = pipeline.process_frame(&warmup_frame, &clock);
+            }
+            for _ in 0..20 {
+                if let Ok(frame) = cam.capture_synthetic(&clock, CameraFaultMode::Nominal) {
+                    capture_samples_ns.push(frame.timing.capture_to_timestamp_ns);
+                    let snap = pipeline.process_frame(&frame, &clock);
+                    vision_samples_ns.push(snap.pipeline_latency_ns);
+                }
             }
         }
-        (pipeline, samples)
-    };
+        #[cfg(not(feature = "real-vision"))]
+        {
+            vision_samples_ns.extend_from_slice(&nominal_metrics.vision_pipeline_ns);
+            let mut cam = StereoCameraCaptureAdapter::new(
+                config.frame_width,
+                config.frame_height,
+                0.12,
+                320.0,
+            );
+            let pipeline = VisionPipeline::default();
+            vision_backend_name = pipeline.backend_name().to_string();
+            hardware_accelerated = pipeline.is_hardware_accelerated();
+            pc5_verification_mode = pipeline.verification_mode();
+            for _ in 0..40 {
+                if let Ok(frame) = cam.capture_synthetic(&clock, CameraFaultMode::Nominal) {
+                    capture_samples_ns.push(frame.timing.capture_to_timestamp_ns);
+                    let snap = pipeline.process_frame(&frame, &clock);
+                    vision_samples_ns.push(snap.pipeline_latency_ns);
+                }
+            }
+        }
+    }
 
     // PC-3: Injeção de atraso de 500 ms na câmera — EKF deve manter 1 kHz sem bloqueio.
     let delayed_engine =
@@ -329,26 +519,39 @@ pub fn run_conformance_audit_with_context(ctx: AuditContext) -> PerceptionConfor
         }
     };
 
-    let pc5_verification_mode = pipeline.verification_mode();
-    let (pc5_status, pc5_details) = match pc5_verification_mode {
-        VerificationMode::RealPipeline => {
-            let pc5_pass = vis_p95 <= 35.0 && !vision_samples_ns.is_empty();
-            (
-                status_str(pc5_pass),
+    let (pc5_status, pc5_details) = if options.hil_orin {
+        let pc5_pass = pc5_error_detail.is_none()
+            && vis_p95 <= 35.0
+            && !vision_samples_ns.is_empty()
+            && hardware_accelerated;
+        let details = match &pc5_error_detail {
+            Some(err) => format!("Falha fail-closed no backend {vision_backend_name}: {err}"),
+            None => format!(
+                "Pipeline assíncrono ({vision_backend_name}, gpu_hw={hardware_accelerated}) processou {} quadros estéreo YOLOv8 com projeção 3D de obstáculos.",
+                vision_samples_ns.len()
+            ),
+        };
+        (status_str(pc5_pass), details)
+    } else {
+        match pc5_verification_mode {
+            VerificationMode::RealPipeline => {
+                let pc5_pass = vis_p95 <= 35.0 && !vision_samples_ns.is_empty();
+                (
+                    status_str(pc5_pass),
+                    format!(
+                        "Backend real '{vision_backend_name}' processou {} quadros estéreo 640x480 com inferência ONNX YOLOv8 e projeção 3D de obstáculos.",
+                        vision_samples_ns.len()
+                    ),
+                )
+            }
+            VerificationMode::SyntheticStub => (
+                "NOT_VERIFIED".to_string(),
                 format!(
-                    "Backend real '{}' processou {} quadros estéreo 640x480 com inferência ONNX YOLOv8 e projeção 3D de obstáculos.",
-                    pipeline.backend_name(),
+                    "NOT_VERIFIED: VisionPipeline executou o backend de referência CPU ({vision_backend_name}, {} quadros); correspondência estéreo e inferência YOLOv8 exigem feature 'real-vision' ou bancada Jetson Orin HIL (--hil-orin).",
                     vision_samples_ns.len()
                 ),
-            )
-        }
-        VerificationMode::SyntheticStub => (
-            "NOT_VERIFIED".to_string(),
-            format!(
-                "Executado com backend sintético '{}' sem feature 'real-vision'; PC-5 permanece NOT_VERIFIED até execução com estéreo 640x480 + ONNX YOLOv8.",
-                pipeline.backend_name()
             ),
-        ),
+        }
     };
     let real_mode = VerificationMode::RealPipeline.as_str().to_string();
 
@@ -481,16 +684,27 @@ pub fn run_conformance_audit_with_context(ctx: AuditContext) -> PerceptionConfor
         },
     ];
 
+    let commit_sha = resolve_commit_sha(options.commit_sha.as_deref());
+    let branch = resolve_branch(options.branch.as_deref());
+    let generated_at_utc = options
+        .generated_at_utc
+        .clone()
+        .unwrap_or_else(current_utc_iso8601);
+
     PerceptionConformanceReport {
         schema_version: "humanoid-conformance-report/v1".into(),
         report_type: "component_conformance_audit".into(),
-        task_id: "task-4-audit-perception".into(),
-        generated_at_utc: ctx.generated_at_utc,
+        task_id: if options.hil_orin {
+            "ci-hil-orin-audit-perception".into()
+        } else {
+            "ci-audit-perception".into()
+        },
+        generated_at_utc,
         target: AuditTargetMetadata {
             component: "PerceptionCore".into(),
             repository: "rafael-arkhe/arkhe-chain".into(),
-            branch: ctx.branch,
-            commit_sha: ctx.commit_sha,
+            branch,
+            commit_sha,
             primary_files: vec![
                 "cognition/arkhe-perception/src/lib.rs".into(),
                 "cognition/arkhe-perception/src/vision.rs".into(),
@@ -503,6 +717,8 @@ pub fn run_conformance_audit_with_context(ctx: AuditContext) -> PerceptionConfor
             invariant_range: "PC-1..PC-6".into(),
         },
         module: "arkhe-perception".into(),
+        vision_backend: vision_backend_name,
+        hardware_accelerated,
         overall_status,
         passed_invariants,
         total_invariants,

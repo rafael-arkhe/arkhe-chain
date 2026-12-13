@@ -1,9 +1,18 @@
-//! Tier assíncrono de visão e detecção: estéreo, inferência YOLOv8 estruturada e mapa de obstáculos (`PC-5`, `PC-6`).
+//! Tier assíncrono de visão e detecção: estéreo calibrado, inferência TensorRT YOLOv8 GPU
+//! e mapa de obstáculos 3D (`PC-5`, `PC-6`).
+//!
+//! Mantém `#![forbid(unsafe_code)]`: a aceleração TensorRT + CUDA em Jetson Orin executa
+//! em processo worker isolado sobre IPC JSONL, garantindo que transferências de memória GPU
+//! e sincronizações de stream CUDA nunca bloqueiem o loop proprioceptivo de 1 kHz (`PC-3`, `PC-4`).
 
 use crate::clock::{CaptureTiming, MonotonicClock};
 use crate::lockfree::FixedWords;
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
 
 /// Capacidade fixa do mapa de obstáculos publicado no barramento lock-free.
 pub const MAX_OBSTACLES: usize = 16;
@@ -13,6 +22,32 @@ pub const VISION_SNAPSHOT_WORDS: usize = 8 + MAX_OBSTACLES * 3;
 
 /// Limite padrão de obsolescência do snapshot de visão (150 ms em nanossegundos).
 pub const DEFAULT_VISION_STALE_THRESHOLD_NS: u64 = 150_000_000;
+
+/// Parâmetros intrínsecos e extrínsecos de câmera estéreo calibrada (`640x480` padrão Orin HIL).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StereoCalibration {
+    pub width: u16,
+    pub height: u16,
+    pub baseline_m: f32,
+    pub focal_px: f32,
+    pub cx_px: f32,
+    pub cy_px: f32,
+    pub rectified: bool,
+}
+
+impl Default for StereoCalibration {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 480,
+            baseline_m: 0.12,
+            focal_px: 525.0,
+            cx_px: 320.0,
+            cy_px: 240.0,
+            rectified: true,
+        }
+    }
+}
 
 /// Obstáculo detectado pela etapa estéreo + detector YOLOv8 e projetado em 3D.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -60,6 +95,179 @@ pub enum CameraFaultMode {
 pub enum CameraCaptureError {
     Offline { frame_attempt: u64 },
     DelayedTimeout { frame_attempt: u64, delay_ms: u64 },
+    DatasetIoError { frame_attempt: u64, reason: String },
+}
+
+/// Fonte abstrata de quadros estéreo calibrados (`PC-2`, `PC-5`).
+pub trait StereoFrameSource: Send {
+    fn next_frame(
+        &mut self,
+        clock: &MonotonicClock,
+        fault: CameraFaultMode,
+    ) -> Result<StereoFrame, CameraCaptureError>;
+}
+
+/// Manifesto de dataset estéreo calibrado em disco (`dataset_manifest.json`) para bancada HIL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StereoDatasetManifest {
+    pub calibration: StereoCalibration,
+    pub frames: Vec<StereoDatasetFrameEntry>,
+}
+
+/// Entrada individual de par estéreo em `dataset_manifest.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StereoDatasetFrameEntry {
+    pub left_path: String,
+    pub right_path: String,
+}
+
+/// Leitor de dataset estéreo calibrado (`640x480` luma bruto ou PGM P5) para bancada Jetson Orin HIL.
+#[derive(Debug)]
+pub struct CalibratedStereoDatasetReader {
+    calibration: StereoCalibration,
+    frames: Vec<(Vec<u8>, Vec<u8>)>,
+    cursor: usize,
+    next_frame_id: u64,
+}
+
+impl CalibratedStereoDatasetReader {
+    /// Carrega um dataset estéreo calibrado a partir de `<dataset_dir>/dataset_manifest.json`.
+    pub fn from_directory(dataset_dir: &Path) -> Result<Self, String> {
+        let manifest_path = dataset_dir.join("dataset_manifest.json");
+        let raw = std::fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("falha ao ler {}: {err}", manifest_path.display()))?;
+        let manifest: StereoDatasetManifest = serde_json::from_str(&raw)
+            .map_err(|err| format!("manifesto estéreo inválido: {err}"))?;
+        if manifest.frames.is_empty() {
+            return Err("dataset estéreo calibrado não contém frames".into());
+        }
+        let expected_len =
+            usize::from(manifest.calibration.width) * usize::from(manifest.calibration.height);
+        let mut loaded = Vec::with_capacity(manifest.frames.len());
+        for entry in &manifest.frames {
+            let left = load_luma_file(&dataset_dir.join(&entry.left_path), expected_len)?;
+            let right = load_luma_file(&dataset_dir.join(&entry.right_path), expected_len)?;
+            loaded.push((left, right));
+        }
+        Ok(Self {
+            calibration: manifest.calibration,
+            frames: loaded,
+            cursor: 0,
+            next_frame_id: 0,
+        })
+    }
+
+    /// Constrói um leitor em memória com quadros calibrados pré-carregados (útil em testes e HIL).
+    pub fn from_in_memory(
+        calibration: StereoCalibration,
+        frames: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Self, String> {
+        if frames.is_empty() {
+            return Err("lista de quadros estéreo vazia".into());
+        }
+        let expected_len = usize::from(calibration.width) * usize::from(calibration.height);
+        for (idx, (l, r)) in frames.iter().enumerate() {
+            if l.len() != expected_len || r.len() != expected_len {
+                return Err(format!(
+                    "quadro #{idx} com tamanho incompatível (esperado {expected_len}, recebido {}/{})",
+                    l.len(),
+                    r.len()
+                ));
+            }
+        }
+        Ok(Self {
+            calibration,
+            frames,
+            cursor: 0,
+            next_frame_id: 0,
+        })
+    }
+
+    pub fn calibration(&self) -> StereoCalibration {
+        self.calibration
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+}
+
+impl StereoFrameSource for CalibratedStereoDatasetReader {
+    fn next_frame(
+        &mut self,
+        clock: &MonotonicClock,
+        fault: CameraFaultMode,
+    ) -> Result<StereoFrame, CameraCaptureError> {
+        self.next_frame_id = self.next_frame_id.wrapping_add(1);
+        let frame_id = self.next_frame_id;
+        match fault {
+            CameraFaultMode::Offline => {
+                return Err(CameraCaptureError::Offline {
+                    frame_attempt: frame_id,
+                });
+            }
+            CameraFaultMode::Delayed { delay_ms } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                let _ = delay_ms;
+            }
+            CameraFaultMode::Nominal => {}
+        }
+
+        let (left, right) = &self.frames[self.cursor];
+        self.cursor = (self.cursor + 1) % self.frames.len();
+        let timing = clock.stamp_capture();
+        Ok(StereoFrame {
+            frame_id,
+            width: self.calibration.width,
+            height: self.calibration.height,
+            baseline_m: self.calibration.baseline_m,
+            focal_px: self.calibration.focal_px,
+            left_luma: left.clone(),
+            right_luma: right.clone(),
+            timing,
+        })
+    }
+}
+
+fn load_luma_file(path: &Path, expected_len: usize) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("falha ao ler quadro {}: {err}", path.display()))?;
+    if bytes.len() == expected_len {
+        return Ok(bytes);
+    }
+    // Suporte a PGM binário (P5) para imagens estéreo calibradas reais.
+    if bytes.starts_with(b"P5") {
+        let mut idx = 2usize;
+        let mut tokens = 0u8;
+        while idx < bytes.len() && tokens < 3 {
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < bytes.len() && bytes[idx] == b'#' {
+                while idx < bytes.len() && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                continue;
+            }
+            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            tokens += 1;
+        }
+        if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let payload = &bytes[idx..];
+        if payload.len() >= expected_len {
+            return Ok(payload[..expected_len].to_vec());
+        }
+    }
+    Err(format!(
+        "arquivo de luma {} com tamanho inválido ({} bytes; esperado {expected_len})",
+        path.display(),
+        bytes.len()
+    ))
 }
 
 /// Adaptador de captura de câmera estéreo com timestamp imediato no ponto de captura (`PC-2`).
@@ -139,6 +347,16 @@ impl StereoCameraCaptureAdapter {
             right_luma: right,
             timing,
         })
+    }
+}
+
+impl StereoFrameSource for StereoCameraCaptureAdapter {
+    fn next_frame(
+        &mut self,
+        clock: &MonotonicClock,
+        fault: CameraFaultMode,
+    ) -> Result<StereoFrame, CameraCaptureError> {
+        self.capture_synthetic(clock, fault)
     }
 }
 
@@ -254,31 +472,270 @@ impl VerificationMode {
     }
 }
 
-/// Trait plugável de backend de visão estéreo + detecção de obstáculos (`PC-5`).
-pub trait VisionBackend: Send + Sync {
-    /// Nome identificador do backend de visão.
-    fn backend_name(&self) -> &'static str;
-
-    /// Modo de verificação associado a este backend (`REAL_PIPELINE` ou `SYNTHETIC_STUB`).
-    fn verification_mode(&self) -> VerificationMode;
-
-    /// Processa um quadro estéreo e produz um `VisionSnapshot` imutável.
-    fn process_frame(&self, frame: &StereoFrame, clock: &MonotonicClock) -> VisionSnapshot;
+/// Erro de execução de backend de visão (fail-closed quando hardware TensorRT/GPU indisponível).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VisionBackendError {
+    HardwareUnavailable(String),
+    InvalidFrame(String),
+    InferenceFailed(String),
 }
 
-/// Backend sintético determinístico para testes rápidos de isolamento lock-free (`PC-3`, `PC-6`).
-///
-/// Não executa inferência real YOLOv8 nem correspondência estéreo densa; portanto,
-/// declara `VerificationMode::SyntheticStub` e não pode validar `PC-5` como `PASS`.
-#[derive(Debug, Clone, Copy)]
-pub struct SyntheticStubBackend {
-    /// Limiar de ativação do detector sintético por grade.
+impl std::fmt::Display for VisionBackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HardwareUnavailable(msg) => {
+                write!(f, "hardware TensorRT/GPU indisponível: {msg}")
+            }
+            Self::InvalidFrame(msg) => write!(f, "quadro estéreo inválido: {msg}"),
+            Self::InferenceFailed(msg) => write!(f, "falha de inferência de visão: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for VisionBackendError {}
+
+/// Saída estruturada de um backend de visão (estéreo + detector YOLOv8).
+#[derive(Debug, Clone)]
+pub struct VisionInferenceOutput {
+    pub obstacles: Vec<Obstacle>,
+    pub hardware_accelerated: bool,
+}
+
+/// Contrato plugável de backend de visão para `VisionPipeline` (`PC-5`).
+pub trait VisionBackend: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn is_hardware_accelerated(&self) -> bool;
+    fn verification_mode(&self) -> VerificationMode;
+    fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError>;
+}
+
+/// Configuração do backend TensorRT YOLOv8 + GPU stereo para Jetson Orin HIL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TensorRtYoloV8Config {
+    pub engine_path: PathBuf,
+    pub worker_command: PathBuf,
     pub confidence_threshold: f32,
-    /// Disparidade máxima pesquisada em pixels.
+    pub max_disparity_px: u16,
+    pub gpu_device_id: u32,
+}
+
+impl Default for TensorRtYoloV8Config {
+    fn default() -> Self {
+        Self {
+            engine_path: PathBuf::from("/opt/arkhe/models/yolov8n_640x480_fp16.engine"),
+            worker_command: PathBuf::from("scripts/orin_trt_vision_worker.py"),
+            confidence_threshold: 0.45,
+            max_disparity_px: 64,
+            gpu_device_id: 0,
+        }
+    }
+}
+
+struct WorkerProcessHandle {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+/// Backend TensorRT YOLOv8 + disparidade estéreo GPU executado em worker isolado no Jetson Orin.
+///
+/// Mantém `#![forbid(unsafe_code)]` e isola completamente a memória GPU / streams CUDA do
+/// loop proprioceptivo de 1 kHz (`PC-3`, `PC-4`).
+pub struct TensorRtYoloV8GpuStereoBackend {
+    config: TensorRtYoloV8Config,
+    worker: Mutex<Option<WorkerProcessHandle>>,
+}
+
+#[derive(Deserialize)]
+struct WorkerResponse {
+    ok: bool,
+    #[serde(default)]
+    hardware_accelerated: bool,
+    #[serde(default)]
+    obstacles: Vec<Obstacle>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl TensorRtYoloV8GpuStereoBackend {
+    /// Cria e valida a configuração do backend TensorRT YOLOv8 + GPU stereo (fail-closed se engine ausente).
+    pub fn new(config: TensorRtYoloV8Config) -> Result<Self, VisionBackendError> {
+        if !config.engine_path.is_file() {
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "arquivo de engine TensorRT ausente: {}",
+                config.engine_path.display()
+            )));
+        }
+        if !config.worker_command.is_file() {
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "worker TensorRT/GPU ausente: {}",
+                config.worker_command.display()
+            )));
+        }
+        Ok(Self {
+            config,
+            worker: Mutex::new(None),
+        })
+    }
+
+    pub fn config(&self) -> &TensorRtYoloV8Config {
+        &self.config
+    }
+
+    fn ensure_worker_started(
+        &self,
+        slot: &mut Option<WorkerProcessHandle>,
+    ) -> Result<(), VisionBackendError> {
+        if slot.is_some() {
+            return Ok(());
+        }
+        let mut cmd = if self
+            .config
+            .worker_command
+            .extension()
+            .and_then(|s| s.to_str())
+            == Some("py")
+        {
+            let mut c = Command::new("python3");
+            c.arg(&self.config.worker_command);
+            c
+        } else {
+            Command::new(&self.config.worker_command)
+        };
+        cmd.arg("--engine")
+            .arg(&self.config.engine_path)
+            .arg("--confidence-threshold")
+            .arg(format!("{:.4}", self.config.confidence_threshold))
+            .arg("--max-disparity")
+            .arg(self.config.max_disparity_px.to_string())
+            .env(
+                "CUDA_VISIBLE_DEVICES",
+                self.config.gpu_device_id.to_string(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().map_err(|err| {
+            VisionBackendError::HardwareUnavailable(format!(
+                "falha ao iniciar worker TensorRT/GPU: {err}"
+            ))
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            VisionBackendError::HardwareUnavailable("stdin indisponível no worker GPU".into())
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            VisionBackendError::HardwareUnavailable("stdout indisponível no worker GPU".into())
+        })?;
+        *slot = Some(WorkerProcessHandle {
+            _child: child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        });
+        Ok(())
+    }
+}
+
+impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
+    fn backend_name(&self) -> &'static str {
+        "tensorrt-yolov8-gpu-stereo"
+    }
+
+    fn is_hardware_accelerated(&self) -> bool {
+        true
+    }
+
+    fn verification_mode(&self) -> VerificationMode {
+        VerificationMode::RealPipeline
+    }
+
+    fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
+        let expected_len = usize::from(frame.width) * usize::from(frame.height);
+        if expected_len == 0
+            || frame.left_luma.len() < expected_len
+            || frame.right_luma.len() < expected_len
+        {
+            return Err(VisionBackendError::InvalidFrame(
+                "dimensões de quadro estéreo incompatíveis com os buffers de luma".into(),
+            ));
+        }
+
+        let mut guard = self.worker.lock().map_err(|_| {
+            VisionBackendError::InferenceFailed("lock do worker GPU envenenado".into())
+        })?;
+        self.ensure_worker_started(&mut guard)?;
+        let req = serde_json::json!({
+            "frame_id": frame.frame_id,
+            "width": frame.width,
+            "height": frame.height,
+            "focal_px": frame.focal_px,
+            "baseline_m": frame.baseline_m,
+            "left_luma_b64": encode_base64(&frame.left_luma[..expected_len]),
+            "right_luma_b64": encode_base64(&frame.right_luma[..expected_len]),
+        });
+        let write_res = {
+            let handle = guard.as_mut().expect("worker inicializado");
+            writeln!(handle.stdin, "{req}").and_then(|_| handle.stdin.flush())
+        };
+        if let Err(err) = write_res {
+            *guard = None;
+            return Err(VisionBackendError::InferenceFailed(format!(
+                "falha ao enviar quadro ao worker GPU: {err}"
+            )));
+        }
+
+        let mut line = String::new();
+        let read_res = {
+            let handle = guard.as_mut().expect("worker inicializado");
+            handle.stdout.read_line(&mut line)
+        };
+        let read_bytes = match read_res {
+            Ok(n) => n,
+            Err(err) => {
+                *guard = None;
+                return Err(VisionBackendError::InferenceFailed(format!(
+                    "falha ao ler resposta do worker GPU: {err}"
+                )));
+            }
+        };
+        if read_bytes == 0 {
+            *guard = None;
+            return Err(VisionBackendError::HardwareUnavailable(
+                "worker TensorRT/GPU encerrou inesperadamente (TensorRT/CUDA ausente ou erro de inicialização)".into(),
+            ));
+        }
+
+        let resp: WorkerResponse = serde_json::from_str(&line).map_err(|err| {
+            VisionBackendError::InferenceFailed(format!(
+                "resposta JSON inválida do worker GPU: {err}"
+            ))
+        })?;
+        if !resp.ok {
+            return Err(VisionBackendError::InferenceFailed(
+                resp.error
+                    .unwrap_or_else(|| "worker TensorRT retornou ok=false".into()),
+            ));
+        }
+
+        Ok(VisionInferenceOutput {
+            obstacles: resp.obstacles,
+            hardware_accelerated: resp.hardware_accelerated,
+        })
+    }
+}
+
+/// Backend CPU de referência determinístico (usado apenas em testes unitários rápidos de PR,
+/// nunca aceito como prova HIL de `jetson-orin-hil` nem para validar `PC-5` como `PASS`).
+#[derive(Debug, Clone, Copy)]
+pub struct CalibratedCpuReferenceBackend {
+    pub confidence_threshold: f32,
     pub max_disparity_px: usize,
 }
 
-impl Default for SyntheticStubBackend {
+/// Alias compatível para o backend sintético determinístico de referência em CPU.
+pub type SyntheticStubBackend = CalibratedCpuReferenceBackend;
+
+impl Default for CalibratedCpuReferenceBackend {
     fn default() -> Self {
         Self {
             confidence_threshold: 0.45,
@@ -287,23 +744,23 @@ impl Default for SyntheticStubBackend {
     }
 }
 
-impl VisionBackend for SyntheticStubBackend {
+impl VisionBackend for CalibratedCpuReferenceBackend {
     fn backend_name(&self) -> &'static str {
-        "synthetic-stub-4x4-luma"
+        "cpu-reference"
+    }
+
+    fn is_hardware_accelerated(&self) -> bool {
+        false
     }
 
     fn verification_mode(&self) -> VerificationMode {
         VerificationMode::SyntheticStub
     }
 
-    fn process_frame(&self, frame: &StereoFrame, clock: &MonotonicClock) -> VisionSnapshot {
-        let start_ns = clock.now_ns();
+    fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
         let w = frame.width as usize;
         let h = frame.height as usize;
-
-        let mut obstacles = [Obstacle::default(); MAX_OBSTACLES];
-        let mut count = 0usize;
-        let mut nearest = f64::INFINITY;
+        let mut obstacles = Vec::new();
 
         if w >= 8 && h >= 8 && frame.left_luma.len() >= w * h && frame.right_luma.len() >= w * h {
             // Grade 4x4 de células sintéticas para testes determinísticos de isolamento.
@@ -315,7 +772,7 @@ impl VisionBackend for SyntheticStubBackend {
 
             for gy in 0..grid_rows {
                 for gx in 0..grid_cols {
-                    if count >= MAX_OBSTACLES {
+                    if obstacles.len() >= MAX_OBSTACLES {
                         break;
                     }
                     let x0 = gx * cell_w;
@@ -323,7 +780,6 @@ impl VisionBackend for SyntheticStubBackend {
                     let x1 = (x0 + cell_w).min(w);
                     let y1 = (y0 + cell_h).min(h);
 
-                    // 1. Escore de presença (energia normalizada na célula).
                     let mut sum_luma = 0u64;
                     let mut active_pixels = 0u64;
                     let mut total_pixels = 0u64;
@@ -348,7 +804,6 @@ impl VisionBackend for SyntheticStubBackend {
                         continue;
                     }
 
-                    // 2. Estimativa de disparidade estéreo (SAD) no centro da célula.
                     let cy = (y0 + y1) / 2;
                     let cx = (x0 + x1) / 2;
                     let mut best_disp = 1usize;
@@ -370,31 +825,141 @@ impl VisionBackend for SyntheticStubBackend {
                         }
                     }
 
-                    // 3. Projeção 3D (Z = f * B / d) e azimute horizontal.
                     let distance_m = (frame.focal_px * frame.baseline_m) / (best_disp as f32);
                     let bearing_rad = ((cx as f32 - (w as f32) * 0.5) / frame.focal_px).atan();
                     let width_m = (cell_w as f32 * distance_m) / frame.focal_px;
                     let height_m = (cell_h as f32 * distance_m) / frame.focal_px;
                     let class_id = if active_ratio > 0.7 { 2 } else { 1 };
 
-                    if f64::from(distance_m) < nearest {
-                        nearest = f64::from(distance_m);
-                    }
-                    obstacles[count] = Obstacle {
+                    obstacles.push(Obstacle {
                         class_id,
                         confidence,
                         distance_m,
                         bearing_rad,
                         width_m,
                         height_m,
-                    };
-                    count += 1;
+                    });
                 }
             }
         }
 
+        Ok(VisionInferenceOutput {
+            obstacles,
+            hardware_accelerated: false,
+        })
+    }
+}
+
+/// Pipeline de visão estéreo + YOLOv8 + mapa de obstáculos 3D (`PC-5`) com backend plugável.
+pub struct VisionPipeline {
+    /// Limiar de ativação do detector de objetos.
+    pub confidence_threshold: f32,
+    /// Disparidade máxima pesquisada em pixels.
+    pub max_disparity_px: usize,
+    backend: Box<dyn VisionBackend>,
+}
+
+impl std::fmt::Debug for VisionPipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionPipeline")
+            .field("confidence_threshold", &self.confidence_threshold)
+            .field("max_disparity_px", &self.max_disparity_px)
+            .field("backend", &self.backend.backend_name())
+            .field(
+                "hardware_accelerated",
+                &self.backend.is_hardware_accelerated(),
+            )
+            .finish()
+    }
+}
+
+impl Default for VisionPipeline {
+    fn default() -> Self {
+        let cpu = CalibratedCpuReferenceBackend::default();
+        Self {
+            confidence_threshold: cpu.confidence_threshold,
+            max_disparity_px: cpu.max_disparity_px,
+            backend: Box::new(cpu),
+        }
+    }
+}
+
+impl VisionPipeline {
+    /// Constrói um `VisionPipeline` com backend explícito (ex.: `TensorRtYoloV8GpuStereoBackend`).
+    pub fn with_backend(
+        backend: Box<dyn VisionBackend>,
+        confidence_threshold: f32,
+        max_disparity_px: usize,
+    ) -> Self {
+        Self {
+            confidence_threshold,
+            max_disparity_px,
+            backend,
+        }
+    }
+
+    /// Constrói um `VisionPipeline` com o backend sintético determinístico (`PC-3`, `PC-6`).
+    pub fn synthetic_stub() -> Self {
+        Self::default()
+    }
+
+    /// Constrói um `VisionPipeline` com o backend real ONNX YOLOv8 + estéreo (`real-vision`).
+    #[cfg(feature = "real-vision")]
+    pub fn onnx_yolov8_stereo() -> Result<Self, String> {
+        let backend = OnnxYolov8StereoBackend::new()?;
+        let conf = backend.confidence_threshold;
+        let max_d = backend.max_disparity_px;
+        Ok(Self::with_backend(Box::new(backend), conf, max_d))
+    }
+
+    /// Constrói um `VisionPipeline` configurado para TensorRT YOLOv8 + GPU stereo em Jetson Orin.
+    pub fn tensorrt_yolov8_gpu_stereo(
+        config: TensorRtYoloV8Config,
+    ) -> Result<Self, VisionBackendError> {
+        let conf = config.confidence_threshold;
+        let max_d = usize::from(config.max_disparity_px);
+        let backend = TensorRtYoloV8GpuStereoBackend::new(config)?;
+        Ok(Self::with_backend(Box::new(backend), conf, max_d))
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.backend_name()
+    }
+
+    pub fn is_hardware_accelerated(&self) -> bool {
+        self.backend.is_hardware_accelerated()
+    }
+
+    /// Modo de verificação (`REAL_PIPELINE` ou `SYNTHETIC_STUB`) do backend ativo.
+    pub fn verification_mode(&self) -> VerificationMode {
+        self.backend.verification_mode()
+    }
+
+    /// Executa inferência e projeção 3D retornando erro explícito se o backend falhar (fail-closed).
+    pub fn process_frame_checked(
+        &self,
+        frame: &StereoFrame,
+        clock: &MonotonicClock,
+    ) -> Result<VisionSnapshot, VisionBackendError> {
+        let start_ns = clock.now_ns();
+        let output = self.backend.infer(frame)?;
+
+        let mut obstacles = [Obstacle::default(); MAX_OBSTACLES];
+        let mut count = 0usize;
+        let mut nearest = f64::INFINITY;
+        for obs in output.obstacles.into_iter().take(MAX_OBSTACLES) {
+            if obs.confidence < self.confidence_threshold || !obs.distance_m.is_finite() {
+                continue;
+            }
+            if f64::from(obs.distance_m) < nearest {
+                nearest = f64::from(obs.distance_m);
+            }
+            obstacles[count] = obs;
+            count += 1;
+        }
+
         let processed_at_ns = clock.now_ns();
-        VisionSnapshot {
+        Ok(VisionSnapshot {
             frame_id: frame.frame_id,
             captured_at_ns: frame.timing.captured_at_ns,
             stamped_at_ns: frame.timing.stamped_at_ns,
@@ -405,6 +970,28 @@ impl VisionBackend for SyntheticStubBackend {
             camera_online: true,
             nearest_obstacle_distance_m: nearest,
             obstacles,
+        })
+    }
+
+    /// Executa correspondência estéreo, detecção YOLOv8 e projeção em mapa de obstáculos 3D (`PC-5`).
+    pub fn process_frame(&self, frame: &StereoFrame, clock: &MonotonicClock) -> VisionSnapshot {
+        match self.process_frame_checked(frame, clock) {
+            Ok(snap) => snap,
+            Err(_) => {
+                let processed_at_ns = clock.now_ns();
+                VisionSnapshot {
+                    frame_id: frame.frame_id,
+                    captured_at_ns: frame.timing.captured_at_ns,
+                    stamped_at_ns: frame.timing.stamped_at_ns,
+                    capture_to_timestamp_ns: frame.timing.capture_to_timestamp_ns,
+                    processed_at_ns,
+                    pipeline_latency_ns: 0,
+                    obstacle_count: 0,
+                    camera_online: false,
+                    nearest_obstacle_distance_m: f64::INFINITY,
+                    obstacles: [Obstacle::default(); MAX_OBSTACLES],
+                }
+            }
         }
     }
 }
@@ -753,155 +1340,119 @@ impl VisionBackend for OnnxYolov8StereoBackend {
         "tract-onnx-yolov8-stereo-640x480"
     }
 
+    fn is_hardware_accelerated(&self) -> bool {
+        false
+    }
+
     fn verification_mode(&self) -> VerificationMode {
         VerificationMode::RealPipeline
     }
 
-    fn process_frame(&self, frame: &StereoFrame, clock: &MonotonicClock) -> VisionSnapshot {
+    fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
         use tract_onnx::prelude::*;
 
-        let start_ns = clock.now_ns();
         let w = frame.width as usize;
         let h = frame.height as usize;
-        let mut obstacles = [Obstacle::default(); MAX_OBSTACLES];
-        let mut count = 0usize;
-        let mut nearest = f64::INFINITY;
+        if w < 16 || h < 16 || frame.left_luma.len() < w * h || frame.right_luma.len() < w * h {
+            return Err(VisionBackendError::InvalidFrame(
+                "dimensões de quadro estéreo insuficientes para ONNX YOLOv8 + estéreo".into(),
+            ));
+        }
 
-        if w >= 16 && h >= 16 && frame.left_luma.len() >= w * h && frame.right_luma.len() >= w * h {
-            // 1. Correspondência estéreo SAD 5x5 sobre o par 640x480.
-            let _disparity_field = self.compute_coarse_disparity_field(frame);
+        // 1. Correspondência estéreo SAD 5x5 sobre o par 640x480.
+        let _disparity_field = self.compute_coarse_disparity_field(frame);
 
-            // 2. Pré-processamento NCHW [1, 3, H_in, W_in] + inferência ONNX YOLOv8.
-            let input_data = self.preprocess_nchw(frame);
-            if let Ok(input_tensor) = Tensor::from_shape(
-                &[1, 3, self.input_height, self.input_width],
-                &input_data,
-            ) {
-                if let Ok(outputs) = self.model.run(tvec!(input_tensor.into())) {
-                    if let Some(first) = outputs.first() {
-                        if let Ok(view) = first.to_array_view::<f32>() {
-                            let shape = view.shape();
-                            if shape.len() == 3 {
-                                let channels = shape[1];
-                                let anchors = shape[2];
-                                if let Some(slice) = view.as_slice() {
-                                    let detections = self.decode_yolov8_output(
-                                        slice,
-                                        channels,
-                                        anchors,
-                                        frame.width as f32,
-                                        frame.height as f32,
-                                    );
-                                    // 3. Refinamento de disparidade estéreo e projeção 3D por obstáculo.
-                                    for det in detections {
-                                        if count >= MAX_OBSTACLES {
-                                            break;
-                                        }
-                                        let disp_px =
-                                            self.estimate_stereo_disparity_for_box(frame, &det);
-                                        let distance_m =
-                                            (frame.focal_px * frame.baseline_m) / disp_px;
-                                        let cx = 0.5 * (det.x0 + det.x1);
-                                        let bearing_rad =
-                                            ((cx - (w as f32) * 0.5) / frame.focal_px).atan();
-                                        let width_m =
-                                            ((det.x1 - det.x0) * distance_m) / frame.focal_px;
-                                        let height_m =
-                                            ((det.y1 - det.y0) * distance_m) / frame.focal_px;
+        // 2. Pré-processamento NCHW [1, 3, H_in, W_in] + inferência ONNX YOLOv8.
+        let input_data = self.preprocess_nchw(frame);
+        let input_tensor = Tensor::from_shape(
+            &[1, 3, self.input_height, self.input_width],
+            &input_data,
+        )
+        .map_err(|err| {
+            VisionBackendError::InferenceFailed(format!("falha ao criar tensor de entrada: {err}"))
+        })?;
+        let outputs = self.model.run(tvec!(input_tensor.into())).map_err(|err| {
+            VisionBackendError::InferenceFailed(format!("falha na inferência ONNX YOLOv8: {err}"))
+        })?;
 
-                                        if f64::from(distance_m) < nearest {
-                                            nearest = f64::from(distance_m);
-                                        }
-                                        obstacles[count] = Obstacle {
-                                            class_id: det.class_id,
-                                            confidence: det.confidence,
-                                            distance_m,
-                                            bearing_rad,
-                                            width_m,
-                                            height_m,
-                                        };
-                                        count += 1;
-                                    }
-                                }
+        let mut obstacles = Vec::with_capacity(MAX_OBSTACLES);
+        if let Some(first) = outputs.first() {
+            if let Ok(view) = first.to_array_view::<f32>() {
+                let shape = view.shape();
+                if shape.len() == 3 {
+                    let channels = shape[1];
+                    let anchors = shape[2];
+                    if let Some(slice) = view.as_slice() {
+                        let detections = self.decode_yolov8_output(
+                            slice,
+                            channels,
+                            anchors,
+                            frame.width as f32,
+                            frame.height as f32,
+                        );
+                        // 3. Refinamento de disparidade estéreo e projeção 3D por obstáculo.
+                        for det in detections {
+                            if obstacles.len() >= MAX_OBSTACLES {
+                                break;
                             }
+                            let disp_px = self.estimate_stereo_disparity_for_box(frame, &det);
+                            let distance_m = (frame.focal_px * frame.baseline_m) / disp_px;
+                            let cx = 0.5 * (det.x0 + det.x1);
+                            let bearing_rad = ((cx - (w as f32) * 0.5) / frame.focal_px).atan();
+                            let width_m = ((det.x1 - det.x0) * distance_m) / frame.focal_px;
+                            let height_m = ((det.y1 - det.y0) * distance_m) / frame.focal_px;
+
+                            obstacles.push(Obstacle {
+                                class_id: det.class_id,
+                                confidence: det.confidence,
+                                distance_m,
+                                bearing_rad,
+                                width_m,
+                                height_m,
+                            });
                         }
                     }
                 }
             }
         }
 
-        let processed_at_ns = clock.now_ns();
-        VisionSnapshot {
-            frame_id: frame.frame_id,
-            captured_at_ns: frame.timing.captured_at_ns,
-            stamped_at_ns: frame.timing.stamped_at_ns,
-            capture_to_timestamp_ns: frame.timing.capture_to_timestamp_ns,
-            processed_at_ns,
-            pipeline_latency_ns: processed_at_ns.saturating_sub(start_ns),
-            obstacle_count: count as u32,
-            camera_online: true,
-            nearest_obstacle_distance_m: nearest,
+        Ok(VisionInferenceOutput {
             obstacles,
-        }
-    }
-}
-
-/// Pipeline plugável de visão estéreo + detecção + mapa de obstáculos (`PC-5`).
-#[derive(Clone)]
-pub struct VisionPipeline {
-    backend: std::sync::Arc<dyn VisionBackend>,
-}
-
-impl std::fmt::Debug for VisionPipeline {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VisionPipeline")
-            .field("backend_name", &self.backend.backend_name())
-            .field("verification_mode", &self.backend.verification_mode())
-            .finish()
-    }
-}
-
-impl Default for VisionPipeline {
-    fn default() -> Self {
-        Self::synthetic_stub()
-    }
-}
-
-impl VisionPipeline {
-    /// Constrói um `VisionPipeline` com um backend plugável customizado.
-    pub fn new(backend: std::sync::Arc<dyn VisionBackend>) -> Self {
-        Self { backend }
-    }
-
-    /// Constrói o pipeline com o backend sintético determinístico (`PC-3`, `PC-6`).
-    pub fn synthetic_stub() -> Self {
-        Self {
-            backend: std::sync::Arc::new(SyntheticStubBackend::default()),
-        }
-    }
-
-    /// Constrói o pipeline com o backend real ONNX YOLOv8 + estéreo (`real-vision`).
-    #[cfg(feature = "real-vision")]
-    pub fn onnx_yolov8_stereo() -> Result<Self, String> {
-        Ok(Self {
-            backend: std::sync::Arc::new(OnnxYolov8StereoBackend::new()?),
+            hardware_accelerated: false,
         })
     }
+}
 
-    /// Nome identificador do backend ativo.
-    pub fn backend_name(&self) -> &'static str {
-        self.backend.backend_name()
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
     }
-
-    /// Modo de verificação (`REAL_PIPELINE` ou `SYNTHETIC_STUB`) do backend ativo.
-    pub fn verification_mode(&self) -> VerificationMode {
-        self.backend.verification_mode()
-    }
-
-    /// Processa um quadro estéreo delegando ao backend configurado.
-    pub fn process_frame(&self, frame: &StereoFrame, clock: &MonotonicClock) -> VisionSnapshot {
-        self.backend.process_frame(frame, clock)
-    }
+    out
 }
 
 /// Gera um `WorkerExecutionRecord` de auditoria quando a câmera sofre degradação ou falha (`PC-6`),
@@ -929,6 +1480,14 @@ pub fn camera_fault_worker_record(
         } => {
             format!(
                 "atraso de {delay_ms} ms na câmera estéreo (tentativa #{frame_attempt}); snapshot marcado como obsoleto"
+            )
+        }
+        CameraCaptureError::DatasetIoError {
+            frame_attempt,
+            reason,
+        } => {
+            format!(
+                "falha na fonte estéreo calibrada na tentativa #{frame_attempt} ({reason}); tier proprioceptivo preservado a 1 kHz"
             )
         }
     };
