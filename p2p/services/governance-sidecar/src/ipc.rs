@@ -112,13 +112,32 @@ pub async fn dispatch_request(
                     message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
                 };
             }
+            let sidecar_pubkey_hex = guard.sidecar_pubkey_hex();
+            let key_ok = !sidecar_pubkey_hex.is_empty();
+            let quorum_ok = guard.human_quorum_threshold() <= guard.human_operator_count();
+            let mut components = BTreeMap::new();
+            components.insert(
+                "ledger_chain".to_string(),
+                arkhe_health::ComponentStatus::from_ready(true),
+            );
+            components.insert(
+                "signing_key".to_string(),
+                arkhe_health::ComponentStatus::from_ready(key_ok),
+            );
+            components.insert(
+                "quorum_config".to_string(),
+                arkhe_health::ComponentStatus::from_ready(quorum_ok),
+            );
+            let ready = components.values().all(|s| s.is_ready());
             IpcResponse::Health {
-                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                sidecar_pubkey_hex,
                 validator_count: guard.validator_count(),
                 human_operator_count: guard.human_operator_count(),
                 human_quorum_threshold: guard.human_quorum_threshold(),
                 ledger_len: guard.ledger().len(),
                 ledger_head_hash: guard.ledger().head_hash().to_hex(),
+                ready,
+                components,
             }
         }
         IpcRequest::EvaluateGate {

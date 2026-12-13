@@ -7,6 +7,7 @@
 //!   available; otherwise falls back to the in-memory corpus (logged).
 //! - Identity defaults to Keycloak JWT; dev-header mode requires explicit opt-in.
 
+use arkhe_ask::events::AskCustodyConfig;
 use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::pgvector::PgVectorStore;
@@ -133,9 +134,9 @@ async fn main() {
     };
     let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
-    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(30));
+    let mut outbox_worker = None;
     let custody = AskCustodyConfig::from_env()
         .unwrap_or_else(|e| panic!("arkhe-ask custody configuration: {e}"))
         .map(Arc::new);

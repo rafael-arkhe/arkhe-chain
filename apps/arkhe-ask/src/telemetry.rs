@@ -1,41 +1,15 @@
 //! Public low-cardinality HTTP metrics and OTLP request/pipeline spans.
 //! Query strings, bodies, JWTs and tenant identifiers are not telemetry attributes.
-use axum::{
-    extract::{MatchedPath, Request},
-    middleware::{self, Next},
-    response::Response,
-    routing::get,
-    Router,
-};
-use axum_prometheus::{EndpointLabel, PrometheusMetricLayerBuilder};
-use metrics_exporter_prometheus::PrometheusHandle;
-use opentelemetry::{
-    global,
-    metrics::{Counter, Histogram},
-    propagation::Extractor,
-    trace::TracerProvider,
-    KeyValue,
-};
-use opentelemetry_sdk::{
-    metrics::{PeriodicReader, SdkMeterProvider},
-    propagation::TraceContextPropagator,
-    trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider},
-    Resource,
-};
-use std::{collections::HashMap, sync::OnceLock, time::Instant};
-use tracing::Instrument;
-use tracing_opentelemetry::OpenTelemetrySpanExt;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use axum::Router;
 use std::sync::Once;
 
 pub use arkhe_telemetry::{capture_context, restore_parent, shutdown_signal, TelemetryGuard};
 
-fn metrics() -> &'static PrometheusHandle {
-    let handle = arkhe_observability::prometheus_handle();
-    static DESCRIBED: OnceLock<()> = OnceLock::new();
-    DESCRIBED.get_or_init(|| {
+fn describe_ask_metrics() {
+    static DESCRIBED: Once = Once::new();
+    DESCRIBED.call_once(|| {
+        let _ = arkhe_telemetry::metrics_handle();
         metrics::describe_counter!(
             "arkhe_gate_decisions_total",
             "Citation support gate outcomes, independent of HTTP journal success"
@@ -53,7 +27,6 @@ fn metrics() -> &'static PrometheusHandle {
             "Kafka consumer offset lag between partition high watermark and durable cursor"
         );
     });
-    handle
 }
 
 pub fn record_outbox_pending_rows(pending: u64) {
@@ -66,33 +39,6 @@ pub fn record_outbox_worker_retry(stage: &'static str) {
 
 pub fn record_kafka_consumer_offset_lag(lag: u64) {
     metrics::gauge!("arkhe_kafka_consumer_offset_lag").set(lag as f64);
-}
-pub fn instrument(app: Router) -> Router {
-    let handle = metrics().clone();
-    let layer = PrometheusMetricLayerBuilder::new()
-        .with_endpoint_label_type(EndpointLabel::MatchedPathWithFallbackFn(|_| {
-            "unmatched".into()
-        }))
-        .build();
-    let app = app.route(
-        "/metrics",
-        get(move || {
-            let handle = handle.clone();
-            async move {
-                handle.run_upkeep();
-                (
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        arkhe_observability::PROMETHEUS_CONTENT_TYPE,
-                    )],
-                    handle.render(),
-                )
-            }
-        }),
-    );
-    arkhe_observability::apply_http_metrics_layer(app, "arkhe-ask")
-        .layer(layer)
-        .layer(middleware::from_fn(http_span))
 }
 
 pub fn instrument(app: Router) -> Router {

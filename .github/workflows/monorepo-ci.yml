@@ -74,15 +74,20 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
           enable-sccache: "true"
-      - name: Validar unicidade dos 6 crates centrais via cargo metadata
+      - name: Validar unicidade de todos os pacotes e dos 6 crates centrais via cargo metadata
         run: |
           cargo metadata --no-deps --format-version 1 --locked | python3 -c '
-          import sys, json
+          import collections, json, sys
           m = json.load(sys.stdin)
+          by_name = collections.defaultdict(list)
+          for p in m["packages"]:
+              by_name[p["name"]].append(p["manifest_path"])
+          duplicates = {name: paths for name, paths in by_name.items() if len(paths) > 1}
+          assert not duplicates, f"duplicate workspace package names: {duplicates}"
           for core in ["arkhe-core", "arkhe-kernel", "arkhe-governance", "arkhe-verify-core", "arkhe-wormgraph", "arkhe-runtime"]:
-              hits = [p["manifest_path"] for p in m["packages"] if p["name"] == core]
+              hits = by_name.get(core, [])
               assert len(hits) == 1, f"{core} expected 1, got {hits}"
-          print("OK: 6 crates centrais unicos no workspace.")
+          print(f"OK: {len(by_name)} pacotes unicos no workspace (incluindo os 6 crates centrais).")
           '
       - name: Validar compilação no_std bare-metal do arkhe-kernel
         run: cargo check --locked -p arkhe-kernel --no-default-features --features baremetal

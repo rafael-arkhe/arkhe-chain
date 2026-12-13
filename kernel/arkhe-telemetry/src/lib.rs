@@ -30,6 +30,19 @@ pub const OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default bounded timeout for flushing spans during graceful shutdown.
 pub const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// Canonical fields required in Arkhe structured JSON logs.
+pub const JSON_LOG_FIELDS: &[&str] = &["timestamp", "level", "fields", "target"];
+
+/// Canonical low-cardinality HTTP attributes recorded on `http.server` spans.
+pub const HTTP_SPAN_ATTRIBUTES: &[&str] = &[
+    "otel.name",
+    "otel.kind",
+    "http.request.method",
+    "http.route",
+    "http.response.status_code",
+    "otel.status_code",
+];
+
 /// Guard returned by [`init`] that flushes pending OTLP spans on [`TelemetryGuard::shutdown`].
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,

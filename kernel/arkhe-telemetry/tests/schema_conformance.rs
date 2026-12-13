@@ -24,14 +24,12 @@ fn telemetry_schema_conforms_across_workspaces() {
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
 
     let expected_log_fields: Vec<String> = JSON_LOG_FIELDS.iter().map(|s| s.to_string()).collect();
-    let expected_http_attrs: Vec<String> = HTTP_SPAN_ATTRIBUTES
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let expected_http_attrs: Vec<String> =
+        HTTP_SPAN_ATTRIBUTES.iter().map(|s| s.to_string()).collect();
 
     // Always verify in-repo workspaces (arkhe-chain root, packaging/core).
     let in_repo_modules = [
-        repo_root.join("orchestration/arkhe-telemetry/src/lib.rs"),
+        repo_root.join("kernel/arkhe-telemetry/src/lib.rs"),
         repo_root.join("packaging/core/crates/arkhe-platform/src/telemetry.rs"),
     ];
     for path in &in_repo_modules {
@@ -79,8 +77,9 @@ fn telemetry_schema_conforms_across_workspaces() {
     }
 
     // Verify contract document mentions all canonical fields and attributes.
-    let contract = std::fs::read_to_string(repo_root.join("docs/observability/TELEMETRY_CONTRACT.md"))
-        .expect("missing docs/observability/TELEMETRY_CONTRACT.md");
+    let contract =
+        std::fs::read_to_string(repo_root.join("docs/observability/TELEMETRY_CONTRACT.md"))
+            .expect("missing docs/observability/TELEMETRY_CONTRACT.md");
     for field in JSON_LOG_FIELDS {
         assert!(
             contract.contains(field),

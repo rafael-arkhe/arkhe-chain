@@ -14,7 +14,8 @@ use arkhe_broker_daemon::{
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, ProcessOutcome},
     kill_switch::{
-        send_unix_command, serve_unix_socket_with_shutdown, KillSwitchCommand, KillSwitchController,
+        send_unix_command, serve_unix_socket_with_health_and_shutdown, KillSwitchCommand,
+        KillSwitchController,
     },
     kms::{BrokerReceiptSigner, KmsSignerConfig},
     providers::ProviderAdapterRegistry,
@@ -155,7 +156,7 @@ async fn main() {
             "arkhe-broker-daemon exited with error"
         );
     }
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     if result.is_err() {
         std::process::exit(1);
     }
@@ -273,8 +274,6 @@ async fn run() -> Result<(), String> {
         .map(Duration::from_millis)
         .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
     let mut supervisor = WorkerSupervisor::new(drain_timeout);
-
-    let supervisor = WorkerSupervisor::new(drain_timeout);
     let shutdown_token = supervisor.shutdown_token();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -313,6 +312,7 @@ async fn run() -> Result<(), String> {
         Duration::from_millis(config.reconcile_interval_ms),
         shutdown_rx,
     );
+    supervisor.track("reconcile_task", reconcile_task);
 
     // 6. Run broker dispatch loop bound to ProviderAdapterRegistry & KMS signer.
     let daemon = BrokerDaemon::new_with_signer(
@@ -334,7 +334,7 @@ async fn run() -> Result<(), String> {
         }
         let _ = shutdown_tx.send(true);
         supervisor.trigger_shutdown();
-        arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+        let _ = supervisor.drain().await;
         return Ok(());
     }
 
@@ -352,7 +352,7 @@ async fn run() -> Result<(), String> {
 
     loop {
         tokio::select! {
-            _ = arkhe_telemetry::shutdown_signal() => {
+            _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
                 supervisor.trigger_shutdown();
                 break;
@@ -396,6 +396,5 @@ async fn run() -> Result<(), String> {
         );
     }
 
-    arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
     Ok(())
 }
