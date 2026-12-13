@@ -72,7 +72,8 @@ def gpu_state():
     return {"source": "nvidia-smi", "available": process.returncode == 0 and bool(rows), "gpus": rows}
 
 
-def provider_worker(config, prompt, output_cap, timeout, device_placement="provider-default", response_format=None):
+def provider_worker(config, prompt, output_cap, timeout, device_placement="provider-default",
+                    response_format=None, messages=None):
     base = local_endpoint(config["base_url"])
     pinned_model(request_json(base, "/api/tags", None, timeout), config)
     options = {"num_predict": output_cap, "temperature": SAMPLING_TEMPERATURE,
@@ -83,20 +84,30 @@ def provider_worker(config, prompt, output_cap, timeout, device_placement="provi
         options["num_gpu"] = 0
     elif device_placement != "provider-default":
         raise ValueError("device_placement must be provider-default or cpu")
-    payload = {"model": config["model"], "prompt": prompt, "stream": False,
-               "raw": True, "options": options}
+    if messages is not None:
+        if (not isinstance(messages, list) or not messages
+                or any(not isinstance(m, dict) or m.get("role") not in ("system", "user", "assistant")
+                       or not isinstance(m.get("content"), str) for m in messages)):
+            raise ValueError("messages must be a nonempty list of structured chat messages")
+        payload = {"model": config["model"], "messages": messages, "stream": False,
+                   "options": options}
+        route = "/api/chat"
+    else:
+        payload = {"model": config["model"], "prompt": prompt, "stream": False,
+                   "raw": False, "options": options}
+        route = "/api/generate"
     if response_format is not None:
         payload["format"] = response_format
-    result = request_json(base, "/api/generate", payload, timeout)
+    result = request_json(base, route, payload, timeout)
     # Tag checks constrain trusted local configuration; not cryptographic
     # attestation that these weights actually performed this request.
     pinned_model(request_json(base, "/api/tags", None, timeout), config)
     return {"provider_response": result, "request_sha256": digest(payload),
-            "sampling": options, "raw_prompt": True}
+            "sampling": options, "raw_prompt": False, "channel_mode": "chat" if messages is not None else "generate"}
 
 
 def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=True,
-             device_placement="provider-default", response_format=None):
+             device_placement="provider-default", response_format=None, messages=None):
     if require_hard_total_cap:
         raise UnsupportedBudget("Ollama adapter cannot pre-enforce prompt+output tokens; strict mode refused")
     local_endpoint(config["base_url"])
@@ -114,7 +125,8 @@ def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=Tr
     grant = broker.reserve_tokens(available)
     timeout = broker.remaining_seconds()
     payload = {"config": config, "prompt": prompt, "output_cap": output_cap, "timeout": timeout,
-               "device_placement": device_placement, "response_format":response_format}
+               "device_placement": device_placement, "response_format": response_format,
+               "messages": messages}
     try:
         process = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker"],
             input=json.dumps(payload, allow_nan=False).encode(), capture_output=True,
@@ -128,17 +140,22 @@ def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=Tr
         raise RuntimeError("provider request failed; token usage unresolved")
     envelope = json.loads(process.stdout)
     result = envelope["provider_response"]
-    if result.get("done") is not True or not isinstance(result.get("response"), str):
+    if messages is not None and isinstance(result.get("message"), dict):
+        answer_text = result["message"].get("content")
+    else:
+        answer_text = result.get("response")
+    if result.get("done") is not True or not isinstance(answer_text, str):
         raise ValueError("incomplete or malformed provider response")
     prompt_tokens = natural(result["prompt_eval_count"], "prompt_eval_count")
     output_tokens = natural(result["eval_count"], "eval_count")
-    observation = {"answer": result["response"], "provider_response": result,
+    observation = {"answer": answer_text, "provider_response": result,
             "model": config["model"], "model_digest": config["model_digest"],
             "identity_trust": "LOCAL_SERVER_TAG_ASSERTION_NOT_ATTESTATION",
             "token_meter": "OLLAMA_SERVER_REPORTED", "token_meter_class": "PROVIDER_REPORTED",
             "total_token_cap": "POSTCHECK_ONLY",
             "output_token_cap": output_cap, "prompt_sha256": digest(prompt),
             "request_sha256": envelope["request_sha256"], "sampling": envelope["sampling"],
+            "raw_prompt": False,
             "device_placement_requested": device_placement}
     if response_format is not None:
         observation["response_format_sha256"] = digest(response_format)
@@ -156,6 +173,8 @@ def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=Tr
 def check_matches_manifest(result, manifest):
     """The manifest is frozen before execution; the returned request must match it."""
     frozen = manifest["sampling"]
+    if frozen.get("raw_prompt") is True or result.get("raw_prompt") is True:
+        raise ManifestMismatch("raw_prompt is disabled by structured prompt firewall")
     if "response_format_sha256" in manifest and result.get("response_format_sha256") != manifest["response_format_sha256"]:
         raise ManifestMismatch("response format differs from frozen manifest")
     if (result["model"] != manifest["config"]["model"]
@@ -194,7 +213,7 @@ def main():
                 "allow_observed_total": args.allow_observed_total,
                 "device_placement_requested": args.device_placement,
                 "sampling": {"seed": SAMPLING_SEED, "temperature": SAMPLING_TEMPERATURE,
-                             "num_ctx": config["context_tokens"], "raw_prompt": True}}
+                             "num_ctx": config["context_tokens"], "raw_prompt": False}}
     (args.output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     record = {"phase": "adapter_smoke", "arm": "A", "capability_demonstrated": False,
               "grading": "NOT_PERFORMED", "native_wer": "NOT_INTEGRATED", "wormgraph_anchor": "NOT_INTEGRATED",

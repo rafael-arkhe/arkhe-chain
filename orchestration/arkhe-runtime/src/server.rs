@@ -2,11 +2,8 @@
 //! `PgWormGraph`, `ContainmentGate::authorize_admitted` / `authorize_routed_admitted`,
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
-#[cfg(feature = "cognition-full")]
-use crate::calibration::{
-    self, CalibrationEndpoint, CalibrationProjectionService, DEFAULT_MINIMUM_SAMPLES,
-};
 use crate::{
+    federation::{FederationCoordinator, FederationError},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{AgiStateMetrics, FormalKernelVerifier, FormalVerdictRecord},
@@ -66,6 +63,7 @@ pub struct LiveState {
     pub dispatch: Option<Arc<LiveDispatchPipeline>>,
     pub cognition_bridge: Option<PythonCognitionBridge>,
     pub formal_verifier: Option<Arc<dyn FormalKernelVerifier>>,
+    pub federation: Option<Arc<FederationCoordinator>>,
 }
 
 type ApiError = HttpApiError;
@@ -775,7 +773,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             )],
         },
     }));
-    let router = http_routes::versioned_routes(
+    http_routes::versioned_routes(
         get(health),
         post(commit),
         get(read),

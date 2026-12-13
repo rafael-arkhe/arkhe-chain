@@ -133,14 +133,12 @@ class HierarchicalPlanner:
                         }
                     )
                     continue
-                relief, anchor_after, saturation_next, trajectory = self._rollout_candidate(
-                    action=action,
-                    anchor=anchor,
-                    telemetry=telemetry,
-                    saturation_now=saturation_now,
-                    horizon=steps,
-                    discount=gamma,
-                )
+                nxt = self.body.apply(telemetry, action)
+                saturation_next = self.causal.estimate_probabilities(
+                    float(nxt["cpu_usage"]), float(nxt["network_latency"])
+                )["Saturação"]
+                anchor_after = cognitive_anchor(nxt)
+                relief = 80.0 * (saturation_now - saturation_next)
                 bonus = alpha * curiosity_bonus.get(action, 0.0)
                 continuation, horizon_sat, horizon_anchor = self._rollout_continuation(
                     nxt,

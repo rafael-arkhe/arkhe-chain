@@ -16,7 +16,6 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent" }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
-arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
 arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
@@ -26,6 +25,7 @@ tonic = { version = "0.12", features = ["transport", "tls"] }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 axum.workspace = true
 hex.workspace = true
 thiserror.workspace = true
@@ -39,16 +39,7 @@ reqwest.workspace = true
 
 [features]
 default = ["sqlite-dispatch", "cognition-full"]
-cognition-full = [
-    "dep:arkhe-cognition-sdk",
-    "dep:arkhe-metacognition",
-    "dep:arkhe-perception",
-    "dep:arkhe-rag",
-    "dep:arkhe-world-model",
-    "dep:arkhe-learning",
-    "dep:arkhe-cognition-bridge",
-    "dep:arkhe-agent",
-]
+cognition-full = []
 sqlite-dispatch = ["arkhe-kernel/sqlite-broker"]
 sqlite-activation = ["arkhe-kernel/sqlite-activation"]
 postgres-integration = []

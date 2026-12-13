@@ -1,19 +1,22 @@
 """Read-only view of the simulated broker.
 
-The process binds one port, answers health and telemetry, and writes those
-facts to the log. It does not call the learning step. A later write would
-need a separate approval bound to that exact operation.
+The process binds one port, answers health, telemetry, and advisory endpoints,
+and writes those facts to the log. It does not call the learning step. Goal
+overrides on /v1/advisory and /v2/advisory require HMAC-SHA256 authentication.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import logging
 import math
 import os
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -22,6 +25,10 @@ from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 LOG = logging.getLogger("arkhe.broker")
 
 ADVISORY_SCHEMA_VERSION = "v1"
+ADVISORY_SCHEMA_VERSION_V2 = "v2"
+ADVISORY_HMAC_HEADER = "X-Arkhe-Signature"
+ADVISORY_TIMESTAMP_HEADER = "X-Arkhe-Timestamp"
+ADVISORY_HMAC_MAX_SKEW_SECONDS = 60
 
 DEFAULT_TELEMETRY = {
     "cpu_usage": 35.0,
@@ -37,13 +44,65 @@ _TELEMETRY_KEYS = (
     "memory_usage",
 )
 
+_CANONICAL_ACTION_ALIASES = {
+    "TRIGGER_AGRESSIVE_PURGE": "TRIGGER_AGGRESSIVE_PURGE",
+}
+
+
+def canonicalize_v2_action(action: str | None) -> str | None:
+    if action is None:
+        return None
+    return _CANONICAL_ACTION_ALIASES.get(action, action)
+
+
+def sign_advisory_request(secret: str, path_and_query: str, timestamp: int) -> str:
+    message = f"{path_and_query}\n{timestamp}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def verify_advisory_hmac(
+    secret: str | None,
+    path_and_query: str,
+    signature_header: str | None,
+    timestamp_header: str | None,
+    *,
+    now: int | None = None,
+    max_skew_seconds: int = ADVISORY_HMAC_MAX_SKEW_SECONDS,
+) -> tuple[bool, str]:
+    if not secret:
+        return False, "goal override authentication not configured"
+    if not signature_header or not timestamp_header:
+        return False, "missing HMAC authentication headers for goal override"
+    try:
+        timestamp = int(timestamp_header.strip())
+    except ValueError:
+        return False, "invalid HMAC timestamp header"
+    current = int(time.time()) if now is None else int(now)
+    if abs(current - timestamp) > max_skew_seconds:
+        return False, "expired HMAC timestamp"
+    expected = sign_advisory_request(secret, path_and_query, timestamp)
+    if not hmac.compare_digest(expected, signature_header.strip().lower()):
+        return False, "invalid HMAC signature"
+    return True, "ok"
+
 
 class BrokerService(ThreadingHTTPServer):
     allow_reuse_address = True
 
-    def __init__(self, port: int, cycle: AgenticCognitiveCycle, telemetry: dict):
+    def __init__(
+        self,
+        port: int,
+        cycle: AgenticCognitiveCycle,
+        telemetry: dict,
+        hmac_secret: str | None = None,
+    ):
         self.cycle = cycle
         self.telemetry = dict(telemetry)
+        self.hmac_secret = (
+            hmac_secret.strip()
+            if isinstance(hmac_secret, str) and hmac_secret.strip()
+            else os.environ.get("ARKHE_ADVISORY_HMAC_SECRET", "").strip() or None
+        )
         self._lock = threading.Lock()
         super().__init__(("127.0.0.1", port), _Handler)
 
@@ -69,12 +128,14 @@ def _parse_advisory_query(query: str, defaults: dict) -> tuple[dict, str | None]
     return telemetry, goal
 
 
-def _build_ranked_actions(plan: dict) -> list[dict]:
+def _build_ranked_actions(plan: dict, *, canonical_v2: bool = False) -> list[dict]:
     ranked: list[dict] = []
     seen: set[str] = set()
     for subgoal in plan.get("subgoals", []):
         for cand in subgoal.get("candidates", []):
             action = cand.get("action")
+            if canonical_v2:
+                action = canonicalize_v2_action(action)
             if not action or action in seen:
                 continue
             seen.add(action)
@@ -111,12 +172,25 @@ class _Handler(BaseHTTPRequestHandler):
                 }
             )
             return
-        if parsed.path == "/v1/advisory":
+        if parsed.path in ("/v1/advisory", "/v2/advisory"):
+            is_v2 = parsed.path == "/v2/advisory"
             try:
                 telemetry, external_goal = _parse_advisory_query(parsed.query, self.server.telemetry)
             except ValueError as exc:
                 self._send({"error": str(exc), "mode": "read-only"}, status=400)
                 return
+            if external_goal is not None:
+                path_and_query = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+                ok, reason = verify_advisory_hmac(
+                    self.server.hmac_secret,
+                    path_and_query,
+                    self.headers.get(ADVISORY_HMAC_HEADER),
+                    self.headers.get(ADVISORY_TIMESTAMP_HEADER),
+                )
+                if not ok:
+                    LOG.info("rejected unauthenticated goal override path=%s reason=%s", parsed.path, reason)
+                    self._send({"error": reason, "mode": "read-only"}, status=401)
+                    return
             with self.server._lock:
                 decision = self.server.cycle.decide(
                     telemetry,
@@ -125,14 +199,15 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             ethics = decision["ethics"]
             plan = decision["plan"]
+            action = canonicalize_v2_action(decision["action"]) if is_v2 else decision["action"]
             self._send(
                 {
-                    "schema_version": ADVISORY_SCHEMA_VERSION,
+                    "schema_version": ADVISORY_SCHEMA_VERSION_V2 if is_v2 else ADVISORY_SCHEMA_VERSION,
                     "mode": "read-only",
                     "telemetry": telemetry,
                     "anchor": decision["anchor"],
                     "goal": decision["goal"]["goal"],
-                    "action": decision["action"],
+                    "action": action,
                     "saturation": decision["saturation"],
                     "horizon": int(plan.get("horizon", self.server.cycle.meta.horizon)),
                     "ethics": {
@@ -140,7 +215,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "penalty": float(ethics["penalty"]),
                         "reasons": list(ethics.get("reasons", [])),
                     },
-                    "ranked_actions": _build_ranked_actions(plan),
+                    "ranked_actions": _build_ranked_actions(plan, canonical_v2=is_v2),
                 }
             )
             return
@@ -166,8 +241,14 @@ def bind_service(
     port: int,
     telemetry: dict | None = None,
     cycle: AgenticCognitiveCycle | None = None,
+    hmac_secret: str | None = None,
 ) -> BrokerService:
-    service = BrokerService(port, cycle or AgenticCognitiveCycle(), telemetry or DEFAULT_TELEMETRY)
+    service = BrokerService(
+        port,
+        cycle or AgenticCognitiveCycle(),
+        telemetry or DEFAULT_TELEMETRY,
+        hmac_secret=hmac_secret,
+    )
     LOG.info("listening host=127.0.0.1 port=%s mode=read-only", service.port)
     return service
 

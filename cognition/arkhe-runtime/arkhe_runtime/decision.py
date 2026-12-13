@@ -7,6 +7,7 @@ in the hierarchical planner.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
