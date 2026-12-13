@@ -24,8 +24,7 @@ use tokio::sync::Barrier;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_payment_executor_isolates_provider_credentials() {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let signer = SigningKey::from_bytes(&[42; 32]);
 
     // Missing URL, short credential, and non-HTTPS URL must fail closed.
@@ -65,11 +64,14 @@ async fn host_payment_executor_isolates_provider_credentials() {
     let cert_der = certified.cert.der().clone();
     let key_der =
         rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-    #[allow(deprecated)]
-    let server_cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .unwrap();
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der.clone()], key_der)
+    .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
     let client = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_der(cert_der.as_ref()).unwrap())

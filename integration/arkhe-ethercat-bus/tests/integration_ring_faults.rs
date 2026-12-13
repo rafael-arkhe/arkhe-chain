@@ -102,6 +102,12 @@ fn fail_closed_without_barrier_grant() {
     assert_eq!(report.health, RingHealth::Healthy);
     assert!(master.all_drives_safe());
     assert!(!master.all_drives_operational());
+
+    let snapshot = master.telemetry_snapshot();
+    assert_eq!(snapshot.transport_kind, "in-memory-simulation");
+    assert!(!snapshot.hardware_connected);
+    assert!(!snapshot.energized);
+    assert!(!snapshot.barrier_permitted);
 }
 
 #[test]
