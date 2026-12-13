@@ -35,7 +35,9 @@ describe('AudioTabComponent', () => {
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('Match I1a');
     expect(el.textContent).toContain('Match I1b');
-    expect(el.querySelectorAll('app-accessible-file-upload input[type="file"]').length).toBe(2);
+    expect(el.querySelectorAll('arkhe-file-upload input[type="file"]').length).toBe(2);
+    expect(el.querySelector('arkhe-icon-button button[aria-label="Restaurar áudio padrão do Deck A"]')).toBeTruthy();
+    expect(el.querySelector('arkhe-icon-button button[aria-label="Restaurar áudio padrão do Deck B"]')).toBeTruthy();
 
     const playButtons = Array.from(el.querySelectorAll('button')).filter(b =>
       b.textContent?.includes('Reproduzir Faixa')

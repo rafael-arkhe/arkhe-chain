@@ -71,7 +71,8 @@ describe('SolanaTabComponent', () => {
 
     const sigInput = el.querySelector('#solana-tx-signature-input') as HTMLInputElement;
     expect(sigInput).toBeTruthy();
-    expect(sigInput.classList.contains('preflight-input-border')).toBe(true);
+    expect(sigInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(sigInput.classList.contains('arkhe-form-control')).toBe(true);
     sigInput.value = '5abc123';
     sigInput.dispatchEvent(new Event('input'));
     expect(sigSpy).toHaveBeenCalledWith('5abc123');
@@ -83,9 +84,8 @@ describe('SolanaTabComponent', () => {
     expect(testnetBtn?.getAttribute('aria-pressed')).toBe('false');
     testnetBtn!.click();
     expect(clusterSpy).toHaveBeenCalledWith('testnet');
-
     const copyBtn = el.querySelector(
-      'button[aria-label="Copiar chave pública da carteira Solana"]'
+      'arkhe-icon-button button[aria-label="Copiar chave pública"]'
     ) as HTMLButtonElement;
     expect(copyBtn).toBeTruthy();
     expect(copyBtn.querySelector('mat-icon')?.getAttribute('aria-hidden')).toBe('true');
@@ -93,16 +93,20 @@ describe('SolanaTabComponent', () => {
     expect(copySpy).toHaveBeenCalledWith('9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin');
 
     const anchorBtn = buttons.find(b => b.textContent?.includes('Ancorar Ledger na Solana Agora'));
-    expect(anchorBtn?.classList.contains('bg-emerald-500')).toBe(true);
-    expect(anchorBtn?.classList.contains('text-slate-950')).toBe(true);
+    expect(anchorBtn?.classList.contains('arkhe-btn-success')).toBe(true);
     anchorBtn!.click();
     expect(anchorSpy).toHaveBeenCalledTimes(1);
 
     const inspectBtn = buttons.find(b => b.textContent?.includes('Inspecionar On-Chain'));
-    expect(inspectBtn?.classList.contains('bg-cyan-500')).toBe(true);
-    expect(inspectBtn?.classList.contains('text-slate-950')).toBe(true);
+    expect(inspectBtn?.classList.contains('arkhe-btn-primary')).toBe(true);
     inspectBtn!.click();
     expect(inspectSpy).toHaveBeenCalledTimes(1);
+
+    const statusRegions = Array.from(el.querySelectorAll('arkhe-status-region [role="status"]'));
+    expect(statusRegions.length).toBeGreaterThanOrEqual(2);
+    for (const region of statusRegions) {
+      expect(region.getAttribute('aria-live')).toBe('polite');
+    }
 
     // Trigger anchor progress and verify polite LiveAnnouncer announcement
     fixture.componentRef.setInput('anchorProgress', {

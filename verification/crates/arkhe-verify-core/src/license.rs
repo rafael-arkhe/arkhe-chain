@@ -197,9 +197,9 @@ pub fn verify(
 mod tests {
     use super::*;
     use crate::hash::sha256;
-    #[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
+    #[cfg(feature = "zk-prover")]
     use arkhe_core::work::{ContextEntry, ContextKind, RequestIdentity, WorkIntentType};
-    #[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
+    #[cfg(feature = "zk-prover")]
     use arkhe_core::worker::CognitiveOperation;
     use ed25519_dalek::{Signer, SigningKey};
     use std::collections::{BTreeMap, BTreeSet};
@@ -410,7 +410,7 @@ mod tests {
         assert!(out.compatible);
     }
 
-    #[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
+    #[cfg(feature = "zk-prover")]
     #[test]
     #[ignore = "full RISC Zero STARK proof generation is compute-intensive; run with --ignored"]
     fn zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom() {
@@ -541,7 +541,7 @@ mod tests {
         assert!(verify(&tampered_seal, &policy, policy_digest, &intent, &worker).is_err());
     }
 
-    #[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
+    #[cfg(feature = "zk-prover")]
     #[test]
     fn zk_prover_enforces_size_caps_and_rejects_disallowed_licenses() {
         let gov_key = SigningKey::from_bytes(&[41u8; 32]);

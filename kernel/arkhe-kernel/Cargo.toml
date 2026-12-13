@@ -33,11 +33,11 @@ std = []
 baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite"]
-ethercat-dispatch = ["dep:arkhe-ethercat-bus"]
+ethercat-dispatch = ["std", "dep:arkhe-ethercat-bus"]
 test-unbound-agi = []
 
 [dev-dependencies]
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["zk-prover"] }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["zk-prover"] }
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"

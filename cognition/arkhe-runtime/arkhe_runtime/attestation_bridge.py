@@ -1,14 +1,15 @@
-"""Ponte de atestação Ed25519 do sidecar de governança para o ModelRegistry on-chain.
+"""Ponte de assinatura Ed25519 do sidecar de governança para `MetacognitiveGate.sol`.
 
 Calcula o digest canônico separado por domínio idêntico a
-`MetacognitiveGateAdapter.computeAttestationDigest` (Solidity `keccak256(abi.encode(...))`),
-solicita/gera a assinatura Ed25519 do sidecar autorizado e submete transições aprovadas
-ao adaptador on-chain.
+`MetacognitiveGate.computeProposalDigest` (Solidity `keccak256(abi.encode(...))`),
+gera/solicita a assinatura Ed25519 via socket IPC do sidecar ou chave local e constrói
+o calldata ABI de `MetacognitiveGate.evaluateAndRegister(Proposal,bytes,bytes)`.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 from dataclasses import dataclass
@@ -21,10 +22,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-ATTESTATION_DOMAIN_TAG = b"ARKHE:METACOGNITIVE_GATE:ATTESTATION:v1\x00"
+FIXED_POINT_SCALE = 1_000_000
+METACOGNITIVE_GATE_DOMAIN_TAG = b"ARKHE_METACOGNITIVE_GATE_V1"
+EVALUATE_AND_REGISTER_SIGNATURE = (
+    "evaluateAndRegister("
+    "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string),"
+    "bytes,bytes)"
+)
 DEFAULT_MODEL_ADDRESS = "0x0000000000000000000000000000000000000001"
-DEFAULT_ADAPTER_ADDRESS = "0x0000000000000000000000000000000000000002"
-DEFAULT_REGISTRY_ADDRESS = "0x0000000000000000000000000000000000000003"
+DEFAULT_GATE_ADDRESS = "0x0000000000000000000000000000000000000002"
+DEFAULT_TARGET_SCOPE = "lifelong_projector.encoder"
 DEFAULT_CHAIN_ID = 421614  # Arbitrum Sepolia
 
 # Constantes de rodada do Keccak-f[1600] (Ethereum Keccak-256, padding 0x01).
@@ -116,12 +123,21 @@ def keccak256(data: bytes) -> bytes:
     return bytes(out)
 
 
+def _quantize_fixed_point(value: float, scale: int = FIXED_POINT_SCALE) -> int:
+    if isinstance(value, bool) or not math.isfinite(float(value)):
+        raise ValueError(f"métrica deve ser número real finito, recebido {value!r}")
+    fval = float(value)
+    if fval < 0.0:
+        raise ValueError(f"métrica deve ser não negativa, recebido {value!r}")
+    return int(round(fval * scale))
+
+
 def _to_bytes32(value: str | bytes) -> bytes:
     """Normaliza digest hexadecimal (64 hex chars, com ou sem 0x) ou texto em bytes32."""
-    if isinstance(value, bytes):
+    if isinstance(value, (bytes, bytearray)):
         if len(value) == 32:
-            return value
-        return keccak256(value)
+            return bytes(value)
+        return keccak256(bytes(value))
     text = value.strip()
     hex_body = text[2:] if text.startswith(("0x", "0X")) else text
     if len(hex_body) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in hex_body):
@@ -144,66 +160,157 @@ def _abi_encode_uint256(value: int) -> bytes:
     return value.to_bytes(32, "big")
 
 
-def compute_attestation_digest(
+def _abi_encode_dynamic_bytes(payload: bytes) -> bytes:
+    pad_len = (32 - (len(payload) % 32)) % 32
+    return _abi_encode_uint256(len(payload)) + payload + (b"\x00" * pad_len)
+
+
+def compute_proposal_digest(
     *,
     chain_id: int,
-    adapter_address: str,
-    registry_address: str,
+    gate_address: str,
     proposal_id: str | bytes,
+    new_model_id: str | bytes,
+    new_model_address: str,
     model_hash_before: str | bytes,
     model_hash_after: str | bytes,
-    model_address: str,
-    proof_hash: str | bytes,
+    delta_norm: int,
+    recomputed_delta_norm: int,
+    budget_ratio: int,
+    forgetting_estimate: int,
+    target_scope: str,
 ) -> bytes:
-    """Reproduz exatamente `MetacognitiveGateAdapter.computeAttestationDigest(att)` em Solidity."""
-    domain_hash = keccak256(ATTESTATION_DOMAIN_TAG)
+    """Reproduz exatamente `MetacognitiveGate.computeProposalDigest(Proposal)` em Solidity."""
+    domain_hash = keccak256(METACOGNITIVE_GATE_DOMAIN_TAG)
+    scope_hash = keccak256(target_scope.encode("utf-8"))
     encoded = b"".join(
         [
             domain_hash,
             _abi_encode_uint256(int(chain_id)),
-            _abi_encode_address(adapter_address),
-            _abi_encode_address(registry_address),
+            _abi_encode_address(gate_address),
             _to_bytes32(proposal_id),
+            _to_bytes32(new_model_id),
+            _abi_encode_address(new_model_address),
             _to_bytes32(model_hash_before),
             _to_bytes32(model_hash_after),
-            _abi_encode_address(model_address),
-            _to_bytes32(proof_hash),
+            _abi_encode_uint256(int(delta_norm)),
+            _abi_encode_uint256(int(recomputed_delta_norm)),
+            _abi_encode_uint256(int(budget_ratio)),
+            _abi_encode_uint256(int(forgetting_estimate)),
+            scope_hash,
         ]
     )
     return keccak256(encoded)
 
 
+def encode_proposal_evaluate_calldata(
+    *,
+    proposal_id: str | bytes,
+    new_model_id: str | bytes,
+    new_model_address: str,
+    model_hash_before: str | bytes,
+    model_hash_after: str | bytes,
+    delta_norm: int,
+    recomputed_delta_norm: int,
+    budget_ratio: int,
+    forgetting_estimate: int,
+    target_scope: str,
+    signature: bytes,
+    pubkey: bytes,
+) -> bytes:
+    """Codifica calldata ABI completo de `MetacognitiveGate.evaluateAndRegister(Proposal,bytes,bytes)`."""
+    if len(signature) != 64:
+        raise ValueError(f"assinatura Ed25519 deve ter 64 bytes, recebido {len(signature)}")
+    if len(pubkey) != 32:
+        raise ValueError(f"chave pública Ed25519 deve ter 32 bytes, recebido {len(pubkey)}")
+
+    selector = keccak256(EVALUATE_AND_REGISTER_SIGNATURE.encode("utf-8"))[:4]
+    scope_bytes = target_scope.encode("utf-8")
+    proposal_encoded = b"".join(
+        [
+            _to_bytes32(proposal_id),
+            _to_bytes32(new_model_id),
+            _abi_encode_address(new_model_address),
+            _to_bytes32(model_hash_before),
+            _to_bytes32(model_hash_after),
+            _abi_encode_uint256(int(delta_norm)),
+            _abi_encode_uint256(int(recomputed_delta_norm)),
+            _abi_encode_uint256(int(budget_ratio)),
+            _abi_encode_uint256(int(forgetting_estimate)),
+            _abi_encode_uint256(320),
+        ]
+    ) + _abi_encode_dynamic_bytes(scope_bytes)
+    sig_encoded = _abi_encode_dynamic_bytes(signature)
+    pk_encoded = _abi_encode_dynamic_bytes(pubkey)
+
+    offset_proposal = 96
+    offset_sig = offset_proposal + len(proposal_encoded)
+    offset_pk = offset_sig + len(sig_encoded)
+    return (
+        selector
+        + _abi_encode_uint256(offset_proposal)
+        + _abi_encode_uint256(offset_sig)
+        + _abi_encode_uint256(offset_pk)
+        + proposal_encoded
+        + sig_encoded
+        + pk_encoded
+    )
+
+
 @dataclass(frozen=True)
 class GateTransitionAttestation:
-    """Atestação Ed25519 assinada pelo sidecar de governança para `MetacognitiveGateAdapter`."""
+    """Proposta `MetacognitiveGate.Proposal` assinada em Ed25519 pelo sidecar autorizado."""
 
     proposal_id: str
     proposal_id_bytes32: str
+    new_model_id_bytes32: str
+    new_model_address: str
     model_hash_before: str
     model_hash_after: str
-    model_address: str
-    proof_hash: str
+    delta_norm: int
+    recomputed_delta_norm: int
+    budget_ratio: int
+    forgetting_estimate: int
+    target_scope: str
     chain_id: int
-    adapter_address: str
-    registry_address: str
-    attestation_digest_hex: str
+    gate_address: str
+    proposal_digest_hex: str
     signature_hex: str
     signer_pubkey_hex: str
+    calldata_hex: str
+    proof_hash: str = ""
 
-    def to_contract_tuple(self) -> tuple[tuple[str, str, str, str, str], str]:
-        """Retorna os argumentos `(GateAttestation, signature)` prontos para `commitTransition`."""
-        att_tuple = (
+    @property
+    def model_address(self) -> str:
+        """Alias compatível para o endereço do contrato de modelo."""
+        return self.new_model_address
+
+    @property
+    def attestation_digest_hex(self) -> str:
+        """Alias compatível apontando para o digest canônico `MetacognitiveGate.Proposal`."""
+        return self.proposal_digest_hex
+
+    def to_contract_tuple(
+        self,
+    ) -> tuple[tuple[str, str, str, str, str, int, int, int, int, str], str, str]:
+        """Retorna `(Proposal, signature, pubkey)` prontos para `MetacognitiveGate.evaluateAndRegister`."""
+        proposal_tuple = (
             self.proposal_id_bytes32,
+            self.new_model_id_bytes32,
+            self.new_model_address,
             "0x" + _to_bytes32(self.model_hash_before).hex(),
             "0x" + _to_bytes32(self.model_hash_after).hex(),
-            self.model_address,
-            "0x" + _to_bytes32(self.proof_hash).hex(),
+            self.delta_norm,
+            self.recomputed_delta_norm,
+            self.budget_ratio,
+            self.forgetting_estimate,
+            self.target_scope,
         )
-        return att_tuple, "0x" + self.signature_hex
+        return proposal_tuple, "0x" + self.signature_hex, "0x" + self.signer_pubkey_hex
 
 
 class AttestationClient(Protocol):
-    """Interface de cliente do sidecar para solicitar atestações Ed25519 de transições aprovadas."""
+    """Interface do sidecar para assinar propostas canônicas `MetacognitiveGate.Proposal`."""
 
     def attest_transition(
         self,
@@ -212,12 +319,18 @@ class AttestationClient(Protocol):
         model_hash_before: str,
         model_hash_after: str,
         model_address: str,
-        proof_hash: str,
+        new_model_id: str | bytes | None = None,
+        delta_norm: float = 0.0,
+        recomputed_delta_norm: float | None = None,
+        budget_ratio: float = 0.0,
+        forgetting_estimate: float = 0.0,
+        target_scope: str = DEFAULT_TARGET_SCOPE,
+        proof_hash: str = "",
     ) -> GateTransitionAttestation: ...
 
 
 class ModelRegistryClient(Protocol):
-    """Interface de submissão on-chain para `MetacognitiveGateAdapter` -> `ModelRegistry`."""
+    """Interface de submissão on-chain para `MetacognitiveGate.evaluateAndRegister`."""
 
     def submit_transition(self, attestation: GateTransitionAttestation) -> dict[str, Any]: ...
 
@@ -226,21 +339,25 @@ def verify_attestation_signature(
     attestation: GateTransitionAttestation,
     expected_pubkey_hex: str | None = None,
 ) -> bool:
-    """Verifica a assinatura Ed25519 e o digest canônico de uma `GateTransitionAttestation`."""
-    expected_digest = compute_attestation_digest(
+    """Verifica a assinatura Ed25519 e o digest canônico `MetacognitiveGate.Proposal`."""
+    expected_digest = compute_proposal_digest(
         chain_id=attestation.chain_id,
-        adapter_address=attestation.adapter_address,
-        registry_address=attestation.registry_address,
+        gate_address=attestation.gate_address,
         proposal_id=attestation.proposal_id,
+        new_model_id=attestation.new_model_id_bytes32,
+        new_model_address=attestation.new_model_address,
         model_hash_before=attestation.model_hash_before,
         model_hash_after=attestation.model_hash_after,
-        model_address=attestation.model_address,
-        proof_hash=attestation.proof_hash,
+        delta_norm=attestation.delta_norm,
+        recomputed_delta_norm=attestation.recomputed_delta_norm,
+        budget_ratio=attestation.budget_ratio,
+        forgetting_estimate=attestation.forgetting_estimate,
+        target_scope=attestation.target_scope,
     )
-    if attestation.attestation_digest_hex.lower() != "0x" + expected_digest.hex():
+    if attestation.proposal_digest_hex.lower() != "0x" + expected_digest.hex():
         return False
 
-    pubkey_hex = attestation.signer_pubkey_hex.lower()
+    pubkey_hex = attestation.signer_pubkey_hex.lower().removeprefix("0x")
     if expected_pubkey_hex is not None and pubkey_hex != expected_pubkey_hex.lower().removeprefix(
         "0x"
     ):
@@ -248,21 +365,20 @@ def verify_attestation_signature(
 
     try:
         pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
-        pub.verify(bytes.fromhex(attestation.signature_hex), expected_digest)
+        pub.verify(bytes.fromhex(attestation.signature_hex.removeprefix("0x")), expected_digest)
         return True
     except (ValueError, InvalidSignature):
         return False
 
 
 class SidecarEd25519Attester:
-    """Cliente de atestação Ed25519 (via socket IPC do governance-sidecar ou chave local para testes)."""
+    """Signatário Ed25519 (socket IPC do governance-sidecar ou chave local) para `MetacognitiveGate.Proposal`."""
 
     def __init__(
         self,
         *,
         chain_id: int = DEFAULT_CHAIN_ID,
-        adapter_address: str = DEFAULT_ADAPTER_ADDRESS,
-        registry_address: str = DEFAULT_REGISTRY_ADDRESS,
+        gate_address: str = DEFAULT_GATE_ADDRESS,
         private_key: Ed25519PrivateKey | None = None,
         socket_path: str | os.PathLike[str] | None = None,
         timeout_secs: float = 5.0,
@@ -270,8 +386,7 @@ class SidecarEd25519Attester:
         if private_key is None and socket_path is None:
             raise ValueError("informe private_key ou socket_path para SidecarEd25519Attester")
         self.chain_id = int(chain_id)
-        self.adapter_address = adapter_address
-        self.registry_address = registry_address
+        self.gate_address = gate_address
         self._private_key = private_key
         self._socket_path = os.fspath(socket_path) if socket_path is not None else None
         self._timeout_secs = max(0.05, float(timeout_secs))
@@ -282,6 +397,31 @@ class SidecarEd25519Attester:
             return None
         return self._private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 
+    def sign_proposal_digest(
+        self,
+        digest: bytes,
+        *,
+        proposal_payload: dict[str, Any],
+    ) -> tuple[bytes, bytes]:
+        """Assina um digest canônico de `MetacognitiveGate.Proposal` via IPC ou chave local."""
+        if len(digest) != 32:
+            raise ValueError(f"digest deve ter 32 bytes, recebido {len(digest)}")
+
+        if self._socket_path is not None:
+            signature_hex, signer_pubkey_hex = self._request_ipc_signature(
+                proposal_payload=proposal_payload,
+                proposal_digest_hex=digest.hex(),
+            )
+            return (
+                bytes.fromhex(signature_hex.removeprefix("0x")),
+                bytes.fromhex(signer_pubkey_hex.removeprefix("0x")),
+            )
+
+        assert self._private_key is not None
+        sig = self._private_key.sign(digest)
+        pub = self._private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        return sig, pub
+
     def attest_transition(
         self,
         *,
@@ -289,70 +429,108 @@ class SidecarEd25519Attester:
         model_hash_before: str,
         model_hash_after: str,
         model_address: str,
-        proof_hash: str,
+        new_model_id: str | bytes | None = None,
+        delta_norm: float = 0.0,
+        recomputed_delta_norm: float | None = None,
+        budget_ratio: float = 0.0,
+        forgetting_estimate: float = 0.0,
+        target_scope: str = DEFAULT_TARGET_SCOPE,
+        proof_hash: str = "",
     ) -> GateTransitionAttestation:
-        digest = compute_attestation_digest(
+        effective_model_id = model_hash_after if new_model_id is None else new_model_id
+        delta_fp = _quantize_fixed_point(delta_norm)
+        recomputed_fp = (
+            delta_fp
+            if recomputed_delta_norm is None
+            else _quantize_fixed_point(recomputed_delta_norm)
+        )
+        budget_fp = _quantize_fixed_point(budget_ratio)
+        forgetting_fp = _quantize_fixed_point(forgetting_estimate)
+
+        proposal_id_b32 = "0x" + _to_bytes32(proposal_id).hex()
+        new_model_id_b32 = "0x" + _to_bytes32(effective_model_id).hex()
+
+        digest = compute_proposal_digest(
             chain_id=self.chain_id,
-            adapter_address=self.adapter_address,
-            registry_address=self.registry_address,
+            gate_address=self.gate_address,
             proposal_id=proposal_id,
+            new_model_id=effective_model_id,
+            new_model_address=model_address,
             model_hash_before=model_hash_before,
             model_hash_after=model_hash_after,
-            model_address=model_address,
-            proof_hash=proof_hash,
+            delta_norm=delta_fp,
+            recomputed_delta_norm=recomputed_fp,
+            budget_ratio=budget_fp,
+            forgetting_estimate=forgetting_fp,
+            target_scope=target_scope,
         )
-        proposal_id_b32 = "0x" + _to_bytes32(proposal_id).hex()
 
-        if self._socket_path is not None:
-            signature_hex, signer_pubkey_hex = self._request_ipc_signature(
-                proposal_id=proposal_id,
-                model_hash_before=model_hash_before,
-                model_hash_after=model_hash_after,
-                model_address=model_address,
-                proof_hash=proof_hash,
-                digest_hex=digest.hex(),
-            )
-        else:
-            assert self._private_key is not None
-            signature_hex = self._private_key.sign(digest).hex()
-            signer_pubkey_hex = self.pubkey_hex or ""
+        proposal_payload = {
+            "proposal_id": proposal_id_b32,
+            "new_model_id": new_model_id_b32,
+            "new_model_address": model_address,
+            "model_hash_before": "0x" + _to_bytes32(model_hash_before).hex(),
+            "model_hash_after": "0x" + _to_bytes32(model_hash_after).hex(),
+            "delta_norm": delta_fp,
+            "recomputed_delta_norm": recomputed_fp,
+            "budget_ratio": budget_fp,
+            "forgetting_estimate": forgetting_fp,
+            "target_scope": target_scope,
+            "proof_hash": proof_hash,
+        }
+
+        sig_bytes, pub_bytes = self.sign_proposal_digest(digest, proposal_payload=proposal_payload)
+        calldata = encode_proposal_evaluate_calldata(
+            proposal_id=proposal_id,
+            new_model_id=effective_model_id,
+            new_model_address=model_address,
+            model_hash_before=model_hash_before,
+            model_hash_after=model_hash_after,
+            delta_norm=delta_fp,
+            recomputed_delta_norm=recomputed_fp,
+            budget_ratio=budget_fp,
+            forgetting_estimate=forgetting_fp,
+            target_scope=target_scope,
+            signature=sig_bytes,
+            pubkey=pub_bytes,
+        )
 
         return GateTransitionAttestation(
             proposal_id=proposal_id,
             proposal_id_bytes32=proposal_id_b32,
+            new_model_id_bytes32=new_model_id_b32,
+            new_model_address=model_address,
             model_hash_before=model_hash_before,
             model_hash_after=model_hash_after,
-            model_address=model_address,
-            proof_hash=proof_hash,
+            delta_norm=delta_fp,
+            recomputed_delta_norm=recomputed_fp,
+            budget_ratio=budget_fp,
+            forgetting_estimate=forgetting_fp,
+            target_scope=target_scope,
             chain_id=self.chain_id,
-            adapter_address=self.adapter_address,
-            registry_address=self.registry_address,
-            attestation_digest_hex="0x" + digest.hex(),
-            signature_hex=signature_hex,
-            signer_pubkey_hex=signer_pubkey_hex,
+            gate_address=self.gate_address,
+            proposal_digest_hex="0x" + digest.hex(),
+            signature_hex=sig_bytes.hex(),
+            signer_pubkey_hex=pub_bytes.hex(),
+            calldata_hex="0x" + calldata.hex(),
+            proof_hash=proof_hash,
         )
 
     def _request_ipc_signature(
         self,
         *,
-        proposal_id: str,
-        model_hash_before: str,
-        model_hash_after: str,
-        model_address: str,
-        proof_hash: str,
-        digest_hex: str,
+        proposal_payload: dict[str, Any],
+        proposal_digest_hex: str,
     ) -> tuple[str, str]:
         assert self._socket_path is not None
         frame = (
             json.dumps(
                 {
-                    "type": "attest_model_transition",
-                    "proposal_id": proposal_id,
-                    "model_hash_before": model_hash_before,
-                    "model_hash_after": model_hash_after,
-                    "model_address": model_address,
-                    "proof_hash": proof_hash,
-                    "attestation_digest_hex": digest_hex,
+                    "type": "sign_metacognitive_proposal",
+                    "chain_id": self.chain_id,
+                    "gate_address": self.gate_address,
+                    "proposal": proposal_payload,
+                    "proposal_digest_hex": proposal_digest_hex,
                 },
                 separators=(",", ":"),
             ).encode("utf-8")
@@ -373,6 +551,6 @@ class SidecarEd25519Attester:
                     break
                 chunks.extend(chunk)
         resp = json.loads(chunks.decode("utf-8"))
-        if resp.get("status") != "attested":
-            raise RuntimeError(f"sidecar recusou atestação: {resp!r}")
+        if resp.get("status") not in ("attested", "signed"):
+            raise RuntimeError(f"sidecar recusou assinatura da proposta: {resp!r}")
         return str(resp["signature_hex"]), str(resp["signer_pubkey_hex"])
