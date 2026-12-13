@@ -12,9 +12,12 @@ contract ModelRegistry {
     error ZeroModelAddress();
     error ZeroGateAdapter();
     error GateAdapterAlreadySet();
+    error GateAlreadySet();
+    error StylusGateAlreadySet();
     error ModelAlreadyRegistered(bytes32 modelId);
 
     event StylusGateBound(address indexed stylusGate);
+    event MetacognitiveGateBound(address indexed gate);
     event ModelRegistered(bytes32 indexed modelId, address indexed model);
     event ActiveModelUpdated(
         bytes32 indexed previousModelId,
@@ -50,8 +53,18 @@ contract ModelRegistry {
         return _modelHistory.length;
     }
 
+    /// @notice Alias de compatibilidade para `modelCount()`.
+    function versionCount() external view returns (uint256) {
+        return _modelHistory.length;
+    }
+
     /// @notice Retorna o modelId histórico registrado na posição informada.
     function modelIdAt(uint256 index) external view returns (bytes32) {
+        return _modelHistory[index];
+    }
+
+    /// @notice Alias de compatibilidade para `modelIdAt(uint256)`.
+    function versionAt(uint256 index) external view returns (bytes32) {
         return _modelHistory[index];
     }
 
@@ -66,6 +79,26 @@ contract ModelRegistry {
         emit GateAdapterBound(adapter);
     }
 
+    /// @notice Vincula permanentemente o MetacognitiveGate autorizado (operação única).
+    function setMetacognitiveGate(address gate) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (gate == address(0)) revert ZeroGateAdapter();
+        if (gateAdapter != address(0)) revert GateAlreadySet();
+
+        gateAdapter = gate;
+        emit MetacognitiveGateBound(gate);
+    }
+
+    /// @notice Vincula permanentemente o StylusMetacognitiveGate autorizado (operação única).
+    function setStylusGate(address gate) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (gate == address(0)) revert ZeroGateAdapter();
+        if (gateAdapter != address(0)) revert StylusGateAlreadySet();
+
+        gateAdapter = gate;
+        emit StylusGateBound(gate);
+    }
+
     /// @notice Registra um modelo inicial no bootstrap (Stage 0), antes da vinculação do gateAdapter.
     /// @dev Nunca sobrescreve um modelId já existente; rejeita chamadas após setGateAdapter().
     function setModel(bytes32 modelId, address model) external {
@@ -77,6 +110,19 @@ contract ModelRegistry {
     /// @dev Restrito exclusivamente ao MetacognitiveGate vinculado.
     function registerModel(bytes32 modelId, address model) external {
         if (gateAdapter == address(0) || msg.sender != gateAdapter) revert Unauthorized();
+        _registerAppendOnly(modelId, model);
+    }
+
+    /// @notice Alias de compatibilidade para `registerModel(bytes32,address)` usado pelo Stylus gate.
+    function registerVersion(bytes32 modelId, address model) external {
+        if (gateAdapter == address(0) || msg.sender != gateAdapter) revert Unauthorized();
+        if (_models[modelId] != address(0)) {
+            bytes4 sel = ModelAlreadyRegistered.selector;
+            assembly {
+                mstore(0x00, sel)
+                revert(0x00, 0x04)
+            }
+        }
         _registerAppendOnly(modelId, model);
     }
 

@@ -5,10 +5,20 @@
       "file": "ActionGate.json",
       "file_sha256": "6322d08292e1e49cf8e0d5386bf1746cfa38e12bf25d928d2bb887d97877ff02"
     },
+    "AgiN1GateFacade": {
+      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
+      "file": "AgiN1GateFacade.json",
+      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
+    },
     "IChatModel": {
       "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
       "file": "IChatModel.json",
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
+    },
+    "SafetyPlane": {
+      "abi_sha256": "c7453b1f5c8b4b9ae533d451764c015210eedf4f1a3c6e5301fc77569e2d36e0",
+      "file": "SafetyPlane.json",
+      "file_sha256": "ebcec542a99faeb3d69937e3feb09f13240e07ccc177292af7802f14d5b17f78"
     }
   },
   "evm_version": "cancun",

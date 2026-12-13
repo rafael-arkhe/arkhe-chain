@@ -13,8 +13,8 @@ import {WormGraphReceiptAnchor} from "./WormGraphReceiptAnchor.sol";
 /// @title ActionGate
 /// @notice Portão de execução on-chain do AGIEVM.
 /// @dev Delega verificação criptográfica a ISignatureVerifier e impõe a ordem estrita M1:
-///      ISafetyPlane.isActionAllowed -> ISignatureVerifier.verify -> nonce monotônico
-///      -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
+///      ISafetyPlane.evaluateAction -> Verificador (ECDSA / EIP-1271 inline / P-256 Stylus ou RIP-7212)
+///      -> nonce monotônico -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
 contract ActionGate {
     error ZeroAddress();
     error Unauthorized();
@@ -261,6 +261,12 @@ contract ActionGate {
             if (rip7212Enabled || p256StylusVerifier != address(0)) {
                 return _verifyP256(messageHash, signature, pubkey);
             }
+            address p256Verifier = verifiers[signatureScheme];
+            if (p256Verifier != address(0)) {
+                return ISignatureVerifier(p256Verifier).verify(
+                    messageHash, signature, pubkey, signatureScheme
+                );
+            }
             return signatureVerifier.verify(messageHash, signature, pubkey, signatureScheme);
         }
 
@@ -325,7 +331,9 @@ contract ActionGate {
         returns (bool valid, bytes32 reasonCode)
     {
         if (!rip7212Enabled && p256StylusVerifier == address(0)) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+            return signatureVerifier.verify(
+                messageHash, signature, pubkey, ReasonCodes.SCHEME_P256_SECP256R1
+            );
         }
 
         if (signature.length != 64 || pubkey.length != 64) {

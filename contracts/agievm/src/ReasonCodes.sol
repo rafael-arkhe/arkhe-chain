@@ -38,6 +38,12 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_CUMULATIVE_BUDGET_EXCEEDED =
         keccak256("REJECTED_CUMULATIVE_BUDGET_EXCEEDED");
 
+    // Códigos canônicos da fachada AGI-N1 (Stage 0, G1 a G4 fail-closed).
+    bytes32 internal constant REJECTED_INSUFFICIENT_EVIDENCE =
+        keccak256("REJECTED_INSUFFICIENT_EVIDENCE");
+    bytes32 internal constant REJECTED_INDETERMINATE = keccak256("REJECTED_INDETERMINATE");
+    bytes32 internal constant SAFETY_VETO = keccak256("SAFETY_VETO");
+
     bytes32 internal constant SCHEME_ECDSA_SECP256K1 = keccak256("ECDSA_SECP256K1");
     bytes32 internal constant SCHEME_EIP1271 = keccak256("EIP1271");
     bytes32 internal constant SCHEME_P256_SECP256R1 = keccak256("P256_SECP256R1");
