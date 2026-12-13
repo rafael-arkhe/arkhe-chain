@@ -20,7 +20,12 @@ import {
   PanelsTopLeft,
   ReceiptText,
 } from 'lucide-react';
-import { AppLauncher, resolveSurfaceUrls } from '@arkhe/design-system';
+import {
+  AppLauncher,
+  resolveSurfaceUrls,
+  useFocusRestoration,
+  useFocusTrap,
+} from '@arkhe/design-system';
 import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
@@ -65,7 +70,11 @@ export function Shell({ children }: { children: React.ReactNode }) {
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
     [logoutError, setLogoutError] = useState('');
+  const [isMobileViewport, setIsMobileViewport] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
+  const mobileMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const restoreDrawerFocusRef = useRef(true);
   const search = useUi(s => s.search),
     setSearch = useUi(s => s.setSearch);
   const publicAccess =
@@ -87,13 +96,43 @@ export function Shell({ children }: { children: React.ReactNode }) {
   });
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mediaQuery = window.matchMedia('(max-width: 1000px)');
+    const syncViewport = () => setIsMobileViewport(mediaQuery.matches);
+    syncViewport();
+    mediaQuery.addEventListener('change', syncViewport);
+    return () => mediaQuery.removeEventListener('change', syncViewport);
+  }, []);
+
+  useEffect(() => {
+    restoreDrawerFocusRef.current = false;
     setMenuOpen(false);
   }, [pathname]);
 
+  const isMobileDrawerOpen = menuOpen && isMobileViewport;
+
+  function closeMobileDrawer(restoreFocus: boolean) {
+    restoreDrawerFocusRef.current = restoreFocus;
+    setMenuOpen(false);
+  }
+
+  useFocusRestoration(isMobileDrawerOpen, {
+    fallbackRef: mobileMenuButtonRef,
+    preferFallback: true,
+    shouldRestoreRef: restoreDrawerFocusRef,
+  });
+
+  useFocusTrap(sidebarRef, isMobileDrawerOpen, {
+    autoFocus: true,
+    onEscape: () => closeMobileDrawer(true),
+  });
+
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && menuOpen) {
-        setMenuOpen(false);
+      if (event.key === 'Escape' && menuOpen && !isMobileDrawerOpen) {
+        closeMobileDrawer(true);
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         if (searchInput.current) {
@@ -105,7 +144,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [menuOpen]);
+  }, [menuOpen, isMobileDrawerOpen]);
 
   if (publicAccess) return <>{children}</>;
   if (user.isPending)
@@ -135,12 +174,20 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </a>
       <header className="topbar">
         <button
+          ref={mobileMenuButtonRef}
           type="button"
           className="icon-button mobile-menu"
           aria-label={menuOpen ? 'Fechar navegação' : 'Abrir navegação'}
           aria-expanded={menuOpen}
           aria-controls="primary-sidebar"
-          onClick={() => setMenuOpen(open => !open)}
+          onClick={() => {
+            if (menuOpen) {
+              closeMobileDrawer(true);
+            } else {
+              restoreDrawerFocusRef.current = true;
+              setMenuOpen(true);
+            }
+          }}
         >
           {menuOpen ? <X size={20} /> : <Menu size={20} />}
         </button>
@@ -234,7 +281,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         </span>
       </div>
       <div className="workspace">
-        <aside id="primary-sidebar" className="sidebar" data-open={menuOpen}>
+        <aside ref={sidebarRef} id="primary-sidebar" className="sidebar" data-open={menuOpen}>
           <p className="eyebrow">WORKPLACE FIDUCIÁRIO</p>
           <nav aria-label="Navegação principal">
             {sections.map(section => (
@@ -249,7 +296,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
                         <Link
                           key={href}
                           href={href}
-                          onClick={() => setMenuOpen(false)}
+                          onClick={() => closeMobileDrawer(false)}
                           aria-current={active ? 'page' : undefined}
                           className={active ? 'active' : ''}
                         >
@@ -274,7 +321,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <div
             className="sidebar-backdrop"
             aria-hidden="true"
-            onClick={() => setMenuOpen(false)}
+            onClick={() => closeMobileDrawer(true)}
           />
         ) : null}
         <main id="conteudo" className="main-content">

@@ -1,5 +1,10 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
+import {
+  ArkheTabDirective,
+  ArkheTabListDirective,
+  ArkheTabPanelDirective,
+} from '@arkhe/preflight-a11y';
 import { Header } from './components/header';
 import { CaseHero } from './components/case-hero';
 import { PipelineStepper } from './components/pipeline-stepper';
@@ -20,6 +25,9 @@ import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     MatIconModule,
+    ArkheTabListDirective,
+    ArkheTabDirective,
+    ArkheTabPanelDirective,
     Header,
     CaseHero,
     PipelineStepper,
@@ -41,6 +49,18 @@ export class App {
   private readonly dialog = inject(NativeDialogService);
 
   readonly activeTab = signal<'workbench' | 'calibration' | 'report' | 'cases' | 'youtube'>('workbench');
+
+  setActiveTab(tab: string): void {
+    if (
+      tab === 'workbench' ||
+      tab === 'calibration' ||
+      tab === 'report' ||
+      tab === 'cases' ||
+      tab === 'youtube'
+    ) {
+      this.activeTab.set(tab);
+    }
+  }
 
   async openScriptModal(): Promise<NativeDialogRef<void>> {
     const { ScriptViewerModal, SCRIPT_VIEWER_DIALOG_TITLE_ID } = await import(

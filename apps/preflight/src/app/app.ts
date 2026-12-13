@@ -2,6 +2,11 @@ import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, in
 import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
 import {
+  ArkheTabDirective,
+  ArkheTabListDirective,
+  ArkheTabPanelDirective,
+} from '@arkhe/preflight-a11y';
+import {
   ArkheLedger,
   GoldenVectorResult,
   PreflightCheck,
@@ -53,7 +58,15 @@ export interface MmrEdgeVisual {
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
-  imports: [CommonModule, MatIconModule, AccessibleFileUploadComponent, AccessibleDialogComponent],
+  imports: [
+    CommonModule,
+    MatIconModule,
+    ArkheTabListDirective,
+    ArkheTabDirective,
+    ArkheTabPanelDirective,
+    AccessibleFileUploadComponent,
+    AccessibleDialogComponent,
+  ],
   templateUrl: './app.html',
   styleUrl: './app.css',
   host: {
@@ -398,6 +411,12 @@ export class App {
 
   setGroup(group: NavGroup) {
     this.activeTab.set(this.lastTabByGroup[group]);
+  }
+
+  onGroupTabChange(group: string) {
+    if (group === 'verification' || group === 'proofs' || group === 'solana' || group === 'tools') {
+      this.setGroup(group);
+    }
   }
 
   setTab(tab: NavTab) {

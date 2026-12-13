@@ -256,4 +256,67 @@ describe('Melodic Lab Accessibility', () => {
       expect(rows.length).toBeGreaterThan(0);
     });
   });
+
+  describe('ARIA navigation tabs', () => {
+    it('enforces roving tabindex, linked tabpanel attributes, and ArrowLeft/ArrowRight/Home/End wrap-around', async () => {
+      await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const tablist = el.querySelector<HTMLElement>('[role="tablist"]');
+      expect(tablist).toBeTruthy();
+
+      const tabs = Array.from(tablist!.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      expect(tabs.length).toBe(5);
+      expect(new Set(tabs.map((t) => t.id)).size).toBe(5);
+
+      expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+      expect(tabs[0].getAttribute('tabindex')).toBe('0');
+      for (let i = 1; i < tabs.length; i++) {
+        expect(tabs[i].getAttribute('aria-selected')).toBe('false');
+        expect(tabs[i].getAttribute('tabindex')).toBe('-1');
+      }
+
+      const initialPanel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(initialPanel).toBeTruthy();
+      expect(initialPanel?.id).toBe(tabs[0].getAttribute('aria-controls'));
+      expect(initialPanel?.getAttribute('aria-labelledby')).toBe(tabs[0].id);
+
+      // ArrowRight -> calibration
+      tabs[0].focus();
+      tablist!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('calibration');
+      expect(document.activeElement).toBe(tabs[1]);
+      expect(tabs[1].getAttribute('tabindex')).toBe('0');
+      expect(tabs[0].getAttribute('tabindex')).toBe('-1');
+      expect(el.querySelector('[role="tabpanel"]')?.id).toBe(tabs[1].getAttribute('aria-controls'));
+      expect(el.querySelector('[role="tabpanel"]')?.getAttribute('aria-labelledby')).toBe(tabs[1].id);
+
+      // End -> youtube
+      tablist!.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('youtube');
+      expect(document.activeElement).toBe(tabs[4]);
+
+      // ArrowRight wrap-around -> workbench
+      tablist!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('workbench');
+      expect(document.activeElement).toBe(tabs[0]);
+
+      // ArrowLeft wrap-around -> youtube
+      tablist!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('youtube');
+      expect(document.activeElement).toBe(tabs[4]);
+
+      // Home -> workbench
+      tablist!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('workbench');
+      expect(document.activeElement).toBe(tabs[0]);
+    });
+  });
 });
