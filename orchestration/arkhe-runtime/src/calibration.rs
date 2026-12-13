@@ -25,9 +25,10 @@ use arkhe_metacognition::{
     CalibrationSnapshotContext, SelfAssessment,
 };
 use arkhe_wormgraph::postgres::{
-    calibration::{CalibrationPairRow, CalibrationSnapshotRow},
+    calibration::{CalibrationPairRow, CalibrationSnapshotRow, SequencedCalibrationPair},
     PgWormGraph,
 };
+use async_trait::async_trait;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
