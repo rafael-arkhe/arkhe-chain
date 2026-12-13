@@ -2,6 +2,30 @@ function check(ok, status, message) {
   if (!ok) throw Object.assign(new Error(message), { status });
 }
 
+const PLAN_CATALOG = {
+  starter: {
+    name: 'Starter',
+    includedUnits: 10000,
+    monthlyBaseMinor: 4900,
+    unitPriceMinor: 25,
+    currency: 'USD',
+  },
+  pro: {
+    name: 'Pro',
+    includedUnits: 100000,
+    monthlyBaseMinor: 29900,
+    unitPriceMinor: 15,
+    currency: 'USD',
+  },
+  enterprise: {
+    name: 'Enterprise Sovereign',
+    includedUnits: 1000000,
+    monthlyBaseMinor: 149900,
+    unitPriceMinor: 8,
+    currency: 'USD',
+  },
+};
+
 export function isBillingEnforced() {
   return process.env.ARKHE_BILLING_ENFORCE === 'true';
 }
@@ -282,4 +306,209 @@ export async function stripeWebhook() {
     410,
     'Webhooks do Stripe são processados pelo gateway cloud (arkhe-provenance-mcp em POST /v1/billing/webhooks/stripe).',
   );
+}
+
+function defaultMonthBounds(now = new Date()) {
+  const y = now.getUTCFullYear();
+  const m = now.getUTCMonth();
+  const fromSec = Math.floor(Date.UTC(y, m, 1) / 1000);
+  const toSec = Math.floor(Date.UTC(y, m + 1, 1) / 1000);
+  return { fromSec, toSec };
+}
+
+function parseDateBound(raw, isEnd) {
+  const trimmed = String(raw || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const [y, m, d] = trimmed.split('-').map(Number);
+    const ms = Date.UTC(y, m - 1, d);
+    const checkDate = new Date(ms);
+    check(
+      checkDate.getUTCFullYear() === y &&
+        checkDate.getUTCMonth() === m - 1 &&
+        checkDate.getUTCDate() === d,
+      400,
+      'Data inválida.',
+    );
+    return Math.floor(ms / 1000) + (isEnd ? 86400 : 0);
+  }
+  const ms = Date.parse(trimmed);
+  check(Number.isFinite(ms), 400, 'Timestamp inválido.');
+  return Math.floor(ms / 1000);
+}
+
+function cloudBillingBaseUrl() {
+  const raw = process.env.ARKHE_BILLING_API_URL?.trim();
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    check(false, 503, 'ARKHE_BILLING_API_URL inválida.');
+  }
+  check(
+    parsed.protocol === 'https:' || parsed.protocol === 'http:',
+    503,
+    'ARKHE_BILLING_API_URL deve usar HTTP ou HTTPS.',
+  );
+  return raw.replace(/\/+$/, '');
+}
+
+async function cloudBillingGet(path, searchParams, tenantId) {
+  const base = cloudBillingBaseUrl();
+  const qs = searchParams.toString();
+  const url = `${base}${path}${qs ? `?${qs}` : ''}`;
+  const headers = { Accept: 'application/json' };
+  if (tenantId) headers['X-Arkhe-Tenant'] = tenantId;
+  const token = process.env.ARKHE_BILLING_API_TOKEN?.trim() || rawBearerToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let response;
+  try {
+    response = await fetch(url, { method: 'GET', headers, signal: AbortSignal.timeout(15000) });
+  } catch {
+    check(false, 503, 'Falha ao conectar na API cloud de faturamento.');
+  }
+  const payload = await parseJsonSafe(response);
+  check(
+    response.ok && payload,
+    response.status >= 400 && response.status < 500 ? response.status : 502,
+    payload?.error || 'Falha ao consultar API cloud de faturamento.',
+  );
+  return payload;
+}
+
+export async function billingUsage(params = {}) {
+  const sp = params instanceof URLSearchParams ? params : new URLSearchParams(params);
+  const granularity = sp.get('granularity') || 'day';
+  check(
+    granularity === 'day' || granularity === 'month',
+    400,
+    "Parâmetro granularity deve ser 'day' ou 'month'.",
+  );
+  const fromParam = sp.get('from');
+  const toParam = sp.get('to');
+  const defaults = defaultMonthBounds();
+  const fromSec = fromParam ? parseDateBound(fromParam, false) : defaults.fromSec;
+  const toSec = toParam ? parseDateBound(toParam, true) : defaults.toSec;
+  check(fromSec < toSec, 400, 'Parâmetro from deve ser anterior a to.');
+
+  if (cloudBillingBaseUrl()) {
+    const gatewayState = await billingState().catch(() => null);
+    const tenantId =
+      process.env.ARKHE_BILLING_TENANT_ID?.trim() || gatewayState?.tenantId || 'default';
+    const query = new URLSearchParams({ granularity });
+    if (fromParam) query.set('from', fromParam);
+    if (toParam) query.set('to', toParam);
+    const data = await cloudBillingGet('/v1/billing/usage', query, tenantId);
+    const planTier = data.plan_tier ?? gatewayState?.plan ?? null;
+    const status = data.status || gatewayState?.status || 'unconfigured';
+    return {
+      schema: data.schema || 'arkhe-billing-usage/v1',
+      source: 'cloud',
+      tenantId: data.tenant_id || tenantId,
+      plan: planTier,
+      planName: data.plan_name ?? (planTier ? PLAN_CATALOG[planTier]?.name ?? planTier : null),
+      status,
+      anchoringAllowed: gatewayState
+        ? gatewayState.anchoringAllowed
+        : status === 'active' || status === 'trialing',
+      customerId: gatewayState?.customerId ?? null,
+      granularity: data.granularity || granularity,
+      from: data.from,
+      to: data.to,
+      currency: data.currency || 'USD',
+      totalUnits: Number(data.total_units || 0),
+      includedUnits: Number(data.included_units || 0),
+      overageUnits: Number(data.overage_units || 0),
+      quotaUtilizationPct: Number(data.quota_utilization_pct || 0),
+      monthlyBaseMinor: Number(data.monthly_base_minor || 0),
+      unitPriceMinor: Number(data.unit_price_minor || 0),
+      overageCostMinor: Number(data.overage_cost_minor || 0),
+      estimatedCostMinor: Number(data.estimated_cost_minor || 0),
+      buckets: Array.isArray(data.buckets)
+        ? data.buckets.map(b => ({ bucket: String(b.bucket), units: Number(b.units || 0) }))
+        : [],
+    };
+  }
+
+  const state = await billingState();
+  const plan = state.plan ? PLAN_CATALOG[state.plan] ?? null : null;
+  const includedUnits = plan ? plan.includedUnits : 0;
+  const monthlyBaseMinor = plan ? plan.monthlyBaseMinor : 0;
+  const unitPriceMinor = plan ? plan.unitPriceMinor : 25;
+
+  return {
+    schema: 'arkhe-billing-usage/v1',
+    source: state.mode === 'offline-bypass' ? 'local' : 'cloud',
+    tenantId: state.tenantId ?? process.env.ARKHE_BILLING_TENANT_ID?.trim() ?? 'local',
+    plan: state.plan,
+    planName: plan?.name ?? state.plan ?? null,
+    status: state.status,
+    anchoringAllowed: state.anchoringAllowed,
+    customerId: state.customerId,
+    granularity,
+    from: new Date(fromSec * 1000).toISOString(),
+    to: new Date(toSec * 1000).toISOString(),
+    currency: plan?.currency ?? 'USD',
+    totalUnits: 0,
+    includedUnits,
+    overageUnits: 0,
+    quotaUtilizationPct: 0,
+    monthlyBaseMinor,
+    unitPriceMinor,
+    overageCostMinor: 0,
+    estimatedCostMinor: monthlyBaseMinor,
+    buckets: [],
+  };
+}
+
+export async function billingInvoices(params = {}) {
+  const sp = params instanceof URLSearchParams ? params : new URLSearchParams(params);
+  const rawLimit = sp.get('limit');
+  let limit = 20;
+  if (rawLimit !== null && rawLimit !== '') {
+    check(/^\d+$/.test(rawLimit), 400, 'Parâmetro limit inválido.');
+    limit = Number(rawLimit);
+    check(limit >= 1 && limit <= 100, 400, 'Parâmetro limit deve estar entre 1 e 100.');
+  }
+  const cursor = sp.get('cursor') || null;
+
+  if (cloudBillingBaseUrl()) {
+    const gatewayState = await billingState().catch(() => null);
+    const tenantId =
+      process.env.ARKHE_BILLING_TENANT_ID?.trim() || gatewayState?.tenantId || 'default';
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (cursor) query.set('cursor', cursor);
+    const data = await cloudBillingGet('/v1/billing/invoices', query, tenantId);
+    const invoices = Array.isArray(data.invoices)
+      ? data.invoices.map(inv => ({
+          id: inv.stripe_invoice_id,
+          status: inv.status,
+          currency: String(inv.currency || 'USD').toUpperCase(),
+          totalMinor: Number(inv.total_minor || 0),
+          createdAt: inv.updated_at || inv.settled_at || null,
+          dueDate: null,
+          settledAt: inv.settled_at || null,
+          periodStart: null,
+          periodEnd: null,
+        }))
+      : [];
+    return {
+      schema: data.schema || 'arkhe-billing-invoices/v1',
+      source: 'cloud',
+      tenantId: data.tenant_id || tenantId,
+      invoices,
+      nextCursor: data.next_cursor ?? null,
+      hasMore: Boolean(data.has_more),
+    };
+  }
+
+  const state = await billingState();
+  return {
+    schema: 'arkhe-billing-invoices/v1',
+    source: state.mode === 'offline-bypass' ? 'local' : 'cloud',
+    tenantId: state.tenantId ?? process.env.ARKHE_BILLING_TENANT_ID?.trim() ?? 'local',
+    invoices: [],
+    nextCursor: null,
+    hasMore: false,
+  };
 }

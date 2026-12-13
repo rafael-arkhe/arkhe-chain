@@ -104,13 +104,30 @@ test('checkout and portal actions proxy arkhe-provenance-mcp without trusting br
   globalThis.fetch = async (url, options) => {
     const parsedUrl = new URL(url);
     const parsedBody = options.body ? JSON.parse(options.body) : null;
-    calls.push({ method: options.method, path: parsedUrl.pathname, auth: options.headers.Authorization, body: parsedBody });
+    calls.push({
+      method: options.method,
+      path: parsedUrl.pathname,
+      auth: options.headers.Authorization,
+      body: parsedBody,
+    });
     if (parsedUrl.pathname === '/v1/billing/plans') {
       return Response.json({
         schema: 'arkhe-billing-plans/v1',
         plans: [
-          { tier: 'starter', name: 'Starter', description: 'Starter plan', billing_mode: 'metered', currencies: ['USD', 'BRL'] },
-          { tier: 'pro', name: 'Pro', description: 'Pro plan', billing_mode: 'subscription', currencies: ['USD', 'BRL'] },
+          {
+            tier: 'starter',
+            name: 'Starter',
+            description: 'Starter plan',
+            billing_mode: 'metered',
+            currencies: ['USD', 'BRL'],
+          },
+          {
+            tier: 'pro',
+            name: 'Pro',
+            description: 'Pro plan',
+            billing_mode: 'subscription',
+            currencies: ['USD', 'BRL'],
+          },
         ],
       });
     }
@@ -187,7 +204,7 @@ test('checkout and portal actions proxy arkhe-provenance-mcp without trusting br
   }
 });
 
-test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billing + /api/billing/plans', async () => {
+test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billing, /plans, /usage, /invoices', async () => {
   execFileSync(process.execPath, ['scripts/setup.mjs'], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
     env: process.env,
@@ -227,9 +244,34 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
   );
   const cookie = login.headers.get('set-cookie').split(';')[0];
 
+  // Non-owner sessions must receive HTTP 403 on /api/billing/usage and /api/billing/invoices.
+  const authorCred = creds.find(row => row.email.startsWith('author@'));
+  assert.ok(authorCred, 'author fixture credential required');
+  const authorLogin = await handle(
+    new Request(`${base}/api/login`, {
+      method: 'POST',
+      headers: { Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify(authorCred),
+    }),
+    ['login'],
+  );
+  const authorCookie = authorLogin.headers.get('set-cookie').split(';')[0];
+  const authorUsage = await handle(
+    new Request(`${base}/api/billing/usage`, { headers: { Cookie: authorCookie } }),
+    ['billing', 'usage'],
+  );
+  assert.equal(authorUsage.status, 403);
+  const authorInvoices = await handle(
+    new Request(`${base}/api/billing/invoices`, { headers: { Cookie: authorCookie } }),
+    ['billing', 'invoices'],
+  );
+  assert.equal(authorInvoices.status, 403);
+
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async url => {
-    if (url.endsWith('/v1/billing/account')) {
+  const proxiedUrls = [];
+  globalThis.fetch = async (url, options) => {
+    const strUrl = String(url);
+    if (strUrl.endsWith('/v1/billing/account')) {
       return Response.json({
         schema: 'arkhe-billing-account/v1',
         tenant_id: 'org-acme-br',
@@ -241,10 +283,68 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
         updated_at: '2026-12-13T10:00:00Z',
       });
     }
-    if (url.endsWith('/v1/billing/plans')) {
+    if (strUrl.endsWith('/v1/billing/plans')) {
       return Response.json({
         schema: 'arkhe-billing-plans/v1',
-        plans: [{ tier: 'pro', name: 'Pro', description: 'Pro', billing_mode: 'subscription', currencies: ['USD', 'BRL'] }],
+        plans: [
+          {
+            tier: 'pro',
+            name: 'Pro',
+            description: 'Pro',
+            billing_mode: 'subscription',
+            currencies: ['USD', 'BRL'],
+          },
+        ],
+      });
+    }
+    if (strUrl.includes('/v1/billing/usage')) {
+      proxiedUrls.push({
+        url: strUrl,
+        auth: options.headers.Authorization,
+        tenant: options.headers['X-Arkhe-Tenant'],
+      });
+      return Response.json({
+        schema: 'arkhe-billing-usage/v1',
+        tenant_id: 'org-acme-br',
+        plan_tier: 'pro',
+        plan_name: 'Pro',
+        status: 'active',
+        granularity: 'day',
+        from: '2026-12-01T00:00:00Z',
+        to: '2027-01-01T00:00:00Z',
+        currency: 'USD',
+        total_units: 68420,
+        included_units: 100000,
+        overage_units: 0,
+        quota_utilization_pct: 68.42,
+        monthly_base_minor: 29900,
+        unit_price_minor: 15,
+        overage_cost_minor: 0,
+        estimated_cost_minor: 29900,
+        buckets: [{ bucket: '2026-12-01', units: 68420 }],
+      });
+    }
+    if (strUrl.includes('/v1/billing/invoices')) {
+      proxiedUrls.push({
+        url: strUrl,
+        auth: options.headers.Authorization,
+        tenant: options.headers['X-Arkhe-Tenant'],
+      });
+      return Response.json({
+        schema: 'arkhe-billing-invoices/v1',
+        tenant_id: 'org-acme-br',
+        has_more: false,
+        next_cursor: null,
+        invoices: [
+          {
+            stripe_invoice_id: 'in_cloud_1',
+            status: 'paid',
+            currency: 'USD',
+            total_minor: 29900,
+            settled_at: '2026-12-05T12:00:00Z',
+            updated_at: '2026-12-05T12:00:00Z',
+          },
+        ],
       });
     }
     return Response.json({ error: 'unexpected' }, { status: 404 });
@@ -268,7 +368,47 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
     const plansJson = await plansResp.json();
     assert.equal(plansJson.plans.length, 1);
     assert.equal(plansJson.plans[0].tier, 'pro');
+
+    // Gateway-backed usage & invoices fallback when ARKHE_BILLING_API_URL is unset.
+    const defaultUsage = await (
+      await handle(
+        new Request(`${base}/api/billing/usage?granularity=day`, { headers: { Cookie: cookie } }),
+        ['billing', 'usage'],
+      )
+    ).json();
+    assert.equal(defaultUsage.schema, 'arkhe-billing-usage/v1');
+    assert.equal(defaultUsage.tenantId, 'org-acme-br');
+    assert.equal(defaultUsage.anchoringAllowed, true);
+
+    // Cloud proxy mode forwards usage and invoice reads when ARKHE_BILLING_API_URL is configured.
+    process.env.ARKHE_BILLING_API_URL = 'https://billing.arkhe.test';
+    process.env.ARKHE_BILLING_API_TOKEN = 'tok_test_cloud';
+    const cloudUsage = await (
+      await handle(
+        new Request(`${base}/api/billing/usage?from=2026-12-01&to=2026-12-31`, {
+          headers: { Cookie: cookie },
+        }),
+        ['billing', 'usage'],
+      )
+    ).json();
+    assert.equal(cloudUsage.source, 'cloud');
+    assert.equal(cloudUsage.totalUnits, 68420);
+    assert.equal(cloudUsage.quotaUtilizationPct, 68.42);
+
+    const cloudInv = await (
+      await handle(
+        new Request(`${base}/api/billing/invoices?limit=10`, { headers: { Cookie: cookie } }),
+        ['billing', 'invoices'],
+      )
+    ).json();
+    assert.equal(cloudInv.source, 'cloud');
+    assert.equal(cloudInv.invoices[0].id, 'in_cloud_1');
+    assert.equal(proxiedUrls.length, 2);
+    assert.equal(proxiedUrls[0].auth, 'Bearer tok_test_cloud');
+    assert.equal(proxiedUrls[0].tenant, 'org-acme-br');
   } finally {
     globalThis.fetch = originalFetch;
+    delete process.env.ARKHE_BILLING_API_URL;
+    delete process.env.ARKHE_BILLING_API_TOKEN;
   }
 });

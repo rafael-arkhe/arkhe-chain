@@ -1,17 +1,21 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { CheckCircle2, ExternalLink } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ExternalLink } from 'lucide-react';
 import { api } from '@/lib/client';
 import type {
   BillingAccountState,
+  BillingInvoiceRow,
+  BillingInvoicesResponse,
   BillingPlan,
   BillingPlansResponse,
   BillingSessionResponse,
+  BillingUsageResponse,
   User,
 } from '@/lib/types';
-import { LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import './faturamento.css';
 
 type Currency = 'BRL' | 'USD';
 
@@ -25,6 +29,32 @@ type TierPresentation = {
   features: string[];
   cta: string;
 };
+
+type CycleOption = {
+  key: string;
+  label: string;
+  monthLower: string;
+  year: number;
+  monthIndex: number;
+  daysInMonth: number;
+  from: string;
+  to: string;
+};
+
+const MONTH_NAMES = [
+  'Janeiro',
+  'Fevereiro',
+  'Março',
+  'Abril',
+  'Maio',
+  'Junho',
+  'Julho',
+  'Agosto',
+  'Setembro',
+  'Outubro',
+  'Novembro',
+  'Dezembro',
+];
 
 const TIER_PRESENTATION: Record<string, TierPresentation> = {
   starter: {
@@ -93,6 +123,32 @@ const FALLBACK_TIERS: BillingPlan[] = [
   },
 ];
 
+function buildCycleOptions(count = 12): CycleOption[] {
+  const now = new Date();
+  const baseYear = now.getUTCFullYear();
+  const baseMonth = now.getUTCMonth();
+  const options: CycleOption[] = [];
+  for (let offset = 0; offset < count; offset += 1) {
+    const d = new Date(Date.UTC(baseYear, baseMonth - offset, 1));
+    const year = d.getUTCFullYear();
+    const monthIndex = d.getUTCMonth();
+    const daysInMonth = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
+    const mm = String(monthIndex + 1).padStart(2, '0');
+    const dd = String(daysInMonth).padStart(2, '0');
+    options.push({
+      key: `${year}-${mm}`,
+      label: `${MONTH_NAMES[monthIndex]} ${year}`,
+      monthLower: MONTH_NAMES[monthIndex].toLocaleLowerCase('pt-BR'),
+      year,
+      monthIndex,
+      daysInMonth,
+      from: `${year}-${mm}-01`,
+      to: `${year}-${mm}-${dd}`,
+    });
+  }
+  return options;
+}
+
 function statusLabel(status: string): string {
   switch (status) {
     case 'active':
@@ -129,11 +185,73 @@ function formatUtcTimestamp(iso: string | null): string {
   return parsed.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
 }
 
+function formatMoney(minorUnits: number, currency: string): string {
+  const amount = minorUnits / 100;
+  const code = (currency || 'USD').toUpperCase();
+  const formatted = amount.toLocaleString('pt-BR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  if (code === 'BRL') return `R$ ${formatted}`;
+  if (code === 'USD') return `$${formatted}`;
+  return `${code} ${formatted}`;
+}
+
+function formatDateBr(iso: string | null): string {
+  if (!iso) return '—';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return '—';
+  const dd = String(parsed.getUTCDate()).padStart(2, '0');
+  const mm = String(parsed.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = parsed.getUTCFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function formatInvoicePeriod(inv: BillingInvoiceRow): string {
+  if (inv.periodStart && inv.periodEnd) {
+    return `${formatDateBr(inv.periodStart)} – ${formatDateBr(inv.periodEnd)}`;
+  }
+  const ref = inv.createdAt || inv.settledAt;
+  if (!ref) return '—';
+  const d = new Date(ref);
+  if (Number.isNaN(d.getTime())) return '—';
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth();
+  const lastDay = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  const mm = String(m + 1).padStart(2, '0');
+  return `01/${mm}/${y} – ${String(lastDay).padStart(2, '0')}/${mm}/${y}`;
+}
+
+function invoiceStatusMeta(status: string): { label: string; tone: string } {
+  switch (status) {
+    case 'paid':
+      return { label: 'Paga', tone: 'tone-active' };
+    case 'open':
+      return { label: 'Aberta', tone: 'tone-warning' };
+    case 'past_due':
+      return { label: 'Em atraso', tone: 'tone-error' };
+    case 'uncollectible':
+      return { label: 'Incobrável', tone: 'tone-error' };
+    case 'void':
+      return { label: 'Anulada', tone: 'tone-neutral' };
+    default:
+      return { label: status || 'Pendente', tone: 'tone-neutral' };
+  }
+}
+
 export default function FaturamentoPage() {
+  const cycles = useMemo(() => buildCycleOptions(12), []);
+  const [selectedCycleKey, setSelectedCycleKey] = useState(cycles[0].key);
   const [currency, setCurrency] = useState<Currency>('BRL');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState('');
   const [actionInfo, setActionInfo] = useState('');
+  const [extraInvoices, setExtraInvoices] = useState<BillingInvoiceRow[]>([]);
+  const [extraCursor, setExtraCursor] = useState<string | null>(null);
+  const [extraHasMore, setExtraHasMore] = useState<boolean | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const selectedCycle = cycles.find(c => c.key === selectedCycleKey) ?? cycles[0];
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -168,6 +286,53 @@ export default function FaturamentoPage() {
     retry: false,
   });
 
+  const usageQuery = useQuery({
+    queryKey: ['billing-usage', selectedCycle.from, selectedCycle.to],
+    queryFn: () =>
+      api<BillingUsageResponse>(
+        `billing/usage?from=${encodeURIComponent(selectedCycle.from)}&to=${encodeURIComponent(selectedCycle.to)}&granularity=day`,
+      ),
+    enabled: isOwner,
+    retry: false,
+  });
+
+  const invoicesQuery = useQuery({
+    queryKey: ['billing-invoices'],
+    queryFn: () => api<BillingInvoicesResponse>('billing/invoices?limit=20'),
+    enabled: isOwner,
+    retry: false,
+  });
+
+  const dailyBars = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const row of usageQuery.data?.buckets ?? []) {
+      map.set(row.bucket, row.units);
+    }
+    const mm = String(selectedCycle.monthIndex + 1).padStart(2, '0');
+    const items = [];
+    for (let day = 1; day <= selectedCycle.daysInMonth; day += 1) {
+      const dd = String(day).padStart(2, '0');
+      const key = `${selectedCycle.year}-${mm}-${dd}`;
+      items.push({
+        key,
+        shortLabel: `${dd}/${mm}`,
+        units: map.get(key) ?? 0,
+      });
+    }
+    return items;
+  }, [usageQuery.data?.buckets, selectedCycle]);
+
+  const maxDailyUnits = useMemo(
+    () => dailyBars.reduce((max, item) => (item.units > max ? item.units : max), 0),
+    [dailyBars],
+  );
+
+  const avgDailyUnits = useMemo(() => {
+    if (!dailyBars.length) return 0;
+    const sum = dailyBars.reduce((acc, item) => acc + item.units, 0);
+    return sum / dailyBars.length;
+  }, [dailyBars]);
+
   if (user.isPending) return <LoadingCards />;
   if (user.data && !isOwner) {
     return (
@@ -184,6 +349,14 @@ export default function FaturamentoPage() {
   const plans = catalog.data?.plans?.length ? catalog.data.plans : FALLBACK_TIERS;
   const currentAccount = account.data;
   const offlineBypass = currentAccount?.mode === 'offline-bypass';
+  const usage = usageQuery.data;
+  const quotaPct = usage?.quotaUtilizationPct ?? 0;
+  const clampedPct = Math.min(100, Math.max(0, quotaPct));
+  const progressTone = quotaPct >= 100 ? 'tone-error' : quotaPct >= 85 ? 'tone-warning' : '';
+  const allInvoices = [...(invoicesQuery.data?.invoices ?? []), ...extraInvoices];
+  const hasMoreInvoices = extraHasMore ?? Boolean(invoicesQuery.data?.hasMore);
+  const mmLabel = String(selectedCycle.monthIndex + 1).padStart(2, '0');
+  const lastDayLabel = String(selectedCycle.daysInMonth).padStart(2, '0');
 
   async function startCheckout(tier: string) {
     setBusyAction(tier);
@@ -214,10 +387,44 @@ export default function FaturamentoPage() {
     }
   }
 
+  async function loadMoreInvoices() {
+    const cursor = extraCursor ?? invoicesQuery.data?.nextCursor;
+    if (!cursor) return;
+    setLoadingMore(true);
+    setActionError('');
+    try {
+      const next = await api<BillingInvoicesResponse>(
+        `billing/invoices?limit=20&cursor=${encodeURIComponent(cursor)}`,
+      );
+      setExtraInvoices(prev => [...prev, ...next.invoices]);
+      setExtraCursor(next.nextCursor);
+      setExtraHasMore(next.hasMore);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Não foi possível carregar mais faturas.');
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
   return (
-    <>
+    <div className="billing-page">
       <PageTitle eyebrow="CLOUD GATEWAY / FATURAMENTO" title="Planos e conta corporativa">
         <div className="billing-header-actions">
+          <div className="billing-cycle-select-wrap">
+            <select
+              aria-label="Selecionar ciclo de faturamento"
+              className="billing-cycle-select"
+              value={selectedCycleKey}
+              onChange={event => setSelectedCycleKey(event.target.value)}
+            >
+              {cycles.map(cycle => (
+                <option key={cycle.key} value={cycle.key}>
+                  {cycle.label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown size={16} className="billing-cycle-chevron" aria-hidden="true" />
+          </div>
           <div className="billing-currency-toggle" role="group" aria-label="Seletor de moeda">
             <button
               type="button"
@@ -405,6 +612,203 @@ export default function FaturamentoPage() {
           </table>
         </div>
       </section>
-    </>
+
+      {usageQuery.error ? <Notice error>{usageQuery.error.message}</Notice> : null}
+
+      {!usageQuery.isPending && usage ? (
+        <>
+          <section className="panel billing-summary-panel" aria-label="Resumo do plano e cota">
+            <div className="billing-summary-top">
+              <div className="billing-plan-row">
+                <h2>
+                  {usage.planName ? `Consumo e cota · ${usage.planName}` : 'Consumo e cota do ciclo'}
+                </h2>
+              </div>
+              <div className="billing-cost-stack">
+                <div className="billing-cost-line">
+                  <span>Base mensal:</span>
+                  <span className="billing-mono">
+                    {formatMoney(usage.monthlyBaseMinor ?? 0, usage.currency ?? 'USD')}
+                  </span>
+                </div>
+                <div className="billing-cost-line">
+                  <span>Custo estimado do ciclo:</span>
+                  <strong>
+                    {formatMoney(usage.estimatedCostMinor ?? 0, usage.currency ?? 'USD')}
+                  </strong>
+                </div>
+              </div>
+            </div>
+
+            <div className="billing-quota-block">
+              <div className="billing-quota-labels">
+                <span className="billing-quota-ratio">
+                  {usage.includedUnits > 0
+                    ? `${usage.totalUnits.toLocaleString('pt-BR')} / ${usage.includedUnits.toLocaleString('pt-BR')} unidades incluídas`
+                    : `${usage.totalUnits.toLocaleString('pt-BR')} unidades medidas neste ciclo`}
+                </span>
+                <span className="billing-quota-pct">{Math.round(quotaPct)}%</span>
+              </div>
+              <div
+                className="billing-progress-track"
+                role="progressbar"
+                aria-label="Utilização da cota do plano no ciclo"
+                aria-valuenow={Math.round(quotaPct)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div
+                  className={`billing-progress-fill ${progressTone}`}
+                  style={{ width: `${clampedPct}%` }}
+                />
+              </div>
+            </div>
+          </section>
+
+          <section className="panel billing-chart-panel" aria-label="Consumo diário no ciclo">
+            <div className="billing-chart-header">
+              <div>
+                <h2>Consumo diário no ciclo</h2>
+                <p>
+                  Lotes de verificação medidos por dia (01 a {lastDayLabel} de{' '}
+                  {selectedCycle.monthLower})
+                </p>
+              </div>
+              <div className="billing-chart-legend" aria-hidden="true">
+                <span className="billing-legend-item">
+                  <span className="billing-legend-swatch" />
+                  Volume diário
+                </span>
+                <span className="billing-legend-item">
+                  <span className="billing-legend-dash" />
+                  Média diária
+                </span>
+              </div>
+            </div>
+
+            <div className="billing-chart-body">
+              <div
+                className="billing-chart-plot"
+                style={{ gridTemplateColumns: `repeat(${selectedCycle.daysInMonth}, minmax(0, 1fr))` }}
+                role="img"
+                aria-label={`Gráfico de consumo diário de ${selectedCycle.label}: total de ${usage.totalUnits.toLocaleString('pt-BR')} unidades`}
+              >
+                {maxDailyUnits > 0 ? (
+                  <div
+                    className="billing-chart-avg-line"
+                    style={{
+                      bottom: `${Math.min(96, Math.max(4, (avgDailyUnits / maxDailyUnits) * 100))}%`,
+                    }}
+                    title={`Média diária: ${Math.round(avgDailyUnits).toLocaleString('pt-BR')} unidades`}
+                  />
+                ) : null}
+                {dailyBars.map(day => {
+                  const pct =
+                    maxDailyUnits > 0 && day.units > 0
+                      ? Math.max(4, Math.round((day.units / maxDailyUnits) * 100))
+                      : 0;
+                  return (
+                    <div
+                      key={day.key}
+                      className={`billing-chart-bar${day.units === 0 ? ' is-zero' : ''}`}
+                      style={{ height: `${pct}%` }}
+                      title={`Dia ${day.shortLabel}: ${day.units.toLocaleString('pt-BR')} unidades`}
+                    />
+                  );
+                })}
+              </div>
+              {maxDailyUnits === 0 ? (
+                <p className="billing-chart-empty-note">
+                  Nenhum lote medido registrado neste ciclo.
+                </p>
+              ) : null}
+              <div className="billing-chart-axis">
+                <span>01/{mmLabel}</span>
+                <span>08/{mmLabel}</span>
+                <span>15/{mmLabel}</span>
+                <span>22/{mmLabel}</span>
+                <span>
+                  {lastDayLabel}/{mmLabel}
+                </span>
+              </div>
+            </div>
+          </section>
+        </>
+      ) : null}
+
+      <section className="panel billing-invoices-panel" aria-label="Histórico de faturas">
+        <div className="billing-invoices-header">
+          <h2>Histórico de faturas</h2>
+        </div>
+
+        {invoicesQuery.error ? (
+          <div className="billing-invoices-empty">
+            <Notice error>{invoicesQuery.error.message}</Notice>
+          </div>
+        ) : invoicesQuery.isPending ? (
+          <div className="billing-invoices-empty">
+            <LoadingCards />
+          </div>
+        ) : allInvoices.length === 0 ? (
+          <div className="billing-invoices-empty">
+            <Empty title="Nenhuma fatura registrada">
+              <p>
+                As faturas emitidas e liquidadas no Stripe aparecerão automaticamente nesta tabela.
+              </p>
+            </Empty>
+          </div>
+        ) : (
+          <>
+            <div className="billing-invoices-table-wrap">
+              <table className="billing-invoices-table" aria-label="Histórico de faturas do tenant">
+                <thead>
+                  <tr>
+                    <th>Fatura</th>
+                    <th>Período</th>
+                    <th>Status</th>
+                    <th className="col-right">Valor</th>
+                    <th className="col-right">Liquidação</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {allInvoices.map(inv => {
+                    const badge = invoiceStatusMeta(inv.status);
+                    return (
+                      <tr key={inv.id}>
+                        <td className="billing-mono">{inv.id}</td>
+                        <td className="billing-mono billing-muted">{formatInvoicePeriod(inv)}</td>
+                        <td>
+                          <span className={`billing-status-pill ${badge.tone}`}>
+                            {badge.label}
+                          </span>
+                        </td>
+                        <td className="billing-mono col-right">
+                          {formatMoney(inv.totalMinor, inv.currency)}
+                        </td>
+                        <td className="billing-mono billing-muted col-right">
+                          {inv.settledAt ? formatDateBr(inv.settledAt) : 'Em aberto'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {hasMoreInvoices ? (
+              <div className="billing-invoices-footer">
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={loadingMore}
+                  onClick={loadMoreInvoices}
+                >
+                  {loadingMore ? 'Carregando…' : 'Carregar mais faturas'}
+                </button>
+              </div>
+            ) : null}
+          </>
+        )}
+      </section>
+    </div>
   );
 }
