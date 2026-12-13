@@ -33,6 +33,7 @@
       "types": "./dist/surfaces.d.ts",
       "import": "./dist/surfaces.js"
     },
+    "./tokens.css": "./styles/tokens.css",
     "./styles/tokens.css": "./styles/tokens.css",
     "./styles/base.css": "./styles/base.css",
     "./styles/enterprise.css": "./styles/enterprise.css",

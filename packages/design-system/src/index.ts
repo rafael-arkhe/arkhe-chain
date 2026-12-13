@@ -27,9 +27,16 @@ export {
 } from './app-shell.js';
 export {
   DEFAULT_SURFACE_URLS,
+  LIGHT_SURFACES,
+  SURFACE_IDS,
+  SURFACE_PALETTES,
+  SURFACES,
   getArkheSurfaces,
+  resolveSurfaceFromPathname,
   resolveSurfaceUrls,
   type ArkheSurfaceId,
   type ArkheSurfaceLink,
+  type SurfaceId,
+  type SurfacePalette,
   type SurfaceUrlOverrides,
 } from './surfaces.js';

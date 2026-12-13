@@ -1,5 +1,5 @@
 @import "tailwindcss";
-@import "@arkhe/ui-tokens/tokens.css";
+@import "@arkhe/design-system/tokens.css";
 @import "@angular/cdk/overlay-prebuilt.css";
 
 @layer base {
@@ -10,6 +10,8 @@
 
   body {
     font-family: var(--font-sans);
+    background-color: var(--arkhe-bg);
+    color: var(--arkhe-on-surface);
   }
 
   code, pre, .font-mono {
