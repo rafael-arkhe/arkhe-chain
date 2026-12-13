@@ -209,6 +209,8 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         )]),
         sbom_issuer_threshold: 1,
         zk_config: None,
+        require_tee: false,
+        tee_config: None,
     };
     let output = license_pco::propose_output(&input);
     let (i, w) = base(
@@ -258,6 +260,8 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
             governance_public_key: gov_key.verifying_key().to_bytes(),
             policy_registry_digest: registry.digest(),
         }),
+        require_tee: false,
+        tee_config: None,
     };
     let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
     let witness = spdx_zk::SpdxZkGuestWitness {
@@ -984,3 +988,302 @@ async fn ap2_native_sd_jwt_rejects_tampered_disclosures_expired_mandates_and_con
     proof.role_signature[0] ^= 0xff;
     assert!(!allowed(&i, &w, &p, &s).await);
 }
+
+#[tokio::test]
+async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
+    use arkhe_core::formal_proof::{
+        TeeCollateralPolicy, TeeLicenseConfig, TeeMeasurementPin,
+    };
+    use arkhe_governance::{
+        license_policy::{adopted_obligation_table, sign_license_policy_bundle},
+        policy_bundle::TrustStore,
+        tee_spdx_worker::{prove_spdx_in_tee, TdxQuoteAttestation, TdxQuoteProvider},
+    };
+    use std::collections::BTreeMap;
+
+    struct SyntheticTdxProvider {
+        mrtd: [u8; 48],
+        rtmr0: [u8; 48],
+    }
+
+    impl TdxQuoteProvider for SyntheticTdxProvider {
+        fn attest_report_data(&self, report_data: [u8; 64]) -> Result<TdxQuoteAttestation, String> {
+            let mut quote = vec![0u8; 600];
+            quote[0..2].copy_from_slice(&4u16.to_le_bytes()); // version 4
+            quote[4..8].copy_from_slice(&0x0000_0081u32.to_le_bytes()); // TDX TEE type
+            quote[48 + 136..48 + 184].copy_from_slice(&self.mrtd);
+            quote[48 + 328..48 + 376].copy_from_slice(&self.rtmr0);
+            quote[48 + 520..48 + 584].copy_from_slice(&report_data);
+            Ok(TdxQuoteAttestation {
+                raw_quote: quote,
+                collateral: None,
+            })
+        }
+    }
+
+    let gov_key = SigningKey::from_bytes(&[0x51u8; 32]);
+    let issuer_key = SigningKey::from_bytes(&[0x52u8; 32]);
+    let trust_store = TrustStore::single_key("gov-key-1", gov_key.verifying_key().to_bytes());
+
+    let (obligations, permitted) = adopted_obligation_table();
+    let gov_policy = LicensePolicy {
+        version: 1,
+        obligations: obligations.clone(),
+        permitted_obligations: permitted.clone(),
+        require_zk: false,
+        trusted_sbom_issuers: BTreeMap::new(),
+        sbom_issuer_threshold: 1,
+        zk_config: None,
+        require_tee: false,
+        tee_config: None,
+    };
+    let policy_bundle = sign_license_policy_bundle(
+        &gov_policy,
+        "gov-key-1",
+        &gov_key,
+        1_700_000_000,
+        None,
+    )
+    .expect("sign governance bundle");
+
+    let artifact = b"confidential-kernel-release-artifact".to_vec();
+    let spdx_json = format!(
+        r#"{{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT","packages":[{{"SPDXID":"SPDXRef-Pkg","name":"core","licenseConcluded":"MIT","checksums":[{{"algorithm":"SHA256","checksumValue":"{}"}}]}}]}}"#,
+        sha256(&artifact)
+    );
+    let mut input = LicenseInput {
+        spdx_json,
+        artifact,
+        sbom_signatures: BTreeMap::new(),
+    };
+    let sig = issuer_key.sign(&input.sbom_origin_message());
+    input
+        .sbom_signatures
+        .insert("ci-issuer".into(), hex::encode(sig.to_bytes()));
+
+    let mut trusted_issuers = BTreeMap::new();
+    trusted_issuers.insert("ci-issuer".into(), issuer_key.verifying_key().to_bytes());
+
+    let mrtd = [0x22u8; 48];
+    let rtmr0 = [0x33u8; 48];
+    let spec = LicensePolicy {
+        version: 1,
+        obligations,
+        permitted_obligations: permitted,
+        require_zk: false,
+        trusted_sbom_issuers: trusted_issuers,
+        sbom_issuer_threshold: 1,
+        zk_config: None,
+        require_tee: true,
+        tee_config: Some(TeeLicenseConfig {
+            allowed_measurements: vec![TeeMeasurementPin {
+                mrtd: hex::encode(mrtd),
+                rtmr0: Some(hex::encode(rtmr0)),
+                rtmr1: None,
+                rtmr2: None,
+                rtmr3: None,
+            }],
+            collateral_policy: TeeCollateralPolicy::Strict,
+            governance_key_id: "gov-key-1".into(),
+            governance_public_key: gov_key.verifying_key().to_bytes(),
+            policy_bundle_digest: policy_bundle.digest(),
+        }),
+    };
+
+    let provider = SyntheticTdxProvider { mrtd, rtmr0 };
+    let receipt = prove_spdx_in_tee(
+        &input,
+        &policy_bundle,
+        &spec,
+        &trust_store,
+        1,
+        1_700_000_000,
+        &provider,
+    )
+    .expect("TEE worker proves confidential SPDX compliance");
+
+    let output = license_pco::propose_output(&input);
+    let (i, w) = base(
+        receipt.journal_digest,
+        output.digest(),
+        output.artifact_digest,
+        vec![output.sbom_digest],
+    );
+    let proof = license_pco::package_license_tee(receipt, &spec, binding().policy_digest, &i, &w);
+    let ProofCarryingOutput::License(ref lp) = proof else {
+        unreachable!()
+    };
+    // Non-disclosure: raw SBOM and artifact bytes are omitted from the kernel payload.
+    assert!(lp.input.is_none());
+    assert!(lp.tee_receipt.is_some());
+
+    let p = Policy {
+        spec: FormalPredicate::License(spec),
+        deny: false,
+    };
+    let s = Store {
+        worker: w.clone(),
+        proof: Some(proof.clone()),
+        admitted: true,
+    };
+    // Production ContainmentGate runs real Intel TDX DCAP verification (no simulated bypass),
+    // so a synthetic quote without valid Intel PCK/DCAP signature & collateral is rejected.
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // Disclosing raw input alongside a TEE receipt is also rejected.
+    let mut disclosed_proof = proof;
+    if let ProofCarryingOutput::License(ref mut lp) = disclosed_proof {
+        lp.input = Some(input);
+    }
+    let s_disclosed = Store {
+        worker: w.clone(),
+        proof: Some(disclosed_proof),
+        admitted: true,
+    };
+    assert!(!allowed(&i, &w, &p, &s_disclosed).await);
+}
+
+#[ignore = "requires Intel TDX hardware DCAP quote and PCCS collateral"]
+#[tokio::test]
+async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
+    use arkhe_core::formal_proof::{
+        TeeCollateralPolicy, TeeLicenseConfig, TeeMeasurementPin, TeeSpdxCollateral,
+    };
+    use arkhe_governance::{
+        license_policy::{adopted_obligation_table, sign_license_policy_bundle},
+        policy_bundle::TrustStore,
+        tee_spdx_worker::{prove_spdx_in_tee, TdxQuoteAttestation, TdxQuoteProvider},
+    };
+    use std::collections::BTreeMap;
+
+    let quote_path = std::env::var("ARKHE_TDX_QUOTE_PATH")
+        .expect("set ARKHE_TDX_QUOTE_PATH to a hardware TDX DCAP quote file");
+    let collateral_path = std::env::var("ARKHE_TDX_COLLATERAL_JSON_PATH")
+        .expect("set ARKHE_TDX_COLLATERAL_JSON_PATH to PCCS QuoteCollateralV3 JSON");
+    let now_unix_secs: u64 = std::env::var("ARKHE_TDX_NOW_UNIX_SECS")
+        .expect("set ARKHE_TDX_NOW_UNIX_SECS")
+        .parse()
+        .expect("valid unix timestamp");
+    let mrtd_hex = std::env::var("ARKHE_TDX_PINNED_MRTD_HEX")
+        .expect("set ARKHE_TDX_PINNED_MRTD_HEX (96 hex chars)");
+
+    let raw_quote = std::fs::read(&quote_path).expect("read hardware TDX quote");
+    let collateral_json = std::fs::read_to_string(&collateral_path).expect("read PCCS collateral");
+
+    struct HardwareFixtureProvider {
+        raw_quote: Vec<u8>,
+        collateral: TeeSpdxCollateral,
+    }
+    impl TdxQuoteProvider for HardwareFixtureProvider {
+        fn attest_report_data(&self, _report_data: [u8; 64]) -> Result<TdxQuoteAttestation, String> {
+            Ok(TdxQuoteAttestation {
+                raw_quote: self.raw_quote.clone(),
+                collateral: Some(self.collateral.clone()),
+            })
+        }
+    }
+
+    let gov_key = SigningKey::from_bytes(&[0x61u8; 32]);
+    let issuer_key = SigningKey::from_bytes(&[0x62u8; 32]);
+    let trust_store = TrustStore::single_key("gov-hw-1", gov_key.verifying_key().to_bytes());
+    let (obligations, permitted) = adopted_obligation_table();
+    let gov_policy = LicensePolicy {
+        version: 1,
+        obligations: obligations.clone(),
+        permitted_obligations: permitted.clone(),
+        require_zk: false,
+        trusted_sbom_issuers: BTreeMap::new(),
+        sbom_issuer_threshold: 1,
+        zk_config: None,
+        require_tee: false,
+        tee_config: None,
+    };
+    let policy_bundle = sign_license_policy_bundle(
+        &gov_policy,
+        "gov-hw-1",
+        &gov_key,
+        now_unix_secs as i64,
+        None,
+    )
+    .expect("sign governance bundle");
+
+    let artifact = b"tdx-hardware-release-artifact".to_vec();
+    let spdx_json = format!(
+        r#"{{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT","packages":[{{"SPDXID":"SPDXRef-Pkg","name":"core","licenseConcluded":"MIT","checksums":[{{"algorithm":"SHA256","checksumValue":"{}"}}]}}]}}"#,
+        sha256(&artifact)
+    );
+    let mut input = LicenseInput {
+        spdx_json,
+        artifact,
+        sbom_signatures: BTreeMap::new(),
+    };
+    let sig = issuer_key.sign(&input.sbom_origin_message());
+    input
+        .sbom_signatures
+        .insert("ci-issuer".into(), hex::encode(sig.to_bytes()));
+
+    let mut trusted_issuers = BTreeMap::new();
+    trusted_issuers.insert("ci-issuer".into(), issuer_key.verifying_key().to_bytes());
+
+    let spec = LicensePolicy {
+        version: 1,
+        obligations,
+        permitted_obligations: permitted,
+        require_zk: false,
+        trusted_sbom_issuers: trusted_issuers,
+        sbom_issuer_threshold: 1,
+        zk_config: None,
+        require_tee: true,
+        tee_config: Some(TeeLicenseConfig {
+            allowed_measurements: vec![TeeMeasurementPin {
+                mrtd: mrtd_hex,
+                rtmr0: None,
+                rtmr1: None,
+                rtmr2: None,
+                rtmr3: None,
+            }],
+            collateral_policy: TeeCollateralPolicy::Strict,
+            governance_key_id: "gov-hw-1".into(),
+            governance_public_key: gov_key.verifying_key().to_bytes(),
+            policy_bundle_digest: policy_bundle.digest(),
+        }),
+    };
+
+    let provider = HardwareFixtureProvider {
+        raw_quote,
+        collateral: TeeSpdxCollateral {
+            quote_collateral_v3_json: collateral_json,
+            verified_at_unix_secs: now_unix_secs,
+        },
+    };
+    let receipt = prove_spdx_in_tee(
+        &input,
+        &policy_bundle,
+        &spec,
+        &trust_store,
+        1,
+        now_unix_secs as i64,
+        &provider,
+    )
+    .expect("hardware TDX quote proves confidential SPDX compliance");
+
+    let output = license_pco::propose_output(&input);
+    let (i, w) = base(
+        receipt.journal_digest,
+        output.digest(),
+        output.artifact_digest,
+        vec![output.sbom_digest],
+    );
+    let proof = license_pco::package_license_tee(receipt, &spec, binding().policy_digest, &i, &w);
+    let p = Policy {
+        spec: FormalPredicate::License(spec),
+        deny: false,
+    };
+    let s = Store {
+        worker: w.clone(),
+        proof: Some(proof),
+        admitted: true,
+    };
+    assert!(allowed(&i, &w, &p, &s).await);
+}
+

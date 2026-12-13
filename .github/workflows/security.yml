@@ -42,9 +42,10 @@ jobs:
         run: cargo deny --locked check
       - name: Dependency vulnerability audit (root Cargo.lock)
         run: cargo audit --file Cargo.lock
-      - name: Generate real SPDX-2.3 and CycloneDX 1.5 SBOMs and verify against governance SignedPolicyBundle
+      - name: Generate authentic SPDX-2.3 and CycloneDX 1.5 SBOMs
+        run: bash scripts/generate-sbom.sh dist/sbom Cargo.lock
+      - name: Verify SPDX-2.3 SBOM against governance-signed SignedPolicyBundle
         run: |
-          ./scripts/generate-sbom.sh dist/sbom Cargo.lock
           cargo run --locked -p arkhe-verify-cli -- verify-spdx \
             --sbom dist/sbom/arkhe-os.spdx.json \
             --artifact Cargo.lock \

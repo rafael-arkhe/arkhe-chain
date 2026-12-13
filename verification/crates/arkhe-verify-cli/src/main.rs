@@ -68,7 +68,7 @@ enum Command {
     /// Verify an SPDX-2.3 SBOM and artifact against a governance-signed SignedPolicyBundle.
     VerifySpdx {
         /// Path to the SPDX-2.3 JSON SBOM file.
-        #[arg(long)]
+        #[arg(long, alias = "spdx")]
         sbom: String,
         /// Path to the artifact file bound by the SPDX root package SHA-256 checksum.
         #[arg(long)]
@@ -77,10 +77,10 @@ enum Command {
         #[arg(long)]
         policy_bundle: String,
         /// Path to the governance TrustStore JSON file.
-        #[arg(long)]
+        #[arg(long, alias = "trust")]
         trust_store: String,
         /// Optional path to a JSON array of SbomIssuerSignature entries.
-        #[arg(long)]
+        #[arg(long, alias = "signature")]
         signatures: Option<String>,
         /// Allow evaluating an unsigned SBOM against the verified governance-signed
         /// policy bundle (still enforces SignaturePolicy::Required on the policy bundle).
@@ -442,24 +442,33 @@ fn verify_spdx_command(
         serde_json::from_slice(&bundle_bytes).context("parse SignedPolicyBundle JSON")?;
 
     let trust_bytes = bounded_release_read(trust_store_path, 64 * 1024)?;
-    let trust_file: TrustStoreFile =
-        serde_json::from_slice(&trust_bytes).context("parse TrustStore JSON")?;
-    anyhow::ensure!(
-        trust_file.version == 1,
-        "unsupported trust store schema version: {}",
-        trust_file.version
-    );
-    let mut trust_store = TrustStore::new();
-    for anchor in trust_file.anchors {
-        let raw_pk = hex::decode(anchor.public_key_hex.trim())
-            .with_context(|| format!("decode public_key_hex for {}", anchor.key_id))?;
-        let pk: [u8; 32] = raw_pk
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("public key for {} must be 32 bytes", anchor.key_id))?;
-        trust_store
-            .insert(anchor.key_id, pk)
-            .map_err(|e| anyhow::anyhow!("invalid trust anchor: {e:?}"))?;
-    }
+    let trust_json =
+        std::str::from_utf8(&trust_bytes).context("trust store file is not valid UTF-8")?;
+    let trust_store = if let Ok(store) =
+        arkhe_governance::license_policy::load_trust_store_from_json(trust_json)
+    {
+        store
+    } else {
+        let trust_file: TrustStoreFile =
+            serde_json::from_slice(&trust_bytes).context("parse TrustStore JSON")?;
+        anyhow::ensure!(
+            trust_file.version == 1,
+            "unsupported trust store schema version: {}",
+            trust_file.version
+        );
+        let mut store = TrustStore::new();
+        for anchor in trust_file.anchors {
+            let raw_pk = hex::decode(anchor.public_key_hex.trim())
+                .with_context(|| format!("decode public_key_hex for {}", anchor.key_id))?;
+            let pk: [u8; 32] = raw_pk.try_into().map_err(|_| {
+                anyhow::anyhow!("public key for {} must be 32 bytes", anchor.key_id)
+            })?;
+            store
+                .insert(anchor.key_id, pk)
+                .map_err(|e| anyhow::anyhow!("invalid trust anchor: {e:?}"))?;
+        }
+        store
+    };
 
     let effective_now = match now {
         Some(ts) => ts,
@@ -528,6 +537,20 @@ mod tests {
             "verify-c2pa-signature",
             "env.json",
             "roots.json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "arkhe-verify",
+            "verify-spdx",
+            "--spdx",
+            "sbom.spdx.json",
+            "--artifact",
+            "Cargo.lock",
+            "--policy-bundle",
+            "config/license-policy.signed.json",
+            "--trust",
+            "config/license-policy-trust.json",
+            "--allow-unsigned-sbom"
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["arkhe-verify", "nonexistent"]).is_err());

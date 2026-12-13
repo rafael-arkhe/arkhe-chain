@@ -14,6 +14,7 @@ members = [
   "barrier/arkhe-barrier",
   "state/arkhe-state",
   "probes/arkhe-probes",
+  "probes/arkhe-observability",
 
   # Evidence & Provenance (AKG-MMR-v2 + WormGraph + Memory)
   "evidence/arkhe-wormgraph",
@@ -39,6 +40,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
+  "orchestration/arkhe-telemetry",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
@@ -71,7 +73,6 @@ members = [
   "apps/arkhe-ask",
   "apps/arkhe-custody",
   "formal/arkhe-tla-trace",
-
   # P2P Crates (Common, L1-L4)
   "p2p/crates/common/arkhe-p2p-core",
   "p2p/crates/common/arkhe-crypto",
@@ -101,6 +102,7 @@ members = [
 
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
 exclude = [
+  "kernel/arkhe-telemetry",
   "p2p/mobile/native",
 ]
 
@@ -111,6 +113,9 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-observability = { path = "probes/arkhe-observability" }
+arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
@@ -163,6 +168,9 @@ tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+metrics = "0.24"
+axum-prometheus = "0.10.1"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"

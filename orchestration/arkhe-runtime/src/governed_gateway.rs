@@ -495,7 +495,12 @@ pub fn router(state: Arc<GovernedGatewayState>) -> Router {
             post(admin_reconcile_uncertain),
         );
 
-    crate::http_telemetry::instrument(base.with_state(state))
+    arkhe_observability::instrument_router_at(
+        base.with_state(state),
+        "/v1/governed/metrics",
+        "arkhe-governed-gateway",
+        None,
+    )
 }
 
 /// Replay any locally retained SQLite receipt/checkpoint mirror envelopes into the
@@ -934,7 +939,9 @@ async fn governed_execute(
                 let receipt_proof = core.mmr.prove(leaf_idx).map_err(|_| {
                     governed_error(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({ "error": format!("falha ao gerar prova MMR do recibo: {e}") })),
+                        Json(
+                            json!({ "error": format!("falha ao gerar prova MMR do recibo: {e}") }),
+                        ),
                     )
                 })?;
                 let checkpoint = core
@@ -959,7 +966,9 @@ async fn governed_execute(
                 StatusCode::FORBIDDEN,
                 Json(GovernedExecuteResponse {
                     decision: "HALTED".into(),
-                    reason: Some(format!("execução interrompida pelo kill switch global: {ks_reason}")),
+                    reason: Some(format!(
+                        "execução interrompida pelo kill switch global: {ks_reason}"
+                    )),
                     action_digest: None,
                     policy_digest: None,
                     activation_event_digest: None,
@@ -1026,11 +1035,9 @@ async fn governed_execute(
                     let op_id = i.operation_id();
                     let op_hex = op_id.to_hex();
                     let reservation = {
-                        let mut guard = broker
-                            .lock()
-                            .map_err(|_| {
-                                "bloqueio interno do broker de despacho corrompido".to_string()
-                            })?;
+                        let mut guard = broker.lock().map_err(|_| {
+                            "bloqueio interno do broker de despacho corrompido".to_string()
+                        })?;
                         guard.reserve_dispatch(&i.requested_by, op_id, binding)
                     };
                     match reservation {
@@ -1040,7 +1047,7 @@ async fn governed_execute(
                                 operation_id: op_hex,
                             });
                             return Err(
-                                "reconciliação manual obrigatória; despacho não repetido".into(),
+                                "reconciliação manual obrigatória; despacho não repetido".into()
                             );
                         }
                         Err(err) => {
@@ -1060,11 +1067,9 @@ async fn governed_execute(
                             return Err(err);
                         }
                     };
-                    let mut guard = broker
-                        .lock()
-                        .map_err(|_| {
-                            "bloqueio interno do broker de despacho corrompido".to_string()
-                        })?;
+                    let mut guard = broker.lock().map_err(|_| {
+                        "bloqueio interno do broker de despacho corrompido".to_string()
+                    })?;
                     guard.complete_dispatch(&i.requested_by, op_id, binding, &output)?;
                     return Ok(output);
                 }
@@ -1078,26 +1083,26 @@ async fn governed_execute(
                 #[cfg(feature = "sqlite-dispatch")]
                 if let Some(failure) = dispatch_failure {
                     return match failure {
-                        DispatchEffectFailure::AlreadyUncertain { operation_id } => Err(
-                            governed_decision_error(
+                        DispatchEffectFailure::AlreadyUncertain { operation_id } => {
+                            Err(governed_decision_error(
                                 StatusCode::CONFLICT,
                                 locale,
                                 "UNCERTAIN",
                                 "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
                                 "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
                             )
-                            .with_field("operation_id", Value::String(operation_id)),
-                        ),
-                        DispatchEffectFailure::EffectUncertain { operation_id } => Err(
-                            governed_decision_error(
+                            .with_field("operation_id", Value::String(operation_id)))
+                        }
+                        DispatchEffectFailure::EffectUncertain { operation_id } => {
+                            Err(governed_decision_error(
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 locale,
                                 "UNCERTAIN",
                                 "DISPATCH_EXTERNAL_UNCERTAIN",
                                 "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
                             )
-                            .with_field("operation_id", Value::String(operation_id)),
-                        ),
+                            .with_field("operation_id", Value::String(operation_id)))
+                        }
                         DispatchEffectFailure::Conflict => Err(governed_decision_error(
                             StatusCode::CONFLICT,
                             Json(json!({
@@ -1673,35 +1678,37 @@ async fn governed_resolve(
             )
         })?;
 
-    let (correction_leaf_index, correction_bytes_hex, correction_proof) =
-        match &req.resolution.correction_digest {
-            Some(corr_digest) => {
-                let corr_leaf_bytes = parse_blake3_digest(corr_digest).ok_or_else(|| {
+    let (correction_leaf_index, correction_bytes_hex, correction_proof) = match &req
+        .resolution
+        .correction_digest
+    {
+        Some(corr_digest) => {
+            let corr_leaf_bytes = parse_blake3_digest(corr_digest).ok_or_else(|| {
+                governed_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "digest de correção admitida malformado" })),
+                )
+            })?;
+            let (idx, bytes) = core
+                .mmr
+                .correction_evidence(&corr_leaf_bytes)
+                .map(|(i, b)| (i, b.to_vec()))
+                .ok_or_else(|| {
                     governed_error(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({ "error": "digest de correção admitida malformado" })),
+                        Json(json!({ "error": "correção desapareceu do MMR" })),
                     )
                 })?;
-                let (idx, bytes) = core
-                    .mmr
-                    .correction_evidence(&corr_leaf_bytes)
-                    .map(|(i, b)| (i, b.to_vec()))
-                    .ok_or_else(|| {
-                        governed_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({ "error": "correção desapareceu do MMR" })),
-                        )
-                    })?;
-                let proof = core.mmr.prove(idx).map_err(|_| {
-                    governed_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({ "error": format!("falha ao gerar prova MMR da correção: {e}") })),
-                    )
-                })?;
-                (Some(idx), Some(hex::encode(bytes)), Some(proof))
-            }
-            None => (None, None, None),
-        };
+            let proof = core.mmr.prove(idx).map_err(|_| {
+                governed_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": format!("falha ao gerar prova MMR da correção: {e}") })),
+                )
+            })?;
+            (Some(idx), Some(hex::encode(bytes)), Some(proof))
+        }
+        None => (None, None, None),
+    };
 
     let original_receipt_proof = core.mmr.prove(original_receipt_leaf_index).map_err(|_| {
         governed_error(

@@ -69,6 +69,8 @@ pub mod snapshot_checkpoint;
 #[cfg(feature = "full")]
 pub mod solana_swap;
 #[cfg(feature = "full")]
+pub mod spdx_tee;
+#[cfg(feature = "full")]
 pub mod spdx_zk;
 #[cfg(feature = "full")]
 pub mod swap_guard_program;
