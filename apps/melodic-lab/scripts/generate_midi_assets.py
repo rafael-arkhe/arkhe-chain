@@ -19,7 +19,7 @@ def write_midi_file(filepath: Path, notes: list[tuple[int, float, float]], bpm: 
         start_tick = int(onset * division)
         end_tick = int((onset + duration) * division)
         events.append((start_tick, 0x90, pitch, 90))  # Note On
-        events.append((end_tick, 0x80, pitch, 0))    # Note Off
+        events.append((end_tick, 0x80, pitch, 0))  # Note Off
 
     # Sort by tick time, note-offs before note-ons if simultaneous
     events.sort(key=lambda e: (e[0], 0 if e[1] == 0x80 else 1))
@@ -73,63 +73,124 @@ def main():
     # 1. Jorge Ben — Taj Mahal (1972)
     # F4 (65), F4 (65), G4 (67), A4 (69), F4 (65), D4 (62), F4 (65), D4 (62), C4 (60), D4 (62), F4 (65), G4 (67), A4 (69), G4 (67), F4 (65), D4 (62)
     taj_mahal = [
-        (65, 0.0, 0.5), (65, 0.5, 0.5), (67, 1.0, 0.5), (69, 1.5, 1.0),
-        (65, 2.5, 0.5), (62, 3.0, 1.0), (65, 4.0, 0.5), (62, 4.5, 0.5),
-        (60, 5.0, 0.5), (62, 5.5, 0.5), (65, 6.0, 0.5), (67, 6.5, 0.5),
-        (69, 7.0, 1.0), (67, 8.0, 0.5), (65, 8.5, 0.5), (62, 9.0, 1.0),
+        (65, 0.0, 0.5),
+        (65, 0.5, 0.5),
+        (67, 1.0, 0.5),
+        (69, 1.5, 1.0),
+        (65, 2.5, 0.5),
+        (62, 3.0, 1.0),
+        (65, 4.0, 0.5),
+        (62, 4.5, 0.5),
+        (60, 5.0, 0.5),
+        (62, 5.5, 0.5),
+        (65, 6.0, 0.5),
+        (67, 6.5, 0.5),
+        (69, 7.0, 1.0),
+        (67, 8.0, 0.5),
+        (65, 8.5, 0.5),
+        (62, 9.0, 1.0),
     ]
     write_midi_file(data_dir / "taj_mahal.mid", taj_mahal, bpm=116)
 
     # 2. Rod Stewart — Da Ya Think I'm Sexy? (1978)
     da_ya_think = [
-        (65, 0.0, 0.5), (65, 0.5, 0.5), (67, 1.0, 0.5), (69, 1.5, 1.0),
-        (65, 2.5, 0.5), (62, 3.0, 1.0), (65, 4.0, 0.5), (62, 4.5, 0.5),
-        (60, 5.0, 0.5), (62, 5.5, 0.5), (65, 6.0, 0.5), (67, 6.5, 0.5),
-        (69, 7.0, 1.0), (67, 8.0, 0.5), (65, 8.5, 0.5), (62, 9.0, 1.0),
+        (65, 0.0, 0.5),
+        (65, 0.5, 0.5),
+        (67, 1.0, 0.5),
+        (69, 1.5, 1.0),
+        (65, 2.5, 0.5),
+        (62, 3.0, 1.0),
+        (65, 4.0, 0.5),
+        (62, 4.5, 0.5),
+        (60, 5.0, 0.5),
+        (62, 5.5, 0.5),
+        (65, 6.0, 0.5),
+        (67, 6.5, 0.5),
+        (69, 7.0, 1.0),
+        (67, 8.0, 0.5),
+        (65, 8.5, 0.5),
+        (62, 9.0, 1.0),
     ]
     write_midi_file(data_dir / "da_ya_think.mid", da_ya_think, bpm=114)
 
     # 3. The Chiffons — He's So Fine (1963)
     chiffons = [
-        (67, 0.0, 0.5), (64, 0.5, 0.5), (62, 1.0, 1.0),
-        (67, 2.0, 0.5), (64, 2.5, 0.5), (62, 3.0, 1.0),
-        (72, 4.0, 0.5), (71, 4.5, 0.5), (69, 5.0, 0.5), (67, 5.5, 1.0),
+        (67, 0.0, 0.5),
+        (64, 0.5, 0.5),
+        (62, 1.0, 1.0),
+        (67, 2.0, 0.5),
+        (64, 2.5, 0.5),
+        (62, 3.0, 1.0),
+        (72, 4.0, 0.5),
+        (71, 4.5, 0.5),
+        (69, 5.0, 0.5),
+        (67, 5.5, 1.0),
     ]
     write_midi_file(data_dir / "chiffons_hes_so_fine.mid", chiffons, bpm=122)
 
     # 4. George Harrison — My Sweet Lord (1970)
     harrison = [
-        (67, 0.0, 0.5), (64, 0.5, 0.5), (62, 1.0, 1.0),
-        (67, 2.0, 0.5), (64, 2.5, 0.5), (62, 3.0, 1.0),
-        (72, 4.0, 0.5), (71, 4.5, 0.5), (69, 5.0, 0.5), (67, 5.5, 1.0),
+        (67, 0.0, 0.5),
+        (64, 0.5, 0.5),
+        (62, 1.0, 1.0),
+        (67, 2.0, 0.5),
+        (64, 2.5, 0.5),
+        (62, 3.0, 1.0),
+        (72, 4.0, 0.5),
+        (71, 4.5, 0.5),
+        (69, 5.0, 0.5),
+        (67, 5.5, 1.0),
     ]
     write_midi_file(data_dir / "harrison_my_sweet_lord.mid", harrison, bpm=121)
 
     # 5. Queen — Under Pressure (1981)
     queen = [
-        (62, 0.0, 0.5), (62, 0.5, 0.5), (62, 1.0, 0.5), (62, 1.5, 0.5),
-        (62, 2.0, 0.5), (62, 2.5, 0.5), (69, 3.0, 1.0),
+        (62, 0.0, 0.5),
+        (62, 0.5, 0.5),
+        (62, 1.0, 0.5),
+        (62, 1.5, 0.5),
+        (62, 2.0, 0.5),
+        (62, 2.5, 0.5),
+        (69, 3.0, 1.0),
     ]
     write_midi_file(data_dir / "queen_under_pressure.mid", queen, bpm=114)
 
     # 6. Vanilla Ice — Ice Ice Baby (1990)
     vanilla = [
-        (62, 0.0, 0.5), (62, 0.5, 0.5), (62, 1.0, 0.5), (62, 1.5, 0.5),
-        (62, 2.0, 0.5), (62, 2.5, 0.5), (63, 2.75, 0.25), (69, 3.0, 1.0),
+        (62, 0.0, 0.5),
+        (62, 0.5, 0.5),
+        (62, 1.0, 0.5),
+        (62, 1.5, 0.5),
+        (62, 2.0, 0.5),
+        (62, 2.5, 0.5),
+        (63, 2.75, 0.25),
+        (69, 3.0, 1.0),
     ]
     write_midi_file(data_dir / "vanilla_ice_baby.mid", vanilla, bpm=116)
 
     # 7. Beethoven — Symphony No. 5 (1808)
     beethoven = [
-        (67, 0.0, 0.25), (67, 0.35, 0.25), (67, 0.7, 0.25), (63, 1.05, 1.5),
-        (65, 3.0, 0.25), (65, 3.35, 0.25), (65, 3.7, 0.25), (62, 4.05, 1.5),
+        (67, 0.0, 0.25),
+        (67, 0.35, 0.25),
+        (67, 0.7, 0.25),
+        (63, 1.05, 1.5),
+        (65, 3.0, 0.25),
+        (65, 3.35, 0.25),
+        (65, 3.7, 0.25),
+        (62, 4.05, 1.5),
     ]
     write_midi_file(data_dir / "beethoven_sym5.mid", beethoven, bpm=108)
 
     # 8. Daft Punk — Get Lucky (2013)
     daft_punk = [
-        (71, 0.0, 0.5), (74, 0.5, 0.5), (76, 1.0, 0.5), (74, 1.5, 0.5),
-        (71, 2.0, 0.5), (69, 2.5, 0.5), (67, 3.0, 0.5), (69, 3.5, 1.0),
+        (71, 0.0, 0.5),
+        (74, 0.5, 0.5),
+        (76, 1.0, 0.5),
+        (74, 1.5, 0.5),
+        (71, 2.0, 0.5),
+        (69, 2.5, 0.5),
+        (67, 3.0, 0.5),
+        (69, 3.5, 1.0),
     ]
     write_midi_file(data_dir / "daft_punk_get_lucky.mid", daft_punk, bpm=116)
 
@@ -184,20 +245,91 @@ def main():
     # Generate calibration_pairs.json
     pairs = [
         # Known Positives
-        {"label": "positive", "midi_a": "data/midi/taj_mahal.mid", "midi_b": "data/midi/da_ya_think.mid", "name_a": "Jorge Ben (Taj Mahal)", "name_b": "Rod Stewart (Da Ya Think)"},
-        {"label": "positive", "midi_a": "data/midi/chiffons_hes_so_fine.mid", "midi_b": "data/midi/harrison_my_sweet_lord.mid", "name_a": "The Chiffons (He's So Fine)", "name_b": "George Harrison (My Sweet Lord)"},
-        {"label": "positive", "midi_a": "data/midi/queen_under_pressure.mid", "midi_b": "data/midi/vanilla_ice_baby.mid", "name_a": "Queen (Under Pressure)", "name_b": "Vanilla Ice (Ice Ice Baby)"},
-
+        {
+            "label": "positive",
+            "midi_a": "data/midi/taj_mahal.mid",
+            "midi_b": "data/midi/da_ya_think.mid",
+            "name_a": "Jorge Ben (Taj Mahal)",
+            "name_b": "Rod Stewart (Da Ya Think)",
+        },
+        {
+            "label": "positive",
+            "midi_a": "data/midi/chiffons_hes_so_fine.mid",
+            "midi_b": "data/midi/harrison_my_sweet_lord.mid",
+            "name_a": "The Chiffons (He's So Fine)",
+            "name_b": "George Harrison (My Sweet Lord)",
+        },
+        {
+            "label": "positive",
+            "midi_a": "data/midi/queen_under_pressure.mid",
+            "midi_b": "data/midi/vanilla_ice_baby.mid",
+            "name_a": "Queen (Under Pressure)",
+            "name_b": "Vanilla Ice (Ice Ice Baby)",
+        },
         # Empirical Negatives
-        {"label": "negative", "midi_a": "data/midi/beethoven_sym5.mid", "midi_b": "data/midi/daft_punk_get_lucky.mid", "name_a": "Beethoven (Sym 5)", "name_b": "Daft Punk (Get Lucky)"},
-        {"label": "negative", "midi_a": "data/midi/miles_davis_so_what.mid", "midi_b": "data/midi/taylor_swift_shake.mid", "name_a": "Miles Davis", "name_b": "Taylor Swift"},
-        {"label": "negative", "midi_a": "data/midi/chopin_nocturne.mid", "midi_b": "data/midi/acdc_back_in_black.mid", "name_a": "Chopin", "name_b": "AC/DC"},
-        {"label": "negative", "midi_a": "data/midi/jobim_desafinado.mid", "midi_b": "data/midi/metallica_sandman.mid", "name_a": "Jobim", "name_b": "Metallica"},
-        {"label": "negative", "midi_a": "data/midi/dylan_blowin.mid", "midi_b": "data/midi/kraftwerk_autobahn.mid", "name_a": "Bob Dylan", "name_b": "Kraftwerk"},
-        {"label": "negative", "midi_a": "data/midi/wonder_superstition.mid", "midi_b": "data/midi/debussy_clair.mid", "name_a": "Stevie Wonder", "name_b": "Debussy"},
-        {"label": "negative", "midi_a": "data/midi/abba_dancing_queen.mid", "midi_b": "data/midi/nirvana_teen_spirit.mid", "name_a": "ABBA", "name_b": "Nirvana"},
-        {"label": "negative", "midi_a": "data/midi/beethoven_sym5.mid", "midi_b": "data/midi/taj_mahal.mid", "name_a": "Beethoven", "name_b": "Jorge Ben"},
-        {"label": "negative", "midi_a": "data/midi/daft_punk_get_lucky.mid", "midi_b": "data/midi/chiffons_hes_so_fine.mid", "name_a": "Daft Punk", "name_b": "The Chiffons"},
+        {
+            "label": "negative",
+            "midi_a": "data/midi/beethoven_sym5.mid",
+            "midi_b": "data/midi/daft_punk_get_lucky.mid",
+            "name_a": "Beethoven (Sym 5)",
+            "name_b": "Daft Punk (Get Lucky)",
+        },
+        {
+            "label": "negative",
+            "midi_a": "data/midi/miles_davis_so_what.mid",
+            "midi_b": "data/midi/taylor_swift_shake.mid",
+            "name_a": "Miles Davis",
+            "name_b": "Taylor Swift",
+        },
+        {
+            "label": "negative",
+            "midi_a": "data/midi/chopin_nocturne.mid",
+            "midi_b": "data/midi/acdc_back_in_black.mid",
+            "name_a": "Chopin",
+            "name_b": "AC/DC",
+        },
+        {
+            "label": "negative",
+            "midi_a": "data/midi/jobim_desafinado.mid",
+            "midi_b": "data/midi/metallica_sandman.mid",
+            "name_a": "Jobim",
+            "name_b": "Metallica",
+        },
+        {
+            "label": "negative",
+            "midi_a": "data/midi/dylan_blowin.mid",
+            "midi_b": "data/midi/kraftwerk_autobahn.mid",
+            "name_a": "Bob Dylan",
+            "name_b": "Kraftwerk",
+        },
+        {
+            "label": "negative",
+            "midi_a": "data/midi/wonder_superstition.mid",
+            "midi_b": "data/midi/debussy_clair.mid",
+            "name_a": "Stevie Wonder",
+            "name_b": "Debussy",
+        },
+        {
+            "label": "negative",
+            "midi_a": "data/midi/abba_dancing_queen.mid",
+            "midi_b": "data/midi/nirvana_teen_spirit.mid",
+            "name_a": "ABBA",
+            "name_b": "Nirvana",
+        },
+        {
+            "label": "negative",
+            "midi_a": "data/midi/beethoven_sym5.mid",
+            "midi_b": "data/midi/taj_mahal.mid",
+            "name_a": "Beethoven",
+            "name_b": "Jorge Ben",
+        },
+        {
+            "label": "negative",
+            "midi_a": "data/midi/daft_punk_get_lucky.mid",
+            "midi_b": "data/midi/chiffons_hes_so_fine.mid",
+            "name_a": "Daft Punk",
+            "name_b": "The Chiffons",
+        },
     ]
 
     with open("calibration_pairs.json", "w", encoding="utf-8") as f:

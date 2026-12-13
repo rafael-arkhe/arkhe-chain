@@ -57,7 +57,7 @@ def canonicalize_v2_action(action: str | None) -> str | None:
 
 
 def sign_advisory_request(secret: str, path_and_query: str, timestamp: int) -> str:
-    message = f"{path_and_query}\n{timestamp}".encode("utf-8")
+    message = f"{path_and_query}\n{timestamp}".encode()
     return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
@@ -100,7 +100,9 @@ class BrokerService(ThreadingHTTPServer):
         self.cycle = cycle
         self.telemetry = dict(telemetry)
         configured = goal_token if goal_token is not None else os.environ.get(GOAL_TOKEN_ENV)
-        self.goal_token: str | None = configured.strip() if isinstance(configured, str) and configured.strip() else None
+        self.goal_token: str | None = (
+            configured.strip() if isinstance(configured, str) and configured.strip() else None
+        )
         self._lock = threading.Lock()
         super().__init__(("127.0.0.1", port), _Handler)
 
@@ -184,7 +186,9 @@ class _Handler(BaseHTTPRequestHandler):
         if parsed.path in ("/v1/advisory", "/v2/advisory"):
             is_v2 = parsed.path == "/v2/advisory"
             try:
-                telemetry, external_goal = _parse_advisory_query(parsed.query, self.server.telemetry)
+                telemetry, external_goal = _parse_advisory_query(
+                    parsed.query, self.server.telemetry
+                )
             except ValueError as exc:
                 self._send({"error": str(exc), "mode": "read-only"}, status=400)
                 return
@@ -209,7 +213,9 @@ class _Handler(BaseHTTPRequestHandler):
             action = canonicalize_v2_action(raw_action) if is_v2 else raw_action
             self._send(
                 {
-                    "schema_version": ADVISORY_SCHEMA_VERSION_V2 if is_v2 else ADVISORY_SCHEMA_VERSION,
+                    "schema_version": ADVISORY_SCHEMA_VERSION_V2
+                    if is_v2
+                    else ADVISORY_SCHEMA_VERSION,
                     "mode": "read-only",
                     "telemetry": telemetry,
                     "anchor": decision["anchor"],
@@ -274,7 +280,9 @@ def probe(host: str, port: int, timeout: float = 0.5) -> str:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
     parser = argparse.ArgumentParser(description="Read-only simulated broker")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("ARKHE_BROKER_PORT", "8765")))
+    parser.add_argument(
+        "--port", type=int, default=int(os.environ.get("ARKHE_BROKER_PORT", "8765"))
+    )
     args = parser.parse_args()
     try:
         service = bind_service(args.port)

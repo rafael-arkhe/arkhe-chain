@@ -145,6 +145,17 @@ test("verifyOfflinePolicy aprova app limpo e reprova Google Fonts, @vercel/analy
     assert.equal(cleanReport.ok, true, JSON.stringify(cleanReport.violations));
     assert.equal(cleanReport.cspChecked, true);
 
+    const strictNoneFontReport = verifyOfflinePolicy({
+      rootDir: tempRoot,
+      cspValue:
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'none'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+    });
+    assert.equal(
+      strictNoneFontReport.ok,
+      true,
+      JSON.stringify(strictNoneFontReport.violations),
+    );
+
     // Injeta violações
     writeFileSync(
       join(tempRoot, "index.html"),

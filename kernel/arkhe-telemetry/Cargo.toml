@@ -7,8 +7,11 @@ description = "Shared OpenTelemetry OTLP trace and metric export, structured JSO
 
 [features]
 default = []
-axum = ["dep:axum"]
-http = ["axum"]
+axum = [
+    "dep:axum",
+    "dep:arkhe-observability",
+    "dep:metrics-exporter-prometheus",
+]
 
 [dependencies]
 opentelemetry = "0.33"

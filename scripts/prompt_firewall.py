@@ -123,14 +123,18 @@ def build_structured_messages(
         messages.append(
             {
                 "role": "user",
-                "content": "<untrusted_evidence_chunks>\n" + serialized + "\n</untrusted_evidence_chunks>",
+                "content": "<untrusted_evidence_chunks>\n"
+                + serialized
+                + "\n</untrusted_evidence_chunks>",
             }
         )
     elif untrusted_memory:
         messages.append(
             {
                 "role": "user",
-                "content": "<untrusted_frozen_memory>\n" + untrusted_memory + "\n</untrusted_frozen_memory>",
+                "content": "<untrusted_frozen_memory>\n"
+                + untrusted_memory
+                + "\n</untrusted_frozen_memory>",
             }
         )
 

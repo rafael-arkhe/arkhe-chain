@@ -12,6 +12,7 @@ O corpus nao tem timestamp. A ordem das linhas e cronologica ascendente
 (o fim do corpus fala do Arkhe govtech, o inicio nao), entao usamos
 `epoch` = decil da posicao como tempo ordinal. NAO e data.
 """
+
 from __future__ import annotations
 
 import json
@@ -145,7 +146,7 @@ def run(corpus_path, out_dir):
     with open(os.path.join(corpus_dir, "stats.json"), "w", encoding="utf-8") as fh:
         json.dump(stats, fh, ensure_ascii=False, indent=2)
 
-    print(f"[normalize] {total} linhas -> {kept} de sinal ({kept/total:.1%})")
+    print(f"[normalize] {total} linhas -> {kept} de sinal ({kept / total:.1%})")
     print(f"[normalize] primeira pessoa: {fp_count}")
     print(f"[normalize] emotes distintos: {len(emotes)}  total: {sum(emotes.values())}")
     return stats

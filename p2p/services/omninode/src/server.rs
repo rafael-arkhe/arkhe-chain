@@ -451,24 +451,11 @@ impl OmniNodeServer {
     pub async fn serve_until(
         &self,
         listener: TcpListener,
-        mut shutdown: oneshot::Receiver<()>,
+        shutdown: oneshot::Receiver<()>,
     ) -> std::io::Result<()> {
-        loop {
-            tokio::select! {
-                _ = &mut shutdown => {
-                    break;
-                }
-                accepted = listener.accept() => {
-                    let (stream, _addr) = accepted?;
-                    let server = self.clone();
-                    tokio::spawn(async move {
-                        Self::handle_connection(server, stream).await;
-                    });
-                }
-            }
-        }
-        self.actor.shutdown().await;
-        Ok(())
+        let health = OmniNodeHealthMonitor::new(self);
+        self.serve_until_with_health(listener, shutdown, &health)
+            .await
     }
 
     /// Aceita conexões até receber o sinal de encerramento `shutdown`, atualizando o monitor de saúde.
@@ -508,16 +495,8 @@ impl OmniNodeServer {
     }
 
     pub async fn run(&self) -> std::io::Result<()> {
-        let listener = self.bind().await?;
-        let local_addr = listener.local_addr()?;
-        tracing::info!(service = "omninode", listen = %local_addr, "Servidor OmniNode escutando");
-        loop {
-            let (stream, _addr) = listener.accept().await?;
-            let server = self.clone();
-            tokio::spawn(async move {
-                Self::handle_connection(server, stream).await;
-            });
-        }
+        let health = OmniNodeHealthMonitor::new(self);
+        self.run_with_health(&health).await
     }
 
     /// Vincula o listener TCP e executa o loop de aceite atualizando o [`OmniNodeHealthMonitor`].

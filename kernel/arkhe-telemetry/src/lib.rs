@@ -68,8 +68,7 @@ pub fn resolved_service_name() -> &'static str {
         .unwrap_or("arkhe-service")
 }
 
-/// Guard returned by [`init`] that flushes pending OTLP traces and metrics on
-/// [`TelemetryGuard::shutdown`].
+/// Guard returned by [`init`] that flushes pending OTLP spans on [`TelemetryGuard::shutdown`].
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,
     meter_provider: Option<SdkMeterProvider>,
@@ -123,83 +122,6 @@ impl TelemetryGuard {
     }
 }
 
-/// Convenience helper to flush and shut down a [`TelemetryGuard`] with bounded timeout.
-pub async fn shutdown(guard: TelemetryGuard) {
-    guard.shutdown().await;
-}
-
-/// Returns an OpenTelemetry [`Meter`] from the process-wide global meter provider.
-pub fn meter(scope: &'static str) -> Meter {
-    global::meter(scope)
-}
-
-/// Normalizes an HTTP method into a bounded low-cardinality RFC verb or `"_OTHER"`.
-pub fn normalize_http_method(method: &str) -> &'static str {
-    match method {
-        "GET" => "GET",
-        "HEAD" => "HEAD",
-        "POST" => "POST",
-        "PUT" => "PUT",
-        "DELETE" => "DELETE",
-        "CONNECT" => "CONNECT",
-        "OPTIONS" => "OPTIONS",
-        "TRACE" => "TRACE",
-        "PATCH" => "PATCH",
-        _ => "_OTHER",
-    }
-}
-
-/// Normalizes an RPC success flag into the canonical low-cardinality `rpc.status` label.
-pub fn rpc_status(ok: bool) -> &'static str {
-    if ok {
-        "ok"
-    } else {
-        "error"
-    }
-}
-
-/// Records an OpenTelemetry semantic-convention `http.server.request.duration` histogram sample
-/// (unit `"s"`) with low-cardinality attributes `http.request.method`, `http.route`, and
-/// `http.response.status_code`.
-pub fn record_http_server_duration(
-    method: &str,
-    route: &str,
-    status_code: u16,
-    duration: Duration,
-) {
-    let normalized_method = normalize_http_method(method);
-    let histogram = global::meter("arkhe-telemetry")
-        .f64_histogram("http.server.request.duration")
-        .with_unit("s")
-        .with_description("Duration of inbound HTTP server requests in seconds")
-        .build();
-    histogram.record(
-        duration.as_secs_f64(),
-        &[
-            KeyValue::new("http.request.method", normalized_method),
-            KeyValue::new("http.route", route.to_owned()),
-            KeyValue::new("http.response.status_code", status_code as i64),
-        ],
-    );
-}
-
-/// Records an OpenTelemetry semantic-convention `rpc.server.duration` histogram sample
-/// (unit `"s"`) with low-cardinality attributes `rpc.method` and `rpc.status` (`"ok"` | `"error"`).
-pub fn record_rpc_duration(method: &'static str, status: &'static str, duration: Duration) {
-    let normalized_status = if status == "ok" { "ok" } else { "error" };
-    let histogram = global::meter("arkhe-telemetry")
-        .f64_histogram("rpc.server.duration")
-        .with_unit("s")
-        .with_description("Duration of inbound RPC/IPC server requests in seconds")
-        .build();
-    histogram.record(
-        duration.as_secs_f64(),
-        &[
-            KeyValue::new("rpc.method", method),
-            KeyValue::new("rpc.status", normalized_status),
-        ],
-    );
-}
 struct JsonFieldVisitor {
     fields: Map<String, Value>,
 }
@@ -521,6 +443,12 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
     })
 }
 
+/// Convenience wrapper around [`TelemetryGuard::shutdown`] for services calling
+/// `arkhe_telemetry::shutdown(guard).await`.
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
 /// Shared graceful shutdown signal future listening for `SIGINT` and (on Unix) `SIGTERM`.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
@@ -691,4 +619,6 @@ pub mod http {
 }
 
 #[cfg(feature = "axum")]
-pub use http::{http_span, instrument, instrument_layers};
+pub use http::{
+    instrument, instrument_layers, instrument_with_service, metrics_handle, render_metrics,
+};
