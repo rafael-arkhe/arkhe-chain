@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             service = "arkhe-runtime",
             "arkhe-sql migrations applied and checksums verified"
         );
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("audit-expectation") {
@@ -278,7 +278,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
-    let app = arkhe_telemetry::http::instrument(app);
+    let app = arkhe_telemetry::instrument(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
@@ -291,6 +291,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await?;
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     Ok(())
 }

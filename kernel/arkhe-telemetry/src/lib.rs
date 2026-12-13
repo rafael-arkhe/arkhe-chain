@@ -25,6 +25,19 @@ use tracing_subscriber::{
     util::SubscriberInitExt, EnvFilter, Layer,
 };
 
+/// Campos canônicos exigidos nos logs estruturados JSON da plataforma Arkhe.
+pub const JSON_LOG_FIELDS: &[&str] = &["timestamp", "level", "fields", "target"];
+
+/// Atributos HTTP canônicos de baixa cardinalidade registrados no span `http.server`.
+pub const HTTP_SPAN_ATTRIBUTES: &[&str] = &[
+    "otel.name",
+    "otel.kind",
+    "http.request.method",
+    "http.route",
+    "http.response.status_code",
+    "otel.status_code",
+];
+
 /// Default bounded timeout for OTLP HTTP span exports.
 pub const OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default bounded timeout for flushing spans during graceful shutdown.

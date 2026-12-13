@@ -45,7 +45,7 @@ async fn main() {
             .expect("falha ao inicializar L4GatewayService"),
     );
 
-    let router = arkhe_telemetry::http::instrument(build_router(HttpGatewayState {
+    let router = arkhe_telemetry::instrument(build_router(HttpGatewayState {
         service,
         bearer_token,
     }));
@@ -61,5 +61,5 @@ async fn main() {
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await
         .expect("erro fatal no servidor HTTP do gateway L4");
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
 }

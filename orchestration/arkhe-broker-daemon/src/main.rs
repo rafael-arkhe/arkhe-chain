@@ -142,7 +142,7 @@ fn touch_heartbeat(path: Option<&std::path::Path>) {
 async fn main() {
     let telemetry =
         match arkhe_telemetry::init("arkhe-broker-daemon", "info,arkhe_broker_daemon=info").await {
-            Ok(provider) => provider,
+            Ok(guard) => guard,
             Err(err) => {
                 std::process::exit(if err.is_empty() { 1 } else { 1 });
             }
@@ -155,7 +155,7 @@ async fn main() {
             "arkhe-broker-daemon exited with error"
         );
     }
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     if result.is_err() {
         std::process::exit(1);
     }
