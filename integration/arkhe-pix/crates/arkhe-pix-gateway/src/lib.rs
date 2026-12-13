@@ -294,7 +294,7 @@ impl PixGatewayServer {
             Ok(fp) => fp,
             Err(msg) => return (400, error_json(msg)),
         };
-        match self.client.put_cob(
+        match self.client.create_cob_with_txid(
             &self.registry,
             &fp,
             req.environment,
@@ -344,7 +344,7 @@ impl PixGatewayServer {
             Ok(fp) => fp,
             Err(msg) => return (400, error_json(msg)),
         };
-        match self.client.get_pix_settlement(
+        match self.client.get_pix(
             &self.registry,
             &fp,
             req.environment,

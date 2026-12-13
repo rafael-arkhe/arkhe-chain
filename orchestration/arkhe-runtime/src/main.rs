@@ -4,7 +4,7 @@ use arkhe_kernel::{
     kill_switch_model::EStopState, AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker,
 };
 use arkhe_runtime::{
-    ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
+    ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
         self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
         load_trust_store_from_json,
@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             service = "arkhe-runtime",
             "arkhe-sql migrations applied and checksums verified"
         );
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("audit-expectation") {
@@ -211,8 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let app = build_router(state).merge(control_plane_routes);
 
-    let ap2_required = is_ap2_required_from_env();
-    let app = match build_required_ap2_role_router_from_env(&api_token_for_mount, ap2_required)
+    let app = match build_ap2_role_router_from_env(&api_token_for_mount)
         .map_err(std::io::Error::other)?
     {
         Some((role_url, ap2_router)) => {
@@ -278,7 +277,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
-    let app = arkhe_telemetry::http::instrument(app);
+    let app = arkhe_telemetry::instrument(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
@@ -291,6 +290,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await?;
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     Ok(())
 }

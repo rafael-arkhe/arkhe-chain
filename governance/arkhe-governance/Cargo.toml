@@ -23,7 +23,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 [features]
 default = []
 duckdb-backend = ["dep:duckdb"]
-dev-simulated-zk = ["arkhe-verify-core/dev-simulated-zk"]
 
 [dependencies.blake3]
 workspace = true

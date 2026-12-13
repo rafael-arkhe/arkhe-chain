@@ -938,8 +938,10 @@ async fn verify_http(
             )
                 .into_response();
             http_error::apply_language_headers(resp.headers_mut(), locale);
-            if let Ok(hv) = HeaderValue::from_str(&traceparent) {
-                resp.headers_mut().insert("traceparent", hv);
+            if let Some(tp) = traceparent.as_deref() {
+                if let Ok(hv) = HeaderValue::from_str(tp) {
+                    resp.headers_mut().insert("traceparent", hv);
+                }
             }
             return resp;
         }
@@ -986,8 +988,9 @@ async fn verify_http(
 
     // Commercial cloud mode: enforce tenant_billing_accounts.status before verification/metering.
     // Offline and on-premise deployments without Stripe configuration bypass this completely.
-    let commercial_billing_active =
-        state.cloud.stripe_checkout.is_some() || state.cloud.stripe_billing.is_some();
+    let commercial_billing_active = state.cloud.stripe_checkout.is_some()
+        || state.cloud.stripe_billing.is_some()
+        || state.cloud.enforce_billing_status;
     if commercial_billing_active && state.cloud.entitlement_cache.is_none() {
         let billing_tenant_id = caller
             .as_ref()
@@ -1118,8 +1121,13 @@ async fn verify_http(
             .or_else(|| authenticated_seat.clone())
             .unwrap_or_else(|| "default".to_string());
         let tenant_id = effective_tenant.clone().unwrap_or_else(|| seat.clone());
-        let idempotency_key = header_text(&headers, "idempotency-key")
-            .unwrap_or_else(|| format!("auto:{}:{}", verdict.receipt_id, traceparent));
+        let idempotency_key = header_text(&headers, "idempotency-key").unwrap_or_else(|| {
+            format!(
+                "auto:{}:{}",
+                verdict.receipt_id,
+                traceparent.as_deref().unwrap_or("none")
+            )
+        });
         let ev = arkhe_platform::MeterUsageEvent::new_now(
             tenant_id,
             seat,
@@ -1175,8 +1183,10 @@ async fn verify_http(
                 )
                     .into_response();
                 http_error::apply_language_headers(resp.headers_mut(), locale);
-                if let Ok(hv) = HeaderValue::from_str(&traceparent) {
-                    resp.headers_mut().insert("traceparent", hv);
+                if let Some(tp) = traceparent.as_deref() {
+                    if let Ok(hv) = HeaderValue::from_str(tp) {
+                        resp.headers_mut().insert("traceparent", hv);
+                    }
                 }
                 return resp;
             }

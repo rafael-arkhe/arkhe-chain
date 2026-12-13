@@ -41,6 +41,7 @@ jobs:
       - run: python scripts/record_gate.py static -- make verify-static
       - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
+      - run: python scripts/record_gate.py rust-workspaces -- python scripts/check_rust_workspaces.py
       - run: python scripts/record_gate.py lockfile-integrity -- cargo metadata --format-version 1 --locked
       - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
       - run: python scripts/record_gate.py clippy -- cargo clippy --workspace --all-targets --locked -- -D warnings

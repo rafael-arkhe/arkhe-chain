@@ -1,10 +1,11 @@
 use arkhe_ask::events::{AskCustodyConfig, InMemoryCustodyJournal};
 use arkhe_ask::pipeline::{AskError, AskPipeline, AskResponse, CitationProof, StoredChunk};
-use arkhe_ask::providers::invariant::InvariantRetriever;
+use arkhe_ask::providers::invariant::{
+    InvariantRetriever, SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
+};
 use arkhe_ask::providers::{EchoProvider, InMemoryStore};
-use arkhe_ask::router_with_journal_and_snapshot_keys;
+use arkhe_ask::router_with_journal_and_snapshot_trust;
 use arkhe_core::Digest32;
-use arkhe_rag::{PinnedSnapshotKey, SignedSnapshotCheckpoint};
 use arkhe_runtime::portable_wer::{
     HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider, TimestampProvider, WerSigner,
 };
@@ -110,15 +111,15 @@ async fn ask_endpoint_seals_custody_proof_synchronously_and_fails_closed_on_outa
     let leaf_count = retriever.snapshot_leaf_count("tenant-a").unwrap();
 
     let snap_signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
-    let pinned_keys = vec![PinnedSnapshotKey {
-        key_id: "snap-key-1".into(),
-        public_key: snap_signing_key.verifying_key().to_bytes(),
-    }];
+    let snapshot_trust = SnapshotCheckpointTrust::single_key(
+        "snap-key-1",
+        snap_signing_key.verifying_key().to_bytes(),
+    );
     let checkpoint = SignedSnapshotCheckpoint::sign(
         "tenant-a",
         "snapshot-v1",
-        leaf_count,
         root,
+        leaf_count,
         now,
         "snap-key-1",
         &snap_signing_key,
@@ -127,7 +128,7 @@ async fn ask_endpoint_seals_custody_proof_synchronously_and_fails_closed_on_outa
     let mut checkpoints = BTreeMap::new();
     checkpoints.insert("tenant-a".to_string(), checkpoint);
     let retriever = retriever
-        .with_snapshot_checkpoints(checkpoints, &pinned_keys)
+        .with_signed_checkpoints(checkpoints, &snapshot_trust)
         .unwrap();
 
     // 3. Configure synchronous custody journal.
@@ -168,12 +169,12 @@ async fn ask_endpoint_seals_custody_proof_synchronously_and_fails_closed_on_outa
     });
     let journal = Arc::new(InMemoryCustodyJournal::new(custody));
 
-    let app = router_with_journal_and_snapshot_keys(
+    let app = router_with_journal_and_snapshot_trust(
         Box::new(retriever),
         Box::new(EchoProvider),
         None,
         journal,
-        pinned_keys.clone(),
+        snapshot_trust.clone(),
     );
 
     // 4. Send /v1/ask and verify synchronous custody proof + backward-compatible fields.
@@ -211,7 +212,9 @@ async fn ask_endpoint_seals_custody_proof_synchronously_and_fails_closed_on_outa
         .expect("returned custody checkpoint must verify offline");
 
     assert_eq!(full.chunk_evidence.len(), 1);
-    assert!(full.chunk_evidence[0].verify_authenticated("tenant-a", &pinned_keys));
+    assert!(full.chunk_evidence[0]
+        .verify_with_checkpoint("tenant-a", &snapshot_trust)
+        .is_ok());
 
     // 5. Stop mock KMS/TSA server: /v1/ask must fail closed with 503 Service Unavailable.
     server.abort();
@@ -251,14 +254,14 @@ async fn pipeline_rejects_missing_or_forged_snapshot_checkpoints() {
 
     let snap_signing_key = SigningKey::from_bytes(&[0x66u8; 32]);
     let wrong_signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
-    let pinned_keys = vec![PinnedSnapshotKey {
-        key_id: "snap-key-1".into(),
-        public_key: snap_signing_key.verifying_key().to_bytes(),
-    }];
+    let snapshot_trust = SnapshotCheckpointTrust::single_key(
+        "snap-key-1",
+        snap_signing_key.verifying_key().to_bytes(),
+    );
 
     // 1. Pipeline with pinned keys rejects unauthenticated retriever (missing checkpoint).
     let pipeline = AskPipeline::new(unauthenticated_retriever, EchoProvider)
-        .with_pinned_snapshot_keys(pinned_keys.clone());
+        .with_snapshot_trust(snapshot_trust.clone());
     let err = pipeline
         .ask("tenant-a", "capital of Australia")
         .await
@@ -269,8 +272,8 @@ async fn pipeline_rejects_missing_or_forged_snapshot_checkpoints() {
     let forged = SignedSnapshotCheckpoint::sign(
         "tenant-a",
         "snapshot-forged",
-        leaf_count,
         root,
+        leaf_count,
         1_700_000_000,
         "snap-key-1",
         &wrong_signing_key,
@@ -290,6 +293,6 @@ async fn pipeline_rejects_missing_or_forged_snapshot_checkpoints() {
     )
     .unwrap();
     assert!(retriever2
-        .with_snapshot_checkpoints(forged_map, &pinned_keys)
+        .with_signed_checkpoints(forged_map, &snapshot_trust)
         .is_err());
 }

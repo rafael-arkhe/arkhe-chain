@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    let telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
+    let _telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
         .await
         .expect("falha ao inicializar telemetria do OmniNode");
     tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
@@ -20,6 +20,14 @@ async fn main() {
             error = %err,
             "Erro ao iniciar endpoint /metrics do OmniNode"
         );
+    }
+    let health_state = OmniNodeHealthState::new();
+    let health_addr: SocketAddr = std::env::var("OMNINODE_HEALTH_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9102".into())
+        .parse()
+        .expect("OMNINODE_HEALTH_ADDR must be a valid SocketAddr");
+    if let Err(err) = spawn_loopback_health_server(health_addr, health_state.clone()).await {
+        tracing::error!(service = "omninode", error = %err, "Erro ao iniciar health server do OmniNode");
     }
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, 9001);

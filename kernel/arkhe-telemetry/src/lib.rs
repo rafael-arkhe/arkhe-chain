@@ -514,5 +514,16 @@ mod http_axum {
     }
 }
 
+/// Encerra o provedor OTLP a partir do guard retornado por [`init`].
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
 #[cfg(feature = "axum")]
 pub use http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+
+/// Reexportação HTTP compatível com serviços Axum instrumentados via `arkhe_telemetry::http::instrument`.
+#[cfg(feature = "axum")]
+pub mod http {
+    pub use crate::http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+}
