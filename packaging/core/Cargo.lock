@@ -256,6 +256,7 @@ dependencies = [
  "der 0.7.10",
  "ed25519-dalek",
  "fips204",
+ "getrandom 0.2.17",
  "hex",
  "p256",
  "serde",

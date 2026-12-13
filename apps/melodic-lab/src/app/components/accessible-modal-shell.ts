@@ -11,6 +11,7 @@ import {
   output,
 } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
+import { MelodicLabIconName } from '../icons/melodic-lab-icons';
 
 let nextModalTitleId = 0;
 
@@ -34,9 +35,9 @@ let nextModalTitleId = 0;
       >
         <div class="p-4 sm:p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
           <div class="flex items-center space-x-3">
-            @if (icon()) {
+            @if (icon(); as iconName) {
               <div class="p-2 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20">
-                <mat-icon class="text-xl" aria-hidden="true">{{ icon() }}</mat-icon>
+                <mat-icon class="text-xl" aria-hidden="true" [svgIcon]="iconName"></mat-icon>
               </div>
             }
             <div>
@@ -60,7 +61,7 @@ let nextModalTitleId = 0;
               [title]="closeLabel()"
               class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
             >
-              <mat-icon class="text-lg" aria-hidden="true">close</mat-icon>
+              <mat-icon class="text-lg" aria-hidden="true" svgIcon="close"></mat-icon>
             </button>
           </div>
         </div>
@@ -80,7 +81,7 @@ export class AccessibleModalShell implements OnDestroy {
   readonly titleId = input<string>('');
   readonly titleClass = input<string>('text-base font-bold text-white');
   readonly subtitle = input<string>('');
-  readonly icon = input<string>('');
+  readonly icon = input<MelodicLabIconName | ''>('');
   readonly maxWidthClass = input<string>('max-w-2xl');
   readonly closeLabel = input<string>('Fechar modal');
 

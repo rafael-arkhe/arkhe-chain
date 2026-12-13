@@ -22,4 +22,5 @@ pub use canonical::CanonicalEncode;
 pub mod invariants;
 pub use invariants::{
     ArkheInvariant, EnforcementLayer, InvariantDomain, InvariantMetadata, VerificationOutcome,
+    CONSTITUTIONAL_MANIFEST_SHA256, CONSTITUTIONAL_MANIFEST_VERSION,
 };

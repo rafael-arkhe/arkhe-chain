@@ -491,6 +491,7 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
         "bafk2-weights".into(),
         verdict_hash,
         1770000000,
+        arkhe_openclaw::ProposalScope::Standard,
     );
     let p2 = SelfImprovementProposal::new(
         "agent-ab".into(),
@@ -498,6 +499,7 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
         "bafk2-weights".into(),
         verdict_hash,
         1770000000,
+        arkhe_openclaw::ProposalScope::Standard,
     );
     assert_ne!(p1.proposal_id, p2.proposal_id);
 }
