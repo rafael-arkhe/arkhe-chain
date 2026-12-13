@@ -3,6 +3,9 @@ use arkhe_pix_bcb::certificates::{Environment, Purpose, TrustBrokerKey, TrustBro
 use arkhe_pix_bcb::DEFAULT_MAX_CLOCK_SKEW_SECS;
 use arkhe_pix_bcb_native::certificates::{NativeCertificateRegistry, RevocationChecker};
 use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
+use arkhe_pix_bcb_native::signer::{
+    RemoteMessageSigner, RemoteSignerConfig, RemoteSignerEndpoint, SigningAlgorithm,
+};
 use arkhe_pix_bcb_native::x509::{
     CrlOcspRevocationChecker, HttpOcspCrlRevocationChecker, IcpBrasilPolicy,
     InMemoryRevocationSource, RevocationEvidence, TrustAnchorStore,
@@ -42,6 +45,26 @@ struct Args {
     /// Optional intermediate CA certificate(s) for CERTPIC chain validation (repeatable).
     #[arg(long)]
     certpic_intermediate: Vec<PathBuf>,
+
+    /// Optional PEM/DER leaf CERTPIA certificate file for Pix message signing.
+    #[arg(long)]
+    certpia_cert: Option<PathBuf>,
+
+    /// Optional intermediate CA certificate(s) for CERTPIA chain validation (repeatable).
+    #[arg(long)]
+    certpia_intermediate: Vec<PathBuf>,
+
+    /// Optional remote signing sidecar URL (`https://...`, loopback `http://...`, or `unix:///...` / socket path).
+    #[arg(long)]
+    certpia_signer_url: Option<String>,
+
+    /// Optional PEM bundle of trusted CA certificates for pinning an HTTPS `--certpia-signer-url`.
+    #[arg(long)]
+    certpia_signer_ca: Option<PathBuf>,
+
+    /// Signing algorithm used by the CERTPIA remote signer (`RS256`, `ES256`, `ES384`).
+    #[arg(long, default_value = "RS256")]
+    certpia_algorithm: String,
 
     /// PEM bundle of trusted PSP server CA certificates.
     #[arg(long)]
@@ -188,6 +211,63 @@ fn main() -> Result<()> {
     );
 
     let mut client = NativeBcbClient::new(args.psp_base_url).with_transport(transport);
+    match (&args.certpia_cert, &args.certpia_signer_url) {
+        (Some(certpia_path), Some(signer_url)) => {
+            let certpia_bytes = std::fs::read(certpia_path)
+                .with_context(|| format!("read CERTPIA cert {}", certpia_path.display()))?;
+            let mut certpia_inter_buffers = Vec::with_capacity(args.certpia_intermediate.len());
+            for path in &args.certpia_intermediate {
+                certpia_inter_buffers
+                    .push(std::fs::read(path).with_context(|| {
+                        format!("read CERTPIA intermediate {}", path.display())
+                    })?);
+            }
+            let certpia_inter_slices: Vec<&[u8]> =
+                certpia_inter_buffers.iter().map(Vec::as_slice).collect();
+
+            let certpia_fp = registry
+                .register_x509(
+                    &certpia_bytes,
+                    &certpia_inter_slices,
+                    Purpose::CertpiaMessage,
+                    Environment::Pix,
+                    &anchors,
+                    &IcpBrasilPolicy::default(),
+                    rev_checker.as_ref(),
+                    now,
+                )
+                .context("validate and enroll CERTPIA certificate")?;
+
+            let algorithm = parse_signing_algorithm(&args.certpia_algorithm)?;
+            let endpoint =
+                RemoteSignerEndpoint::parse(signer_url).context("parse --certpia-signer-url")?;
+            let server_ca_certs_pem = match &args.certpia_signer_ca {
+                Some(path) => Some(
+                    std::fs::read(path)
+                        .with_context(|| format!("read CERTPIA signer CA {}", path.display()))?,
+                ),
+                None => None,
+            };
+            let remote_signer = Arc::new(
+                RemoteMessageSigner::new(RemoteSignerConfig {
+                    endpoint,
+                    algorithm,
+                    server_ca_certs_pem,
+                    timeout,
+                })
+                .context("initialize CERTPIA remote message signer")?,
+            );
+            client = client.with_signer(remote_signer);
+            eprintln!("enrolled CERTPIA certificate ({})", hex::encode(certpia_fp));
+        }
+        (Some(_), None) => {
+            bail!("--certpia-signer-url is required when --certpia-cert is provided");
+        }
+        (None, Some(_)) => {
+            bail!("--certpia-cert is required when --certpia-signer-url is provided");
+        }
+        (None, None) => {}
+    }
     if let Some(token_url) = args.oauth_token_url {
         client = client.with_oauth2(OAuth2Config {
             token_url,
@@ -274,4 +354,15 @@ fn parse_signing_key(hex_str: &str) -> Result<SigningKey> {
         .try_into()
         .map_err(|_| anyhow::anyhow!("Ed25519 signing key must be 32 bytes (64 hex chars)"))?;
     Ok(SigningKey::from_bytes(&bytes))
+}
+
+fn parse_signing_algorithm(raw: &str) -> Result<SigningAlgorithm> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "RS256" | "RSA-PKCS1V15-SHA256" => Ok(SigningAlgorithm::RsaPkcs1v15Sha256),
+        "ES256" | "ECDSA-P256-SHA256" => Ok(SigningAlgorithm::EcdsaP256Sha256),
+        "ES384" | "ECDSA-P384-SHA384" => Ok(SigningAlgorithm::EcdsaP384Sha384),
+        other => {
+            bail!("unsupported --certpia-algorithm '{other}' (expected RS256, ES256, or ES384)")
+        }
+    }
 }
