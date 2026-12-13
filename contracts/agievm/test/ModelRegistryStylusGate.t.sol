@@ -192,7 +192,7 @@ contract ModelRegistryStylusGateTest {
         registry.setGateAdapter(address(stylusGate));
     }
 
-    /// 1. Bloqueia chamadas diretas a registerModel/setModel por endereços que não sejam o Stylus gate.
+    /// 1. Bloqueia chamadas diretas a registerModel/setModel por endereços que não sejam o gate vinculado.
     function test_blocks_direct_calls_from_non_gate_addresses() public {
         // Endereço arbitrário não pode chamar registerModel.
         vm.prank(address(0xBEEF));
@@ -206,7 +206,7 @@ contract ModelRegistryStylusGateTest {
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.setModel(MODEL_ID_V2, address(modelV2));
 
-        // Vinculação do Stylus gate é única e não pode ser reescrita.
+        // Vinculação do gate é única e não pode ser reescrita.
         vm.expectRevert(ModelRegistry.GateAdapterAlreadySet.selector);
         registry.setGateAdapter(address(0xCAFE));
     }

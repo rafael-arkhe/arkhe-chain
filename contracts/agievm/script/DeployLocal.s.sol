@@ -7,6 +7,7 @@ import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {SafetyPlaneStub} from "../src/SafetyPlaneStub.sol";
+import {WormGraphCheckpointAnchor} from "../src/WormGraphCheckpointAnchor.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
 /// @title DeployLocal
@@ -29,7 +30,8 @@ contract DeployLocal is Script {
             ModelRegistry registry,
             MockChatModel mockModel,
             ActionGate gate,
-            WormGraphReceiptAnchor receiptAnchor
+            WormGraphReceiptAnchor receiptAnchor,
+            WormGraphCheckpointAnchor checkpointAnchor
         )
     {
         vm.startBroadcast(ANVIL_DEFAULT_PK);
@@ -52,6 +54,7 @@ contract DeployLocal is Script {
         );
         receiptAnchor = new WormGraphReceiptAnchor(address(gate));
         gate.setReceiptAnchor(receiptAnchor);
+        checkpointAnchor = new WormGraphCheckpointAnchor(vm.addr(ANVIL_DEFAULT_PK));
 
         vm.stopBroadcast();
     }
