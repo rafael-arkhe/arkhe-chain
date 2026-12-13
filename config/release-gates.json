@@ -14,7 +14,8 @@
       "required_gates": [
         "ci_gates_green",
         "signed_and_attested_builds",
-        "M1"
+        "M1",
+        "windows_signed_release"
       ],
       "code_readiness": {
         "status": "READY",
@@ -33,7 +34,8 @@
       "external_evidence": {
         "status": "OPEN",
         "blocking_gates": [
-          "M1"
+          "M1",
+          "windows_signed_release"
         ]
       },
       "eligible": false,
@@ -120,7 +122,6 @@
       "code_readiness": {
         "status": "READY",
         "root_workflow": ".github/workflows/salesforce-crm-bridge.yml",
-        "nested_workflow_reference": "integration/arkhe-crm-bridge/salesforce/.github/workflows/salesforce-ci.yml",
         "operations_runbook": "integration/arkhe-crm-bridge/salesforce/docs/OPERATIONS.md"
       },
       "external_evidence": {

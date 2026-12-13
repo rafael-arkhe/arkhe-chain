@@ -17,7 +17,6 @@ import {
   Menu,
   X,
   KeyRound,
-  PanelsTopLeft,
   ReceiptText,
 } from 'lucide-react';
 import {
@@ -49,7 +48,6 @@ const sections = [
     label: 'Evolução',
     links: [
       ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles, false],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft, false],
       ['/avaliacoes', 'Avaliações de capacidade', Fingerprint, false],
     ],
   },
