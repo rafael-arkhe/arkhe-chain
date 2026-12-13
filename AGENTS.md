@@ -44,9 +44,15 @@ cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
 
 ### Python
 
-Workflow de CI: job `kernel-and-contracts` em `.github/workflows/ci.yml`.
+Workflows de CI: job `kernel-and-contracts` em `.github/workflows/ci.yml` e job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`). Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
 
 ```bash
+pip install ruff==0.17.6
+ruff check <caminho.py>
+ruff format --check <caminho.py>
+python3 ../arkhe/tools/scripts/ruff_diff_check.py --base origin/main --head HEAD
+pre-commit validate-config
+pre-commit run ruff-check --files <caminho.py>
 python3 -m unittest discover -s scripts/tests -v
 python3 scripts/check_architecture.py
 python3 scripts/check_pt_br_locale.py
@@ -108,29 +114,25 @@ A suíte completa em modelo de thread única (`chain-suite`) executa de forma es
 cargo test --locked -p arkhe-chain -- --test-threads=1
 ```
 
-## Detecção Dinâmica de Crates Cargo Afetados (`cargo-affected-changes`)
+## Contrato Unificado de Release-Train e Promoção para Staging
 
-Os workflows `.github/workflows/arkhe-chain-gate.yml` (jobs `changes` e `arkhe-chain-gate-status`) e `.github/workflows/e02-m3-m20.yml` (jobs `changes` e `e02-m3-m20-gate`) utilizam a ação composta compartilhada `rafael-arkhe/arkhe/.github/actions/cargo-affected-changes` fixada por SHA de commit de 40 caracteres para resolver automaticamente dependências locais transitivas a partir dos manifestos `Cargo.toml`.
+Os workflows de release, assinatura Windows, atestação MSI e promoção para staging seguem um contrato único de privilégio mínimo:
 
-Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de enviar alterações:
+- **Assinatura e atestação Windows reutilizável (`.github/workflows/reusable-windows-build-and-sign.yml`, job `build-and-sign-windows`):** executa em `windows-latest` dentro do GitHub Environment `windows-release`, rejeita execução em `pull_request`, solicita apenas `contents: read`, `id-token: write` e `attestations: write`, normaliza tags com o prefixo `^(arkhe-verify-|intra-)?v` e exporta `version` e `artifact_name` (`arkhe-windows-x64-<version>`).
+- **Publicação de release Windows (`.github/workflows/windows-release.yml`, jobs `build-and-sign-windows` e `publish-release`):** delega build e assinatura para `reusable-windows-build-and-sign.yml` e só executa `publish-release` (via `reusable-release-publish.yml`) quando `(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish_release == true`.
+- **Portão agregador do release-train (`.github/workflows/release-train-gate.yml`, job `windows-release`):** chama `reusable-windows-build-and-sign.yml` diretamente com `contents: read`, `id-token: write` e `attestations: write` (sem `contents: write`) para validar assinatura Authenticode e atestação Cosign OIDC sem publicar releases.
+- **Preview MSI não assinado em `main` (`.github/workflows/windows-msi.yml`, jobs `windows-msi` e `attest-windows-msi`):** publica o artefato `arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}` e solicita atestação SLSA em `reusable-artifact-attest.yml` com o mesmo padrão (`artifact_pattern: arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}` e `output_artifact_name: arkhe-windows-msi-unsigned-preview-attested-${{ github.run_attempt }}`).
+- **Promoção automatizada para staging por digest imutável (`.github/workflows/arkhe-verify-release.yml`, job `promote-staging`, e `.github/workflows/staging-promotion.yml`, job `promote-and-probe-staging`):** após `verify-published-release` em tags `arkhe-verify-v*`, `arkhe-verify-release.yml` chama `staging-promotion.yml` via `workflow_call` passando `needs.docker-image.outputs.oci_image_name` e `needs.docker-image.outputs.oci_image_digest`. As sondas negativas (`staging_admission_probe.py`) exigem três referências distintas fixadas por digest e leem `vars.ARKHE_STAGING_UNSIGNED_PROBE_IMAGE` e `vars.ARKHE_STAGING_UNAUTHORIZED_PROBE_IMAGE` (com falha fechada se ausentes, aceitando sobrescritas opcionais via inputs).
+
+### Validação Local dos Workflows de Release e Guardrails
+
+Com `rafael-arkhe/arkhe` clonado em `../arkhe`, execute na raiz de `arkhe-chain`:
 
 ```bash
-python3 ../arkhe/.github/actions/cargo-affected-changes/cargo_affected_changes.py \
-  --manifest kernel/arkhe-chain/Cargo.toml \
-  --extra-path '.github/workflows/arkhe-chain-gate.yml' \
-  --base-ref origin/main \
-  --head-ref HEAD
-
-python3 ../arkhe/.github/actions/cargo-affected-changes/cargo_affected_changes.py \
-  --manifest verification/crates/arkhe-verify-wasm/Cargo.toml \
-  --manifest verification/crates/arkhe-verify-core/Cargo.toml \
-  --extra-path 'apps/arkhe-intra/**' \
-  --extra-path 'verification/vectors/mmr/**' \
-  --extra-path 'scripts/build_verifier.py' \
-  --extra-path 'scripts/verify_e02_delivery.py' \
-  --extra-path 'scripts/e02_*.mjs' \
-  --extra-path 'specs/mmr/**' \
-  --extra-path '.github/workflows/e02-m3-m20.yml' \
-  --base-ref origin/main \
-  --head-ref HEAD
+python3 ../arkhe/tools/scripts/validate_workflows.py --repo-root . --require-actionlint --baseline .github/workflow-lint-baseline.json --repository-name rafael-arkhe/arkhe-chain
+python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root . --repository-name rafael-arkhe/arkhe-chain
+python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root . --repository-name rafael-arkhe/arkhe-chain
+python3 ../arkhe/tools/scripts/audit_guardrails.py --repo-root . --repository-name rafael-arkhe/arkhe-chain --validate-precommit true --enforce-sha-pins true --validate-agents-jobs true
+zizmor --offline .github/workflows
+python3 -m unittest packaging/windows/tests/test_release_pipeline.py ops/multicloud/tests/test_admission_policy.py -v
 ```
