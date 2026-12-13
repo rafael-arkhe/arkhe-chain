@@ -15,6 +15,7 @@
 
 pub mod db;
 pub mod stripe_client;
+pub mod telemetry;
 pub mod worker;
 
 pub use stripe_client::{
