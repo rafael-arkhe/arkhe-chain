@@ -2,43 +2,11 @@ name: arkhe-chain gate (C2)
 
 on:
   pull_request:
-    paths:
-      - 'kernel/arkhe-chain/**'
-      - 'kernel/arkhe-core/**'
-      - 'kernel/arkhe-l10n/**'
-      - 'kernel/arkhe-p2p-guard/**'
-      - 'kernel/arkhe-consensus-core/**'
-      - 'kernel/arkhe-kernel/**'
-      - 'kernel/arkhe-agi-lean-bridge/**'
-      - 'kernel/arkhe-gate/**'
-      - 'governance/arkhe-governance/**'
-      - 'p2p/crates/common/arkhe-tee/**'
-      - 'verification/crates/arkhe-spdx-eval/**'
-      - 'verification/crates/arkhe-verify-core/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/arkhe-chain-gate.yml'
   push:
     branches:
       - main
       - corvo-persona-and-learning-slice
       - feat/a1-gate-homologacao
-    paths:
-      - 'kernel/arkhe-chain/**'
-      - 'kernel/arkhe-core/**'
-      - 'kernel/arkhe-l10n/**'
-      - 'kernel/arkhe-p2p-guard/**'
-      - 'kernel/arkhe-consensus-core/**'
-      - 'kernel/arkhe-kernel/**'
-      - 'kernel/arkhe-agi-lean-bridge/**'
-      - 'kernel/arkhe-gate/**'
-      - 'governance/arkhe-governance/**'
-      - 'p2p/crates/common/arkhe-tee/**'
-      - 'verification/crates/arkhe-spdx-eval/**'
-      - 'verification/crates/arkhe-verify-core/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/arkhe-chain-gate.yml'
   schedule:
     - cron: "0 4 * * *"
   workflow_dispatch:
@@ -51,9 +19,31 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@dc10324fbeb7fcc6131973b9f3dc58ff63140947
+        with:
+          manifests: |
+            kernel/arkhe-chain/Cargo.toml
+          extra-paths: |
+            .github/workflows/arkhe-chain-gate.yml
+
   # Production binary #2: no tip-replacing reorg; falsifiers in `tests/c1_reorg.rs`.
   c1-quick:
     name: C1 reorg falsifiers (ubuntu)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -67,6 +57,8 @@ jobs:
   # Production binary #3: offline audit bundle + fail-closed stubs (`tests/audit_bundle.rs`).
   c3-audit-bundle:
     name: C3 audit bundle (ubuntu)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -82,6 +74,8 @@ jobs:
   # Production binary #1: `CommitVerdict::Commit` under `tests/c2_canonical_vote.rs`.
   c2-quick:
     name: C2 falsifiers (ubuntu)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -96,10 +90,13 @@ jobs:
   # (skipped on pull requests due to the ubuntu p2p flake documented in homologacao).
   chain-suite:
     name: Full arkhe-chain suite (${{ matrix.os }})
+    needs: changes
     if: >-
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      needs.changes.outputs.affected == 'true' && (
+        github.event_name == 'schedule' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      )
     strategy:
       fail-fast: false
       matrix:
@@ -124,3 +121,48 @@ jobs:
           name: arkhe-chain-gate-${{ matrix.os }}-${{ github.sha }}
           path: ${{ runner.temp }}/arkhe-chain-gate.log
           if-no-files-found: error
+
+  arkhe-chain-gate-status:
+    name: arkhe-chain Gate Status
+    needs:
+      - changes
+      - c1-quick
+      - c3-audit-bundle
+      - c2-quick
+      - chain-suite
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RES_CHANGES: ${{ needs.changes.result }}
+      RES_C1: ${{ needs.c1-quick.result }}
+      RES_C3: ${{ needs.c3-audit-bundle.result }}
+      RES_C2: ${{ needs.c2-quick.result }}
+      RES_SUITE: ${{ needs.chain-suite.result }}
+    steps:
+      - name: Evaluate arkhe-chain gate
+        run: |
+          set -euo pipefail
+          failed=0
+
+          if [[ "$RES_CHANGES" != "success" ]]; then
+            echo "::error::Required job 'changes' did not succeed (result=${RES_CHANGES})."
+            failed=1
+          fi
+
+          for pair in \
+            "c1-quick:${RES_C1}" \
+            "c3-audit-bundle:${RES_C3}" \
+            "c2-quick:${RES_C2}" \
+            "chain-suite:${RES_SUITE}"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+              echo "::error::Job '${name}' failed or was cancelled (result=${result})."
+              failed=1
+            fi
+          done
+
+          if [[ "$failed" -ne 0 ]]; then
+            exit 1
+          fi
