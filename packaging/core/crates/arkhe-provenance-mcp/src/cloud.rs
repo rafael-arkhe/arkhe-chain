@@ -203,6 +203,10 @@ pub struct MetricsRegistry {
     pub meter_appended: AtomicU64,
     pub meter_replayed: AtomicU64,
     pub meter_conflict: AtomicU64,
+    pub meter_sync_flushed: AtomicU64,
+    pub meter_sync_failed: AtomicU64,
+    pub meter_sync_retries: AtomicU64,
+    pub billing_rejected_inactive: AtomicU64,
     pub webhook_accepted: AtomicU64,
     pub webhook_rejected: AtomicU64,
     pub pg_obs_recorded: AtomicU64,
@@ -254,6 +258,10 @@ impl MetricsRegistry {
         let m_app = self.meter_appended.load(Ordering::Relaxed);
         let m_rep = self.meter_replayed.load(Ordering::Relaxed);
         let m_conf = self.meter_conflict.load(Ordering::Relaxed);
+        let ms_flushed = self.meter_sync_flushed.load(Ordering::Relaxed);
+        let ms_failed = self.meter_sync_failed.load(Ordering::Relaxed);
+        let ms_retries = self.meter_sync_retries.load(Ordering::Relaxed);
+        let bill_rej = self.billing_rejected_inactive.load(Ordering::Relaxed);
 
         let wh_ok = self.webhook_accepted.load(Ordering::Relaxed);
         let wh_rej = self.webhook_rejected.load(Ordering::Relaxed);
@@ -290,6 +298,14 @@ impl MetricsRegistry {
              arkhe_billing_meter_events_total{{outcome=\"appended\"}} {m_app}\n\
              arkhe_billing_meter_events_total{{outcome=\"replay\"}} {m_rep}\n\
              arkhe_billing_meter_events_total{{outcome=\"conflict\"}} {m_conf}\n\
+             # HELP arkhe_billing_meter_sync_total Background Stripe meter sync outcomes.\n\
+             # TYPE arkhe_billing_meter_sync_total counter\n\
+             arkhe_billing_meter_sync_total{{status=\"flushed\"}} {ms_flushed}\n\
+             arkhe_billing_meter_sync_total{{status=\"failed\"}} {ms_failed}\n\
+             arkhe_billing_meter_sync_total{{status=\"retries\"}} {ms_retries}\n\
+             # HELP arkhe_billing_inactive_rejections_total Verification requests rejected with HTTP 402 due to inactive billing account.\n\
+             # TYPE arkhe_billing_inactive_rejections_total counter\n\
+             arkhe_billing_inactive_rejections_total {bill_rej}\n\
              # HELP arkhe_stripe_webhooks_total Stripe billing webhook deliveries.\n\
              # TYPE arkhe_stripe_webhooks_total counter\n\
              arkhe_stripe_webhooks_total{{status=\"accepted\"}} {wh_ok}\n\
@@ -585,68 +601,10 @@ pub async fn billing_portal_http(
         .into_response()
 }
 
-#[derive(Debug)]
-enum PersistAccountError {
-    Conflict(String),
-    Database(sqlx::Error),
-}
-
-/// Persist a tenant subscription/customer binding into `tenant_billing_accounts`
-/// under FORCE ROW LEVEL SECURITY (`app.tenant_id`), refusing to overwrite an
-/// existing `stripe_customer_id` binding with a conflicting customer ID.
-async fn persist_tenant_billing_account(
-    pool: &sqlx::PgPool,
-    account: &arkhe_platform::TenantBillingAccount,
-) -> Result<(), PersistAccountError> {
-    let mut tx = pool.begin().await.map_err(PersistAccountError::Database)?;
-    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-        .bind(&account.tenant_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(PersistAccountError::Database)?;
-
-    let res = sqlx::query(
-        "INSERT INTO tenant_billing_accounts \
-         (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT (tenant_id) DO UPDATE SET \
-           stripe_subscription_id = COALESCE(EXCLUDED.stripe_subscription_id, tenant_billing_accounts.stripe_subscription_id), \
-           plan_tier = EXCLUDED.plan_tier, \
-           status = EXCLUDED.status, \
-           updated_at = EXCLUDED.updated_at \
-         WHERE tenant_billing_accounts.stripe_customer_id = EXCLUDED.stripe_customer_id",
-    )
-    .bind(&account.tenant_id)
-    .bind(&account.stripe_customer_id)
-    .bind(&account.stripe_subscription_id)
-    .bind(&account.plan_tier)
-    .bind(&account.status)
-    .bind(account.updated_at)
-    .execute(&mut *tx)
-    .await;
-
-    match res {
-        Ok(done) if done.rows_affected() == 0 => Err(PersistAccountError::Conflict(format!(
-            "conflicting stripe_customer_id for tenant '{}' in tenant_billing_accounts",
-            account.tenant_id
-        ))),
-        Ok(_) => {
-            tx.commit().await.map_err(PersistAccountError::Database)?;
-            Ok(())
-        }
-        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
-            Err(PersistAccountError::Conflict(format!(
-                "stripe_customer_id '{}' is already bound to another tenant",
-                account.stripe_customer_id
-            )))
-        }
-        Err(err) => Err(PersistAccountError::Database(err)),
-    }
-}
-
 /// `POST /v1/billing/webhooks/stripe`: verify `Stripe-Signature` HMAC-SHA256
 /// and apply invoice settlement or checkout/subscription sync to the billing ledger
-/// (and `tenant_billing_accounts` when PostgreSQL is configured).
+/// and atomically persist `stripe_webhook_events`, `tenant_billing_accounts`, and
+/// `stripe_invoices` when PostgreSQL is configured.
 pub async fn stripe_webhook_http(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -699,6 +657,7 @@ pub async fn stripe_webhook_http(
         )
             .into_response();
     }
+    let payload_sha256 = hex::encode(Sha256::digest(&body));
     let raw_json: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
@@ -731,6 +690,54 @@ pub async fn stripe_webhook_http(
     };
     match ledger.apply_billing_webhook(&event, cfg) {
         Ok(arkhe_platform::WebhookApplyOutcome::Invoice(invoice)) => {
+            if let Some(pool) = &state.pool {
+                match crate::billing_api::pg_record_webhook_atomically(
+                    pool,
+                    &event.id,
+                    &invoice.tenant_id,
+                    &event.event_type,
+                    &payload_sha256,
+                    None,
+                    Some(&invoice),
+                )
+                .await
+                {
+                    Ok(false) => {
+                        state
+                            .cloud
+                            .metrics
+                            .webhook_accepted
+                            .fetch_add(1, Ordering::Relaxed);
+                        return (
+                            StatusCode::OK,
+                            Json(json!({"replayed": true, "invoice": invoice, "account": null})),
+                        )
+                            .into_response();
+                    }
+                    Ok(true) => {}
+                    Err(crate::billing_api::PersistWebhookError::Conflict(msg)) => {
+                        state
+                            .cloud
+                            .metrics
+                            .webhook_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": msg})))
+                            .into_response();
+                    }
+                    Err(crate::billing_api::PersistWebhookError::Database(db_err)) => {
+                        state
+                            .cloud
+                            .metrics
+                            .webhook_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": format!("failed to persist invoice webhook: {db_err}")})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             state
                 .cloud
                 .metrics
@@ -740,24 +747,51 @@ pub async fn stripe_webhook_http(
         }
         Ok(arkhe_platform::WebhookApplyOutcome::Account(account)) => {
             if let Some(pool) = &state.pool {
-                if let Err(err) = persist_tenant_billing_account(pool, &account).await {
-                    state
-                        .cloud
-                        .metrics
-                        .webhook_rejected
-                        .fetch_add(1, Ordering::Relaxed);
-                    return match err {
-                        PersistAccountError::Conflict(msg) => (
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            Json(json!({"error": msg})),
+                match crate::billing_api::pg_record_webhook_atomically(
+                    pool,
+                    &event.id,
+                    &account.tenant_id,
+                    &event.event_type,
+                    &payload_sha256,
+                    Some(&account),
+                    None,
+                )
+                .await
+                {
+                    Ok(false) => {
+                        state
+                            .cloud
+                            .metrics
+                            .webhook_accepted
+                            .fetch_add(1, Ordering::Relaxed);
+                        return (
+                            StatusCode::OK,
+                            Json(json!({"replayed": true, "invoice": null, "account": account})),
                         )
-                            .into_response(),
-                        PersistAccountError::Database(db_err) => (
+                            .into_response();
+                    }
+                    Ok(true) => {}
+                    Err(crate::billing_api::PersistWebhookError::Conflict(msg)) => {
+                        state
+                            .cloud
+                            .metrics
+                            .webhook_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": msg})))
+                            .into_response();
+                    }
+                    Err(crate::billing_api::PersistWebhookError::Database(db_err)) => {
+                        state
+                            .cloud
+                            .metrics
+                            .webhook_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        return (
                             StatusCode::SERVICE_UNAVAILABLE,
                             Json(json!({"error": format!("failed to persist billing account: {db_err}")})),
                         )
-                            .into_response(),
-                    };
+                            .into_response();
+                    }
                 }
             }
             state
