@@ -12,7 +12,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
         covered, allowlisted, uncovered, stale = gate.evaluate_inventory()
         self.assertEqual(uncovered, [], f"Unexpected uncovered tests: {uncovered}")
         self.assertEqual(stale, [], f"Unexpected stale allowlist entries: {stale}")
-        self.assertEqual(len(covered), 31)
+        self.assertEqual(len(covered), 38)
         self.assertIn(
             (
                 "arkhe-state",
@@ -29,13 +29,15 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             ),
             {t.key for t in covered},
         )
-        self.assertEqual(len(allowlisted), 2)
+        self.assertEqual(len(allowlisted), 5)
         self.assertEqual(
             {t.function for t in allowlisted},
             {
                 "azure_generate_returns_text",
                 "full_pipeline_real_llm_rejects_hallucination",
                 "process_crash_child",
+                "tdx_hardware_e2e_confidential_spdx_admitted_by_kernel",
+                "bench_16_writers_16_readers_solana_swap_gateway",
             },
         )
         self.assertEqual(gate.main([]), 0)
@@ -58,8 +60,8 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 workflow_path=tmp_workflow
             )
             self.assertEqual(stale, [])
-            self.assertEqual(len(allowlisted), 2)
-            self.assertEqual(len(covered), 30)
+            self.assertEqual(len(allowlisted), 5)
+            self.assertEqual(len(covered), 37)
             self.assertEqual(
                 [(t.package, t.target, t.function) for t in uncovered],
                 [

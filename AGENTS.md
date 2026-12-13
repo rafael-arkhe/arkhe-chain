@@ -17,7 +17,15 @@ Workflow de CI: job `ptbr-guard` em `.github/workflows/ptbr-governance.yml` (fix
 
 ## Guardrails de `pre-commit` e Auditoria Centralizada
 
-Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres e as referências de jobs em `AGENTS.md`.
+Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `Cargo.toml`, `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres, as referências de jobs em `AGENTS.md` e a paridade entre CI e guardrails locais.
+
+Execute o portão unificado de preflight localmente em um único comando antes de enviar um branch:
+
+```bash
+python3 tools/scripts/guardrail_preflight.py
+# Ou via hook local do pre-commit:
+pre-commit run guardrail-preflight --all-files
+```
 
 ```bash
 pip install pre-commit
@@ -44,13 +52,22 @@ cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
 
 ### Python
 
-Workflow de CI: job `kernel-and-contracts` em `.github/workflows/ci.yml`.
+Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml` e `.github/workflows/release-train-gate.yml`.
 
 ```bash
 python3 -m unittest discover -s scripts/tests -v
+python3 tools/scripts/guardrail_preflight.py
 python3 scripts/check_architecture.py
+python3 scripts/check_telemetry_deps.py
+python3 scripts/check_ci_ignored_tests.py
+python3 tools/scripts/check_repo_hygiene.py
+python3 scripts/check_evm_artifacts.py
+python3 scripts/check_feature_backlog.py
 python3 scripts/check_pt_br_locale.py
 python3 scripts/check_domains.py
+python3 scripts/check_docs_i18n_parity.py --mode warn
+python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
+python3 scripts/check_release_gates.py --check
 ```
 
 ### TypeScript e Node (`surfaces-and-wasm` e `ptbr-localization`)

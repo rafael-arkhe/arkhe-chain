@@ -11,6 +11,65 @@ repos:
 
   - repo: local
     hooks:
+      - id: guardrail-preflight
+        name: Preflight unificado de guardrails (TOML e verificadores rápidos)
+        entry: python3 tools/scripts/guardrail_preflight.py
+        language: system
+        pass_filenames: false
+      - id: architecture-guard
+        name: Verificador de arquitetura de crates
+        entry: python3 scripts/check_architecture.py
+        language: system
+        pass_filenames: false
+      - id: telemetry-deps
+        name: Verificador de dependências arkhe-telemetry
+        entry: python3 scripts/check_telemetry_deps.py
+        language: system
+        pass_filenames: false
+      - id: ci-ignored-tests
+        name: Inventário de testes #[ignore] no CI
+        entry: python3 scripts/check_ci_ignored_tests.py
+        language: system
+        pass_filenames: false
+      - id: repo-hygiene
+        name: Verificador de higiene de repositório
+        entry: python3 tools/scripts/check_repo_hygiene.py
+        language: system
+        pass_filenames: false
+      - id: evm-artifacts
+        name: Verificador de artefatos EVM
+        entry: python3 scripts/check_evm_artifacts.py
+        language: system
+        pass_filenames: false
+      - id: docs-i18n-parity
+        name: Verificador de paridade i18n da documentação
+        entry: python3 scripts/check_docs_i18n_parity.py --mode warn
+        language: system
+        pass_filenames: false
+      - id: architecture-registry
+        name: Verificador do registro arquitetural canônico
+        entry: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
+        language: system
+        stages: [manual]
+        pass_filenames: false
+      - id: domain-registry
+        name: Verificador de domínios compartilhados AKG
+        entry: python3 scripts/check_domains.py
+        language: system
+        stages: [manual]
+        pass_filenames: false
+      - id: feature-backlog
+        name: Verificador do backlog de funcionalidades
+        entry: python3 scripts/check_feature_backlog.py
+        language: system
+        stages: [manual]
+        pass_filenames: false
+      - id: release-gates
+        name: Verificador dos portões de release
+        entry: python3 scripts/check_release_gates.py --check
+        language: system
+        stages: [manual]
+        pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR
         entry: python3 scripts/check_pt_br_locale.py
