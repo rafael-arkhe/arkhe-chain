@@ -37,23 +37,38 @@ pub struct CircuitBreakerConfig {
     pub open_cooldown: Duration,
 }
 
-impl Default for CircuitBreakerConfig {
-    fn default() -> Self {
-        Self {
-            failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
-            open_cooldown: DEFAULT_CIRCUIT_OPEN_COOLDOWN,
+/// Backend cognitive engine selected for the isolated Python IPC worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CognitionBackend {
+    /// Default local `AgenticCognitiveCycle` in `arkhe_runtime`.
+    #[default]
+    AgenticCycle,
+    /// `arkhe-rsi-jax` world-model + learning handoff adapter.
+    RsiJax,
+}
+
+impl CognitionBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AgenticCycle => "agentic_cycle",
+            Self::RsiJax => "rsi_jax",
         }
     }
 }
 
-/// Configuration for the isolated Python cognition IPC worker / persistent sidecar.
+/// Configuration for the isolated Python cognition IPC worker.
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
     /// Path or executable name of the Python 3 interpreter.
     pub python_bin: PathBuf,
     /// Directory containing the `arkhe_runtime` Python package (`cognition/arkhe-runtime`).
     pub runtime_dir: PathBuf,
-    /// Maximum wall-clock time before killing the worker process or timing out the UDS call.
+    /// Optional directory containing the `arkhe-rsi-jax` Python modules.
+    pub rsi_jax_dir: Option<PathBuf>,
+    /// Selected cognitive backend (`agentic_cycle` or `rsi_jax`).
+    pub cognition_backend: CognitionBackend,
+    /// Maximum wall-clock time before killing the worker process.
     pub wall_timeout: Duration,
     /// Maximum CPU seconds enforced inside the worker (`RLIMIT_CPU`).
     pub cpu_limit_secs: u64,
@@ -74,14 +89,24 @@ impl Default for BridgeConfig {
             .parent()
             .map(|p| p.join("arkhe-runtime"))
             .unwrap_or_else(|| PathBuf::from("cognition/arkhe-runtime"));
-        let sidecar_socket = std::env::var("ARKHE_COGNITION_SIDECAR_SOCKET")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        let rsi_jax_dir = std::env::var_os("ARKHE_RSI_JAX_DIR")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let cognition_backend = match std::env::var("ARKHE_COGNITION_BACKEND")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("rsi_jax") | Some("rsi-jax") | Some("jax") => CognitionBackend::RsiJax,
+            _ => CognitionBackend::AgenticCycle,
+        };
         Self {
             python_bin,
             runtime_dir,
+            rsi_jax_dir,
+            cognition_backend,
             wall_timeout: DEFAULT_WALL_TIMEOUT,
             cpu_limit_secs: DEFAULT_CPU_LIMIT_SECS,
             worker_module: "arkhe_runtime.bridge_worker".to_string(),
@@ -92,7 +117,7 @@ impl Default for BridgeConfig {
 }
 
 /// Telemetry snapshot passed from Rust orchestration into the Python cognitive engine.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelemetryInput {
     pub cpu_usage: f64,
     pub network_latency: f64,
@@ -100,6 +125,10 @@ pub struct TelemetryInput {
     pub memory_usage: f64,
     #[serde(default)]
     pub external_goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_metadata: Option<BTreeMap<String, Value>>,
 }
 
 impl TelemetryInput {
@@ -126,7 +155,7 @@ impl TelemetryInput {
 
 #[derive(Debug, Serialize)]
 struct WorkerRequest<'a> {
-    op: &'static str,
+    backend: &'static str,
     telemetry: &'a TelemetryInput,
     external_goal: Option<&'a str>,
 }
@@ -438,16 +467,30 @@ impl PythonCognitionBridge {
     }
 
     fn invoke_worker(&self, payload: &[u8]) -> Result<Vec<u8>, BridgeError> {
+        let mut python_paths = vec![self.config.runtime_dir.clone()];
+        if let Some(rsi_dir) = &self.config.rsi_jax_dir {
+            python_paths.push(rsi_dir.clone());
+        }
+        let pythonpath = std::env::join_paths(&python_paths)
+            .map_err(|err| BridgeError::SpawnFailed(err.to_string()))?;
+
         let mut cmd = Command::new(&self.config.python_bin);
         // Strip all inherited host environment variables so credentials, signing keys,
         // and PostgreSQL connection strings cannot leak into Python cognition.
         cmd.env_clear()
-            .env("PYTHONPATH", &self.config.runtime_dir)
+            .env("PYTHONPATH", pythonpath)
             .env(
                 "ARKHE_BRIDGE_CPU_LIMIT_SECS",
                 self.config.cpu_limit_secs.to_string(),
             )
-            .arg("-s")
+            .env(
+                "ARKHE_COGNITION_BACKEND",
+                self.config.cognition_backend.as_str(),
+            );
+        if self.config.cognition_backend == CognitionBackend::RsiJax {
+            cmd.env("JAX_PLATFORMS", "cpu");
+        }
+        cmd.arg("-s")
             .arg("-m")
             .arg(&self.config.worker_module)
             .stdin(Stdio::piped())
@@ -509,7 +552,7 @@ impl PythonCognitionBridge {
         telemetry: &TelemetryInput,
     ) -> Result<(CognitiveProposal, WorkerExecutionRecord), BridgeError> {
         let request = WorkerRequest {
-            op: "propose",
+            backend: self.config.cognition_backend.as_str(),
             telemetry,
             external_goal: telemetry.external_goal.as_deref(),
         };
@@ -740,6 +783,8 @@ mod tests {
             active_connections: 150.0,
             memory_usage: 45.0,
             external_goal: None,
+            scenario_id: None,
+            scenario_metadata: None,
         }
     }
 
@@ -791,6 +836,8 @@ mod tests {
             active_connections: 950.0,
             memory_usage: 89.5,
             external_goal: None,
+            scenario_id: None,
+            scenario_metadata: None,
         };
         let (crit_prop, _) = bridge.propose_or_fallback(&intent, &critical);
         assert!(crit_prop.fallback_used);
@@ -886,125 +933,71 @@ mod tests {
         assert!(matches!(coverage_err, BridgeError::WorkerFailed(_)));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn bridge_uses_persistent_unix_sidecar_across_consecutive_calls() {
-        use std::os::unix::net::UnixListener;
-
-        let sock_path = std::env::temp_dir().join(format!(
-            "arkhe-bridge-uds-test-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).expect("bind test Unix socket");
-
-        let server = std::thread::spawn(move || {
-            for stream in listener.incoming().take(12) {
-                let mut stream = stream.expect("accept client");
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap() == 0 {
-                    continue;
-                }
-                let req: Value = serde_json::from_str(&line).unwrap();
-                let cpu = req["telemetry"]["cpu_usage"].as_f64().unwrap_or(0.0);
-                let (anchor, action) = if cpu > 85.0 {
-                    ("CRITICAL_STRESS", "SHED_LIGHT_LOAD")
-                } else {
-                    ("NOMINAL_ACTIVE", "MAINTAIN_STEADY_STATE")
-                };
-                let resp = serde_json::json!({
-                    "anchor": anchor,
-                    "action": action,
-                    "saturation": (cpu / 100.0).clamp(0.0, 1.0),
-                    "goal": "VIABILITY",
-                    "prediction_error": 0.01,
-                    "horizon": 2,
-                    "env_keys_seen": ["PYTHONPATH"],
-                });
-                writeln!(stream, "{resp}").unwrap();
-                stream.flush().unwrap();
-            }
-        });
-
-        let cfg = BridgeConfig {
-            sidecar_socket: Some(sock_path.clone()),
-            wall_timeout: Duration::from_secs(2),
-            ..BridgeConfig::default()
-        };
-        let bridge = PythonCognitionBridge::new(cfg);
-        let intent = sample_intent();
-
-        for i in 0..12 {
-            let mut telemetry = nominal_telemetry();
-            if i % 3 == 0 {
-                telemetry.cpu_usage = 92.0;
-            }
-            let (proposal, record) = bridge
-                .propose(&intent, &telemetry)
-                .expect("persistent UDS sidecar should serve proposal");
-            assert!(!proposal.fallback_used);
-            assert_eq!(record.input_digest, intent.digest());
-            assert_eq!(record.output_digest, proposal.proposal_digest);
-            if i % 3 == 0 {
-                assert_eq!(proposal.anchor, "CRITICAL_STRESS");
-                assert_eq!(proposal.action, "SHED_LIGHT_LOAD");
-            } else {
-                assert_eq!(proposal.anchor, "NOMINAL_ACTIVE");
-                assert_eq!(proposal.action, "MAINTAIN_STEADY_STATE");
-            }
+    fn bridge_executes_rsi_jax_backend_without_env_leak_and_falls_back_on_timeout() {
+        let rsi_dir = std::env::var_os("ARKHE_RSI_JAX_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/app/arkhe/arkhe-rsi-jax"));
+        if !rsi_dir.is_dir() {
+            // Skip only when sibling arkhe-rsi-jax checkout is absent in standalone CI.
+            return;
         }
-        assert!(!bridge.circuit_is_open());
-        assert_eq!(bridge.consecutive_failures(), 0);
 
-        server.join().unwrap();
-        let _ = std::fs::remove_file(&sock_path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bridge_trips_circuit_breaker_and_falls_back_when_sidecar_fails() {
-        let missing_sock =
-            std::env::temp_dir().join(format!("arkhe-bridge-missing-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&missing_sock);
+        let mut metadata = BTreeMap::new();
+        metadata.insert("baseline_ref".to_string(), Value::String("a".repeat(64)));
+        metadata.insert("candidate_ref".to_string(), Value::String("b".repeat(64)));
+        let telemetry = TelemetryInput {
+            cpu_usage: 42.0,
+            network_latency: 30.0,
+            active_connections: 180.0,
+            memory_usage: 50.0,
+            external_goal: Some("OPTIMIZE_STABILITY".to_string()),
+            scenario_id: Some("rsi-ipc-test-1".to_string()),
+            scenario_metadata: Some(metadata),
+        };
 
         let cfg = BridgeConfig {
-            sidecar_socket: Some(missing_sock),
-            wall_timeout: Duration::from_millis(200),
-            circuit_breaker: CircuitBreakerConfig {
-                failure_threshold: 2,
-                open_cooldown: Duration::from_secs(30),
-            },
+            cognition_backend: CognitionBackend::RsiJax,
+            rsi_jax_dir: Some(rsi_dir.clone()),
             ..BridgeConfig::default()
         };
         let bridge = PythonCognitionBridge::new(cfg);
         let intent = sample_intent();
 
-        let err1 = bridge
-            .propose(&intent, &nominal_telemetry())
-            .expect_err("first call to dead socket must fail");
-        assert!(matches!(err1, BridgeError::SidecarTransport(_)));
-        assert!(!bridge.circuit_is_open());
+        let (proposal, record) = bridge
+            .propose(&intent, &telemetry)
+            .expect("rsi_jax cognition worker should succeed");
+        assert!(!proposal.fallback_used);
+        assert_eq!(proposal.anchor, "NOMINAL_ACTIVE");
+        assert_eq!(proposal.action, "RSI_WORLD_MODEL_PROPOSE");
+        assert_eq!(proposal.goal, "OPTIMIZE_STABILITY");
+        assert_eq!(record.input_digest, intent.digest());
+        assert_eq!(record.output_digest, proposal.proposal_digest);
+        for forbidden in [
+            "DATABASE_URL",
+            "ARKHE_SIGNING_KEY",
+            "HOME",
+            "USER",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(
+                !proposal.env_keys_seen.iter().any(|k| k == forbidden),
+                "host env var {forbidden} leaked into rsi_jax Python worker"
+            );
+        }
 
-        let err2 = bridge
-            .propose(&intent, &nominal_telemetry())
-            .expect_err("second call to dead socket must trip circuit");
-        assert!(matches!(err2, BridgeError::SidecarTransport(_)));
-        assert!(bridge.circuit_is_open());
-
-        let err3 = bridge
-            .propose(&intent, &nominal_telemetry())
-            .expect_err("third call must fail fast with CircuitOpen");
-        assert!(matches!(err3, BridgeError::CircuitOpen { .. }));
-
-        // propose_or_fallback aplica fallback determinístico mesmo com o circuito aberto.
-        let (fallback, record) = bridge.propose_or_fallback(&intent, &nominal_telemetry());
+        // Timeout under RsiJax backend must trigger deterministic fallback.
+        let timeout_cfg = BridgeConfig {
+            cognition_backend: CognitionBackend::RsiJax,
+            rsi_jax_dir: Some(rsi_dir),
+            wall_timeout: Duration::from_millis(25),
+            worker_module: "http.server".to_string(),
+            ..BridgeConfig::default()
+        };
+        let timeout_bridge = PythonCognitionBridge::new(timeout_cfg);
+        let (fallback, fallback_rec) = timeout_bridge.propose_or_fallback(&intent, &telemetry);
         assert!(fallback.fallback_used);
         assert_eq!(fallback.action, "MAINTAIN_STEADY_STATE");
-        assert_eq!(record.input_digest, intent.digest());
+        assert_eq!(fallback_rec.input_digest, intent.digest());
     }
 }

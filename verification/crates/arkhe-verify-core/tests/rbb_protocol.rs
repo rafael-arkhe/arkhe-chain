@@ -73,7 +73,17 @@ fn profile_2_mldsa65_abi_roundtrip_and_legacy_profile_1_gating() {
 #[test]
 fn rejects_padding_offsets_trailing_data_and_oversized_input() {
     let raw = envelope().encode().unwrap();
-    for i in [0, 32, 4 * 32, 24 * 32, 864, 896, 928, 1024, rbb::ENVELOPE_LEN - 1] {
+    for i in [
+        0,
+        32,
+        4 * 32,
+        24 * 32,
+        864,
+        896,
+        928,
+        1024,
+        rbb::ENVELOPE_LEN - 1,
+    ] {
         let mut bad = raw.clone();
         bad[i] ^= 0x80;
         assert!(Envelope::decode(&bad).is_err(), "byte {i}");

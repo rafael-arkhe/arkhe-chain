@@ -9,7 +9,6 @@ members = [
   "kernel/arkhe-kernel",
   "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
-  "kernel/arkhe-telemetry",
   "kernel/arkhe-consensus-core",
   "kernel/arkhe-chain",
 
@@ -43,7 +42,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
-  "orchestration/arkhe-runtime-client",
+  "orchestration/arkhe-attestation-daemon",
   "orchestration/arkhe-health",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
@@ -83,6 +82,7 @@ members = [
   "p2p/crates/common/arkhe-sp1-prover",
   "p2p/crates/common/arkhe-tee",
   "p2p/crates/common/arkhe-test-utils",
+  "p2p/crates/common/arkhe-zkvm-prover",
   "p2p/crates/l1-distribution/arkhe-omninode-client",
   "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
   "p2p/crates/l1-distribution/arkhe-petals-adapter",
@@ -104,6 +104,27 @@ members = [
   "p2p/services/l4-governance-gateway",
   "p2p/arkhe-p2p-test",
   "p2p/tests",
+
+  # Workspaces consolidados no workspace raiz
+  "apps/arkhe-shmup/backend",
+  "integration/arkhe-kya",
+  "integration/arkhe-kya/crates/arkhe-kya-primitives",
+  "integration/arkhe-kya/crates/arkhe-kya-status",
+  "integration/arkhe-pix/crates/arkhe-pix-receipt",
+  "integration/arkhe-pix/crates/arkhe-pix-bcb",
+  "integration/arkhe-pix/crates/arkhe-pix-bcb-native",
+  "integration/arkhe-pix/crates/arkhe-pix-gateway",
+  "integration/arkhe-pix/crates/arkhe-pix-cli",
+  "integration/arkhe-pix/crates/arkhe-pix-wasm",
+  "integration/arkhe-ritual",
+  "integrations/superapp-pilot",
+  "orchestration/arkhe-health-agent",
+  "packaging/core/crates/arkhe-flow",
+  "packaging/core/crates/arkhe-storage",
+  "packaging/core/crates/arkhe-provenance-mcp",
+  "packaging/core/crates/arkhe-platform",
+  "packaging/core/crates/arkhe-anonymize",
+  "verification/c2pa-sidecar",
 ]
 
 # Bindings FFI nativos Android JNI e o guest SP1 (riscv32im-succinct-zkvm-elf) permanecem isolados do workspace raiz.
@@ -111,6 +132,7 @@ exclude = [
   "p2p/mobile/native",
   "p2p/crates/common/arkhe-zkvm-guest",
   "verification/spdx-zk-guest",
+  "apps/arkhe-shmup-unity/Tests/Conformance/native",
 ]
 
 [workspace.package]
@@ -145,11 +167,14 @@ arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
 arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-journal" }
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
+arkhe-zkvm-prover = { path = "p2p/crates/common/arkhe-zkvm-prover", default-features = false }
 
 # Unified shared external dependencies
 anyhow = "1"
+async-nats = "0.40"
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
 blake3 = "1.5"
 chrono = { version = "0.4", features = ["serde"] }
 ciborium = "0.2"
@@ -157,6 +182,7 @@ cid = { version = "0.11", default-features = false, features = ["alloc", "serde-
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 fips204 = "0.4"
+futures-util = "0.3"
 getrandom = { version = "0.2", features = ["js"] }
 hex = "0.4"
 k256 = { version = "0.14", features = ["schnorr"] }
@@ -165,6 +191,7 @@ postcard = { version = "1.0", features = ["alloc"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
+serde_jcs = "=0.2.0"
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
@@ -180,6 +207,7 @@ opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"
