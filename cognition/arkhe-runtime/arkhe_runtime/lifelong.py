@@ -19,14 +19,475 @@ three things, in this order:
 
 from __future__ import annotations
 
+import json
+import math
 from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+from urllib import request as urllib_request
 
 import numpy as np
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from arkhe_runtime.attestation_bridge import (
+    DEFAULT_MODEL_ADDRESS,
+    GateTransitionAttestation,
+)
 from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compute_weights_hash
 from arkhe_runtime.perception import l2_normalize
+from arkhe_runtime.stylus_gate import (
+    StylusGateClient,
+    StylusSubmissionResult,
+    StylusTransitionPayload,
+    build_signed_stylus_transition,
+)
 
 _ENCODER = ("W1", "b1", "W2", "b2")
+FIXED_POINT_SCALE = 1_000_000
+METACOGNITIVE_GATE_DOMAIN_TAG = b"ARKHE_METACOGNITIVE_GATE_V1"
+EVALUATE_AND_REGISTER_SIGNATURE = (
+    "evaluateAndRegister("
+    "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string),"
+    "bytes,bytes)"
+)
+
+
+def _keccak256(data: bytes) -> bytes:
+    """Compute Ethereum Keccak-256 digest (32 bytes) with pure-Python fallback."""
+    try:
+        from eth_hash.auto import keccak  # type: ignore[import-not-found]
+
+        return bytes(keccak(data))
+    except Exception:
+        pass
+    try:
+        from Crypto.Hash import keccak as pycrypto_keccak  # type: ignore[import-not-found]
+
+        return pycrypto_keccak.new(digest_bits=256, data=data).digest()
+    except Exception:
+        pass
+    return _keccak256_pure(data)
+
+
+_KECCAK_RC = (
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808A,
+    0x8000000080008000,
+    0x000000000000808B,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008A,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000A,
+    0x000000008000808B,
+    0x800000000000008B,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800A,
+    0x800000008000000A,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+)
+_KECCAK_ROT = (
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+_MASK64 = (1 << 64) - 1
+
+
+def _rotl64(val: int, shift: int) -> int:
+    return ((val << shift) | (val >> (64 - shift))) & _MASK64
+
+
+def _keccak_f1600(state: list[int]) -> None:
+    for rc in _KECCAK_RC:
+        c = [
+            state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+            for x in range(5)
+        ]
+        d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
+        for x in range(5):
+            for y in range(5):
+                state[x + 5 * y] ^= d[x]
+        b = [0] * 25
+        for x in range(5):
+            for y in range(5):
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
+        for x in range(5):
+            for y in range(5):
+                state[x + 5 * y] = b[x + 5 * y] ^ (
+                    (~b[(x + 1) % 5 + 5 * y] & _MASK64) & b[(x + 2) % 5 + 5 * y]
+                )
+        state[0] ^= rc
+
+
+def _keccak256_pure(data: bytes) -> bytes:
+    rate = 136
+    padded = bytearray(data)
+    padded.append(0x01)
+    while len(padded) % rate != rate - 1:
+        padded.append(0x00)
+    padded.append(0x80)
+    state = [0] * 25
+    for offset in range(0, len(padded), rate):
+        block = padded[offset : offset + rate]
+        for i in range(rate // 8):
+            state[i] ^= int.from_bytes(block[8 * i : 8 * (i + 1)], "little")
+        _keccak_f1600(state)
+    out = bytearray()
+    for i in range(4):
+        out.extend(state[i].to_bytes(8, "little"))
+    return bytes(out)
+
+
+def quantize_fixed_point(value: float, scale: int = FIXED_POINT_SCALE) -> int:
+    """Quantize a finite non-negative float into MetacognitiveGate.sol fixed-point uint256."""
+    if isinstance(value, bool) or not math.isfinite(float(value)):
+        raise ValueError(f"metric must be a finite real number, got {value!r}")
+    fval = float(value)
+    if fval < 0.0:
+        raise ValueError(f"metric must be non-negative, got {value!r}")
+    return int(round(fval * scale))
+
+
+def _normalize_address(addr: str) -> bytes:
+    if not isinstance(addr, str):
+        raise ValueError("address must be a hex string")
+    raw = addr[2:] if addr.startswith(("0x", "0X")) else addr
+    if len(raw) != 40:
+        raise ValueError(f"EVM address must be 20 bytes (40 hex chars), got {addr!r}")
+    return bytes.fromhex(raw)
+
+
+def _bytes32_from_str_or_hex(value: str | bytes) -> bytes:
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) != 32:
+            raise ValueError(f"expected 32 bytes, got {len(value)}")
+        return bytes(value)
+    if not isinstance(value, str) or not value:
+        raise ValueError("bytes32 identifier must be a non-empty string or 32 bytes")
+    stripped = value[2:] if value.startswith(("0x", "0X")) else value
+    if len(stripped) == 64 and all(c in "0123456789abcdefABCDEF" for c in stripped):
+        return bytes.fromhex(stripped)
+    return _keccak256(value.encode("utf-8"))
+
+
+def _abi_word_uint(value: int) -> bytes:
+    if value < 0 or value >= (1 << 256):
+        raise ValueError(f"uint256 out of range: {value}")
+    return value.to_bytes(32, "big")
+
+
+def _abi_word_address(addr_bytes: bytes) -> bytes:
+    if len(addr_bytes) != 20:
+        raise ValueError("address must be 20 bytes")
+    return b"\x00" * 12 + addr_bytes
+
+
+def _abi_word_bytes32(val: bytes) -> bytes:
+    if len(val) != 32:
+        raise ValueError("bytes32 must be 32 bytes")
+    return val
+
+
+def _abi_encode_dynamic_bytes(payload: bytes) -> bytes:
+    pad_len = (32 - (len(payload) % 32)) % 32
+    return _abi_word_uint(len(payload)) + payload + (b"\x00" * pad_len)
+
+
+@dataclass(frozen=True)
+class OnChainGateProposal:
+    """Fixed-point proposal payload matching `MetacognitiveGate.Proposal` in Solidity."""
+
+    proposal_id: bytes
+    new_model_id: bytes
+    new_model_address: str
+    model_hash_before: bytes
+    model_hash_after: bytes
+    delta_norm: int
+    recomputed_delta_norm: int
+    budget_ratio: int
+    forgetting_estimate: int
+    target_scope: str
+    ewc_lambda: float = 0.0
+    replay_count: int = 0
+
+    def compute_digest(self, chain_id: int, gate_address: str) -> bytes:
+        """Compute exact `MetacognitiveGate.computeProposalDigest(Proposal)` keccak256 digest."""
+        domain_tag = _keccak256(METACOGNITIVE_GATE_DOMAIN_TAG)
+        scope_hash = _keccak256(self.target_scope.encode("utf-8"))
+        encoded = b"".join(
+            [
+                _abi_word_bytes32(domain_tag),
+                _abi_word_uint(chain_id),
+                _abi_word_address(_normalize_address(gate_address)),
+                _abi_word_bytes32(self.proposal_id),
+                _abi_word_bytes32(self.new_model_id),
+                _abi_word_address(_normalize_address(self.new_model_address)),
+                _abi_word_bytes32(self.model_hash_before),
+                _abi_word_bytes32(self.model_hash_after),
+                _abi_word_uint(self.delta_norm),
+                _abi_word_uint(self.recomputed_delta_norm),
+                _abi_word_uint(self.budget_ratio),
+                _abi_word_uint(self.forgetting_estimate),
+                _abi_word_bytes32(scope_hash),
+            ]
+        )
+        return _keccak256(encoded)
+
+    def abi_encode_tuple(self) -> bytes:
+        """ABI-encode the Solidity `Proposal` struct tuple."""
+        scope_bytes = self.target_scope.encode("utf-8")
+        # 10 fields: 9 static words + 1 dynamic string offset (10 * 32 = 320)
+        head = b"".join(
+            [
+                _abi_word_bytes32(self.proposal_id),
+                _abi_word_bytes32(self.new_model_id),
+                _abi_word_address(_normalize_address(self.new_model_address)),
+                _abi_word_bytes32(self.model_hash_before),
+                _abi_word_bytes32(self.model_hash_after),
+                _abi_word_uint(self.delta_norm),
+                _abi_word_uint(self.recomputed_delta_norm),
+                _abi_word_uint(self.budget_ratio),
+                _abi_word_uint(self.forgetting_estimate),
+                _abi_word_uint(320),
+            ]
+        )
+        return head + _abi_encode_dynamic_bytes(scope_bytes)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "proposal_id": "0x" + self.proposal_id.hex(),
+            "new_model_id": "0x" + self.new_model_id.hex(),
+            "new_model_address": self.new_model_address,
+            "model_hash_before": "0x" + self.model_hash_before.hex(),
+            "model_hash_after": "0x" + self.model_hash_after.hex(),
+            "delta_norm": self.delta_norm,
+            "recomputed_delta_norm": self.recomputed_delta_norm,
+            "budget_ratio": self.budget_ratio,
+            "forgetting_estimate": self.forgetting_estimate,
+            "target_scope": self.target_scope,
+            "fixed_point_scale": FIXED_POINT_SCALE,
+            "ewc_lambda": self.ewc_lambda,
+            "replay_count": self.replay_count,
+        }
+
+
+@dataclass(frozen=True)
+class SignedGateSubmission:
+    """Ed25519-signed submission ready for `MetacognitiveGate.evaluateAndRegister`."""
+
+    proposal: OnChainGateProposal
+    chain_id: int
+    gate_address: str
+    digest: bytes
+    signature: bytes
+    pubkey: bytes
+    calldata: bytes
+
+
+def encode_evaluate_and_register_calldata(
+    proposal: OnChainGateProposal,
+    signature: bytes,
+    pubkey: bytes,
+) -> bytes:
+    """Encode complete calldata for `MetacognitiveGate.evaluateAndRegister(Proposal,bytes,bytes)`."""
+    if len(signature) != 64:
+        raise ValueError(f"Ed25519 signature must be 64 bytes, got {len(signature)}")
+    if len(pubkey) != 32:
+        raise ValueError(f"Ed25519 pubkey must be 32 bytes, got {len(pubkey)}")
+
+    selector = _keccak256(EVALUATE_AND_REGISTER_SIGNATURE.encode("utf-8"))[:4]
+    proposal_encoded = proposal.abi_encode_tuple()
+    sig_encoded = _abi_encode_dynamic_bytes(signature)
+    pk_encoded = _abi_encode_dynamic_bytes(pubkey)
+
+    # Top-level has 3 dynamic params: (Proposal, bytes signature, bytes pubkey) -> 3 * 32 = 96
+    offset_proposal = 96
+    offset_sig = offset_proposal + len(proposal_encoded)
+    offset_pk = offset_sig + len(sig_encoded)
+
+    return (
+        selector
+        + _abi_word_uint(offset_proposal)
+        + _abi_word_uint(offset_sig)
+        + _abi_word_uint(offset_pk)
+        + proposal_encoded
+        + sig_encoded
+        + pk_encoded
+    )
+
+
+class MetacognitiveGateSubmissionAdapter:
+    """Serializes EWC/replay transitions to fixed-point ABI, signs with Ed25519, and invokes MetacognitiveGate.sol."""
+
+    def __init__(
+        self,
+        *,
+        gate_address: str,
+        chain_id: int,
+        ed25519_private_key: bytes | Ed25519PrivateKey,
+        transport: Callable[[str, bytes], Any] | None = None,
+        rpc_url: str | None = None,
+    ):
+        _normalize_address(gate_address)
+        if chain_id <= 0:
+            raise ValueError("chain_id must be positive")
+        self.gate_address = gate_address
+        self.chain_id = int(chain_id)
+        if isinstance(ed25519_private_key, Ed25519PrivateKey):
+            self._private_key = ed25519_private_key
+        elif isinstance(ed25519_private_key, (bytes, bytearray)) and len(ed25519_private_key) == 32:
+            self._private_key = Ed25519PrivateKey.from_private_bytes(bytes(ed25519_private_key))
+        else:
+            raise ValueError("ed25519_private_key must be an Ed25519PrivateKey or 32-byte seed")
+        self.pubkey = self._private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        self._transport = transport
+        self.rpc_url = rpc_url
+
+    def build_proposal(
+        self,
+        *,
+        proposal_id: str | bytes,
+        new_model_id: str | bytes,
+        new_model_address: str,
+        model_hash_before: str | bytes,
+        model_hash_after: str | bytes,
+        delta_norm: float,
+        budget_ratio: float,
+        forgetting_estimate: float,
+        recomputed_delta_norm: float | None = None,
+        target_scope: str = "lifelong_projector.encoder",
+        ewc_lambda: float = 0.0,
+        replay_count: int = 0,
+    ) -> OnChainGateProposal:
+        recomputed = delta_norm if recomputed_delta_norm is None else recomputed_delta_norm
+        return OnChainGateProposal(
+            proposal_id=_bytes32_from_str_or_hex(proposal_id),
+            new_model_id=_bytes32_from_str_or_hex(new_model_id),
+            new_model_address=new_model_address,
+            model_hash_before=_bytes32_from_str_or_hex(model_hash_before),
+            model_hash_after=_bytes32_from_str_or_hex(model_hash_after),
+            delta_norm=quantize_fixed_point(delta_norm),
+            recomputed_delta_norm=quantize_fixed_point(recomputed),
+            budget_ratio=quantize_fixed_point(budget_ratio),
+            forgetting_estimate=quantize_fixed_point(forgetting_estimate),
+            target_scope=target_scope,
+            ewc_lambda=float(ewc_lambda),
+            replay_count=int(replay_count),
+        )
+
+    def sign_proposal(self, proposal: OnChainGateProposal) -> SignedGateSubmission:
+        digest = proposal.compute_digest(self.chain_id, self.gate_address)
+        signature = self._private_key.sign(digest)
+        calldata = encode_evaluate_and_register_calldata(proposal, signature, self.pubkey)
+        return SignedGateSubmission(
+            proposal=proposal,
+            chain_id=self.chain_id,
+            gate_address=self.gate_address,
+            digest=digest,
+            signature=signature,
+            pubkey=self.pubkey,
+            calldata=calldata,
+        )
+
+    @staticmethod
+    def verify_submission_signature(submission: SignedGateSubmission) -> bool:
+        expected_digest = submission.proposal.compute_digest(
+            submission.chain_id, submission.gate_address
+        )
+        if expected_digest != submission.digest:
+            return False
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(submission.pubkey)
+            pub.verify(submission.signature, submission.digest)
+            return True
+        except Exception:
+            return False
+
+    def invoke(self, submission: SignedGateSubmission) -> Any:
+        """Invoke `MetacognitiveGate.sol` via injected transport or JSON-RPC `eth_call`."""
+        if self._transport is not None:
+            return self._transport(self.gate_address, submission.calldata)
+        if not self.rpc_url:
+            raise RuntimeError(
+                "No transport or rpc_url configured for MetacognitiveGate submission"
+            )
+        payload = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "eth_call",
+                "params": [
+                    {"to": self.gate_address, "data": "0x" + submission.calldata.hex()},
+                    "latest",
+                ],
+            }
+        ).encode("utf-8")
+        req = urllib_request.Request(
+            self.rpc_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib_request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def submit_transition(
+        self,
+        *,
+        proposal_id: str | bytes,
+        new_model_id: str | bytes,
+        new_model_address: str,
+        model_hash_before: str | bytes,
+        model_hash_after: str | bytes,
+        delta_norm: float,
+        budget_ratio: float,
+        forgetting_estimate: float,
+        recomputed_delta_norm: float | None = None,
+        target_scope: str = "lifelong_projector.encoder",
+        ewc_lambda: float = 0.0,
+        replay_count: int = 0,
+    ) -> dict[str, Any]:
+        proposal = self.build_proposal(
+            proposal_id=proposal_id,
+            new_model_id=new_model_id,
+            new_model_address=new_model_address,
+            model_hash_before=model_hash_before,
+            model_hash_after=model_hash_after,
+            delta_norm=delta_norm,
+            budget_ratio=budget_ratio,
+            forgetting_estimate=forgetting_estimate,
+            recomputed_delta_norm=recomputed_delta_norm,
+            target_scope=target_scope,
+            ewc_lambda=ewc_lambda,
+            replay_count=replay_count,
+        )
+        submission = self.sign_proposal(proposal)
+        transport_result = self.invoke(submission)
+        return {
+            "submission": submission,
+            "digest_hex": "0x" + submission.digest.hex(),
+            "signature_hex": "0x" + submission.signature.hex(),
+            "pubkey_hex": "0x" + submission.pubkey.hex(),
+            "calldata_hex": "0x" + submission.calldata.hex(),
+            "transport_result": transport_result,
+        }
 
 
 class LifelongProjector:
@@ -43,6 +504,9 @@ class LifelongProjector:
         authority_client: object | None = None,
         enforce_gate: bool = True,
         seed: int = 42,
+        attestation_client: object | None = None,
+        registry_client: object | None = None,
+        model_address: str = DEFAULT_MODEL_ADDRESS,
     ):
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim
@@ -52,6 +516,9 @@ class LifelongProjector:
         self.reward_weight = reward_weight
         self.next_weight = next_weight
         self.enforce_gate = enforce_gate
+        self.attestation_client = attestation_client
+        self.registry_client = registry_client
+        self.model_address = model_address
         rng = np.random.RandomState(seed)
         self.W1 = rng.normal(0.0, 0.4, (4, hidden_dim))
         self.b1 = np.zeros(hidden_dim)
@@ -61,9 +528,13 @@ class LifelongProjector:
         self.b_r = 0.0
         self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
         self.b_x = np.zeros(4)
-        self.gate = gate or MetacognitiveGate(
-            initial_weights=self._encoder_weights(),
-            forgetting_probe=lambda _before, after: self.forgetting_of(after),
+        self.gate = (
+            gate
+            if (gate is not None or not enforce_gate)
+            else MetacognitiveGate(
+                initial_weights=self._encoder_weights(),
+                authority_client=authority_client,
+            )
         )
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
         self.fisher = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
@@ -113,8 +584,12 @@ class LifelongProjector:
             return 0.0
         distances = []
         for sample in self.replay:
-            old = self._latent(sample, self.star["W1"], self.star["b1"], self.star["W2"], self.star["b2"])
-            new = self._latent(sample, proposed["W1"], proposed["b1"], proposed["W2"], proposed["b2"])
+            old = self._latent(
+                sample, self.star["W1"], self.star["b1"], self.star["W2"], self.star["b2"]
+            )
+            new = self._latent(
+                sample, proposed["W1"], proposed["b1"], proposed["W2"], proposed["b2"]
+            )
             distances.append(1.0 - float(np.dot(old, new)))
         return float(np.mean(distances))
 
@@ -136,7 +611,75 @@ class LifelongProjector:
             "W_x": self.next_weight * np.outer(fwd["features"], next_error) / 4.0,
             "b_x": self.next_weight * next_error / 4.0,
         }
-        return grads, fwd, float(0.5 * reward_error ** 2), float(np.mean(next_error ** 2))
+        return grads, fwd, float(0.5 * reward_error**2), float(np.mean(next_error**2))
+
+    def build_stylus_transition(
+        self,
+        *,
+        proposal_id: str,
+        weights_before: dict[str, np.ndarray],
+        weights_after: dict[str, np.ndarray],
+        budget_ratio: float,
+        forgetting_estimate: float,
+        model_id_after: str | None = None,
+        target_model_address: str | None = None,
+        target_scope: str = "lifelong_projector.encoder",
+        nonce: int | None = None,
+    ) -> StylusTransitionPayload:
+        """Constrói e assina via Ed25519 uma transição em ponto fixo para `StylusMetacognitiveGate`."""
+        if self.stylus_signing_key is None:
+            raise ValueError(
+                "`stylus_signing_key` precisa estar configurada para assinar transições Stylus"
+            )
+        effective_nonce = self._stylus_nonce + 1 if nonce is None else int(nonce)
+        self._stylus_nonce = effective_nonce
+        payload = build_signed_stylus_transition(
+            proposal_id=proposal_id,
+            model_id_after=model_id_after or f"lifelong-model-{proposal_id}-{effective_nonce}",
+            target_model_address=target_model_address or self.target_model_address,
+            target_scope=target_scope,
+            weights_before=weights_before,
+            weights_after=weights_after,
+            budget_ratio=budget_ratio,
+            forgetting_estimate=forgetting_estimate,
+            nonce=effective_nonce,
+            signing_key=self.stylus_signing_key,
+        )
+        self.last_stylus_payload = payload
+        return payload
+
+    def submit_to_stylus_gate(
+        self,
+        *,
+        proposal_id: str,
+        weights_before: dict[str, np.ndarray],
+        weights_after: dict[str, np.ndarray],
+        budget_ratio: float,
+        forgetting_estimate: float,
+        model_id_after: str | None = None,
+        target_model_address: str | None = None,
+        target_scope: str = "lifelong_projector.encoder",
+        nonce: int | None = None,
+    ) -> tuple[StylusTransitionPayload, StylusSubmissionResult]:
+        """Assina e submete a transição em ponto fixo diretamente à ABI do contrato Stylus."""
+        if self.stylus_client is None:
+            raise ValueError(
+                "`stylus_client` precisa estar configurado para submeter transições Stylus"
+            )
+        payload = self.build_stylus_transition(
+            proposal_id=proposal_id,
+            weights_before=weights_before,
+            weights_after=weights_after,
+            budget_ratio=budget_ratio,
+            forgetting_estimate=forgetting_estimate,
+            model_id_after=model_id_after,
+            target_model_address=target_model_address,
+            target_scope=target_scope,
+            nonce=nonce,
+        )
+        result = self.stylus_client.submit_transition(payload)
+        self.last_stylus_result = result
+        return payload, result
 
     def propose_and_apply(
         self,
@@ -145,11 +688,15 @@ class LifelongProjector:
         reward: float = 0.0,
         next_raw: np.ndarray | None = None,
         update_encoder: bool = True,
+        model_id_after: str | None = None,
+        target_model_address: str | None = None,
     ) -> dict:
         raw = np.asarray(raw, dtype=float)
         if next_raw is None:
             next_raw = raw
-        self.reward_replay.append((raw.copy(), float(reward), np.asarray(next_raw, dtype=float).copy()))
+        self.reward_replay.append(
+            (raw.copy(), float(reward), np.asarray(next_raw, dtype=float).copy())
+        )
         self._fit_reward_head()
         self._fit_next_head()
         grads, _fwd, reward_loss, next_loss = self._gradients(raw, reward, next_raw)
@@ -167,6 +714,7 @@ class LifelongProjector:
         delta_norm = float(np.sqrt(encoder_delta))
         forgetting = self.forgetting_of(proposed)
         budget_ratio = float(min(0.5, self.lr))
+        model_hash_before = compute_weights_hash(weights_before)
         proposal = SelfImprovementProposal(
             proposal_id=proposal_id,
             delta_norm=delta_norm,
@@ -174,31 +722,65 @@ class LifelongProjector:
             forgetting_estimate=forgetting,
             weights_before=weights_before,
             weights_after=proposed,
-            model_hash_before=compute_weights_hash(weights_before),
+            model_hash_before=model_hash_before,
             target_scope="lifelong_projector.encoder",
         )
         proof_hash: str | None = None
         model_hash_after: str | None = None
+        attestation: GateTransitionAttestation | None = None
+        onchain_submission: dict | None = None
+        decision_approved = False
         if not update_encoder:
             allowed, status = False, "HEAD_ONLY"
+        elif self.stylus_client is not None and self.stylus_signing_key is not None:
+            _payload, stylus_result = self.submit_to_stylus_gate(
+                proposal_id=proposal_id,
+                weights_before=weights_before,
+                weights_after=proposed,
+                budget_ratio=budget_ratio,
+                forgetting_estimate=forgetting,
+                model_id_after=model_id_after,
+                target_model_address=target_model_address,
+            )
+            allowed = stylus_result.approved
+            status = stylus_result.status
+            proof_hash = stylus_result.proof_hash_hex
+            model_hash_after = stylus_result.model_hash_after_hex
         elif self.enforce_gate:
             decision = self.gate.evaluate_proposal(proposal)
-            allowed = decision.approved
+            decision_approved = bool(decision.approved)
+            allowed = decision_approved
             status = decision.status
             proof_hash = decision.proof_hash
             model_hash_after = decision.model_hash_after
         else:
             allowed, status = True, "GATE_DISABLED"
+            model_hash_after = compute_weights_hash(proposed)
         if allowed:
             for name in _ENCODER:
                 setattr(self, name, proposed[name])
                 self._fisher_acc[name] = self._fisher_acc[name] + grads[name] ** 2
             self._fisher_count += 1
+            if (
+                decision_approved
+                and self.attestation_client is not None
+                and proof_hash is not None
+                and model_hash_after is not None
+            ):
+                attestation = self.attestation_client.attest_transition(
+                    proposal_id=proposal_id,
+                    model_hash_before=model_hash_before,
+                    model_hash_after=model_hash_after,
+                    model_address=self.model_address,
+                    proof_hash=proof_hash,
+                )
+                if self.registry_client is not None:
+                    onchain_submission = self.registry_client.submit_transition(attestation)
         elif update_encoder:
             self.lr = max(1e-4, self.lr * 0.5)
         self.replay.append(raw.copy())
         self.last_status = status
-        return {
+        result = {
             "applied": allowed,
             "status": status,
             "delta_norm": delta_norm,
@@ -208,15 +790,68 @@ class LifelongProjector:
             "reward_loss": reward_loss,
             "next_loss": next_loss,
             "proof_hash": proof_hash,
+            "model_hash_before": model_hash_before,
             "model_hash_after": model_hash_after,
+            "attestation": attestation,
+            "onchain_submission": onchain_submission,
         }
+        if stylus_result is not None:
+            result["stylus_status_code"] = stylus_result.status_code
+            result["stylus_calldata"] = stylus_result.calldata_hex
+            result["stylus_tx_hash"] = stylus_result.tx_hash
+        return result
+
+    def propose_apply_and_submit(
+        self,
+        raw: np.ndarray,
+        proposal_id: str,
+        *,
+        new_model_id: str | bytes,
+        new_model_address: str,
+        reward: float = 0.0,
+        next_raw: np.ndarray | None = None,
+        update_encoder: bool = True,
+        adapter: MetacognitiveGateSubmissionAdapter | None = None,
+    ) -> dict[str, Any]:
+        """Run EWC/replay step locally and submit approved transition to `MetacognitiveGate.sol`."""
+        local_result = self.propose_and_apply(
+            raw,
+            proposal_id,
+            reward=reward,
+            next_raw=next_raw,
+            update_encoder=update_encoder,
+        )
+        active_adapter = adapter or self.onchain_adapter
+        if not local_result["applied"] or active_adapter is None:
+            local_result["onchain"] = None
+            return local_result
+        model_hash_after = local_result["model_hash_after"]
+        if not model_hash_after:
+            local_result["onchain"] = None
+            return local_result
+        local_result["onchain"] = active_adapter.submit_transition(
+            proposal_id=proposal_id,
+            new_model_id=new_model_id,
+            new_model_address=new_model_address,
+            model_hash_before=local_result["model_hash_before"],
+            model_hash_after=model_hash_after,
+            delta_norm=local_result["delta_norm"],
+            budget_ratio=local_result["budget_ratio"],
+            forgetting_estimate=local_result["forgetting_estimate"],
+            target_scope="lifelong_projector.encoder",
+            ewc_lambda=self.ewc_lambda,
+            replay_count=len(self.replay),
+        )
+        return local_result
 
     def consolidate(self) -> bool:
         """Freeze the current encoder as the elastic reference for the task just learned."""
         if not self._fisher_count:
             return False
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
-        self.fisher = {name: self._fisher_acc[name] / float(self._fisher_count) for name in _ENCODER}
+        self.fisher = {
+            name: self._fisher_acc[name] / float(self._fisher_count) for name in _ENCODER
+        }
         self._fisher_acc = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
         self._fisher_count = 0
         return True
@@ -271,7 +906,7 @@ class LifelongProjector:
         self.W_x = coef[:-1]
         self.b_x = coef[-1]
 
-    def copy_from(self, other: "LifelongProjector", reset_reward_head: bool = False) -> None:
+    def copy_from(self, other: LifelongProjector, reset_reward_head: bool = False) -> None:
         for name in ("W1", "b1", "W2", "b2", "w_r", "W_x", "b_x"):
             setattr(self, name, getattr(other, name).copy())
         if reset_reward_head:
@@ -281,7 +916,9 @@ class LifelongProjector:
             self.b_r = float(other.b_r)
 
 
-def _heldout_reward_error(model: LifelongProjector, inputs: np.ndarray, rewards: np.ndarray) -> float:
+def _heldout_reward_error(
+    model: LifelongProjector, inputs: np.ndarray, rewards: np.ndarray
+) -> float:
     predicted = np.array([model.predict_reward(sample) for sample in inputs])
     return float(np.mean((predicted - rewards) ** 2))
 
@@ -367,16 +1004,26 @@ def measure_trunk_transfer(steps_a: int = 160, steps_b: int = 30, lr: float = 0.
     task_b = stream.uniform(0.0, 1.0, (steps_b, 4))
     heldout = stream.uniform(0.0, 1.0, (120, 4))
     trunk = LifelongProjector(
-        state_dim=2, hidden_dim=8, lr=lr, ewc_lambda=0.0,
-        enforce_gate=False, next_weight=0.0, seed=3,
+        state_dim=2,
+        hidden_dim=8,
+        lr=lr,
+        ewc_lambda=0.0,
+        enforce_gate=False,
+        next_weight=0.0,
+        seed=3,
     )
     for index, sample in enumerate(task_a):
         trunk.propose_and_apply(sample, f"a-{index}", reward=float(sample[0]))
 
     def fresh() -> LifelongProjector:
         return LifelongProjector(
-            state_dim=2, hidden_dim=8, lr=lr, ewc_lambda=0.0,
-            enforce_gate=False, next_weight=0.0, seed=11,
+            state_dim=2,
+            hidden_dim=8,
+            lr=lr,
+            ewc_lambda=0.0,
+            enforce_gate=False,
+            next_weight=0.0,
+            seed=11,
         )
 
     def run(channel: int, preserve: bool) -> float:
@@ -388,7 +1035,10 @@ def measure_trunk_transfer(steps_a: int = 160, steps_b: int = 30, lr: float = 0.
             model.b_r = 0.0
         for index, sample in enumerate(task_b):
             model.propose_and_apply(
-                sample, f"b-{index}", reward=float(sample[channel]), update_encoder=not preserve,
+                sample,
+                f"b-{index}",
+                reward=float(sample[channel]),
+                update_encoder=not preserve,
             )
         return _heldout_reward_error(model, heldout, heldout[:, channel])
 

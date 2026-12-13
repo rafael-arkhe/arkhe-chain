@@ -1,4 +1,5 @@
-from .decomposition import TaskResult, DecompositionInstrument
+from .decomposition import DecompositionInstrument, TaskResult
+
 
 class HarnessRatioCalculator:
     """
@@ -6,6 +7,7 @@ class HarnessRatioCalculator:
     Used to quantify how much of the performance relies on the scaffold
     rather than intrinsic model capability.
     """
+
     def __init__(self):
         self.instrument = DecompositionInstrument()
 
@@ -22,6 +24,6 @@ class HarnessRatioCalculator:
         scaffold_score = decomposition["scaffold_contribution"]
 
         if bare_score == 0:
-            return float('inf') if scaffold_score > 0 else 0.0
+            return float("inf") if scaffold_score > 0 else 0.0
 
         return scaffold_score / bare_score

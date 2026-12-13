@@ -1,7 +1,13 @@
-import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
+import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
+
+interface CalibrationScatterPoint {
+  score: number;
+  label: string;
+  name?: string;
+}
 
 @Component({
   selector: 'app-calibration-view',
@@ -89,37 +95,37 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <!-- Forensic Confusion Matrix & Metrics -->
       <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 text-xs font-mono">
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">&tau; CALIBRADO</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">&tau; CALIBRADO</span>
           <span class="text-base font-bold text-purple-400">{{ (cal().threshold * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">Limiar de Decisão</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">FPR EMPÍRICO</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">FPR EMPÍRICO</span>
           <span class="text-base font-bold text-emerald-400">{{ (cal().fpr * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">&le; {{ (cal().alpha * 100).toFixed(0) }}% limitado</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">REVOCAÇÃO (TPR)</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">REVOCAÇÃO (TPR)</span>
           <span class="text-base font-bold text-sky-400">{{ (cal().recall * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">{{ cal().tp }} / {{ cal().n_positives }} detectados</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">PRECISÃO</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">PRECISÃO</span>
           <span class="text-base font-bold text-amber-400">{{ (cal().precision * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">Preditivo Positivo</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">ESCORE F1</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">ESCORE F1</span>
           <span class="text-base font-bold text-white">{{ (cal().f1 * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">Média Harmônica</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">PARES DE BENCHMARK</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">PARES DE BENCHMARK</span>
           <span class="text-base font-bold text-slate-200">{{ cal().n_positives + cal().n_negatives }}</span>
           <span class="text-[10px] text-slate-400">{{ cal().n_positives }} Pos &bull; {{ cal().n_negatives }} Neg</span>
         </div>
@@ -139,7 +145,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Threshold Line -->
           <div class="absolute inset-y-0 w-0.5 bg-purple-400 z-10 shadow-lg shadow-purple-500" [style.left.%]="cal().threshold * 100">
-            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-purple-500 text-white text-[9px] font-mono font-bold">
+            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--arkhe-badge-accent-bg,#6d28d9)] text-[color:var(--arkhe-badge-accent-fg,#ffffff)] text-[9px] font-mono font-bold">
               &tau; {{ (cal().threshold * 100).toFixed(0) }}%
             </span>
           </div>
@@ -157,16 +163,39 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Scatter points of benchmark scores -->
           @for (item of cal().val_scores; track $index) {
-            <div
-              class="absolute rounded-full transition-transform hover:scale-150 cursor-pointer"
+            <button
+              type="button"
+              class="absolute p-0 rounded-full transition-transform hover:scale-150 focus-visible:scale-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
               [class]="item.label === 'positive' ? 'w-3 h-3 bg-rose-400 border border-rose-200 z-10 bottom-4' : 'w-2.5 h-2.5 bg-slate-500 border border-slate-300 bottom-3'"
+              [class.ring-2]="selectedPointIndex() === $index"
+              [class.ring-cyan-400]="selectedPointIndex() === $index"
               [style.left.%]="item.score * 100"
-              [title]="(item.name || item.label) + ': ' + (item.score * 100).toFixed(1) + '%'"
-            ></div>
+              [attr.aria-label]="getScatterPointLabel(item)"
+              [attr.aria-pressed]="selectedPoint() === item ? 'true' : 'false'"
+              [title]="getScatterPointLabel(item)"
+              (focus)="selectScatterPoint(item)"
+              (click)="selectScatterPoint(item)"
+            ></button>
           }
         </div>
 
-        <div class="flex justify-between items-center text-[10px] font-mono text-slate-400">
+        @if (selectedPoint(); as point) {
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="calibration-selected-point"
+            class="px-3 py-1.5 rounded-lg bg-slate-950 border border-purple-500/40 text-xs font-mono text-slate-200 flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>
+              Ponto selecionado: <strong class="text-white">{{ point.name || (point.label === 'positive' ? 'Precedente Positivo' : 'Negativo Nulo') }}</strong>
+            </span>
+            <span [class]="point.label === 'positive' ? 'text-rose-300 font-bold' : 'text-slate-300 font-bold'">
+              {{ point.label === 'positive' ? 'Positivo' : 'Negativo' }} &bull; {{ (point.score * 100).toFixed(1) }}%
+            </span>
+          </div>
+        }
+
+        <div class="flex justify-between items-center text-[10px] font-mono text-[color:var(--arkhe-dark-text-muted)]">
           <span>0,0% (Obras Nulas Não Relacionadas)</span>
           <span class="text-purple-400 font-bold">&larr; Faixa Sem Infração | Domínio de Infração &rarr;</span>
           <span>100,0% (Motivo Idêntico)</span>
@@ -177,9 +206,20 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 })
 export class CalibrationView {
   readonly pipeline = inject(PipelineService);
+  readonly selectedPoint = signal<CalibrationScatterPoint | null>(null);
 
   cal() {
     return this.pipeline.calibrationResult();
+  }
+
+  getScatterPointLabel(item: CalibrationScatterPoint): string {
+    const classLabel = item.label === 'positive' ? 'precedente positivo' : 'negativo nulo';
+    const name = item.name || (item.label === 'positive' ? 'Precedente positivo' : 'Negativo nulo');
+    return `${name} (${classLabel}): ${(item.score * 100).toFixed(1)}%`;
+  }
+
+  selectScatterPoint(item: CalibrationScatterPoint): void {
+    this.selectedPoint.set(item);
   }
 
   onAlphaChange(val: number): void {
@@ -191,6 +231,7 @@ export class CalibrationView {
   }
 
   shuffleSeed(): void {
+    this.selectedPointIndex.set(null);
     this.pipeline.randomSeed.update((s) => (s * 31 + 17) % 9999);
   }
 }

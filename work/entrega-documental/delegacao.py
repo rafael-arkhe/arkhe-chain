@@ -26,6 +26,7 @@ Uso:
       --allowlist <a.json> --saida <decisao.json>
   python -I -B delegacao.py --autoteste
 """
+
 from __future__ import annotations
 
 import argparse
@@ -46,8 +47,17 @@ VERIFICADORES_DE_PROVA: dict[str, object] = {}
 
 
 def _campos_obrigatorios(contrato: dict) -> list[str]:
-    esperados = ["delegacao_id", "orquestrador_id", "acao", "classe_agente", "escopo",
-                 "politica_id", "politica_versao", "prova", "assinatura_orquestrador"]
+    esperados = [
+        "delegacao_id",
+        "orquestrador_id",
+        "acao",
+        "classe_agente",
+        "escopo",
+        "politica_id",
+        "politica_versao",
+        "prova",
+        "assinatura_orquestrador",
+    ]
     return [c for c in esperados if c not in contrato]
 
 
@@ -57,123 +67,209 @@ def decidir(contrato: dict, politica: dict, allowlist: dict, agora: int) -> dict
     limites: list[str] = []
 
     def confere(ident: str, nome: str, ok: bool, detalhe: str) -> bool:
-        conferencias.append({"id": ident, "verificacao": nome,
-                             "resultado": "passa" if ok else "recusa",
-                             "detalhe": detalhe})
+        conferencias.append(
+            {
+                "id": ident,
+                "verificacao": nome,
+                "resultado": "passa" if ok else "recusa",
+                "detalhe": detalhe,
+            }
+        )
         return ok
 
     faltando = _campos_obrigatorios(contrato)
     if faltando:
-        confere("D0", "contrato completo", False,
-                "faltam campos: " + ", ".join(faltando))
+        confere("D0", "contrato completo", False, "faltam campos: " + ", ".join(faltando))
         return _montar(contrato, conferencias, limites, agora)
     confere("D0", "contrato completo", True, "todos os campos obrigatorios presentes")
 
     escopo = contrato["escopo"]
 
     # D7: a politica existe na versao declarada.
-    pol_ok = (politica.get("politica_id") == contrato["politica_id"]
-              and politica.get("versao") == contrato["politica_versao"])
-    confere("D7", "politica declarada existe", pol_ok,
-            ("politica " + str(contrato["politica_id"]) + " v"
-             + str(contrato["politica_versao"]) + " encontrada") if pol_ok
-            else ("contrato pede " + str(contrato["politica_id"]) + " v"
-                  + str(contrato["politica_versao"]) + " e a politica fornecida e "
-                  + str(politica.get("politica_id")) + " v" + str(politica.get("versao"))))
+    pol_ok = (
+        politica.get("politica_id") == contrato["politica_id"]
+        and politica.get("versao") == contrato["politica_versao"]
+    )
+    confere(
+        "D7",
+        "politica declarada existe",
+        pol_ok,
+        (
+            "politica "
+            + str(contrato["politica_id"])
+            + " v"
+            + str(contrato["politica_versao"])
+            + " encontrada"
+        )
+        if pol_ok
+        else (
+            "contrato pede "
+            + str(contrato["politica_id"])
+            + " v"
+            + str(contrato["politica_versao"])
+            + " e a politica fornecida e "
+            + str(politica.get("politica_id"))
+            + " v"
+            + str(politica.get("versao"))
+        ),
+    )
 
     # D1: a politica cobre a acao, a classe de agente e cada recurso do escopo.
     regra = (politica.get("acoes") or {}).get(contrato["acao"]) if pol_ok else None
     if regra is None:
-        confere("D1", "politica cobre a acao", False,
-                "a politica nao cobre a acao " + str(contrato["acao"]))
+        confere(
+            "D1",
+            "politica cobre a acao",
+            False,
+            "a politica nao cobre a acao " + str(contrato["acao"]),
+        )
     else:
-        fora = [r for r in escopo.get("recursos", [])
-                if r not in regra.get("recursos", [])]
+        fora = [r for r in escopo.get("recursos", []) if r not in regra.get("recursos", [])]
         classe_ok = contrato["classe_agente"] in regra.get("classes_de_agente", [])
         limite_ok = escopo.get("max_acoes", 0) <= regra.get("max_acoes", 0)
         detalhes = []
         if fora:
             detalhes.append("recursos fora da politica: " + ", ".join(fora))
         if not classe_ok:
-            detalhes.append("classe de agente " + str(contrato["classe_agente"])
-                            + " nao autorizada")
+            detalhes.append(
+                "classe de agente " + str(contrato["classe_agente"]) + " nao autorizada"
+            )
         if not limite_ok:
-            detalhes.append("max_acoes " + str(escopo.get("max_acoes"))
-                            + " acima do limite da politica "
-                            + str(regra.get("max_acoes")))
-        confere("D1", "politica cobre a acao", not detalhes,
-                "; ".join(detalhes) if detalhes
-                else ("acao " + contrato["acao"] + " coberta para "
-                      + str(len(escopo.get("recursos", []))) + " recursos"))
+            detalhes.append(
+                "max_acoes "
+                + str(escopo.get("max_acoes"))
+                + " acima do limite da politica "
+                + str(regra.get("max_acoes"))
+            )
+        confere(
+            "D1",
+            "politica cobre a acao",
+            not detalhes,
+            "; ".join(detalhes)
+            if detalhes
+            else (
+                "acao "
+                + contrato["acao"]
+                + " coberta para "
+                + str(len(escopo.get("recursos", [])))
+                + " recursos"
+            ),
+        )
 
     # D6: escopo utilizavel.
     recursos = escopo.get("recursos") or []
     max_acoes = escopo.get("max_acoes", 0)
-    confere("D6", "escopo utilizavel", bool(recursos) and max_acoes > 0,
-            ("escopo com " + str(len(recursos)) + " recursos e max_acoes " + str(max_acoes))
-            if recursos and max_acoes > 0
-            else "escopo vazio ou max_acoes nao positivo")
+    confere(
+        "D6",
+        "escopo utilizavel",
+        bool(recursos) and max_acoes > 0,
+        ("escopo com " + str(len(recursos)) + " recursos e max_acoes " + str(max_acoes))
+        if recursos and max_acoes > 0
+        else "escopo vazio ou max_acoes nao positivo",
+    )
 
     # D4: o contrato nao expirou no momento da decisao.
     expira = escopo.get("expira_em")
-    confere("D4", "contrato vigente na decisao", isinstance(expira, int) and agora <= expira,
-            ("decidido em " + str(agora) + ", expira em " + str(expira))
-            if isinstance(expira, int)
-            else "expira_em ausente ou nao numerico")
+    confere(
+        "D4",
+        "contrato vigente na decisao",
+        isinstance(expira, int) and agora <= expira,
+        ("decidido em " + str(agora) + ", expira em " + str(expira))
+        if isinstance(expira, int)
+        else "expira_em ausente ou nao numerico",
+    )
 
     # D3: identidade do orquestrador pelo lado do verificador.
     permitidos = allowlist.get("orquestradores") or {}
     entrada = permitidos.get(contrato["orquestrador_id"])
     ancorado = contrato.get("ancorado_em")
     if entrada is None:
-        confere("D3", "orquestrador identificado", False,
-                "orquestrador " + str(contrato["orquestrador_id"])
-                + " fora da allowlist do verificador")
+        confere(
+            "D3",
+            "orquestrador identificado",
+            False,
+            "orquestrador "
+            + str(contrato["orquestrador_id"])
+            + " fora da allowlist do verificador",
+        )
     else:
-        confere("D3", "orquestrador identificado", True,
-                "orquestrador na allowlist do verificador como "
-                + str(entrada.get("descricao", "sem descricao")))
+        confere(
+            "D3",
+            "orquestrador identificado",
+            True,
+            "orquestrador na allowlist do verificador como "
+            + str(entrada.get("descricao", "sem descricao")),
+        )
 
     # D8: ancoragem externa. Ausente e declarada, nunca satisfeita por omissao.
     if ancorado:
-        confere("D8", "ancoragem externa declarada", True,
-                "contrato declara ancoragem em " + str(ancorado)
-                + "; este gate NAO confere a ancora: nao ha integracao com registro "
-                  "externo aqui")
-        limites.append("a ancoragem declarada em " + str(ancorado) + " nao foi conferida: "
-                       "nenhum registro externo e consultado por este gate")
+        confere(
+            "D8",
+            "ancoragem externa declarada",
+            True,
+            "contrato declara ancoragem em "
+            + str(ancorado)
+            + "; este gate NAO confere a ancora: nao ha integracao com registro "
+            "externo aqui",
+        )
+        limites.append(
+            "a ancoragem declarada em " + str(ancorado) + " nao foi conferida: "
+            "nenhum registro externo e consultado por este gate"
+        )
     else:
-        confere("D8", "ancoragem externa declarada", True,
-                "sem ancoragem externa; a identidade vale apenas pela allowlist local")
-        limites.append("sem ancoragem externa: a identidade do orquestrador vale apenas "
-                       "pela allowlist deste verificador, que e confianca local e nao "
-                       "raiz de confianca")
+        confere(
+            "D8",
+            "ancoragem externa declarada",
+            True,
+            "sem ancoragem externa; a identidade vale apenas pela allowlist local",
+        )
+        limites.append(
+            "sem ancoragem externa: a identidade do orquestrador vale apenas "
+            "pela allowlist deste verificador, que e confianca local e nao "
+            "raiz de confianca"
+        )
 
     # D2: a prova do orquestrador. Reduzida de proposito.
     prova = contrato.get("prova") or {}
     tipo = prova.get("tipo")
     if tipo not in TIPOS_DE_PROVA:
-        confere("D2", "prova referencia este contrato", False,
-                "tipo de prova desconhecido: " + str(tipo))
+        confere(
+            "D2",
+            "prova referencia este contrato",
+            False,
+            "tipo de prova desconhecido: " + str(tipo),
+        )
     elif prova.get("contrato_ref") != contrato["delegacao_id"]:
-        confere("D2", "prova referencia este contrato", False,
-                "a prova referencia " + str(prova.get("contrato_ref"))
-                + " e este contrato e " + contrato["delegacao_id"])
+        confere(
+            "D2",
+            "prova referencia este contrato",
+            False,
+            "a prova referencia "
+            + str(prova.get("contrato_ref"))
+            + " e este contrato e "
+            + contrato["delegacao_id"],
+        )
     elif not prova.get("hash"):
         confere("D2", "prova referencia este contrato", False, "prova sem hash")
     else:
-        confere("D2", "prova referencia este contrato", True,
-                "a prova de tipo " + tipo + " referencia este contrato")
+        confere(
+            "D2",
+            "prova referencia este contrato",
+            True,
+            "a prova de tipo " + tipo + " referencia este contrato",
+        )
         if tipo not in VERIFICADORES_DE_PROVA:
-            limites.append("a prova de tipo " + tipo + " nao foi verificada: um hash "
-                           "prova associacao, nao validade, e nenhum verificador de "
-                           + tipo + " esta registrado neste gate")
+            limites.append(
+                "a prova de tipo " + tipo + " nao foi verificada: um hash "
+                "prova associacao, nao validade, e nenhum verificador de "
+                + tipo
+                + " esta registrado neste gate"
+            )
 
     return _montar(contrato, conferencias, limites, agora)
 
 
-def _montar(contrato: dict, conferencias: list[dict], limites: list[str],
-            agora: int) -> dict:
+def _montar(contrato: dict, conferencias: list[dict], limites: list[str], agora: int) -> dict:
     recusas = [c for c in conferencias if c["resultado"] == "recusa"]
     return {
         "delegacao_id": contrato.get("delegacao_id"),
@@ -183,10 +279,12 @@ def _montar(contrato: dict, conferencias: list[dict], limites: list[str],
         "veredicto": "recusa" if recusas else "permite",
         "razoes_da_recusa": [c["id"] + ": " + c["detalhe"] for c in recusas],
         "decidido_em": agora,
-        "valido_de": agora, "valido_ate": agora + TTL_DECISAO,
+        "valido_de": agora,
+        "valido_ate": agora + TTL_DECISAO,
         "conferencias": conferencias,
         "limites": limites,
-        "gate": "delegacao.py", "versao_gate": "1",
+        "gate": "delegacao.py",
+        "versao_gate": "1",
     }
 
 
@@ -201,7 +299,8 @@ def assinar_decisao(decisao: dict, chave: dict) -> dict:
 # =========================================================================
 
 POLITICA = {
-    "politica_id": "pol-lote-documental", "versao": "1",
+    "politica_id": "pol-lote-documental",
+    "versao": "1",
     "acoes": {
         "conferir_lote": {
             "recursos": ["lote-L002", "anexo-D001"],
@@ -224,11 +323,10 @@ def contrato_base() -> dict:
         "orquestrador_id": "orq-local-teste",
         "acao": "conferir_lote",
         "classe_agente": "runner-deterministico",
-        "escopo": {"recursos": ["lote-L002", "anexo-D001"], "max_acoes": 5,
-                   "expira_em": 2000},
-        "politica_id": "pol-lote-documental", "politica_versao": "1",
-        "prova": {"tipo": "politica_assinada", "hash": "a" * 64,
-                  "contrato_ref": "del-0001"},
+        "escopo": {"recursos": ["lote-L002", "anexo-D001"], "max_acoes": 5, "expira_em": 2000},
+        "politica_id": "pol-lote-documental",
+        "politica_versao": "1",
+        "prova": {"tipo": "politica_assinada", "hash": "a" * 64, "contrato_ref": "del-0001"},
         "assinatura_orquestrador": "sig-orq-teste",
         "ancorado_em": None,
     }
@@ -237,15 +335,22 @@ def contrato_base() -> dict:
 def autoteste() -> int:
     casos = []
 
-    def caso(nome: str, contrato: dict, espera: str, ident: str = "",
-             politica: dict | None = None, allowlist: dict | None = None,
-             agora: int = 1000) -> None:
+    def caso(
+        nome: str,
+        contrato: dict,
+        espera: str,
+        ident: str = "",
+        politica: dict | None = None,
+        allowlist: dict | None = None,
+        agora: int = 1000,
+    ) -> None:
         d = decidir(contrato, politica or POLITICA, allowlist or ALLOWLIST, agora)
         ok = d["veredicto"] == espera
         if ok and ident:
             ok = any(r.startswith(ident + ":") for r in d["razoes_da_recusa"])
-        detalhe = (d["razoes_da_recusa"][0] if d["razoes_da_recusa"]
-                   else "veredicto " + d["veredicto"])
+        detalhe = (
+            d["razoes_da_recusa"][0] if d["razoes_da_recusa"] else "veredicto " + d["veredicto"]
+        )
         casos.append((nome, ok, detalhe))
 
     caso("controlo positivo: contrato completo e coberto", contrato_base(), "permite")
@@ -283,8 +388,7 @@ def autoteste() -> int:
     c["ancorado_em"] = "rekor://indice-inventado"
     caso("D3 ancoragem declarada nao substitui a allowlist", c, "recusa", "D3")
 
-    caso("D4 contrato expirado no momento da decisao", contrato_base(), "recusa", "D4",
-         agora=5000)
+    caso("D4 contrato expirado no momento da decisao", contrato_base(), "recusa", "D4", agora=5000)
 
     c = contrato_base()
     c["escopo"].pop("expira_em")
@@ -309,19 +413,34 @@ def autoteste() -> int:
 
     # D8 e D5: propriedades da decisao que passa.
     d = decidir(contrato_base(), POLITICA, ALLOWLIST, 1000)
-    casos.append(("D5 a decisao diz quando foi tomada e por quanto vale",
-                  d["decidido_em"] == 1000 and d["valido_ate"] == 1000 + TTL_DECISAO,
-                  "decidido_em " + str(d["decidido_em"]) + ", vale ate "
-                  + str(d["valido_ate"])))
-    casos.append(("D8 a falta de ancoragem e declarada como limite",
-                  any("sem ancoragem externa" in l for l in d["limites"]),
-                  d["limites"][0] if d["limites"] else "sem limites declarados"))
-    casos.append(("D2 a prova nao verificada e declarada como limite",
-                  any("nao foi verificada" in l for l in d["limites"]),
-                  "; ".join(d["limites"])[:90]))
-    casos.append(("nenhum verificador de prova formal esta registrado",
-                  VERIFICADORES_DE_PROVA == {},
-                  "dizer o contrario seria falso enquanto nao houver integracao"))
+    casos.append(
+        (
+            "D5 a decisao diz quando foi tomada e por quanto vale",
+            d["decidido_em"] == 1000 and d["valido_ate"] == 1000 + TTL_DECISAO,
+            "decidido_em " + str(d["decidido_em"]) + ", vale ate " + str(d["valido_ate"]),
+        )
+    )
+    casos.append(
+        (
+            "D8 a falta de ancoragem e declarada como limite",
+            any("sem ancoragem externa" in item for item in d["limites"]),
+            d["limites"][0] if d["limites"] else "sem limites declarados",
+        )
+    )
+    casos.append(
+        (
+            "D2 a prova nao verificada e declarada como limite",
+            any("nao foi verificada" in item for item in d["limites"]),
+            "; ".join(d["limites"])[:90],
+        )
+    )
+    casos.append(
+        (
+            "nenhum verificador de prova formal esta registrado",
+            VERIFICADORES_DE_PROVA == {},
+            "dizer o contrario seria falso enquanto nao houver integracao",
+        )
+    )
 
     falhas = 0
     for nome, ok, detalhe in casos:
@@ -329,8 +448,7 @@ def autoteste() -> int:
             falhas += 1
         print(("PASSOU " if ok else "FALHOU ") + nome + ("  | " + detalhe if detalhe else ""))
     print("")
-    print(str(len(casos) - falhas) + "/" + str(len(casos))
-          + " falsificadores do gate de delegacao")
+    print(str(len(casos) - falhas) + "/" + str(len(casos)) + " falsificadores do gate de delegacao")
     return 1 if falhas else 0
 
 
@@ -354,18 +472,18 @@ def main() -> int:
 
     if args.saida:
         destino = Path(args.saida)
-        chave = (canonico.carregar_chave(destino.parent / "chave-registro.json")
-                 or canonico.nova_chave(destino.parent / "chave-registro.json"))
+        chave = canonico.carregar_chave(
+            destino.parent / "chave-registro.json"
+        ) or canonico.nova_chave(destino.parent / "chave-registro.json")
         decisao = assinar_decisao(decisao, chave)
         destino.parent.mkdir(parents=True, exist_ok=True)
-        destino.write_text(json.dumps(decisao, ensure_ascii=False, indent=2),
-                           encoding="utf-8")
+        destino.write_text(json.dumps(decisao, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print("delegacao " + str(decisao["delegacao_id"]) + ": " + decisao["veredicto"])
     for r in decisao["razoes_da_recusa"]:
         print("  recusa " + r)
-    for l in decisao["limites"]:
-        print("  limite declarado: " + l)
+    for item in decisao["limites"]:
+        print("  limite declarado: " + item)
     return 0 if decisao["veredicto"] == "permite" else 3
 
 

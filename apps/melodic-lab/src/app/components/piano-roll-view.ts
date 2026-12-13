@@ -41,7 +41,7 @@ import { PipelineService } from '../services/pipeline.service';
               <span class="w-2 h-2 rounded-full bg-amber-400"></span>
               ALVO A: {{ targetA().artist }} &mdash; "{{ targetA().title }}" ({{ targetA().year }})
             </span>
-            <span class="text-slate-400">{{ targetA().notes.length }} notas · Skyline Principal</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)]">{{ targetA().notes.length }} notas · Skyline Principal</span>
           </div>
 
           <div class="relative bg-slate-950/80 rounded-xl border border-slate-800/80 p-3 overflow-x-auto custom-scrollbar">
@@ -49,7 +49,7 @@ import { PipelineService } from '../services/pipeline.service';
               <!-- Horizontal Pitch Gridlines -->
               @for (pitch of displayPitches(); track pitch) {
                 <div
-                  class="absolute w-full border-b border-slate-800/40 text-[9px] font-mono text-slate-400 pl-1 flex items-center"
+                  class="absolute w-full border-b border-slate-800/40 text-[9px] font-mono text-[color:var(--arkhe-dark-text-subtle)] pl-1 flex items-center"
                   [style.top.px]="pitchToY(pitch)"
                   [style.height.px]="pitchHeight"
                 >
@@ -82,7 +82,7 @@ import { PipelineService } from '../services/pipeline.service';
               <span class="w-2 h-2 rounded-full bg-rose-400"></span>
               ALVO B: {{ targetB().artist }} &mdash; "{{ targetB().title }}" ({{ targetB().year }})
             </span>
-            <span class="text-slate-400">{{ targetB().notes.length }} notas · {{ targetB().source || 'Motivo Melódico' }}</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)]">{{ targetB().notes.length }} notas · {{ targetB().source || 'Motivo Melódico' }}</span>
           </div>
 
           <div class="relative bg-slate-950/80 rounded-xl border border-slate-800/80 p-3 overflow-x-auto custom-scrollbar">
@@ -90,7 +90,7 @@ import { PipelineService } from '../services/pipeline.service';
               <!-- Horizontal Pitch Gridlines -->
               @for (pitch of displayPitches(); track pitch) {
                 <div
-                  class="absolute w-full border-b border-slate-800/40 text-[9px] font-mono text-slate-400 pl-1 flex items-center"
+                  class="absolute w-full border-b border-slate-800/40 text-[9px] font-mono text-[color:var(--arkhe-dark-text-subtle)] pl-1 flex items-center"
                   [style.top.px]="pitchToY(pitch)"
                   [style.height.px]="pitchHeight"
                 >
@@ -102,7 +102,7 @@ import { PipelineService } from '../services/pipeline.service';
               @for (note of targetB().notes; track $index) {
                 <div
                   class="absolute rounded shadow transition-all duration-100 flex items-center justify-center font-mono text-[10px] font-bold cursor-default"
-                  [class]="audio.currentNoteB() === $index ? 'bg-rose-300 text-slate-950 ring-2 ring-white scale-105 z-20 shadow-rose-400/50' : 'bg-rose-500/85 hover:bg-rose-400 text-slate-950 border border-rose-300/40 z-10'"
+                  [class]="audio.currentNoteB() === $index ? 'bg-rose-300 text-slate-950 ring-2 ring-white scale-105 z-20 shadow-rose-400/50' : 'bg-[var(--arkhe-note-target-b-bg,#fb7185)] hover:bg-rose-300 text-[color:var(--arkhe-note-target-b-fg,#09090b)] border border-rose-300/40 z-10'"
                   [style.left.px]="beatToX(note.onset)"
                   [style.width.px]="durationToWidth(note.duration)"
                   [style.top.px]="pitchToY(note.pitch)"

@@ -41,7 +41,8 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
           [value]="searchQuery()"
           (valueChange)="searchQuery.set($event)"
           (enterPressed)="openCustomSearch()"
-          inputClass="w-full bg-slate-900 border border-slate-700 rounded-lg pl-9 pr-3 py-2 text-slate-200 text-xs font-mono focus:ring-2 focus:ring-rose-500 outline-none"
+          accent="rose"
+          extraClass="font-mono"
           [placeholder]="'Buscar faixa ou artista no YouTube Music (ex.: ' + targetA().artist + ' ' + targetA().title + ' vs ' + targetB().artist + ' ' + targetB().title + ')...'"
         />
 
@@ -81,7 +82,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
               <p class="text-slate-300 italic text-[11px]">
                 "{{ targetA().hookLyrics || 'Melodia do motivo principal' }}"
               </p>
-              <p class="text-[10px] text-slate-400">
+              <p class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">
                 Tonalidade: {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notas analisadas
               </p>
             </div>
@@ -135,7 +136,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
               <p class="text-slate-300 italic text-[11px]">
                 "{{ targetB().hookLyrics || 'Resposta melódica disputada' }}"
               </p>
-              <p class="text-[10px] text-slate-400">
+              <p class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">
                 Tonalidade: {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notas analisadas
               </p>
             </div>

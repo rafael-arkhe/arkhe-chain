@@ -1,5 +1,7 @@
 """Offline consistency checks for the exported portfolio evidence (not signature verification)."""
+
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -15,16 +17,20 @@ for panel in dashboard["panels"]:
     assert panel["targets"][0]["expr"] == matches[0]["expression"], "panel query mismatch"
     assert matches[0]["series_count"] > 0, "no observed panel series"
 
+
 def one(tree, name):
     nodes = [n for n in tree if n["name"] == name]
     assert len(nodes) == 1, f"expected one span named {name}"
     return nodes[0]
 
+
 tree = evidence["collector_trace_validation"]["collector_span_tree"]
 assert len({n["span_id"] for n in tree}) == len(tree), "duplicate span ids"
 root = one(tree, "POST /v1/ask")
 for name in ["rag.retrieve", "rag.generate", "rag.verify", "proof.enqueue"]:
-    assert one(tree, "arkhe.ask." + name)["parent_span_id"] == root["span_id"], "HTTP sibling mismatch"
+    assert one(tree, "arkhe.ask." + name)["parent_span_id"] == root["span_id"], (
+        "HTTP sibling mismatch"
+    )
 enqueue = one(tree, "arkhe.ask.proof.enqueue")
 publish = one(tree, "arkhe.ask.proof.publish")
 consume = one(tree, "arkhe.ask.proof.consume")
@@ -55,7 +61,6 @@ assert workload["measured_requests"] == workload["authenticated_200"] + workload
 assert workload["server_success_counter_delta"] >= workload["authenticated_200"]
 assert workload["server_unauthorized_counter_delta"] >= workload["unauthorized_401"]
 assert workload["citation_gate_accepted_delta"] >= workload["authenticated_200"]
-import math
 assert math.isfinite(workload["prometheus_http_histogram_p95_seconds"])
 assert workload["prometheus_http_histogram_p95_seconds"] > 0
 assert workload["prometheus_request_rate_per_second"] > 0
@@ -63,10 +68,15 @@ expected = str(workload["authenticated_200"])
 assert workload["workload_outbox_published_anchored"] == "|".join([expected] * 3)
 latency = next(p for p in dashboard["panels"] if "Latency p95" in p["title"])
 assert latency["fieldConfig"]["defaults"]["noValue"] == "Sem tráfego"
-assert any(m["type"] == "special" and m["options"]["match"] == "nan"
-           and m["options"]["result"]["text"] == "Sem tráfego"
-           for m in latency["fieldConfig"]["defaults"]["mappings"])
+assert any(
+    m["type"] == "special"
+    and m["options"]["match"] == "nan"
+    and m["options"]["result"]["text"] == "Sem tráfego"
+    for m in latency["fieldConfig"]["defaults"]["mappings"]
+)
 assert not evidence["p95_display_validation"]["zero_latency_imputed"]
 assert len(evidence["promql_nan_demonstration"]) == 2
 assert all(case["observed_value"] == "NaN" for case in evidence["promql_nan_demonstration"])
-print("OK: dashboard, span tree, process-crash context, bounded workload and honest p95 presentation")
+print(
+    "OK: dashboard, span tree, process-crash context, bounded workload and honest p95 presentation"
+)

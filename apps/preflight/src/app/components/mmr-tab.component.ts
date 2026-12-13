@@ -32,7 +32,7 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
                 max="32"
                 [value]="calcLeafCount()"
                 (input)="onLeafCountInput($event)"
-                class="w-20 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-white text-center font-bold">
+                class="w-20 bg-slate-950 border preflight-input-border rounded px-2 py-1 text-white text-center font-bold">
             </div>
             <div>
               <label for="leaf-index-top" class="text-[11px] text-slate-400 block">Índice Alvo (leaf):</label>
@@ -43,7 +43,7 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
                 [max]="calcLeafCount() - 1"
                 [value]="calcLeafIndex()"
                 (input)="onLeafIndexInput($event)"
-                class="w-20 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-cyan-400 text-center font-bold">
+                class="w-20 bg-slate-950 border preflight-input-border rounded px-2 py-1 text-cyan-400 text-center font-bold">
             </div>
           </div>
         </div>
@@ -53,19 +53,19 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
           @if (res.valid) {
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-5 text-xs font-mono">
               <div class="bg-slate-950/60 p-3 rounded-xl border border-slate-800">
-                <span class="text-slate-500 text-[10px] block">Pico Responsável</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Pico Responsável</span>
                 <span class="text-lg font-bold text-indigo-400">Pico {{ res.peakIndex }}</span>
               </div>
               <div class="bg-slate-950/60 p-3 rounded-xl border border-slate-800">
-                <span class="text-slate-500 text-[10px] block">Altura do Pico (Height)</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Altura do Pico (Height)</span>
                 <span class="text-lg font-bold text-cyan-400">{{ res.height }} ({{ treeLeavesForHeight(res.height) }} folhas)</span>
               </div>
               <div class="bg-slate-950/60 p-3 rounded-xl border border-slate-800">
-                <span class="text-slate-500 text-[10px] block">Índice Local na Árvore</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Índice Local na Árvore</span>
                 <span class="text-lg font-bold text-emerald-400">{{ res.localIdx }}</span>
               </div>
               <div class="bg-slate-950/60 p-3 rounded-xl border border-slate-800">
-                <span class="text-slate-500 text-[10px] block">Direções Esperadas</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Direções Esperadas</span>
                 <span class="text-base font-bold text-amber-400">[{{ res.directions.join(', ') }}]</span>
               </div>
             </div>

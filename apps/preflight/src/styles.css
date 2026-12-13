@@ -1,5 +1,5 @@
 @import "tailwindcss";
-@import "@arkhe/tokens/tokens.css";
+@import "@arkhe/ui/tokens.css";
 @import "@arkhe/preflight-a11y/a11y.css";
 
 @layer base {
@@ -73,4 +73,109 @@ mat-icon.mat-icon svg {
   background-image:
     radial-gradient(circle at 15% 15%, rgba(76, 215, 246, 0.06) 0%, transparent 40%),
     radial-gradient(circle at 85% 80%, rgba(78, 222, 163, 0.04) 0%, transparent 45%);
+}
+
+/* Angular Material tabs theme overrides for Preflight (dark navy + cyan) */
+.preflight-tabs {
+  --mat-tab-header-active-label-text-color: #22d3ee;
+  --mat-tab-header-active-focus-label-text-color: #22d3ee;
+  --mat-tab-header-active-hover-label-text-color: #67e8f9;
+  --mat-tab-header-inactive-label-text-color: #94a3b8;
+  --mat-tab-header-inactive-focus-label-text-color: #e2e8f0;
+  --mat-tab-header-inactive-hover-label-text-color: #e2e8f0;
+  --mat-tab-header-active-indicator-color: #22d3ee;
+  --mat-tab-header-active-focus-indicator-color: #22d3ee;
+  --mat-tab-header-active-hover-indicator-color: #67e8f9;
+  --mat-tab-header-active-indicator-height: 2px;
+  --mat-tab-header-divider-color: rgba(30, 41, 59, 0.8);
+  --mat-tab-header-divider-height: 1px;
+  --mat-tab-header-active-ripple-color: rgba(34, 211, 238, 0.14);
+  --mat-tab-header-inactive-ripple-color: rgba(148, 163, 184, 0.12);
+  --mat-tab-header-pagination-icon-color: #94a3b8;
+  --mat-tab-header-label-text-font: var(--font-sans);
+  --mat-tab-header-label-text-size: 0.75rem;
+  --mat-tab-header-label-text-weight: 500;
+  --mat-tab-header-label-text-tracking: 0;
+  --mdc-secondary-navigation-tab-container-height: 44px;
+}
+
+.preflight-tabs .mat-mdc-tab-header {
+  background: rgba(2, 6, 23, 0.45);
+  border-bottom: 1px solid rgba(30, 41, 59, 0.8);
+  border-radius: 0.75rem 0.75rem 0 0;
+  padding-inline: 0.5rem;
+}
+
+.preflight-tabs .mdc-tab {
+  min-width: auto;
+  padding-inline: 0.875rem;
+}
+
+.preflight-tabs .mdc-tab .mdc-tab__text-label {
+  color: #94a3b8;
+}
+
+.preflight-tabs .mdc-tab:hover .mdc-tab__text-label {
+  color: #e2e8f0;
+}
+
+.preflight-tabs .mdc-tab--active .mdc-tab__text-label {
+  color: #22d3ee;
+}
+
+.preflight-tabs .mdc-tab-indicator__content--underline {
+  border-color: #22d3ee;
+}
+
+.preflight-tabs .mdc-tab:focus-visible {
+  outline: 2px solid #22d3ee;
+  outline-offset: -2px;
+}
+
+.preflight-tabs .mat-mdc-tab-body-wrapper,
+.preflight-tabs .mat-mdc-tab-body-content {
+  overflow: visible;
+}
+
+.preflight-tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  white-space: nowrap;
+}
+
+/* Shared WCAG 2.2 AA contrast-safe control borders and action fills (@arkhe/tokens) */
+.preflight-input-border {
+  border-color: var(--arkhe-input-border, #71717a);
+}
+
+.preflight-input-border:focus {
+  border-color: var(--arkhe-focus-ring, #22d3ee);
+}
+
+.preflight-action-emerald {
+  background-color: #10b981;
+  color: #020617;
+}
+
+.preflight-action-emerald:hover:not(:disabled) {
+  background-color: #34d399;
+}
+
+.preflight-action-amber {
+  background-color: #f59e0b;
+  color: #020617;
+}
+
+.preflight-action-amber:hover:not(:disabled) {
+  background-color: #fbbf24;
+}
+
+.preflight-action-cyan {
+  background-color: #06b6d4;
+  color: #020617;
+}
+
+.preflight-action-cyan:hover:not(:disabled) {
+  background-color: #22d3ee;
 }

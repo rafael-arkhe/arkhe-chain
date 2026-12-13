@@ -1,9 +1,7 @@
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
-import {App, MAX_LOCAL_AUDIO_BYTES} from './app';
+import {App} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
-import {generateMusicalWav} from './services/audio-synth';
-import {embedC2paManifestInWav} from './services/c2pa-wasm-parser';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
@@ -455,6 +453,21 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(title?.textContent?.trim().length).toBeGreaterThan(0);
   });
 
+  it('should not render low-contrast text-slate-500, text-slate-600, or text-slate-700 classes on dark surfaces', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await app.executeVerification();
+
+    for (const tab of ['cockpit', 'audio', 'matrix', 'mmr', 'c2pa', 'solana', 'calibration', 'selftest', 'editor'] as const) {
+      app.setTab(tab);
+      fixture.detectChanges();
+      const lowContrast = fixture.nativeElement.querySelectorAll(
+        '.text-slate-500, .text-slate-600, .text-slate-700'
+      );
+      expect(lowContrast.length, `Found low-contrast slate text in Preflight tab "${tab}"`).toBe(0);
+    }
+  });
+
   it('renders all nine NavTab panels via dedicated standalone components and preserves state across group switches', () => {
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
@@ -497,11 +510,12 @@ describe('App (Arkhe Preflight Studio)', () => {
 
     const mainEl = fixture.nativeElement.querySelector('main#preflight-main') as HTMLElement | null;
     expect(mainEl).toBeTruthy();
+    expect(mainEl!.classList.contains('flex-1')).toBe(true);
     expect(mainEl!.classList.contains('min-h-0')).toBe(true);
     expect(mainEl!.classList.contains('overflow-y-auto')).toBe(true);
   });
 
-  it('invokes loadHealthMetadata() on startup and syncs header badge, download button, and check modal metadata', async () => {
+  it('invokes loadHealthMetadata() on startup and syncs header badge, download button, check modal, and CLI output', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({status: 'ok', version: '24', releaseDate: '2026-11-05'}), {
         status: 200,
@@ -536,87 +550,92 @@ describe('App (Arkhe Preflight Studio)', () => {
     const downloadBtn = el.querySelector('[data-testid="download-script-btn"]') as HTMLButtonElement;
     expect(downloadBtn.textContent).toContain('Script Python v24');
     expect(downloadBtn.getAttribute('title')).toBe('Baixar arkhe_preflight_v24.py');
+    expect(app.generateCliOutput()).toContain('ARKHE PREFLIGHT v24 — MODO');
+    expect(app.generateCliOutput()).toContain('(5 nov 2026)');
     const dialog = el.querySelector('[role="dialog"]');
     expect(dialog?.textContent).toContain('Especificação Arkhe Preflight v24 (5 nov 2026)');
     expect(dialog?.textContent).toContain('arkhe_preflight_v24.py');
   });
 
   it('falls back to PREFLIGHT_VERSION metadata when /api/health fails on startup', async () => {
-    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Network offline'));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Network offline'));
 
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
     fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith('/api/health');
+    });
     await flushMicrotasks();
     fixture.detectChanges();
 
     expect(app.appVersion()).toBe(PREFLIGHT_VERSION.version);
     expect(app.releaseDate()).toBe(PREFLIGHT_VERSION.releaseDateDisplay);
-    const badge = fixture.nativeElement.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim();
-    expect(badge).toBe(`${PREFLIGHT_VERSION.versionTag} · ${PREFLIGHT_VERSION.releaseDateDisplay}`);
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim()).toBe(
+      `${PREFLIGHT_VERSION.versionTag} · ${PREFLIGHT_VERSION.releaseDateDisplay}`
+    );
+    expect(el.querySelector('[data-testid="download-script-btn"]')?.textContent).toContain(
+      `Script Python ${PREFLIGHT_VERSION.versionTag}`
+    );
   });
 
-  it('exposes ARIA tab/tabpanel linkage, roving tabindex, and Arrow/Home/End keyboard navigation for primary tabs', () => {
+  it('renders MatTabsModule workflow tabs with tablist, linked tabpanel, roving tabindex, and arrow-key navigation', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App]
+    }).compileComponents();
     const fixture = TestBed.createComponent(App);
-    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.isVerifying()).toBe(false);
+    });
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]'));
+    const tablist = el.querySelector<HTMLElement>('[role="tablist"]');
+    expect(tablist).toBeTruthy();
+
+    const tabs = Array.from(el.querySelectorAll<HTMLElement>('[role="tab"]'));
     expect(tabs.length).toBe(4);
+    expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+    expect(tabs[0].getAttribute('tabindex')).toBe('0');
+    expect(tabs[1].getAttribute('aria-selected')).toBe('false');
+    expect(tabs[1].getAttribute('tabindex')).toBe('-1');
 
-    const expectedGroups = ['verification', 'proofs', 'solana', 'tools'] as const;
-    tabs.forEach((tab, index) => {
-      const group = expectedGroups[index];
-      expect(tab.id).toBe(`preflight-tab-${group}`);
-      expect(tab.getAttribute('aria-controls')).toBe(`preflight-tabpanel-${group}`);
-      expect(tab.getAttribute('aria-selected')).toBe(index === 0 ? 'true' : 'false');
-      expect(tab.getAttribute('tabindex')).toBe(index === 0 ? '0' : '-1');
-    });
+    const panelId = tabs[0].getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+    const panel = el.querySelector<HTMLElement>(`#${panelId}[role="tabpanel"]`);
+    expect(panel).toBeTruthy();
+    expect(panel?.getAttribute('aria-labelledby')).toBe(tabs[0].id);
 
-    let panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
-    expect(panel?.id).toBe('preflight-tabpanel-verification');
-    expect(panel?.getAttribute('aria-labelledby')).toBe('preflight-tab-verification');
-
-    // ArrowRight -> proofs
+    // ArrowRight / End / Home roving tabindex
     tabs[0].focus();
-    tabs[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', keyCode: 39, bubbles: true}));
     fixture.detectChanges();
-    expect(app.activeGroup()).toBe('proofs');
-    expect(document.activeElement).toBe(tabs[1]);
-    expect(tabs[0].getAttribute('tabindex')).toBe('-1');
     expect(tabs[1].getAttribute('tabindex')).toBe('0');
-    panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
-    expect(panel?.id).toBe('preflight-tabpanel-proofs');
-    expect(panel?.getAttribute('aria-labelledby')).toBe('preflight-tab-proofs');
 
-    // End -> tools
-    tabs[1].dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true}));
+    tabs[1].dispatchEvent(new KeyboardEvent('keydown', {key: 'End', keyCode: 35, bubbles: true}));
     fixture.detectChanges();
-    expect(app.activeGroup()).toBe('tools');
-    expect(document.activeElement).toBe(tabs[3]);
     expect(tabs[3].getAttribute('tabindex')).toBe('0');
-    panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
-    expect(panel?.id).toBe('preflight-tabpanel-tools');
-    expect(panel?.getAttribute('aria-labelledby')).toBe('preflight-tab-tools');
 
-    // ArrowRight wraps around -> verification
-    tabs[3].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+    tabs[3].dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', keyCode: 36, bubbles: true}));
     fixture.detectChanges();
-    expect(app.activeGroup()).toBe('verification');
-    expect(document.activeElement).toBe(tabs[0]);
+    expect(tabs[0].getAttribute('tabindex')).toBe('0');
 
-    // ArrowLeft wraps around -> tools
-    tabs[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', bubbles: true}));
+    // Clicking second tab calls setGroup('proofs') and activates proofs tabpanel
+    tabs[1].click();
     fixture.detectChanges();
-    expect(app.activeGroup()).toBe('tools');
-    expect(document.activeElement).toBe(tabs[3]);
+    await fixture.whenStable();
+    fixture.detectChanges();
 
-    // Home -> verification
-    tabs[3].dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', bubbles: true}));
-    fixture.detectChanges();
-    expect(app.activeGroup()).toBe('verification');
-    expect(document.activeElement).toBe(tabs[0]);
+    expect(fixture.componentInstance.activeGroup()).toBe('proofs');
+    expect(fixture.componentInstance.activeTab()).toBe('mmr');
+    expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+    const proofsPanelId = tabs[1].getAttribute('aria-controls');
+    expect(proofsPanelId).toBeTruthy();
+    const proofsPanel = el.querySelector<HTMLElement>(`#${proofsPanelId}[role="tabpanel"]`);
+    expect(proofsPanel).toBeTruthy();
+    expect(proofsPanel?.getAttribute('aria-labelledby')).toBe(tabs[1].id);
   });
 
   it('renders the landing Cockpit intake dropzone accepting audio and JSON files', () => {
@@ -752,5 +771,62 @@ describe('App (Arkhe Preflight Studio)', () => {
     const missingBanner = el.querySelector('[data-testid="jumbf-missing-A"]');
     expect(missingBanner).toBeTruthy();
     expect(missingBanner?.textContent).toContain('unsigned-recording.wav');
+  });
+
+  it('exposes aria-current="page" on active sub-navigation buttons across all three nav bars', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App]
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const findNavBtn = (text: string) =>
+      Array.from(el.querySelectorAll('nav button')).find(b => b.textContent?.includes(text));
+
+    // Verification group: cockpit -> matrix -> audio
+    expect(findNavBtn('Cockpit Geral')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Matriz I1–I15b')?.getAttribute('aria-current')).toBeNull();
+    expect(findNavBtn('Laboratório de Áudio')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('matrix');
+    fixture.detectChanges();
+    expect(findNavBtn('Matriz I1–I15b')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Cockpit Geral')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('audio');
+    fixture.detectChanges();
+    expect(findNavBtn('Laboratório de Áudio')?.getAttribute('aria-current')).toBe('page');
+
+    // Proofs group: mmr -> c2pa
+    app.setTab('mmr');
+    fixture.detectChanges();
+    expect(findNavBtn('Árvore & MMR')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Manifesto C2PA')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('c2pa');
+    fixture.detectChanges();
+    expect(findNavBtn('Manifesto C2PA')?.getAttribute('aria-current')).toBe('page');
+
+    // Tools group: editor -> calibration -> selftest
+    app.setTab('editor');
+    fixture.detectChanges();
+    expect(findNavBtn('Estúdio JSON')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Calibração')?.getAttribute('aria-current')).toBeNull();
+    expect(findNavBtn('Vetores Dourados')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('calibration');
+    fixture.detectChanges();
+    expect(findNavBtn('Calibração')?.getAttribute('aria-current')).toBe('page');
+
+    app.setTab('selftest');
+    fixture.detectChanges();
+    expect(findNavBtn('Vetores Dourados')?.getAttribute('aria-current')).toBe('page');
   });
 });

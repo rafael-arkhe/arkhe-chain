@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+import {ModelRegistry} from "@agievm/ModelRegistry.sol";
+import {IModelVersionRegistry} from "./AgiN1Types.sol";
+
+/// @title ModelVersionRegistry
+/// @notice Adaptador de versionamento exato (`model_name` + `model_version`) que reutiliza
+///         o `ModelRegistry` canônico da AGIEVM sem duplicá-lo.
+/// @dev Rejeita aliases mutáveis (como "latest", "prod", "stable", "default") e garante
+///      resolução determinística exclusivamente por versão exata registrada.
+contract ModelVersionRegistry is IModelVersionRegistry {
+    error Unauthorized();
+    error ZeroAddress();
+    error EmptyModelName();
+    error InvalidModelVersion(string version);
+    error ModelVersionNotRegistered(string modelName, string modelVersion);
+
+    event ModelVersionRegistered(
+        bytes32 indexed modelId,
+        string modelName,
+        string modelVersion,
+        address indexed modelAddress
+    );
+    event ModelVersionPromoted(
+        bytes32 indexed modelId,
+        string modelName,
+        string modelVersion,
+        address indexed modelAddress
+    );
+
+    struct VersionRecord {
+        string modelName;
+        string modelVersion;
+        bool registered;
+        bool promoted;
+    }
+
+    address public immutable admin;
+    ModelRegistry public immutable registry;
+
+    mapping(bytes32 => VersionRecord) private _records;
+    mapping(bytes32 => string) private _activeVersionByNameHash;
+
+    constructor(ModelRegistry registry_) {
+        if (address(registry_) == address(0)) revert ZeroAddress();
+        admin = msg.sender;
+        registry = registry_;
+    }
+
+    modifier onlyAdmin() {
+        if (msg.sender != admin) revert Unauthorized();
+        _;
+    }
+
+    /// @notice Calcula o `modelId` canônico a partir de `modelName` e `modelVersion` exatos.
+    function computeModelId(string calldata modelName, string calldata modelVersion)
+        public
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(modelName, modelVersion));
+    }
+
+    /// @notice Retorna true se `version` for vazio ou um alias mutável proibido.
+    function isAlias(string calldata version) public pure returns (bool) {
+        bytes memory raw = bytes(version);
+        if (raw.length == 0) {
+            return true;
+        }
+        bytes32 h = keccak256(raw);
+        return h == keccak256("latest") || h == keccak256("current") || h == keccak256("stable")
+            || h == keccak256("prod") || h == keccak256("production") || h == keccak256("default")
+            || h == keccak256("canary") || h == keccak256("staging") || h == keccak256("head")
+            || h == keccak256("main");
+    }
+
+    /// @notice Registra uma versão exata imutável de modelo no `ModelRegistry` da AGIEVM.
+    /// @dev Requer que este contrato tenha sido vinculado via `registry.setGateAdapter(address(this))`.
+    function registerModel(
+        string calldata modelName,
+        string calldata modelVersion,
+        address modelAddress
+    ) external onlyAdmin returns (bytes32 modelId) {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+        if (modelAddress == address(0)) revert ZeroAddress();
+
+        modelId = computeModelId(modelName, modelVersion);
+        _records[modelId] = VersionRecord({
+            modelName: modelName,
+            modelVersion: modelVersion,
+            registered: true,
+            promoted: false
+        });
+        registry.registerModel(modelId, modelAddress);
+
+        // ModelRegistry é imutável e sem callbacks externos; evento emitido após confirmação append-only.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
+    }
+
+    /// @notice Promove uma versão exata já registrada como versão ativa recomendada para `modelName`.
+    function promote(string calldata modelName, string calldata modelVersion) external onlyAdmin {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+
+        bytes32 modelId = computeModelId(modelName, modelVersion);
+        VersionRecord storage record = _records[modelId];
+        address modelAddr = registry.resolve(modelId);
+        if (!record.registered || modelAddr == address(0)) {
+            revert ModelVersionNotRegistered(modelName, modelVersion);
+        }
+
+        record.promoted = true;
+        _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
+
+        emit ModelVersionPromoted(modelId, modelName, modelVersion, modelAddr);
+    }
+
+    /// @notice Retorna a última versão exata promovida para `modelName`.
+    function activeVersionOf(string calldata modelName) external view returns (string memory) {
+        return _activeVersionByNameHash[keccak256(bytes(modelName))];
+    }
+
+    /// @inheritdoc IModelVersionRegistry
+    /// @dev Nunca resolve aliases; exige correspondência exata registrada no `ModelRegistry` da AGIEVM.
+    function resolve(string calldata modelName, string calldata modelVersion)
+        external
+        view
+        override
+        returns (address modelAddress, string memory exactVersion, bool promoted)
+    {
+        if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
+            return (address(0), "", false);
+        }
+
+        bytes32 modelId = computeModelId(modelName, modelVersion);
+        VersionRecord storage record = _records[modelId];
+        if (!record.registered) {
+            return (address(0), "", false);
+        }
+
+        modelAddress = registry.resolve(modelId);
+        if (modelAddress == address(0)) {
+            return (address(0), "", false);
+        }
+
+        return (modelAddress, record.modelVersion, record.promoted);
+    }
+}

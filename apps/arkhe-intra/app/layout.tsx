@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
-import '@arkhe/design-system/styles/tokens.css';
-import '@arkhe/design-system/styles/base.css';
+import '@arkhe/ui/tokens.css';
+import '@arkhe/ui/styles/base.css';
 import './credentials.css';
 import './equipe.css';
 import './development.css';

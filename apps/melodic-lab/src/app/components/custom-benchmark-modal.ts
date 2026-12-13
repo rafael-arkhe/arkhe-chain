@@ -47,26 +47,30 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
             [value]="notesInputA()"
             (valueChange)="notesInputA.set($event)"
             placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
-            inputClass="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
+            accent="amber"
           />
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <app-accessible-text-input
               controlId="custom-title-a"
               label="Título do Alvo A"
               labelClass="text-[11px] text-slate-400 font-medium block"
+              size="sm"
               [value]="titleA()"
               (valueChange)="titleA.set($event)"
               placeholder="Título A"
-              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
+              accent="amber"
+              [compact]="true"
             />
             <app-accessible-text-input
               controlId="custom-artist-a"
               label="Artista do Alvo A"
               labelClass="text-[11px] text-slate-400 font-medium block"
+              size="sm"
               [value]="artistA()"
               (valueChange)="artistA.set($event)"
               placeholder="Artista A"
-              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
+              accent="amber"
+              [compact]="true"
             />
           </div>
         </div>
@@ -80,26 +84,30 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
             [value]="notesInputB()"
             (valueChange)="notesInputB.set($event)"
             placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
-            inputClass="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-rose-500 outline-none"
+            accent="rose"
           />
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <app-accessible-text-input
               controlId="custom-title-b"
               label="Título do Alvo B"
               labelClass="text-[11px] text-slate-400 font-medium block"
+              size="sm"
               [value]="titleB()"
               (valueChange)="titleB.set($event)"
               placeholder="Título B"
-              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-rose-500 outline-none"
+              accent="rose"
+              [compact]="true"
             />
             <app-accessible-text-input
               controlId="custom-artist-b"
               label="Artista do Alvo B"
               labelClass="text-[11px] text-slate-400 font-medium block"
+              size="sm"
               [value]="artistB()"
               (valueChange)="artistB.set($event)"
               placeholder="Artista B"
-              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-rose-500 outline-none"
+              accent="rose"
+              [compact]="true"
             />
           </div>
         </div>

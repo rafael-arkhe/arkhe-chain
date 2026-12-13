@@ -3,6 +3,7 @@ const eslint = require('@eslint/js');
 const {defineConfig} = require('eslint/config');
 const tseslint = require('typescript-eslint');
 const angular = require('angular-eslint');
+const arkheA11yPlugin = require('./eslint-rules/no-unpaired-outline-none');
 
 module.exports = defineConfig([
   {
@@ -39,6 +40,11 @@ module.exports = defineConfig([
       angular.configs.templateRecommended,
       angular.configs.templateAccessibility,
     ],
-    rules: {},
+    plugins: {
+      'arkhe-a11y': arkheA11yPlugin,
+    },
+    rules: {
+      'arkhe-a11y/no-unpaired-outline-none': 'error',
+    },
   }
 ]);

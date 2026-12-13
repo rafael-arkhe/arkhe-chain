@@ -3,6 +3,7 @@
 A full members list that points at missing crates makes the Rust extractor report
 every file as extracted-with-errors and produces unusable SARIF noise.
 """
+
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

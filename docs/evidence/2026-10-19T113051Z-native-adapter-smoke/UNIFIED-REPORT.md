@@ -1,11 +1,11 @@
 # Adaptador nativo unificado
 
-Modo: smoke. Estado: INCOMPLETE. Receipts: 0/22.
+Modo: smoke. Estado: INCOMPLETE. Recibos: 0/22.
 
-sealed=false; runtime_verified=false. Cobertura dinâmica completa do Seccomp e revisão dos filtros herdados permanecem obrigatórias.
+`sealed=false`; `runtime_verified=false`. Cobertura dinâmica completa do Seccomp e revisão dos filtros herdados permanecem obrigatórias.
 
-- expected exactly 22 ordered receipts
-- source changed or was not revalidated
-- cleanup incomplete or unrelated to this run
-- oracle did not maintain one lifecycle
-- cleanup: oracle did not maintain one lifecycle
+- esperados exatamente 22 recibos ordenados
+- código-fonte alterado ou não revalidado
+- limpeza incompleta ou não relacionada a esta execução
+- oráculo não manteve um único ciclo de vida
+- limpeza: oráculo não manteve um único ciclo de vida

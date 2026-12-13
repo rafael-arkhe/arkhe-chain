@@ -121,6 +121,7 @@ fn build_qualified_config(
         reconcile_interval_ms: 50,
         max_reconcile_attempts: 2,
         providers: vec![],
+        payment_channels: None,
         kms_signer: None,
         sealed_qualification_digest_hex: None,
         host_isolation: None,

@@ -14,13 +14,22 @@ from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compu
 
 
 class MetaController:
-    ALPHA_BOUNDS: tuple[float, float] = (25.0, 75.0)
-    LR_BOUNDS: tuple[float, float] = (0.01, 0.20)
-    HORIZON_BOUNDS: tuple[int, int] = (1, 5)
+    ALPHA_MIN: float = 25.0
+    ALPHA_MAX: float = 75.0
+    LR_MIN: float = 0.01
+    LR_MAX: float = 0.20
+    HORIZON_MIN: int = 1
+    HORIZON_MAX: int = 5
+
+    ALPHA_BOUNDS: tuple[float, float] = (ALPHA_MIN, ALPHA_MAX)
+    LR_BOUNDS: tuple[float, float] = (LR_MIN, LR_MAX)
+    HORIZON_BOUNDS: tuple[int, int] = (HORIZON_MIN, HORIZON_MAX)
     CAPACITY_BOUNDS: tuple[int, int] = (32, 64)
 
     TARGET_ERROR: float = 0.08
     TARGET_REGRET: float = 5.0
+    # Sustained prediction error above this threshold inside the proportional
+    # error band triggers gated replay-capacity expansion after 5 steps.
     HIGH_ERROR_THRESHOLD: float = 0.25
 
     def __init__(
@@ -64,7 +73,7 @@ class MetaController:
         capacity: int | None = None,
     ) -> np.ndarray:
         a = self.alpha if alpha is None else float(alpha)
-        l = self.lr if lr is None else float(lr)
+        lr_val = self.lr if lr is None else float(lr)
         h = self.horizon if horizon is None else int(horizon)
         c = self.replay_capacity if capacity is None else int(capacity)
         alpha_span = self.ALPHA_BOUNDS[1] - self.ALPHA_BOUNDS[0]
@@ -73,7 +82,7 @@ class MetaController:
         return np.array(
             [
                 (a - self.ALPHA_BOUNDS[0]) / alpha_span,
-                (l - self.LR_BOUNDS[0]) / lr_span,
+                (lr_val - self.LR_BOUNDS[0]) / lr_span,
                 (float(h) - float(self.HORIZON_BOUNDS[0])) / horizon_span,
                 float(c) / float(self.CAPACITY_BOUNDS[1]),
             ],
@@ -84,17 +93,28 @@ class MetaController:
         return self._state_vector(capacity=capacity)
 
     def reflect(self, prediction_error: float, action_regret: float) -> dict:
-        err_signal = float(np.clip(float(prediction_error) - self.TARGET_ERROR, -0.5, 0.5))
-        regret_signal = float(np.clip((float(action_regret) - self.TARGET_REGRET) / 20.0, -1.0, 1.0))
+        raw_error = float(prediction_error)
+        raw_regret = float(action_regret)
+        safe_error = raw_error if np.isfinite(raw_error) else 0.0
+        safe_regret = raw_regret if np.isfinite(raw_regret) else 0.0
+        error_gate = float(np.tanh(max(0.0, safe_error) / 0.15))
+        regret_gate = float(np.tanh(max(0.0, safe_regret) / 10.0))
+
+        err_signal = float(np.clip(safe_error - self.TARGET_ERROR, -0.5, 0.5))
+        regret_signal = float(np.clip((safe_regret - self.TARGET_REGRET) / 20.0, -1.0, 1.0))
 
         proposed_alpha = float(
             np.clip(
-                self.alpha + self.kp_alpha_error * err_signal - self.kp_alpha_regret * regret_signal,
+                self.alpha
+                + self.kp_alpha_error * err_signal
+                - self.kp_alpha_regret * regret_signal,
                 self.ALPHA_BOUNDS[0],
                 self.ALPHA_BOUNDS[1],
             )
         )
-        lr_factor = 1.0 + self.kp_lr_error * err_signal - self.kp_lr_regret * max(0.0, regret_signal)
+        lr_factor = (
+            1.0 + self.kp_lr_error * err_signal - self.kp_lr_regret * max(0.0, regret_signal)
+        )
         proposed_lr = float(
             np.clip(
                 self.lr * lr_factor,
@@ -168,7 +188,7 @@ class MetaController:
                 self._horizon_score = proposed_horizon_score
 
         structural = {"proposed": False, "status": "UNCHANGED", "applied": False}
-        if float(prediction_error) > self.high_error_threshold:
+        if safe_error > self.high_error_threshold:
             self._high_error_streak += 1
         else:
             self._high_error_streak = 0
@@ -209,6 +229,8 @@ class MetaController:
             "horizon": self.horizon,
             "replay_capacity": self.replay_capacity,
             "alpha_delta": alpha_delta,
+            "error_gate": error_gate,
+            "regret_gate": regret_gate,
             "parameter_update": param_update,
             "structural": structural,
         }

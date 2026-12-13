@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, effect, inject, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {ArkheLedger} from '../models/arkhe.types';
 import {
@@ -8,11 +8,13 @@ import {
   SolanaTxInspection,
   SolanaWalletState,
 } from '../models/solana.types';
+import {PreflightStatusAnnouncerService} from '../services/preflight-status-announcer.service';
+import {IconActionButtonComponent} from './icon-action-button.component';
 
 @Component({
   selector: 'app-solana-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, IconActionButtonComponent],
   template: `
     <div class="space-y-6">
       <!-- Top Status & Cluster Bar -->
@@ -46,6 +48,7 @@ import {
             @for (c of availableClusters(); track c.id) {
               <button
                 type="button"
+                [attr.aria-pressed]="solanaCluster() === c.id ? 'true' : 'false'"
                 (click)="switchCluster.emit(c.id)"
                 class="px-2.5 py-1 rounded-lg text-xs font-mono transition-colors cursor-pointer"
                 [class.bg-emerald-500]="solanaCluster() === c.id"
@@ -84,13 +87,13 @@ import {
               <div class="text-xs text-slate-400 mt-0.5 font-mono flex items-center gap-2">
                 @if (solanaWallet().publicKey) {
                   <span>Chave Pública: <strong class="text-purple-300">{{ solanaWallet().publicKey?.slice(0, 8) }}…{{ solanaWallet().publicKey?.slice(-8) }}</strong></span>
-                  <button
-                    type="button"
-                    (click)="copyPublicKey.emit(solanaWallet().publicKey || '')"
-                    class="text-slate-400 hover:text-white cursor-pointer"
-                    title="Copiar chave pública">
-                    <mat-icon class="text-xs" svgIcon="content_copy"></mat-icon>
-                  </button>
+                  <app-icon-action-button
+                    icon="content_copy"
+                    ariaLabel="Copiar chave pública da carteira Solana"
+                    title="Copiar chave pública"
+                    buttonClass="text-slate-400 hover:text-white cursor-pointer inline-flex items-center justify-center"
+                    iconClass="text-xs"
+                    (action)="copyPublicKey.emit(solanaWallet().publicKey || '')" />
                 } @else {
                   <span>Nenhuma carteira ativa</span>
                 }
@@ -103,7 +106,7 @@ import {
             <div class="bg-slate-950/80 px-4 py-2 rounded-xl border border-slate-800 text-right font-mono">
               <span class="text-[10px] text-slate-400 block uppercase tracking-wider">Saldo em Carteira</span>
               <span class="text-base font-bold text-emerald-400">{{ solanaWallet().balanceSol.toFixed(4) }} SOL</span>
-              <span class="text-[10px] text-slate-500 block">({{ solanaWallet().balanceLamports.toLocaleString() }} lamports)</span>
+              <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)] block">({{ solanaWallet().balanceLamports.toLocaleString() }} lamports)</span>
             </div>
 
             <div class="flex items-center gap-2">
@@ -165,7 +168,7 @@ import {
             type="button"
             (click)="anchorToSolana.emit()"
             [disabled]="anchorProgress().active"
-            class="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs shadow-lg shadow-emerald-950/50 cursor-pointer disabled:opacity-50">
+            class="flex items-center gap-2 px-5 py-2.5 rounded-xl preflight-action-emerald bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs shadow-lg shadow-emerald-950/50 cursor-pointer disabled:opacity-50 transition-colors">
             <mat-icon class="text-base" [svgIcon]="anchorProgress().active ? 'hourglass_top' : 'rocket_launch'"></mat-icon>
             <span>{{ anchorProgress().active ? 'Ancorando na Blockchain…' : 'Ancorar Ledger na Solana Agora' }}</span>
           </button>
@@ -174,19 +177,19 @@ import {
         <!-- Anchor Calculation Summary Cards -->
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono">
           <div class="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-500 text-[10px] block">1. Content Hash (RFC 8785)</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">1. Content Hash (RFC 8785)</span>
             <span class="text-slate-200 font-bold break-all block mt-1">{{ currentLedger().content_hash?.slice(0, 24) || '—' }}…</span>
             <span class="text-[10px] text-cyan-400 mt-1 block">Derivado dos alvos A e B</span>
           </div>
 
           <div class="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-500 text-[10px] block">2. Raiz MMR (Mountain Range)</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">2. Raiz MMR (Mountain Range)</span>
             <span class="text-slate-200 font-bold break-all block mt-1">{{ currentLedger().anchor?.mmr_root?.slice(0, 24) || '—' }}…</span>
             <span class="text-[10px] text-purple-400 mt-1 block">Árvore de Merkle incremental</span>
           </div>
 
           <div class="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-500 text-[10px] block">3. Compromisso Criptográfico Base58</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">3. Compromisso Criptográfico Base58</span>
             <span class="text-emerald-400 font-bold break-all block mt-1">{{ currentLedger().anchor?.anchor_commitment || '—' }}</span>
             <span class="text-[10px] text-slate-400 mt-1 block">H(ARKHE:v1 || content || mmr)</span>
           </div>
@@ -240,7 +243,9 @@ import {
               </div>
             }
           </div>
-        } @else if (anchorProgress().step !== 'idle') {
+        }
+        <div role="status" aria-live="polite" aria-atomic="true">
+        @if (anchorProgress().step !== 'idle' && anchorProgress().step !== 'error') {
           <div
             class="p-4 rounded-xl border text-xs font-mono space-y-2"
             [class.bg-emerald-950/40]="anchorProgress().step === 'completed'"
@@ -276,6 +281,7 @@ import {
             }
           </div>
         }
+        </div>
       </div>
 
       <!-- Deep On-Chain Transaction Inspector -->
@@ -293,7 +299,7 @@ import {
 
           <!-- Quick Prefill Buttons -->
           <div class="flex items-center gap-2 text-xs">
-            <span class="text-slate-500 text-[11px]">Exemplos rápidos:</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] text-[11px]">Exemplos rápidos:</span>
             <button
               type="button"
               (click)="prefillInspector.emit(currentLedger().anchor?.tx_signature || '')"
@@ -313,7 +319,7 @@ import {
         <div class="flex items-center gap-2">
           <div class="relative flex-1">
             <label for="solana-tx-signature-input" class="sr-only">Assinatura base58 da transação Solana</label>
-            <mat-icon class="absolute left-3 top-2.5 text-slate-500 text-sm" aria-hidden="true" svgIcon="search"></mat-icon>
+            <mat-icon class="absolute left-3 top-2.5 text-[color:var(--arkhe-dark-text-muted)] text-sm" aria-hidden="true" svgIcon="search"></mat-icon>
             <input
               id="solana-tx-signature-input"
               type="text"
@@ -321,16 +327,26 @@ import {
               [value]="inspectSearchSignature()"
               (input)="onSignatureInput($event)"
               (keyup.enter)="inspectTransaction.emit(undefined)"
-              class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 font-mono placeholder-slate-400 focus:border-cyan-500">
+              class="w-full bg-slate-950 border preflight-input-border rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 font-mono placeholder-slate-400 focus:border-cyan-500">
           </div>
           <button
             type="button"
             (click)="inspectTransaction.emit(undefined)"
             [disabled]="isInspectingTx()"
-            class="flex items-center gap-1 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs cursor-pointer disabled:opacity-50">
+            class="flex items-center gap-1 px-4 py-2 rounded-xl preflight-action-cyan bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer disabled:opacity-50 transition-colors">
             <mat-icon class="text-sm" svgIcon="manage_search"></mat-icon>
             <span>{{ isInspectingTx() ? 'Consultando…' : 'Inspecionar On-Chain' }}</span>
           </button>
+        </div>
+
+        <div role="status" aria-live="polite" aria-atomic="true" class="sr-only" data-testid="solana-inspection-status">
+          @if (isInspectingTx()) {
+            Consultando transação Solana no RPC.
+          } @else if (inspectedTx(); as txStatus) {
+            @if (txStatus.found && !txStatus.error) {
+              Inspeção Solana concluída: I5 {{ txStatus.found && !txStatus.err ? 'aprovado' : 'reprovado' }}, I6 {{ txStatus.commitmentMatches ? 'aprovado' : 'reprovado' }}, I7 {{ txStatus.blockTimeCompliesWithGeneratedAt ? 'aprovado' : 'reprovado' }}.
+            }
+          }
         </div>
 
         <!-- Inspection Output Dashboard -->
@@ -446,22 +462,22 @@ import {
 
               <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div>
-                  <span class="text-slate-500 text-[10px] block">Slot do Bloco</span>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Slot do Bloco</span>
                   <span class="text-slate-200 font-bold">{{ tx.slot || '—' }}</span>
                 </div>
                 <div>
-                  <span class="text-slate-500 text-[10px] block">Data do Bloco (Block Time)</span>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Data do Bloco (Block Time)</span>
                   <span class="text-slate-200 font-bold">{{ tx.blockTimeIso || '—' }}</span>
                 </div>
                 <div>
-                  <span class="text-slate-500 text-[10px] block">Taxa Paga pelos Validadores</span>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Taxa Paga pelos Validadores</span>
                   <span class="text-emerald-400 font-bold">{{ tx.feeSol !== null ? tx.feeSol.toFixed(6) + ' SOL' : '—' }}</span>
                 </div>
               </div>
 
               <!-- Extracted Memo Display -->
               <div class="pt-2">
-                <span class="text-slate-500 text-[10px] block">Memos Extraídos das Instruções SPL:</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Memos Extraídos das Instruções SPL:</span>
                 @if (tx.extractedMemos.length > 0) {
                   <div class="space-y-1 mt-1">
                     @for (memo of tx.extractedMemos; track $index) {
@@ -471,14 +487,14 @@ import {
                     }
                   </div>
                 } @else {
-                  <div class="text-slate-500 italic mt-1">Nenhum memo encontrado na transação.</div>
+                  <div class="text-[color:var(--arkhe-dark-text-muted)] italic mt-1">Nenhum memo encontrado na transação.</div>
                 }
               </div>
 
               <!-- Program Execution Logs -->
               @if (tx.programLogs.length > 0) {
                 <div class="pt-2">
-                  <span class="text-slate-500 text-[10px] block">Logs de Execução da VM Solana (BFP):</span>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Logs de Execução da VM Solana (BFP):</span>
                   <div class="bg-black/60 p-2.5 rounded-lg border border-slate-800/80 text-[10px] text-slate-400 space-y-0.5 max-h-32 overflow-y-auto">
                     @for (log of tx.programLogs; track $index) {
                       <div>{{ log }}</div>
@@ -514,6 +530,60 @@ export class SolanaTabComponent {
   readonly prefillInspector = output<string>();
   readonly inspectSearchSignatureChange = output<string>();
   readonly inspectTransaction = output<string | undefined>();
+
+  private readonly announcer = inject(PreflightStatusAnnouncerService);
+  private lastAnchorKey = '';
+  private lastInspectionKey = '';
+
+  constructor() {
+    effect(() => {
+      const progress = this.anchorProgress();
+      if (progress.step === 'idle') {
+        this.lastAnchorKey = '';
+        return;
+      }
+      const msg = progress.step === 'error'
+        ? `Ancoragem não confirmada: ${progress.error || progress.stepMessage}`
+        : `Etapa de ancoragem ${progress.step}: ${progress.stepMessage}`;
+      if (msg === this.lastAnchorKey) return;
+      this.lastAnchorKey = msg;
+      if (progress.step === 'error') {
+        this.announcer.announceAssertive(msg);
+      } else {
+        this.announcer.announcePolite(msg);
+      }
+    });
+
+    effect(() => {
+      const inspecting = this.isInspectingTx();
+      const tx = this.inspectedTx();
+      if (inspecting) {
+        const msg = 'Consultando transação Solana no RPC.';
+        if (msg !== this.lastInspectionKey) {
+          this.lastInspectionKey = msg;
+          this.announcer.announcePolite(msg);
+        }
+        return;
+      }
+      if (!tx) {
+        this.lastInspectionKey = '';
+        return;
+      }
+      if (tx.error || !tx.found) {
+        const msg = `Transação não confirmada no RPC: ${tx.error || 'Transação não encontrada.'}`;
+        if (msg !== this.lastInspectionKey) {
+          this.lastInspectionKey = msg;
+          this.announcer.announceAssertive(msg);
+        }
+        return;
+      }
+      const msg = `Inspeção Solana concluída: I5 ${tx.found && !tx.err ? 'aprovado' : 'reprovado'}, I6 ${tx.commitmentMatches ? 'aprovado' : 'reprovado'}, I7 ${tx.blockTimeCompliesWithGeneratedAt ? 'aprovado' : 'reprovado'}.`;
+      if (msg !== this.lastInspectionKey) {
+        this.lastInspectionKey = msg;
+        this.announcer.announcePolite(msg);
+      }
+    });
+  }
 
   onSignatureInput(event: Event): void {
     const target = event.target as HTMLInputElement | null;

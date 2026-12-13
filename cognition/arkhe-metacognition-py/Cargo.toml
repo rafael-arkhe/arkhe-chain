@@ -1,0 +1,19 @@
+[package]
+name = "arkhe-metacognition-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PyO3 Rust bindings for canonical arkhe-metacognition MG-1..MG-7 gate enforcement"
+
+[lib]
+name = "arkhe_metacognition_py"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+arkhe-metacognition = { path = "../arkhe-metacognition" }
+pyo3 = { version = "0.23", features = ["abi3-py310"] }
+serde_json.workspace = true

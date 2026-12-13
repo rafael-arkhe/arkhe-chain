@@ -6,13 +6,33 @@ on:
     paths:
       - "tests/vectors/akg_unified_v1.json"
       - "verification/crates/arkhe-verify-core/**"
+      - "verification/crates/arkhe-spdx-eval/**"
       - "packaging/core/**"
+      - "evidence/arkhe-wormgraph/**"
+      - "firmware/arkhe-safety-mcu/**"
+      - "kernel/arkhe-core/**"
+      - "kernel/arkhe-l10n/**"
+      - "kernel/arkhe-safety-core/**"
+      - "kernel/arkhe-telemetry/**"
+      - "p2p/crates/common/arkhe-tee/**"
+      - "probes/arkhe-observability/**"
+      - "storage/sql/crates/arkhe-sql/**"
       - ".github/workflows/unified-golden-vectors.yml"
   pull_request:
     paths:
       - "tests/vectors/akg_unified_v1.json"
       - "verification/crates/arkhe-verify-core/**"
+      - "verification/crates/arkhe-spdx-eval/**"
       - "packaging/core/**"
+      - "evidence/arkhe-wormgraph/**"
+      - "firmware/arkhe-safety-mcu/**"
+      - "kernel/arkhe-core/**"
+      - "kernel/arkhe-l10n/**"
+      - "kernel/arkhe-safety-core/**"
+      - "kernel/arkhe-telemetry/**"
+      - "p2p/crates/common/arkhe-tee/**"
+      - "probes/arkhe-observability/**"
+      - "storage/sql/crates/arkhe-sql/**"
       - ".github/workflows/unified-golden-vectors.yml"
 
 concurrency:

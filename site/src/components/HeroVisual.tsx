@@ -53,7 +53,7 @@ export function HeroVisual() {
             x={b.x + 12}
             y={b.y + 32}
             fill="#8a9aa6"
-            fontFamily="IBM Plex Mono, monospace"
+            fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
             fontSize="10"
           >
             h={i}
@@ -67,16 +67,16 @@ export function HeroVisual() {
         transition={{ delay: 0.55, duration: 0.55, ease: [0.16, 1, 0.3, 1] }}
       >
         <rect x="488" y="148" width="104" height="72" fill="#0c0f12" stroke="#e8ecef" strokeWidth="1.5" />
-        <text x="500" y="178" fill="#e8ecef" fontFamily="IBM Plex Mono, monospace" fontSize="11">
+        <text x="500" y="178" fill="#e8ecef" fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fontSize="11">
           tip
         </text>
-        <text x="500" y="198" fill="#4d9e7a" fontFamily="IBM Plex Mono, monospace" fontSize="9">
+        <text x="500" y="198" fill="#4d9e7a" fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fontSize="9">
           ingest
         </text>
         <path d="M 460 180 L 488 184" stroke="#3d8f8a" strokeWidth="1" strokeDasharray="4 3" />
       </motion.g>
 
-      <text x="48" y="48" fill="#8a9aa6" fontFamily="IBM Plex Mono, monospace" fontSize="11">
+      <text x="48" y="48" fill="#8a9aa6" fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fontSize="11">
         AKG:VERDICT:v1 → CBOR → ArkheNode::ingest
       </text>
     </svg>

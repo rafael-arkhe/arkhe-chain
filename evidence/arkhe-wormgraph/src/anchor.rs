@@ -821,6 +821,13 @@ impl CheckpointAnchor for SignedCheckpointAnchor {
     }
 }
 
+#[cfg(feature = "evm-anchor")]
+pub use crate::evm_anchor::{
+    decode_checkpoint_record, encode_anchor_checkpoint_call, encode_get_checkpoint_call,
+    function_selector, keccak256, parse_evm_address, EvmAnchorConfig, EvmAnchorSubmission,
+    EvmAnchorTransport, EvmCheckpointAnchor, JsonRpcEvmTransport, OnChainCheckpointRecord,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

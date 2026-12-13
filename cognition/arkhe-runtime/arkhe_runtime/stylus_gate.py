@@ -1,0 +1,478 @@
+"""Cliente Python e codificador ABI para o contrato Arbitrum Stylus `StylusMetacognitiveGate`.
+
+Garante paridade determinística bit-a-bit em aritmética inteira de ponto fixo (`FIXED_SCALE = 1_000_000`)
+com o crate Rust `contracts/agievm/stylus-metacognitive-gate`, incluindo:
+- Quantização de pesos (`i64` big-endian empacotado) e recomputação L2 exata via `math.isqrt`;
+- Cálculo canônico de hashes de 32 bytes (SHA-512 truncado a 256 bits) com os mesmos domínios do contrato;
+- Assinatura Ed25519 (RFC 8032) sobre o digest canônico da proposta;
+- Codificação Solidity ABI de `submitTransition(bytes32[3],address,bytes,uint64[4],bytes,bytes,bytes32,bytes)`;
+- Exportação de JSON compatível com os testes unitários Rust do contrato Stylus.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import struct
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+from urllib import request as urllib_request
+
+import numpy as np
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+FIXED_SCALE: int = 1_000_000
+
+WEIGHTS_HASH_DOMAIN = b"arkhe:fp-weights:v1"
+SCOPE_HASH_DOMAIN = b"arkhe:stylus-gate:scope:v1"
+PROPOSAL_SIGNING_DOMAIN = b"arkhe:stylus-gate:proposal:v1"
+PROOF_HASH_DOMAIN = b"arkhe:stylus-gate:proof:v1"
+TRANSITION_KEY_DOMAIN = b"arkhe:stylus-gate:transition:v1"
+
+# Seletor Solidity ABI de:
+# submitTransition(bytes32[3],address,bytes,uint64[4],bytes,bytes,bytes32,bytes)
+SUBMIT_TRANSITION_SELECTOR = bytes.fromhex("bbf75c1b")
+INITIALIZE_SELECTOR = bytes.fromhex("8522a144")
+VERIFY_SELECTOR = bytes.fromhex("c5f81822")
+GET_STATE_SELECTOR = bytes.fromhex("1865c57d")
+GET_LEDGER_ENTRY_SELECTOR = bytes.fromhex("32d2fbaa")
+
+STATUS_CODE_NAMES: dict[int, str] = {
+    0: "AUTHORIZED_FOR_INTEGRATION",
+    1: "REJECTED_INVALID_SIGNATURE",
+    2: "REJECTED_UNAUTHORIZED_SIGNER",
+    3: "REJECTED_INVALID_METRICS",
+    4: "REJECTED_AUTHORITY_VIOLATION",
+    5: "REJECTED_APPROVAL_REPLAY",
+    6: "REJECTED_FALSIFIED_METRICS",
+    7: "REJECTED_STALE_PREDECESSOR",
+    8: "REJECTED_DELTA_NORM_VIOLATION",
+    9: "REJECTED_BUDGET_EXHAUSTED",
+    10: "REJECTED_CATASTROPHIC_FORGETTING_RISK",
+    11: "REJECTED_CUMULATIVE_BUDGET_EXCEEDED",
+}
+
+
+def _compact_hash32(*chunks: bytes) -> bytes:
+    """Hash determinístico de 32 bytes (SHA-512 truncado a 256 bits), idêntico a `CompactHash32` em Rust."""
+    hasher = hashlib.sha512()
+    for chunk in chunks:
+        hasher.update(chunk)
+    return hasher.digest()[:32]
+
+
+def quantize_scalar_fp(value: float, scale: int = FIXED_SCALE) -> int:
+    """Converte um escalar real finito para inteiro em ponto fixo (`FIXED_SCALE`)."""
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"Escalar não finito não pode ser quantizado: {value!r}")
+    return int(round(val * scale))
+
+
+def quantize_non_negative_fp(value: float, scale: int = FIXED_SCALE) -> int:
+    """Converte uma métrica não negativa para inteiro sem sinal `u64` em ponto fixo."""
+    q = quantize_scalar_fp(value, scale=scale)
+    if q < 0:
+        raise ValueError(f"Métrica negativa inválida para ponto fixo u64: {value!r}")
+    return q
+
+
+def flatten_quantized_weights(
+    weights: Mapping[str, Any] | Sequence[float] | np.ndarray,
+    scale: int = FIXED_SCALE,
+) -> list[int]:
+    """Achata pesos (dicionário ordenado por chave ou sequência/array) para inteiros `i64` em ponto fixo."""
+    values: list[int] = []
+    if isinstance(weights, Mapping):
+        for key in sorted(weights.keys()):
+            arr = np.asarray(weights[key], dtype=float).ravel()
+            for item in arr:
+                values.append(quantize_scalar_fp(float(item), scale=scale))
+    else:
+        arr = np.asarray(weights, dtype=float).ravel()
+        for item in arr:
+            values.append(quantize_scalar_fp(float(item), scale=scale))
+    if not values:
+        raise ValueError("Vetor de pesos quantizados não pode ser vazio")
+    return values
+
+
+def pack_i64_be(values: Sequence[int]) -> bytes:
+    """Empacota uma sequência de inteiros `i64` em bytes big-endian (8 bytes por elemento)."""
+    if not values:
+        raise ValueError("Sequência de pesos não pode ser vazia")
+    return struct.pack(f">{len(values)}q", *values)
+
+
+def recompute_l2_delta_fp(weights_before: Sequence[int], weights_after: Sequence[int]) -> int:
+    """Recomputa a norma L2 inteira em ponto fixo (`floor(sqrt(sum((a - b)^2)))`), idêntica ao Rust."""
+    if not weights_before or len(weights_before) != len(weights_after):
+        raise ValueError("Vetores de pesos devem ser não vazios e ter o mesmo comprimento")
+    sum_sq = sum((int(a) - int(b)) ** 2 for b, a in zip(weights_before, weights_after, strict=True))
+    return math.isqrt(sum_sq)
+
+
+def compute_scope_hash(scope: str) -> bytes:
+    """Calcula o hash canônico de 32 bytes de um escopo (MG-6)."""
+    return _compact_hash32(SCOPE_HASH_DOMAIN, scope.strip().encode("utf-8"))
+
+
+def compute_weights_hash_fp(weights: Sequence[int]) -> bytes:
+    """Calcula o hash canônico de 32 bytes de pesos quantizados em ponto fixo (MG-4)."""
+    packed = pack_i64_be(weights)
+    return _compact_hash32(WEIGHTS_HASH_DOMAIN, struct.pack(">Q", len(weights)), packed)
+
+
+def derive_bytes32_id(label: str) -> bytes:
+    """Deriva um identificador determinístico de 32 bytes a partir de uma string."""
+    return _compact_hash32(b"arkhe:stylus-gate:id:v1", label.encode("utf-8"))
+
+
+def normalize_address(address: str | bytes) -> bytes:
+    """Normaliza um endereço EVM para exatamente 20 bytes."""
+    if isinstance(address, bytes):
+        raw = address
+    else:
+        cleaned = address[2:] if address.startswith(("0x", "0X")) else address
+        raw = bytes.fromhex(cleaned)
+    if len(raw) != 20:
+        raise ValueError(f"Endereço EVM deve ter exatamente 20 bytes, recebido {len(raw)}")
+    return raw
+
+
+def compute_proposal_signing_digest(
+    proposal_id: bytes,
+    model_id_after: bytes,
+    target_model_address: bytes,
+    model_hash_before: bytes,
+    model_hash_after: bytes,
+    scope_hash: bytes,
+    declared_delta_norm_fp: int,
+    budget_ratio_fp: int,
+    forgetting_estimate_fp: int,
+    nonce: int,
+) -> bytes:
+    """Calcula o digest de 32 bytes assinado via Ed25519 pelo operador autorizado."""
+    return _compact_hash32(
+        PROPOSAL_SIGNING_DOMAIN,
+        proposal_id,
+        model_id_after,
+        target_model_address,
+        model_hash_before,
+        model_hash_after,
+        scope_hash,
+        struct.pack(
+            ">QQQQ",
+            declared_delta_norm_fp,
+            budget_ratio_fp,
+            forgetting_estimate_fp,
+            nonce,
+        ),
+    )
+
+
+def _abi_pad32(data: bytes) -> bytes:
+    rem = len(data) % 32
+    return data if rem == 0 else data + b"\x00" * (32 - rem)
+
+
+def _abi_encode_uint256(value: int) -> bytes:
+    if value < 0:
+        raise ValueError(f"Valor uint256 não pode ser negativo: {value}")
+    return value.to_bytes(32, "big")
+
+
+def _abi_encode_bytes(data: bytes) -> bytes:
+    return _abi_encode_uint256(len(data)) + _abi_pad32(data)
+
+
+def encode_submit_transition_calldata(
+    proposal_id: bytes,
+    model_id_after: bytes,
+    model_hash_before: bytes,
+    target_model_address: bytes,
+    target_scope: bytes,
+    declared_delta_norm_fp: int,
+    budget_ratio_fp: int,
+    forgetting_estimate_fp: int,
+    nonce: int,
+    weights_before_packed: bytes,
+    weights_after_packed: bytes,
+    signer_pubkey: bytes,
+    signature: bytes,
+) -> bytes:
+    """Codifica calldata Solidity ABI exata para `IStylusMetacognitiveGate.submitTransition(...)`."""
+    for name, val, expected in (
+        ("proposal_id", proposal_id, 32),
+        ("model_id_after", model_id_after, 32),
+        ("model_hash_before", model_hash_before, 32),
+        ("target_model_address", target_model_address, 20),
+        ("signer_pubkey", signer_pubkey, 32),
+        ("signature", signature, 64),
+    ):
+        if len(val) != expected:
+            raise ValueError(f"{name} deve ter {expected} bytes, recebido {len(val)}")
+
+    # Head layout (13 words = 416 bytes):
+    # [0..2]  bytes32[3] ids_and_predecessor (3 words)
+    # [3]     address target_model_address   (1 word)
+    # [4]     offset target_scope            (1 word)
+    # [5..8]  uint64[4] metrics_fp           (4 words)
+    # [9]     offset weights_before_packed   (1 word)
+    # [10]    offset weights_after_packed    (1 word)
+    # [11]    bytes32 signer_pubkey          (1 word)
+    # [12]    offset signature               (1 word)
+    head_size = 13 * 32
+
+    enc_scope = _abi_encode_bytes(target_scope)
+    enc_before = _abi_encode_bytes(weights_before_packed)
+    enc_after = _abi_encode_bytes(weights_after_packed)
+    enc_sig = _abi_encode_bytes(signature)
+
+    off_scope = head_size
+    off_before = off_scope + len(enc_scope)
+    off_after = off_before + len(enc_before)
+    off_sig = off_after + len(enc_after)
+
+    head = b"".join(
+        [
+            proposal_id,
+            model_id_after,
+            model_hash_before,
+            b"\x00" * 12 + target_model_address,
+            _abi_encode_uint256(off_scope),
+            _abi_encode_uint256(declared_delta_norm_fp),
+            _abi_encode_uint256(budget_ratio_fp),
+            _abi_encode_uint256(forgetting_estimate_fp),
+            _abi_encode_uint256(nonce),
+            _abi_encode_uint256(off_before),
+            _abi_encode_uint256(off_after),
+            signer_pubkey,
+            _abi_encode_uint256(off_sig),
+        ]
+    )
+    return SUBMIT_TRANSITION_SELECTOR + head + enc_scope + enc_before + enc_after + enc_sig
+
+
+def _load_ed25519_private_key(key: bytes | Ed25519PrivateKey) -> Ed25519PrivateKey:
+    if isinstance(key, Ed25519PrivateKey):
+        return key
+    if isinstance(key, (bytes, bytearray)) and len(key) == 32:
+        return Ed25519PrivateKey.from_private_bytes(bytes(key))
+    raise ValueError("Chave privada Ed25519 deve ser `Ed25519PrivateKey` ou semente de 32 bytes")
+
+
+@dataclass(frozen=True)
+class StylusTransitionPayload:
+    """Proposta assinada em ponto fixo pronta para submissão ao contrato Stylus."""
+
+    proposal_id: bytes
+    model_id_after: bytes
+    target_model_address: bytes
+    target_scope: str
+    model_hash_before: bytes
+    model_hash_after: bytes
+    declared_delta_norm_fp: int
+    budget_ratio_fp: int
+    forgetting_estimate_fp: int
+    nonce: int
+    weights_before: tuple[int, ...]
+    weights_after: tuple[int, ...]
+    signer_pubkey: bytes
+    signature: bytes
+    signing_digest: bytes
+
+    def encode_calldata(self) -> bytes:
+        return encode_submit_transition_calldata(
+            proposal_id=self.proposal_id,
+            model_id_after=self.model_id_after,
+            model_hash_before=self.model_hash_before,
+            target_model_address=self.target_model_address,
+            target_scope=self.target_scope.encode("utf-8"),
+            declared_delta_norm_fp=self.declared_delta_norm_fp,
+            budget_ratio_fp=self.budget_ratio_fp,
+            forgetting_estimate_fp=self.forgetting_estimate_fp,
+            nonce=self.nonce,
+            weights_before_packed=pack_i64_be(self.weights_before),
+            weights_after_packed=pack_i64_be(self.weights_after),
+            signer_pubkey=self.signer_pubkey,
+            signature=self.signature,
+        )
+
+    def to_rust_test_dict(self) -> dict[str, Any]:
+        """Serializa no formato JSON consumido por `tests/gate_invariants.rs` no crate Stylus."""
+        return {
+            "proposal_id_hex": self.proposal_id.hex(),
+            "model_id_after_hex": self.model_id_after.hex(),
+            "target_model_address_hex": self.target_model_address.hex(),
+            "target_scope": self.target_scope,
+            "model_hash_before_hex": self.model_hash_before.hex(),
+            "declared_delta_norm_fp": self.declared_delta_norm_fp,
+            "budget_ratio_fp": self.budget_ratio_fp,
+            "forgetting_estimate_fp": self.forgetting_estimate_fp,
+            "nonce": self.nonce,
+            "weights_before_fp": list(self.weights_before),
+            "weights_after_fp": list(self.weights_after),
+            "signer_pubkey_hex": self.signer_pubkey.hex(),
+            "signature_hex": self.signature.hex(),
+        }
+
+    def to_rust_test_json(self) -> str:
+        return json.dumps(self.to_rust_test_dict(), sort_keys=True)
+
+
+@dataclass(frozen=True)
+class StylusSubmissionResult:
+    """Resultado retornado após submissão ao contrato `StylusMetacognitiveGate`."""
+
+    approved: bool
+    status_code: int
+    status: str
+    recomputed_delta_norm_fp: int
+    model_hash_after_hex: str
+    proof_hash_hex: str
+    calldata_hex: str
+    tx_hash: str | None = None
+
+
+def build_signed_stylus_transition(
+    *,
+    proposal_id: str | bytes,
+    model_id_after: str | bytes,
+    target_model_address: str | bytes,
+    target_scope: str,
+    weights_before: Mapping[str, Any] | Sequence[float] | np.ndarray,
+    weights_after: Mapping[str, Any] | Sequence[float] | np.ndarray,
+    budget_ratio: float,
+    forgetting_estimate: float,
+    nonce: int,
+    signing_key: bytes | Ed25519PrivateKey,
+) -> StylusTransitionPayload:
+    """Constrói e assina via Ed25519 uma proposta determinística em ponto fixo para o Stylus gate."""
+    priv = _load_ed25519_private_key(signing_key)
+    pubkey = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+    pid = proposal_id if isinstance(proposal_id, bytes) else derive_bytes32_id(proposal_id)
+    mid = model_id_after if isinstance(model_id_after, bytes) else derive_bytes32_id(model_id_after)
+    addr = normalize_address(target_model_address)
+
+    q_before = flatten_quantized_weights(weights_before)
+    q_after = flatten_quantized_weights(weights_after)
+    delta_fp = recompute_l2_delta_fp(q_before, q_after)
+    budget_fp = quantize_non_negative_fp(budget_ratio)
+    forgetting_fp = quantize_non_negative_fp(forgetting_estimate)
+
+    hash_before = compute_weights_hash_fp(q_before)
+    hash_after = compute_weights_hash_fp(q_after)
+    scope_hash = compute_scope_hash(target_scope)
+
+    digest = compute_proposal_signing_digest(
+        proposal_id=pid,
+        model_id_after=mid,
+        target_model_address=addr,
+        model_hash_before=hash_before,
+        model_hash_after=hash_after,
+        scope_hash=scope_hash,
+        declared_delta_norm_fp=delta_fp,
+        budget_ratio_fp=budget_fp,
+        forgetting_estimate_fp=forgetting_fp,
+        nonce=int(nonce),
+    )
+    signature = priv.sign(digest)
+
+    return StylusTransitionPayload(
+        proposal_id=pid,
+        model_id_after=mid,
+        target_model_address=addr,
+        target_scope=target_scope,
+        model_hash_before=hash_before,
+        model_hash_after=hash_after,
+        declared_delta_norm_fp=delta_fp,
+        budget_ratio_fp=budget_fp,
+        forgetting_estimate_fp=forgetting_fp,
+        nonce=int(nonce),
+        weights_before=tuple(q_before),
+        weights_after=tuple(q_after),
+        signer_pubkey=pubkey,
+        signature=signature,
+        signing_digest=digest,
+    )
+
+
+def decode_submit_transition_return(raw_return: bytes) -> tuple[bool, int, int, bytes, bytes]:
+    """Decodifica o retorno ABI `(bool, uint8, uint64, bytes32, bytes32)` de `submitTransition`."""
+    if len(raw_return) < 5 * 32:
+        raise ValueError(f"Retorno ABI de submitTransition truncado: {len(raw_return)} bytes")
+    approved = int.from_bytes(raw_return[0:32], "big") != 0
+    status_code = int.from_bytes(raw_return[32:64], "big")
+    recomputed_delta_fp = int.from_bytes(raw_return[64:96], "big")
+    model_hash_after = raw_return[96:128]
+    proof_hash = raw_return[128:160]
+    return approved, status_code, recomputed_delta_fp, model_hash_after, proof_hash
+
+
+StylusTransport = Callable[[str, bytes, StylusTransitionPayload], StylusSubmissionResult]
+
+
+class StylusGateClient:
+    """Cliente de submissão de transições assinadas para `StylusMetacognitiveGate`."""
+
+    def __init__(
+        self,
+        contract_address: str,
+        transport: StylusTransport | None = None,
+        rpc_url: str | None = None,
+        timeout_secs: float = 10.0,
+    ):
+        normalize_address(contract_address)
+        self.contract_address = contract_address
+        self.transport = transport
+        self.rpc_url = rpc_url
+        self.timeout_secs = timeout_secs
+        if self.transport is None and self.rpc_url is None:
+            raise ValueError("Informe `transport` ou `rpc_url` para instanciar StylusGateClient")
+
+    def submit_transition(self, payload: StylusTransitionPayload) -> StylusSubmissionResult:
+        """Codifica calldata Solidity ABI e submete a proposta assinada ao contrato Stylus."""
+        calldata = payload.encode_calldata()
+        if self.transport is not None:
+            return self.transport(self.contract_address, calldata, payload)
+        return self._eth_call_submit(calldata)
+
+    def _eth_call_submit(self, calldata: bytes) -> StylusSubmissionResult:
+        assert self.rpc_url is not None
+        rpc_body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "eth_call",
+                "params": [{"to": self.contract_address, "data": "0x" + calldata.hex()}, "latest"],
+            }
+        ).encode("utf-8")
+        req = urllib_request.Request(
+            self.rpc_url,
+            data=rpc_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib_request.urlopen(req, timeout=self.timeout_secs) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+        if "error" in parsed:
+            raise RuntimeError(f"Erro RPC ao invocar StylusMetacognitiveGate: {parsed['error']}")
+        result_hex = str(parsed["result"])
+        raw = bytes.fromhex(result_hex[2:] if result_hex.startswith("0x") else result_hex)
+        approved, status_code, delta_fp, model_hash_after, proof_hash = (
+            decode_submit_transition_return(raw)
+        )
+        return StylusSubmissionResult(
+            approved=approved,
+            status_code=status_code,
+            status=STATUS_CODE_NAMES.get(status_code, "REJECTED_UNKNOWN"),
+            recomputed_delta_norm_fp=delta_fp,
+            model_hash_after_hex=model_hash_after.hex(),
+            proof_hash_hex=proof_hash.hex(),
+            calldata_hex="0x" + calldata.hex(),
+        )

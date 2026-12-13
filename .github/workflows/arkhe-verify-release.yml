@@ -6,6 +6,9 @@ on:
       - "feat/native-control-lab-l1-l2-l3"
     paths:
       - "packaging/core/**"
+      - "firmware/arkhe-safety-mcu/**"
+      - "kernel/arkhe-safety-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
       - ".github/workflows/arkhe-verify-release.yml"
       - "LICENSE-APACHE"
       - "LICENSE-MIT"
@@ -411,10 +414,6 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          if [[ -z "${ARKHE_SBOM_ISSUER_KEY_HEX:-}" ]]; then
-            echo "ERROR: ARKHE_SBOM_ISSUER_KEY_HEX secret is required to sign and verify release SPDX shards" >&2
-            exit 1
-          fi
           cargo build --locked --release -p arkhe-verify-cli
           ./target/release/arkhe-verify verify-spdx \
             --policy-bundle config/license-policy.signed.json \
@@ -430,7 +429,9 @@ jobs:
 
           # Verify every release SPDX-2.3 SBOM against its keyless Sigstore OIDC bundle,
           # matching release archive SHA-256, and canonical governance license policy.
-          for spdx_file in verified-release-assets/*.spdx.json; do
+          spdx_files=(verified-release-assets/*.spdx.json)
+          test ${#spdx_files[@]} -gt 0
+          for spdx_file in "${spdx_files[@]}"; do
             base_name="$(basename "$spdx_file")"
             if [[ "$base_name" == "arkhe-os.spdx.json" ]]; then
               zip_file="verified-release-assets/arkhe-verify-gate0-x86_64-unknown-linux-gnu.zip"

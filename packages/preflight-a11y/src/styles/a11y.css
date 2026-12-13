@@ -1,8 +1,9 @@
 :root {
-  --arkhe-a11y-focus-color: #22d3ee;
+  --arkhe-a11y-focus-color: var(--arkhe-dark-focus-ring, #22d3ee);
+  --arkhe-a11y-focus-halo: var(--arkhe-focus-halo, #09090b);
   --arkhe-a11y-focus-width: 2px;
   --arkhe-a11y-focus-offset: 2px;
-  --arkhe-a11y-placeholder-color: #94a3b8;
+  --arkhe-a11y-placeholder-color: var(--arkhe-dark-text-muted, #94a3b8);
 }
 
 @layer base {
@@ -14,7 +15,14 @@
   [tabindex]:not([tabindex="-1"]):focus-visible {
     outline: var(--arkhe-a11y-focus-width, 2px) solid var(--arkhe-a11y-focus-color, #22d3ee);
     outline-offset: var(--arkhe-a11y-focus-offset, 2px);
+    box-shadow: 0 0 0 2px var(--arkhe-a11y-focus-halo, #09090b);
   }
+}
+
+.arkhe-focus-ring:focus-visible {
+  outline: var(--arkhe-a11y-focus-width, 2px) solid var(--arkhe-a11y-focus-color, #22d3ee);
+  outline-offset: var(--arkhe-a11y-focus-offset, 2px);
+  box-shadow: 0 0 0 2px var(--arkhe-a11y-focus-halo, #09090b);
 }
 
 .arkhe-sr-only,

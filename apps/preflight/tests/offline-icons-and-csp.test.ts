@@ -41,9 +41,9 @@ test('index.html blocks external Google Fonts and Material Icons CDN links', () 
   assert.doesNotMatch(indexHtml, /Material\+Icons/i);
 });
 
-test('styles.css imports @arkhe/tokens and maps offline typography variables', () => {
+test('styles.css imports @arkhe/ui and maps offline typography variables', () => {
   const stylesCss = readFileSync(join(srcRoot, 'styles.css'), 'utf-8');
-  assert.match(stylesCss, /@import\s+["']@arkhe\/tokens\/tokens\.css["'];/);
+  assert.match(stylesCss, /@import\s+["']@arkhe\/ui\/tokens\.css["'];/);
   assert.match(stylesCss, /--font-sans:\s*var\(--arkhe-font-sans\)/);
   assert.match(stylesCss, /--font-mono:\s*var\(--arkhe-font-mono\)/);
 });
@@ -107,5 +107,5 @@ test('all <mat-icon> usages in Preflight use registered svgIcon names with zero 
     }
   }
 
-  assert.equal(matIconCount, 87, `Expected 87 <mat-icon> usages in Preflight, found ${matIconCount}`);
+  assert.equal(matIconCount, 83, `Expected 83 <mat-icon> usages in Preflight, found ${matIconCount}`);
 });

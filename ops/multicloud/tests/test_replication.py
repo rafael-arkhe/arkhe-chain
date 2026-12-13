@@ -1,20 +1,20 @@
 import base64
 import importlib.util
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 EVIDENCE = Path(__file__).resolve().parents[1] / "evidence"
 sys.path.insert(0, str(EVIDENCE))
-from replicate import DOMAIN, FileStore, canonical, replicate, sha
-from export import export
-from upload import upload
-from promote import freeze
+from export import export  # noqa: E402
+from promote import freeze  # noqa: E402
+from replicate import DOMAIN, FileStore, canonical, replicate, sha  # noqa: E402
+from upload import upload  # noqa: E402
 
 
 class ReplicationTests(unittest.TestCase):
@@ -25,17 +25,32 @@ class ReplicationTests(unittest.TestCase):
         self.target = FileStore(Path(self.temp.name) / "target")
         self.key = Ed25519PrivateKey.generate()
         self.public = self.key.public_key().public_bytes(
-            serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
         self.block = b"A" * 32
         self.manifest = self.make(1, "0" * 64, [self.block])
         self.calls = 0
 
     def make(self, sequence, previous, blocks, epoch=1):
-        snapshot = canonical({"schema": "arkhe-replica-bundle-v1", "writer_epoch": epoch,
-                              "test_checkpoint": sequence,
-                              "records": [{"envelope": {"record_hash": list(b)}} for b in blocks]})
-        return export(self.source, snapshot, b"rekor" + bytes([sequence]),
-                      blocks, self.key, "tenant", "wormgraph", sequence, previous)
+        snapshot = canonical(
+            {
+                "schema": "arkhe-replica-bundle-v1",
+                "writer_epoch": epoch,
+                "test_checkpoint": sequence,
+                "records": [{"envelope": {"record_hash": list(b)}} for b in blocks],
+            }
+        )
+        return export(
+            self.source,
+            snapshot,
+            b"rekor" + bytes([sequence]),
+            blocks,
+            self.key,
+            "tenant",
+            "wormgraph",
+            sequence,
+            previous,
+        )
 
     def verifier(self, root, manifest):
         # Test double checks materialization, not cryptographic/Merkle validity.
@@ -45,8 +60,16 @@ class ReplicationTests(unittest.TestCase):
             self.assertEqual(sha((root / obj["key"]).read_bytes()), obj["sha256"])
 
     def run_replication(self, key=None, previous=None, verifier=None):
-        return replicate(self.source, self.target, key or self.manifest, self.public,
-                         "tenant", "wormgraph", verifier or self.verifier, previous)
+        return replicate(
+            self.source,
+            self.target,
+            key or self.manifest,
+            self.public,
+            "tenant",
+            "wormgraph",
+            verifier or self.verifier,
+            previous,
+        )
 
     def receipts(self):
         return list(self.target.root.glob("receipts/**/*.json"))
@@ -63,15 +86,19 @@ class ReplicationTests(unittest.TestCase):
     def test_upload_commits_manifest_last_and_is_idempotent(self):
         calls = []
         original = self.target.put_once
+
         def record(key, raw):
             calls.append(key)
             original(key, raw)
+
         self.target.put_once = record
         for _ in range(2):
             upload(self.source, self.target, self.manifest, self.public, "tenant", "wormgraph")
         self.assertEqual(calls[3], self.manifest)
         self.assertEqual(calls[-1], self.manifest)
-        self.assertEqual(self.target.get(self.manifest, 100000), self.source.get(self.manifest, 100000))
+        self.assertEqual(
+            self.target.get(self.manifest, 100000), self.source.get(self.manifest, 100000)
+        )
 
     def test_upload_missing_block_does_not_publish_manifest(self):
         self.source.path("objects/" + sha(self.block)).unlink()
@@ -102,12 +129,14 @@ class ReplicationTests(unittest.TestCase):
     def test_interruption_after_object_write_is_retryable(self):
         original = self.target.put_once
         calls = 0
+
         def interrupted(key, data):
             nonlocal calls
             original(key, data)
             calls += 1
             if calls == 1:
                 raise OSError("crash after write")
+
         self.target.put_once = interrupted
         with self.assertRaises(OSError):
             self.run_replication()
@@ -118,6 +147,7 @@ class ReplicationTests(unittest.TestCase):
     def test_verifier_failure_never_publishes_receipt(self):
         def rejected(*_):
             raise ValueError("MMR or Rekor rejected")
+
         with self.assertRaises(ValueError):
             self.run_replication(verifier=rejected)
         self.assertEqual(self.receipts(), [])
@@ -125,20 +155,45 @@ class ReplicationTests(unittest.TestCase):
 
     def test_missing_verifier_fails_closed(self):
         with self.assertRaises(ValueError):
-            replicate(self.source, self.target, self.manifest, self.public, "tenant", "wormgraph", None)
+            replicate(
+                self.source, self.target, self.manifest, self.public, "tenant", "wormgraph", None
+            )
         self.assertFalse(self.target.root.exists())
 
     def test_hash_only_export_is_no_longer_accepted(self):
         with self.assertRaisesRegex(ValueError, "recoverable"):
-            export(self.source, b'{"leaf_count":1}', b"rekor", [self.block],
-                   self.key, "tenant", "wormgraph", 1, "0" * 64)
+            export(
+                self.source,
+                b'{"leaf_count":1}',
+                b"rekor",
+                [self.block],
+                self.key,
+                "tenant",
+                "wormgraph",
+                1,
+                "0" * 64,
+            )
 
     def test_content_snapshot_and_hash_blocks_must_match(self):
-        raw = canonical({"schema": "arkhe-replica-bundle-v1", "writer_epoch": 1,
-                         "records": [{"envelope": {"record_hash": list(self.block)}}]})
+        raw = canonical(
+            {
+                "schema": "arkhe-replica-bundle-v1",
+                "writer_epoch": 1,
+                "records": [{"envelope": {"record_hash": list(self.block)}}],
+            }
+        )
         with self.assertRaisesRegex(ValueError, "hash blocks"):
-            export(self.source, raw, b"rekor", [b"Z" * 32], self.key,
-                   "tenant", "wormgraph", 1, "0" * 64)
+            export(
+                self.source,
+                raw,
+                b"rekor",
+                [b"Z" * 32],
+                self.key,
+                "tenant",
+                "wormgraph",
+                1,
+                "0" * 64,
+            )
 
     def test_epoch_regression_fails_before_publishing_readiness(self):
         self.manifest = self.make(1, "0" * 64, [self.block], epoch=2)
@@ -163,13 +218,20 @@ class ReplicationTests(unittest.TestCase):
         self.assertEqual(self.target.get(obj, 32), b"C" * 32)
 
     def test_wrong_signer_and_scope_are_rejected(self):
-        wrong = Ed25519PrivateKey.generate().public_key().public_bytes(
-            serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        for public, tenant, stream in [(wrong, "tenant", "wormgraph"),
-                                       (self.public, "other", "wormgraph"),
-                                       (self.public, "tenant", "other")]:
+        wrong = (
+            Ed25519PrivateKey.generate()
+            .public_key()
+            .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        )
+        for public, tenant, stream in [
+            (wrong, "tenant", "wormgraph"),
+            (self.public, "other", "wormgraph"),
+            (self.public, "tenant", "other"),
+        ]:
             with self.assertRaises(Exception):
-                replicate(self.source, self.target, self.manifest, public, tenant, stream, self.verifier)
+                replicate(
+                    self.source, self.target, self.manifest, public, tenant, stream, self.verifier
+                )
         self.assertFalse(self.target.root.exists())
 
     def test_manifest_tampering_fails_before_io(self):
@@ -198,7 +260,8 @@ class ReplicationTests(unittest.TestCase):
         envelope = json.loads(self.source.get(self.manifest, 100000))
         envelope["manifest"]["objects"][0]["key"] = "../outside"
         envelope["signature"] = base64.b64encode(
-            self.key.sign(DOMAIN + canonical(envelope["manifest"]))).decode()
+            self.key.sign(DOMAIN + canonical(envelope["manifest"]))
+        ).decode()
         raw = canonical(envelope)
         key = "manifests/" + sha(raw) + ".json"
         self.source.put_once(key, raw)
@@ -220,9 +283,24 @@ class VerifierTests(unittest.TestCase):
         spec.loader.exec_module(module)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "manifest.json").write_text(json.dumps({"manifest": {"schema": "arkhe-replica-v2", "writer_epoch": 1, "objects": [
-                {"key": "checkpoint"}, {"key": "bundle"}, {"key": "records"}]}}))
-            (root / "checkpoint").write_text('{"schema":"arkhe-replica-bundle-v1","writer_epoch":1}')
+            (root / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "manifest": {
+                            "schema": "arkhe-replica-v2",
+                            "writer_epoch": 1,
+                            "objects": [
+                                {"key": "checkpoint"},
+                                {"key": "bundle"},
+                                {"key": "records"},
+                            ],
+                        }
+                    }
+                )
+            )
+            (root / "checkpoint").write_text(
+                '{"schema":"arkhe-replica-bundle-v1","writer_epoch":1}'
+            )
             (root / "bundle").write_text('{"verificationMaterial":{"tlogEntries":[{}]}}')
             with self.assertRaisesRegex(ValueError, "inclusion proof"):
                 module.verify(root, "missing", "missing", "missing", "missing", "missing")
