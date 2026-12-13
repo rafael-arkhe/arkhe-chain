@@ -257,11 +257,11 @@ ci_workflow = ".github/workflows/build-verify-wasm.yml"
 
 [deprecated_duplicates.arkhe-telemetry]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "kernel/arkhe-telemetry"
+canonical_path = "orchestration/arkhe-telemetry"
 wave = 1
 target_removal_version = "0.2.0-wave1"
 legacy_paths = [
-    { repo = "rafael-arkhe/arkhe-chain", path = "orchestration/arkhe-telemetry", target_removal_version = "0.2.0-wave1" },
+    { repo = "rafael-arkhe/arkhe-chain", path = "kernel/arkhe-telemetry", target_removal_version = "0.2.0-wave1" },
 ]
 
 [deprecated_duplicates.arkhe-identity]
