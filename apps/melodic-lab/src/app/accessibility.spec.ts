@@ -256,4 +256,150 @@ describe('Melodic Lab Accessibility', () => {
       expect(rows.length).toBeGreaterThan(0);
     });
   });
+
+  describe('Navigation ARIA tabs and keyboard navigation', () => {
+    it('links all five tabs to role="tabpanel" elements with roving tabindex and Arrow/Home/End navigation', async () => {
+      await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]'));
+      const expectedTabs = ['workbench', 'calibration', 'report', 'cases', 'youtube'] as const;
+      expect(tabs.length).toBe(expectedTabs.length);
+
+      tabs.forEach((tab, index) => {
+        const key = expectedTabs[index];
+        expect(tab.id).toBe(`melodic-tab-${key}`);
+        expect(tab.getAttribute('aria-controls')).toBe(`melodic-tabpanel-${key}`);
+        expect(tab.getAttribute('aria-selected')).toBe(index === 0 ? 'true' : 'false');
+        expect(tab.getAttribute('tabindex')).toBe(index === 0 ? '0' : '-1');
+      });
+
+      let panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-workbench');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-workbench');
+
+      // ArrowRight -> calibration
+      tabs[0].focus();
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('calibration');
+      expect(document.activeElement).toBe(tabs[1]);
+      expect(tabs[0].getAttribute('tabindex')).toBe('-1');
+      expect(tabs[1].getAttribute('tabindex')).toBe('0');
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-calibration');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-calibration');
+
+      // End -> youtube
+      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('youtube');
+      expect(document.activeElement).toBe(tabs[4]);
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-youtube');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-youtube');
+
+      // ArrowLeft -> cases
+      tabs[4].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('cases');
+      expect(document.activeElement).toBe(tabs[3]);
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-cases');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-cases');
+
+      // Home -> workbench
+      tabs[3].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('workbench');
+      expect(document.activeElement).toBe(tabs[0]);
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-workbench');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-workbench');
+    });
+  });
+
+  describe('AccessibleSelect focus visibility', () => {
+    it('renders a high-contrast focus-visible outline without removing focus outline or using weak amber ring', async () => {
+      await TestBed.configureTestingModule({ imports: [Header] }).compileComponents();
+      const fixture = TestBed.createComponent(Header);
+      fixture.detectChanges();
+
+      const select = (fixture.nativeElement as HTMLElement).querySelector<HTMLSelectElement>(
+        'select#header-preset-select',
+      );
+      expect(select).toBeTruthy();
+      expect(select?.classList.contains('focus:outline-none')).toBe(false);
+      expect(select?.classList.contains('focus:ring-amber-500/40')).toBe(false);
+      expect(select?.classList.contains('focus-visible:outline-2')).toBe(true);
+      expect(select?.classList.contains('focus-visible:outline-offset-2')).toBe(true);
+      expect(select?.classList.contains('focus-visible:outline-amber-400')).toBe(true);
+    });
+  });
+
+  describe('SmithWatermanView keyboard and non-color traceback accessibility', () => {
+    it('wraps every matrix cell in a focusable button that opens the inspector on focus, click, and mouseenter', async () => {
+      await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
+      const fixture = TestBed.createComponent(SmithWatermanView);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const cells = Array.from(el.querySelectorAll<HTMLTableCellElement>('tbody td'));
+      const buttons = Array.from(el.querySelectorAll<HTMLButtonElement>('tbody td > button[type="button"]'));
+      expect(cells.length).toBeGreaterThan(0);
+      expect(buttons.length).toBe(cells.length);
+
+      // Focus opens inspector
+      buttons[0].dispatchEvent(new FocusEvent('focus'));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.hoveredCell()).not.toBeNull();
+      expect(el.textContent).toContain('Célula [0, 0]');
+
+      // Click updates inspector
+      const secondButton = buttons[1];
+      secondButton.click();
+      fixture.detectChanges();
+      expect(fixture.componentInstance.hoveredCell()?.r).toBe(0);
+      expect(fixture.componentInstance.hoveredCell()?.c).toBe(1);
+      expect(el.textContent).toContain('Célula [0, 1]');
+
+      // Mouseenter updates inspector
+      const lastButton = buttons[buttons.length - 1];
+      lastButton.dispatchEvent(new MouseEvent('mouseenter'));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.hoveredCell()).not.toBeNull();
+      expect(fixture.componentInstance.hoveredCell()?.c).toBeGreaterThan(0);
+    });
+
+    it('renders a visible non-color marker, border style, and descriptive aria-label on optimal traceback cells', async () => {
+      await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
+      const fixture = TestBed.createComponent(SmithWatermanView);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const buttons = Array.from(el.querySelectorAll<HTMLButtonElement>('tbody td > button[type="button"]'));
+      const traceButtons = buttons.filter((btn) =>
+        btn.getAttribute('aria-label')?.includes('no caminho ótimo de traceback'),
+      );
+      const nonTraceButtons = buttons.filter((btn) =>
+        btn.getAttribute('aria-label')?.includes('fora do caminho ótimo de traceback'),
+      );
+
+      expect(traceButtons.length).toBeGreaterThan(0);
+      expect(nonTraceButtons.length).toBeGreaterThan(0);
+      expect(traceButtons.length + nonTraceButtons.length).toBe(buttons.length);
+
+      for (const btn of traceButtons) {
+        expect(btn.textContent).toContain('★');
+        expect(btn.classList.contains('border-2')).toBe(true);
+        expect(btn.classList.contains('border-emerald-400')).toBe(true);
+      }
+
+      for (const btn of nonTraceButtons) {
+        expect(btn.textContent).not.toContain('★');
+      }
+    });
+  });
 });

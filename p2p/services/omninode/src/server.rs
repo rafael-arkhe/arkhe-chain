@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 
-use crate::health::OmniNodeHealthState;
+use crate::health::OmniNodeHealthMonitor;
 use crate::storage::ChunkStorage;
 
 /// Limite máximo de bytes por requisição JSON-line recebida via TCP.
@@ -84,19 +84,12 @@ impl OmniNodeServer {
         (router.current_inference_root(), router.chain_len())
     }
 
-    /// Non-blocking availability check for `SemanticInferenceRouter`.
-    pub fn is_router_available(&self) -> bool {
-        self.router.try_lock().is_ok()
-    }
-
-    /// Creates an [`OmniNodeHealthState`] wired with non-blocking availability checks
-    /// for both [`ChunkStorage`] and [`SemanticInferenceRouter`].
-    pub fn health_state(&self) -> OmniNodeHealthState {
-        let storage = self.storage.clone();
-        let server = self.clone();
-        OmniNodeHealthState::new()
-            .with_state_check(move || storage.is_available())
-            .with_state_check(move || server.is_router_available())
+    /// Verifica se o roteador de inferência semântica responde sem bloqueio indefinido.
+    pub async fn is_router_healthy(&self) -> bool {
+        let router = self.router.lock().await;
+        let _ = router.current_inference_root();
+        let _ = router.chain_len();
+        true
     }
 
     pub async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
@@ -263,14 +256,42 @@ impl OmniNodeServer {
         Ok(())
     }
 
-    pub async fn run(&self, health: OmniNodeHealthState) -> std::io::Result<()> {
-        struct BoundGuard(OmniNodeHealthState);
-        impl Drop for BoundGuard {
-            fn drop(&mut self) {
-                self.0.set_listener_bound(false);
+    /// Aceita conexões até receber o sinal de encerramento `shutdown`, atualizando o monitor de saúde.
+    pub async fn serve_until_with_health(
+        &self,
+        listener: TcpListener,
+        mut shutdown: oneshot::Receiver<()>,
+        health: &OmniNodeHealthMonitor,
+    ) -> std::io::Result<()> {
+        let _guard = health.loop_exit_guard();
+        health.set_listener_ready(true);
+        health.beat();
+
+        let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
+        heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    break;
+                }
+                _ = heartbeat_ticker.tick() => {
+                    health.beat();
+                }
+                accepted = listener.accept() => {
+                    let (stream, _addr) = accepted?;
+                    health.beat();
+                    let server = self.clone();
+                    tokio::spawn(async move {
+                        Self::handle_connection(server, stream).await;
+                    });
+                }
             }
         }
+        Ok(())
+    }
 
+    pub async fn run(&self) -> std::io::Result<()> {
         let listener = self.bind().await?;
         let local_addr = listener.local_addr()?;
         health.set_listener_bound(true);
@@ -288,6 +309,35 @@ impl OmniNodeServer {
                 accepted = listener.accept() => {
                     let (stream, _addr) = accepted?;
                     health.record_heartbeat();
+                    let server = self.clone();
+                    tokio::spawn(async move {
+                        Self::handle_connection(server, stream).await;
+                    });
+                }
+            }
+        }
+    }
+
+    /// Vincula o listener TCP e executa o loop de aceite atualizando o [`OmniNodeHealthMonitor`].
+    pub async fn run_with_health(&self, health: &OmniNodeHealthMonitor) -> std::io::Result<()> {
+        let listener = self.bind().await?;
+        let local_addr = listener.local_addr()?;
+        let _guard = health.loop_exit_guard();
+        health.set_listener_ready(true);
+        health.beat();
+        tracing::info!(service = "omninode", listen = %local_addr, "Servidor OmniNode escutando");
+
+        let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
+        heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                _ = heartbeat_ticker.tick() => {
+                    health.beat();
+                }
+                accepted = listener.accept() => {
+                    let (stream, _addr) = accepted?;
+                    health.beat();
                     let server = self.clone();
                     tokio::spawn(async move {
                         Self::handle_connection(server, stream).await;

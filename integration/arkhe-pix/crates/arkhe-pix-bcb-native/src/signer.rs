@@ -223,7 +223,7 @@ pub mod aws_kms {
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use base64::Engine;
     use hmac::{Hmac, Mac};
-    use rustls::crypto::ring;
+    use rustls::crypto::aws_lc_rs;
     use rustls_pki_types::CertificateDer;
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
@@ -326,8 +326,7 @@ pub mod aws_kms {
                 .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
                 .collect();
 
-            #[allow(deprecated)]
-            let crypto_provider = Arc::new(ring::default_provider());
+            let crypto_provider = Arc::new(aws_lc_rs::default_provider());
             let tls = TlsConfig::builder()
                 .provider(TlsProvider::Rustls)
                 .unversioned_rustls_crypto_provider(crypto_provider)
