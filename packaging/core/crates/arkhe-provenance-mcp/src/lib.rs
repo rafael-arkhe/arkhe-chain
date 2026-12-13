@@ -17,6 +17,11 @@ use arkhe_core::Digest32;
 use arkhe_flow::{
     verify, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict, VerifyInput,
 };
+use arkhe_verify_core::cbor::canonical::encode_json as encode_canonical_cbor;
+use arkhe_verify_core::mmr::{
+    verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
+};
+use arkhe_verify_primitives::verify_ml_dsa_65_with_context_bytes as verify_mldsa65;
 pub use arkhe_verify_primitives::{
     decode_and_verify_receipt_envelope, verify_receipt_envelope, EnvelopeError, Fips204Context,
     MmrProofRef, ReceiptEnvelope, SuiteId, SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
@@ -226,7 +231,10 @@ pub fn router_with(state: AppState) -> Router {
         .route("/v1/verify", post(verify_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
         .route("/v1/billing/plans", get(billing_api::billing_plans_http))
-        .route("/v1/billing/account", get(billing_api::billing_account_http))
+        .route(
+            "/v1/billing/account",
+            get(billing_api::billing_account_http),
+        )
         .route(
             "/v1/billing/checkout-sessions",
             post(billing_api::create_checkout_session_http),
@@ -1448,6 +1456,7 @@ mod tests {
         let rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
             tenants,
+            ed25519_legacy_tenants: BTreeSet::new(),
         };
 
         let subj = sha256_hex(b"doc-a");
@@ -2006,6 +2015,7 @@ mod tests {
         let empty_rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
             tenants: BTreeMap::new(),
+            ed25519_legacy_tenants: BTreeSet::new(),
         };
         let req_obj: VerifyRequest = serde_json::from_slice(&payload).unwrap();
         let v_pt =

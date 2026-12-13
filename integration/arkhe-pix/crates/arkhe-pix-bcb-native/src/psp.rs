@@ -1,4 +1,5 @@
-//! PSP transport abstraction and BCB Pix API v2.10.0 `POST /cob` contract.
+//! PSP transport abstraction and BCB Pix API v2.10.0 contracts
+//! (`POST /oauth/token`, `POST /cob`, `PUT /cob/{txid}`, `GET /cob/{txid}`, `GET /pix/{e2eid}`).
 //!
 //! All PSP channel calls require an authorized `Purpose::CertpicChannel`
 //! credential in `Environment::Pix`.
@@ -7,7 +8,112 @@ pub use arkhe_pix_bcb::cob::{
     CobCalendario, CobCalendarioResponse, CobDevedor, CobInfoAdicional, CobRequest, CobResponse,
     CobStatus, CobValor,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Configuration for BCB Pix OAuth2 `client_credentials` token acquisition over mTLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuth2TokenConfig {
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub scope: Option<String>,
+}
+
+/// OAuth2 bearer token response returned by the PSP authorization server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuth2TokenResponse {
+    pub access_token: String,
+    #[serde(default)]
+    pub token_type: String,
+    pub expires_in: u64,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+impl OAuth2TokenResponse {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.access_token.trim().is_empty() {
+            return Err("OAuth2 access_token must not be empty".into());
+        }
+        if self.expires_in == 0 {
+            return Err("OAuth2 expires_in must be greater than zero".into());
+        }
+        Ok(())
+    }
+}
+
+/// BCB Pix API v2.10.0 refund entry (`devolucoes[]`) inside a `GET /pix/{e2eid}` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixDevolucao {
+    pub id: String,
+    #[serde(rename = "rtrId")]
+    pub rtr_id: String,
+    pub valor: String,
+    pub status: String,
+}
+
+/// BCB Pix API v2.10.0 settled Pix transaction response (`GET /pix/{e2eid}`).
+///
+/// Per `ADR-001-receipt-not-settlement.md`, this PSP API response represents
+/// bank-reported settlement state and remains strictly distinct from synthetic
+/// Ed25519 receipts produced by `arkhe-pix-receipt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixSettlementResponse {
+    #[serde(rename = "endToEndId")]
+    pub end_to_end_id: String,
+    #[serde(default)]
+    pub txid: Option<String>,
+    pub valor: String,
+    pub horario: String,
+    #[serde(default)]
+    pub chave: Option<String>,
+    #[serde(rename = "infoPagador", default)]
+    pub info_pagador: Option<String>,
+    #[serde(default)]
+    pub devolucoes: Vec<PixDevolucao>,
+}
+
+impl PixSettlementResponse {
+    pub fn validate(&self, expected_e2eid: Option<&str>) -> Result<(), String> {
+        validate_e2eid(&self.end_to_end_id)?;
+        if let Some(expected) = expected_e2eid {
+            if self.end_to_end_id != expected {
+                return Err(format!(
+                    "response endToEndId {} does not match requested {}",
+                    self.end_to_end_id, expected
+                ));
+            }
+        }
+        let valor = CobValor {
+            original: self.valor.clone(),
+        };
+        valor.validate().map_err(|err| err.to_string())?;
+        if self.horario.trim().is_empty() {
+            return Err("Pix settlement horario must not be empty".into());
+        }
+        Ok(())
+    }
+}
+
+/// Validates a BCB Pix `txid` (`26..=35` ASCII alphanumeric characters).
+pub fn validate_txid(txid: &str) -> Result<(), String> {
+    if !(26..=35).contains(&txid.len()) || !txid.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("txid must be 26..=35 ASCII alphanumeric characters".into());
+    }
+    Ok(())
+}
+
+/// Validates a BCB Pix `endToEndId` (32 ASCII alphanumeric characters starting with `'E'`).
+pub fn validate_e2eid(e2eid: &str) -> Result<(), String> {
+    if e2eid.len() != 32
+        || !e2eid.starts_with('E')
+        || !e2eid.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err("endToEndId must be 32 ASCII alphanumeric characters starting with 'E'".into());
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PspHttpRequest {
@@ -15,6 +121,8 @@ pub struct PspHttpRequest {
     pub url: String,
     pub channel_certificate_sha256: [u8; 32],
     pub bearer_token: Option<String>,
+    pub content_type: Option<String>,
+    pub extra_headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
@@ -49,11 +157,14 @@ pub mod rustls_http {
     use super::{PspHttpRequest, PspHttpResponse, PspTransport, TransportError};
     use rustls::crypto::ring;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    use sha2::{Digest, Sha256};
     use std::io::Cursor;
     use std::sync::Arc;
     use std::time::Duration;
     use ureq::tls::{ClientCert, RootCerts, TlsConfig, TlsProvider};
     use ureq::Agent;
+
+    const MAX_PSP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
     #[derive(Debug, Clone)]
     pub struct RustlsPspTransportConfig {
@@ -97,6 +208,12 @@ pub mod rustls_http {
                 return Err(TransportError::InvalidConfig(
                     "client_cert_chain_pem contains no certificates".into(),
                 ));
+            }
+
+            // Pin the loaded leaf CERTPIC certificate SHA-256 against the expected fingerprint.
+            let leaf_sha256: [u8; 32] = Sha256::digest(client_certs[0].as_ref()).into();
+            if leaf_sha256 != config.channel_certificate_sha256 {
+                return Err(TransportError::ChannelCredentialMismatch);
             }
 
             let private_key: PrivateKeyDer<'static> =
@@ -170,15 +287,67 @@ pub mod rustls_http {
                 return Err(TransportError::ChannelCredentialMismatch);
             }
 
+            let content_type = request
+                .content_type
+                .as_deref()
+                .unwrap_or("application/json");
+
             let mut response = match request.method.as_str() {
+                "GET" => {
+                    let mut req = self
+                        .agent
+                        .get(&request.url)
+                        .header("Accept", "application/json");
+                    if let Some(token) = &request.bearer_token {
+                        req = req.header("Authorization", &format!("Bearer {token}"));
+                    }
+                    for (name, value) in &request.extra_headers {
+                        req = req.header(name.as_str(), value.as_str());
+                    }
+                    req.call()
+                        .map_err(|err| TransportError::RequestFailed(err.to_string()))?
+                }
                 "POST" => {
                     let mut req = self
                         .agent
                         .post(&request.url)
-                        .header("Content-Type", "application/json")
+                        .header("Content-Type", content_type)
                         .header("Accept", "application/json");
                     if let Some(token) = &request.bearer_token {
                         req = req.header("Authorization", &format!("Bearer {token}"));
+                    }
+                    for (name, value) in &request.extra_headers {
+                        req = req.header(name.as_str(), value.as_str());
+                    }
+                    req.send(request.body.as_slice())
+                        .map_err(|err| TransportError::RequestFailed(err.to_string()))?
+                }
+                "PUT" => {
+                    let mut req = self
+                        .agent
+                        .put(&request.url)
+                        .header("Content-Type", content_type)
+                        .header("Accept", "application/json");
+                    if let Some(token) = &request.bearer_token {
+                        req = req.header("Authorization", &format!("Bearer {token}"));
+                    }
+                    for (name, value) in &request.extra_headers {
+                        req = req.header(name.as_str(), value.as_str());
+                    }
+                    req.send(request.body.as_slice())
+                        .map_err(|err| TransportError::RequestFailed(err.to_string()))?
+                }
+                "PATCH" => {
+                    let mut req = self
+                        .agent
+                        .patch(&request.url)
+                        .header("Content-Type", content_type)
+                        .header("Accept", "application/json");
+                    if let Some(token) = &request.bearer_token {
+                        req = req.header("Authorization", &format!("Bearer {token}"));
+                    }
+                    for (name, value) in &request.extra_headers {
+                        req = req.header(name.as_str(), value.as_str());
                     }
                     req.send(request.body.as_slice())
                         .map_err(|err| TransportError::RequestFailed(err.to_string()))?
@@ -193,6 +362,8 @@ pub mod rustls_http {
             let status = response.status().as_u16();
             let body = response
                 .body_mut()
+                .with_config()
+                .limit(MAX_PSP_RESPONSE_BYTES)
                 .read_to_vec()
                 .map_err(|err| TransportError::RequestFailed(format!("read body: {err}")))?;
 

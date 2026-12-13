@@ -5,3 +5,46 @@ export type Dashboard = { documents: Document[]; tasks: Document[]; counts: { do
 export type AuditEvent = { seq: number; previous: string; hash: string; event: { at: string; actor: string; action: string; documentId: string; details: Record<string, unknown> } };
 export type BillingState = { tenantId: string; customerId: string | null; plan: string | null; status: string; anchoringAllowed: boolean };
 export const stateNames: Record<string, string> = { draft: 'Rascunho', review: 'Em revisão', reviewed: 'Revisado', approved: 'Aprovado', anchoring: 'Reconciliação pendente', published: 'Publicado' };
+export type BillingUsageBucket = { bucket: string; units: number };
+export type BillingUsageResponse = {
+  schema: string;
+  source: 'local' | 'cloud';
+  tenantId: string;
+  plan: string | null;
+  planName: string | null;
+  status: string;
+  anchoringAllowed: boolean;
+  customerId: string | null;
+  granularity: 'day' | 'month';
+  from: string;
+  to: string;
+  currency: string;
+  totalUnits: number;
+  includedUnits: number;
+  overageUnits: number;
+  quotaUtilizationPct: number;
+  monthlyBaseMinor: number;
+  unitPriceMinor: number;
+  overageCostMinor: number;
+  estimatedCostMinor: number;
+  buckets: BillingUsageBucket[];
+};
+export type BillingInvoiceRow = {
+  id: string;
+  status: string;
+  currency: string;
+  totalMinor: number;
+  createdAt: string | null;
+  dueDate: string | null;
+  settledAt: string | null;
+  periodStart: string | null;
+  periodEnd: string | null;
+};
+export type BillingInvoicesResponse = {
+  schema: string;
+  source: 'local' | 'cloud';
+  tenantId: string;
+  invoices: BillingInvoiceRow[];
+  nextCursor: string | null;
+  hasMore: boolean;
+};

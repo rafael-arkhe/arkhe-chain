@@ -1,48 +1,46 @@
-# Execution adapter — 2026-11-18
+# Adaptador de execução — 2026-11-18
 
-An agent (a Claude skill, a computer-use harness, a cron wrapper) runs a task
-and produces an artifact. The adapter decides whether that counts: it runs one
-deterministic invariant over the finished run and either commits the evidence
-the kernel looks for, or excludes the run with a reason. It never authorizes.
+Um agente (uma skill Claude, um harness de computer-use, um wrapper cron) executa uma
+tarefa e produz um artefato. O adaptador decide se isso conta: ele executa um invariante
+determinístico sobre a execução concluída e confirma a evidência que o kernel procura, ou
+exclui a execução com uma razão. Ele nunca autoriza.
 
-Crate: `integration/arkhe-exec-adapter`. No change to `arkhe-core`,
-`arkhe-kernel`, `arkhe-governance` or `arkhe-wormgraph` was needed.
+Crate: `integration/arkhe-exec-adapter`. Nenhuma alteração em `arkhe-core`,
+`arkhe-kernel`, `arkhe-governance` ou `arkhe-wormgraph` foi necessária.
 
-## Why no kernel change was needed
+## Por que nenhuma alteração no kernel foi necessária
 
-`ContainmentGate::authorize_admitted` already requires, for a protected
-intent, a precise shape:
+`ContainmentGate::authorize_admitted` já exige, para uma intenção protegida, um formato preciso:
 
-| Requirement (kernel) | What the adapter puts there |
+| Requisito (kernel) | O que o adaptador coloca ali |
 |---|---|
-| exactly one `SourceReport` context entry | digest of the run report, which binds the runner identity, the execution id and the artifact |
-| exactly one `AnalysisRecord` context entry, admitted in the store under that hash, `kind = "WorkerExecutionRecord"`, `subject = source` | the record of the invariant run |
-| `worker.input_digest == source` | the invariant read that run, and no other |
-| `worker.output_digest == intent.parameters_digest` | the proposed transition *is* the verdict: `{invariant_id, invariant_version, source, output}` |
-| `required_worker_evidence` allows `worker.module_id` | `InvariantProfile`: one invariant module per task class, nothing by default |
-| `required_worker_evidence` allows `worker.operation` | `Analyze` only |
+| exatamente uma entrada de contexto `SourceReport` | digest do relatório de execução, que vincula a identidade do runner, o ID de execução e o artefato |
+| exatamente uma entrada de contexto `AnalysisRecord`, admitida no armazenamento sob esse hash, `kind = "WorkerExecutionRecord"`, `subject = source` | o registro da execução do invariante |
+| `worker.input_digest == source` | o invariante leu aquela execução, e nenhuma outra |
+| `worker.output_digest == intent.parameters_digest` | a transição proposta *é* o veredito: `{invariant_id, invariant_version, source, output}` |
+| `required_worker_evidence` permite `worker.module_id` | `InvariantProfile`: um módulo de invariante por classe de tarefa, nada por padrão |
+| `required_worker_evidence` permite `worker.operation` | apenas `Analyze` |
 
-The last two rows are the whole argument. An agent reporting its own work
-carries `Execute`, and `Execute` is never allowed, so an unchecked model output
-cannot authorize anything — it is rejected as `operation not allowed`. A task
-class governance never opted in to has no evidence requirement at all, and the
-kernel rejects it as `missing worker evidence policy`. The unknown is excluded,
-not waved through.
+As duas últimas linhas resumem todo o argumento. Um agente reportando o próprio trabalho
+carrega `Execute`, e `Execute` nunca é permitido, de modo que uma saída de modelo não verificada
+não pode autorizar nada — ela é rejeitada como `operation not allowed`. Uma classe de tarefa
+à qual a governança nunca aderiu não possui nenhum requisito de evidência, e o kernel a rejeita
+como `missing worker evidence policy`. O desconhecido é excluído, não liberado.
 
-## The honest boundary
+## A fronteira honesta
 
-The adapter makes the verifiable fraction of a job explicit: **the tasks for
-which someone can write a decidable invariant.** For those, admission is
-mechanical. For the rest, the adapter returns `Exclusion` and the human decides.
-It produces no number and no estimate of how much of a job that is.
+O adaptador torna explícita a fração verificável de um trabalho: **as tarefas para as quais
+alguém consegue escrever um invariante decidível.** Para essas, a admissão é mecânica. Para o
+restante, o adaptador retorna `Exclusion` e o humano decide. Ele não produz nenhum número nem
+estimativa de quanto de um trabalho isso representa.
 
-An invariant must be a pure function of the run report and the artifact. An
-auditor replays `Invariant::check` and recomputes every digest; an invariant
-that reads the clock, the network or the filesystem silently breaks that, and
-with it the only reason the admission means anything. That requirement is
-documented on the trait and is *not* enforced by the type system.
+Um invariante deve ser uma função pura do relatório de execução e do artefato. Um auditor
+reexecuta `Invariant::check` e recalcula cada digest; um invariante que leia o relógio, a rede
+ou o sistema de arquivos quebra isso silenciosamente e, com isso, a única razão pela qual a
+admissão significa algo. Esse requisito está documentado no trait e *não* é imposto pelo sistema
+de tipos.
 
-## Observed
+## Observado
 
 `cargo test -p arkhe-exec-adapter`, 2026-11-18, local:
 
@@ -61,310 +59,290 @@ test an_identical_retry_is_idempotent ... ok
 test result: ok. 9 passed; 0 failed
 ```
 
-Each case ends at the kernel, not at the adapter: an admission the kernel would
-reject is not an admission. `invariant_holds_and_the_kernel_authorizes` is the
-only case that reaches `AuthorizationDecision::Allow`.
+Cada caso termina no kernel, não no adaptador: uma admissão que o kernel rejeitaria não é uma
+admissão. `invariant_holds_and_the_kernel_authorizes` é o único caso que chega a
+`AuthorizationDecision::Allow`.
 
-Also observed, same date:
+Também observado, na mesma data:
 `cargo check -p arkhe-kernel -p arkhe-wormgraph -p arkhe-governance -p arkhe-runtime --all-targets`
-exits 0. `cargo clippy` over this crate cannot complete: it fails earlier in
+encerra com 0. `cargo clippy` sobre este crate não consegue concluir: ele falha antes em
 `verification/crates/arkhe-verify-core/src/provenance_broker.rs:209`
-(`needless_lifetimes`), an untracked file from work in progress on this branch.
+(`needless_lifetimes`), um arquivo não rastreado de trabalho em andamento nesta branch.
 
-## Not done
+## Não feito
 
-- **No executor.** Nothing here launches a skill or a computer-use session. The
-  adapter takes a finished run; capturing one is the caller side, and it is
-  plain Claude with no Arkhe in it.
-- **The profile is hardcoded in the binary.** `POST /v1/tasks` exists — see
-  below — but `main.rs` writes its `InvariantProfile` inline, one task class to
-  one invariant, exactly as unproven as the `DevPolicyResolver` policy beside
-  it. A real deployment supplies a signed profile rather than compiling in which
-  invariant may stand as the analysis for which transition.
-- **One invariant, not a library.** `invariants::NoDirectIdentifier` is real —
-  see below. The others that would matter for actual work (a filed document
-  matching its source record, a migration that round-trips, a payment file
-  reconciling to a total) are not written.
-- **The join is one-sided.** `arkhe-flow` can now discharge
-  `llm_output_unverified` when handed a signed invariant verdict, but nothing
-  turns an `Admission` from this crate into one. `arkhe-exec-adapter` still has
-  no dependency on `arkhe-flow`, and the two digest families are not
-  reconciled: this crate uses blake3 with a domain per object type, while
-  `arkhe-flow` fields are named `*_sha256` and its `is_hex64` only checks the
-  shape — 32 bytes of hex either way. A blake3 digest would fit the field and
-  the name would be a lie. Closing that needs a profile field on the body, or a
-  sha256 of the artifact carried next to the adapter digests.
-- **No anchoring.** Evidence goes to whatever `EvidenceCommitter` the caller
-  passes. The tests use the in-memory `WormGraph`; durability and anchoring are
-  the store concern, unchanged by this crate.
+- **Sem executor.** Nada aqui inicia uma skill ou sessão de computer-use. O adaptador recebe uma
+  execução finalizada; capturá-la é responsabilidade do chamador, sendo Claude puro sem Arkhe.
+- **O perfil está codificado no binário.** `POST /v1/tasks` existe — veja abaixo — mas `main.rs`
+  escreve seu `InvariantProfile` inline, uma classe de tarefa para um invariante, tão não
+  comprovado quanto a política `DevPolicyResolver` ao lado dele. Uma implantação real fornece um
+  perfil assinado em vez de compilar em código qual invariante pode servir de análise para qual
+  transição.
+- **Um invariante, não uma biblioteca.** `invariants::NoDirectIdentifier` é real — veja abaixo.
+  Os demais que importariam para trabalho real (um documento arquivado correspondendo ao seu
+  registro de origem, uma migração que faça round-trip, um arquivo de pagamento reconciliando com
+  um total) não estão escritos.
+- **A junção é unilateral.** `arkhe-flow` agora consegue quitar `llm_output_unverified` quando
+  recebe um veredito de invariante assinado, mas nada transforma uma `Admission` deste crate em
+  um desses vereditos. `arkhe-exec-adapter` ainda não tem dependência em `arkhe-flow`, e as duas
+  famílias de digest não estão reconciliadas: este crate usa `BLAKE3` com um domínio por tipo de
+  objeto, enquanto campos de `arkhe-flow` chamam-se `*_sha256` e seu `is_hex64` verifica apenas o
+  formato — 32 bytes em hex de qualquer maneira. Um digest `BLAKE3` caberia no campo e o nome seria
+  uma mentira. Fechar isso exige um campo de perfil no corpo ou um `SHA-256` do artefato carregado
+  ao lado dos digests do adaptador.
+- **Sem ancoragem.** A evidência vai para qualquer `EvidenceCommitter` que o chamador passar. Os
+  testes usam `WormGraph` em memória; durabilidade e ancoragem são responsabilidade do
+  armazenamento, inalteradas por este crate.
 
-## arkhe-flow: the two missing verifiers
+## `arkhe-flow`: os dois verificadores ausentes
 
-`packaging/core/crates/arkhe-flow` is a separate Cargo workspace, untracked in
-git as of this date, with its own spine: Ed25519 receipts, a Merkle profile,
-admission/commit/anchor bodies. Earlier on 2026-11-18 it did not build. `verify`
-dispatched `"artifact"` to `check_artifact` and `"agent-action"` to
-`check_agent_action` and neither function existed, while `check_admission`,
-`check_commit` and `check_anchor` did — the two payload kinds that carry a model
-output were exactly the two with no verification body. Both are now written,
-under the component names `base_components()` had already reserved for them.
+`packaging/core/crates/arkhe-flow` é um workspace Cargo separado, não rastreado no git nesta
+data, com espinha dorsal própria: recibos Ed25519, um perfil Merkle e corpos de
+admissão/commit/âncora. Mais cedo em 2026-11-18 ele não compilava. `verify` despachava
+`"artifact"` para `check_artifact` e `"agent-action"` para `check_agent_action` e nenhuma das
+funções existia, enquanto `check_admission`, `check_commit` e `check_anchor` existiam — os dois
+tipos de carga útil que carregam saída de modelo eram exatamente os dois sem corpo de verificação.
+Ambos foram escritos agora, sob os nomes de componente que `base_components()` já havia reservado
+para eles.
 
-**`check_artifact`** splits into recomputation and binding. The leaf is rebuilt
-from the four digests the receipt states, and `fold_merkle` must reach the
-stated root: that is `merkle`, which no caller input can influence. Then
-`artifact`, `model`, `data` and `pipeline` tie those digests to bytes the caller
-actually holds. They stay `NOT_PERFORMED` when nothing was supplied, so a
-receipt verified without its files reads INCONCLUSIVE and never PASS.
+**`check_artifact`** divide-se em recálculo e vinculação. A folha é reconstruída a partir dos
+quatro digests declarados pelo recibo, e `fold_merkle` deve atingir a raiz declarada: isso é
+`merkle`, que nenhuma entrada do chamador pode influenciar. Em seguida, `artifact`, `model`,
+`data` e `pipeline` vinculam esses digests aos bytes que o chamador realmente possui. Eles
+permanecem `NOT_PERFORMED` quando nada foi fornecido, de modo que um recibo verificado sem seus
+arquivos resulta em `INCONCLUSIVE` e nunca `PASS`.
 
-**`check_agent_action`** cannot reach PASS, by construction. It binds `plan`,
-`output` and `model` the same way, and `produced` links the action to what
-storage committed: PASS when the supplied artifact digest is the output this
-action signed, FAIL when it is a different one. Then `llm_output` is set to
-`INCONCLUSIVE` with a note — the receipt carries the axiom, this package has no
-invariant checker, so the output is signed, not verified. That mirrors how
-`anchor` stays inconclusive while no anchor client exists. The strongest verdict
-a signed agent action can get is exit code 2.
+**`check_agent_action`** não consegue atingir `PASS`, por construção. Ele vincula `plan`,
+`output` e `model` da mesma forma, e `produced` liga a ação ao que o armazenamento confirmou:
+`PASS` quando o digest de artefato fornecido é a saída que esta ação assinou, `FAIL` quando é
+outro. Então `llm_output` é definido como `INCONCLUSIVE` com uma nota — o recibo carrega o
+axioma, este pacote não tem verificador de invariantes, logo a saída é assinada, não verificada.
+Isso espelha como `anchor` permanece inconclusivo enquanto não existir cliente de âncora. O
+veredito mais forte que uma ação assinada de agente pode obter é código de saída 2.
 
-Which is where the two halves meet. `arkhe-flow` can now say *signed, not
-verified*; `arkhe-exec-adapter` is what would discharge that axiom, because it
-is the piece that holds an invariant verdict. A receipt kind carrying that
-verdict is the join, and it is not written.
+É aí que as duas metades se encontram. `arkhe-flow` agora consegue dizer *assinado, não
+verificado*; `arkhe-exec-adapter` é o que quitaria esse axioma, pois é a peça que detém um
+veredito de invariante. Um tipo de recibo carregando esse veredito é a junção, e ainda não
+estava escrito.
 
-### Observed
+### Observado
 
-`cargo test -p arkhe-flow` in `packaging/core`, 2026-11-18: 12 passed, 0 failed
-— the three that existed plus nine new ones. Five cover `artifact` (a proof that
-folds with every file bound; a resigned root; a leaf index the proof
-contradicts; a receipt with no files in hand; a substituted artifact) and four
-cover `agent-action` (fully bound and still inconclusive; an artifact from
-another run; no link to storage at all; a forged body that drops the axiom,
-refused at the schema before the signature is even checked).
+`cargo test -p arkhe-flow` em `packaging/core`, 2026-11-18: 12 aprovados, 0 falhas — os três que
+existiam mais nove novos. Cinco cobrem `artifact` (uma prova que fecha com todos os arquivos
+vinculados; uma raiz reassinada; um índice de folha contradito pela prova; um recibo sem
+arquivos em mãos; um artefato substituído) e quatro cobrem `agent-action` (totalmente vinculado e
+ainda inconclusivo; um artefato de outra execução; nenhum vínculo com armazenamento; um corpo
+forjado que omite o axioma, recusado no schema antes mesmo de a assinatura ser verificada).
 
-`cargo clippy -p arkhe-flow --all-targets` is clean, after two pre-existing
-`needless_borrow` hits inside `tampered_root_and_fabricated_anchor_fail` were
-fixed; they were blocking clippy for the whole crate. `cargo check --workspace
---all-targets` in `packaging/core` exits 0.
+`cargo clippy -p arkhe-flow --all-targets` está limpo, após duas ocorrências pré-existentes de
+`needless_borrow` dentro de `tampered_root_and_fabricated_anchor_fail` serem corrigidas; elas
+bloqueavam o clippy para todo o crate. `cargo check --workspace --all-targets` em
+`packaging/core` encerra com 0.
 
-`cargo fmt -p arkhe-flow -- --check` still reports a diff, starting at
-`prove_merkle` (`src/lib.rs:148`), which predates this change. The crate is not
-rustfmt-clean, and running `cargo fmt` over it would rewrite unrelated lines, so
-it was left alone.
+`cargo fmt -p arkhe-flow -- --check` ainda reporta um diff, começando em `prove_merkle`
+(`src/lib.rs:148`), anterior a esta alteração. O crate não está limpo para `rustfmt`, e executar
+`cargo fmt` sobre ele reescreveria linhas não relacionadas, então foi deixado intacto.
 
-Not wired: the `arkhe-flow` CLI has no `verify` subcommand, and no way to sign
-an artifact or agent-action receipt. Both kinds are reachable from the library
-only.
+Não conectado: a CLI de `arkhe-flow` não tem subcomando `verify` nem forma de assinar um recibo
+`artifact` ou `agent-action`. Ambos os tipos são acessíveis apenas pela biblioteca.
 
-## The join: a verdict receipt that discharges the axiom
+## A junção: um recibo de veredito que quita o axioma
 
-An agent action could not reach PASS. That was correct but terminal: the axiom
-had nothing that could ever clear it. The join is a fourth receipt kind,
-`invariant`, signed by a fourth role of the same name, stating that one
-invariant ran over one agent action and held.
+Uma ação de agente não conseguia atingir `PASS`. Isso era correto, porém terminal: o axioma não
+tinha nada que pudesse quitá-lo. A junção é um quarto tipo de recibo, `invariant`, assinado por
+um quarto papel de mesmo nome, declarando que um invariante executou sobre uma ação de agente e
+se manteve verdadeiro.
 
-The axiom on the agent action is **never rewritten**. Discharging it is a
-separate statement by a separate key, so an agent cannot clear itself. Three
-things enforce that, independently:
+O axioma na ação de agente **nunca é reescrito**. Quitá-lo é uma declaração separada por uma
+chave separada, de modo que um agente não pode liberar a si mesmo. Três mecanismos impõem isso
+de forma independente:
 
-- `check_role` accepts the new role, and `sign_body` refuses when the secret
-  role does not match the body issuer, so the `flow` key cannot sign a verdict.
-- `check_signer` looks the issuer up in the trust roster, so a verdict forged
-  with the `flow` key past `sign_body` fails on the key.
-- `emit_gate0` still writes a three-role fixture. A roster that does not
-  deliberately list the invariant role cannot be discharged against at all.
+- `check_role` aceita o novo papel, e `sign_body` recusa quando o papel do segredo não corresponde
+  ao emissor do corpo, portanto a chave `flow` não pode assinar um veredito.
+- `check_signer` busca o emissor na lista de confiança (trust roster), logo um veredito forjado
+  com a chave `flow` além de `sign_body` falha na chave.
+- `emit_gate0` ainda grava uma fixture de três papéis. Uma lista que não inclua deliberadamente o
+  papel `invariant` não pode ser quitada de forma alguma.
 
-`action_id` is the agent-action receipt id, which is the hash of its signed
-body, so naming it binds that plan, output, model and agent id at once.
-`output_sha256` repeats the output the invariant read, and `verify` checks the
-repetition rather than trusting it — the test
-`a_verdict_that_checked_another_output_is_refused` exists because unchecked
-redundancy is a hole.
+`action_id` é o ID do recibo `agent-action`, que é o hash de seu corpo assinado, de modo que
+nomeá-lo vincula plano, saída, modelo e ID do agente de uma só vez. `output_sha256` repete a
+saída que o invariante leu, e `verify` verifica a repetição em vez de confiar nela — o teste
+`a_verdict_that_checked_another_output_is_refused` existe porque redundância não verificada é
+uma brecha.
 
-`held: false` is a legitimate receipt. A refused run is worth signing, and a
-verdict that did not hold discharges nothing: `llm_output` goes to FAIL, not
-INCONCLUSIVE, because a verdict was presented and it says no.
+`held: false` é um recibo legítimo. Vale assinar uma execução recusada, e um veredito que não se
+manteve não quita nada: `llm_output` vai para `FAIL`, não `INCONCLUSIVE`, porque um veredito foi
+apresentado e disse não.
 
-### What this deliberately does not decide
+### O que isto deliberadamente não decide
 
-Nothing here judges whether an invariant is an adequate test of a task.
-`arkhe-flow` has no governance profile; that lives in `InvariantProfile` on the
-kernel side. So the discharge requires the caller to name the invariant it
-demands, through `expect_invariant`, exactly the way `expect_purpose` already
-works for the trust roster. A caller who names none gets INCONCLUSIVE even
-holding a perfectly valid verdict — `a_verdict_nobody_asked_for_stays_inconclusive`.
-The policy question is pushed back to the caller rather than settled by a
-signature.
+Nada aqui julga se um invariante é um teste adequado para uma tarefa. `arkhe-flow` não tem perfil
+de governança; isso vive em `InvariantProfile` no lado do kernel. Assim, a quitação exige que o
+chamador nomeie o invariante exigido por meio de `expect_invariant`, exatamente como
+`expect_purpose` já funciona para a lista de confiança. Um chamador que não nomeie nenhum recebe
+`INCONCLUSIVE` mesmo possuindo um veredito perfeitamente válido —
+`a_verdict_nobody_asked_for_stays_inconclusive`. A questão de política é devolvida ao chamador
+em vez de ser resolvida por uma assinatura.
 
-`check_invariant`, which verifies a verdict receipt on its own, does not
-consult `expect_invariant` either: whether this is the right invariant is a
-question about the action it discharges, and it is asked there.
+`check_invariant`, que verifica um recibo de veredito isoladamente, também não consulta
+`expect_invariant`: se este é o invariante correto é uma pergunta sobre a ação que ele quita, e
+ela é feita lá.
 
-### Observed
+### Observado
 
-`cargo test --workspace` in `packaging/core`, 2026-11-18: 31 passed, 0 failed
-across five crates, with `arkhe-flow` itself at 22 — the 12 above plus ten for
-the join. Eight cover the discharge (a matching verdict, which is the first and
-only way an agent action reaches exit code 0; a verdict that did not hold; one
-about another action; one that checked another output; one from an invariant the
-caller did not ask for; a valid verdict nobody asked for; one signed by the
-agent key; one from outside the roster) and two cover a verdict receipt
-verified on its own.
+`cargo test --workspace` em `packaging/core`, 2026-11-18: 31 aprovados, 0 falhas em cinco crates,
+com o próprio `arkhe-flow` em 22 — os 12 acima mais dez para a junção. Oito cobrem a quitação
+(um veredito correspondente, que é a primeira e única maneira de uma ação de agente atingir código
+de saída 0; um veredito que não se manteve; um sobre outra ação; um que verificou outra saída; um
+de um invariante que o chamador não pediu; um veredito válido que ninguém pediu; um assinado pela
+chave do agente; um fora da lista de confiança) e dois cobrem um recibo de veredito verificado
+isoladamente.
 
-`cargo clippy -p arkhe-flow --all-targets` is clean.
-`cargo clippy --workspace --all-targets` is not, and neither hit is on a line
-changed here: `crates/arkhe-storage/src/lib.rs:140` (`needless_borrow`) and
-`crates/arkhe-provenance-mcp/src/lib.rs:76` (`question_mark`). The edits to
-those two files were three `None` fields each, where `VerifyInput` grew
-`action_id`, `invariant` and `expect_invariant`.
+`cargo clippy -p arkhe-flow --all-targets` está limpo.
+`cargo clippy --workspace --all-targets` não está, e nenhuma das ocorrências está em linha
+alterada aqui: `crates/arkhe-storage/src/lib.rs:140` (`needless_borrow`) e
+`crates/arkhe-provenance-mcp/src/lib.rs:76` (`question_mark`). As edições nesses dois arquivos
+foram três campos `None` em cada um, onde `VerifyInput` ganhou `action_id`, `invariant` e
+`expect_invariant`.
 
-Wired since: `arkhe_provenance_mcp` carries the fields for every kind, its
-`verify` command takes `--artifact --model --data --pipeline --plan --output
---action --invariant --expect-invariant`, and the MCP tool advertises them. The
-Gate 0 fixture now ships an `artifact`, an `agent-action` and an `invariant`
-receipt, so a third party can reproduce the discharge from files alone —
-`packaging/core/HOW_TO_AUDIT.md`. The `arkhe-flow` CLI itself still has no
-`verify`; it only emits.
+Conectado desde então: `arkhe_provenance_mcp` carrega os campos para cada tipo, seu comando
+`verify` aceita `--artifact --model --data --pipeline --plan --output --action --invariant
+--expect-invariant` e a ferramenta MCP os anuncia. A fixture do Gate 0 agora entrega recibos
+`artifact`, `agent-action` e `invariant`, para que terceiros possam reproduzir a quitação apenas
+a partir dos arquivos — `packaging/core/HOW_TO_AUDIT.md`. A própria CLI de `arkhe-flow` ainda
+não tem `verify`; ela apenas emite.
 
-## The endpoint: POST /v1/tasks
+## O endpoint: `POST /v1/tasks`
 
-`arkhe_runtime::task_admission`, merged into the runtime router beside
-`/v1/runs` and sharing its bearer token.
+`arkhe_runtime::task_admission`, mesclado no roteador do runtime ao lado de `/v1/runs` e
+compartilhando seu bearer token.
 
-The difference between the two is the whole point. `/v1/runs` admits a WER
-saying a run *happened* — `output_digest: ZERO`, no evidence refs — which proves
-a bearer of the token said so. `/v1/tasks` runs the invariant the task names
-over what the run actually produced, and answers with an authorization or an
-exclusion carrying its reason.
+A diferença entre os dois é o ponto central. `/v1/runs` admite um `WER` dizendo que uma execução
+*aconteceu* — `output_digest: ZERO`, sem referências de evidência — o que prova que um portador
+do token afirmou isso. `/v1/tasks` executa o invariante que a tarefa nomeia sobre o que a execução
+realmente produziu, e responde com uma autorização ou uma exclusão acompanhada de sua razão.
 
-`requested_by` is the authenticated actor and is not a body field. A bearer of
-the token cannot propose work as someone else, and because the request is
-`deny_unknown_fields`, trying to send one is a 422 rather than a silent
-override — `a_caller_cannot_name_the_requester`.
+`requested_by` é o ator autenticado e não é um campo do corpo. Um portador do token não pode
+propor trabalho como outra pessoa e, como a requisição tem `deny_unknown_fields`, tentar enviar
+esse campo resulta em 422 em vez de sobrescrita silenciosa —
+`a_caller_cannot_name_the_requester`.
 
-The status codes carry the distinction, so a client that reads only the status
-cannot mistake an exclusion for success:
+Os códigos de status carregam a distinção, de modo que um cliente que leia apenas o status não
+possa confundir uma exclusão com sucesso:
 
 | | |
 |---|---|
-| `200` | ADMITTED. The invariant held and the kernel authorized. The body carries `authorization_ref` and the `analysis`, `source`, `output` and `operation_id` digests an auditor replays from. |
-| `403` | EXCLUDED. Well-formed, understood, refused: a failed invariant, an invariant this process does not have, or a kernel rejection. The body is the reason. |
-| `400` | The request names something unusable — a target that is not a digest, an output that is not hex, an identifier out of range. |
-| `401` / `422` | No token or the wrong one / malformed or unknown fields. |
-| `503` | Evidence could not be committed. Infrastructure, not a verdict about the run, and the store's own reason stays out of the response. |
+| `200` | ADMITTED. O invariante se manteve e o kernel autorizou. O corpo carrega `authorization_ref` e os digests `analysis`, `source`, `output` e `operation_id` a partir dos quais um auditor faz replay. |
+| `403` | EXCLUDED. Bem-formado, compreendido, recusado: um invariante que falhou, um invariante que este processo não possui ou uma rejeição do kernel. O corpo é a razão. |
+| `400` | A requisição nomeia algo inutilizável — um alvo que não é digest, uma saída que não é hex, um identificador fora do intervalo. |
+| `401` / `422` | Sem token ou token errado / campos malformados ou desconhecidos. |
+| `503` | A evidência não pôde ser confirmada. Infraestrutura, não um veredito sobre a execução, e o motivo interno do armazenamento fica fora da resposta. |
 
-### Observed
+### Observado
 
-`cargo test -p arkhe-runtime`, 2026-11-18: 37 passed, 0 failed, 2 ignored (the
-PostgreSQL cases), of which 8 are this endpoint — a suppressed record admitted;
-a record carrying an identifier excluded at 403; an invariant the process does
-not have; a task class outside the profile refused by the kernel with `missing
-worker evidence policy`; three auth cases; a caller trying to name the
-requester; three unusable fields; and a retry reaching the same `operation_id`
-and the same `authorization_ref`.
+`cargo test -p arkhe-runtime`, 2026-11-18: 37 aprovados, 0 falhas, 2 ignorados (os casos
+PostgreSQL), dos quais 8 são deste endpoint — um registro suprimido admitido; um registro
+carregando identificador excluído com 403; um invariante que o processo não possui; uma classe de
+tarefa fora do perfil recusada pelo kernel com `missing worker evidence policy`; três casos de
+autenticação; um chamador tentando nomear o solicitante; três campos inutilizáveis; e uma nova
+tentativa atingindo o mesmo `operation_id` e o mesmo `authorization_ref`.
 
-## The first real invariant
+## O primeiro invariante real
 
-Until `invariants::NoDirectIdentifier`, every `impl Invariant` in the repository
-was in this crate's own tests. The sentence above — that the automatable
-fraction of a job is the part someone can write a decidable invariant for — had
-no instance.
+Até `invariants::NoDirectIdentifier`, toda `impl Invariant` no repositório estava nos próprios
+testes deste crate. A frase acima — de que a fração automatizável de um trabalho é a parte para
+a qual alguém consegue escrever um invariante decidível — não tinha instância.
 
-It is not new code. `arkhe_anonymize::release` was already a pure function of a
-JSON value returning a binary verdict with a closed reason. Wiring it was
-finding it.
+Não é código novo. `arkhe_anonymize::release` já era uma função pura de um valor JSON retornando
+um veredito binário com razão fechada. Conectá-la foi encontrá-la.
 
-`release` suppresses and *then* checks, so the decidable property over an
-agent's output is whether anything **had** to be suppressed: an output needing
-no redaction never carried an identifier. A `Refused` status is worse — a
-pattern survived suppression — and is reported separately. The counters are
-categories, not field names: `labeled` when a field's key is a known identifier
-label, and `cpf`, `email`, `phone` for a value pattern found anywhere, including
-inside free text under an innocuous key. `a_cpf_buried_in_free_text_is_excluded`
-covers that last case, which is the realistic failure: nothing in the field name
-warns anyone.
+`release` suprime e *depois* verifica, de modo que a propriedade decidível sobre a saída de um
+agente é se algo **precisou** ser suprimido: uma saída que não precisa de redação nunca carregou
+um identificador. Um status `Refused` é pior — um padrão sobreviveu à supressão — e é reportado
+separadamente. Os contadores são categorias, não nomes de campo: `labeled` quando a chave de um
+campo é um rótulo conhecido de identificador, e `cpf`, `email`, `phone` para um padrão de valor
+encontrado em qualquer lugar, inclusive dentro de texto livre sob uma chave inócua.
+`a_cpf_buried_in_free_text_is_excluded` cobre este último caso, que é a falha realista: nada no
+nome do campo avisa ninguém.
 
-**The version is an obligation.** An auditor replays `check` and must reach the
-same verdict, and this one delegates to `arkhe-anonymize`, whose label set
-decides it. Changing that set changes the verdict for the same bytes, so
-`NO_DIRECT_IDENTIFIER_VERSION` has to change with it, or two different checks
-will claim to be the same one. Nothing enforces that; it is a stated obligation.
+**A versão é uma obrigação.** Um auditor reexecuta `check` e deve chegar ao mesmo veredito, e
+este delega para `arkhe-anonymize`, cujo conjunto de rótulos decide o resultado. Alterar esse
+conjunto altera o veredito para os mesmos bytes, logo `NO_DIRECT_IDENTIFIER_VERSION` precisa mudar
+junto, ou duas verificações diferentes alegarão ser a mesma. Nada impõe isso; é uma obrigação
+declarada.
 
-### How it is linked, and why that is an exception
+### Como está vinculado e por que isso é uma exceção
 
-`arkhe-anonymize` lives in `packaging/core`, which the next section says cannot
-be a path dependency of this workspace. This one crate can, because everything
-it inherits with `workspace = true` — `anyhow`, `clap`, `serde`, `serde_json` —
-is also in the root `[workspace.dependencies]`. `arkhe-flow` cannot, because of
-`rand`. So the blocker is per-crate, not absolute: it bites exactly when the
-inner manifest inherits something the outer workspace does not declare.
+`arkhe-anonymize` vive em `packaging/core`, que a próxima seção afirma não poder ser uma
+dependência de caminho deste workspace. Este único crate pode, porque tudo o que ele herda com
+`workspace = true` — `anyhow`, `clap`, `serde`, `serde_json` — também está no
+`[workspace.dependencies]` raiz. `arkhe-flow` não pode, por causa de `rand`. Portanto, o bloqueio
+é por crate, não absoluto: ele ocorre exatamente quando o manifesto interno herda algo que o
+workspace externo não declara.
 
-The direction is worth noting: the monorepo now depends on a crate in the
-packaging bundle, which is backwards if the bundle is meant to be downstream.
-Relocating the suppression engine, or declaring the missing dependencies at the
-root, would both fix that, and both are decisions about how the bundle relates
-to the monorepo.
+Vale notar a direção: o monorepo agora depende de um crate no pacote de empacotamento, o que é
+invertido se o pacote se destina a ser downstream. Realocar o motor de supressão ou declarar as
+dependências ausentes na raiz resolveria isso, e ambas são decisões sobre como o pacote se
+relaciona com o monorepo.
 
-## Emitting the verdict: what the adapter does and does not hold
+## Emitindo o veredito: o que o adaptador detém e o que não detém
 
-`receipt::VerdictClaim` produces the body of an `invariant` receipt from an
-`Admission`. It **does not sign and holds no key.** Signing belongs to the
-invariant role, whose secret is the concern of whoever runs the log, and the
-point of a separate role is that this process cannot clear its own work. An
-emitter that took a key would undo the three layers above in one line.
+`receipt::VerdictClaim` produz o corpo de um recibo `invariant` a partir de uma `Admission`. Ele
+**não assina e não detém nenhuma chave.** Assinar pertence ao papel `invariant`, cujo segredo é
+responsabilidade de quem opera o log, e o sentido de um papel separado é que este processo não
+consiga liberar o próprio trabalho. Um emissor que aceitasse uma chave desfaria as três camadas
+acima em uma única linha.
 
-`held` is not a parameter anywhere. It comes from which constructor ran:
-`from_admission` always `true`, `from_failure` always `false`. A caller cannot
-state it.
+`held` não é parâmetro em lugar algum. Ele vem de qual construtor executou: `from_admission`
+sempre `true`, `from_failure` sempre `false`. Um chamador não pode declará-lo.
 
-`Admission` carries a private field. A struct with one cannot be constructed
-outside its module, so `admit` is the only way to obtain one, and
-`from_admission` is therefore holding something an invariant actually produced
-rather than a value a caller assembled to look like one. That cost the test
-suite a refactor: the adversarial cases used to rebuild an `Admission` with one
-field swapped, and now pass a mutated `WorkIntent` straight to the gate, which
-is what the gate decides on anyway.
+`Admission` carrega um campo privado. Uma struct com campo privado não pode ser construída fora
+de seu módulo, logo `admit` é a única maneira de obter uma, e `from_admission` está, portanto,
+segurando algo que um invariante realmente produziu em vez de um valor que um chamador montou
+para parecer um. Isso custou à suíte de testes uma refatoração: os casos adversariais costumavam
+reconstruir uma `Admission` com um campo trocado, e agora passam um `WorkIntent` mutado
+diretamente ao portão, que é sobre o que o portão decide de qualquer modo.
 
-`from_admission` also recomputes the run digest and compares it to
-`admission.source`, so a verdict cannot be emitted for one run using the bytes
-of another — `a_claim_built_from_another_run_is_refused`. Only
-`Exclusion::InvariantFailed` yields a failure claim; the other exclusions never
-reached a checker, so the invariant role has nothing to say about them.
+`from_admission` também recalcula o digest da execução e o compara com `admission.source`, de modo
+que um veredito não pode ser emitido para uma execução usando os bytes de outra —
+`a_claim_built_from_another_run_is_refused`. Apenas `Exclusion::InvariantFailed` produz uma
+alegação de falha; as outras exclusões nunca chegaram a um verificador, logo o papel `invariant`
+não tem nada a dizer sobre elas.
 
-### The digest families, carried rather than unified
+### As famílias de digest, transportadas em vez de unificadas
 
-The claim carries sha256 of the artifact next to the blake3 the kernel saw, and
-`a_claim_carries_both_digests_of_the_same_bytes` asserts the two differ, so
-neither can be mistaken for the other. This is the cheap reconciliation, not the
-honest one. The honest one is a profile field on the receipt body
-(`digest_algorithm`), so a verifier knows which algorithm it is checking instead
-of inferring it from a field name. That changes the `arkhe-flow` schema and is
-not done.
+A alegação transporta o `SHA-256` do artefato ao lado do `BLAKE3` que o kernel viu, e
+`a_claim_carries_both_digests_of_the_same_bytes` afirma que os dois diferem, de modo que nenhum
+pode ser confundido com o outro. Essa é a reconciliação barata, não a honesta. A honesta é um
+campo de perfil no corpo do recibo (`digest_algorithm`), para que um verificador saiba qual
+algoritmo está checando em vez de inferir pelo nome do campo. Isso altera o schema de `arkhe-flow`
+e não foi feito.
 
-### What is still half
+### O que ainda está pela metade
 
-The two crates cannot be linked by Cargo. `arkhe-flow` is in `packaging/core`,
-`arkhe-exec-adapter` in the root workspace, and both manifests inherit
-dependencies with `workspace = true`, which Cargo resolves against the
-**outermost** workspace: a path dependency from the root into `packaging/core`
-fails with `dependency.rand was not found in workspace.dependencies`, and the
-mirror direction fails the same way on `blake3`, `async-trait` and `thiserror`.
-Observed, 2026-11-18, by adding the dev-dependency and reverting it.
+Os dois crates não podem ser vinculados pelo Cargo. `arkhe-flow` está em `packaging/core`,
+`arkhe-exec-adapter` no workspace raiz, e ambos os manifestos herdam dependências com
+`workspace = true`, que o Cargo resolve contra o workspace **mais externo**: uma dependência de
+caminho da raiz para `packaging/core` falha com
+`dependency.rand was not found in workspace.dependencies`, e a direção oposta falha da mesma
+forma em `blake3`, `async-trait` e `thiserror`. Observado em 2026-11-18, ao adicionar a
+`dev-dependency` e revertê-la.
 
-So no single test crosses admission, emission and consumption. The body shape is
-asserted literally in `tests/flow_receipt.rs` and enforced on the other side by
-`require_keys` in the `invariant` arm of `arkhe_flow::validate_body` — a drift
-between the two would be caught by neither. A vector read by both suites would
-catch it, and does not exist. Closing it properly means making `packaging/core`
-a member of the root workspace, or pinning explicit versions in one of the two
-manifests; both are decisions about how the bundle relates to the monorepo.
+Portanto, nenhum teste único atravessa admissão, emissão e consumo. O formato do corpo é afirmado
+literalmente em `tests/flow_receipt.rs` e imposto do outro lado por `require_keys` no ramo
+`invariant` de `arkhe_flow::validate_body` — uma divergência entre os dois não seria capturada por
+nenhum deles. Um vetor lido por ambas as suítes capturaria isso, e não existe. Fechar isso
+corretamente significa tornar `packaging/core` membro do workspace raiz ou fixar versões
+explícitas em um dos dois manifestos; ambas são decisões sobre como o pacote se relaciona com o
+monorepo.
 
-### Observed
+### Observado
 
-`cargo test -p arkhe-exec-adapter`, 2026-11-18: 14 passed, 0 failed — the 9
-admission cases plus 5 for the emitter (both digests over the same bytes and the
-exact body; a claim from another run; a malformed action id; a `held: false`
-claim from a failed invariant; an exclusion that never reached a checker).
+`cargo test -p arkhe-exec-adapter`, 2026-11-18: 14 aprovados, 0 falhas — os 9 casos de admissão
+mais 5 para o emissor (ambos os digests sobre os mesmos bytes e o corpo exato; uma alegação de
+outra execução; um ID de ação malformado; uma alegação `held: false` de um invariante que falhou;
+uma exclusão que nunca chegou a um verificador).
 
-`cargo clippy -p arkhe-exec-adapter` cannot run: it fails earlier in
+`cargo clippy -p arkhe-exec-adapter` não consegue executar: ele falha antes em
 `verification/crates/arkhe-verify-core/src/provenance_broker.rs:209`
-(`needless_lifetimes`), an untracked file from other work in progress on this
-branch.
+(`needless_lifetimes`), um arquivo não rastreado de outro trabalho em andamento nesta branch.
