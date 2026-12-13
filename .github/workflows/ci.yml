@@ -34,6 +34,7 @@ jobs:
       - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
+      - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
       - run: python scripts/record_gate.py pt-br-locale -- python scripts/check_pt_br_locale.py
       - run: python scripts/record_gate.py static -- make verify-static

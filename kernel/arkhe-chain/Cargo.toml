@@ -33,6 +33,7 @@ sigstore-types = "=0.6.6"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 hex.workspace = true
 arkhe-kernel = { path = "../arkhe-kernel" }
 async-trait.workspace = true

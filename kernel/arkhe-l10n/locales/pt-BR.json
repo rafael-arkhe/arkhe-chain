@@ -50,6 +50,8 @@
   "chain.error.HALT_CONFIG": "Configuração de parada de emergência inválida.",
   "chain.error.P2P": "Erro na camada P2P: {detail}.",
   "chain.error.SNAPSHOT": "Falha ao gerar, validar ou restaurar o snapshot de estado.",
+  "chain.error.ANCHOR_ATTESTATION": "Atestação de ancoragem rejeitada: {detail}.",
+  "chain.error.GATEWAY_AUTH": "Falha de autenticação com o gateway de ancoragem.",
   "http.error.AUTH_REQUIRED": "Autenticação obrigatória.",
   "http.error.OPERATOR_AUTH_REQUIRED": "Autenticação de operador obrigatória.",
   "http.error.INVALID_OPERATOR_IDENTITY": "Identidade de operador inválida.",

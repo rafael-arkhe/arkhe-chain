@@ -53,6 +53,7 @@ members = [
   "verification/arkhe-native-control-lab",
 
   # Integrations & Apps
+  "integration/arkhe-anchor-gateway",
   "integration/arkhe-crm-bridge",
   "integration/arkhe-depin",
   "integration/arkhe-p2p",
