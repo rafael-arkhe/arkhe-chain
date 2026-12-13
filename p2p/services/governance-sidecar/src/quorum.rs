@@ -121,17 +121,12 @@ impl GovernanceEngine {
             config.human_operators.clone(),
             config.human_quorum_threshold,
         )?;
-        let trusted_telemetry_pubkeys = if config.trusted_telemetry_pubkeys.is_empty() {
-            let mut keys: Vec<[u8; 32]> =
-                config.validators.values().map(|vk| vk.to_bytes()).collect();
-            let sidecar_pk = config.sidecar_signing_key.verifying_key().to_bytes();
-            if !keys.contains(&sidecar_pk) {
-                keys.push(sidecar_pk);
-            }
-            keys
-        } else {
-            config.trusted_telemetry_pubkeys
-        };
+        if config.trusted_telemetry_pubkeys.is_empty() {
+            return Err(GovernanceError::InvalidEvidence(
+                "Lista trusted_telemetry_pubkeys não pode ser vazia (fail-closed).".to_string(),
+            ));
+        }
+        let trusted_telemetry_pubkeys = config.trusted_telemetry_pubkeys;
         let convergence_bounds = ConvergenceBounds::default();
         let validator_set = ValidatorSet::new(
             SIDECAR_CHAIN_ID,
@@ -221,9 +216,9 @@ impl GovernanceEngine {
         format!("lease-{runtime_id}-{now}-{}", self.lease_counter)
     }
 
-    /// Evaluates L4 metacognitive profile, teleological constraints, and optional
-    /// canonical `RsiEvidenceBundle`, records the decision in the hash-chained ledger,
-    /// and returns a signed `GateDecisionLease`.
+    /// Avalia perfil metacognitivo L4, restrições teleológicas e `RsiEvidenceBundle`
+    /// obrigatório, registra a decisão no ledger encadeado por hash e retorna um
+    /// `GateDecisionLease` assinado.
     pub fn evaluate_gate(
         &mut self,
         runtime_id: &str,
@@ -233,13 +228,21 @@ impl GovernanceEngine {
         evidence_bundle: Option<&RsiEvidenceBundle>,
     ) -> Result<GateDecisionLease, GovernanceError> {
         let now = current_unix_timestamp();
-        let decision = self
-            .gate
-            .enforce(profile, constraint_outcomes, evidence_bundle);
-        let evidence_hash = decision
-            .evidence_accumulator_hash
-            .clone()
-            .unwrap_or_else(|| Digest32::ZERO.to_hex());
+        let decision = self.gate.enforce_with_checkpoint(
+            Some(checkpoint_digest),
+            profile,
+            constraint_outcomes,
+            evidence_bundle,
+        );
+        let evidence_hash = match &decision.evidence_accumulator_hash {
+            Some(hash) => hash.clone(),
+            None if decision.allowed => {
+                return Err(GovernanceError::InvalidEvidence(
+                    "Decisão aprovada sem evidence_accumulator_hash verificado.".to_string(),
+                ));
+            }
+            None => Digest32::ZERO.to_hex(),
+        };
 
         let ledger_entry = self.ledger.append(
             AuditEventType::GateDecision,
