@@ -4770,6 +4770,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
  "arkhe-health",
+ "arkhe-metacognition",
  "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-telemetry",

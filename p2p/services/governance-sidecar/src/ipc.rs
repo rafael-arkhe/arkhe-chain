@@ -1,8 +1,14 @@
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
 use crate::lease::GateDecisionLease;
 use crate::ledger::AuditLedgerEntry;
-use crate::quorum::{GovernanceEngine, ProposalEvaluationResult};
+use crate::quorum::{
+    GovernanceEngine, ProposalEvaluationResult, WeightGateEvaluationResult,
+    WeightGateStateSnapshot, DEFAULT_WEIGHT_GATE_ID,
+};
 use arkhe_ann_spec::RsiEvidenceBundle;
+use arkhe_metacognition::{
+    GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal, WeightPayload,
+};
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
 };
@@ -10,18 +16,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
 /// Maximum single IPC NDJSON frame size (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Limite máximo estrito (1 MiB) para quadros IPC de propostas de atualização de pesos.
+pub const MAX_WEIGHT_PAYLOAD_BYTES: usize = 1024 * 1024;
+
 /// Versão atual do protocolo IPC do governance-sidecar.
 pub const IPC_PROTOCOL_VERSION: u16 = 2;
 
 fn default_ipc_protocol_version() -> u16 {
     IPC_PROTOCOL_VERSION
+}
+
+fn default_weight_gate_id() -> String {
+    DEFAULT_WEIGHT_GATE_ID.to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,6 +71,27 @@ pub enum IpcRequest {
         proposal_id: String,
         attestations: Vec<HumanQuorumAttestation>,
     },
+    InitWeightGate {
+        runtime_id: String,
+        #[serde(default = "default_weight_gate_id")]
+        gate_id: String,
+        #[serde(default)]
+        policy: WeightGatePolicy,
+        #[serde(default)]
+        initial_weights: Option<WeightPayload>,
+        #[serde(default)]
+        initial_model_hash: Option<String>,
+    },
+    EvaluateWeightProposal {
+        runtime_id: String,
+        #[serde(default = "default_weight_gate_id")]
+        gate_id: String,
+        proposal: WeightGateProposal,
+    },
+    GetWeightGateState {
+        #[serde(default = "default_weight_gate_id")]
+        gate_id: String,
+    },
     GetAuditLedger,
 }
 
@@ -93,6 +127,15 @@ pub enum IpcResponse {
         chain_valid: bool,
         head_hash: String,
         entries: Vec<AuditLedgerEntry>,
+    },
+    WeightGateInitialized {
+        state: WeightGateStateSnapshot,
+    },
+    WeightGateDecision {
+        result: WeightGateEvaluationResult,
+    },
+    WeightGateState {
+        state: WeightGateStateSnapshot,
     },
     Error {
         message: String,
@@ -183,6 +226,39 @@ pub async fn dispatch_request(
                 message: err.to_string(),
             },
         },
+        IpcRequest::InitWeightGate {
+            runtime_id: _,
+            gate_id,
+            policy,
+            initial_weights,
+            initial_model_hash,
+        } => match guard.init_weight_gate(
+            &gate_id,
+            policy,
+            initial_weights.as_ref(),
+            initial_model_hash,
+        ) {
+            Ok(state) => IpcResponse::WeightGateInitialized { state },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::EvaluateWeightProposal {
+            runtime_id,
+            gate_id,
+            proposal,
+        } => match guard.evaluate_weight_proposal(&runtime_id, &gate_id, &proposal) {
+            Ok(result) => IpcResponse::WeightGateDecision { result },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::GetWeightGateState { gate_id } => match guard.weight_gate_state(&gate_id) {
+            Ok(state) => IpcResponse::WeightGateState { state },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
         IpcRequest::GetAuditLedger => {
             let chain_valid = guard.ledger().verify_chain().is_ok();
             IpcResponse::AuditLedger {
@@ -247,15 +323,18 @@ async fn handle_connection(
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
-    let mut line = String::new();
+    let mut raw_line = Vec::new();
 
     loop {
-        line.clear();
-        let n = buf_reader.read_line(&mut line).await?;
+        raw_line.clear();
+        let n = (&mut buf_reader)
+            .take((MAX_IPC_FRAME_BYTES + 1) as u64)
+            .read_until(b'\n', &mut raw_line)
+            .await?;
         if n == 0 {
             break;
         }
-        if line.len() > MAX_IPC_FRAME_BYTES {
+        if raw_line.len() > MAX_IPC_FRAME_BYTES {
             let err_resp = IpcResponse::Error {
                 message: "Quadro IPC excede o limite máximo permitido.".to_string(),
             };
@@ -266,8 +345,36 @@ async fn handle_connection(
             break;
         }
 
-        let response = match serde_json::from_str::<IpcRequest>(line.trim()) {
-            Ok(req) => dispatch_request(&engine, req).await,
+        let line = match std::str::from_utf8(&raw_line) {
+            Ok(s) => s.trim(),
+            Err(err) => {
+                let err_resp = IpcResponse::Error {
+                    message: format!("Quadro IPC UTF-8 inválido: {err}"),
+                };
+                let encoded = serde_json::to_string(&err_resp).unwrap_or_default();
+                writer.write_all(encoded.as_bytes()).await?;
+                writer.write_all(b"\n").await?;
+                writer.flush().await?;
+                continue;
+            }
+        };
+
+        let response = match serde_json::from_str::<IpcRequest>(line) {
+            Ok(req) => {
+                let is_weight_route = matches!(
+                    req,
+                    IpcRequest::InitWeightGate { .. } | IpcRequest::EvaluateWeightProposal { .. }
+                );
+                if is_weight_route && raw_line.len() > MAX_WEIGHT_PAYLOAD_BYTES {
+                    IpcResponse::Error {
+                        message: format!(
+                            "Carga útil de pesos excede o limite máximo permitido ({MAX_WEIGHT_PAYLOAD_BYTES} bytes)."
+                        ),
+                    }
+                } else {
+                    dispatch_request(&engine, req).await
+                }
+            }
             Err(err) => IpcResponse::Error {
                 message: format!("Requisição IPC malformada: {err}"),
             },
