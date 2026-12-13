@@ -127,6 +127,7 @@ async fn main() {
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
+    let drain_timeout = worker_config.drain_timeout;
     let mut outbox_worker: Option<tokio::task::JoinHandle<()>> = None;
     let app = if !brokers.trim().is_empty() {
         use arkhe_ask::events::{
@@ -171,7 +172,7 @@ async fn main() {
         .expect("server error");
     let _ = shutdown_tx.send(true);
     if let Some(handle) = outbox_worker {
-        arkhe_ask::events::drain_outbox_worker(handle, worker_config.drain_timeout).await;
+        arkhe_ask::events::drain_outbox_worker(handle, drain_timeout).await;
     }
     if let Some(provider) = telemetry {
         tokio::task::spawn_blocking(move || provider.shutdown())

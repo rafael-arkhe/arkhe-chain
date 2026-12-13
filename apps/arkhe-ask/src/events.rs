@@ -657,12 +657,13 @@ impl EventPublisher for KafkaBus {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct OutboxWorkerConfig {
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub idle_poll: Duration,
     pub drain_timeout: Duration,
+    pub heartbeat_file: Option<std::path::PathBuf>,
 }
 
 impl Default for OutboxWorkerConfig {
@@ -672,6 +673,7 @@ impl Default for OutboxWorkerConfig {
             max_backoff: Duration::from_secs(30),
             idle_poll: Duration::from_millis(250),
             drain_timeout: Duration::from_secs(10),
+            heartbeat_file: None,
         }
     }
 }
@@ -686,8 +688,29 @@ impl OutboxWorkerConfig {
                 }
             }
         }
+        cfg.heartbeat_file = std::env::var("ARKHE_HEARTBEAT_FILE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
         cfg
     }
+}
+
+fn touch_heartbeat(path: Option<&std::path::Path>) {
+    let Some(path) = path else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = format!("{now}\n");
+    let tmp = path.with_extension("heartbeat.tmp");
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::write(path, payload);
 }
 
 /// Computes capped exponential backoff with equal jitter in `[base / 2, base]`,
@@ -811,6 +834,7 @@ pub fn spawn_outbox_worker<B: OutboxWorkerBackend>(
                             if let Some(lag) = cycle_metrics.consumer_lag {
                                 crate::telemetry::record_kafka_consumer_offset_lag(lag);
                             }
+                            touch_heartbeat(config.heartbeat_file.as_deref());
                             if sleep_or_shutdown(config.idle_poll, &mut shutdown).await {
                                 tracing::info!("proof outbox worker stopped during idle poll");
                                 return;

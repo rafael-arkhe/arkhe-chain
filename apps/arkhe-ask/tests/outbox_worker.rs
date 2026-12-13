@@ -160,12 +160,20 @@ async fn outbox_worker_retries_with_backoff_logs_via_tracing_updates_metrics_and
         succeeded: Arc::clone(&succeeded),
     });
 
+    let heartbeat_path = std::env::temp_dir().join(format!(
+        "arkhe-ask-outbox-heartbeat-{}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&heartbeat_path);
+
     let config = OutboxWorkerConfig {
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(80),
         idle_poll: Duration::from_millis(20),
         drain_timeout: Duration::from_secs(2),
+        heartbeat_file: Some(heartbeat_path.clone()),
     };
+    let drain_timeout = config.drain_timeout;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let started = Instant::now();
@@ -183,11 +191,18 @@ async fn outbox_worker_retries_with_backoff_logs_via_tracing_updates_metrics_and
     );
 
     let _ = shutdown_tx.send(true);
-    let drained = drain_outbox_worker(handle, config.drain_timeout).await;
+    let drained = drain_outbox_worker(handle, drain_timeout).await;
     assert!(
         drained,
         "outbox worker should drain cleanly on watch signal"
     );
+    let heartbeat_raw = std::fs::read_to_string(&heartbeat_path)
+        .expect("healthy outbox cycle should write heartbeat file");
+    assert!(
+        heartbeat_raw.trim().parse::<u64>().unwrap_or(0) > 0,
+        "expected unix timestamp in heartbeat file, got: {heartbeat_raw:?}"
+    );
+    let _ = std::fs::remove_file(&heartbeat_path);
 
     let response = app
         .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
@@ -244,14 +259,16 @@ async fn drain_outbox_worker_bounds_wedged_worker_with_timeout() {
         max_backoff: Duration::from_millis(50),
         idle_poll: Duration::from_millis(10),
         drain_timeout: Duration::from_millis(80),
+        heartbeat_file: None,
     };
+    let drain_timeout = config.drain_timeout;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = spawn_outbox_worker(backend, config, shutdown_rx);
 
     entered.notified().await;
     let _ = shutdown_tx.send(true);
     let start = Instant::now();
-    let drained = drain_outbox_worker(handle, config.drain_timeout).await;
+    let drained = drain_outbox_worker(handle, drain_timeout).await;
     assert!(!drained, "wedged worker must time out rather than hang");
     assert!(
         start.elapsed() < Duration::from_secs(1),
