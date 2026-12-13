@@ -1,16 +1,14 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use arkhe_core::Digest32;
 use arkhe_inference_router::{
-    AttestationProof, RoutedInferenceEnvelope, RoutingError, SemanticInferenceRouter,
-    VerificationContext, VerifiedProofArtifact,
+    verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, SemanticInferenceRouter,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
 
 use crate::health::OmniNodeHealthMonitor;
 use crate::storage::ChunkStorage;
@@ -197,11 +195,7 @@ pub struct OmniNodeServer {
     pub node_id: String,
     pub storage: ChunkStorage,
     pub port: u16,
-    actor: Arc<CommitActorHandle>,
-    snapshot_rx: watch::Receiver<(Digest32, usize)>,
-    verification_ctx: VerificationContext,
-    verification_semaphore: Arc<Semaphore>,
-    config: OmniNodeConfig,
+    router: Arc<RwLock<SemanticInferenceRouter>>,
 }
 
 impl OmniNodeServer {
@@ -240,11 +234,7 @@ impl OmniNodeServer {
             node_id: format!("omninode-{port}"),
             storage,
             port,
-            actor,
-            snapshot_rx,
-            verification_ctx,
-            verification_semaphore: Arc::new(Semaphore::new(config.max_concurrent_verifications)),
-            config,
+            router: Arc::new(RwLock::new(router)),
         }
     }
 
@@ -259,61 +249,33 @@ impl OmniNodeServer {
     }
 
     pub async fn router_snapshot(&self) -> (Digest32, usize) {
-        *self.snapshot_rx.borrow()
+        let router = self.router.read().unwrap_or_else(|e| e.into_inner());
+        (router.current_inference_root(), router.chain_len())
     }
 
-    async fn preview_next_root_from_actor(
-        &self,
-        input_digest: Digest32,
-        output_digest: Digest32,
-    ) -> Result<(Digest32, usize), String> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.actor
-            .cmd_tx
-            .send(CommitActorCommand::PreviewNextRoot {
-                input_digest,
-                output_digest,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| "Ator de commit do OmniNode encerrado".to_string())?;
-        reply_rx
-            .await
-            .map_err(|_| "Ator de commit do OmniNode encerrou antes de responder".to_string())
+    fn record_omninode_metrics(op: &'static str, ok: bool, elapsed: std::time::Duration) {
+        let status = if ok { "ok" } else { "error" };
+        let _ = arkhe_observability::prometheus_handle();
+        metrics::histogram!(
+            "omninode_request_duration_seconds",
+            "service" => "omninode",
+            "op" => op,
+            "status" => status,
+        )
+        .record(elapsed.as_secs_f64());
+        arkhe_observability::record_rpc_request("omninode", op, status, elapsed);
     }
 
-    async fn commit_verified_to_actor(
-        &self,
-        session_id: String,
-        input_digest: Digest32,
-        output_digest: Digest32,
-        expected_chain_len: usize,
-        artifact: VerifiedProofArtifact,
-    ) -> Result<RoutedInferenceEnvelope, String> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.actor
-            .cmd_tx
-            .send(CommitActorCommand::Commit {
-                session_id,
-                input_digest,
-                output_digest,
-                expected_chain_len,
-                artifact: Box::new(artifact),
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| "Ator de commit do OmniNode encerrado".to_string())?;
-        reply_rx
-            .await
-            .map_err(|_| "Ator de commit do OmniNode encerrou antes de confirmar".to_string())?
-            .map_err(|err| err.to_string())
-    }
-
-    /// Verifica se o ator de commit do roteador de inferência semântica responde sem bloqueio.
+    /// Verifica se o roteador de inferência semântica responde sem bloqueio indefinido.
     pub async fn is_router_healthy(&self) -> bool {
-        self.preview_next_root_from_actor(Digest32::ZERO, Digest32::ZERO)
-            .await
-            .is_ok()
+        match self.router.read() {
+            Ok(router) => {
+                let _ = router.current_inference_root();
+                let _ = router.chain_len();
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     pub async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
@@ -328,59 +290,41 @@ impl OmniNodeServer {
             OmniNodeRequest::PreviewNextRoot {
                 input_digest,
                 output_digest,
-            } => match self
-                .preview_next_root_from_actor(input_digest, output_digest)
-                .await
-            {
-                Ok((inference_root, chain_len)) => OmniNodeResponse::NextRoot {
+            } => {
+                let (inference_root, chain_len) = {
+                    let router = self.router.read().unwrap_or_else(|e| e.into_inner());
+                    (
+                        router.preview_next_root(input_digest, output_digest),
+                        router.chain_len(),
+                    )
+                };
+                OmniNodeResponse::NextRoot {
                     inference_root,
                     chain_len,
-                },
-                Err(message) => OmniNodeResponse::Error { message },
-            },
+                }
+            }
             OmniNodeRequest::RouteInference {
                 session_id,
                 input_digest,
                 output_digest,
                 proof,
             } => {
-                let permit = match self.verification_semaphore.acquire().await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        return OmniNodeResponse::Error {
-                            message: "Semáforo de verificação do OmniNode fechado".to_string(),
-                        };
-                    }
+                let prepared = {
+                    let router = self.router.read().unwrap_or_else(|e| e.into_inner());
+                    router.prepare_verification(input_digest, output_digest)
                 };
+                let expected_chain_len = prepared.expected_chain_len();
 
-                let (candidate_root, expected_chain_len) =
-                    if matches!(proof, AttestationProof::Zkml(_)) {
-                        (Digest32::ZERO, self.snapshot_rx.borrow().1)
-                    } else {
-                        match self
-                            .preview_next_root_from_actor(input_digest, output_digest)
-                            .await
-                        {
-                            Ok(preview) => preview,
-                            Err(message) => return OmniNodeResponse::Error { message },
-                        }
-                    };
-
-                let verified = self
-                    .verification_ctx
-                    .verify_proof_async(
-                        &session_id,
-                        input_digest,
-                        output_digest,
-                        candidate_root,
-                        proof,
-                    )
-                    .await;
-
-                drop(permit);
-
-                let artifact = match verified {
-                    Ok(artifact) => artifact,
+                let verified = match verify_prepared_async(
+                    prepared,
+                    &session_id,
+                    input_digest,
+                    output_digest,
+                    proof,
+                )
+                .await
+                {
+                    Ok(verified) => verified,
                     Err(err) => {
                         return OmniNodeResponse::Error {
                             message: err.to_string(),
@@ -388,18 +332,31 @@ impl OmniNodeServer {
                     }
                 };
 
-                match self
-                    .commit_verified_to_actor(
-                        session_id,
+                let result = {
+                    let mut router = self.router.write().unwrap_or_else(|e| e.into_inner());
+                    router.commit_verified(
+                        expected_chain_len,
                         input_digest,
                         output_digest,
-                        expected_chain_len,
-                        artifact,
+                        verified,
                     )
-                    .await
-                {
+                };
+
+                match result {
                     Ok(envelope) => OmniNodeResponse::Routed { envelope },
-                    Err(message) => OmniNodeResponse::Error { message },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            OmniNodeRequest::ChainStatus => {
+                let (inference_root, chain_len) = {
+                    let router = self.router.read().unwrap_or_else(|e| e.into_inner());
+                    (router.current_inference_root(), router.chain_len())
+                };
+                OmniNodeResponse::ChainStatus {
+                    inference_root,
+                    chain_len,
                 }
             }
         }
@@ -428,6 +385,7 @@ impl OmniNodeServer {
                 Err(_) => break,
             };
             if read_bytes > MAX_REQUEST_BYTES {
+                Self::record_omninode_metrics("oversize", false, std::time::Duration::ZERO);
                 let resp = OmniNodeResponse::Error {
                     message: "Requisição excede o tamanho máximo permitido".to_string(),
                 };
@@ -446,9 +404,12 @@ impl OmniNodeServer {
 
             let response = match serde_json::from_str::<OmniNodeRequest>(trimmed) {
                 Ok(req) => server.handle_request(req).await,
-                Err(err) => OmniNodeResponse::Error {
-                    message: format!("Requisição JSON inválida: {err}"),
-                },
+                Err(err) => {
+                    Self::record_omninode_metrics("invalid_json", false, std::time::Duration::ZERO);
+                    OmniNodeResponse::Error {
+                        message: format!("Requisição JSON inválida: {err}"),
+                    }
+                }
             };
 
             match serde_json::to_string(&response) {
@@ -746,23 +707,342 @@ mod tests {
         server_task.await.expect("server join").expect("clean exit");
     }
 
-    struct SlowTrackingTeeBackend {
-        delay: std::time::Duration,
-        active: Arc<std::sync::atomic::AtomicUsize>,
-        peak: Arc<std::sync::atomic::AtomicUsize>,
-        on_drop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    fn test_verified_attestation(
+        quote: &TeeQuote,
+        expected_inference_root: &Digest32,
+    ) -> Result<arkhe_spice::VerifiedTeeAttestation, arkhe_spice::TeeVerificationError> {
+        if quote.vendor != INTEL_TDX_VENDOR {
+            return Err(arkhe_spice::TeeVerificationError::UnsupportedVendor {
+                vendor: quote.vendor.clone(),
+            });
+        }
+        if quote.report_data != *expected_inference_root {
+            return Err(
+                arkhe_spice::TeeVerificationError::ClaimedReportDataMismatch {
+                    expected: *expected_inference_root,
+                    claimed: quote.report_data,
+                },
+            );
+        }
+        Ok(arkhe_spice::VerifiedTeeAttestation {
+            vendor: INTEL_TDX_VENDOR.to_string(),
+            quote_version: 4,
+            report_kind: arkhe_tee::TdReportKind::Td10,
+            mr_td: arkhe_tee::Digest48::from([0xaa; 48]),
+            rtmrs: [arkhe_tee::Digest48::from([0x11; 48]); 4],
+            report_data: arkhe_tee::ReportData64::from(arkhe_tee::derive_report_data(
+                expected_inference_root.as_bytes(),
+            )),
+            tcb_status: "UpToDate".into(),
+            advisory_ids: vec![],
+            collateral_source: arkhe_tee::CollateralSource::LocalCache {
+                path: "test-cache".into(),
+            },
+            collateral_validity: arkhe_tee::CollateralValidity::Fresh,
+            degraded: false,
+            verified_at_unix_us: 1_770_000_000_000_000,
+            quote_digest: arkhe_core::hash_blake3(&quote.raw_quote),
+        })
     }
 
-    impl Drop for SlowTrackingTeeBackend {
-        fn drop(&mut self) {
-            if let Some(ref flag) = self.on_drop {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_read_only_queries_do_not_block_behind_slow_verification() {
+        struct GatedTeeBackend {
+            started_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+            release_rx: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl arkhe_spice::TeeVerifierBackend for GatedTeeBackend {
+            fn verify_quote(
+                &self,
+                quote: &TeeQuote,
+                expected_inference_root: &Digest32,
+            ) -> Result<arkhe_spice::VerifiedTeeAttestation, arkhe_spice::TeeVerificationError>
+            {
+                test_verified_attestation(quote, expected_inference_root)
+            }
+
+            async fn verify_quote_async(
+                &self,
+                quote: &TeeQuote,
+                expected_inference_root: &Digest32,
+            ) -> Result<arkhe_spice::VerifiedTeeAttestation, arkhe_spice::TeeVerificationError>
+            {
+                if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+                self.verify_quote(quote, expected_inference_root)
             }
         }
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let router = SemanticInferenceRouter::with_backends(
+            GatedTeeBackend {
+                started_tx: std::sync::Mutex::new(Some(started_tx)),
+                release_rx: tokio::sync::Mutex::new(Some(release_rx)),
+            },
+            arkhe_spice::ZkmlVerifier::new(),
+        );
+        let server = OmniNodeServer::with_router(ChunkStorage::new(), 0, router);
+        let listener = server.bind_loopback().await.expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn({
+            let server = server.clone();
+            async move { server.serve_until(listener, shutdown_rx).await }
+        });
+
+        let in_d = arkhe_core::hash_blake3(b"slow-in");
+        let out_d = arkhe_core::hash_blake3(b"slow-out");
+        let candidate_root = match send_request(
+            addr,
+            &OmniNodeRequest::PreviewNextRoot {
+                input_digest: in_d,
+                output_digest: out_d,
+            },
+        )
+        .await
+        .expect("initial preview")
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 0);
+                inference_root
+            }
+            other => panic!("expected NextRoot, got {other:?}"),
+        };
+
+        let slow_route_task = tokio::spawn(async move {
+            send_request(
+                addr,
+                &OmniNodeRequest::RouteInference {
+                    session_id: "sess-slow-tee".into(),
+                    input_digest: in_d,
+                    output_digest: out_d,
+                    proof: AttestationProof::Tee(TeeQuote {
+                        vendor: INTEL_TDX_VENDOR.into(),
+                        enclave_measurement: Digest32::ZERO,
+                        report_data: candidate_root,
+                        raw_quote: b"valid-slow-quote".to_vec(),
+                    }),
+                },
+            )
+            .await
+            .expect("slow route request")
+        });
+
+        // Aguarda a verificação lenta entrar em voo (lock já deve ter sido liberado)
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+            .await
+            .expect("slow verification must start")
+            .expect("started signal");
+
+        // ChainStatus e PreviewNextRoot devem concluir imediatamente enquanto a verificação está bloqueada
+        let status_resp = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            send_request(addr, &OmniNodeRequest::ChainStatus),
+        )
+        .await
+        .expect("ChainStatus não deve bloquear atrás de verificação TEE lenta")
+        .expect("chain status io");
+        assert!(matches!(
+            status_resp,
+            OmniNodeResponse::ChainStatus { chain_len: 0, .. }
+        ));
+
+        let preview_resp = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            send_request(
+                addr,
+                &OmniNodeRequest::PreviewNextRoot {
+                    input_digest: in_d,
+                    output_digest: out_d,
+                },
+            ),
+        )
+        .await
+        .expect("PreviewNextRoot não deve bloquear atrás de verificação TEE lenta")
+        .expect("preview io");
+        assert!(matches!(
+            preview_resp,
+            OmniNodeResponse::NextRoot { chain_len: 0, .. }
+        ));
+
+        // Libera a verificação lenta e confirma que o commit avança a cadeia para 1
+        let _ = release_tx.send(());
+        let slow_resp = slow_route_task.await.expect("slow route join");
+        assert!(matches!(slow_resp, OmniNodeResponse::Routed { .. }));
+
+        let final_status = send_request(addr, &OmniNodeRequest::ChainStatus)
+            .await
+            .expect("final status");
+        assert!(matches!(
+            final_status,
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len: 1
+            } if inference_root == candidate_root
+        ));
+
+        let _ = shutdown_tx.send(());
+        server_task.await.expect("server join").expect("clean exit");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_parallel_route_inference_and_stale_root_bound_commit_fails_closed() {
+        struct BarrierTeeBackend {
+            barrier: Arc<tokio::sync::Barrier>,
+        }
+
+        #[async_trait::async_trait]
+        impl arkhe_spice::TeeVerifierBackend for BarrierTeeBackend {
+            fn verify_quote(
+                &self,
+                quote: &TeeQuote,
+                expected_inference_root: &Digest32,
+            ) -> Result<arkhe_spice::VerifiedTeeAttestation, arkhe_spice::TeeVerificationError>
+            {
+                test_verified_attestation(quote, expected_inference_root)
+            }
+
+            async fn verify_quote_async(
+                &self,
+                quote: &TeeQuote,
+                expected_inference_root: &Digest32,
+            ) -> Result<arkhe_spice::VerifiedTeeAttestation, arkhe_spice::TeeVerificationError>
+            {
+                tokio::time::timeout(std::time::Duration::from_secs(2), self.barrier.wait())
+                    .await
+                    .expect("duas requisições RouteInference devem verificar em paralelo");
+                self.verify_quote(quote, expected_inference_root)
+            }
+        }
+
+        let router = SemanticInferenceRouter::with_backends(
+            BarrierTeeBackend {
+                barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            },
+            arkhe_spice::ZkmlVerifier::new(),
+        );
+        let server = OmniNodeServer::with_router(ChunkStorage::new(), 0, router);
+        let listener = server.bind_loopback().await.expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn({
+            let server = server.clone();
+            async move { server.serve_until(listener, shutdown_rx).await }
+        });
+
+        let in_a = arkhe_core::hash_blake3(b"parallel-in-a");
+        let out_a = arkhe_core::hash_blake3(b"parallel-out-a");
+        let in_b = arkhe_core::hash_blake3(b"parallel-in-b");
+        let out_b = arkhe_core::hash_blake3(b"parallel-out-b");
+
+        let root_a = match send_request(
+            addr,
+            &OmniNodeRequest::PreviewNextRoot {
+                input_digest: in_a,
+                output_digest: out_a,
+            },
+        )
+        .await
+        .expect("preview a")
+        {
+            OmniNodeResponse::NextRoot { inference_root, .. } => inference_root,
+            other => panic!("expected NextRoot, got {other:?}"),
+        };
+        let root_b = match send_request(
+            addr,
+            &OmniNodeRequest::PreviewNextRoot {
+                input_digest: in_b,
+                output_digest: out_b,
+            },
+        )
+        .await
+        .expect("preview b")
+        {
+            OmniNodeResponse::NextRoot { inference_root, .. } => inference_root,
+            other => panic!("expected NextRoot, got {other:?}"),
+        };
+
+        // Ambas as requisições entram na barreira em paralelo e disputam o commit em chain_len == 0
+        let payload_a = OmniNodeRequest::RouteInference {
+            session_id: "sess-par-a".into(),
+            input_digest: in_a,
+            output_digest: out_a,
+            proof: AttestationProof::Tee(TeeQuote {
+                vendor: INTEL_TDX_VENDOR.into(),
+                enclave_measurement: Digest32::ZERO,
+                report_data: root_a,
+                raw_quote: b"quote-a".to_vec(),
+            }),
+        };
+        let payload_b = OmniNodeRequest::RouteInference {
+            session_id: "sess-par-b".into(),
+            input_digest: in_b,
+            output_digest: out_b,
+            proof: AttestationProof::Tee(TeeQuote {
+                vendor: INTEL_TDX_VENDOR.into(),
+                enclave_measurement: Digest32::ZERO,
+                report_data: root_b,
+                raw_quote: b"quote-b".to_vec(),
+            }),
+        };
+        let req_a = send_request(addr, &payload_a);
+        let req_b = send_request(addr, &payload_b);
+
+        let (resp_a, resp_b) = tokio::join!(req_a, req_b);
+        let resp_a = resp_a.expect("resp a io");
+        let resp_b = resp_b.expect("resp b io");
+
+        let routed_count = [&resp_a, &resp_b]
+            .iter()
+            .filter(|r| matches!(r, OmniNodeResponse::Routed { .. }))
+            .count();
+        let stale_err_count = [&resp_a, &resp_b]
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    OmniNodeResponse::Error { message } if message.contains("InferenceChain")
+                )
+            })
+            .count();
+
+        assert_eq!(routed_count, 1, "apenas um commit root-bound deve vencer");
+        assert_eq!(
+            stale_err_count, 1,
+            "o commit root-bound obsoleto deve falhar fechado com erro de cabeça obsoleta"
+        );
+
+        // InferenceChain deve conter exatamente 1 passo (o commit obsoleto não mutou a cadeia)
+        let status = send_request(addr, &OmniNodeRequest::ChainStatus)
+            .await
+            .expect("chain status");
+        assert!(matches!(
+            status,
+            OmniNodeResponse::ChainStatus { chain_len: 1, .. }
+        ));
+
+        let _ = shutdown_tx.send(());
+        server_task.await.expect("server join").expect("clean exit");
+    }
+
+    struct BenchSlowTeeBackend {
+        delay: std::time::Duration,
     }
 
     #[async_trait::async_trait]
-    impl arkhe_spice::TeeVerifierBackend for SlowTrackingTeeBackend {
+    impl arkhe_spice::TeeVerifierBackend for BenchSlowTeeBackend {
         fn verify_quote(
             &self,
             quote: &TeeQuote,
@@ -773,14 +1053,6 @@ mod tests {
                 return Err(arkhe_spice::TeeVerificationError::UnsupportedVendor {
                     vendor: quote.vendor.clone(),
                 });
-            }
-            if quote.report_data != *expected_inference_root {
-                return Err(
-                    arkhe_spice::TeeVerificationError::ClaimedReportDataMismatch {
-                        expected: *expected_inference_root,
-                        claimed: quote.report_data,
-                    },
-                );
             }
             Ok(arkhe_spice::VerifiedTeeAttestation {
                 vendor: INTEL_TDX_VENDOR.to_string(),
@@ -794,7 +1066,7 @@ mod tests {
                 tcb_status: "UpToDate".into(),
                 advisory_ids: vec![],
                 collateral_source: arkhe_tee::CollateralSource::LocalCache {
-                    path: "test-cache".into(),
+                    path: "bench-cache".into(),
                 },
                 collateral_validity: arkhe_tee::CollateralValidity::Fresh,
                 degraded: false,
@@ -809,432 +1081,159 @@ mod tests {
             expected_inference_root: &Digest32,
         ) -> Result<arkhe_spice::VerifiedTeeAttestation, arkhe_spice::TeeVerificationError>
         {
-            let cur = self
-                .active
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                + 1;
-            self.peak
-                .fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
-            self.active
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             self.verify_quote(quote, expected_inference_root)
         }
     }
 
-    struct SlowTrackingZkmlBackend {
+    struct BenchSlowZkmlBackend {
         delay: std::time::Duration,
-        active: Arc<std::sync::atomic::AtomicUsize>,
-        peak: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl arkhe_spice::ZkmlBackend for SlowTrackingZkmlBackend {
+    impl arkhe_spice::ZkmlBackend for BenchSlowZkmlBackend {
         fn verify(
             &self,
             _proof: &arkhe_spice::ZkmlProof,
             _input_digest: &Digest32,
             _output_digest: &Digest32,
         ) -> Result<(), arkhe_spice::ZkmlError> {
-            let cur = self
-                .active
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                + 1;
-            self.peak
-                .fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(self.delay);
-            self.active
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tcp_status_and_preview_complete_immediately_while_slow_tee_and_zkml_saturate_semaphore(
-    ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::{Duration, Instant};
-
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-
-        let router = SemanticInferenceRouter::with_backends(
-            SlowTrackingTeeBackend {
-                delay: Duration::from_millis(250),
-                active: Arc::clone(&active),
-                peak: Arc::clone(&peak),
-                on_drop: None,
-            },
-            arkhe_spice::ZkmlVerifier::with_backend(SlowTrackingZkmlBackend {
-                delay: Duration::from_millis(250),
-                active: Arc::clone(&active),
-                peak: Arc::clone(&peak),
-            }),
-        );
-
-        let server = OmniNodeServer::with_router_and_config(
-            ChunkStorage::new(),
-            0,
-            router,
-            OmniNodeConfig {
-                max_concurrent_verifications: 2,
-                commit_channel_capacity: 32,
-            },
-        );
-        let listener = server.bind_loopback().await.expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-
-        let (tx, rx) = oneshot::channel();
-        let server_task = tokio::spawn({
-            let server = server.clone();
-            async move { server.serve_until(listener, rx).await }
-        });
-
-        let in_tee = arkhe_core::hash_blake3(b"slow-tee-in");
-        let out_tee = arkhe_core::hash_blake3(b"slow-tee-out");
-        let tee_root = match send_request(
-            addr,
-            &OmniNodeRequest::PreviewNextRoot {
-                input_digest: in_tee,
-                output_digest: out_tee,
-            },
-        )
-        .await
-        .expect("preview tee")
-        {
-            OmniNodeResponse::NextRoot { inference_root, .. } => inference_root,
-            other => panic!("expected NextRoot, got {other:?}"),
-        };
-
-        let tee_req = tokio::spawn(async move {
-            send_request(
-                addr,
-                &OmniNodeRequest::RouteInference {
-                    session_id: "sess-slow-tee".into(),
-                    input_digest: in_tee,
-                    output_digest: out_tee,
-                    proof: AttestationProof::Tee(TeeQuote {
-                        vendor: INTEL_TDX_VENDOR.into(),
-                        enclave_measurement: Digest32::ZERO,
-                        report_data: tee_root,
-                        raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
-                    }),
-                },
-            )
-            .await
-            .expect("tee request")
-        });
-
-        let in_zk = arkhe_core::hash_blake3(b"slow-zk-in");
-        let out_zk = arkhe_core::hash_blake3(b"slow-zk-out");
-        let zk_req = tokio::spawn(async move {
-            send_request(
-                addr,
-                &OmniNodeRequest::RouteInference {
-                    session_id: "sess-slow-zk".into(),
-                    input_digest: in_zk,
-                    output_digest: out_zk,
-                    proof: AttestationProof::Zkml(arkhe_spice::ZkmlProof {
-                        proof_system: "Halo2-KZG".into(),
-                        model_commitment: arkhe_core::hash_blake3(b"slow-model"),
-                        proof_bytes: vec![0x42; 32],
-                    }),
-                },
-            )
-            .await
-            .expect("zkml request")
-        });
-
-        // Wait until both permits are actively occupied by the slow TEE and ZKML verifications
-        let wait_start = Instant::now();
-        while active.load(Ordering::SeqCst) < 2 {
-            assert!(
-                wait_start.elapsed() < Duration::from_secs(2),
-                "timed out waiting for slow verifications to occupy semaphore"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    fn percentile_ms(sorted: &[std::time::Duration], p: f64) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
         }
-        assert_eq!(server.available_verification_permits(), 0);
-
-        // ChainStatus, router_snapshot, and PreviewNextRoot MUST complete immediately (<100ms)
-        let probe_start = Instant::now();
-        let status_resp = send_request(addr, &OmniNodeRequest::ChainStatus)
-            .await
-            .expect("chain status while saturated");
-        assert!(matches!(status_resp, OmniNodeResponse::ChainStatus { .. }));
-
-        let (_snap_root, _snap_len) = server.router_snapshot().await;
-
-        let preview_resp = send_request(
-            addr,
-            &OmniNodeRequest::PreviewNextRoot {
-                input_digest: arkhe_core::hash_blake3(b"probe-in"),
-                output_digest: arkhe_core::hash_blake3(b"probe-out"),
-            },
-        )
-        .await
-        .expect("preview next root while saturated");
-        assert!(matches!(preview_resp, OmniNodeResponse::NextRoot { .. }));
-        let probe_elapsed = probe_start.elapsed();
-        assert!(
-            probe_elapsed < Duration::from_millis(100),
-            "read-only probes stalled behind saturated semaphore: {probe_elapsed:?}"
-        );
-
-        let tee_resp = tee_req.await.expect("tee join");
-        let zk_resp = zk_req.await.expect("zk join");
-        assert!(matches!(zk_resp, OmniNodeResponse::Routed { .. }));
-        // Either TEE committed first (both succeed, len=2) or ZKML committed first (TEE gets stale conflict, len=1)
-        let expected_len = if matches!(tee_resp, OmniNodeResponse::Routed { .. }) {
-            2
-        } else {
-            1
-        };
-        let (_final_root, final_len) = server.router_snapshot().await;
-        assert_eq!(final_len, expected_len);
-        assert_eq!(peak.load(Ordering::SeqCst), 2);
-
-        let _ = tx.send(());
-        server_task.await.expect("server join").expect("clean exit");
+        let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+        sorted[idx.min(sorted.len() - 1)].as_secs_f64() * 1000.0
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn semaphore_bounds_parallel_verifications_and_rejects_stale_root_conflict() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
-
-        let permit_limit = 4usize;
-        let total_requests = 16usize;
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
+    #[ignore = "Benchmark manual de latência e throughput concorrente (executar com --ignored --nocapture)"]
+    async fn bench_concurrent_route_inference_and_chain_status() {
+        let tee_delay = std::time::Duration::from_millis(50);
+        let zkml_delay = std::time::Duration::from_millis(30);
+        let route_concurrency: usize = 16;
+        let status_requests: usize = 64;
 
         let router = SemanticInferenceRouter::with_backends(
-            SlowTrackingTeeBackend {
-                delay: Duration::from_millis(40),
-                active: Arc::clone(&active),
-                peak: Arc::clone(&peak),
-                on_drop: None,
-            },
-            arkhe_spice::ZkmlVerifier::with_backend(SlowTrackingZkmlBackend {
-                delay: Duration::from_millis(30),
-                active: Arc::clone(&active),
-                peak: Arc::clone(&peak),
-            }),
+            BenchSlowTeeBackend { delay: tee_delay },
+            arkhe_spice::ZkmlVerifier::with_backend(BenchSlowZkmlBackend { delay: zkml_delay }),
         );
-
-        let server = OmniNodeServer::with_router_and_config(
-            ChunkStorage::new(),
-            0,
-            router,
-            OmniNodeConfig {
-                max_concurrent_verifications: permit_limit,
-                commit_channel_capacity: 64,
-            },
-        );
-        assert_eq!(server.config().max_concurrent_verifications, permit_limit);
-
+        let server = OmniNodeServer::with_router(ChunkStorage::new(), 0, router);
         let listener = server.bind_loopback().await.expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
-        let (tx, rx) = oneshot::channel();
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let server_task = tokio::spawn({
             let server = server.clone();
-            async move { server.serve_until(listener, rx).await }
+            async move { server.serve_until(listener, shutdown_rx).await }
         });
 
-        let mut tasks = Vec::with_capacity(total_requests);
-        for i in 0..total_requests {
-            let in_d = arkhe_core::hash_blake3(format!("par-in-{i}").as_bytes());
-            let out_d = arkhe_core::hash_blake3(format!("par-out-{i}").as_bytes());
-            let proof = arkhe_spice::ZkmlProof {
-                proof_system: "Halo2-KZG".into(),
-                model_commitment: arkhe_core::hash_blake3(b"par-model"),
-                proof_bytes: vec![0xBB; 32],
-            };
-            tasks.push(tokio::spawn(async move {
-                send_request(
-                    addr,
+        let start = std::time::Instant::now();
+
+        let mut route_handles = Vec::with_capacity(route_concurrency);
+        for i in 0..route_concurrency {
+            let req_addr = addr;
+            route_handles.push(tokio::spawn(async move {
+                let in_d = arkhe_core::hash_blake3(format!("bench-in-{i}").as_bytes());
+                let out_d = arkhe_core::hash_blake3(format!("bench-out-{i}").as_bytes());
+                let proof = if i % 2 == 0 {
+                    AttestationProof::Tee(TeeQuote {
+                        vendor: INTEL_TDX_VENDOR.into(),
+                        enclave_measurement: Digest32::ZERO,
+                        report_data: Digest32::ZERO,
+                        raw_quote: format!("bench-quote-{i}").into_bytes(),
+                    })
+                } else {
+                    AttestationProof::Zkml(arkhe_spice::ZkmlProof {
+                        proof_system: "Halo2-KZG".into(),
+                        model_commitment: arkhe_core::hash_blake3(b"bench-model"),
+                        proof_bytes: vec![0xab; 32],
+                    })
+                };
+                let t0 = std::time::Instant::now();
+                let resp = send_request(
+                    req_addr,
                     &OmniNodeRequest::RouteInference {
-                        session_id: format!("par-sess-{i}"),
+                        session_id: format!("bench-sess-{i}"),
                         input_digest: in_d,
                         output_digest: out_d,
-                        proof: AttestationProof::Zkml(proof),
+                        proof,
                     },
                 )
                 .await
-                .expect("route")
+                .expect("route request");
+                let elapsed = t0.elapsed();
+                assert!(matches!(
+                    resp,
+                    OmniNodeResponse::Routed { .. } | OmniNodeResponse::Error { .. }
+                ));
+                elapsed
             }));
         }
 
-        for t in tasks {
-            let resp = t.await.expect("join");
-            assert!(matches!(resp, OmniNodeResponse::Routed { .. }));
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        let status_start = std::time::Instant::now();
+        let barrier = Arc::new(tokio::sync::Barrier::new(status_requests));
+        let mut status_handles = Vec::with_capacity(status_requests);
+        for _ in 0..status_requests {
+            let req_addr = addr;
+            let b = Arc::clone(&barrier);
+            status_handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let t0 = std::time::Instant::now();
+                let resp = send_request(req_addr, &OmniNodeRequest::ChainStatus)
+                    .await
+                    .expect("chain status request");
+                let elapsed = t0.elapsed();
+                assert!(matches!(resp, OmniNodeResponse::ChainStatus { .. }));
+                elapsed
+            }));
         }
 
-        let observed_peak = peak.load(Ordering::SeqCst);
-        assert!(
-            observed_peak >= 2,
-            "expected concurrent verification > 1, got {observed_peak}"
+        let mut status_latencies = Vec::with_capacity(status_requests);
+        for h in status_handles {
+            status_latencies.push(h.await.expect("status join"));
+        }
+        let status_wall = status_start.elapsed();
+
+        let mut route_latencies = Vec::with_capacity(route_concurrency);
+        for h in route_handles {
+            route_latencies.push(h.await.expect("route join"));
+        }
+        let total_wall = start.elapsed();
+
+        route_latencies.sort();
+        status_latencies.sort();
+
+        let total_reqs = (route_concurrency + status_requests) as f64;
+        println!("=== BENCHMARK CONCORRENTE OMNINODE ===");
+        println!(
+            "RouteInference (n={route_concurrency}): p50={:.2}ms p95={:.2}ms p99={:.2}ms throughput={:.2} req/s",
+            percentile_ms(&route_latencies, 0.50),
+            percentile_ms(&route_latencies, 0.95),
+            percentile_ms(&route_latencies, 0.99),
+            route_concurrency as f64 / total_wall.as_secs_f64(),
         );
-        assert!(
-            observed_peak <= permit_limit,
-            "concurrency {observed_peak} exceeded semaphore limit {permit_limit}"
+        println!(
+            "ChainStatus    (n={status_requests}): p50={:.2}ms p95={:.2}ms p99={:.2}ms throughput={:.2} req/s",
+            percentile_ms(&status_latencies, 0.50),
+            percentile_ms(&status_latencies, 0.95),
+            percentile_ms(&status_latencies, 0.99),
+            status_requests as f64 / status_wall.as_secs_f64(),
         );
-        assert_eq!(server.router_snapshot().await.1, total_requests);
+        println!(
+            "Total          (n={}): wall={:.2}ms throughput={:.2} req/s",
+            route_concurrency + status_requests,
+            total_wall.as_secs_f64() * 1000.0,
+            total_reqs / total_wall.as_secs_f64(),
+        );
 
-        // Two concurrent root-bound TEE proofs built for the same chain_len:
-        // exactly one commits and the second fails closed with optimistic conflict.
-        let in_t1 = arkhe_core::hash_blake3(b"tee-race-1-in");
-        let out_t1 = arkhe_core::hash_blake3(b"tee-race-1-out");
-        let in_t2 = arkhe_core::hash_blake3(b"tee-race-2-in");
-        let out_t2 = arkhe_core::hash_blake3(b"tee-race-2-out");
-
-        let root_t1 = match send_request(
-            addr,
-            &OmniNodeRequest::PreviewNextRoot {
-                input_digest: in_t1,
-                output_digest: out_t1,
-            },
-        )
-        .await
-        .expect("preview t1")
-        {
-            OmniNodeResponse::NextRoot { inference_root, .. } => inference_root,
-            other => panic!("expected NextRoot, got {other:?}"),
-        };
-        let root_t2 = match send_request(
-            addr,
-            &OmniNodeRequest::PreviewNextRoot {
-                input_digest: in_t2,
-                output_digest: out_t2,
-            },
-        )
-        .await
-        .expect("preview t2")
-        {
-            OmniNodeResponse::NextRoot { inference_root, .. } => inference_root,
-            other => panic!("expected NextRoot, got {other:?}"),
-        };
-
-        let req_t1 = OmniNodeRequest::RouteInference {
-            session_id: "race-1".into(),
-            input_digest: in_t1,
-            output_digest: out_t1,
-            proof: AttestationProof::Tee(TeeQuote {
-                vendor: INTEL_TDX_VENDOR.into(),
-                enclave_measurement: Digest32::ZERO,
-                report_data: root_t1,
-                raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
-            }),
-        };
-        let req_t2 = OmniNodeRequest::RouteInference {
-            session_id: "race-2".into(),
-            input_digest: in_t2,
-            output_digest: out_t2,
-            proof: AttestationProof::Tee(TeeQuote {
-                vendor: INTEL_TDX_VENDOR.into(),
-                enclave_measurement: Digest32::ZERO,
-                report_data: root_t2,
-                raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
-            }),
-        };
-        let (r1, r2) = tokio::join!(send_request(addr, &req_t1), send_request(addr, &req_t2));
-        let r1 = r1.expect("race 1");
-        let r2 = r2.expect("race 2");
-        let routed_count = [&r1, &r2]
-            .iter()
-            .filter(|r| matches!(r, OmniNodeResponse::Routed { .. }))
-            .count();
-        let error_count = [&r1, &r2]
-            .iter()
-            .filter(|r| matches!(r, OmniNodeResponse::Error { .. }))
-            .count();
-        assert_eq!(routed_count, 1);
-        assert_eq!(error_count, 1);
-        assert_eq!(server.router_snapshot().await.1, total_requests + 1);
-
-        let _ = tx.send(());
+        let _ = shutdown_tx.send(());
         server_task.await.expect("server join").expect("clean exit");
-    }
-
-    #[tokio::test]
-    async fn serve_until_and_drop_shut_down_commit_actor_cleanly_without_leaking_tasks() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::time::Duration;
-
-        // 1. Shutdown via serve_until stops the commit actor cleanly without hanging
-        let dropped_serve = Arc::new(AtomicBool::new(false));
-        let router_serve = SemanticInferenceRouter::with_backends(
-            SlowTrackingTeeBackend {
-                delay: Duration::from_millis(1),
-                active: Arc::new(AtomicUsize::new(0)),
-                peak: Arc::new(AtomicUsize::new(0)),
-                on_drop: Some(Arc::clone(&dropped_serve)),
-            },
-            arkhe_spice::ZkmlVerifier::new(),
-        );
-        let server = OmniNodeServer::with_router(ChunkStorage::new(), 0, router_serve);
-        let listener = server.bind_loopback().await.expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let (tx, rx) = oneshot::channel();
-        let server_task = tokio::spawn({
-            let server = server.clone();
-            async move { server.serve_until(listener, rx).await }
-        });
-
-        let status = send_request(addr, &OmniNodeRequest::ChainStatus)
-            .await
-            .expect("status");
-        assert!(matches!(
-            status,
-            OmniNodeResponse::ChainStatus { chain_len: 0, .. }
-        ));
-
-        let _ = tx.send(());
-        tokio::time::timeout(Duration::from_secs(2), server_task)
-            .await
-            .expect("serve_until must exit promptly")
-            .expect("server join")
-            .expect("clean exit");
-
-        // Commit actor task was already joined by serve_until
-        assert!(
-            server.actor.task_handle.lock().await.is_none(),
-            "serve_until must join the commit actor task before returning"
-        );
-        // Snapshot remains readable wait-free after shutdown
-        assert_eq!(server.router_snapshot().await.1, 0);
-        // Dropping server releases remaining Arc<dyn TeeVerifierBackend> once connection EOF completes
-        drop(server);
-        let wait_serve = std::time::Instant::now();
-        while !dropped_serve.load(Ordering::SeqCst) {
-            assert!(
-                wait_serve.elapsed() < Duration::from_secs(2),
-                "commit actor or connection handler leaked SemanticInferenceRouter"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        // 2. Dropping OmniNodeServer without calling serve_until also stops the commit actor
-        let dropped_standalone = Arc::new(AtomicBool::new(false));
-        let router_standalone = SemanticInferenceRouter::with_backends(
-            SlowTrackingTeeBackend {
-                delay: Duration::from_millis(1),
-                active: Arc::new(AtomicUsize::new(0)),
-                peak: Arc::new(AtomicUsize::new(0)),
-                on_drop: Some(Arc::clone(&dropped_standalone)),
-            },
-            arkhe_spice::ZkmlVerifier::new(),
-        );
-        let standalone = OmniNodeServer::with_router(ChunkStorage::new(), 0, router_standalone);
-        assert_eq!(standalone.router_snapshot().await.1, 0);
-        drop(standalone);
-
-        let wait_start = std::time::Instant::now();
-        while !dropped_standalone.load(Ordering::SeqCst) {
-            assert!(
-                wait_start.elapsed() < Duration::from_secs(2),
-                "commit actor leaked after OmniNodeServer drop"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
     }
 }

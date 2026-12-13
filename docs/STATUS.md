@@ -12,6 +12,7 @@
 | `salesforce_crm_bridge` — Sandbox & Governança | `READY` | `OPEN` | `OPEN` | `org_compilation_verified=false` (`0` evidências de sandbox) |
 | `onprem_operational_signoffs` — Perfil On-Prem | `READY` | `OPEN` | `OPEN` | `0/6` aprovações operacionais concluídas em `ONPREM-PRODUCTION-PROFILE.md` |
 | `windows_signed_release` — Release Windows Assinada | `READY` | `OPEN` | `OPEN` | `all_actions_pinned=true`, `cosign_job=true`, `0` atestações de release verificadas |
+| `podman_runtime_qualification` — Contenção Podman (22 vetores) | `READY` | `OPEN` | `OPEN` | `runtime_verified=false`, `22/22` vetores catalogados, `0` pacotes assinados |
 <!-- RELEASE_GATES_SUMMARY:END -->
 
 
