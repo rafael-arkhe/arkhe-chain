@@ -218,13 +218,23 @@ async fn auto_accept_is_not_a_governance_or_evidence_bypass() {
             hash: decision.digest(),
         },
     ]);
+    let agi_metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics::from_admitted_worker(&w);
     assert!(
-        matches!(e.gate.authorize_routed_admitted(&i,&w,&e.policy,&e.kernel,&decision,None,20).await,AuthorizationDecision::Reject{reason} if reason.contains("not approved"))
+        matches!(e.gate.authorize_routed_admitted(&i,&w,&e.policy,&e.kernel,&decision,None,20,&agi_metrics).await,AuthorizationDecision::Reject{reason} if reason.contains("not approved"))
     );
     let gate = ContainmentGate::new(Policy);
     assert!(matches!(
-        gate.authorize_routed_admitted(&i, &w, &e.policy, &Store::default(), &decision, None, 20)
-            .await,
+        gate.authorize_routed_admitted(
+            &i,
+            &w,
+            &e.policy,
+            &Store::default(),
+            &decision,
+            None,
+            20,
+            &agi_metrics,
+        )
+        .await,
         AuthorizationDecision::Reject { .. }
     ));
 }

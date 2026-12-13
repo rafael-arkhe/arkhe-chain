@@ -13,7 +13,7 @@ import { PipelineService } from '../services/pipeline.service';
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <mat-icon class="text-amber-400 text-lg">verified</mat-icon>
+            <mat-icon class="text-amber-400 text-lg" svgIcon="verified"></mat-icon>
             Integridade Criptográfica e Relatório Forense JSON
           </h2>
           <p class="text-xs text-slate-400">
@@ -28,7 +28,7 @@ import { PipelineService } from '../services/pipeline.service';
             (click)="copyJson()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition"
           >
-            <mat-icon class="text-sm">{{ copied() ? 'check' : 'content_copy' }}</mat-icon>
+            <mat-icon class="text-sm" [svgIcon]="copied() ? 'check' : 'content_copy'"></mat-icon>
             <span>{{ copied() ? 'Copiado!' : 'Copiar JSON' }}</span>
           </button>
 
@@ -38,7 +38,7 @@ import { PipelineService } from '../services/pipeline.service';
             (click)="downloadJson()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-xs font-mono font-bold transition"
           >
-            <mat-icon class="text-sm">download</mat-icon>
+            <mat-icon class="text-sm" svgIcon="download"></mat-icon>
             <span>Baixar arkhe_report.json</span>
           </button>
         </div>
@@ -75,7 +75,7 @@ import { PipelineService } from '../services/pipeline.service';
       <!-- Hash Architecture Callout -->
       <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 flex items-center justify-between text-[11px] font-mono text-slate-400">
         <div class="flex items-center gap-2">
-          <mat-icon class="text-amber-400 text-sm">lock_clock</mat-icon>
+          <mat-icon class="text-amber-400 text-sm" svgIcon="lock_clock"></mat-icon>
           <span>Integridade da exportação: <strong>SHA-256</strong> sobre o JSON com chaves ordenadas. Arquivos de áudio e MIDI precisam ser verificados com os originais.</span>
         </div>
         <span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 text-[10px]">
@@ -88,7 +88,7 @@ import { PipelineService } from '../services/pipeline.service';
         <div class="p-4 rounded-xl bg-slate-950/80 border border-purple-500/30 space-y-3 font-mono text-xs">
           <div class="flex items-center justify-between">
             <span class="text-purple-400 font-bold flex items-center gap-2">
-              <mat-icon class="text-base text-purple-400">link</mat-icon>
+              <mat-icon class="text-base text-purple-400" svgIcon="link"></mat-icon>
               ANCORAGEM SOLANA DEVNET E RAIZ MMR (PROVA APPEND-ONLY)
             </span>
             <span class="px-2 py-0.5 rounded text-[10px] bg-purple-500/20 text-purple-300 border border-purple-500/30">
@@ -106,7 +106,7 @@ import { PipelineService } from '../services/pipeline.service';
                 class="text-sky-400 hover:text-sky-300 underline break-all flex items-center gap-1"
               >
                 <span>{{ report().anchor?.tx_signature }}</span>
-                <mat-icon class="text-xs shrink-0">open_in_new</mat-icon>
+                <mat-icon class="text-xs shrink-0" svgIcon="open_in_new"></mat-icon>
               </a>
             </div>
 
@@ -119,7 +119,7 @@ import { PipelineService } from '../services/pipeline.service';
           @if (report().c2pa) {
             <div class="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between text-[11px] text-slate-400 gap-2">
               <div class="flex items-center gap-2">
-                <mat-icon class="text-xs text-emerald-400">shield</mat-icon>
+                <mat-icon class="text-xs text-emerald-400" svgIcon="shield"></mat-icon>
                 <span>Manifesto C2PA: <code class="text-slate-200">{{ report().c2pa?.manifest_id }}</code></span>
               </div>
               <div class="flex items-center gap-2">
@@ -136,7 +136,7 @@ import { PipelineService } from '../services/pipeline.service';
         <div class="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
           <div class="flex items-center justify-between">
             <span class="text-slate-400 flex items-center gap-1.5 font-bold">
-              <mat-icon class="text-xs text-amber-400">terminal</mat-icon> CLI de Geração do Pipeline
+              <mat-icon class="text-xs text-amber-400" svgIcon="terminal"></mat-icon> CLI de Geração do Pipeline
             </span>
             <span class="text-[10px] text-slate-500">Python v11</span>
           </div>
@@ -152,7 +152,7 @@ import { PipelineService } from '../services/pipeline.service';
         <div class="p-3.5 rounded-xl bg-slate-950 border border-emerald-900/40 space-y-2">
           <div class="flex items-center justify-between">
             <span class="text-emerald-400 flex items-center gap-1.5 font-bold">
-              <mat-icon class="text-xs text-emerald-400">verified</mat-icon> Verificação Mecânica de Preflight
+              <mat-icon class="text-xs text-emerald-400" svgIcon="verified"></mat-icon> Verificação Mecânica de Preflight
             </span>
             <span class="px-2 py-0.5 rounded text-[10px] bg-emerald-500/20 text-emerald-300 font-bold border border-emerald-500/30">
               VERIFICAÇÃO EXTERNA NÃO EXECUTADA

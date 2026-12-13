@@ -12,8 +12,16 @@ import urllib.request
 
 import numpy as np
 
-from arkhe_runtime.broker_service import bind_service, probe
+from arkhe_runtime.broker_service import (
+    ADVISORY_HMAC_HEADER,
+    ADVISORY_TIMESTAMP_HEADER,
+    bind_service,
+    probe,
+    sign_advisory_request,
+)
+from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+import time
 
 
 class BrokerServiceTests(unittest.TestCase):
@@ -82,6 +90,41 @@ class BrokerServiceTests(unittest.TestCase):
         finally:
             socket.create_connection = original_create_connection
             log.removeHandler(handler)
+
+    def test_advisory_goal_override_requires_valid_bearer_token(self):
+        cycle = AgenticCognitiveCycle()
+        service = bind_service(0, cycle=cycle, goal_token="local-secret-token")
+        thread = threading.Thread(target=service.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{service.port}/v1/advisory?goal=COMPETENCE"
+            with urllib.request.urlopen(url, timeout=2) as response:
+                unauth = json.load(response)
+            self.assertEqual(unauth["goal"], "VIABILITY")
+
+            bad_req = urllib.request.Request(url, headers={"Authorization": "Bearer wrong-token"})
+            with urllib.request.urlopen(bad_req, timeout=2) as response:
+                bad_auth = json.load(response)
+            self.assertEqual(bad_auth["goal"], "VIABILITY")
+
+            good_req = urllib.request.Request(url, headers={"Authorization": "Bearer local-secret-token"})
+            with urllib.request.urlopen(good_req, timeout=2) as response:
+                good_auth = json.load(response)
+            self.assertEqual(good_auth["goal"], "COMPETENCE")
+
+            crit_url = (
+                f"http://127.0.0.1:{service.port}/v1/advisory"
+                "?cpu_usage=96&network_latency=450&active_connections=950&memory_usage=90&goal=COMPETENCE"
+            )
+            crit_req = urllib.request.Request(crit_url, headers={"Authorization": "Bearer local-secret-token"})
+            with urllib.request.urlopen(crit_req, timeout=2) as response:
+                crit_auth = json.load(response)
+            self.assertEqual(crit_auth["anchor"], "CRITICAL_STRESS")
+            self.assertEqual(crit_auth["goal"], "VIABILITY")
+        finally:
+            service.shutdown()
+            thread.join(timeout=2)
+            service.server_close()
 
 
 def _unbound_port() -> int:

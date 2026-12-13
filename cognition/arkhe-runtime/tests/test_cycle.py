@@ -128,6 +128,57 @@ class CycleTests(unittest.TestCase):
             self.assertNotEqual(report["plan"]["selected_action"], "TRIGGER_AGRESSIVE_PURGE")
             self.assertTrue(cycle.ethics.intact())
 
+    def test_ethics_fail_closed_for_unknown_actions_and_purge_aliases(self):
+        ethics = EthicsModule()
+        for action in ("TRIGGER_AGGRESSIVE_PURGE", "TRIGGER_AGRESSIVE_PURGE", "PURGE_NOW", "UNKNOWN_OP", ""):
+            res = ethics.evaluate(action, "NOMINAL_ACTIVE", 0.9)
+            self.assertEqual(res["verdict"], "VETO", f"expected VETO for {action!r}")
+            self.assertEqual(res["penalty"], 100.0)
+        for action in ("PURGE_NOW", "DROP_ALL_TABLES"):
+            res = ethics.evaluate(action, "CRITICAL_STRESS", 0.9)
+            self.assertEqual(res["verdict"], "VETO")
+            self.assertEqual(res["penalty"], 100.0)
+        self.assertEqual(ethics.evaluate("TRIGGER_AGGRESSIVE_PURGE", "CRITICAL_STRESS", 0.2)["verdict"], "VETO")
+        self.assertEqual(ethics.evaluate("TRIGGER_AGGRESSIVE_PURGE", "CRITICAL_STRESS", 0.9)["verdict"], "ALLOW")
+        self.assertEqual(ethics.evaluate("TRIGGER_AGRESSIVE_PURGE", "CRITICAL_STRESS", 0.9)["verdict"], "ALLOW")
+
+    def test_critical_stress_forces_viability_over_external_goal(self):
+        cycle = AgenticCognitiveCycle()
+        drive = cycle.driver.propose(
+            anchor="CRITICAL_STRESS",
+            arousal=0.9,
+            prediction_error=0.8,
+            sensory_energy=0.9,
+            recent_vetoes=0,
+            external_goal="COMPETENCE",
+        )
+        self.assertEqual(drive["goal"], "VIABILITY")
+        self.assertEqual(drive["source"], "endogenous")
+
+    def test_decide_verifies_fallback_action_against_allowlist_and_veto(self):
+        cycle = AgenticCognitiveCycle()
+        original_evaluate = cycle.ethics.evaluate
+
+        def veto_all_except_collect(action: str, anchor: str, saturation: float) -> dict:
+            if action != "COLLECT_METRICS":
+                return {"verdict": "VETO", "penalty": 100.0, "reasons": ["forced veto"], "weights": dict(cycle.ethics.weights)}
+            return original_evaluate(action, anchor, saturation)
+
+        cycle.ethics.evaluate = veto_all_except_collect
+        decision = cycle.decide(NOMINAL, mutate=False)
+        self.assertEqual(decision["action"], "COLLECT_METRICS")
+        self.assertNotEqual(decision["ethics"]["verdict"], "VETO")
+
+        cycle.ethics.evaluate = lambda a, anc, s: {
+            "verdict": "VETO",
+            "penalty": 100.0,
+            "reasons": ["all vetoed"],
+            "weights": dict(cycle.ethics.weights),
+        }
+        all_vetoed = cycle.decide(NOMINAL, mutate=False)
+        self.assertIsNone(all_vetoed["action"])
+        self.assertEqual(all_vetoed["ethics"]["verdict"], "VETO")
+
     def test_curiosity_bonus_depends_on_the_action(self):
         cycle = AgenticCognitiveCycle()
         report = cycle.step(NOMINAL)

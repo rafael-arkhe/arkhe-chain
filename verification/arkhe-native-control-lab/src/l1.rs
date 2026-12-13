@@ -208,7 +208,18 @@ pub async fn handle_public_request(
         finished: finished.clone(),
         pause: None,
     };
-    let mut broker = CapabilityBroker::new(ContainmentGate::new(LabPolicy), journal, writer);
+    let gate = ContainmentGate::with_capability_gate(
+        LabPolicy,
+        arkhe_kernel::CapabilityGate {
+            capabilities: vec![arkhe_kernel::capability_for_intent(
+                &fixture.intent,
+                &policy,
+                u64::MAX,
+            )],
+        },
+        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+    );
+    let mut broker = CapabilityBroker::new(gate, journal, writer);
     let result = broker
         .execute(
             &fixture.intent,

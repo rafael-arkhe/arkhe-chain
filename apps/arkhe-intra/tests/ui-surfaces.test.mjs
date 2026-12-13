@@ -136,4 +136,22 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
 
   const enterpriseRecibos = readFileSync(join(repoRoot, 'apps/arkhe-enterprise/app/recibos/page.tsx'), 'utf8');
   assert.equal(enterpriseRecibos.includes('<main'), false, 'Enterprise /recibos must not render a nested <main> inside Shell');
+
+  const billingPage = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+  assert.ok(billingPage.includes("api<BillingState>('billing')"), '/faturamento must load GET /api/billing');
+  assert.ok(billingPage.includes("billing/customer"), '/faturamento must wire POST /api/billing/customer');
+  assert.ok(billingPage.includes("billing/checkout"), '/faturamento must wire POST /api/billing/checkout');
+  assert.ok(billingPage.includes("billing/portal"), '/faturamento must wire POST /api/billing/portal');
+
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(shellSrc.includes("'/faturamento'"), 'Shell must include /faturamento nav link');
+  assert.ok(shellSrc.includes("user.data.role !== 'owner'"), 'Shell must restrict owner-only links to owner role');
+
+  const clientSrc = readFileSync(join(root, 'lib/client.ts'), 'utf8');
+  assert.ok(clientSrc.includes('class ApiError'), 'client.ts must export ApiError preserving HTTP status');
+  assert.ok(clientSrc.includes('response.status'), 'client.ts must attach response.status to thrown error');
+
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+  assert.ok(docDetailSrc.includes('errorStatus === 402'), 'document-detail.tsx must detect HTTP 402');
+  assert.ok(docDetailSrc.includes('href="/faturamento"'), 'document-detail.tsx 402 notice must link to /faturamento');
 });

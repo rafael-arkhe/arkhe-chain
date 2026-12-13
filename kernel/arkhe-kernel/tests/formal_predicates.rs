@@ -1,4 +1,7 @@
-use arkhe_agent::license_pco;
+use arkhe_verify_core::license_pco;
+#[path = "support/agi_test_gate.rs"]
+mod agi_test_gate;
+
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     formal_proof::*,
@@ -132,6 +135,7 @@ fn base(
 }
 async fn allowed(i: &WorkIntent, w: &WorkerExecutionRecord, p: &Policy, s: &Store) -> bool {
     let pol = binding();
+    let metrics = agi_test_gate::valid_agi_metrics();
     matches!(
         ContainmentGate::with_capability_gate(
             p.clone(),
@@ -140,7 +144,8 @@ async fn allowed(i: &WorkIntent, w: &WorkerExecutionRecord, p: &Policy, s: &Stor
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         )
-        .authorize_admitted(i, w, &pol, s)
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+        .authorize_admitted_with_metrics(i, w, &pol, s, &metrics)
         .await,
         AuthorizationDecision::Allow { .. }
     )
@@ -813,10 +818,12 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
         SqliteDispatchJournal::open(&default_path).unwrap(),
         DefaultOnlyExecutor,
-    );
+    )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
     let default_err = default_broker
         .execute_payment(&di, &dw, &binding(), &ds)
         .await
@@ -857,10 +864,12 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
                     )],
                 },
                 arkhe_kernel::kill_switch_model::EStopState::Nominal,
-            ),
+            )
+            .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
             SqliteDispatchJournal::open(&path).unwrap(),
             Executor(count.clone()),
-        );
+        )
+        .with_agi_metrics(agi_test_gate::valid_agi_metrics());
         assert_eq!(
             broker
                 .execute_payment(&i, &w, &binding(), &s)
@@ -880,10 +889,12 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
         SqliteDispatchJournal::open(&path).unwrap(),
         Executor(count.clone()),
-    );
+    )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
     assert_eq!(
         broker
             .execute_payment(&i, &w, &binding(), &s)
@@ -970,10 +981,12 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
         SqliteDispatchJournal::open(&path).unwrap(),
         Executor(count.clone()),
-    );
+    )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
     assert!(broker
         .execute_payment(&i, &w, &binding(), &s)
         .await

@@ -188,6 +188,9 @@ async fn run_serve(
         bind_restricted_socket, serve_admin_listener, serve_dispatch_listener,
     };
 
+    let _telemetry = arkhe_runtime::telemetry::init("arkhe-capability-broker")
+        .await
+        .unwrap_or(None);
     let broker_euid = enforce_l1_uid_separation(agent_uid)?;
     if allowed_admin_uids.is_empty() {
         allowed_admin_uids.push(broker_euid);
@@ -256,11 +259,7 @@ async fn run_serve(
             )
         }
     };
-    let initial_ks = state
-        .broker
-        .journal()
-        .global_kill_switch_state()
-        .await?;
+    let initial_ks = state.broker.journal().global_kill_switch_state().await?;
 
     let admin_listener = bind_restricted_socket(&admin_socket, 0o600)?;
     let dispatch_listener = bind_restricted_socket(&dispatch_socket, 0o660)?;

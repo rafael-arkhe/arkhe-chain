@@ -10,8 +10,17 @@
 <body class="shortcuts-disabled">
 <a href="#main-content" class="skip-link">Ir para o conteúdo principal</a>
 <header>
-  <button id="themeToggle" type="button" aria-label="Alternar tema claro ou escuro (atalho Alt+Shift+T)" title="Alternar tema (Alt+Shift+T)">🌓</button>
-  <h1>⚡ ARKHE Chladni Cloud + Cathedral v27.0</h1>
+  <div class="header-controls">
+    <button id="themeToggle" type="button" aria-label="Alternar tema claro ou escuro (atalho Alt+Shift+T)" title="Alternar tema (Alt+Shift+T)">🌓</button>
+    <button id="shortcutToggle" type="button" aria-pressed="false" aria-label="Atalhos de teclado de tecla única desligados; ative para usar ou pressione Alt+Shift com a tecla" title="Alternar atalhos de tecla única (quando desligados, use Alt+Shift)">
+      <svg class="shortcut-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+        <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"></path>
+      </svg>
+      <span id="shortcutToggleLabel">Atalhos: Desligados</span>
+    </button>
+  </div>
+  <h1><span aria-hidden="true">⚡</span> ARKHE Chladni Cloud + Cathedral v27.0</h1>
   <p>Painel Telegraph ξM-field | Parâmetros visuais: Ghost 0.577 / Convergência 0.800 | Identidade: não verificada | Observação de telemetria · UI sem autoridade</p>
   <div id="connStatus" role="status" aria-live="polite">
     <span class="status-dot inactive" id="connDot"></span>

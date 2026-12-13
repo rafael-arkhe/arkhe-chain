@@ -4,9 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Opt-in development/test-only feature enabling legacy substring-based RFC 3161 DER
+# fallback and issuer-only CheckpointTrust policies without external TSA/witness quorum.
+dev-insecure-anchors = []
+
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
-arkhe-mmr = { path = "../arkhe-mmr" }
+arkhe-mmr.workspace = true
 blake3.workspace = true
 async-trait.workspace = true
 tokio.workspace = true

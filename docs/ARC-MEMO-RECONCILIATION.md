@@ -1,42 +1,43 @@
-# Offline memo consumption in Rust
+# Consumo offline de memo em Rust
 
-The opt-in profile `arkhe/arc-direct-memo-evidence/v1` consumes raw archived RPC
-responses, not the Python reader's decoded status or its `confidence_score`.
-It supports one direct EOA Memo wrapper frame targeting USDC `transfer()` with
-one native movement and its ERC-20 mirror. Nested or multiple frames/movements
-fail closed. The ordinary reconciliation v1 predicate and existing WorkIntent,
-WER and MMR identities are unchanged.
+O perfil opt-in `arkhe/arc-direct-memo-evidence/v1` consome respostas RPC brutas arquivadas,
+e não o status decodificado do leitor Python nem seu `confidence_score`.
+Ele suporta um quadro wrapper EOA Memo direto mirando `transfer()` de USDC com uma
+movimentação nativa e seu espelho ERC-20. Quadros ou movimentações aninhados ou múltiplos
+falham de forma fail-closed. O predicado ordinário de reconciliação v1 e as identidades
+existentes de `WorkIntent`, `WER` e `MMR` permanecem inalterados.
 
-## What the Rust verifier checks
+## O que o verificador Rust verifica
 
-1. Bounded JSON-RPC envelopes for chain ID, receipt, block and finalized head;
-   only Testnet chain ID 5042002 is supported by this prototype.
-2. Successful receipt, direct Memo target, consistent block hash/number, the
-   transaction at its supplied block index, and matching per-log provenance.
-3. Exactly one BeforeMemo/Memo/native Transfer/ERC-20 mirror, with unique ordered
-   log indices and the same memo frame index.
-4. Strict bounded ABI decoding, indexed addresses, dynamic bytes offset/length
-   and zero padding. Sender, USDC target, native amount and mirror agree. Native
-   values must convert exactly to micro-USDC; mint/burn and zero IDs are rejected.
-5. Ethereum Keccak-256 of reconstructed USDC `transfer(payee, amount)` calldata
-   equals the emitted callDataHash. RustCrypto sha3 0.10.8 is pinned in Cargo.lock;
-   the implementation uses Keccak256, not Sha3_256.
-6. A deterministic Transfer is derived with reference
-   `arc-memo-id:0x` followed by the FULL 64 hex characters of memoId. No prefix,
-   UTF-8 trimming or interpretation of memo text as an invoice ID is performed.
-7. The transfer's source commits the exact evidence response bytes under a new
-   domain. The reconciliation bundle must contain exactly that derived transfer.
-   Ordinary intent/worker/input bindings, predicate reexecution and trusted MMR
-   inclusion are then checked by the existing verifier.
+1. Envelopes JSON-RPC limitados para chain ID, recibo, bloco e cabeça finalizada;
+   apenas o chain ID de Testnet `5042002` é suportado por este protótipo.
+2. Recibo bem-sucedido, alvo Memo direto, hash/número de bloco consistentes, a transação
+   em seu índice de bloco fornecido e proveniência correspondente por log.
+3. Exatamente um `BeforeMemo`/`Memo`/`Transfer` nativo/espelho ERC-20, com índices de log
+   únicos e ordenados e o mesmo índice de quadro de memo.
+4. Decodificação ABI estrita e limitada, endereços indexados, deslocamento/comprimento de
+   bytes dinâmicos e preenchimento com zeros. Remetente, alvo USDC, valor nativo e espelho
+   devem concordar. Valores nativos devem converter exatamente para micro-USDC; mint/burn e
+   IDs zerados são rejeitados.
+5. O Keccak-256 Ethereum do calldata reconstruído de `transfer(payee, amount)` em USDC é igual
+   ao `callDataHash` emitido. `RustCrypto sha3 0.10.8` está fixado em `Cargo.lock`;
+   a implementação usa `Keccak256`, não `Sha3_256`.
+6. Uma `Transfer` determinística é derivada com referência `arc-memo-id:0x` seguida pelos
+   64 caracteres hexadecimais COMPLETOS de `memoId`. Nenhum prefixo, corte UTF-8 ou
+   interpretação do texto do memo como ID de fatura é realizado.
+7. A origem da transferência compromete os bytes exatos de resposta da evidência sob um novo
+   domínio. O pacote de reconciliação deve conter exatamente essa transferência derivada.
+   As vinculações ordinárias de intenção/worker/entrada, a reexecução do predicado e a
+   inclusão MMR confiável são então verificadas pelo verificador existente.
 
-The captured memoId is
+O `memoId` capturado é
 `0x3837656331313461306600000000000000000000000000000000000000000000`.
-The human-readable prefix `87ec114a0f` is its decoded ASCII, not its raw hex value.
-The memo payload is `MeshPort #142`. Neither string establishes a commercial debt.
+O prefixo legível por humanos `87ec114a0f` é seu ASCII decodificado, não seu valor hex bruto.
+A carga útil do memo é `MeshPort #142`. Nenhuma das strings estabelece uma dívida comercial.
 
-## Reproduction
+## Reprodução
 
-Use new output directories. No RPC calls, keys or payments are made by this example:
+Use novos diretórios de saída. Nenhuma chamada RPC, chave ou pagamento é feito por este exemplo:
 
 ```powershell
 cargo test --locked -p arkhe-verify-core --test memo_reconciliation
@@ -44,51 +45,51 @@ cargo run --locked -p arkhe-verify-core --example arc_memo_reconciliation -- dem
 cargo run --locked -p arkhe-verify-core --example arc_memo_reconciliation -- verify output/arc-memo-rust-new/matched/bundle.json output/arc-memo-rust-new/matched/local-trust.json
 ```
 
-The demo locates raw response files through the capture manifest, checks their
-SHA-256 values, and independently decodes them in Rust. File names and read sizes
-are restricted. Archive hashes establish consistency with that supplied manifest,
-not authenticity of the manifest itself. Existing public raw response bytes were
-also retained as offline regression fixtures under `tests/fixtures/arc-memo`.
+A demonstração localiza os arquivos de resposta brutos por meio do manifesto de captura,
+verifica seus valores SHA-256 e os decodifica de forma independente em Rust. Nomes de arquivo
+e tamanhos de leitura são restritos. Hashes de arquivo estabelecem consistência com aquele
+manifesto fornecido, não autenticidade do próprio manifesto. Os bytes públicos de resposta bruta
+existentes também foram mantidos como fixtures offline de regressão em `tests/fixtures/arc-memo`.
 
-The example constructs an explicit SYNTHETIC invoice with the exact derived
-reference, payer, payee, amount and a time window. It produces:
+O exemplo constrói uma fatura SINTÉTICA explícita com referência, pagador, beneficiário, valor
+e janela temporal exatos derivados. Ele produz:
 
-| Case | Result |
+| Caso | Resultado |
 | --- | --- |
-| Real archived memo + corresponding synthetic invoice | Matched |
-| Invoice amount increased by one micro-unit | Partial |
-| Different invoice reference | Unmatched |
-| Different invoice payee | Unmatched |
-| No invoice | Unmatched |
-| Raw memo ID changed after the bundle was committed | Rejected |
+| Memo real arquivado + fatura sintética correspondente | `Matched` |
+| Valor da fatura aumentado em uma micro-unidade | `Partial` |
+| Referência de fatura diferente | `Unmatched` |
+| Beneficiário de fatura diferente | `Unmatched` |
+| Sem fatura | `Unmatched` |
+| ID bruto do memo alterado após o compromisso do pacote | Rejeitado |
 
-The matched memo transaction carries 2 USDC of test value. It is a different
-transaction from the earlier unreferenced 16.17-USDC observation. Both are public
-Testnet observations; neither invoice is a real commercial document.
+A transação de memo correspondida transporta 2 USDC de valor de teste. Trata-se de uma transação
+diferente da observação anterior não referenciada de 16,17 USDC. Ambas são observações públicas
+em Testnet; nenhuma fatura é um documento comercial real.
 
-## Evidence and limits
+## Evidências e limites
 
-[Experiment results](../output/arc-memo-rust-01/results.json),
-[derived observation](../output/arc-memo-rust-01/observation.json), and
-[local test output](../output/arc-memo-rust-01/tests.log) are retained.
+[Resultados do experimento](../output/arc-memo-rust-01/results.json),
+[observação derivada](../output/arc-memo-rust-01/observation.json) e
+[saída de testes locais](../output/arc-memo-rust-01/tests.log) são retidos.
 
-Raw response consumption, deterministic reference derivation and reconciliation
-are implemented. Source identity, consensus signatures, head ancestry/freshness,
-checkpoint issuance and invoice authenticity are NOT independently authenticated.
-Finality remains RPC-reported. The local checkpoint/trusted expectations generated
-alongside each example bundle are demonstration trust, not independently distributed
-authority. A malicious source can fabricate a self-consistent RPC history.
+Consumo de resposta bruta, derivação determinística de referência e reconciliação estão
+implementados. Identidade da origem, assinaturas de consenso, ancestralidade/atualidade da cabeça,
+emissão de checkpoint e autenticidade de fatura NÃO são autenticadas de forma independente.
+A finalidade permanece reportada pelo RPC. O checkpoint local / expectativas confiáveis gerados
+junto a cada pacote de exemplo constituem confiança demonstrativa, não autoridade distribuída
+independente. Uma origem maliciosa pode fabricar um histórico RPC autoconsistente.
 
-The declared invoice fields, document authorship and business mapping still require
-external authority. This profile makes a precise consistency claim, not a
-high/low-confidence score. It does not authorize payments, prevent replay, persist
-in PgWormGraph or anchor externally. A subsequent [targeted mutation audit](ARC-MEMO-MUTATION-AUDIT.md)
-exercised eleven selected mutants and retained two new tests after finding coverage
-gaps in index uniqueness and response-size rejection. All nine original tests
-remain. No universal correctness or commercial demand claim is made.
+Os campos declarados da fatura, a autoria do documento e o mapeamento de negócio ainda exigem
+autoridade externa. Este perfil faz uma alegação precisa de consistência, não uma pontuação de
+alta/baixa confiança. Ele não autoriza pagamentos, não previne replay, não persiste em
+`PgWormGraph` nem ancora externamente. Uma [auditoria de mutação direcionada](ARC-MEMO-MUTATION-AUDIT.md)
+subsequente exercitou onze mutantes selecionados e reteve dois novos testes após encontrar lacunas
+de cobertura na unicidade de índice e na rejeição por tamanho de resposta. Todos os nove testes
+originais permanecem. Nenhuma alegação universal de corretude ou demanda comercial é feita.
 
-A separate [durable PgWormGraph adapter](ARC-MEMO-PERSISTENCE.md) now stores the
-package, observation envelope and graph checkpoint atomically, with live local
-process-crash/recovery evidence. The pure memo verifier itself still performs no
-database writes or external anchoring; the adapter retains the same source and
-synthetic-invoice limitations.
+Um [adaptador durável PgWormGraph](ARC-MEMO-PERSISTENCE.md) separado agora armazena o pacote,
+o envelope de observação e o checkpoint do grafo atomicamente, com evidência local real de
+queda/recuperação de processo. O verificador puro de memo em si continua sem realizar escritas
+em banco de dados ou ancoragem externa; o adaptador mantém as mesmas limitações de origem e
+fatura sintética.

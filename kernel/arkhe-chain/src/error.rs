@@ -95,6 +95,12 @@ pub enum ChainError {
     RpcTimeout,
     #[error("FAIL_CLOSED: RPC_UNAVAILABLE")]
     RpcUnavailable,
+    #[error("FAIL_CLOSED: RPC_AUTH")]
+    RpcAuth,
+    #[error("FAIL_CLOSED: BITCOIN_PROOF: {0}")]
+    BitcoinProof(&'static str),
+    #[error("FAIL_CLOSED: ETHEREUM_PROOF: {0}")]
+    EthereumProof(&'static str),
     #[error("FAIL_CLOSED: EMERGENCY_HALT")]
     EmergencyHalt,
     #[error("FAIL_CLOSED: HALT_CONFIG")]
@@ -103,6 +109,10 @@ pub enum ChainError {
     P2p(&'static str),
     #[error("FAIL_CLOSED: SNAPSHOT")]
     Snapshot,
+    #[error("FAIL_CLOSED: ANCHOR_ATTESTATION: {0}")]
+    AnchorAttestation(&'static str),
+    #[error("FAIL_CLOSED: GATEWAY_AUTH")]
+    GatewayAuth,
 }
 
 impl ChainError {
@@ -156,10 +166,15 @@ impl ChainError {
             Self::RpcAbsent => "RPC_ABSENT",
             Self::RpcTimeout => "RPC_TIMEOUT",
             Self::RpcUnavailable => "RPC_UNAVAILABLE",
+            Self::RpcAuth => "RPC_AUTH",
+            Self::BitcoinProof(_) => "BITCOIN_PROOF",
+            Self::EthereumProof(_) => "ETHEREUM_PROOF",
             Self::EmergencyHalt => "EMERGENCY_HALT",
             Self::HaltConfig => "HALT_CONFIG",
             Self::P2p(_) => "P2P",
             Self::Snapshot => "SNAPSHOT",
+            Self::AnchorAttestation(_) => "ANCHOR_ATTESTATION",
+            Self::GatewayAuth => "GATEWAY_AUTH",
         }
     }
 
@@ -171,7 +186,10 @@ impl ChainError {
             | Self::Attest(detail)
             | Self::AuditBundle(detail)
             | Self::ExternalAnchorRekor(detail)
-            | Self::P2p(detail) => arkhe_l10n::t_fmt_for(locale, &key, &[("detail", detail)]),
+            | Self::P2p(detail)
+            | Self::AnchorAttestation(detail) => {
+                arkhe_l10n::t_fmt_for(locale, &key, &[("detail", detail)])
+            }
             Self::InvalidSealLength { expected, got } => {
                 let expected_str = expected.to_string();
                 let got_str = got.to_string();
@@ -276,10 +294,15 @@ mod tests {
             ChainError::RpcAbsent,
             ChainError::RpcTimeout,
             ChainError::RpcUnavailable,
+            ChainError::RpcAuth,
+            ChainError::BitcoinProof("merkle_mismatch"),
+            ChainError::EthereumProof("storage_mismatch"),
             ChainError::EmergencyHalt,
             ChainError::HaltConfig,
             ChainError::P2p("disconnected"),
             ChainError::Snapshot,
+            ChainError::AnchorAttestation("threshold"),
+            ChainError::GatewayAuth,
         ];
 
         for err in samples {
