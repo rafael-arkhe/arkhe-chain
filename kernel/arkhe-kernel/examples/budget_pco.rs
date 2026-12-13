@@ -1,5 +1,5 @@
 //! Offline proof-carrying budget proposal. Authorizes no real payment.
-use arkhe_agent::budget_pco;
+use arkhe_verify_core::budget_pco;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     output_proof::{BudgetInput, BudgetProof, BudgetSpec},
@@ -139,8 +139,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         proof,
     };
     let gate = ContainmentGate::new(BudgetPolicy(spec));
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
     let authorization = match gate
-        .authorize_admitted(&intent, &worker, &binding, &store)
+        .authorize_admitted_with_metrics(&intent, &worker, &binding, &store, &agi_metrics)
         .await
     {
         AuthorizationDecision::Allow { authorization_ref } => authorization_ref,

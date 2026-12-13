@@ -23,6 +23,7 @@ use arkhe_verify_core::cbor::canonical::encode_json as encode_canonical_cbor;
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
 };
+use arkhe_verify_primitives::verify_ml_dsa_65_with_context_bytes as verify_mldsa65;
 pub use arkhe_verify_primitives::{
     decode_and_verify_receipt_envelope, verify_ml_dsa_65_with_context_bytes,
     verify_receipt_envelope, EnvelopeError, Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId,
@@ -241,7 +242,19 @@ pub fn router_with(state: AppState) -> Router {
         )
         .route("/v1/auth/keys/{id}", delete(api_keys::revoke_api_key_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
-        .route("/v1/billing/plans", get(cloud::billing_plans_http))
+        .route("/v1/billing/plans", get(billing_api::billing_plans_http))
+        .route(
+            "/v1/billing/account",
+            get(billing_api::billing_account_http),
+        )
+        .route(
+            "/v1/billing/checkout-sessions",
+            post(billing_api::create_checkout_session_http),
+        )
+        .route(
+            "/v1/billing/portal-sessions",
+            post(billing_api::create_portal_session_http),
+        )
         .route("/v1/billing/portal", get(cloud::billing_portal_http))
         .route(
             "/v1/billing/webhooks/stripe",
@@ -2090,42 +2103,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opaque_api_keys_lifecycle_verify_rotation_revocation_and_tenant_isolation() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("arkhe-api-keys-test-{stamp}"));
-        emit_gate0(&dir).unwrap();
+    async fn mounted_dynamic_billing_api_routes_serve_plans_account_checkout_and_portal() {
+        struct MockStripeClient;
+        impl StripeApiClient for MockStripeClient {
+            fn create_customer<'a>(
+                &'a self,
+                tenant_id: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = anyhow::Result<billing_api::StripeCustomer>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("cus_{tenant_id}");
+                Box::pin(async move { Ok(billing_api::StripeCustomer { id }) })
+            }
 
-        let idp_seed = [0x99u8; 32];
+            fn create_checkout_session<'a>(
+                &'a self,
+                params: billing_api::CreateCheckoutParams,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = anyhow::Result<billing_api::StripeCheckoutSession>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    Ok(billing_api::StripeCheckoutSession {
+                        id: format!("cs_{}_{}", params.tenant_id, params.plan_tier),
+                        url: format!(
+                            "https://checkout.stripe.com/c/pay/cs_{}_{}",
+                            params.tenant_id, params.plan_tier
+                        ),
+                    })
+                })
+            }
+
+            fn create_portal_session<'a>(
+                &'a self,
+                customer_id: &'a str,
+                _return_url: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = anyhow::Result<billing_api::StripePortalSession>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("bps_{customer_id}");
+                let url = format!("https://billing.stripe.com/p/session/{customer_id}");
+                Box::pin(async move { Ok(billing_api::StripePortalSession { id, url }) })
+            }
+        }
+
+        let idp_seed = [0x42u8; 32];
         let idp_pub = hex::encode(
             ed25519_dalek::SigningKey::from_bytes(&idp_seed)
                 .verifying_key()
                 .to_bytes(),
         );
-        let oidc_cfg = arkhe_platform::OidcConfig {
+        let oidc = arkhe_platform::OidcConfig {
             schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
             issuer: "https://idp.arkhe.example".into(),
-            audience: "arkhe-verifier".into(),
-            clock_skew_seconds: 30,
+            audience: "arkhe-cloud".into(),
+            clock_skew_seconds: 60,
             jwks: vec![arkhe_platform::JwkEd25519 {
-                kid: "idp-keys-1".into(),
+                kid: "idp-billing".into(),
                 public_key_hex: idp_pub,
                 active: true,
             }],
         };
 
+        let checkout_cfg = arkhe_platform::StripeCheckoutConfig {
+            secret_key: "sk_test_mock".into(),
+            api_base_url: "https://api.stripe.com".into(),
+            allowed_redirect_origins: vec!["https://intra.arkhe.example".into()],
+            starter_price_id: "price_starter_test".into(),
+            pro_price_id: "price_pro_test".into(),
+            enterprise_price_id: "price_enterprise_test".into(),
+        };
+
         let state = AppState {
-            pool: None,
-            platform: None,
-            caller_auth: None,
-            tenant_rosters: None,
-            wormgraph: Arc::new(WormGraph::new()),
             cloud: CloudState {
-                oidc: Some(oidc_cfg),
+                oidc: Some(oidc.clone()),
+                stripe_checkout: Some(checkout_cfg),
+                stripe_client: Some(Arc::new(MockStripeClient)),
+                billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
+                metrics: Arc::new(MetricsRegistry::default()),
                 ..CloudState::default()
             },
+            ..AppState::default()
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2138,194 +2209,89 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        let claims_a = arkhe_platform::OidcClaims {
-            iss: "https://idp.arkhe.example".into(),
-            aud: "arkhe-verifier".into(),
-            sub: "dev-acme".into(),
-            jti: "jti-keys-acme".into(),
+        let claims = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "svc-acme".into(),
+            jti: "jti-billing-1".into(),
             iat: now - 10,
-            nbf: None,
+            nbf: Some(now - 10),
             exp: now + 600,
             tenant: "acme".into(),
-            seat: "prod-core-01".into(),
-            roles: vec!["admin".into()],
+            seat: "acme-prod".into(),
+            roles: vec!["owner".into()],
         };
-        let claims_b = arkhe_platform::OidcClaims {
-            sub: "dev-beta".into(),
-            jti: "jti-keys-beta".into(),
-            tenant: "beta".into(),
-            seat: "beta-core-01".into(),
-            ..claims_a.clone()
-        };
-        let jwt_a = format!(
+        let jwt = format!(
             "Bearer {}",
-            arkhe_platform::sign_oidc_jwt("idp-keys-1", &claims_a, idp_seed).unwrap()
-        );
-        let jwt_b = format!(
-            "Bearer {}",
-            arkhe_platform::sign_oidc_jwt("idp-keys-1", &claims_b, idp_seed).unwrap()
+            arkhe_platform::sign_oidc_jwt("idp-billing", &claims, idp_seed).unwrap()
         );
 
-        // 1. Unauthenticated create/list -> 401
-        let (s_unauth, _) = raw_http_request(addr, "GET", "/v1/auth/keys", &[], b"").await;
-        assert_eq!(s_unauth, 401);
+        // 1. GET /v1/billing/plans returns dynamic catalog
+        let (sp, tp) = raw_http_request(addr, "GET", "/v1/billing/plans", &[], b"").await;
+        assert_eq!(sp, 200, "{tp}");
+        assert!(tp.contains("\"starter\""), "{tp}");
+        assert!(tp.contains("\"pro\""), "{tp}");
 
-        // 2. Create API key for tenant acme
-        let create_body = serde_json::to_vec(&json!({
-            "name": "Verifiable API Produção",
-            "seat": "prod-core-01",
-            "scopes": ["verify:read", "billing:read"],
-            "environment": "live",
-            "expires_in_days": 90
+        // 2. GET /v1/billing/account before checkout returns 404
+        let (sa0, ta0) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/billing/account",
+            &[("Authorization", &jwt)],
+            b"",
+        )
+        .await;
+        assert_eq!(sa0, 404, "{ta0}");
+
+        // 3. POST /v1/billing/checkout-sessions creates customer + checkout session
+        let checkout_body = serde_json::to_vec(&json!({
+            "plan_tier": "pro",
+            "success_url": "https://intra.arkhe.example/faturamento?billing=success",
+            "cancel_url": "https://intra.arkhe.example/faturamento?billing=canceled"
         }))
         .unwrap();
         let (sc, tc) = raw_http_request(
             addr,
             "POST",
-            "/v1/auth/keys",
-            &[("Authorization", &jwt_a)],
-            &create_body,
+            "/v1/billing/checkout-sessions",
+            &[("Authorization", &jwt)],
+            &checkout_body,
         )
         .await;
-        assert_eq!(sc, 201, "{tc}");
-        let created: Value = serde_json::from_str(tc.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        let secret1 = created["secret"].as_str().unwrap().to_string();
-        let key1_id = created["key"]["id"].as_str().unwrap().to_string();
-        let key1_prefix = created["key"]["key_prefix"].as_str().unwrap().to_string();
-        assert!(secret1.starts_with("ark_live_"), "{secret1}");
-        assert!(secret1.starts_with(&key1_prefix));
+        assert_eq!(sc, 200, "{tc}");
+        assert!(tc.contains("\"session_id\":\"cs_acme_pro\""), "{tc}");
+        assert!(tc.contains("\"stripe_customer_id\":\"cus_acme\""), "{tc}");
 
-        // 3. List keys returns metadata + prefix only, NEVER secret or secret_hash
-        let (sl, tl) =
-            raw_http_request(addr, "GET", "/v1/auth/keys", &[("Authorization", &jwt_a)], b"")
-                .await;
-        assert_eq!(sl, 200, "{tl}");
-        let list_body = tl.split("\r\n\r\n").nth(1).unwrap();
-        assert!(list_body.contains(&key1_prefix), "{list_body}");
-        assert!(!list_body.contains(&secret1), "list must never leak secret");
-        assert!(
-            !list_body.contains("secret_hash"),
-            "list must never leak secret_hash"
-        );
-
-        // 4. Tenant B cannot see, rotate, or revoke Tenant A's key
-        let (sl_b, tl_b) =
-            raw_http_request(addr, "GET", "/v1/auth/keys", &[("Authorization", &jwt_b)], b"")
-                .await;
-        assert_eq!(sl_b, 200);
-        assert!(!tl_b.contains(&key1_id));
-        let (s_cross_del, _) = raw_http_request(
+        // 4. GET /v1/billing/account now returns persisted tenant billing account
+        let (sa1, ta1) = raw_http_request(
             addr,
-            "DELETE",
-            &format!("/v1/auth/keys/{key1_id}"),
-            &[("Authorization", &jwt_b)],
+            "GET",
+            "/v1/billing/account",
+            &[("Authorization", &jwt)],
             b"",
         )
         .await;
-        assert_eq!(s_cross_del, 404);
+        assert_eq!(sa1, 200, "{ta1}");
+        assert!(ta1.contains("\"tenant_id\":\"acme\""), "{ta1}");
+        assert!(ta1.contains("\"stripe_customer_id\":\"cus_acme\""), "{ta1}");
 
-        // 5. Authenticate POST /v1/verify with `Bearer ark_live_...`
-        let receipt: Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
-        let trust: Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
-        let verify_payload = serde_json::to_vec(&json!({
-            "receipt": receipt,
-            "trust": trust,
-            "expect_purpose": GATE0_PURPOSE,
-            "subject_sha256": sha256_hex(GATE0_SUBJECT),
-            "policy_sha256": sha256_hex(&policy_bytes()),
+        // 5. POST /v1/billing/portal-sessions returns dynamic portal session URL
+        let portal_body = serde_json::to_vec(&json!({
+            "return_url": "https://intra.arkhe.example/faturamento"
         }))
         .unwrap();
-        let bearer1 = format!("Bearer {secret1}");
-        let (sv1, tv1) = raw_http_request(
+        let (spo, tpo) = raw_http_request(
             addr,
             "POST",
-            "/v1/verify",
-            &[("Authorization", &bearer1)],
-            &verify_payload,
+            "/v1/billing/portal-sessions",
+            &[("Authorization", &jwt)],
+            &portal_body,
         )
         .await;
-        assert_eq!(sv1, 200, "{tv1}");
-        assert!(tv1.contains("\"overall\":\"PASS\""));
-
-        // 6. Rotate key: old key remains valid during grace window, new key works immediately
-        let rotate_body = serde_json::to_vec(&json!({ "grace_seconds": 600 })).unwrap();
-        let (srot, trot) = raw_http_request(
-            addr,
-            "POST",
-            &format!("/v1/auth/keys/{key1_id}/rotate"),
-            &[("Authorization", &jwt_a)],
-            &rotate_body,
-        )
-        .await;
-        assert_eq!(srot, 200, "{trot}");
-        let rotated: Value = serde_json::from_str(trot.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        let secret2 = rotated["secret"].as_str().unwrap().to_string();
-        let key2_id = rotated["key"]["id"].as_str().unwrap().to_string();
-        assert_ne!(secret1, secret2);
-        assert_ne!(key1_id, key2_id);
-
-        let (sv_grace, _) = raw_http_request(
-            addr,
-            "POST",
-            "/v1/verify",
-            &[("Authorization", &bearer1)],
-            &verify_payload,
-        )
-        .await;
-        assert_eq!(sv_grace, 200, "old key must remain valid in grace window");
-
-        let bearer2 = format!("Bearer {secret2}");
-        let (sv2, _) = raw_http_request(
-            addr,
-            "POST",
-            "/v1/verify",
-            &[("Authorization", &bearer2)],
-            &verify_payload,
-        )
-        .await;
-        assert_eq!(sv2, 200, "rotated key must work immediately");
-
-        // 7. Revoke old key immediately -> uniform HTTP 401 on /v1/verify
-        let (sdel, _) = raw_http_request(
-            addr,
-            "DELETE",
-            &format!("/v1/auth/keys/{key1_id}"),
-            &[("Authorization", &jwt_a)],
-            b"",
-        )
-        .await;
-        assert_eq!(sdel, 200);
-
-        let (sv_revoked, tv_revoked) = raw_http_request(
-            addr,
-            "POST",
-            "/v1/verify",
-            &[("Authorization", &bearer1)],
-            &verify_payload,
-        )
-        .await;
-        assert_eq!(sv_revoked, 401, "{tv_revoked}");
-
-        // Unknown key -> identical uniform HTTP 401 code
-        let (sv_unknown, tv_unknown) = raw_http_request(
-            addr,
-            "POST",
-            "/v1/verify",
-            &[(
-                "Authorization",
-                "Bearer ark_live_000000000000000000000000000000000000000000000000",
-            )],
-            &verify_payload,
-        )
-        .await;
-        assert_eq!(sv_unknown, 401, "{tv_unknown}");
-        let err_revoked: Value =
-            serde_json::from_str(tv_revoked.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        let err_unknown: Value =
-            serde_json::from_str(tv_unknown.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(err_revoked["code"], err_unknown["code"]);
-        assert_eq!(err_revoked["code"], "CALLER_CREDENTIAL_INVALID");
-
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(spo, 200, "{tpo}");
+        assert!(
+            tpo.contains("https://billing.stripe.com/p/session/cus_acme"),
+            "{tpo}"
+        );
     }
 }

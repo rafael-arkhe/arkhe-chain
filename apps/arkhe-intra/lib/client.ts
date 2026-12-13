@@ -1,10 +1,19 @@
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 export async function api<T = any>(path: string, data?: unknown, method = 'POST', headers: Record<string, string> = {}): Promise<T> {
   const init = data === undefined
     ? (method === 'DELETE' ? { method: 'DELETE', cache: 'no-store' as const, headers } : { cache: 'no-store' as const })
     : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data) };
   const response = await fetch('/api/' + path, init);
   const value = await response.json();
-  if (!response.ok) throw new Error(value.error || 'Não foi possível concluir a operação.');
+  if (!response.ok) throw new ApiError(response.status, value.error || 'Não foi possível concluir a operação.');
   return value;
 }
 export function base64(bytes: ArrayBuffer) { return btoa(String.fromCharCode(...new Uint8Array(bytes))); }
