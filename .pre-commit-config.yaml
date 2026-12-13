@@ -4,16 +4,34 @@ repos:
     rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10 # v0.17.6
     hooks:
       - id: ruff-check
-        files: ^(tools/scripts|scripts)/.*\.py$
       - id: ruff-format
         args: [--check]
-        files: ^(tools/scripts|scripts)/.*\.py$
 
   - repo: local
     hooks:
       - id: check-cargo-manifests
         name: Validador de manifestos Cargo.toml e marcadores de conflito
         entry: python3 scripts/check_cargo_manifests.py
+        language: system
+        pass_filenames: false
+      - id: check-architecture
+        name: Verificador de camadas e dependências de arquitetura
+        entry: python3 scripts/check_architecture.py
+        language: system
+        pass_filenames: false
+      - id: check-telemetry-deps
+        name: Verificador de contrato de dependência arkhe-telemetry
+        entry: python3 scripts/check_telemetry_deps.py
+        language: system
+        pass_filenames: false
+      - id: check-ci-ignored-tests
+        name: Inventário de testes #[ignore] cobertos no CI
+        entry: python3 scripts/check_ci_ignored_tests.py
+        language: system
+        pass_filenames: false
+      - id: repo-hygiene
+        name: Verificador de higiene do repositório
+        entry: python3 tools/scripts/check_repo_hygiene.py
         language: system
         pass_filenames: false
       - id: pt-br-locale
