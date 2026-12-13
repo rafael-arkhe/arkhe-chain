@@ -11,7 +11,10 @@ on:
       - "p2p/services/governance-sidecar/**"
       - "p2p/services/omninode/**"
       - "p2p/scripts/**"
+      - "architecture-registry.toml"
+      - ".github/actions/setup-foundry/**"
       - ".github/workflows/p2p-zk-contracts.yml"
+      - ".github/workflows/reusable-foundry-ci.yml"
   pull_request:
     paths:
       - "p2p/contracts/**"
@@ -22,7 +25,10 @@ on:
       - "p2p/services/governance-sidecar/**"
       - "p2p/services/omninode/**"
       - "p2p/scripts/**"
+      - "architecture-registry.toml"
+      - ".github/actions/setup-foundry/**"
       - ".github/workflows/p2p-zk-contracts.yml"
+      - ".github/workflows/reusable-foundry-ci.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -42,15 +48,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install pinned Foundry v1.0.0 with SHA-256 check
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          curl --fail --location --silent --show-error --retry 3 \
-            https://github.com/foundry-rs/foundry/releases/download/v1.0.0/foundry_v1.0.0_linux_amd64.tar.gz \
-            -o /tmp/foundry_v1.0.0_linux_amd64.tar.gz
-          echo "8c078eaced6bfce76af902def65e36db677842ffbf53f76730647082a5b1e45a  /tmp/foundry_v1.0.0_linux_amd64.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/foundry_v1.0.0_linux_amd64.tar.gz -C "$HOME/.local/bin" forge cast
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
 
       - name: Run Golden SP1 Groth16 Foundry tests and gas report
         working-directory: p2p/contracts

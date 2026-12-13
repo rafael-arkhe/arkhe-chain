@@ -23,28 +23,7 @@ ALTER TABLE ask_kafka_cursors
 ALTER TABLE ask_custody_batches
     ADD COLUMN IF NOT EXISTS rekor_witness JSONB;
 
-ALTER TABLE ask_custody_receipts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE ask_custody_receipts FORCE ROW LEVEL SECURITY;
-
-DROP POLICY IF EXISTS tenant_isolation_ask_custody_receipts ON ask_custody_receipts;
-CREATE POLICY tenant_isolation_ask_custody_receipts ON ask_custody_receipts
-    FOR ALL
-    TO arkhe_ask_app
-    USING (tenant_id = ask_assert_tenant())
-    WITH CHECK (tenant_id = ask_assert_tenant());
-
+-- RLS and least-privilege grants on ask_custody_receipts and ask_custody_batches
+-- are provisioned in 007_rls_and_roles.sql (separating arkhe_ask_relay from
+-- arkhe_ask_custody_worker). Ensure no broad relay policy remains.
 DROP POLICY IF EXISTS relay_access_ask_custody_receipts ON ask_custody_receipts;
-CREATE POLICY relay_access_ask_custody_receipts ON ask_custody_receipts
-    FOR ALL
-    TO arkhe_ask_relay
-    USING (true)
-    WITH CHECK (true);
-
-REVOKE ALL ON ask_custody_receipts FROM PUBLIC;
-REVOKE ALL ON ask_custody_batches FROM PUBLIC;
-
-GRANT SELECT, INSERT, UPDATE ON ask_custody_receipts TO arkhe_ask_app;
-GRANT SELECT ON ask_custody_batches TO arkhe_ask_app;
-
-GRANT SELECT, UPDATE ON ask_custody_receipts TO arkhe_ask_relay;
-GRANT SELECT, INSERT, UPDATE ON ask_custody_batches TO arkhe_ask_relay;

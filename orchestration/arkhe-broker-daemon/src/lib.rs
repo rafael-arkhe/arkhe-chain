@@ -6,6 +6,7 @@
 //! `UNCERTAIN` dispatches asynchronously, and enforces a global kill switch
 //! over a restricted Unix socket authenticated by Linux `SO_PEERCRED`.
 
+pub mod ap2_payment;
 pub mod config;
 pub mod daemon;
 pub mod kill_switch;

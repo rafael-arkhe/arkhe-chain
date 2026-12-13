@@ -2,23 +2,20 @@
 pragma solidity 0.8.28;
 
 import {IChatModel} from "./IChatModel.sol";
-import {IERC1271} from "./IERC1271.sol";
-import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title ActionGate
-/// @notice Portão de execução on-chain do AGIEVM (Stage 0 -> Stage 3).
-/// @dev Impõe a ordem estrita M1:
-///      ISafetyPlane.evaluateAction -> Verificador (ECDSA / EIP-1271 inline / P-256 Stylus ou RIP-7212)
-///      -> nonce monotônico -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
-///      Qualquer caminho REJECTED_* falha fechado sem invocar IChatModel.chat().
+/// @notice Portão de execução on-chain do AGIEVM.
+/// @dev Delega verificação criptográfica a ISignatureVerifier e impõe a ordem estrita M1:
+///      ISafetyPlane.isActionAllowed -> ISignatureVerifier.verify -> nonce monotônico
+///      -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
 contract ActionGate {
     error ZeroAddress();
     error Unauthorized();
-    error InvalidScheme();
+    error ReceiptAnchorAlreadySet();
 
     struct GateResult {
         bool approved;
@@ -28,6 +25,8 @@ contract ActionGate {
         bytes32 replyHash;
         bytes reply;
     }
+
+    event ReceiptAnchorBound(address indexed receiptAnchor);
 
     event ReceiptAnchored(
         bytes32 indexed receiptHash,
@@ -40,29 +39,12 @@ contract ActionGate {
         bytes32 signatureScheme
     );
 
-    event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
-    event P256StylusVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
-    event Rip7212EnabledUpdated(bool enabled);
-
-    bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
-    uint256 internal constant EIP1271_GAS_CAP = 100_000;
-    uint256 internal constant P256_STYLUS_GAS_CAP = 250_000;
-    address internal constant RIP7212_PRECOMPILE = address(0x0100);
-
-    // Parâmetros canônicos da curva NIST P-256 (secp256r1) para defesa em profundidade.
-    uint256 internal constant P256_P =
-        0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF;
-    uint256 internal constant P256_N =
-        0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
-    uint256 internal constant P256_HALF_N =
-        0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8;
-
-    address public immutable deployer;
     ISafetyPlane public immutable safetyPlane;
     ISignatureVerifier public immutable signatureVerifier;
     ModelRegistry public immutable modelRegistry;
     bytes32 public immutable gateVersion;
     bytes32 public immutable policyId;
+    WormGraphReceiptAnchor public receiptAnchor;
 
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
@@ -118,6 +100,16 @@ contract ActionGate {
     function setRip7212Enabled(bool enabled) external onlyDeployer {
         rip7212Enabled = enabled;
         emit Rip7212EnabledUpdated(enabled);
+    }
+
+    /// @notice Vincula o contrato `WormGraphReceiptAnchor` uma única vez; restrito ao deployer.
+    function setReceiptAnchor(WormGraphReceiptAnchor receiptAnchor_) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (address(receiptAnchor_) == address(0)) revert ZeroAddress();
+        if (address(receiptAnchor) != address(0)) revert ReceiptAnchorAlreadySet();
+
+        receiptAnchor = receiptAnchor_;
+        emit ReceiptAnchorBound(address(receiptAnchor_));
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura da ação.
@@ -216,6 +208,12 @@ contract ActionGate {
             policyId,
             signatureScheme
         );
+
+        if (address(receiptAnchor) != address(0)) {
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, modelId, answer.seed);
+            assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
+        }
 
         return GateResult({
             approved: true,

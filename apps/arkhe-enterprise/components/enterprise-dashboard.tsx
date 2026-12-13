@@ -15,7 +15,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { resolveSurfaceUrls } from '@arkhe/design-system';
+import { resolveSurfaceUrls } from '@arkhe/ui';
 import { api } from '@intra/lib/client';
 import type { Dashboard, Document, User } from '@intra/lib/types';
 import { stateNames } from '@intra/lib/types';
