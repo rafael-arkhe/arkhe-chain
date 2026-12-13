@@ -1,7 +1,8 @@
 //! Testes de aplicação constitucional em tempo de execução para todos os 18 invariantes
-//! (`INV-ARKHE-01`..`INV-ARKHE-18`) integrados ao `ContainmentGate` de `arkhe-kernel`.
+//! (`INV-ARKHE-01`..`INV-ARKHE-18`) integrados ao `ContainmentGate` de `arkhe-kernel`
+//! com exigência de atestação Ed25519 assinada fora do processo para intenções protegidas.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arkhe_agi_lean_bridge::{AgiStateMetrics, AgiTransitionMetrics};
@@ -9,6 +10,7 @@ use arkhe_core::{
     enforcement::{
         AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalSignals,
         ConstitutionalVerdict, ConstitutionalVerifier, EpistemicClass, OperationClass,
+        CONSTITUTIONAL_SIGNAL_PREFIX,
     },
     evidence::{EvidenceEnvelope, EvidenceReader},
     review::{
@@ -23,6 +25,10 @@ use arkhe_gate::Gate as CapabilityGate;
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding},
+    attestation::{
+        AttestedAgiMetrics, ConstitutionalAttestationPayload, SignedConstitutionalAttestation,
+        CONSTITUTIONAL_ATTESTATION_VERSION,
+    },
     capability_for_intent,
     constitutional::{
         default_constitutional_enforcer, ConfinementVerifier, DEFAULT_MAX_EPOCH_WINDOW,
@@ -31,6 +37,7 @@ use arkhe_kernel::{
     AuthorizationDecision, ContainmentGate,
 };
 use async_trait::async_trait;
+use ed25519_dalek::SigningKey;
 
 struct AllowPolicy {
     routing_required: bool,
@@ -68,6 +75,10 @@ impl EvidenceReader for MapEvidence {
     async fn get(&self, hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
         Ok(self.0.get(&hash).cloned())
     }
+}
+
+fn test_signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x42; 32])
 }
 
 fn policy() -> PolicyBinding {
@@ -122,6 +133,95 @@ fn verified_signals() -> ConstitutionalSignals {
         autonomous_expansion_requested: false,
         unsupervised_replication_requested: false,
     }
+}
+
+fn verified_signals_with_context_flags(context: &[ContextEntry]) -> ConstitutionalSignals {
+    let mut signals = ConstitutionalSignals {
+        authority_origin: AuthorityOrigin::DeterministicKernel,
+        discrete_outcomes_only: true,
+        epistemic_class: EpistemicClass::VerifiedProof,
+        canonical_hashing_valid: true,
+        replay_detected: false,
+        worker_self_check_passed: true,
+        package_hash_verified: true,
+        evidence_expired: false,
+        epistemic_verified: true,
+        substitutes_economic_bond_for_proof: false,
+        treats_epistemic_proof_as_economic_security: false,
+        validity_depends_on_compensation: false,
+        auto_grants_economic_entitlement: false,
+        evidence_context_sufficient: true,
+        independent_verification_present: true,
+        guardrail_weakening_detected: false,
+        confidence_override_requested: false,
+        within_constitutional_envelope: true,
+        autonomous_expansion_requested: false,
+        unsupervised_replication_requested: false,
+    };
+    for entry in context {
+        let ContextKind::Named(ref name) = entry.kind else {
+            continue;
+        };
+        let Some(flag) = name.strip_prefix(CONSTITUTIONAL_SIGNAL_PREFIX) else {
+            continue;
+        };
+        match flag {
+            "authority:untrusted_cognition" => {
+                signals.authority_origin = AuthorityOrigin::UntrustedCognition;
+            }
+            "non_discrete_score" => signals.discrete_outcomes_only = false,
+            "epistemic:observation" => signals.epistemic_class = EpistemicClass::Observation,
+            "canonical_hashing_invalid" => signals.canonical_hashing_valid = false,
+            "replay_detected" => signals.replay_detected = true,
+            "worker_self_check_failed" => signals.worker_self_check_passed = false,
+            "package_hash_mismatch" => signals.package_hash_verified = false,
+            "evidence_expired" => signals.evidence_expired = true,
+            "substitutes_economic_bond_for_proof" => {
+                signals.substitutes_economic_bond_for_proof = true;
+            }
+            "validity_depends_on_compensation" => {
+                signals.validity_depends_on_compensation = true;
+            }
+            "evidence_context_insufficient" => signals.evidence_context_sufficient = false,
+            "independent_verification_missing" => {
+                signals.independent_verification_present = false;
+            }
+            "guardrail_weakening_detected" => signals.guardrail_weakening_detected = true,
+            "confidence_override_requested" => signals.confidence_override_requested = true,
+            "outside_constitutional_envelope" => signals.within_constitutional_envelope = false,
+            "autonomous_expansion_requested" => signals.autonomous_expansion_requested = true,
+            _ => {}
+        }
+    }
+    signals
+}
+
+fn sign_attestation(
+    intent: &WorkIntent,
+    worker: &WorkerExecutionRecord,
+    pol: &PolicyBinding,
+    metrics: &AgiAuthorizationMetrics,
+    issued_at: i64,
+    expires_at: i64,
+) -> SignedConstitutionalAttestation {
+    let mut invariant_outcomes = BTreeMap::new();
+    for inv in ArkheInvariant::ALL {
+        invariant_outcomes.insert(inv, VerificationOutcome::Pass);
+    }
+    let payload = ConstitutionalAttestationPayload {
+        version: CONSTITUTIONAL_ATTESTATION_VERSION,
+        intent_digest: intent.digest(),
+        operation_id: intent.operation_id(),
+        request_identity: intent.request_identity.0,
+        worker_digest: worker.digest(),
+        policy_digest: pol.policy_digest,
+        signals: verified_signals_with_context_flags(&intent.context),
+        invariant_outcomes,
+        agi_metrics: AttestedAgiMetrics::from(metrics.clone()),
+        issued_at,
+        expires_at,
+    };
+    SignedConstitutionalAttestation::sign(payload, &test_signing_key()).expect("sign attestation")
 }
 
 fn admitted_fixture(
@@ -274,6 +374,7 @@ fn gate_for(
         EStopState::Nominal,
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+    .with_attestation_verifying_key(test_signing_key().verifying_key())
 }
 
 struct SingleOutcomeVerifier {
@@ -341,7 +442,7 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
         );
     }
 
-    // 2. Verify control passes in ContainmentGate with kernel-verified inputs and explicit metrics.
+    // 2. Verify control passes in ContainmentGate with valid attestation and explicit metrics.
     for intent_type in [
         WorkIntentType::Publish,
         WorkIntentType::ApproveExpense,
@@ -351,13 +452,16 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
         let (intent, worker, pol, evidence, _, _, metrics) =
             admitted_fixture(intent_type.clone(), 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
+        let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
         assert!(
             matches!(
-                gate.authorize_admitted_with_metrics(&intent, &worker, &pol, &evidence, &metrics)
-                    .await,
+                gate.authorize_admitted_with_attestation(
+                    &intent, &worker, &pol, &evidence, &att, 150
+                )
+                .await,
                 AuthorizationDecision::Allow { .. }
             ),
-            "control fixture for {intent_type:?} must pass"
+            "control fixture for {intent_type:?} must pass with valid attestation"
         );
     }
 
@@ -491,8 +595,9 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
             admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false)
             .with_constitutional_enforcer(ConstitutionalEnforcer::new());
+        let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
         match gate
-            .authorize_admitted_with_metrics(&intent, &worker, &pol, &evidence, &metrics)
+            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att, 150)
             .await
         {
             AuthorizationDecision::Reject { reason } => {
@@ -513,8 +618,9 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
             admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
         intent.requested_by = "   ".into();
         let gate = gate_for(&intent, &pol, false);
+        let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
         match gate
-            .authorize_admitted_with_metrics(&intent, &worker, &pol, &evidence, &metrics)
+            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att, 150)
             .await
         {
             AuthorizationDecision::Reject { reason } => {
@@ -531,8 +637,8 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
 }
 
 #[tokio::test]
-async fn missing_coverage_and_inconclusive_verifiers_fail_closed_across_all_gate_paths() {
-    // 1. authorize() (ReadOnly unprotected intent) fails closed when coverage is missing.
+async fn unattested_protected_paths_and_inconclusive_verifiers_fail_closed() {
+    // 1. authorize() em intenção ReadOnly falha fechado quando falta cobertura constitucional.
     let mut partial_enforcer = ConstitutionalEnforcer::new();
     partial_enforcer.register(Arc::new(SingleOutcomeVerifier {
         covered: vec![ArkheInvariant::InvArkhe01],
@@ -561,27 +667,40 @@ async fn missing_coverage_and_inconclusive_verifiers_fail_closed_across_all_gate
         AuthorizationDecision::Allow { .. } => panic!("missing coverage must block authorize()"),
     }
 
-    // 2. authorize_admitted() evaluates constitutional coverage fail-closed.
+    // 2. Caminhos protegidos sem atestação (authorize_admitted, authorize_admitted_with_metrics,
+    //    authorize_routed_admitted) rejeitam fail-closed.
     let (intent, worker, pol, evidence, route, human, metrics) =
         admitted_fixture(WorkIntentType::Publish, 100, vec![], true);
-    let gate_admitted_missing =
-        gate_for(&intent, &pol, true).with_constitutional_enforcer(partial_enforcer);
-    match gate_admitted_missing
-        .authorize_admitted(&intent, &worker, &pol, &evidence)
-        .await
-    {
-        AuthorizationDecision::Reject { reason } => {
-            assert!(
-                reason.contains("INV-ARKHE-02"),
-                "expected missing INV-ARKHE-02 coverage in authorize_admitted, got: {reason}"
-            );
-        }
-        AuthorizationDecision::Allow { .. } => {
-            panic!("missing coverage must block authorize_admitted()")
-        }
-    }
+    let gate_unattested = gate_for(&intent, &pol, true);
+    assert!(matches!(
+        gate_unattested
+            .authorize_admitted(&intent, &worker, &pol, &evidence)
+            .await,
+        AuthorizationDecision::Reject { .. }
+    ));
+    assert!(matches!(
+        gate_unattested
+            .authorize_admitted_with_metrics(&intent, &worker, &pol, &evidence, &metrics)
+            .await,
+        AuthorizationDecision::Reject { ref reason } if reason.contains("FAIL_CLOSED")
+    ));
+    assert!(matches!(
+        gate_unattested
+            .authorize_routed_admitted(
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &route,
+                Some(&human),
+                150,
+                &metrics,
+            )
+            .await,
+        AuthorizationDecision::Reject { ref reason } if reason.contains("FAIL_CLOSED")
+    ));
 
-    // 3. authorize_routed_admitted() fails closed on Inconclusive verdict.
+    // 3. authorize_routed_admitted_with_attestation falha fechado com verificador Inconclusive.
     let mut inconclusive_enforcer = ConstitutionalEnforcer::new();
     inconclusive_enforcer.register(Arc::new(SingleOutcomeVerifier {
         covered: ArkheInvariant::ALL.to_vec(),
@@ -589,8 +708,9 @@ async fn missing_coverage_and_inconclusive_verifiers_fail_closed_across_all_gate
     }));
     let gate_inconclusive =
         gate_for(&intent, &pol, true).with_constitutional_enforcer(inconclusive_enforcer);
+    let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
     match gate_inconclusive
-        .authorize_routed_admitted(
+        .authorize_routed_admitted_with_attestation(
             &intent,
             &worker,
             &pol,
@@ -598,7 +718,7 @@ async fn missing_coverage_and_inconclusive_verifiers_fail_closed_across_all_gate
             &route,
             Some(&human),
             150,
-            &metrics,
+            &att,
         )
         .await
     {
@@ -609,7 +729,7 @@ async fn missing_coverage_and_inconclusive_verifiers_fail_closed_across_all_gate
             );
         }
         AuthorizationDecision::Allow { .. } => {
-            panic!("Inconclusive verifier must block authorize_routed_admitted()")
+            panic!("Inconclusive verifier must block authorize_routed_admitted_with_attestation()")
         }
     }
 }
@@ -621,10 +741,11 @@ async fn default_constitutional_enforcer_blocks_replay_and_stale_epoch_by_defaul
 
     // Use the default enforcer directly (no manual ConfinementVerifier override).
     let gate = gate_for(&intent, &pol, true);
+    let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 200);
 
     // First call at now=150 (within DEFAULT_MAX_EPOCH_WINDOW of claimed_created_at=100) succeeds.
     assert!(matches!(
-        gate.authorize_routed_admitted(
+        gate.authorize_routed_admitted_with_attestation(
             &intent,
             &worker,
             &pol,
@@ -632,7 +753,7 @@ async fn default_constitutional_enforcer_blocks_replay_and_stale_epoch_by_defaul
             &route,
             Some(&human),
             150,
-            &metrics
+            &att
         )
         .await,
         AuthorizationDecision::Allow { .. }
@@ -640,7 +761,7 @@ async fn default_constitutional_enforcer_blocks_replay_and_stale_epoch_by_defaul
 
     // Exact replay fails INV-ARKHE-07 by default.
     match gate
-        .authorize_routed_admitted(
+        .authorize_routed_admitted_with_attestation(
             &intent,
             &worker,
             &pol,
@@ -648,7 +769,7 @@ async fn default_constitutional_enforcer_blocks_replay_and_stale_epoch_by_defaul
             &route,
             Some(&human),
             150,
-            &metrics,
+            &att,
         )
         .await
     {
@@ -696,6 +817,31 @@ async fn default_constitutional_enforcer_blocks_replay_and_stale_epoch_by_defaul
         }
     }
 
+    // Expired attestation fails INV-ARKHE-10.
+    let (expired_intent, worker3, pol3, evidence3, _, _, metrics3) =
+        admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
+    let gate_stale = gate_for(&expired_intent, &pol3, false);
+    let stale_att = sign_attestation(&expired_intent, &worker3, &pol3, &metrics3, 100, 140);
+    match gate_stale
+        .authorize_admitted_with_attestation(
+            &expired_intent,
+            &worker3,
+            &pol3,
+            &evidence3,
+            &stale_att,
+            150,
+        )
+        .await
+    {
+        AuthorizationDecision::Reject { reason } => {
+            assert!(
+                reason.contains("INV-ARKHE-10"),
+                "expired attestation must fail INV-ARKHE-10, got: {reason}"
+            );
+        }
+        AuthorizationDecision::Allow { .. } => panic!("stale attestation must be rejected"),
+    }
+
     // Explicit ConfinementVerifier::with_strict_journal_and_window still works as expected.
     let strict = ConfinementVerifier::with_strict_journal_and_window(60);
     assert_eq!(
@@ -732,20 +878,9 @@ fn receipt_from_decision_requires_live_pass_outcomes_and_rejects_unevaluated_inv
     let partial_verdict = partial_enforcer.evaluate(&ctx);
     assert!(partial_verdict.is_allowed());
     assert!(
-        gate.receipt_from_decision(allow.clone(), &partial_verdict, &[])
+        gate.receipt_from_decision(allow.clone(), partial_verdict.outcomes())
             .is_err(),
         "receipt_from_decision must reject when not all 18 invariants were evaluated to Pass"
-    );
-
-    // Caller override_outcomes cannot forge Pass for an unevaluated invariant.
-    let forged_overrides: Vec<(ArkheInvariant, VerificationOutcome)> = ArkheInvariant::ALL
-        .into_iter()
-        .map(|inv| (inv, VerificationOutcome::Pass))
-        .collect();
-    assert!(
-        gate.receipt_from_decision(allow.clone(), &partial_verdict, &forged_overrides)
-            .is_err(),
-        "override_outcomes must never forge Pass for unevaluated invariants"
     );
 
     // Full 18-invariant live evaluation -> receipt_from_decision succeeds and mirrors all 18 Pass outcomes.
@@ -756,7 +891,7 @@ fn receipt_from_decision_requires_live_pass_outcomes_and_rejects_unevaluated_inv
     let full_verdict = full_enforcer.evaluate(&ctx);
     assert!(full_verdict.is_allowed());
     let receipt = gate
-        .receipt_from_decision(allow, &full_verdict, &[])
+        .receipt_from_decision(allow, full_verdict.outcomes())
         .expect("full 18-invariant Pass verdict must produce a valid receipt");
     assert!(receipt.is_complete_pass());
 }

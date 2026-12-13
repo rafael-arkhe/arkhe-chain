@@ -33,7 +33,7 @@ fn worker(intent: &WorkIntent) -> WorkerExecutionRecord {
         input_digest: intent.digest(),
         output_digest: Digest32::ZERO,
         evidence_refs: vec![],
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: None,
         execution_id: "1".into(),
     }

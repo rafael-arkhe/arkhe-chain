@@ -124,8 +124,10 @@ impl ConstitutionalVerifier for TcbEpistemicVerifier {
     }
 }
 
-/// Janela temporal máxima padrão (em segundos) para frescor de intenções (`INV-ARKHE-10`).
-pub const DEFAULT_MAX_EPOCH_WINDOW: i64 = 300;
+/// Janela temporal padrão (em segundos) aplicada pelo [`ConfinementVerifier`] para `INV-ARKHE-10`.
+pub const DEFAULT_MAX_EPOCH_WINDOW_SECS: i64 = 300;
+/// Alias de compatibilidade para [`DEFAULT_MAX_EPOCH_WINDOW_SECS`].
+pub const DEFAULT_MAX_EPOCH_WINDOW: i64 = DEFAULT_MAX_EPOCH_WINDOW_SECS;
 
 /// Verificador de confinamento do kernel (`INV-ARKHE-07`..`10`).
 pub struct ConfinementVerifier {
@@ -142,11 +144,11 @@ impl ConfinementVerifier {
         ArkheInvariant::InvArkhe10,
     ];
 
-    /// Constrói o verificador padrão de confinamento em modo estritamente fail-closed,
-    /// com rastreamento de replay em memória (`INV-ARKHE-07`) e janela temporal delimitada
-    /// (`DEFAULT_MAX_EPOCH_WINDOW`, `INV-ARKHE-10`) ativados por padrão.
+    /// Constrói o verificador padrão de confinamento com rastreamento estrito de replay
+    /// (`INV-ARKHE-07`) e janela temporal delimitada (`DEFAULT_MAX_EPOCH_WINDOW_SECS`)
+    /// habilitados por padrão (fail-closed).
     pub fn new() -> Self {
-        Self::with_strict_journal_and_window(DEFAULT_MAX_EPOCH_WINDOW)
+        Self::with_strict_journal_and_window(DEFAULT_MAX_EPOCH_WINDOW_SECS)
     }
 
     /// Constrói o verificador com rastreamento de replay em memória e janela máxima de época.
@@ -232,15 +234,23 @@ impl ConstitutionalVerifier for ConfinementVerifier {
                 if ctx.signals.evidence_expired || ctx.intent.claimed_created_at < 0 {
                     return VerificationOutcome::Fail;
                 }
-                if let Some(now) = ctx.now_epoch {
-                    if now < 0 || ctx.intent.claimed_created_at > now {
-                        return VerificationOutcome::Fail;
-                    }
-                    if let Some(window) = self.max_epoch_window {
-                        if now.saturating_sub(ctx.intent.claimed_created_at) > window {
+                match ctx.now_epoch {
+                    Some(now) => {
+                        if now < 0 || ctx.intent.claimed_created_at > now {
                             return VerificationOutcome::Fail;
                         }
+                        if let Some(window) = self.max_epoch_window {
+                            if window < 0
+                                || now.saturating_sub(ctx.intent.claimed_created_at) > window
+                            {
+                                return VerificationOutcome::Fail;
+                            }
+                        }
                     }
+                    None if self.max_epoch_window.is_some() => {
+                        return VerificationOutcome::Fail;
+                    }
+                    None => {}
                 }
                 VerificationOutcome::Pass
             }

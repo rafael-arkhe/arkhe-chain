@@ -1,211 +1,81 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
-import "../InferenceAttestation.sol";
-
-interface Vm {
-    function prank(address msgSender) external;
-    function warp(uint256 newTimestamp) external;
-    function expectRevert(bytes4 revertSelector) external;
-    function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
-    function addr(uint256 privateKey) external returns (address);
-}
-
-/**
- * @dev Mock route verifier that accepts proof bytes whose keccak256 matches
- *      `proofDigest` and is non-empty.
- */
-contract MockRouteVerifier is IAttestationVerifier {
-    function verifyProof(
-        bytes32,
-        bytes32 proofDigest,
-        bytes32,
-        bytes calldata proof
-    ) external pure returns (bool) {
-        return proof.length > 0 && keccak256(proof) == proofDigest;
-    }
-}
-
-/**
- * @dev Mock route verifier that always rejects proofs.
- */
-contract RejectingRouteVerifier is IAttestationVerifier {
-    function verifyProof(bytes32, bytes32, bytes32, bytes calldata) external pure returns (bool) {
-        return false;
-    }
-}
+import {ArkheZkVerifier} from "../ArkheZkVerifier.sol";
+import {Governance} from "../Governance.sol";
+import {InferenceAttestation} from "../InferenceAttestation.sol";
+import {ZkTestHelper} from "./ZkTestHelper.sol";
 
 /**
  * @title InferenceAttestationTest
- * @dev Foundry-compatible unit tests for authorized recording, route verifier
- *      enforcement, two-step timelocked admin transfer, attester/attestation
- *      revocation, and EIP-712 signed anchoring.
+ * @notice Foundry unit tests confirming on-chain SNARK verification for AFiR, Intel TDX,
+ *         and ZKML routes, rejection of forged proofs, and timelocked Governance.sol control
+ *         over verifier key (vkey) rotation.
  */
 contract InferenceAttestationTest is ZkTestHelper {
     ArkheZkVerifier internal verifier;
     Governance internal governance;
     InferenceAttestation internal registry;
-    MockRouteVerifier internal mockVerifier;
-    RejectingRouteVerifier internal rejectingVerifier;
 
-    address internal admin = address(0xA11CE);
-    address internal newAdmin = address(0xA11CE2);
-    address internal attester = address(0xB0B);
-    address internal unauthorized = address(0xBAD);
-
-    function setUp() public {
-        registry = new InferenceAttestation(admin);
-        mockVerifier = new MockRouteVerifier();
-        rejectingVerifier = new RejectingRouteVerifier();
-
-        vm.prank(admin);
-        registry.setRouteVerifier(
-            InferenceAttestation.ProvenanceRoute.AfirDefault,
-            address(mockVerifier)
-        );
-        vm.prank(admin);
-        registry.setRouteVerifier(
-            InferenceAttestation.ProvenanceRoute.TeeAccelerated,
-            address(mockVerifier)
-        );
-    }
+    bytes32 internal bftVKey;
+    bytes32 internal afirVKey;
+    bytes32 internal tdxVKey;
+    bytes32 internal zkmlVKey;
 
     bytes32 internal validatorSetHash = keccak256("openclaw-committee-epoch-1");
     uint64 internal constant INITIAL_EPOCH = 1;
     uint256 internal constant INITIAL_TOTAL_WEIGHT = 4;
     uint256 internal constant TIMELOCK_DELAY = 2 hours;
 
-        bytes memory proof = bytes("tdx-quote-bytes");
-        bytes32 root = keccak256("spice-root-1");
-        bytes32 proofDigest = keccak256(proof);
-        bytes32 measurementDigest = keccak256("tdx-mrtd");
+    address internal relayer = address(0xBEEF);
+    address internal attacker = address(0xBAD);
 
-        vm.prank(attester);
-        bytes32 id = registry.recordAttestation(
-            root,
-            "bafk2-llama3-weights",
-            InferenceAttestation.ProvenanceRoute.TeeAccelerated,
-            proofDigest,
-            measurementDigest,
-            proof
+    function setUp() public {
+        bftVKey = _vkey("openclaw-bft-v1");
+        afirVKey = _vkey("arkhe-afir-mldsa65-v1");
+        tdxVKey = _vkey("arkhe-intel-tdx-v1");
+        zkmlVKey = _vkey("arkhe-zkml-v1");
+
+        verifier = new ArkheZkVerifier(address(this), _testVerifyingKey());
+        governance = new Governance(
+            verifier,
+            bftVKey,
+            validatorSetHash,
+            INITIAL_EPOCH,
+            INITIAL_TOTAL_WEIGHT,
+            TIMELOCK_DELAY
+        );
+        verifier.setGovernance(address(governance));
+
+        registry = new InferenceAttestation(
+            verifier,
+            address(governance),
+            afirVKey,
+            tdxVKey,
+            zkmlVKey
         );
     }
 
-        require(registry.isAttestationAnchorActive(id), "anchor should be active");
-        require(registry.isAttestationProofVerified(id), "proof should be verified");
-        require(registry.verifyAttestation(id), "verifyAttestation should return true");
-
-        (
-            bytes32 storedRoot,
-            string memory storedCid,
-            InferenceAttestation.ProvenanceRoute storedRoute,
-            bytes32 storedProofDigest,
-            bytes32 storedMeasurementDigest,
-            address storedAttester,
-            ,
-            bool exists,
-            bool revoked,
-            bool proofVerified
-        ) = registry.attestations(id);
-
-        require(storedRoot == root, "root mismatch");
-        require(keccak256(bytes(storedCid)) == keccak256(bytes("bafk2-llama3-weights")), "cid mismatch");
-        require(storedRoute == InferenceAttestation.ProvenanceRoute.TeeAccelerated, "route mismatch");
-        require(storedProofDigest == proofDigest, "proofDigest mismatch");
-        require(storedMeasurementDigest == measurementDigest, "measurementDigest mismatch");
-        require(storedAttester == attester, "attester mismatch");
-        require(exists && !revoked && proofVerified, "exists/revoked/proofVerified mismatch");
-    }
-
-    function testInvalidProofRejectedByRouteVerifier() public {
-        vm.prank(admin);
-        registry.grantAttester(attester);
-
-        bytes memory forgedProof = bytes("wrong-proof-payload");
-        bytes32 expectedDigest = keccak256(bytes("real-proof-payload"));
-
-        vm.prank(attester);
-        vm.expectRevert(InferenceAttestation.ProofVerificationFailed.selector);
-        registry.recordAttestation(
-            keccak256("spice-root-invalid"),
-            "bafk2-weights",
-            InferenceAttestation.ProvenanceRoute.AfirDefault,
-            expectedDigest,
-            bytes32(0),
-            forgedProof
+    function _encodeInferencePV(
+        bytes32 root,
+        string memory cid,
+        InferenceAttestation.ProvenanceRoute route,
+        bytes32 proofDigest,
+        bytes32 measurementDigest,
+        bytes32 proverPubkeyHash
+    ) internal view returns (bytes memory) {
+        return abi.encode(
+            InferenceAttestation.InferencePublicValues({
+                chainId: block.chainid,
+                verifyingContract: address(registry),
+                inferenceRoot: root,
+                modelWeightsCidHash: keccak256(bytes(cid)),
+                provenanceRoute: route,
+                proofDigest: proofDigest,
+                measurementDigest: measurementDigest,
+                proverPubkeyHash: proverPubkeyHash
+            })
         );
-
-        // Unconfigured ZkmlCertified route must revert with VerifierNotConfigured
-        vm.prank(attester);
-        vm.expectRevert(InferenceAttestation.VerifierNotConfigured.selector);
-        registry.recordAttestation(
-            keccak256("zkml-root"),
-            "bafk2-weights",
-            InferenceAttestation.ProvenanceRoute.ZkmlCertified,
-            keccak256(bytes("zk-proof")),
-            bytes32(0),
-            bytes("zk-proof")
-        );
-
-        // Configure rejecting verifier for ZkmlCertified and ensure rejection
-        vm.prank(admin);
-        registry.setRouteVerifier(
-            InferenceAttestation.ProvenanceRoute.ZkmlCertified,
-            address(rejectingVerifier)
-        );
-        vm.prank(attester);
-        vm.expectRevert(InferenceAttestation.ProofVerificationFailed.selector);
-        registry.recordAttestation(
-            keccak256("zkml-root"),
-            "bafk2-weights",
-            InferenceAttestation.ProvenanceRoute.ZkmlCertified,
-            keccak256(bytes("zk-proof")),
-            bytes32(0),
-            bytes("zk-proof")
-        );
-    }
-
-    function testTwoStepTimelockedAdminTransfer() public {
-        // Non-admin cannot propose admin transfer
-        vm.prank(unauthorized);
-        vm.expectRevert(InferenceAttestation.UnauthorizedAdmin.selector);
-        registry.proposeAdmin(newAdmin);
-
-        // Admin proposes transfer
-        vm.prank(admin);
-        registry.proposeAdmin(newAdmin);
-        require(registry.pendingAdmin() == newAdmin, "pendingAdmin mismatch");
-
-        // Accepting before timelock expires must revert
-        vm.prank(newAdmin);
-        vm.expectRevert(InferenceAttestation.AdminTransferTimelockActive.selector);
-        registry.acceptAdmin();
-
-        // Unauthorized caller cannot accept
-        vm.warp(block.timestamp + registry.ADMIN_TRANSFER_DELAY());
-        vm.prank(unauthorized);
-        vm.expectRevert(InferenceAttestation.UnauthorizedPendingAdmin.selector);
-        registry.acceptAdmin();
-
-        // Admin can cancel a pending transfer
-        vm.prank(admin);
-        registry.cancelAdminTransfer();
-        require(registry.pendingAdmin() == address(0), "pendingAdmin should be cleared");
-
-        // Re-propose and complete after timelock
-        vm.prank(admin);
-        registry.proposeAdmin(newAdmin);
-        vm.warp(block.timestamp + registry.ADMIN_TRANSFER_DELAY());
-
-        vm.prank(newAdmin);
-        registry.acceptAdmin();
-        require(registry.admin() == newAdmin, "admin transfer failed");
-        require(registry.pendingAdmin() == address(0), "pendingAdmin should be zero");
-
-        // Old admin no longer has privileges
-        vm.prank(admin);
-        vm.expectRevert(InferenceAttestation.UnauthorizedAdmin.selector);
-        registry.grantAttester(attester);
     }
 
     function testPermissionlessSnarkVerificationAcrossAllProvenanceRoutes() public {
@@ -215,9 +85,9 @@ contract InferenceAttestationTest is ZkTestHelper {
             keccak256("spice-root-afir"),
             cid,
             InferenceAttestation.ProvenanceRoute.AfirDefault,
-            keccak256(bytes("forged-proof")),
+            keccak256("afir-receipt-blake3"),
             bytes32(0),
-            bytes("forged-proof")
+            keccak256("mldsa65-node-pubkey")
         );
         bytes memory afirProof = _makeGroth16Proof(afirVKey, afirPv);
 
@@ -263,9 +133,9 @@ contract InferenceAttestationTest is ZkTestHelper {
             keccak256("root-1"),
             cid,
             InferenceAttestation.ProvenanceRoute.AfirDefault,
-            keccak256(bytes("proof")),
+            keccak256("digest-1"),
             bytes32(0),
-            bytes("proof")
+            keccak256("prover-1")
         );
 
         // Proof signed with wrong route vkey (TDX vkey instead of AFiR vkey)
@@ -286,81 +156,51 @@ contract InferenceAttestationTest is ZkTestHelper {
         registry.rotateRouteVKey(InferenceAttestation.ProvenanceRoute.AfirDefault, newVKey);
     }
 
-        bytes memory proof = bytes("afir-receipt");
-        vm.prank(attester);
-        bytes32 id = registry.recordAttestation(
-            keccak256("root-to-revoke"),
-            "bafk2-weights",
-            InferenceAttestation.ProvenanceRoute.AfirDefault,
-            keccak256(proof),
-            bytes32(0),
-            proof
+    function testTimelockedGovernanceControlsVKeyRotation() public {
+        bytes32 newAfirVKey = _vkey("arkhe-afir-mldsa65-v2");
+        bytes memory rotateCall = abi.encodeCall(
+            InferenceAttestation.rotateRouteVKey,
+            (InferenceAttestation.ProvenanceRoute.AfirDefault, newAfirVKey)
         );
 
-        vm.prank(admin);
-        registry.revokeAttestation(id);
+        // 1. Propose vkey upgrade through Governance.sol
+        bytes32 proposalId = governance.createActionProposal(
+            keccak256("rotate-afir-vkey-v2"),
+            "Rotate AFiR guest vkey to v2",
+            1 days,
+            address(registry),
+            rotateCall
+        );
 
-        require(!registry.isAttestationAnchorActive(id), "should be inactive after revocation");
-        require(!registry.isAttestationProofVerified(id), "proof check should fail after revocation");
-        require(!registry.verifyAttestation(id), "verifyAttestation should return false");
-    }
-
-    function testRecordAttestationWithEip712SignatureAndReplayRejection() public {
-        uint256 signerPk = 0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef;
-        address signer = vm.addr(signerPk);
-
-        vm.prank(admin);
-        registry.grantAttester(signer);
-
-        bytes memory proof = bytes("afir-digest-proof");
-        bytes32 proofDigest = keccak256(proof);
-        uint256 deadline = block.timestamp + 3600;
-        (uint8 v, bytes32 r, bytes32 s) = _signAttestation(
-            SignParams({
-                signerPk: signerPk,
-                signer: signer,
-                root: keccak256("signed-root"),
-                cidHash: keccak256(bytes("bafk2-weights-signed")),
-                route: InferenceAttestation.ProvenanceRoute.AfirDefault,
-                proofDigest: proofDigest,
-                measurementDigest: bytes32(0),
-                nonce: registry.nonces(signer),
-                deadline: deadline
+        // 2. Ratify via BFT quorum SNARK proof
+        bytes memory bftPv = abi.encode(
+            Governance.BftQuorumPublicValues({
+                chainId: block.chainid,
+                governanceContract: address(governance),
+                validatorSetHash: validatorSetHash,
+                epoch: INITIAL_EPOCH,
+                proposalId: proposalId,
+                round: 1,
+                approve: true,
+                signedWeight: 3,
+                totalWeight: INITIAL_TOTAL_WEIGHT,
+                certificateHash: keccak256("cert-rotate-vkey")
             })
         );
         bytes memory bftProof = _makeGroth16Proof(bftVKey, bftPv);
         governance.ratifyWithProof(proposalId, bftPv, bftProof);
 
-        InferenceAttestation.Eip712Signature memory sig =
-            InferenceAttestation.Eip712Signature({v: v, r: r, s: s});
+        // 3. Cannot execute before timelock expires
+        vm.expectRevert(Governance.TimelockNotElapsed.selector);
+        governance.executeProposal(proposalId);
 
-        // Relayer submitting invalid proof bytes must revert even with valid EIP-712 signature
-        vm.prank(unauthorized);
-        vm.expectRevert(InferenceAttestation.ProofVerificationFailed.selector);
-        registry.recordAttestationWithSignature(
-            keccak256("signed-root"),
-            "bafk2-weights-signed",
-            InferenceAttestation.ProvenanceRoute.AfirDefault,
-            proofDigest,
-            bytes32(0),
-            bytes("bad-proof"),
-            signer,
-            deadline,
-            sig
-        );
+        // 4. Advance past timelock and execute
+        vm.warp(block.timestamp + TIMELOCK_DELAY);
+        governance.executeProposal(proposalId);
 
-        // Relayer (unauthorized address) submits valid signature + valid proof from authorized signer
-        vm.prank(unauthorized);
-        bytes32 id = registry.recordAttestationWithSignature(
-            keccak256("signed-root"),
-            "bafk2-weights-signed",
-            InferenceAttestation.ProvenanceRoute.AfirDefault,
-            proofDigest,
-            bytes32(0),
-            proof,
-            signer,
-            deadline,
-            sig
+        require(
+            registry.routeVKeys(InferenceAttestation.ProvenanceRoute.AfirDefault) == newAfirVKey,
+            "vkey must rotate to v2"
         );
         require(
             registry.routeVKeyVersion(InferenceAttestation.ProvenanceRoute.AfirDefault) == 2,
@@ -373,12 +213,9 @@ contract InferenceAttestationTest is ZkTestHelper {
             keccak256("root-v2"),
             cid,
             InferenceAttestation.ProvenanceRoute.AfirDefault,
-            proofDigest,
+            keccak256("digest-v2"),
             bytes32(0),
-            proof,
-            signer,
-            deadline,
-            sig
+            keccak256("prover-v2")
         );
 
         bytes memory oldProof = _makeGroth16Proof(afirVKey, pv);

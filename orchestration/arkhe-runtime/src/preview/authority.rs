@@ -167,7 +167,7 @@ pub async fn admit(
         input_digest: a.evidence_digest,
         output_digest: parameters,
         evidence_refs: vec![a.evidence_digest],
-        confidence_bps: None,
+        confidence_bps: Some(10_000),
         uncertainty_note: None,
         execution_id: parameters.to_hex(),
     };

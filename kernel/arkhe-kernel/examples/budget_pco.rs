@@ -82,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         input_digest: input.digest(),
         output_digest: output.digest(),
         evidence_refs: vec![],
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: Some(
             "finite arithmetic only; no factual cost or payment guarantee".into(),
         ),

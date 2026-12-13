@@ -195,7 +195,8 @@ async fn expired_or_mismatched_human_approval_never_dispatches() {
 #[tokio::test]
 async fn auto_accept_is_not_a_governance_or_evidence_bypass() {
     let e = reviewed();
-    let w = worker();
+    let mut w = worker();
+    w.confidence_bps = Some(10_000);
     let hash = e.kernel.admit(&w).await.unwrap();
     let router = ReviewRouter::new(ReviewPolicy {
         automation_approved: true,

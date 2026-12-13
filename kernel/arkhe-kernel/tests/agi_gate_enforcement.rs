@@ -172,7 +172,7 @@ fn gate_with_capability(
 
 #[test]
 fn synchronous_authorize_rejects_failed_closed_agi_gate_and_missing_or_invalid_metrics() {
-    let (mut intent, worker, policy, _) = fixture();
+    let (mut intent, mut worker, policy, _) = fixture();
     intent.intent_type = WorkIntentType::DraftDocument;
     let ok_metrics = valid_metrics();
 
@@ -185,6 +185,11 @@ fn synchronous_authorize_rejects_failed_closed_agi_gate_and_missing_or_invalid_m
 
     let enforced_gate = gate_with_capability(&intent, &policy);
     // Calling authorize() without explicit AgiAuthorizationMetrics must always fail closed.
+    worker.confidence_bps = None;
+    assert!(matches!(
+        enforced_gate.authorize(&intent, Some(&worker), &policy),
+        AuthorizationDecision::Reject { .. }
+    ));
     assert!(matches!(
         enforced_gate.authorize(&intent, None, &policy),
         AuthorizationDecision::Reject { .. }

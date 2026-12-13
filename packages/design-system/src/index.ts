@@ -27,9 +27,38 @@ export {
 } from './app-shell.js';
 export {
   DEFAULT_SURFACE_URLS,
+  LIGHT_SURFACES,
+  SURFACE_IDS,
+  SURFACE_PALETTES,
+  SURFACES,
   getArkheSurfaces,
+  resolveSurfaceFromPathname,
   resolveSurfaceUrls,
   type ArkheSurfaceId,
   type ArkheSurfaceLink,
+  type SurfaceId,
+  type SurfacePalette,
   type SurfaceUrlOverrides,
 } from './surfaces.js';
+export {
+  ArkheTabList,
+  ArkheTabPanel,
+  getArkheTabId,
+  getArkheTabPanelId,
+  resolveTabFocusIndex,
+  resolveTabKeyTransition,
+  type ArkheTabItem,
+  type ArkheTabListProps,
+  type ArkheTabPanelProps,
+  type TabKeyTransition,
+} from './tabs.js';
+export {
+  FOCUSABLE_SELECTOR,
+  getFocusableElements,
+  resolveFocusTrapTarget,
+  restoreFocusIfConnected,
+  useFocusRestoration,
+  useFocusTrap,
+  type UseFocusRestorationOptions,
+  type UseFocusTrapOptions,
+} from './focus.js';
