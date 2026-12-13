@@ -1,27 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {ECDSA} from "@openzeppelin/ECDSA.sol";
+import {IVerifier} from "./IVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title ECDSAVerifier
-/// @notice Biblioteca Solidity interna de verificação ECDSA secp256k1 (Stage 0).
-/// @dev Envolve o OpenZeppelin ECDSA.sol vendorizado, exigindo s na metade inferior
-///      da ordem da curva e v em {27, 28}; nunca invoca ecrecover diretamente.
-library ECDSAVerifier {
-    /// @notice Verifica uma assinatura ECDSA secp256k1 contra o digest e o signatário esperados.
-    /// @param messageHash Digest canônico separado por domínio.
-    /// @param signature Assinatura compactada de 65 bytes (r || s || v).
-    /// @param pubkey Endereço do signatário codificado em 20 bytes.
-    /// @param signatureScheme Identificador do esquema de assinatura solicitado.
-    /// @return valid Verdadeiro quando o esquema, o formato e a assinatura são válidos.
-    /// @return reasonCode Código canônico de decisão (APPROVED ou REJECTED_*).
+/// @notice Verificador ECDSA secp256k1 (Stage 0) baseado em OpenZeppelin ECDSA fixado e vendorizado.
+/// @dev Impõe s na metade inferior da ordem secp256k1 (low-s) e v em {27, 28}; nunca usa ecrecover direto.
+contract ECDSAVerifier is IVerifier {
+    /// @inheritdoc IVerifier
     function verify(
         bytes32 messageHash,
         bytes calldata signature,
         bytes calldata pubkey,
         bytes32 signatureScheme
-    ) internal pure returns (bool valid, bytes32 reasonCode) {
+    ) external pure override returns (bool valid, bytes32 reasonCode) {
         if (signatureScheme != ReasonCodes.SCHEME_ECDSA_SECP256K1) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }

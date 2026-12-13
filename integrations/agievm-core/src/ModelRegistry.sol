@@ -1,49 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IModelRegistry} from "./IModelRegistry.sol";
+
 /// @title ModelRegistry
-/// @notice Contrato base imutável (sem proxy e sem mutação pós-deploy) herdado pelo ActionGate.
-/// @dev Fixa os mapeamentos modelId -> endereço de contrato IChatModel no construtor.
-abstract contract ModelRegistry {
-    error ModelListLengthMismatch();
+/// @notice Registro imutável (sem proxy e sem ganchos de atualização) de modelId para endereço IChatModel no Stage 0.
+/// @dev Cada entrada modelId -> address é gravada uma única vez (write-once) pelo deployer.
+contract ModelRegistry is IModelRegistry {
+    error Unauthorized();
     error InvalidModelId();
     error ZeroModelAddress();
-    error DuplicateModelId(bytes32 modelId);
+    error ModelAlreadyRegistered();
 
     event ModelRegistered(bytes32 indexed modelId, address indexed model);
 
+    address public immutable deployer;
     mapping(bytes32 => address) private _models;
 
-    constructor(bytes32[] memory modelIds, address[] memory modelAddresses) {
-        uint256 count = modelIds.length;
-        if (count != modelAddresses.length) {
-            revert ModelListLengthMismatch();
-        }
-
-        for (uint256 i = 0; i < count; ++i) {
-            bytes32 modelId = modelIds[i];
-            address modelAddr = modelAddresses[i];
-
-            // Validação fail-closed intencional durante o construtor (lista limitada no deploy).
-            // forge-lint: disable-next-line(require-revert-in-loop)
-            if (modelId == bytes32(0)) revert InvalidModelId();
-            // forge-lint: disable-next-line(require-revert-in-loop)
-            if (modelAddr == address(0)) revert ZeroModelAddress();
-            // forge-lint: disable-next-line(require-revert-in-loop)
-            if (_models[modelId] != address(0)) revert DuplicateModelId(modelId);
-
-            _models[modelId] = modelAddr;
-            emit ModelRegistered(modelId, modelAddr);
-        }
+    constructor() {
+        deployer = msg.sender;
     }
 
-    /// @notice Resolve o endereço imutável do contrato IChatModel associado a modelId.
-    function resolve(bytes32 modelId) public view returns (address model) {
+    /// @inheritdoc IModelRegistry
+    function resolve(bytes32 modelId) external view override returns (address model) {
         return _models[modelId];
     }
 
-    /// @notice Consulta interna do endereço imutável associado a modelId.
-    function _resolveModel(bytes32 modelId) internal view returns (address model) {
-        return _models[modelId];
+    /// @notice Registra um mapeamento imutável modelId -> contrato de modelo; restrito ao deployer.
+    /// @dev Falha fechada com ModelAlreadyRegistered se o modelId já estiver registrado.
+    function registerModel(bytes32 modelId, address model) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (modelId == bytes32(0)) revert InvalidModelId();
+        if (model == address(0)) revert ZeroModelAddress();
+        if (_models[modelId] != address(0)) revert ModelAlreadyRegistered();
+
+        _models[modelId] = model;
+        emit ModelRegistered(modelId, model);
     }
 }

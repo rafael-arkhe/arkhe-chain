@@ -1,20 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
-/// @title ISafetyPlane
-/// @notice Interface mínima do plano de segurança para permitir substituição de veto em testes M1.
-interface ISafetyPlane {
-    function isActionAllowed(bytes32 proposalHash, bytes32 modelId)
-        external
-        view
-        returns (bool allowed, bytes32 reasonCode);
-}
-
 /// @title SafetyPlaneStub
-/// @notice Contrato autônomo do plano de segurança do AGIEVM Stage 0.
-/// @dev Aprova ações por padrão e expõe controles restritos ao deployer para simular vetos em testes M1.
+/// @notice Stub explícito do plano de segurança do AGIEVM Stage 0.
+/// @dev Aprova ações por padrão; expõe controles restritos ao deployer para simular vetos em testes.
 contract SafetyPlaneStub is ISafetyPlane {
     error Unauthorized();
 

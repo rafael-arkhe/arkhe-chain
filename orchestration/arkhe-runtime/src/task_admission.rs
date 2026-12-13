@@ -119,6 +119,7 @@ struct TaskRouteState<S> {
     endpoint: Arc<TaskEndpoint<S>>,
     safety_state: EStopState,
     agi_gate: AgiGateBinding,
+    telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
 }
 
 /// Same bearer token as the other runtime routes.
@@ -146,6 +147,7 @@ where
             endpoint,
             safety_state,
             agi_gate: AgiGateBinding::from_env_strict(),
+            telemetry_verifying_key: None,
         }))
 }
 
@@ -160,6 +162,27 @@ where
             endpoint,
             safety_state: EStopState::Nominal,
             agi_gate,
+            telemetry_verifying_key: None,
+        }))
+}
+
+/// Monta `POST /v1/tasks` com `AgiGateBinding` e chave pública Ed25519 imutável para
+/// verificar `SignedHostTelemetryBundle` dentro do `ContainmentGate`.
+pub fn router_with_agi_gate_and_telemetry_key<S>(
+    endpoint: Arc<TaskEndpoint<S>>,
+    agi_gate: AgiGateBinding,
+    telemetry_verifying_key: ed25519_dalek::VerifyingKey,
+) -> Router
+where
+    S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/v1/tasks", post(propose))
+        .with_state(Arc::new(TaskRouteState {
+            endpoint,
+            safety_state: EStopState::Nominal,
+            agi_gate,
+            telemetry_verifying_key: Some(telemetry_verifying_key),
         }))
 }
 
@@ -257,6 +280,9 @@ pub struct TaskRunReport {
     /// Optional fixed-point state/transition metrics validated by the Lean 4 `AGIKernel`.
     #[serde(default)]
     pub agi_metrics: Option<TaskAgiMetrics>,
+    /// Atestado de telemetria assinado pelo host via Ed25519, vinculado ao `WorkIntent`.
+    #[serde(default)]
+    pub telemetry_attestation: Option<arkhe_kernel::SignedHostTelemetryBundle>,
 }
 
 fn digest(value: &str) -> Option<Digest32> {
@@ -398,7 +424,7 @@ where
     let cap_expires = u64::try_from(admission.intent.claimed_created_at)
         .unwrap_or(0)
         .saturating_add(1);
-    let gate = ContainmentGate::with_capability_gate(
+    let mut gate = ContainmentGate::with_capability_gate(
         e.profile.clone(),
         arkhe_kernel::CapabilityGate {
             capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -410,8 +436,20 @@ where
         state.safety_state,
     )
     .with_agi_gate_binding(state.agi_gate.clone());
-    match gate
-        .authorize_admitted_with_metrics(
+    if let Some(vk) = state.telemetry_verifying_key {
+        gate = gate.with_telemetry_verifying_key(vk);
+    }
+    let decision = if let Some(attestation) = report.telemetry_attestation.as_ref() {
+        gate.authorize_admitted_with_attestation(
+            &admission.intent,
+            &admission.analysis,
+            &binding,
+            e.store.as_ref(),
+            attestation,
+        )
+        .await
+    } else {
+        gate.authorize_admitted_with_metrics(
             &admission.intent,
             &admission.analysis,
             &binding,
@@ -419,7 +457,8 @@ where
             &agi_metrics,
         )
         .await
-    {
+    };
+    match decision {
         AuthorizationDecision::Allow { authorization_ref } => Ok(Json(json!({
             "decision": "ADMITTED",
             "authorization_ref": authorization_ref.to_hex(),

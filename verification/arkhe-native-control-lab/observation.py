@@ -1,4 +1,5 @@
 """Independent OS kernel filesystem observer (Linux inotify / Windows ReadDirectoryChangesW)."""
+
 import ctypes
 import multiprocessing as mp
 import os

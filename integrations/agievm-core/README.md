@@ -1,34 +1,21 @@
-# AGIEVM Stage 0 — `ActionGate` Monolítico Mínimo (`integrations/agievm-core`)
+# AGIEVM Core (Stage 0) — Subárvore Foundry Isolada
 
-Subárvore Foundry isolada do núcleo mínimo do **Stage 0** do AGIEVM em `rafael-arkhe/arkhe-chain`, sem dependência do workspace Rust `arkhe-core` e sem submódulos Git.
+Subárvore Foundry modular e isolada para os contratos **Stage 0** do `AGIEVM` em `integrations/agievm-core/`, sem dependência do workspace Rust `arkhe-core`, sem submódulos Git externos e preservando compatibilidade estrita com a ABI do whitepaper **ChatEVM**.
 
-## Arquitetura
+## Arquitetura Modular (Stage 0)
 
-Para reduzir o número de deploys e o custo de gas por chamada no Stage 0, `ECDSAVerifier.sol` e `ModelRegistry.sol` são mantidos como arquivos-fonte distintos, porém compilados diretamente dentro de `ActionGate.sol`:
+| Arquivo | Função |
+| --- | --- |
+| `src/IChatModel.sol` | Interface canônica ChatEVM (`struct Answer { bytes read; bytes reply; bytes32 seed; }`, `chat(bytes)`, `replay(bytes,bytes32)`, `card()`). |
+| `src/ActionGate.sol` | Portão de execução com referências `immutable` às interfaces `ISafetyPlane`, `IVerifier` e `IModelRegistry`. Impõe a ordem estrita `plano de segurança -> gate -> execução` (costura S2) e emite o recibo S3 `ReceiptAnchored` contendo `chatSeed` e `modelId`. |
+| `src/ECDSAVerifier.sol` | Implementação `IVerifier` usando `ECDSA.sol` vendorizado do OpenZeppelin (`lib/openzeppelin/ECDSA.sol`, SHA-256 `0964ddd02f4a7a8cf9ba130e3aeead588ca3d425d5bc13cc4221358c69108ed0`), impondo `low-s` e `v ∈ {27, 28}` (nunca `ecrecover` direto). |
+| `src/ModelRegistry.sol` | Registro imutável (`IModelRegistry`), sem proxy nem ganchos de atualização, que mapeia `bytes32 modelId -> address` em modo `write-once`. |
+| `src/SafetyPlaneStub.sol` | Stub explícito do Stage 0 (`ISafetyPlane`, `IS_STAGE0_STUB = true`) que aprova por padrão e permite vetos controlados pelo `deployer` nos testes M1. |
+| `src/ISafetyPlane.sol`, `src/IVerifier.sol`, `src/IModelRegistry.sol`, `src/ReasonCodes.sol`, `src/MockChatModel.sol` | Interfaces modulares, códigos canônicos de decisão (`APPROVED`, `REJECTED_*`) e modelo determinístico para testes offline. |
 
-- `src/IChatModel.sol`: ABI canônica do whitepaper ChatEVM (`Answer{read, reply, seed}`, `chat(bytes)`, `replay(bytes,bytes32)` e `card()`).
-- `src/ReasonCodes.sol`: códigos canônicos de decisão (`APPROVED`, `REJECTED_SAFETY_PLANE`, `REJECTED_UNSUPPORTED_SIGNATURE_SCHEME`, `REJECTED_INVALID_SIGNATURE`, `REJECTED_REPLAY_NONCE`, `REJECTED_UNKNOWN_MODEL`) e esquemas de assinatura (`ECDSA_SECP256K1`, `ED25519`).
-- `src/ECDSAVerifier.sol`: biblioteca Solidity interna que envolve o `ECDSA.sol` vendorizado do OpenZeppelin (MIT, em `lib/openzeppelin-contracts/`), exigindo `s` na metade inferior da ordem `secp256k1` e `v ∈ {27, 28}` (nunca invoca `ecrecover` diretamente).
-- `src/ModelRegistry.sol`: contrato base abstrato, imutável e sem proxy, herdado por `ActionGate.sol`, que fixa os mapeamentos `modelId -> address` exclusivamente no construtor.
-- `src/SafetyPlaneStub.sol`: contrato autônomo (`ISafetyPlane`) que aprova ações por padrão (`IS_STAGE0_STUB = true`) e permite substituição ou simulação de vetos em testes M1.
-- `src/ActionGate.sol`: herda `ModelRegistry`, incorpora `ECDSAVerifier` e impõe a ordem estrita:
-  1. `ISafetyPlane.isActionAllowed(proposalHash, modelId)` (veto M1 antes de qualquer checagem criptográfica);
-  2. `ECDSAVerifier.verify(...)` (rejeita assinaturas inválidas ou `high-s` com `REJECTED_INVALID_SIGNATURE`);
-  3. Verificação monotônica de `nonce` por signatário + esquema;
-  4. Resolução imutável no `ModelRegistry` embutido;
-  5. Invocação de `IChatModel.chat(prompt)` (garantindo zero chamadas em qualquer resultado `REJECTED_*`);
-  6. Emissão do recibo S3 `ReceiptAnchored` contendo `chatSeed` e `modelId`.
+## Compilação e Testes Offline (Sem Rust e Sem Rede)
 
-### Deploy Mínimo do Stage 0 (2 Contratos)
-
-O deploy do Stage 0 exige apenas **dois contratos**:
-
-1. `SafetyPlaneStub` (sem argumentos no construtor);
-2. `ActionGate(safetyPlane, gateVersion, policyId, modelIds, modelAddresses)` configurando os mapeamentos imutáveis `(modelId, address)` em uma única transação de construtor.
-
-> Externalização do verificador e do registro para Stage 2 (`Ed25519` Stylus, `MetacognitiveGate`) e Stage 3 (`EIP-1271`/`P-256`) permanece explicitamente fora do escopo do Stage 0.
-
-## Compilação e Testes Unitários
+Pré-requisito: Foundry `v1.10.1` (`solc 0.8.28`, `evm_version = "cancun"`).
 
 ```bash
 cd integrations/agievm-core
@@ -36,30 +23,36 @@ forge build --force
 forge test -vv
 ```
 
-Os testes unitários em `test/ActionGate.t.sol` utilizam cheatcodes `Vm` inline (sem `forge-std` ou submódulos) e validam:
+Por padrão, quando `RPC_URL` não está definido, o teste fork **M4** (`test/ChatEvmForkReplay.t.sol`) retorna de forma opt-in sem acessar a rede, mantendo a execução local e o CI rápidos e determinísticos.
 
-- Execução aprovada e emissão do recibo S3 com `chatSeed` e `modelId`;
-- Rejeição de assinaturas `high-s` e `v ∉ {27, 28}` com `REJECTED_INVALID_SIGNATURE` e zero chamadas a `IChatModel.chat()`;
-- Não-execução S2 em todas as rejeições (`REJECTED_*`);
-- Ordem de veto M1 (`SafetyPlaneStub` e substituto customizado `ISafetyPlane` interrompem antes da validação de assinatura e de `chat()`);
-- Validações de imutabilidade no construtor de `ModelRegistry` e seletores exatos de `IChatModel`.
+## Teste Fork M4 (Arbitrum Sepolia — `replay()`)
 
-## Harness de Replay M4 na Arbitrum Sepolia
-
-O arquivo `test/M4ArbitrumSepoliaReplay.t.sol` executa:
-
-1. `test_m4_receipt_replay_invariants_local`: validação offline contínua (CI) da invariante `ActionGate -> ReceiptAnchored(chatSeed) -> IChatModel.replay(prompt, chatSeed)`.
-2. `test_m4_arbitrum_sepolia_fork_replay`: harness de fork via `vm.createSelectFork(RPC_URL, PINNED_BLOCK)` contra o contrato ChatEVM (`0x3165ad...`) na Arbitrum Sepolia.
-
-Quando `ARBITRUM_SEPOLIA_RPC_URL` não está definida, o teste de fork é ignorado automaticamente via `vm.skip(true)` para manter o CI determinístico e offline.
-
-Para executar a auditoria M4 em um bloco fixado da Arbitrum Sepolia:
+Para validar `IChatModel.replay(prompt, chatSeed)` em um bloco fixado da **Arbitrum Sepolia** contra o contrato front door do ChatEVM (`0x3165ad...`), defina `RPC_URL`, `PINNED_BLOCK` e `CHATEVM_MODEL_ADDRESS` (substituindo pelo endereço completo de 40 caracteres hexadecimais do contrato `0x3165ad...` na Arbitrum Sepolia):
 
 ```bash
 cd integrations/agievm-core
-ARBITRUM_SEPOLIA_RPC_URL="https://sepolia-rollup.arbitrum.io/rpc" \
-CHATEVM_PINNED_BLOCK="100000000" \
-CHATEVM_MODEL_ADDRESS="0x3165ad..." \
-CHATEVM_PROMPT="hello" \
-forge test --match-contract M4ArbitrumSepoliaReplayTest -vv
+RPC_URL="https://sepolia-rollup.arbitrum.io/rpc" \
+PINNED_BLOCK=123456789 \
+CHATEVM_MODEL_ADDRESS="0x3165ad0000000000000000000000000000000000" \
+forge test -vv --match-path test/ChatEvmForkReplay.t.sol
 ```
+
+Opcionalmente, para auditar um recibo já capturado externamente sem reexecutar `chat()`, informe também `M4_PROMPT`, `M4_CHAT_SEED` e `M4_EXPECTED_REPLY_HASH`:
+
+```bash
+cd integrations/agievm-core
+RPC_URL="https://sepolia-rollup.arbitrum.io/rpc" \
+PINNED_BLOCK=123456789 \
+CHATEVM_MODEL_ADDRESS="0x3165ad0000000000000000000000000000000000" \
+M4_PROMPT="hello" \
+M4_CHAT_SEED="0x..." \
+M4_EXPECTED_REPLY_HASH="0x..." \
+forge test -vv --match-path test/ChatEvmForkReplay.t.sol
+```
+
+## Garantias de Segurança (Stage 0)
+
+- **Costura S2 (`safety plane -> gate -> execution`)**: qualquer rejeição (`REJECTED_SAFETY_PLANE`, `REJECTED_INVALID_SIGNATURE`, `REJECTED_UNSUPPORTED_SIGNATURE_SCHEME`, `REJECTED_REPLAY_NONCE`, `REJECTED_UNKNOWN_MODEL`) encerra a execução antes de invocar `IChatModel.chat()`.
+- **Canonicalização ECDSA**: assinaturas `high-s` ou com `v ∉ {27, 28}` são rejeitadas com `REJECTED_INVALID_SIGNATURE` via OpenZeppelin `ECDSA.tryRecover`.
+- **Recibo S3**: `ActionGate` emite `ReceiptAnchored` com `chatSeed` e `modelId`, permitindo rederivação e auditoria externa sem importar `arkhe`.
+- **Imutabilidade**: `ModelRegistry` não utiliza proxy nem `delegatecall`, e cada entrada `modelId -> address` é imutável após o registro.

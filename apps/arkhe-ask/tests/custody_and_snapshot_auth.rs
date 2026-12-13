@@ -1,10 +1,11 @@
 use arkhe_ask::events::{AskCustodyConfig, InMemoryCustodyJournal};
 use arkhe_ask::pipeline::{AskError, AskPipeline, AskResponse, CitationProof, StoredChunk};
-use arkhe_ask::providers::invariant::InvariantRetriever;
+use arkhe_ask::providers::invariant::{
+    InvariantRetriever, SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
+};
 use arkhe_ask::providers::{EchoProvider, InMemoryStore};
 use arkhe_ask::router_with_journal_and_snapshot_trust;
 use arkhe_core::Digest32;
-use arkhe_rag::{SignedSnapshotCheckpoint, SnapshotCheckpointTrust};
 use arkhe_runtime::portable_wer::{
     HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider, TimestampProvider, WerSigner,
 };

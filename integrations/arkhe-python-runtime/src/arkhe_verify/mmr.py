@@ -1,6 +1,8 @@
 """Offline verification against a root supplied by trusted application config."""
+
 import json
 from pathlib import Path
+
 import wasmtime
 
 
@@ -22,8 +24,15 @@ class MmrVerifier:
             raise VerificationError("leaf_count must be a positive u32")
         if len(trusted_root) != 32:
             raise VerificationError("trusted_root must contain 32 bytes")
-        payload = json.dumps({"leaf": list(leaf), "leaf_count": leaf_count,
-                              "proof": proof, "root": list(trusted_root)}, allow_nan=False).encode()
+        payload = json.dumps(
+            {
+                "leaf": list(leaf),
+                "leaf_count": leaf_count,
+                "proof": proof,
+                "root": list(trusted_root),
+            },
+            allow_nan=False,
+        ).encode()
         if len(payload) > 65536:
             raise VerificationError("proof request exceeds 64 KiB")
         try:

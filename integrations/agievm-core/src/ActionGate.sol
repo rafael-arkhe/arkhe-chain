@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {ECDSAVerifier} from "./ECDSAVerifier.sol";
 import {IChatModel} from "./IChatModel.sol";
-import {ModelRegistry} from "./ModelRegistry.sol";
+import {IModelRegistry} from "./IModelRegistry.sol";
+import {ISafetyPlane} from "./ISafetyPlane.sol";
+import {IVerifier} from "./IVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
-import {ISafetyPlane} from "./SafetyPlaneStub.sol";
 
 /// @title ActionGate
-/// @notice Portão monolítico mínimo do AGIEVM Stage 0 com registro imutável e verificador ECDSA embutidos.
-/// @dev Exige apenas dois deploys no Stage 0 (SafetyPlaneStub e ActionGate) e impõe a ordem estrita:
-///      SafetyPlane.isActionAllowed -> ECDSAVerifier.verify -> nonce monotônico
-///      -> ModelRegistry._resolveModel -> IChatModel.chat(bytes) -> recibo S3 (ReceiptAnchored).
-contract ActionGate is ModelRegistry {
+/// @notice Portão de execução on-chain do AGIEVM Stage 0.
+/// @dev Mantém referências imutáveis para ISafetyPlane, IVerifier e IModelRegistry e impõe a ordem estrita:
+///      plano de segurança (ISafetyPlane) -> gate criptográfico (IVerifier + nonce + IModelRegistry)
+///      -> execução (IChatModel.chat). Qualquer resultado REJECTED_* retorna antes de IChatModel.chat() (costura S2)
+///      e apenas execuções aprovadas emitem o recibo S3 (ReceiptAnchored) contendo chatSeed e modelId.
+contract ActionGate {
     error ZeroAddress();
 
     struct GateResult {
@@ -24,7 +25,6 @@ contract ActionGate is ModelRegistry {
         bytes reply;
     }
 
-    /// @notice Recibo S3 ancorado on-chain contendo chatSeed e modelId para verificação de replay.
     event ReceiptAnchored(
         bytes32 indexed receiptHash,
         bytes32 indexed proposalHash,
@@ -37,6 +37,8 @@ contract ActionGate is ModelRegistry {
     );
 
     ISafetyPlane public immutable safetyPlane;
+    IVerifier public immutable verifier;
+    IModelRegistry public immutable modelRegistry;
     bytes32 public immutable gateVersion;
     bytes32 public immutable policyId;
 
@@ -44,15 +46,20 @@ contract ActionGate is ModelRegistry {
 
     constructor(
         ISafetyPlane safetyPlane_,
+        IVerifier verifier_,
+        IModelRegistry modelRegistry_,
         bytes32 gateVersion_,
-        bytes32 policyId_,
-        bytes32[] memory modelIds_,
-        address[] memory modelAddresses_
-    ) ModelRegistry(modelIds_, modelAddresses_) {
-        if (address(safetyPlane_) == address(0)) {
+        bytes32 policyId_
+    ) {
+        if (
+            address(safetyPlane_) == address(0) || address(verifier_) == address(0)
+                || address(modelRegistry_) == address(0)
+        ) {
             revert ZeroAddress();
         }
         safetyPlane = safetyPlane_;
+        verifier = verifier_;
+        modelRegistry = modelRegistry_;
         gateVersion = gateVersion_;
         policyId = policyId_;
     }
@@ -79,7 +86,7 @@ contract ActionGate is ModelRegistry {
     }
 
     /// @notice Executa uma ação condicionada à aprovação integral do pipeline do Stage 0.
-    /// @dev Qualquer resultado REJECTED_* retorna imediatamente com zero chamadas a IChatModel.chat().
+    /// @dev Qualquer rejeição (REJECTED_*) retorna imediatamente sem invocar IChatModel.chat().
     function executeAction(
         bytes32 proposalHash,
         bytes32 modelId,
@@ -89,21 +96,19 @@ contract ActionGate is ModelRegistry {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external returns (GateResult memory result) {
-        // 1. Plano de segurança (executado antes da verificação criptográfica e do modelo)
+        // 1. Plano de segurança (ISafetyPlane)
         {
             (bool allowed, bytes32 safetyReason) = safetyPlane.isActionAllowed(proposalHash, modelId);
             if (!allowed) {
-                return _rejected(
-                    safetyReason == bytes32(0) ? ReasonCodes.REJECTED_SAFETY_PLANE : safetyReason
-                );
+                return _rejected(safetyReason);
             }
         }
 
-        // 2. Verificação interna de assinatura via ECDSAVerifier (OpenZeppelin ECDSA, sem ecrecover direto)
+        // 2. Gate criptográfico via IVerifier (nunca ecrecover direto)
         {
             bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt);
             (bool validSig, bytes32 verifyReason) =
-                ECDSAVerifier.verify(messageHash, signature, pubkey, signatureScheme);
+                verifier.verify(messageHash, signature, pubkey, signatureScheme);
             if (!validSig) {
                 return _rejected(verifyReason);
             }
@@ -115,17 +120,17 @@ contract ActionGate is ModelRegistry {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
 
-        // 4. Resolução imutável do modelo no ModelRegistry embutido
-        address modelAddr = _resolveModel(modelId);
+        // 4. Resolução imutável do modelo via IModelRegistry
+        address modelAddr = modelRegistry.resolve(modelId);
         if (modelAddr == address(0)) {
             return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
         }
 
-        // 5. Registro do nonce monotônico e execução de IChatModel.chat(bytes)
+        // 5. Registro do nonce monotônico e execução via IChatModel.chat(bytes)
         lastNonce[signerKey] = nonce;
         IChatModel.Answer memory answer = IChatModel(modelAddr).chat(prompt);
 
-        // 6. Emissão do recibo S3 (ReceiptAnchored) com chatSeed e modelId
+        // 6. Emissão do recibo S3 (ReceiptAnchored) contendo chatSeed e modelId
         bytes32 replyHash = keccak256(answer.reply);
         bytes32 receiptHash = keccak256(
             abi.encode(
