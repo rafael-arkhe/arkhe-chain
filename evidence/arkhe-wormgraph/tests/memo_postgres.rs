@@ -252,3 +252,190 @@ async fn real_postgres_commit_kill_reopen_rollback_and_tenant_isolation() {
     admin.close().await;
     runtime.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated migrated PostgreSQL and restricted runtime role"]
+async fn incremental_commit_memo_observation_avoids_full_history_scan() {
+    use arkhe_core::{
+        evidence::{EvidenceCommitter, EvidenceEnvelope},
+        Digest32,
+    };
+    use arkhe_wormgraph::regenerate::{rebuild, DEFAULT_STREAM_ID};
+
+    let url = std::env::var("ARKHE_MEMO_DATABASE_URL").unwrap();
+    let admin_url = std::env::var("ARKHE_MEMO_TEST_ADMIN_URL").unwrap();
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tenant = format!("memo-inc-reg-{unique}");
+    let graph = PgWormGraph::connect(&url, &tenant).await.unwrap();
+    let admin = PgPool::connect(&admin_url).await.unwrap();
+
+    // Seed 500 historical wormgraph_records rows and then commit 1 memo observation
+    // to establish a checkpoint at 501 leaves.
+    const SEED_COUNT: usize = 500;
+    for i in 0..SEED_COUNT {
+        let mut hash_bytes = [0u8; 32];
+        hash_bytes[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+        hash_bytes[8..24].copy_from_slice(&unique.to_be_bytes());
+        let record_hash = Digest32(hash_bytes);
+        graph
+            .append_verified(EvidenceEnvelope {
+                record_hash,
+                kind: "seed-record".into(),
+                subject: Digest32::ZERO,
+                payload_digest: record_hash,
+                policy_digest: None,
+                causal_parents: vec![],
+            })
+            .await
+            .unwrap();
+    }
+    let first_receipt = graph
+        .commit_memo_observation(&refreshed(fixture(), Some(b"inc-seed-0"), false))
+        .await
+        .unwrap();
+    assert_eq!(first_receipt.graph_leaf_count, (SEED_COUNT + 1) as u64);
+
+    // Seed interleaved rows for another tenant after covered_seq so the planner sees a
+    // realistic multi-tenant append_sequence distribution and chooses wormgraph_records_tenant_seq_idx.
+    let other_tenant = format!("memo-inc-other-{unique}");
+    let other_graph = PgWormGraph::connect(&url, &other_tenant).await.unwrap();
+    for i in 0..200usize {
+        let mut hash_bytes = [0u8; 32];
+        hash_bytes[0] = 0xAA;
+        hash_bytes[1..9].copy_from_slice(&(i as u64).to_be_bytes());
+        hash_bytes[9..25].copy_from_slice(&unique.to_be_bytes());
+        let record_hash = Digest32(hash_bytes);
+        other_graph
+            .append_verified(EvidenceEnvelope {
+                record_hash,
+                kind: "other-tenant-seed".into(),
+                subject: Digest32::ZERO,
+                payload_digest: record_hash,
+                policy_digest: None,
+                causal_parents: vec![],
+            })
+            .await
+            .unwrap();
+    }
+
+    // Refresh planner statistics and visibility map so EXPLAIN (ANALYZE, BUFFERS) chooses indexes accurately.
+    sqlx::query("VACUUM ANALYZE wormgraph_records")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("ANALYZE mmr_checkpoints")
+        .execute(&admin)
+        .await
+        .unwrap();
+
+    // Verify EXPLAIN (ANALYZE, BUFFERS) on the delta query uses wormgraph_records_tenant_seq_idx.
+    let covered_seq: i64 = sqlx::query_scalar(
+        "SELECT append_sequence FROM wormgraph_records WHERE tenant_id=$1 AND record_hash=$2",
+    )
+    .bind(&tenant)
+    .bind(first_receipt.record_hash.0.as_slice())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    let explain_rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, BUFFERS) \
+         SELECT record_hash FROM wormgraph_records \
+         WHERE tenant_id=$1 AND append_sequence > $2 \
+         ORDER BY append_sequence ASC \
+         LIMIT 999500",
+    )
+    .bind(&tenant)
+    .bind(covered_seq)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    let plan = explain_rows.join("\n");
+    println!("EXPLAIN wormgraph_records delta query:\n{plan}");
+    assert!(
+        plan.contains("wormgraph_records_tenant_seq_idx"),
+        "expected delta query to use wormgraph_records_tenant_seq_idx, got:\n{plan}"
+    );
+
+    // Snapshot table scan counters, perform 5 consecutive memo commits, and assert
+    // wormgraph_records is NOT full-scanned (O(1) delta reads per commit, not O(N)).
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let (seq_before, idx_before): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(seq_tup_read, 0), COALESCE(idx_tup_fetch, 0) \
+         FROM pg_stat_user_tables WHERE relname = 'wormgraph_records'",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+
+    for step in 1..=5usize {
+        let nonce = format!("inc-step-{step}");
+        let receipt = graph
+            .commit_memo_observation(&refreshed(fixture(), Some(nonce.as_bytes()), false))
+            .await
+            .unwrap();
+        assert_eq!(receipt.graph_leaf_count, (SEED_COUNT + 1 + step) as u64);
+    }
+
+    // Flush stats and check delta tuple reads on wormgraph_records.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let (seq_after, idx_after): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(seq_tup_read, 0), COALESCE(idx_tup_fetch, 0) \
+         FROM pg_stat_user_tables WHERE relname = 'wormgraph_records'",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+
+    let seq_delta = seq_after - seq_before;
+    let idx_delta = idx_after - idx_before;
+    println!(
+        "PASS 5 consecutive commit_memo_observation calls at N={SEED_COUNT}: seq_tup_read_delta={seq_delta}, idx_tup_fetch_delta={idx_delta}"
+    );
+    assert_eq!(
+        seq_delta, 0,
+        "commit_memo_observation performed sequential scan on wormgraph_records"
+    );
+    assert!(
+        idx_delta < 100,
+        "commit_memo_observation fetched {idx_delta} tuples across 5 commits (expected O(1) per commit, not O(N) >= {})",
+        SEED_COUNT * 5
+    );
+
+    // Verify the final incremental checkpoint matches a full rebuild over all 506 leaves bit-for-bit.
+    let all_raw: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT record_hash FROM wormgraph_records WHERE tenant_id=$1 ORDER BY append_sequence ASC",
+    )
+    .bind(&tenant)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(all_raw.len(), SEED_COUNT + 6);
+    let all_hashes: Vec<Digest32> = all_raw
+        .into_iter()
+        .map(|b| Digest32(b.try_into().unwrap()))
+        .collect();
+    let expected_snapshot = rebuild(&all_hashes).unwrap();
+    let latest_cp = graph
+        .load_latest_checkpoint(DEFAULT_STREAM_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest_cp.leaf_count, expected_snapshot.leaf_count);
+    assert_eq!(latest_cp.mmr_size, expected_snapshot.mmr_size);
+    assert_eq!(latest_cp.root, expected_snapshot.root);
+    assert_eq!(latest_cp.peaks, expected_snapshot.peaks);
+    assert_eq!(latest_cp.covered_up_to, *all_hashes.last().unwrap());
+
+    admin.close().await;
+}

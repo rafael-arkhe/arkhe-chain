@@ -21,6 +21,7 @@ const RFC3161_ATTESTATION_DOMAIN: &[u8] = b"AKG:WORMGRAPH:RFC3161-TS:v1\0";
 const MAX_ROTATED_KEYS: usize = 64;
 const MAX_AUTHORITIES: usize = 64;
 #[cfg(test)]
+#[allow(dead_code)]
 const MAX_RFC3161_DER_BYTES: usize = 64 * 1024;
 
 /// DER-encoded OID for SHA-256 (2.16.840.1.101.3.4.2.1).
@@ -174,11 +175,13 @@ pub fn build_rfc3161_tst_info_der(
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn verify_rfc3161_der(
     der: &[u8],
     expected_imprint: &[u8; 32],

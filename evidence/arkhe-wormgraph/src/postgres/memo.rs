@@ -8,7 +8,9 @@ use arkhe_core::{
 };
 use arkhe_verify_core::{
     memo_reconciliation::{self, MemoBundle},
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep},
+    mmr::{
+        bag_peaks_v1, build_root_and_proof, profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep,
+    },
     reconciliation::{Decision, Trust},
 };
 use serde::{Deserialize, Serialize};
@@ -236,7 +238,10 @@ impl PgWormGraph {
             leaf_index: index as u64,
             steps,
         };
-        if root != checkpoint.root.0 {
+        let peak_arrays: Vec<[u8; 32]> = checkpoint.peaks.iter().map(|p| p.0).collect();
+        let expected_v1_root =
+            bag_peaks_v1(count as usize, &peak_arrays).map_err(|e| e.to_string())?;
+        if root != expected_v1_root {
             return Err("graph proof root mismatch".into());
         }
         verify_export(&export, &export.graph)?;

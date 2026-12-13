@@ -8,6 +8,7 @@ pub use arkhe_mmr::{
     PROFILE_VERSION as AKG_MMR_V2_PROFILE_VERSION,
 };
 pub use inclusion::{
-    build_append_root_and_proof_from_peaks, build_root_and_proof, verify_proof, verify_proof_at,
-    ProofStep,
+    advance_peaks_and_build_append_proof, advance_v1_peaks, bag_peaks_v1,
+    build_append_root_and_proof_from_peaks, build_rightmost_proof_from_mountain_leaves,
+    build_root_and_proof, verify_proof, verify_proof_at, ProofStep,
 };
