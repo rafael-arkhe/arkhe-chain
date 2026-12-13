@@ -1219,6 +1219,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-attestation-daemon"
+version = "0.1.0"
+dependencies = [
+ "arkhe-agi-lean-bridge",
+ "arkhe-cognition-bridge",
+ "arkhe-core",
+ "arkhe-gate",
+ "arkhe-governance",
+ "arkhe-kernel",
+ "async-trait",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "rand 0.8.8",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
+]
+
+[[package]]
 name = "arkhe-auth-md"
 version = "0.1.0"
 dependencies = [
@@ -1993,6 +2018,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agent",
  "arkhe-agi-lean-bridge",
+ "arkhe-attestation-daemon",
  "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-core",
@@ -6475,7 +6501,6 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -9246,8 +9271,6 @@ dependencies = [
  "arkhe-sp1-prover",
  "arkhe-spice",
  "arkhe-tee",
- "arkhe-telemetry",
- "arkhe-zkvm-prover",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",

@@ -8,6 +8,48 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  workspace-metadata-gate:
+    name: Workspace Metadata & Uniqueness Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validar cargo metadata --no-deps e unicidade de pacotes nos workspaces
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          workspaces = [".", "integration/arkhe-pix"]
+          for ws in workspaces:
+              proc = subprocess.run(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  cwd=ws,
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  print(f"::error::cargo metadata falhou no workspace {ws}:\n{proc.stderr}", file=sys.stderr)
+                  sys.exit(1)
+              data = json.loads(proc.stdout)
+              names = [pkg["name"] for pkg in data.get("packages", [])]
+              dupes = sorted({name for name in names if names.count(name) > 1})
+              if dupes:
+                  print(f"::error::Pacotes duplicados no workspace {ws}: {dupes}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"ok: workspace {ws} validado ({len(names)} pacotes únicos).")
+          PY
   kernel-and-contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -44,6 +86,7 @@ jobs:
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
       - run: python scripts/record_gate.py lockfile-integrity -- cargo metadata --format-version 1 --locked
       - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
+      - run: python scripts/record_gate.py runtime-router-probes -- cargo test --locked -p arkhe-runtime --lib probe_tests
       - run: python scripts/record_gate.py clippy -- cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: python scripts/record_gate.py broker-predicates -- cargo test --locked -p arkhe-kernel --features sqlite-broker --test formal_predicates --test broker_durable --test action_broker
       - run: python scripts/record_gate.py activation-durable -- cargo test --locked -p arkhe-kernel --features sqlite-activation --test activation_i5b --test end_to_end_cycle -- --nocapture

@@ -98,7 +98,10 @@ async fn run_report_errors_default_to_pt_br_and_negotiate_en_us() {
     assert_eq!(body_pt["code"], "AUTH_REQUIRED");
     assert_eq!(body_pt["error"], body_pt["message"]);
     assert!(
-        body_pt["message"].as_str().unwrap().contains("Autenticação"),
+        body_pt["message"]
+            .as_str()
+            .unwrap()
+            .contains("Autenticação"),
         "expected pt-BR message, got: {body_pt}"
     );
 
@@ -117,7 +120,10 @@ async fn run_report_errors_default_to_pt_br_and_negotiate_en_us() {
     assert_eq!(body_en["code"], "AUTH_REQUIRED");
     assert_eq!(body_en["error"], body_en["message"]);
     assert!(
-        body_en["message"].as_str().unwrap().contains("Authentication"),
+        body_en["message"]
+            .as_str()
+            .unwrap()
+            .contains("Authentication"),
         "expected en-US message, got: {body_en}"
     );
 }
