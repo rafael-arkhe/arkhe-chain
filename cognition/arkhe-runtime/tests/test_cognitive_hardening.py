@@ -22,8 +22,13 @@ from pathlib import Path
 import numpy as np
 from arkhe_runtime.broker_service import bind_service
 from arkhe_runtime.decision import CausalDecisionEngine
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner
+from arkhe_runtime.local_testing_authority import (
+    LocalAuthorityAdapter,
+    LocalReceiptIssuer,
+)
 from arkhe_runtime.metalearning import MetaController
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.planning import PlanningCore
@@ -110,7 +115,10 @@ class CognitiveHardeningTests(unittest.TestCase):
         self.assertNotAlmostEqual(hier_h1["selected_value"], hier_h4["selected_value"], places=3)
 
     def test_meta_controller_adjusts_alpha_lr_and_horizon_smoothly_under_gate(self):
-        meta = MetaController()
+        meta = MetaController(
+            authority_client=LocalAuthorityAdapter(),
+            receipt_issuer=LocalReceiptIssuer(),
+        )
         ethics = EthicsModule()
         initial_alpha = meta.alpha
         initial_lr = meta.lr
@@ -174,7 +182,7 @@ class CognitiveHardeningTests(unittest.TestCase):
         self.assertGreater(high_prob, 0.8)
 
     def test_advisory_endpoint_accepts_live_telemetry_and_is_read_only(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(body=SimulatedBody())
         before_w1 = cycle.projector.W1.copy()
         service = bind_service(0, cycle=cycle)
         thread = threading.Thread(target=service.serve_forever, daemon=True)

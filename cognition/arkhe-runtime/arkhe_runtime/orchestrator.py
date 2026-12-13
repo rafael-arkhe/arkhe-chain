@@ -29,7 +29,7 @@ from arkhe_runtime.embodiment import (
 )
 from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
 from arkhe_runtime.ethics import EthicsModule
-from arkhe_runtime.hierarchy import HierarchicalPlanner
+from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.metacognition.gate import (
     GateDecision as L4GateDecision,
@@ -57,11 +57,6 @@ from arkhe_runtime.teleology.constraint_engine import (
 )
 from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
 from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
-from arkhe_runtime.wormgraph_client import (
-    ActionGateClient,
-    AnchoredEpisode,
-    WormGraphReceiptClient,
-)
 
 _MUTABLE_LAYER_NAMES: tuple[str, ...] = (
     "affect",
@@ -145,19 +140,22 @@ class AgenticCognitiveCycle:
         rollback_manager: RollbackManager | None = None,
         agi_invariant_checker: Callable[[dict], bool] | None = None,
         checkpoint_db_path: str | Path | None = None,
-        episodic_memory: EpisodicMemoryAdapter | None = None,
+        episodic_memory: EpisodicMemoryAdapter | Any | None = None,
         action_gate_client: ActionGateClient | None = None,
+        htn_registry: HTNRegistry | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
         self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
         self.affect = AffectiveController()
         self.driver = IntrinsicDriver()
-        self.planner = HierarchicalPlanner()
+        self.planner = HierarchicalPlanner(htn_registry=htn_registry)
         self.ethics = EthicsModule()
         self.social = TheoryOfMind()
         self.meta = MetaController()
-        self.body = body if body is not None else EtherCatHumanoidBody()
+        self.body = (
+            body if body is not None else EtherCatHumanoidBody(allow_simulation_fallback=True)
+        )
         self.self_model = SelfModel(identity)
         self.causal = CausalDecisionEngine()
         self._previous_latent: np.ndarray | None = None
@@ -936,28 +934,6 @@ class AgenticCognitiveCycle:
                         l4_gate_payload=_serialize_l4_decision(agi_decision),
                         checkpoint_handle=pre_step_handle.handle_token,
                     )
-
-            action_gate_payload: dict[str, Any] | None = None
-            if self.action_gate_client is not None and action is not None:
-                causal_parents = tuple(
-                    ep.record_hash for ep in (decision.get("anchored_episodes") or [])[:4]
-                )
-                ag_res = self.action_gate_client.execute_action(
-                    goal=drive["goal"],
-                    anchor_state=anchor,
-                    action=action,
-                    telemetry=telemetry,
-                    step_index=self.step_index,
-                    causal_parents=causal_parents,
-                )
-                action_gate_payload = {
-                    "approved": bool(ag_res.approved),
-                    "reason_code": ag_res.reason_code,
-                    "receipt_hash": ag_res.receipt_hash if ag_res.approved else None,
-                    "chat_seed": ag_res.chat_seed if ag_res.approved else None,
-                    "reply_hash": ag_res.reply_hash if ag_res.approved else None,
-                    "reply": ag_res.reply if ag_res.approved else "",
-                }
 
             predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
             saturation_next = self.causal.estimate_probabilities(

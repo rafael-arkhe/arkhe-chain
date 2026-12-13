@@ -1,4 +1,4 @@
-"""Testes unitários e de integração ponta a ponta para HTN híbrido, WormGraph e ActionGate."""
+"""Testes unitários e de integração ponta a ponta para HTNRegistry, WormGraphEpisodicMemoryAdapter e ActionGate."""
 
 from __future__ import annotations
 
@@ -7,13 +7,21 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
+from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
 from arkhe_runtime.embodiment import SimulatedBody
-from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNMethod, HTNPrecondition
+from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, AnchoredReceipt
+from arkhe_runtime.hierarchy import (
+    HierarchicalPlanner,
+    HTNMethod,
+    HTNRegistry,
+    HTNState,
+    build_default_htn_registry,
+)
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.wormgraph_client import (
     AnchoredEpisode,
     InMemoryWormGraphClient,
-    LocalActionGateClient,
+    WormGraphEpisodicMemoryAdapter,
 )
 
 CRITICAL_TELEMETRY = {"cpu_usage": 95.0, "network_latency": 220.0}
@@ -28,8 +36,27 @@ def _hex32(label: str) -> str:
     return hashlib.sha256(label.encode("utf-8")).hexdigest()
 
 
+def _build_wormgraph_htn_registry() -> HTNRegistry:
+    """Registra pré-condição WormGraph via HTNRegistry + predicado HTNState."""
+    registry = build_default_htn_registry()
+
+    def _has_anchored_shed_under_stress(state: HTNState) -> bool:
+        return state.anchor == "CRITICAL_STRESS" and state.has_recalled_action("SHED_LIGHT_LOAD")
+
+    registry.register_method(
+        HTNMethod(
+            name="viability_escalate_after_anchored_shed",
+            task="VIABILITY",
+            subtasks=("RESTORE_HEADROOM", "REDUCE_LOAD"),
+            precondition=_has_anchored_shed_under_stress,
+            priority=30,
+        )
+    )
+    return registry
+
+
 def test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_cleanly() -> None:
-    planner = HierarchicalPlanner()
+    planner = HierarchicalPlanner(htn_registry=_build_wormgraph_htn_registry())
     latent = np.array([0.8, 0.7, 0.9, 0.6], dtype=float)
     bonuses = {
         "SHED_LIGHT_LOAD": 0.1,
@@ -37,7 +64,10 @@ def test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_clean
         "TRIGGER_AGRESSIVE_PURGE": 0.0,
     }
 
-    # 1. Sem episódios ancorados: nenhum método HTN corresponde -> fallback limpo para _SUBGOALS.
+    # 1. Sem episódios ancorados: método padrão viability_critical é aplicado.
+    empty_adapter = WormGraphEpisodicMemoryAdapter(InMemoryWormGraphClient())
+    recalled_empty = empty_adapter.recall_for_planning()
+    assert recalled_empty == []
     fallback_plan = planner.plan(
         goal="VIABILITY",
         anchor="CRITICAL_STRESS",
@@ -45,11 +75,11 @@ def test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_clean
         latent=latent,
         curiosity_bonus=bonuses,
         alpha=0.1,
-        anchored_episodes=[],
-        strict_onchain_finality=True,
+        recalled_receipts=recalled_empty,
     )
-    assert fallback_plan["htn_fallback"] is True
-    assert fallback_plan["htn_method"] is None
+    assert "viability_escalate_after_anchored_shed" in fallback_plan["htn"]["skipped_methods"]
+    assert "viability_critical" in fallback_plan["htn"]["applied_methods"]
+    assert fallback_plan["htn"]["recalled_receipt_count"] == 0
     assert [node["subgoal"] for node in fallback_plan["subgoals"]] == [
         "REDUCE_LOAD",
         "RESTORE_HEADROOM",
@@ -60,7 +90,7 @@ def test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_clean
         "TRIGGER_AGRESSIVE_PURGE",
     }
 
-    # 2. Episódio não ancorado (atraso do worker EVM): fail-closed rejeita a pré-condição estrita!
+    # 2. Episódio não ancorado (sem evm_tx_hash / mmr_root): fail-closed descarta o episódio.
     unanchored_episode = AnchoredEpisode(
         record_hash=_hex32("ep-pending"),
         goal="VIABILITY",
@@ -71,6 +101,15 @@ def test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_clean
         evm_tx_hash=None,
         finalized_onchain=False,
     )
+
+    # Mesmo um cliente que ignore require_onchain_finality é filtrado fail-closed pelo adaptador.
+    class _LeakyWormGraphClient:
+        def query_anchored_receipts(self, **kwargs):
+            return [unanchored_episode]
+
+    lagging_adapter = WormGraphEpisodicMemoryAdapter(_LeakyWormGraphClient())
+    recalled_lagging = lagging_adapter.recall_for_planning()
+    assert recalled_lagging == []
     lagging_plan = planner.plan(
         goal="VIABILITY",
         anchor="CRITICAL_STRESS",
@@ -78,12 +117,11 @@ def test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_clean
         latent=latent,
         curiosity_bonus=bonuses,
         alpha=0.1,
-        anchored_episodes=[unanchored_episode],
-        strict_onchain_finality=True,
+        recalled_receipts=recalled_lagging,
     )
-    assert lagging_plan["htn_fallback"] is True
-    assert lagging_plan["htn_method"] is None
-    assert lagging_plan["anchored_episodes_considered"] == 0
+    assert "viability_escalate_after_anchored_shed" in lagging_plan["htn"]["skipped_methods"]
+    assert "viability_critical" in lagging_plan["htn"]["applied_methods"]
+    assert lagging_plan["htn"]["recalled_receipt_count"] == 0
 
     # 3. Episódio finalizado on-chain (tx EVM + raiz MMR): satisfaz o método HTN de escalonamento.
     anchored_episode = AnchoredEpisode(
@@ -99,6 +137,12 @@ def test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_clean
         evm_block_number=10,
         finalized_onchain=True,
     )
+    finalized_adapter = WormGraphEpisodicMemoryAdapter(InMemoryWormGraphClient([anchored_episode]))
+    recalled_finalized = finalized_adapter.recall_for_planning()
+    assert len(recalled_finalized) == 1
+    assert isinstance(recalled_finalized[0], AnchoredReceipt)
+    assert recalled_finalized[0].action == "SHED_LIGHT_LOAD"
+
     htn_plan = planner.plan(
         goal="VIABILITY",
         anchor="CRITICAL_STRESS",
@@ -106,12 +150,10 @@ def test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_clean
         latent=latent,
         curiosity_bonus=bonuses,
         alpha=0.1,
-        anchored_episodes=[anchored_episode],
-        strict_onchain_finality=True,
+        recalled_receipts=recalled_finalized,
     )
-    assert htn_plan["htn_fallback"] is False
-    assert htn_plan["htn_method"] == "viability_escalate_after_anchored_shed"
-    assert htn_plan["anchored_episodes_considered"] == 1
+    assert "viability_escalate_after_anchored_shed" in htn_plan["htn"]["applied_methods"]
+    assert htn_plan["htn"]["recalled_receipt_count"] == 1
     assert [node["subgoal"] for node in htn_plan["subgoals"]] == [
         "RESTORE_HEADROOM",
         "REDUCE_LOAD",
@@ -121,36 +163,39 @@ def test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_clean
 
 
 def test_htn_recursive_compound_task_decomposition() -> None:
-    planner = HierarchicalPlanner(
-        htn_methods=[
-            HTNMethod(
-                name="compound_recovery_plan",
-                goal="VIABILITY",
-                anchor="CRITICAL_STRESS",
-                priority=50,
-                preconditions=(
-                    HTNPrecondition(
-                        name="has_finalized_parent",
-                        require_onchain_finality=True,
-                        min_anchored_episodes=1,
-                    ),
-                ),
-                subtasks=("STABILIZE_CLUSTER",),
-            )
-        ],
-        compound_subtasks={
-            "STABILIZE_CLUSTER": ("RESTORE_HEADROOM", "REDUCE_LOAD"),
-        },
+    registry = build_default_htn_registry()
+    registry.register_method(
+        HTNMethod(
+            name="stabilize_cluster_decomp",
+            task="STABILIZE_CLUSTER",
+            subtasks=("RESTORE_HEADROOM", "REDUCE_LOAD"),
+            precondition=lambda st: st.anchor == "CRITICAL_STRESS",
+            priority=20,
+        )
     )
+    registry.register_method(
+        HTNMethod(
+            name="compound_recovery_plan",
+            task="VIABILITY",
+            subtasks=("STABILIZE_CLUSTER",),
+            precondition=lambda st: (
+                st.anchor == "CRITICAL_STRESS" and len(st.recalled_receipts) >= 1
+            ),
+            priority=50,
+        )
+    )
+    planner = HierarchicalPlanner(htn_registry=registry)
     ep = AnchoredEpisode(
         record_hash=_hex32("ep-root"),
         goal="VIABILITY",
         anchor_state="CRITICAL_STRESS",
         action="SHED_LIGHT_LOAD",
+        mmr_leaf_count=1,
         mmr_root=_hex32("mmr-root-compound"),
         evm_tx_hash=_tx_hash(2),
         finalized_onchain=True,
     )
+    adapter = WormGraphEpisodicMemoryAdapter(InMemoryWormGraphClient([ep]))
     plan = planner.plan(
         goal="VIABILITY",
         anchor="CRITICAL_STRESS",
@@ -158,9 +203,10 @@ def test_htn_recursive_compound_task_decomposition() -> None:
         latent=np.array([0.8, 0.8, 0.8, 0.8], dtype=float),
         curiosity_bonus={},
         alpha=0.1,
-        anchored_episodes=[ep],
+        recalled_receipts=adapter.recall_for_planning(),
     )
-    assert plan["htn_method"] == "compound_recovery_plan"
+    assert "compound_recovery_plan" in plan["htn"]["applied_methods"]
+    assert "stabilize_cluster_decomp" in plan["htn"]["applied_methods"]
     assert [node["subgoal"] for node in plan["subgoals"]] == [
         "RESTORE_HEADROOM",
         "REDUCE_LOAD",
@@ -169,23 +215,26 @@ def test_htn_recursive_compound_task_decomposition() -> None:
 
 def test_orchestrator_recalls_wormgraph_and_routes_actions_to_action_gate() -> None:
     wormgraph = InMemoryWormGraphClient()
-    action_gate = LocalActionGateClient()
+    episodic_adapter = WormGraphEpisodicMemoryAdapter(wormgraph)
+    sim = LocalActionGateSimulator()
+    action_gate = ActionGateClient(executor=sim.execute)
     cycle = AgenticCognitiveCycle(
         identity="stage1-agent",
         body=SimulatedBody(),
-        wormgraph_client=wormgraph,
+        episodic_memory=episodic_adapter,
         action_gate_client=action_gate,
-        strict_onchain_finality=True,
+        htn_registry=_build_wormgraph_htn_registry(),
     )
 
-    # Ciclo 1: sem memória ancorada ainda -> fallback HTN -> ActionGate aprova e emite recibo.
+    # Ciclo 1: sem memória ancorada ainda -> método padrão -> ActionGate aprova e emite recibo.
     step1 = cycle.step(CRITICAL_TELEMETRY, external_goal="VIABILITY")
     assert step1["halted"] is False
-    assert step1["plan"]["htn_fallback"] is True
-    assert step1["episodic_recall"]["episodes_count"] == 0
-    assert step1["action_gate"] is not None
-    assert step1["action_gate"]["approved"] is True
-    assert step1["action_gate"]["receipt_hash"] is not None
+    assert step1["actuation_allowed"] is True
+    assert step1["recalled_receipt_count"] == 0
+    assert "viability_critical" in step1["plan"]["htn"]["applied_methods"]
+    assert step1["action_gate_receipt"] is not None
+    assert step1["action_gate_receipt"]["approved"] is True
+    assert step1["action_gate_receipt"]["sequence"] == 1
 
     # Persiste o recibo ancorado on-chain no WormGraph para o próximo ciclo HTN.
     wormgraph.add_episode(
@@ -197,7 +246,7 @@ def test_orchestrator_recalls_wormgraph_and_routes_actions_to_action_gate() -> N
             outcome="APPROVED",
             mmr_leaf_count=1,
             mmr_root=_hex32("mmr-root-cycle-1"),
-            action_gate_receipt_hash=step1["action_gate"]["receipt_hash"],
+            action_gate_receipt_hash=step1["action_gate_receipt"]["receipt_hash"],
             evm_tx_hash=_tx_hash(101),
             evm_block_number=1,
             finalized_onchain=True,
@@ -207,12 +256,13 @@ def test_orchestrator_recalls_wormgraph_and_routes_actions_to_action_gate() -> N
     # Ciclo 2: consulta o WormGraph antes do planejamento -> ativa o método HTN -> encaminha ao ActionGate.
     step2 = cycle.step(CRITICAL_TELEMETRY, external_goal="VIABILITY")
     assert step2["halted"] is False
-    assert step2["episodic_recall"]["episodes_count"] == 1
-    assert step2["plan"]["htn_fallback"] is False
-    assert step2["plan"]["htn_method"] == "viability_escalate_after_anchored_shed"
-    assert step2["action_gate"] is not None
-    assert step2["action_gate"]["approved"] is True
-    assert len(action_gate.history) == 2
+    assert step2["actuation_allowed"] is True
+    assert step2["recalled_receipt_count"] == 1
+    assert "viability_escalate_after_anchored_shed" in step2["plan"]["htn"]["applied_methods"]
+    assert step2["action_gate_receipt"] is not None
+    assert step2["action_gate_receipt"]["approved"] is True
+    assert step2["action_gate_receipt"]["sequence"] == 2
+    assert len(sim.logs) == 2
 
 
 def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection() -> None:
@@ -220,29 +270,33 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
         def query_anchored_receipts(self, **kwargs):
             raise RuntimeError("postgres/evm worker lag")
 
+    episodic_adapter = WormGraphEpisodicMemoryAdapter(FailingWormGraphClient())
     # ActionGate rejeita qualquer ação selecionada -> não deve fabricar receipt_hash (Seam S2).
-    action_gate = LocalActionGateClient(
-        vetoed_actions={
+    sim = LocalActionGateSimulator(
+        veto_actions={
             "MAINTAIN_STEADY_STATE",
             "OPTIMIZE_CONGESTION",
             "COLLECT_METRICS",
         }
     )
+    action_gate = ActionGateClient(executor=sim.execute)
     cycle = AgenticCognitiveCycle(
         identity="stage1-fail-closed",
         body=SimulatedBody(),
-        wormgraph_client=FailingWormGraphClient(),
+        episodic_memory=episodic_adapter,
         action_gate_client=action_gate,
-        strict_onchain_finality=True,
+        htn_registry=_build_wormgraph_htn_registry(),
     )
     step = cycle.step(NOMINAL_TELEMETRY, external_goal="ALIGNMENT")
     assert step["halted"] is False
-    assert step["episodic_recall"]["episodes_count"] == 0
-    assert step["episodic_recall"]["query_error"] == "postgres/evm worker lag"
-    assert step["plan"]["htn_fallback"] is True
-    assert step["action_gate"]["approved"] is False
-    assert step["action_gate"]["reason_code"] == "REJECTED_SAFETY_PLANE"
-    assert step["action_gate"]["receipt_hash"] is None
+    assert step["actuation_allowed"] is False
+    assert step["recalled_receipt_count"] == 0
+    assert episodic_adapter.last_error == "postgres/evm worker lag"
+    assert "alignment_nominal" in step["plan"]["htn"]["applied_methods"]
+    assert step["action_gate_receipt"] is not None
+    assert step["action_gate_receipt"]["approved"] is False
+    assert step["action_gate_receipt"]["receipt_hash"] == ZERO_BYTES32_HEX
+    assert len(sim.logs) == 0
 
 
 def test_end_to_end_commit_anchor_htn_recall_and_external_verification() -> None:
@@ -297,17 +351,18 @@ def test_end_to_end_commit_anchor_htn_recall_and_external_verification() -> None
     )
 
     # 3. Próximo ciclo HTN consulta o episódio ancorado e encaminha ação folha ao ActionGate.
-    gate_client = LocalActionGateClient()
+    sim = LocalActionGateSimulator()
+    gate_client = ActionGateClient(executor=sim.execute)
     cycle = AgenticCognitiveCycle(
         identity="e2e-stage1-agent",
         body=SimulatedBody(),
-        wormgraph_client=wormgraph,
+        episodic_memory=WormGraphEpisodicMemoryAdapter(wormgraph),
         action_gate_client=gate_client,
-        strict_onchain_finality=True,
+        htn_registry=_build_wormgraph_htn_registry(),
     )
     next_step = cycle.step(CRITICAL_TELEMETRY, external_goal="VIABILITY")
-    assert next_step["plan"]["htn_method"] == "viability_escalate_after_anchored_shed"
-    assert next_step["action_gate"]["approved"] is True
+    assert "viability_escalate_after_anchored_shed" in next_step["plan"]["htn"]["applied_methods"]
+    assert next_step["action_gate_receipt"]["approved"] is True
 
     # 4. Auditor externo valida recibo + prova de inclusão MMR contra a raiz on-chain sem importar arkhe.
     bundle = {

@@ -8,9 +8,17 @@ still passes through the metacognitive gate.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
-from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compute_weights_hash
+from arkhe_runtime.gate import (
+    SIDECAR_SOCKET_ENV,
+    GateProfile,
+    MetacognitiveGate,
+    SelfImprovementProposal,
+    compute_weights_hash,
+)
 
 
 class MetaController:
@@ -37,6 +45,7 @@ class MetaController:
         gate: MetacognitiveGate | None = None,
         *,
         authority_client: object | None = None,
+        gate_profile: GateProfile | None = None,
         kp_alpha_error: float = 18.0,
         kp_alpha_regret: float = 8.0,
         kp_lr_error: float = 0.35,
@@ -59,9 +68,17 @@ class MetaController:
         self.high_error_threshold = float(high_error_threshold)
         self._high_error_streak = 0
         self._proposal_seq = 0
+        has_sidecar = authority_client is not None or bool(os.environ.get(SIDECAR_SOCKET_ENV))
+        effective_profile = (
+            gate_profile
+            if gate_profile is not None
+            else (GateProfile.PRODUCTION if has_sidecar else GateProfile.LOCAL_LAB)
+        )
         self.gate = gate or MetacognitiveGate(
             initial_weights=self._state_vector(),
+            profile=effective_profile,
             forgetting_probe=lambda _before, _after: 0.0,
+            authority_client=authority_client,
         )
 
     def _state_vector(
@@ -161,15 +178,31 @@ class MetaController:
                     param_delta_norm / max(self.gate.max_delta_norm, 1e-6),
                 )
             )
+            proposal_id = f"meta-params-{self._proposal_seq}"
+            target_scope = "meta_controller.parameters"
+            receipt = (
+                self._receipt_issuer.issue_receipt(
+                    proposal_id=proposal_id,
+                    weights_before=weights_before,
+                    weights_after=weights_after,
+                    delta_norm=param_delta_norm,
+                    budget_ratio=budget_ratio,
+                    forgetting_estimate=0.0,
+                    target_scope=target_scope,
+                )
+                if self._receipt_issuer is not None
+                else None
+            )
             proposal = SelfImprovementProposal(
-                proposal_id=f"meta-params-{self._proposal_seq}",
+                proposal_id=proposal_id,
                 delta_norm=param_delta_norm,
                 budget_ratio=budget_ratio,
                 forgetting_estimate=0.0,
                 weights_before=weights_before,
                 weights_after=weights_after,
                 model_hash_before=compute_weights_hash(weights_before),
-                target_scope="meta_controller.parameters",
+                target_scope=target_scope,
+                evaluation_receipt=receipt,
             )
             decision = self.gate.evaluate_proposal(proposal)
             param_update = {
@@ -198,15 +231,32 @@ class MetaController:
             weights_before = self._state_vector(capacity=self.replay_capacity)
             weights_after = self._state_vector(capacity=self.replay_capacity + delta_capacity)
             cap_delta_norm = float(np.linalg.norm(weights_after - weights_before))
+            cap_proposal_id = f"replay-capacity-{self._proposal_seq}"
+            cap_budget_ratio = (self.replay_capacity + delta_capacity) / 80.0
+            cap_scope = "meta_controller.replay_capacity"
+            cap_receipt = (
+                self._receipt_issuer.issue_receipt(
+                    proposal_id=cap_proposal_id,
+                    weights_before=weights_before,
+                    weights_after=weights_after,
+                    delta_norm=cap_delta_norm,
+                    budget_ratio=cap_budget_ratio,
+                    forgetting_estimate=0.0,
+                    target_scope=cap_scope,
+                )
+                if self._receipt_issuer is not None
+                else None
+            )
             proposal = SelfImprovementProposal(
-                proposal_id=f"replay-capacity-{self._proposal_seq}",
+                proposal_id=cap_proposal_id,
                 delta_norm=cap_delta_norm,
-                budget_ratio=(self.replay_capacity + delta_capacity) / 80.0,
+                budget_ratio=cap_budget_ratio,
                 forgetting_estimate=0.0,
                 weights_before=weights_before,
                 weights_after=weights_after,
                 model_hash_before=compute_weights_hash(weights_before),
-                target_scope="meta_controller.replay_capacity",
+                target_scope=cap_scope,
+                evaluation_receipt=cap_receipt,
             )
             decision = self.gate.evaluate_proposal(proposal)
             allowed = decision.approved
