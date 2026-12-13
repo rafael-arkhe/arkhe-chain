@@ -5,10 +5,12 @@
 //! builds without a database because the SQL is a runtime string, not a
 //! compile-time query.
 
+pub mod api_keys;
 pub mod billing_api;
 pub mod cloud;
 pub mod http_error;
 pub mod telemetry;
+pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient};
 pub use cloud::{CloudState, MetricsRegistry};
 
@@ -23,14 +25,15 @@ use arkhe_verify_core::mmr::{
 };
 use arkhe_verify_primitives::verify_ml_dsa_65_with_context_bytes as verify_mldsa65;
 pub use arkhe_verify_primitives::{
-    decode_and_verify_receipt_envelope, verify_receipt_envelope, EnvelopeError, Fips204Context,
-    MmrProofRef, ReceiptEnvelope, SuiteId, SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
+    decode_and_verify_receipt_envelope, verify_ml_dsa_65_with_context_bytes,
+    verify_receipt_envelope, EnvelopeError, Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId,
+    SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
 };
 use arkhe_wormgraph::WormGraph;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::{
     extract::State,
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -177,7 +180,7 @@ pub fn verify_pqc_envelope(envelope: &PqcProofEnvelope) -> Result<Digest32, Stri
         return Err("envelope PQC exige message_hex ou payload_json".to_string());
     };
 
-    verify_mldsa65(&pk, &msg, &sig, envelope.context_ascii.as_bytes())
+    verify_ml_dsa_65_with_context_bytes(&pk, &msg, &sig, envelope.context_ascii.as_bytes())
         .map_err(|e| format!("falha na verificação ML-DSA-65 via arkhe-verify-core: {e}"))?;
 
     if let Some(proof) = &envelope.mmr_proof {
@@ -229,6 +232,15 @@ pub fn router_with(state: AppState) -> Router {
         .route("/readyz", get(cloud::readyz))
         .route("/metrics", get(cloud::metrics_http))
         .route("/v1/verify", post(verify_http))
+        .route(
+            "/v1/auth/keys",
+            post(api_keys::create_api_key_http).get(api_keys::list_api_keys_http),
+        )
+        .route(
+            "/v1/auth/keys/{id}/rotate",
+            post(api_keys::rotate_api_key_http),
+        )
+        .route("/v1/auth/keys/{id}", delete(api_keys::revoke_api_key_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
         .route("/v1/billing/plans", get(billing_api::billing_plans_http))
         .route(
@@ -588,14 +600,15 @@ pub(crate) struct AuthenticatedCaller {
     pub tenant: Option<String>,
 }
 
-pub(crate) fn authenticate_request(
+pub(crate) async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<AuthenticatedCaller>, http_error::HttpApiError> {
     let locale = http_error::resolve_locale(headers);
     let auth_enabled = state.cloud.oidc.is_some()
         || state.cloud.kms_keyring.is_some()
-        || state.caller_auth.is_some();
+        || state.caller_auth.is_some()
+        || state.cloud.api_keys.has_any_keys();
     if !auth_enabled {
         return Ok(None);
     }
@@ -616,6 +629,54 @@ pub(crate) fn authenticate_request(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+
+    // 0. Opaque tenant-scoped API key (`Bearer ark_live_...` or `Bearer ark_test_...`).
+    if let Some(raw) = auth_header.strip_prefix("Bearer ").map(str::trim) {
+        if raw.starts_with("ark_") {
+            let tenant_hint = header_text(headers, "x-arkhe-tenant");
+            let now_dt = chrono::Utc::now();
+            match state
+                .cloud
+                .api_keys
+                .verify_secret(state.pool.as_ref(), tenant_hint.as_deref(), raw, now_dt)
+                .await
+            {
+                Ok(verified) => {
+                    return Ok(Some(AuthenticatedCaller {
+                        seat: verified.seat,
+                        tenant: Some(verified.tenant_id),
+                    }));
+                }
+                Err(api_keys::VerifyKeyError::Revoked) => {
+                    state
+                        .cloud
+                        .metrics
+                        .auth_rejected_revoked
+                        .fetch_add(1, Ordering::Relaxed);
+                    // Uniform HTTP 401 response for unknown, expired, or revoked keys.
+                    return Err(http_error::HttpApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        locale,
+                        "CALLER_CREDENTIAL_INVALID",
+                        "verify.error.CALLER_CREDENTIAL_INVALID",
+                    ));
+                }
+                Err(api_keys::VerifyKeyError::Invalid | api_keys::VerifyKeyError::Expired) => {
+                    state
+                        .cloud
+                        .metrics
+                        .auth_rejected_invalid
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(http_error::HttpApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        locale,
+                        "CALLER_CREDENTIAL_INVALID",
+                        "verify.error.CALLER_CREDENTIAL_INVALID",
+                    ));
+                }
+            }
+        }
+    }
 
     // 1. Try OIDC EdDSA JWT if configured and bearer looks like a 3-segment JWT.
     if let Some(oidc_cfg) = &state.cloud.oidc {
@@ -744,7 +805,7 @@ async fn verify_http(
     let traceparent = cloud::resolve_traceparent(&headers);
 
     // P-03 / Cloud IAM: Authenticate caller strictly BEFORE rate limit, seat checks, and verdict.
-    let caller = match authenticate_request(&state, &headers) {
+    let caller = match authenticate_request(&state, &headers).await {
         Ok(c) => c,
         Err(err) => {
             return err.with_header("traceparent", &traceparent).into_response();
@@ -1689,6 +1750,7 @@ mod tests {
                 stripe_checkout: None,
                 stripe_client: None,
                 billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
+                api_keys: Arc::new(ApiKeyStore::new()),
                 metrics: Arc::new(MetricsRegistry::default()),
             },
         };
