@@ -206,7 +206,7 @@
                   <span class="font-bold text-sm block" [class]="pair.score > pipeline.calibrationResult().threshold ? 'text-rose-400' : 'text-emerald-400'">
                     {{ (pair.score * 100).toFixed(1) }}%
                   </span>
-                  <span class="text-[10px] text-slate-500">
+                  <span class="text-[10px] text-slate-400">
                     {{ pair.score > pipeline.calibrationResult().threshold ? 'Acima de &tau;' : 'Abaixo de &tau;' }}
                   </span>
                 </div>
@@ -292,7 +292,7 @@
   </main>
 
   <!-- Footer -->
-  <footer class="border-t border-slate-900 bg-slate-950 py-6 text-center text-xs text-slate-500 font-mono">
+  <footer class="border-t border-slate-900 bg-slate-950 py-6 text-center text-xs text-slate-400 font-mono">
     <div class="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
       <p>
         Pipeline Melódico Arkhe v11 &bull; Caso Ativo: {{ activePreset().name }} (2026)
