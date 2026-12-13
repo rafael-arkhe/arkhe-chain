@@ -11,7 +11,7 @@ use arkhe_runtime::{
         load_trust_store_from_json,
     },
     exec_dispatch::{
-        ExecAdapterCapabilityExecutor, FencedBrokerDispatchExecutor, RoutedCapabilityExecutor,
+        ExecAdapterCapabilityExecutor,
     },
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
@@ -64,6 +64,7 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
     Ok(())
 }
 
+#[allow(dead_code)]
 fn env_flag_true(name: &str) -> bool {
     env::var(name)
         .ok()
