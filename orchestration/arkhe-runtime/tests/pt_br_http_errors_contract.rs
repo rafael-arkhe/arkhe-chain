@@ -178,10 +178,7 @@ async fn control_plane_returns_pt_br_errors() {
     // 401
     let (status, body) = send(app(), "GET", "/v1/dispatch/not-hex", None, "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(
-        body.contains("autenticação obrigatória"),
-        "obtido: {body}"
-    );
+    assert!(body.contains("autenticação obrigatória"), "obtido: {body}");
 
     // 400 invalid operation_id
     let (status, body) = send(
@@ -226,7 +223,10 @@ fn runtime_http_modules_have_no_english_error_regressions_or_raw_debug_leaks() {
     let files: &[(&str, &str)] = &[
         ("server.rs", include_str!("../src/server.rs")),
         ("run_report.rs", include_str!("../src/run_report.rs")),
-        ("task_admission.rs", include_str!("../src/task_admission.rs")),
+        (
+            "task_admission.rs",
+            include_str!("../src/task_admission.rs"),
+        ),
         ("control_plane.rs", include_str!("../src/control_plane.rs")),
         (
             "ap2_role_connector.rs",

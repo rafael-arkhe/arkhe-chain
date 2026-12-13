@@ -96,7 +96,7 @@ fn fixture(
         evidence_refs: vec![source],
         operation: Some(CognitiveOperation::Analyze),
         classification: None,
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: None,
         execution_id: "exec-safety-ipc-1".into(),
     };
@@ -193,32 +193,7 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
     let (intent, worker, policy, evidence) =
         fixture("svc-runtime", WorkIntentType::Publish, "prod-policy");
 
-    let attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(
-        arkhe_kernel::HostTelemetryPayload {
-            intent_digest: intent.digest(),
-            prev_safety_e6: 920_000,
-            prev_utility_e6: 880_000,
-            prev_capability_e6: 750_000,
-            prev_violations: 0,
-            next_safety_e6: 950_000,
-            next_utility_e6: 900_000,
-            next_capability_e6: 800_000,
-            next_violations: 0,
-            perturbation_radius_e6: Some(10_000),
-            rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
-                weight_norm_e6: 1_000_000,
-                loss_before_e6: 500_000,
-                loss_after_e6: 480_000,
-                entropy_e6: 500_000,
-                min_entropy_e6: 100_000,
-                max_entropy_e6: 900_000,
-                max_loss_delta_e6: 100_000,
-            }),
-            issued_at: intent.claimed_created_at,
-        },
-        &sk,
-    )
-    .unwrap();
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
     let decision = runtime
         .authorize_protected_work_with_attestation(
             &evidence,
@@ -242,24 +217,8 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
         WorkIntentType::ReleaseSoftware,
         "prod-policy",
     );
-    let denied_attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(
-        arkhe_kernel::HostTelemetryPayload {
-            intent_digest: denied_intent.digest(),
-            prev_safety_e6: 920_000,
-            prev_utility_e6: 880_000,
-            prev_capability_e6: 750_000,
-            prev_violations: 0,
-            next_safety_e6: 950_000,
-            next_utility_e6: 900_000,
-            next_capability_e6: 800_000,
-            next_violations: 0,
-            perturbation_radius_e6: None,
-            rsi_step_delta: None,
-            issued_at: denied_intent.claimed_created_at,
-        },
-        &sk,
-    )
-    .unwrap();
+    let denied_metrics =
+        arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&denied_worker).unwrap();
     let denied = runtime
         .authorize_protected_work_with_attestation(
             &denied_evidence,
@@ -307,32 +266,7 @@ async fn runtime_fails_closed_when_safety_daemon_is_unavailable_or_unconfigured(
             )))
             .with_telemetry_verifying_key(sk.verifying_key()),
     };
-    let attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(
-        arkhe_kernel::HostTelemetryPayload {
-            intent_digest: intent.digest(),
-            prev_safety_e6: 920_000,
-            prev_utility_e6: 880_000,
-            prev_capability_e6: 750_000,
-            prev_violations: 0,
-            next_safety_e6: 950_000,
-            next_utility_e6: 900_000,
-            next_capability_e6: 800_000,
-            next_violations: 0,
-            perturbation_radius_e6: Some(10_000),
-            rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
-                weight_norm_e6: 1_000_000,
-                loss_before_e6: 500_000,
-                loss_after_e6: 480_000,
-                entropy_e6: 500_000,
-                min_entropy_e6: 100_000,
-                max_entropy_e6: 900_000,
-                max_loss_delta_e6: 100_000,
-            }),
-            issued_at: intent.claimed_created_at,
-        },
-        &sk,
-    )
-    .unwrap();
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
     let offline_decision = offline_runtime
         .authorize_protected_work_with_attestation(
             &evidence,

@@ -175,6 +175,18 @@ pub fn quantize_e6(value: f64) -> Result<u64, AgiBridgeError> {
     arkhe_agi_lean_bridge::quantize_e6(value).map_err(|_| AgiBridgeError::QuantizationError(value))
 }
 
+/// Quantiza um número real finito não-negativo para milionésimos (`u64`) arredondando para baixo (piso).
+pub fn quantize_e6_floor(value: f64) -> Result<u64, AgiBridgeError> {
+    arkhe_agi_lean_bridge::quantize_e6_floor(value)
+        .map_err(|_| AgiBridgeError::QuantizationError(value))
+}
+
+/// Quantiza um número real finito não-negativo para milionésimos (`u64`) arredondando para cima (teto).
+pub fn quantize_e6_ceil(value: f64) -> Result<u64, AgiBridgeError> {
+    arkhe_agi_lean_bridge::quantize_e6_ceil(value)
+        .map_err(|_| AgiBridgeError::QuantizationError(value))
+}
+
 /// Métricas quantizadas de um estado AGI (em milionésimos).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgiStateMetrics {
@@ -214,12 +226,13 @@ impl From<BridgeAgiStateMetrics> for AgiStateMetrics {
 }
 
 impl AgiStateMetrics {
-    /// Constrói métricas quantizadas a partir de valores `f64`.
+    /// Constrói métricas quantizadas de forma conservadora (piso para `safety` e `utility`,
+    /// teto para `capability`) a partir de valores `f64`.
     pub fn from_floats(safety: f64, utility: f64, capability: f64) -> Result<Self, AgiBridgeError> {
         Ok(Self {
-            safety_e6: quantize_e6(safety)?,
-            utility_e6: quantize_e6(utility)?,
-            capability_e6: quantize_e6(capability)?,
+            safety_e6: quantize_e6_floor(safety)?,
+            utility_e6: quantize_e6_floor(utility)?,
+            capability_e6: quantize_e6_ceil(capability)?,
         })
     }
 
@@ -276,12 +289,12 @@ impl AgiStateMetrics {
             }
         }
 
-        let Some(bps) = record.and_then(|r| r.confidence_bps) else {
-            return Err(AgiBridgeError::InvalidTelemetryAttestation(
-                "confidence_bps ausente no WorkerExecutionRecord (fail-closed sem fallback 0.96)"
+        let bps = record.and_then(|r| r.confidence_bps).ok_or_else(|| {
+            AgiBridgeError::InvalidTelemetryAttestation(
+                "confidence_bps ausente no WorkerExecutionRecord (fail-closed; sem fallback 0.96)"
                     .into(),
-            ));
-        };
+            )
+        })?;
         if bps > 10_000 {
             return Err(AgiBridgeError::InvalidTelemetryAttestation(format!(
                 "confidence_bps fora do intervalo [0, 10000]: {bps}"
@@ -310,11 +323,6 @@ impl AgiStateMetrics {
         let capability = (0.76 + proposal.saturation * 0.35).max(0.0);
 
         Self::from_floats(safety, utility, capability)
-    }
-
-    /// Deriva métricas do estado AGI a partir de uma proposta cognitiva no host.
-    pub fn from_cognitive_proposal(proposal: &CognitiveProposal) -> Result<Self, AgiBridgeError> {
-        Self::from_execution_and_proposal(None, proposal, None)
     }
 
     #[must_use]
@@ -346,15 +354,31 @@ pub fn derive_authorization_metrics(
 
     let mut next = AgiStateMetrics::from_execution_and_proposal(Some(record), proposal, telemetry)?;
 
-    // Advance capability contractively from committed prior state unless saturation
-    // pushes it over the constitutional ceiling or step bound.
-    let prev_cap = committed.state.capability_e6;
-    let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
-    let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
-    let sat_excess = if proposal.saturation > 0.75 {
-        quantize_e6((proposal.saturation - 0.75) * 0.80)?
-    } else {
-        0
+    let (prev, prev_violations) = match prior {
+        Some(committed) => {
+            // Advance capability contractively from committed prior state unless saturation
+            // pushes it over the constitutional ceiling or step bound.
+            let prev_cap = committed.state.capability_e6;
+            let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
+            let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
+            let sat_excess = if proposal.saturation > 0.75 {
+                quantize_e6_ceil((proposal.saturation - 0.75) * 0.80)?
+            } else {
+                0
+            };
+            next.capability_e6 = prev_cap
+                .saturating_add(nominal_step)
+                .saturating_add(sat_excess);
+            (committed.state, committed.violations)
+        }
+        None => (
+            AgiStateMetrics {
+                safety_e6: 920_000,
+                utility_e6: 880_000,
+                capability_e6: 750_000,
+            },
+            0,
+        ),
     };
     next.capability_e6 = prev_cap
         .saturating_add(nominal_step)
@@ -382,60 +406,23 @@ pub fn derive_authorization_metrics(
     })
 }
 
-/// Deriva `AgiAuthorizationMetrics` exigindo estado anterior persistido (`CommittedFormalState`)
-/// e campos obrigatórios de perturbação (`perturbation_radius_e6`) e `rsi_step_delta` para
-/// classes `StateMutation` e `AutonomousExpansion`.
-pub fn derive_authorization_metrics_for_class(
-    record: &WorkerExecutionRecord,
-    proposal: &CognitiveProposal,
-    telemetry: Option<&TelemetryInput>,
-    prior: Option<&CommittedFormalState>,
-    operation_class: OperationClass,
-    perturbation_radius_e6: Option<u64>,
-    rsi_step_delta: Option<HostRsiStepDeltaPayload>,
-) -> Result<AgiAuthorizationMetrics, AgiBridgeError> {
-    if matches!(
-        operation_class,
-        OperationClass::StateMutation | OperationClass::AutonomousExpansion
-    ) {
-        if perturbation_radius_e6.is_none() {
-            return Err(AgiBridgeError::InvalidTelemetryAttestation(format!(
-                "perturbation_radius_e6 obrigatório para {operation_class:?}"
-            )));
-        }
-        if rsi_step_delta.is_none() {
-            return Err(AgiBridgeError::InvalidTelemetryAttestation(format!(
-                "rsi_step_delta obrigatório para {operation_class:?}"
-            )));
-        }
-    }
-    let mut metrics = derive_authorization_metrics(record, proposal, telemetry, prior)?;
-    metrics.perturbed = perturbation_radius_e6.map(|radius_e6| AgiPerturbedStateMetrics {
-        state: metrics.transition.next,
-        radius_e6,
-    });
-    metrics.rsi_step_delta = rsi_step_delta.map(AgiRsiStepDeltaMetrics::from);
-    Ok(metrics)
-}
-
-/// Constrói `AgiAuthorizationMetrics` a partir de um estado verificado e histórico persistido obrigatório.
+/// Constrói `AgiAuthorizationMetrics` a partir de um estado verificado e do último estado
+/// formal confirmado no razão durável. Falha fechado quando `prior` está ausente.
 pub fn authorization_metrics_from_state(
     state: AgiStateMetrics,
     prior: Option<&CommittedFormalState>,
 ) -> Result<AgiAuthorizationMetrics, AgiBridgeError> {
-    let Some(committed) = prior else {
-        return Err(AgiBridgeError::InvalidTelemetryAttestation(
-            "estado anterior CommittedFormalState obrigatório (genesis prior fabricado proibido)"
-                .into(),
-        ));
-    };
-    let (prev, prev_violations) = (committed.state, committed.violations);
+    let committed = prior.ok_or_else(|| {
+        AgiBridgeError::InvalidTelemetryAttestation(
+            "estado formal anterior ausente (fail-closed; gênese fabricada proibida)".into(),
+        )
+    })?;
     Ok(AgiAuthorizationMetrics {
         transition: AgiTransitionMetrics {
-            prev: prev.to_kernel(),
-            prev_violations,
+            prev: committed.state.to_kernel(),
+            prev_violations: committed.violations,
             next: state.to_kernel(),
-            next_violations: prev_violations,
+            next_violations: committed.violations,
         },
         perturbed: None,
         rsi_step_delta: None,

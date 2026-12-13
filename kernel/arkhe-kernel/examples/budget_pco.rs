@@ -82,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         input_digest: input.digest(),
         output_digest: output.digest(),
         evidence_refs: vec![],
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: Some(
             "finite arithmetic only; no factual cost or payment guarantee".into(),
         ),
@@ -138,24 +138,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
         proof,
     };
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-    let telemetry_payload = arkhe_kernel::HostTelemetryPayload {
-        intent_digest: intent.digest(),
-        prev_safety_e6: 920_000,
-        prev_utility_e6: 880_000,
-        prev_capability_e6: 750_000,
-        prev_violations: 0,
-        next_safety_e6: 950_000,
-        next_utility_e6: 900_000,
-        next_capability_e6: 800_000,
-        next_violations: 0,
-        perturbation_radius_e6: None,
-        rsi_step_delta: None,
-        issued_at: intent.claimed_created_at,
-    };
-    let attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(telemetry_payload, &signing_key)?;
-    let gate = ContainmentGate::new(BudgetPolicy(spec))
-        .with_telemetry_verifying_key(signing_key.verifying_key());
+    let gate = ContainmentGate::new(BudgetPolicy(spec));
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker)?;
     let authorization = match gate
         .authorize_admitted_with_attestation(&intent, &worker, &binding, &store, &attestation)
         .await

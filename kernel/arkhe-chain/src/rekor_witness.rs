@@ -438,6 +438,15 @@ impl HttpRekorSubmitter {
         self
     }
 
+    /// Override the HTTP request timeout used when submitting or fetching Rekor entries.
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, ChainError> {
+        self.client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|_| ChainError::ExternalAnchorRekor("http-client"))?;
+        Ok(self)
+    }
+
     /// Submit a `hashedrekord` entry committing `bundle_digest` (hashed with SHA-256 as the
     /// Rekor artifact hash), parse the returned [`RekorInclusionWitness`], and verify its
     /// Merkle inclusion proof, checkpoint signature, SET signature, and `hashedrekord` binding.

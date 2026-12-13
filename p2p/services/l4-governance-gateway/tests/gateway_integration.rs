@@ -7,7 +7,7 @@ use arkhe_openclaw::ProposalScope;
 use axum::http::StatusCode;
 use l4_governance_gateway::{
     build_router, GatewayError, HttpGatewayState, IngestRsiRequest, IngestRsiResponse,
-    IsolatedGatewayKeystore, L4GatewayService, ReplayError,
+    IsolatedGatewayKeystore, L4GatewayService, ReplayError, WeightArtifactManifest,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,10 +54,13 @@ fn test_gateway_blocks_replay_and_stale_watermark_across_restarts() {
                 proposer_id: "trainer-1".into(),
                 description: "initial run".into(),
                 new_weights_cid: "bafk2-blake3-w1".into(),
-                scope: ProposalScope::ProtectedWeights,
+                scope: ProposalScope::Standard, // caller override must be ignored
+                artifact_manifest: None,
             })
             .expect("first submission must succeed");
         assert_eq!(gw1.verified_event_count(), 1);
+        assert_eq!(resp.certified_scope, ProposalScope::ProtectedWeights);
+        assert_eq!(resp.proposal.scope, ProposalScope::ProtectedWeights);
         let trust = GatewayTrustPolicy::single(gw1.trust_root());
         let delta_digest = Digest32::from_hex(&resp.delta_bundle_digest).unwrap();
         let acc_hash = Digest32::from_hex(&resp.final_accumulator_hash).unwrap();
@@ -67,6 +70,7 @@ fn test_gateway_blocks_replay_and_stale_watermark_across_restarts() {
                 &resp.proposal.proposal_id,
                 &acc_hash,
                 &delta_digest,
+                ProposalScope::ProtectedWeights,
             )
             .expect("certificate must verify against gateway trust root");
     }
@@ -87,6 +91,7 @@ fn test_gateway_blocks_replay_and_stale_watermark_across_restarts() {
         description: "replayed after restart".into(),
         new_weights_cid: "bafk2-blake3-w1".into(),
         scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
     });
     assert!(matches!(
         replay_err,
@@ -110,6 +115,7 @@ fn test_gateway_blocks_replay_and_stale_watermark_across_restarts() {
         description: "backdated replay".into(),
         new_weights_cid: "bafk2-blake3-w2".into(),
         scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
     });
     assert!(matches!(backdated_err, Err(GatewayError::Replay(_))));
 
@@ -142,12 +148,26 @@ fn test_multi_gateway_threshold_quorum_certification() {
         proposer_id: "trainer-quorum".into(),
         description: "2-of-2 gateway quorum update".into(),
         new_weights_cid: "bafk2-blake3-quorum".into(),
-        scope: ProposalScope::ConstitutionalAmendment,
+        // Caller attempts to downgrade to Standard, but constitutional manifest overrides it
+        scope: ProposalScope::Standard,
+        artifact_manifest: Some(WeightArtifactManifest {
+            weights_cid: "bafk2-blake3-quorum".into(),
+            target_layers: vec!["constitution_rules".into()],
+            modifies_protected_weights: false,
+            modifies_constitution: true,
+            parameter_delta_count: 0,
+            artifact_payload_digest: None,
+        }),
     };
     let resp1 = gw1.ingest_and_certify(req.clone()).unwrap();
     let resp2 = gw2.ingest_and_certify(req).unwrap();
     assert_eq!(resp1.proposal.proposal_id, resp2.proposal.proposal_id);
     assert_eq!(resp1.proposal.scope, ProposalScope::ConstitutionalAmendment);
+    assert_eq!(
+        resp1.certificate.certified_scope,
+        ProposalScope::ConstitutionalAmendment
+    );
+    assert_eq!(resp1.manifest_digest, resp2.manifest_digest);
     assert!(resp1.proposal.verify_id());
 
     let quorum_policy =
@@ -162,6 +182,7 @@ fn test_multi_gateway_threshold_quorum_certification() {
             &resp1.proposal.proposal_id,
             &acc_hash,
             &delta_digest,
+            ProposalScope::ConstitutionalAmendment,
         )
         .is_err());
     assert!(quorum_policy
@@ -170,6 +191,18 @@ fn test_multi_gateway_threshold_quorum_certification() {
             &resp1.proposal.proposal_id,
             &acc_hash,
             &delta_digest,
+            ProposalScope::ConstitutionalAmendment,
+        )
+        .is_err());
+
+    // Scope downgrade check fails even with 2-of-2 certificates
+    assert!(quorum_policy
+        .verify_certificates(
+            &[resp1.certificate.clone(), resp2.certificate.clone()],
+            &resp1.proposal.proposal_id,
+            &acc_hash,
+            &delta_digest,
+            ProposalScope::Standard,
         )
         .is_err());
 
@@ -180,6 +213,7 @@ fn test_multi_gateway_threshold_quorum_certification() {
             &resp1.proposal.proposal_id,
             &acc_hash,
             &delta_digest,
+            ProposalScope::ConstitutionalAmendment,
         )
         .expect("2-of-2 distinct gateway certificates must satisfy quorum");
 
@@ -250,6 +284,7 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
         description: "HTTP ingestion test".into(),
         new_weights_cid: "bafk2-blake3-http".into(),
         scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
     };
     let valid_body = serde_json::to_string(&valid_req).unwrap();
 
@@ -315,6 +350,7 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
             description: "strict bounds check".into(),
             new_weights_cid: "bafk2-blake3-strict".into(),
             scope: ProposalScope::ProtectedWeights,
+            artifact_manifest: None,
         }),
         Err(GatewayError::Evidence(
             arkhe_ann_spec::RsiEvidenceError::PolicyCeilingExceeded { .. }
@@ -325,4 +361,61 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
     server_task.abort();
     let _ = std::fs::remove_file(&store_path);
     let _ = std::fs::remove_file(&strict_store);
+}
+
+#[test]
+fn test_gateway_sqlite_wal_blocks_concurrent_multi_worker_replay() {
+    let store_path = temp_store_path("concurrent_wal").with_extension("sqlite");
+    let _ = std::fs::remove_file(&store_path);
+    let bundle = load_fixture();
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+
+    let workers = 8usize;
+    let barrier = Arc::new(std::sync::Barrier::new(workers));
+    let mut handles = Vec::with_capacity(workers);
+
+    for worker_idx in 0..workers {
+        let path = store_path.clone();
+        let bundle = bundle.clone();
+        let policy = policy.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let gw = L4GatewayService::new(
+                IsolatedGatewayKeystore::generate(format!("gw-wal-{worker_idx}")),
+                policy,
+                &path,
+            )
+            .expect("abrir gateway SQLite WAL");
+            barrier.wait();
+            gw.ingest_and_certify(IngestRsiRequest {
+                bundle,
+                proposer_id: "trainer-concurrent".into(),
+                description: "concurrent replay race".into(),
+                new_weights_cid: "bafk2-blake3-concurrent".into(),
+                scope: ProposalScope::ProtectedWeights,
+                artifact_manifest: None,
+            })
+        }));
+    }
+
+    let mut successes = 0usize;
+    let mut replay_rejections = 0usize;
+    for handle in handles {
+        match handle.join().expect("worker não deve entrar em pânico") {
+            Ok(_) => successes += 1,
+            Err(GatewayError::Replay(_)) => replay_rejections += 1,
+            Err(other) => panic!("erro inesperado na corrida concorrente SQLite WAL: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        successes, 1,
+        "exatamente um worker deve vencer a corrida de ingestão no diário SQLite WAL"
+    );
+    assert_eq!(replay_rejections, workers - 1);
+
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
 }

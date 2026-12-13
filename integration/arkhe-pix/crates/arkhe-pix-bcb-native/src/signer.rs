@@ -223,7 +223,7 @@ pub mod aws_kms {
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use base64::Engine;
     use hmac::{Hmac, Mac};
-    use rustls::crypto::ring;
+    use rustls::crypto::aws_lc_rs;
     use rustls_pki_types::CertificateDer;
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
@@ -326,8 +326,7 @@ pub mod aws_kms {
                 .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
                 .collect();
 
-            #[allow(deprecated)]
-            let crypto_provider = Arc::new(ring::default_provider());
+            let crypto_provider = Arc::new(aws_lc_rs::default_provider());
             let tls = TlsConfig::builder()
                 .provider(TlsProvider::Rustls)
                 .unversioned_rustls_crypto_provider(crypto_provider)
@@ -542,3 +541,444 @@ pub mod aws_kms {
         (amz_date, date_stamp)
     }
 }
+
+/// Vendor-neutral remote `CERTPIA` signing sidecar client (`psp-http` feature).
+///
+/// Delegates `MessageSigner::sign` to an operator-managed local Unix domain socket
+/// or TLS-pinned HTTPS (or loopback-only HTTP) sidecar daemon without linking
+/// native PKCS#11 C libraries or vendor-specific cloud KMS SDKs into the gateway binary.
+#[cfg(feature = "psp-http")]
+pub mod remote {
+    use super::{MessageSigner, SignerError, SigningAlgorithm};
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine;
+    use rustls::crypto::aws_lc_rs;
+    use rustls_pki_types::CertificateDer;
+    use serde::{Deserialize, Serialize};
+    use std::io::Cursor;
+    #[cfg(unix)]
+    use std::io::{Read, Write};
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    use ureq::Agent;
+
+    const MAX_REMOTE_SIGNER_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+    /// Endpoint of the operator-managed `CERTPIA` signing sidecar.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum RemoteSignerEndpoint {
+        /// HTTPS URL (requires pinned CA bundle) or loopback-only HTTP URL.
+        Url(String),
+        /// Local Unix domain socket path (sends HTTP/1.1 `POST /v1/sign`).
+        #[cfg(unix)]
+        UnixSocket(PathBuf),
+    }
+
+    impl RemoteSignerEndpoint {
+        /// Parses an endpoint string (`https://...`, loopback `http://...`,
+        /// `unix:///path/to/socket`, or an absolute Unix socket path).
+        pub fn parse(raw: &str) -> Result<Self, SignerError> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(SignerError::BackendError(
+                    "remote signer endpoint must not be empty".into(),
+                ));
+            }
+            #[cfg(unix)]
+            if let Some(path) = trimmed.strip_prefix("unix://") {
+                if path.trim().is_empty() {
+                    return Err(SignerError::BackendError(
+                        "remote signer unix:// endpoint path must not be empty".into(),
+                    ));
+                }
+                return Ok(Self::UnixSocket(PathBuf::from(path)));
+            }
+            #[cfg(unix)]
+            if trimmed.starts_with('/') {
+                return Ok(Self::UnixSocket(PathBuf::from(trimmed)));
+            }
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                return Ok(Self::Url(trimmed.to_owned()));
+            }
+            Err(SignerError::BackendError(
+                "remote signer endpoint must use https://, loopback http://, or unix://".into(),
+            ))
+        }
+    }
+
+    /// Configuration for [`RemoteMessageSigner`].
+    #[derive(Debug, Clone)]
+    pub struct RemoteSignerConfig {
+        pub endpoint: RemoteSignerEndpoint,
+        pub algorithm: SigningAlgorithm,
+        /// PEM-encoded CA certificates required to pin `https://` sidecar endpoints.
+        pub server_ca_certs_pem: Option<Vec<u8>>,
+        /// Strict end-to-end timeout; operations fail closed if exceeded.
+        pub timeout: Duration,
+    }
+
+    enum RemoteTransport {
+        Http {
+            agent: Agent,
+            url: String,
+        },
+        #[cfg(unix)]
+        Unix {
+            socket_path: PathBuf,
+            timeout: Duration,
+        },
+    }
+
+    /// [`MessageSigner`] that forwards `CERTPIA` signing payloads to an operator-managed
+    /// local Unix socket or TLS-pinned HTTPS signing sidecar.
+    pub struct RemoteMessageSigner {
+        algorithm: SigningAlgorithm,
+        transport: RemoteTransport,
+    }
+
+    #[derive(Serialize)]
+    struct RemoteSignRequest<'a> {
+        certificate_sha256: &'a str,
+        algorithm: &'static str,
+        payload_b64: String,
+    }
+
+    #[derive(Deserialize)]
+    struct RemoteSignResponse {
+        signature_b64: String,
+        #[serde(default)]
+        certificate_sha256: Option<String>,
+        #[serde(default)]
+        algorithm: Option<String>,
+    }
+
+    impl RemoteMessageSigner {
+        pub fn new(config: RemoteSignerConfig) -> Result<Self, SignerError> {
+            if config.timeout.is_zero() {
+                return Err(SignerError::BackendError(
+                    "remote signer timeout must be non-zero".into(),
+                ));
+            }
+
+            let transport = match config.endpoint {
+                RemoteSignerEndpoint::Url(url) => {
+                    if url.starts_with("https://") {
+                        let ca_pem = config.server_ca_certs_pem.ok_or_else(|| {
+                            SignerError::BackendError(
+                                "HTTPS remote signer requires pinned server_ca_certs_pem".into(),
+                            )
+                        })?;
+                        let server_roots: Vec<CertificateDer<'static>> =
+                            rustls_pemfile::certs(&mut Cursor::new(&ca_pem))
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|err| {
+                                    SignerError::BackendError(format!(
+                                        "parse remote signer CA PEM: {err}"
+                                    ))
+                                })?;
+                        if server_roots.is_empty() {
+                            return Err(SignerError::BackendError(
+                                "remote signer server_ca_certs_pem contains no CA certificates"
+                                    .into(),
+                            ));
+                        }
+                        let ureq_roots: Vec<ureq::tls::Certificate<'static>> = server_roots
+                            .into_iter()
+                            .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
+                            .collect();
+
+                        #[allow(deprecated)]
+                        let crypto_provider = Arc::new(aws_lc_rs::default_provider());
+                        let tls = TlsConfig::builder()
+                            .provider(TlsProvider::Rustls)
+                            .unversioned_rustls_crypto_provider(crypto_provider)
+                            .root_certs(RootCerts::new_with_certs(&ureq_roots))
+                            .build();
+
+                        let agent_config = Agent::config_builder()
+                            .tls_config(tls)
+                            .timeout_global(Some(config.timeout))
+                            .http_status_as_error(false)
+                            .build();
+
+                        RemoteTransport::Http {
+                            agent: Agent::new_with_config(agent_config),
+                            url,
+                        }
+                    } else if url.starts_with("http://") {
+                        if !is_loopback_http_url(&url) {
+                            return Err(SignerError::BackendError(
+                                "remote signer rejects plain http:// on non-loopback hosts".into(),
+                            ));
+                        }
+                        let agent_config = Agent::config_builder()
+                            .timeout_global(Some(config.timeout))
+                            .http_status_as_error(false)
+                            .build();
+                        RemoteTransport::Http {
+                            agent: Agent::new_with_config(agent_config),
+                            url,
+                        }
+                    } else {
+                        return Err(SignerError::BackendError(
+                            "remote signer URL must use https:// or loopback http://".into(),
+                        ));
+                    }
+                }
+                #[cfg(unix)]
+                RemoteSignerEndpoint::UnixSocket(socket_path) => {
+                    if socket_path.as_os_str().is_empty() {
+                        return Err(SignerError::BackendError(
+                            "remote signer Unix socket path must not be empty".into(),
+                        ));
+                    }
+                    RemoteTransport::Unix {
+                        socket_path,
+                        timeout: config.timeout,
+                    }
+                }
+            };
+
+            Ok(Self {
+                algorithm: config.algorithm,
+                transport,
+            })
+        }
+
+        fn send_request(&self, body: &[u8]) -> Result<(u16, Vec<u8>), SignerError> {
+            match &self.transport {
+                RemoteTransport::Http { agent, url } => {
+                    let mut response = agent
+                        .post(url)
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json")
+                        .send(body)
+                        .map_err(|err| {
+                            SignerError::BackendError(format!("remote signer HTTP error: {err}"))
+                        })?;
+                    let status = response.status().as_u16();
+                    let resp_bytes = response
+                        .body_mut()
+                        .with_config()
+                        .limit(MAX_REMOTE_SIGNER_RESPONSE_BYTES)
+                        .read_to_vec()
+                        .map_err(|err| {
+                            SignerError::BackendError(format!(
+                                "remote signer read response body: {err}"
+                            ))
+                        })?;
+                    Ok((status, resp_bytes))
+                }
+                #[cfg(unix)]
+                RemoteTransport::Unix {
+                    socket_path,
+                    timeout,
+                } => send_unix_http_post(socket_path, *timeout, body),
+            }
+        }
+    }
+
+    impl MessageSigner for RemoteMessageSigner {
+        fn algorithm(&self) -> SigningAlgorithm {
+            self.algorithm
+        }
+
+        fn sign(
+            &self,
+            certificate_sha256: &[u8; 32],
+            payload: &[u8],
+        ) -> Result<Vec<u8>, SignerError> {
+            if payload.is_empty() {
+                return Err(SignerError::EmptyPayload);
+            }
+
+            let cert_hex = hex::encode(certificate_sha256);
+            let alg_label = algorithm_label(self.algorithm);
+            let body = serde_json::to_vec(&RemoteSignRequest {
+                certificate_sha256: &cert_hex,
+                algorithm: alg_label,
+                payload_b64: BASE64_STANDARD.encode(payload),
+            })
+            .map_err(|err| {
+                SignerError::BackendError(format!("serialize remote signer request: {err}"))
+            })?;
+
+            let (status, resp_bytes) = self.send_request(&body)?;
+            if status != 200 {
+                return Err(SignerError::BackendError(format!(
+                    "remote signer returned HTTP {status}: {}",
+                    String::from_utf8_lossy(&resp_bytes)
+                )));
+            }
+
+            let parsed: RemoteSignResponse =
+                serde_json::from_slice(&resp_bytes).map_err(|err| {
+                    SignerError::BackendError(format!("parse remote signer response: {err}"))
+                })?;
+            if let Some(resp_fp) = &parsed.certificate_sha256 {
+                if !resp_fp.eq_ignore_ascii_case(&cert_hex) {
+                    return Err(SignerError::BackendError(
+                        "remote signer returned mismatched certificate_sha256".into(),
+                    ));
+                }
+            }
+            if let Some(resp_alg) = &parsed.algorithm {
+                if resp_alg != alg_label {
+                    return Err(SignerError::BackendError(format!(
+                        "remote signer returned algorithm {resp_alg}, expected {alg_label}"
+                    )));
+                }
+            }
+
+            let sig_bytes = BASE64_STANDARD
+                .decode(parsed.signature_b64.as_bytes())
+                .map_err(|err| {
+                    SignerError::BackendError(format!(
+                        "decode remote signer base64 signature: {err}"
+                    ))
+                })?;
+            if sig_bytes.is_empty() {
+                return Err(SignerError::BackendError(
+                    "remote signer returned an empty signature".into(),
+                ));
+            }
+            Ok(sig_bytes)
+        }
+    }
+
+    pub fn algorithm_label(algorithm: SigningAlgorithm) -> &'static str {
+        match algorithm {
+            SigningAlgorithm::RsaPkcs1v15Sha256 => "RS256",
+            SigningAlgorithm::EcdsaP256Sha256 => "ES256",
+            SigningAlgorithm::EcdsaP384Sha384 => "ES384",
+        }
+    }
+
+    fn is_loopback_http_url(url: &str) -> bool {
+        let Some(rest) = url.strip_prefix("http://") else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        if let Some(after_bracket) = authority.strip_prefix('[') {
+            let Some((host, remainder)) = after_bracket.split_once(']') else {
+                return false;
+            };
+            if host != "::1" {
+                return false;
+            }
+            if remainder.is_empty() {
+                return true;
+            }
+            return remainder
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok());
+        }
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(p) = port {
+            if p.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+    }
+
+    #[cfg(unix)]
+    fn send_unix_http_post(
+        socket_path: &std::path::Path,
+        timeout: Duration,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), SignerError> {
+        let mut stream = UnixStream::connect(socket_path).map_err(|err| {
+            SignerError::BackendError(format!(
+                "connect remote signer Unix socket {}: {err}",
+                socket_path.display()
+            ))
+        })?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .and_then(|()| stream.set_write_timeout(Some(timeout)))
+            .map_err(|err| {
+                SignerError::BackendError(format!("configure Unix socket timeout: {err}"))
+            })?;
+
+        let head = format!(
+            "POST /v1/sign HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Type: application/json\r\n\
+             Accept: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            body.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(body))
+            .and_then(|()| stream.flush())
+            .map_err(|err| {
+                SignerError::BackendError(format!("write remote signer Unix request: {err}"))
+            })?;
+
+        let mut raw = Vec::new();
+        let max_total = (MAX_REMOTE_SIGNER_RESPONSE_BYTES as usize) + 16 * 1024;
+        let mut tmp = [0u8; 4096];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len().saturating_add(n) > max_total {
+                        return Err(SignerError::BackendError(
+                            "remote signer response exceeded size limit".into(),
+                        ));
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                Err(err) => {
+                    return Err(SignerError::BackendError(format!(
+                        "read remote signer Unix response: {err}"
+                    )));
+                }
+            }
+        }
+
+        let header_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| {
+                SignerError::BackendError(
+                    "remote signer Unix response missing HTTP header terminator".into(),
+                )
+            })?;
+        let head_str = std::str::from_utf8(&raw[..header_end]).map_err(|_| {
+            SignerError::BackendError("remote signer returned non-UTF-8 HTTP headers".into())
+        })?;
+        let status_line = head_str.lines().next().ok_or_else(|| {
+            SignerError::BackendError("remote signer returned empty HTTP response".into())
+        })?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(|| {
+                SignerError::BackendError(format!(
+                    "remote signer returned invalid HTTP status line: {status_line}"
+                ))
+            })?;
+
+        Ok((status, raw[header_end + 4..].to_vec()))
+    }
+}
+
+#[cfg(feature = "psp-http")]
+pub use remote::{RemoteMessageSigner, RemoteSignerConfig, RemoteSignerEndpoint};

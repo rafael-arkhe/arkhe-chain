@@ -236,6 +236,12 @@ fn synchronous_authorize_rejects_failed_closed_agi_gate_and_low_confidence_worke
 
     // Unattested authorize() must fail closed even for ReadOnly intents.
     let enforced_gate = gate_with_capability(&intent, &policy);
+    worker.confidence_bps = None;
+    assert!(matches!(
+        enforced_gate.authorize(&intent, Some(&worker), &policy),
+        AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
+    ));
+
     worker.confidence_bps = Some(5000);
     assert!(matches!(
         enforced_gate.authorize(&intent, Some(&worker), &policy),

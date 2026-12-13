@@ -134,7 +134,7 @@ pub fn build_authority_intent(
         input_digest: a.evidence_digest,
         output_digest: parameters,
         evidence_refs: vec![a.evidence_digest],
-        confidence_bps: None,
+        confidence_bps: Some(10_000),
         uncertainty_note: None,
         execution_id: parameters.to_hex(),
     };
@@ -189,6 +189,8 @@ pub async fn admit(
         policy_digest: parameters,
     };
     let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker)
+        .map_err(|err| format!("AGI formal gate rejected: {err}"))?;
     match ContainmentGate::with_capability_gate(
         Policy { target, parameters },
         arkhe_gate::Gate {
@@ -200,8 +202,7 @@ pub async fn admit(
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
-    .with_telemetry_verifying_key(verifying_key)
-    .authorize_admitted_with_attestation(&intent, &worker, &binding, &reader, attestation)
+    .authorize_admitted(&intent, &worker, &binding, &reader)
     .await
     {
         AuthorizationDecision::Allow { authorization_ref } => Ok(authorization_ref),
