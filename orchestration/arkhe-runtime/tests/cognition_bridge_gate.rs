@@ -46,6 +46,7 @@ fn sample_telemetry() -> TelemetryInput {
         active_connections: 4.0,
         memory_usage: 40.0,
         external_goal: Some("unit-test".into()),
+        ..Default::default()
     }
 }
 

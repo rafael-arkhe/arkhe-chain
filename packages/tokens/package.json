@@ -1,0 +1,57 @@
+{
+  "name": "@arkhe/tokens",
+  "version": "0.1.0",
+  "description": "Fonte canônica W3C DTCG de design tokens em duas camadas com adaptadores sincronizados para CSS, Tailwind v4, Tailwind v3 e metadados ESM tipados no ecossistema Arkhe.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rafael-arkhe/arkhe-chain.git",
+    "directory": "packages/tokens"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "restricted"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./tokens.css": "./dist/tokens.css",
+    "./tailwind-v4.css": "./dist/tailwind-v4.css",
+    "./tailwind-v3": {
+      "types": "./dist/tailwind-v3.d.ts",
+      "import": "./dist/tailwind-v3.mjs"
+    },
+    "./tailwind-v3.mjs": {
+      "types": "./dist/tailwind-v3.d.ts",
+      "import": "./dist/tailwind-v3.mjs"
+    },
+    "./dtcg/primitives.tokens.json": "./src/dtcg/primitives.tokens.json",
+    "./dtcg/semantic.tokens.json": "./src/dtcg/semantic.tokens.json",
+    "./dtcg/surfaces.tokens.json": "./src/dtcg/surfaces.tokens.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src/dtcg",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "prepare": "node scripts/build.mjs",
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && node --test tests/*.test.mjs",
+    "check": "pnpm run build && pnpm run test",
+    "pack:vendor": "node scripts/pack-vendor.mjs"
+  }
+}

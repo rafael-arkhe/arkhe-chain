@@ -616,57 +616,45 @@ fn validate_step_physical_bounds(
 }
 
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`
-/// using the default policy ceiling and default `max_grad_norm_fp`.
-pub fn verify_rsi_evidence_bundle(
+/// using an explicit [`RsiVerificationPolicy`] with a mandatory non-empty `trusted_pubkeys`
+/// allowlist.
+pub fn verify_rsi_evidence_bundle_against_policy(
     bundle: &RsiEvidenceBundle,
+    policy: &RsiVerificationPolicy,
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
     verify_rsi_evidence_bundle_with_policy(
         bundle,
-        ConvergenceBounds::default(),
-        DEFAULT_MAX_GRAD_NORM_FP,
-        None,
+        policy.policy_ceiling,
+        policy.max_grad_norm_fp,
+        &policy.trusted_pubkeys,
     )
-}
-
-/// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`
-/// using an explicit [`ConvergenceBounds`] policy ceiling and default `max_grad_norm_fp`.
-pub fn verify_rsi_evidence_bundle_with_bounds(
-    bundle: &RsiEvidenceBundle,
-    bounds: &ConvergenceBounds,
-) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    verify_rsi_evidence_bundle_with_policy(bundle, *bounds, DEFAULT_MAX_GRAD_NORM_FP, None)
 }
 
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`,
 /// enforcing committed convergence bounds against `policy_ceiling`, physical & gradient bounds,
-/// every step digest, state transition, and NIP-01/BIP-340 `kind:39000` telemetry binding.
+/// every step digest, state transition, and NIP-01/BIP-340 `kind:39000` telemetry binding
+/// against a mandatory non-empty `trusted_pubkeys` allowlist.
 pub fn verify_rsi_evidence_bundle_with_policy(
     bundle: &RsiEvidenceBundle,
     policy_ceiling: ConvergenceBounds,
     max_grad_norm_fp: u64,
-    trusted_pubkeys: Option<&[String]>,
+    trusted_pubkeys: &[String],
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    let trusted_set: Option<HashSet<&str>> = match trusted_pubkeys {
-        None => None,
-        Some(keys) => {
-            if keys.is_empty() {
-                return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                    "empty_trusted_pubkeys".to_string(),
-                ));
-            }
-            let mut set = HashSet::with_capacity(keys.len());
-            for pk in keys {
-                if !is_lowercase_hex(pk, 64) {
-                    return Err(RsiEvidenceError::InvalidDigest {
-                        field: "trusted_pubkeys",
-                        reason: "must be 64-char lowercase hex".to_string(),
-                    });
-                }
-                set.insert(pk.as_str());
-            }
-            Some(set)
+    if trusted_pubkeys.is_empty() {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "empty_trusted_pubkeys".to_string(),
+        ));
+    }
+    let mut trusted_set: HashSet<&str> = HashSet::with_capacity(trusted_pubkeys.len());
+    for pk in trusted_pubkeys {
+        if !is_lowercase_hex(pk, 64) {
+            return Err(RsiEvidenceError::InvalidDigest {
+                field: "trusted_pubkeys",
+                reason: "must be 64-char lowercase hex".to_string(),
+            });
         }
-    };
+        trusted_set.insert(pk.as_str());
+    }
 
     if bundle.schema_version != RSI_STEP_DELTA_SCHEMA_VERSION {
         return Err(RsiEvidenceError::UnsupportedSchemaVersion {
@@ -830,12 +818,10 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     if nostr.kind != NOSTR_KIND_RSI_EVIDENCE {
         return Err(RsiEvidenceError::InvalidNostrKind(nostr.kind));
     }
-    if let Some(allowed) = &trusted_set {
-        if !allowed.contains(nostr.pubkey.as_str()) {
-            return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "untrusted_nostr_pubkey".to_string(),
-            ));
-        }
+    if !trusted_set.contains(nostr.pubkey.as_str()) {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "untrusted_nostr_pubkey".to_string(),
+        ));
     }
     let expected_event_id = compute_nip01_event_id(nostr)?;
     if nostr.id != expected_event_id {
