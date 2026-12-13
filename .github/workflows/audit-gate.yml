@@ -28,9 +28,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Install matching Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
+        run: rustup toolchain install 1.100.1 --profile minimal --no-self-update
       - name: Select Rust toolchain
-        run: rustup default 1.99.1
+        run: rustup default 1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Install demo verifier dependency
         run: python -m pip install -r scripts/requirements-demo.txt
@@ -79,9 +79,9 @@ jobs:
         with:
           ref: ${{ env.TESTED_COMMIT }}
       - name: Install matching Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
+        run: rustup toolchain install 1.100.1 --profile minimal --no-self-update
       - name: Select Rust toolchain
-        run: rustup default 1.99.1
+        run: rustup default 1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Test kernel package
         shell: bash

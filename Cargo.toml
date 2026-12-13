@@ -96,13 +96,54 @@ members = [
   "p2p/services/l4-governance-gateway",
   "p2p/arkhe-p2p-test",
   "p2p/tests",
+
+  # OS (Arkhe OS Zero-Trust & MCP)
+  "os/crates/arkhe-os-l10n",
+  "os/crates/arkhe-crypto-sharing",
+  "os/crates/arkhe-logos-blend",
+  "os/crates/arkhe-ipv7",
+  "os/crates/arkhe-os-core",
+  "os/crates/arkhe-os-config",
+  "os/crates/arkhe-os-modules",
+  "os/crates/arkhe-os-build",
+  "os/crates/arkhe-os-boot",
+  "os/crates/arkhe-os-verify",
+  "os/crates/arkhe-os-wormgraph",
+  "os/crates/arkhe-iso",
+  "os/crates/arkhe-image-builder",
+  "os/crates/arkhe-flock",
+  "os/crates/arkhe-consensus-tpm",
+  "os/crates/arkhe-ai-core",
+  "os/crates/arkhe-ai-context",
+  "os/crates/arkhe-ai-routing",
+  "os/crates/arkhe-ai-verify",
+  "os/crates/arkhe-ai-mcp",
+  "os/crates/arkhe-os-test",
+  "os/crates/arkhe-code-review",
+  "os/crates/arkhe-agents",
+  "os/crates/arkhe-eval",
+  "os/crates/arkhe-bughunter",
+  "os/crates/arkhe-web4",
+  "os/tools/mmr_oracle",
+  "os/crates/arkhe-dotnet",
+  "os/crates/arkhe-domains",
+  "os/crates/arkhe-pea",
+  "os/crates/arkhe-mobile",
+  "os/crates/arkhe-ffi",
+  "os/crates/arkhe-cli-tui",
+  "os/crates/arkhe-ventoy",
+  "os/crates/arkhe-hubble-ml",
+  "os/crates/arkhe-experiments",
+  "os/crates/arkhe-replay",
+  "os/crates/arkhe-e2e",
+  "os/crates/arkhe-exec",
+  "os/crates/arkhe-os-attest",
 ]
 
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
+# verification/crates/arkhe-mmr é duplicata legada de evidence/arkhe-mmr.
 exclude = [
   "p2p/mobile/native",
-]
-exclude = [
   "verification/crates/arkhe-mmr",
 ]
 
@@ -140,7 +181,7 @@ axum = "0.8"
 blake3 = "1.5"
 chrono = { version = "0.4", features = ["serde"] }
 ciborium = "0.2"
-cid = { version = "0.11", default-features = false, features = ["alloc", "serde-codec"] }
+cid = { version = "0.11", default-features = false, features = ["std", "alloc", "serde-codec"] }
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 fips204 = "0.4"
@@ -168,6 +209,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"
+zeroize = "1.8"
 
 # OS zk/crypto foundations
 ark-groth16 = "0.6.0"

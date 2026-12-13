@@ -15,7 +15,7 @@ use arkhe_broker_daemon::{
 };
 use arkhe_core::Digest32;
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
-use arkhe_supervisor::{BackoffPolicy, WorkerSupervisor};
+use arkhe_supervisor::WorkerSupervisor;
 use async_trait::async_trait;
 use clap::Parser;
 use ed25519_dalek::SigningKey;
@@ -159,6 +159,14 @@ async fn run() -> Result<(), String> {
         .map_err(|_| "ARKHE_BROKER_DATABASE_URL is required".to_owned())?;
     let store = Arc::new(PgBrokerDispatchStore::connect(&db_url, &config.tenant_id).await?);
 
+    let drain_timeout = std::env::var("ARKHE_BROKER_SHUTDOWN_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
+    let mut supervisor = WorkerSupervisor::new(drain_timeout);
+
     // 3. Open persisted kill switch (fail-closed conservative Halted on brand-new DB)
     //    and start restricted SO_PEERCRED Unix socket listener.
     let kill_switch = Arc::new(KillSwitchController::open(
@@ -166,13 +174,12 @@ async fn run() -> Result<(), String> {
         InitialKillSwitchMode::Halted,
     )?);
     let driver = Arc::new(OsPreemptionDriver);
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let ks_task = serve_unix_socket(
+    let ks_task = serve_unix_socket_with_shutdown(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
         driver.clone(),
-        shutdown_rx.clone(),
+        supervisor.shutdown_token(),
     )
     .await?;
     supervisor.track("ks_task", ks_task);
@@ -193,9 +200,9 @@ async fn run() -> Result<(), String> {
         "broker daemon started"
     );
 
-    let reconcile_task = reconciler.clone().spawn_loop(
+    reconciler.clone().spawn_supervised(
+        &mut supervisor,
         Duration::from_millis(config.reconcile_interval_ms),
-        shutdown_rx,
     );
 
     // 5. Run broker dispatch loop under WorkerSupervisor.
@@ -208,22 +215,24 @@ async fn run() -> Result<(), String> {
         signing_key,
     );
 
-    let drain_timeout = std::env::var("ARKHE_BROKER_SHUTDOWN_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map(Duration::from_millis)
-        .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
-
     if args.once {
-        let outcome = daemon.process_one(unix_now()).await?;
-        tracing::info!(
-            event = "oneshot_complete",
-            outcome = ?outcome,
-            "broker oneshot job complete"
-        );
-        let _ = shutdown_tx.send(true);
-        arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+        let result = daemon.process_one(unix_now()).await;
+        if let Ok(ref outcome) = result {
+            tracing::info!(
+                event = "oneshot_complete",
+                outcome = ?outcome,
+                "broker oneshot job complete"
+            );
+        }
+        let report = supervisor.drain().await;
+        if !report.is_clean() {
+            tracing::warn!(
+                completed = ?report.completed,
+                panicked = ?report.panicked,
+                timed_out = ?report.timed_out,
+                "arkhe-broker-daemon oneshot drain finished with warnings"
+            );
+        }
         return result.map(|_| ());
     }
 
@@ -237,10 +246,12 @@ async fn run() -> Result<(), String> {
 
     touch_heartbeat(heartbeat_file.as_deref());
 
+    let shutdown = arkhe_supervisor::shutdown_signal();
+    tokio::pin!(shutdown);
+
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                let _ = shutdown_tx.send(true);
                 break;
             }
             res = daemon.process_one(unix_now()) => {
@@ -268,9 +279,9 @@ async fn run() -> Result<(), String> {
                 }
             }
         }
-    });
+    }
 
-    let report = supervisor.wait_for_shutdown_and_drain().await;
+    let report = supervisor.drain().await;
     if !report.is_clean() {
         tracing::warn!(
             completed = ?report.completed,
@@ -279,6 +290,5 @@ async fn run() -> Result<(), String> {
             "arkhe-broker-daemon drain finished with warnings"
         );
     }
-    arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
     Ok(())
 }

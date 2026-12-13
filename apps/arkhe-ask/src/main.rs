@@ -11,27 +11,8 @@ use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::pgvector::PgVectorStore;
 use arkhe_ask::providers::{EchoProvider, InMemoryStore};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-fn touch_heartbeat(path: Option<&Path>) {
-    let Some(path) = path else {
-        return;
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let payload = format!("{now}\n");
-    let tmp = path.with_extension("heartbeat.tmp");
-    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
-        return;
-    }
-    let _ = std::fs::write(path, payload);
-}
+use arkhe_supervisor::WorkerSupervisor;
+use std::{sync::Arc, time::Duration};
 
 fn dev_corpus() -> Vec<StoredChunk> {
     vec![StoredChunk {
@@ -176,9 +157,7 @@ async fn main() {
         mode => panic!("unknown ARKHE_AUTH_MODE: {mode}"),
     };
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
-    let mut outbox_worker: Option<tokio::task::JoinHandle<()>> = None;
     let app = if !brokers.trim().is_empty() {
         use arkhe_ask::events::{
             spawn_outbox_worker, AskCustodyConfig, PgKafkaOutboxBackend, PgProofJournal,
@@ -197,40 +176,20 @@ async fn main() {
                 .expect("outbox migrations and anchor replay verification"),
         );
         let topic = std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
-        let heartbeat_file = std::env::var("ARKHE_HEARTBEAT_FILE")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        tokio::spawn(async move {
-            loop {
-                match KafkaBus::connect(
-                    brokers.split(',').map(str::to_string).collect(),
-                    topic.clone(),
-                )
-                .await
-                {
-                    Ok(bus) => loop {
-                        let result = async {
-                            worker.relay_once(&bus).await?;
-                            worker.consume_once(&bus).await?;
-                            Ok::<_, String>(())
-                        }
-                        .await;
-                        if let Err(err) = result {
-                            tracing::warn!(service = "arkhe-ask", error = %err, "proof worker retry");
-                            break;
-                        }
-                        touch_heartbeat(heartbeat_file.as_deref());
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    },
-                    Err(err) => {
-                        tracing::warn!(service = "arkhe-ask", error = %err, "Kafka connect retry")
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        });
+        let broker_list: Vec<String> = brokers
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let backend = Arc::new(PgKafkaOutboxBackend::new(
+            Arc::clone(&journal),
+            broker_list,
+            topic,
+        ));
+        let shutdown_rx = supervisor.shutdown_token().subscribe();
+        let handle = spawn_outbox_worker(backend, worker_config.clone(), shutdown_rx);
+        supervisor.track("outbox_worker", handle);
         tracing::info!(
             service = "arkhe-ask",
             proof_journal = "postgres-outbox-kafka",
@@ -256,9 +215,15 @@ async fn main() {
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
-    let _ = shutdown_tx.send(true);
-    if let Some(handle) = outbox_worker {
-        arkhe_ask::events::drain_outbox_worker(handle, worker_config.drain_timeout).await;
+    let report = supervisor.drain().await;
+    if !report.is_clean() {
+        tracing::warn!(
+            service = "arkhe-ask",
+            completed = ?report.completed,
+            panicked = ?report.panicked,
+            timed_out = ?report.timed_out,
+            "arkhe-ask outbox worker drain finished with warnings"
+        );
     }
     if let Some(guard) = telemetry {
         let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;

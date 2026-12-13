@@ -179,7 +179,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
+        telemetry_verifying_key: None,
         federation: None,
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
     });
     let app = build_router(state).merge(control_plane_routes);
 

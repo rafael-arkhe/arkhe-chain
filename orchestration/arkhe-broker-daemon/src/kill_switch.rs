@@ -183,19 +183,31 @@ pub async fn serve_unix_socket(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let supervisor = arkhe_supervisor::WorkerSupervisor::default();
-    let shutdown = supervisor.shutdown_token();
-    // Keep the watch sender alive by moving it into a background future tied to the listener.
+    let token = supervisor.shutdown_token();
     let listener = bind_unix_socket(socket_path)?;
     let handle = tokio::spawn(async move {
-        let _keep_alive = supervisor;
-        run_unix_socket_loop(
-            listener,
-            allowed_operator_uids,
-            controller,
-            driver,
-            shutdown,
-        )
-        .await;
+        let bridge = tokio::spawn(async move {
+            loop {
+                if *shutdown.borrow() {
+                    supervisor.trigger_shutdown();
+                    break;
+                }
+                match shutdown.changed().await {
+                    Ok(()) if *shutdown.borrow() => {
+                        supervisor.trigger_shutdown();
+                        break;
+                    }
+                    Ok(()) => continue,
+                    Err(_) => {
+                        supervisor.trigger_shutdown();
+                        break;
+                    }
+                }
+            }
+            supervisor
+        });
+        run_unix_socket_loop(listener, allowed_operator_uids, controller, driver, token).await;
+        bridge.abort();
     });
     Ok(handle)
 }
@@ -246,36 +258,41 @@ fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
             .map_err(|e| format!("failed to restrict kill-switch socket permissions: {e}"))?;
     }
 
-    let handle = tokio::spawn(async move {
-        let mut peer_tasks = tokio::task::JoinSet::new();
-        loop {
-            if *shutdown.borrow() {
+    Ok(listener)
+}
+
+async fn run_unix_socket_loop(
+    listener: UnixListener,
+    allowed_operator_uids: Vec<u32>,
+    controller: Arc<KillSwitchController>,
+    driver: Arc<dyn PreemptionDriver>,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) {
+    let mut peer_tasks = tokio::task::JoinSet::new();
+    loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        while peer_tasks.try_join_next().is_some() {}
+        tokio::select! {
+            _ = shutdown.cancelled() => {
                 break;
             }
-            while peer_tasks.try_join_next().is_some() {}
-            tokio::select! {
-                res = shutdown.changed() => {
-                    if res.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    let Ok((stream, _addr)) = accepted else {
-                        break;
-                    };
-                    let allowed = allowed_operator_uids.clone();
-                    let ctrl = controller.clone();
-                    let drv = driver.clone();
-                    peer_tasks.spawn(async move {
-                        let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
-                    });
-                }
+            accepted = listener.accept() => {
+                let Ok((stream, _addr)) = accepted else {
+                    break;
+                };
+                let allowed = allowed_operator_uids.clone();
+                let ctrl = controller.clone();
+                let drv = driver.clone();
+                peer_tasks.spawn(async move {
+                    let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
+                });
             }
         }
-        drop(listener);
-        while peer_tasks.join_next().await.is_some() {}
-    });
-    Ok(handle)
+    }
+    drop(listener);
+    while peer_tasks.join_next().await.is_some() {}
 }
 
 async fn handle_peer(

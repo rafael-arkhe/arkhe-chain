@@ -35,8 +35,9 @@ jobs:
       ARKHE_E02_EVIDENCE_DIR: ${{ github.workspace }}/docs/evidence/ci-e02
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # 1.100.1
         with:
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
       - uses: pnpm/action-setup@v4
         with:

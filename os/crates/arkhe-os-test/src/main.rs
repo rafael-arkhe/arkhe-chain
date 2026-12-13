@@ -1,5 +1,7 @@
-use arkhe_test::pipeline::QualityPipeline;
-use arkhe_test::policies::{FeatureFlagPolicy, FlagGuardrail, RollbackGuardrail, RollbackTarget};
+use arkhe_os_test::pipeline::QualityPipeline;
+use arkhe_os_test::policies::{
+    FeatureFlagPolicy, FlagGuardrail, RollbackGuardrail, RollbackTarget,
+};
 use std::process::exit;
 
 fn main() {
