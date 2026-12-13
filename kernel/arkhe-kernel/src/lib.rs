@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub mod constitutional;
+pub mod mcu_bridge;
 
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
