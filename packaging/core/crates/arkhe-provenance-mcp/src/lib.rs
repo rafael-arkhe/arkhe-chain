@@ -13,7 +13,7 @@ pub mod meter_worker;
 pub mod telemetry;
 pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient};
-pub use cloud::{CloudState, MetricsRegistry};
+pub use cloud::{CloudState, MetricsRegistry, OperatorSigningSeed};
 pub use meter_worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
@@ -651,6 +651,8 @@ pub(crate) async fn authenticate_request(
                     return Ok(Some(AuthenticatedCaller {
                         seat: verified.seat,
                         tenant: Some(verified.tenant_id),
+                        roles: Vec::new(),
+                        scopes: verified.scopes,
                     }));
                 }
                 Err(api_keys::VerifyKeyError::Revoked) => {
