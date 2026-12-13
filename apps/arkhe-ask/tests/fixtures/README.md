@@ -1,1 +1,1 @@
-The RSA private key and JWKS are public, test-only fixtures generated for the loopback OIDC tests. Never use this key for real tokens or deploy it to Keycloak.
+A chave privada RSA e o JWKS são fixtures públicas exclusivas de teste geradas para os testes OIDC em loopback. Nunca use esta chave para tokens reais nem a implante no Keycloak.

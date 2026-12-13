@@ -162,9 +162,10 @@ fn payload_with_metrics(metrics_json: &str) -> String {
     )
 }
 
-async fn post_with_binding(
+async fn post_with_binding_and_cap(
     binding: AgiGateBinding,
     payload: &str,
+    capability_gate: arkhe_kernel::CapabilityGate,
 ) -> (StatusCode, serde_json::Value) {
     let store = Arc::new(WormGraph::new());
     let app = router_with_agi_gate(
@@ -178,6 +179,8 @@ async fn post_with_binding(
                 version: 1,
                 allowed: vec![(WorkIntentType::Publish, INVARIANT.into())],
             },
+            capability_gate,
+            capability_checker: None,
         }),
         binding,
     );
@@ -193,6 +196,21 @@ async fn post_with_binding(
     let bytes = to_bytes(res.into_body(), 1 << 16).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     (status, json)
+}
+
+async fn post_with_binding(
+    binding: AgiGateBinding,
+    payload: &str,
+) -> (StatusCode, serde_json::Value) {
+    let cap_gate = arkhe_kernel::CapabilityGate {
+        capabilities: vec![arkhe_kernel::Capability {
+            principal: "ops".into(),
+            action: "Publish".into(),
+            scope: "exec-adapter-agi-test".into(),
+            expires_at: 1_800_000_000,
+        }],
+    };
+    post_with_binding_and_cap(binding, payload, cap_gate).await
 }
 
 #[tokio::test]
@@ -220,9 +238,32 @@ async fn valid_agi_metrics_are_admitted_by_lean_ffi_gate() {
             }
         }"#,
     );
-    let (status, json) = post_with_binding(binding, &payload).await;
+    let (status, json) = post_with_binding(binding.clone(), &payload).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["decision"], "ADMITTED");
+    let receipt = &json["constitutional_receipt"];
+    assert_eq!(
+        receipt["evaluations"].as_array().map(|a| a.len()),
+        Some(18),
+        "admission response must carry all 18 verified invariant evaluations: {json}"
+    );
+    assert!(receipt["evaluations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["outcome"] == "Pass"));
+
+    // Without a matching pre-provisioned capability, task admission must reject with 403 AUTHORIZATION_REJECTED.
+    let (denied_status, denied_json) = post_with_binding_and_cap(
+        binding,
+        &payload,
+        arkhe_kernel::CapabilityGate {
+            capabilities: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(denied_status, StatusCode::FORBIDDEN, "{denied_json}");
+    assert_eq!(denied_json["code"], "AUTHORIZATION_REJECTED");
 }
 
 #[tokio::test]

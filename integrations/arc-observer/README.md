@@ -1,13 +1,13 @@
-# Arc Testnet observer
+# Observador da Arc Testnet
 
-Read-only capture using the published public RPC `https://rpc.testnet.arc.io`.
-No indexer account, wallet, faucet request, private key, or transaction submission
-is required. Only chain ID 5042002 is accepted. This is a bounded single-event
-integration demonstration, not a complete account history or production service.
+Captura somente leitura usando o RPC público publicado `https://rpc.testnet.arc.io`.
+Nenhuma conta de indexador, carteira, pedido de faucet, chave privada ou submissão de transação
+é necessária. Apenas o chain ID `5042002` é aceito. Esta é uma demonstração delimitada de
+integração de evento único, não um histórico completo de conta nem serviço de produção.
 
-## Reproduce
+## Reproduzir
 
-From D:\arkhe, use new output directories:
+A partir de `D:\arkhe`, use novos diretórios de saída:
 
 ```powershell
 python -m unittest discover -s integrations/arc-observer -p 'test_*.py' -v
@@ -16,146 +16,146 @@ cargo run --locked -p arkhe-verify-core --example arc_reconciliation -- observe 
 cargo run --locked -p arkhe-verify-core --example arc_reconciliation -- verify output/arc-observation-new/bundle.json output/arc-observation-new/local-trust.json
 ```
 
-## Observation contract
+## Contrato de observação
 
-### Reference semantics of reconciliation v1
+### Semântica de referência da reconciliação v1
 
-This is an explicit-reference profile, not an amount/counterparty fallback:
+Este é um perfil de referência explícita, não um fallback por valor/contraparte:
 
-| Supplied data | Behavior |
+| Dados fornecidos | Comportamento |
 | --- | --- |
-| Invoice has an empty reference | Invalid profile input; rejected |
-| Transfer has an empty reference; invoice set empty | Unmatched |
-| Transfer has an empty reference; invoices have nonempty references | No reference match; Unmatched |
-| Transfer and invoice share a nonempty reference | Evaluate payer, payee, time window and amount |
-| Matching reference/parties/window, receipt smaller than invoice | Partial |
-| Matching reference/parties/window, receipt larger than invoice | Excess |
-| More than one candidate | Ambiguous; do not automatically choose one |
+| Fatura possui referência vazia | Entrada inválida de perfil; rejeitada |
+| Transferência possui referência vazia; conjunto de faturas vazio | Unmatched |
+| Transferência possui referência vazia; faturas possuem referências não vazias | Sem correspondência de referência; Unmatched |
+| Transferência e fatura compartilham uma referência não vazia | Avaliar pagador, recebedor, janela temporal e valor |
+| Referência/partes/janela correspondentes, recebimento menor que a fatura | Partial |
+| Referência/partes/janela correspondentes, recebimento maior que a fatura | Excess |
+| Mais de um candidato | Ambiguous; não escolher automaticamente um |
 
-Rejecting an empty invoice reference does not assert that the invoice is false,
-illegal or an attempted fabrication. It means this profile lacks the correlation
-key it requires. A transfer can remain unassociated without being invalid.
-The synthetic experiment explicitly supplied the SAME nonempty reference on both
-sides of a derived input. It never ignored the missing reference and never
-matched using amount/parties alone. No low-confidence match is implemented.
-Changing this behavior would require a separately versioned rule and tests.
+Rejeitar uma referência vazia de fatura não afirma que a fatura seja falsa,
+ilegal ou tentativa de fabricação. Significa que este perfil carece da chave de correlação
+que exige. Uma transferência pode permanecer não associada sem ser inválida.
+O experimento sintético forneceu explicitamente a MESMA referência não vazia em ambos
+os lados de uma entrada derivada. Nunca ignorou a referência ausente e nunca
+fez correspondência apenas por valor/partes. Nenhuma correspondência de baixa confiança é implementada.
+Alterar esse comportamento exigiria uma regra versionada separadamente e testes.
 
-- Capture the chain ID, finalized head, a bounded native-emitter log range,
-  selected transaction receipt, and selected block. Retain the exact response
-  bodies with request parameters and SHA-256 digests in `capture.json`.
-- Use only the EIP-7708 emitter `0xfffffffffffffffffffffffffffffffffffffffe`
-  at 18 decimals. Do not add ERC-20 mirror logs from `0x3600...0000` to this stream.
-  Deduplicate identical deliveries by block hash, transaction hash and log index;
-  reject conflicting duplicates. Equal-valued events at different indices remain
-  separate movements.
-- Normalize to integer USDC micro-units only when exactly representable. Record
-  sub-micro, mint/burn and unsupported-range exclusions in `excluded.json`, rather
-  than rounding or treating mint/burn as customer receipts. The current profile
-  cannot represent every native precision value.
-- Require a successful receipt, exact selected log presence and matching block
-  hash/number. Bound the selected event to the RPC-reported finalized height.
-  There is no arbitrary N+K confirmation rule or fallback to `latest`.
-- Keep the whole transaction gas cost (`gasUsed * effectiveGasPrice`) separate
-  in native units, with its payer and conversion remainder. Never deduct that fee
-  from the transfer principal or allocate it once per log.
-- Leave `reference` empty: a plain Transfer has no invoice reference. No synthetic
-  invoice is created for a captured public transaction. The example imports the
-  observation with an empty invoice set, producing `Unmatched`.
+- Capturar o chain ID, a cabeça finalizada, um intervalo delimitado de logs do emissor nativo,
+  o recibo da transação selecionada e o bloco selecionado. Reter exatamente os corpos de resposta
+  com parâmetros de requisição e digests SHA-256 em `capture.json`.
+- Usar apenas o emissor EIP-7708 `0xfffffffffffffffffffffffffffffffffffffffe`
+  em 18 casas decimais. Não adicionar logs espelho ERC-20 de `0x3600...0000` a este fluxo.
+  Deduplicar entregas idênticas por hash de bloco, hash de transação e índice de log;
+  rejeitar duplicatas conflitantes. Eventos de igual valor em índices diferentes permanecem
+  movimentações separadas.
+- Normalizar para microunidades inteiras de USDC apenas quando exatamente representáveis. Registrar
+  exclusões sub-micro, mint/burn e fora de faixa suportada em `excluded.json`, em vez
+  de arredondar ou tratar mint/burn como recebimentos de clientes. O perfil atual
+  não consegue representar todo valor de precisão nativa.
+- Exigir recibo bem-sucedido, presença exata do log selecionado e hash/número de bloco
+  correspondentes. Limitar o evento selecionado à altura finalizada reportada pelo RPC.
+  Não há regra arbitrária de confirmação N+K nem fallback para `latest`.
+- Manter o custo total de gás da transação (`gasUsed * effectiveGasPrice`) separado
+  em unidades nativas, com seu pagador e resto de conversão. Nunca deduzir essa taxa
+  do principal transferido nem alocá-la uma vez por log.
+- Deixar `reference` vazia: um `Transfer` simples não tem referência de fatura. Nenhuma fatura
+  sintética é criada para uma transação pública capturada. O exemplo importa a
+  observação com um conjunto vazio de faturas, produzindo `Unmatched`.
 
-The source string commits the capture manifest SHA-256. The pure Rust verifier
-commits that string as input, but does not open or authenticate the capture archive.
-The manifest retains RPC metadata/finality and fees outside the current Transfer
-schema; those fields are not independently checked by offline MMR verification.
-RPC TLS observation, response-body hashes and cross-response consistency are not
-an independently verified consensus certificate or proof of invoice authenticity.
-The local trust file is generated alongside the bundle for demonstration only.
-Real verifiers must provision trusted checkpoints independently.
+A string de origem compromete o SHA-256 do manifesto de captura. O verificador Rust puro
+compromete essa string como entrada, mas não abre nem autentica o arquivo de captura.
+O manifesto retém metadados/finalidade RPC e taxas fora do esquema atual de `Transfer`;
+esses campos não são verificados de forma independente pela verificação offline de MMR.
+Observação TLS de RPC, hashes de corpo de resposta e consistência entre respostas não são
+um certificado de consenso verificado de forma independente nem prova de autenticidade de fatura.
+O arquivo de confiança local é gerado junto com o pacote apenas para demonstração.
+Verificadores reais devem provisionar checkpoints confiáveis de forma independente.
 
-The example uses `Simulate` to avoid implying authorization. No ContainmentGate
-payment path, durable PgWormGraph append or external transparency anchor is used.
-Off-chain reference evidence, independent source authentication and production
-admission remain further integration work.
+O exemplo usa `Simulate` para evitar implicar autorização. Nenhum caminho de pagamento
+`ContainmentGate`, append durável no PgWormGraph ou âncora externa de transparência é usado.
+Evidência off-chain de referência, autenticação independente de origem e admissão em
+produção permanecem trabalho adicional de integração.
 
-## Executed live observation
+## Observação ao vivo executada
 
-The retained [capture](../../output/arc-live-capture-02/capture.json) covers blocks
-68612115–68612146: 490 raw logs, 466 eligible movements and 24 precision/scope
-exclusions. One movement of 16.17 test USDC was selected:
+A [captura retida](../../output/arc-live-capture-02/capture.json) cobre os blocos
+68612115–68612146: 490 logs brutos, 466 movimentações elegíveis e 24 exclusões de precisão/escopo.
+Uma movimentação de 16,17 USDC de teste foi selecionada:
 
-`0x0f6bcb84a6064f3f4cb7c6cce91dee496fa277ad26b23a35d3b7d782e607fe5e`, log index 0.
+`0x0f6bcb84a6064f3f4cb7c6cce91dee496fa277ad26b23a35d3b7d782e607fe5e`, índice de log 0.
 
-Its receipt/block were checked by the capture script. The exported
-[bundle](../../output/arc-live-observation-01/bundle.json) was verified locally,
-producing [Unmatched](../../output/arc-live-observation-01/verify.log). This confirms
-live read/normalize/package/verify behavior, not correct matching to a real invoice.
-The first Python attempt received HTTP 403 with urllib's default user agent; the
-capture succeeded after identifying the client as `ArkheArcObserver/0.1`.
+Seu recibo/bloco foram verificados pelo script de captura. O
+[pacote exportado](../../output/arc-live-observation-01/bundle.json) foi verificado localmente,
+produzindo [Unmatched](../../output/arc-live-observation-01/verify.log). Isso confirma
+comportamento ao vivo de leitura/normalização/empacotamento/verificação, não correspondência correta a uma fatura real.
+A primeira tentativa Python recebeu HTTP 403 com o user agent padrão do `urllib`; a
+captura teve sucesso após identificar o cliente como `ArkheArcObserver/0.1`.
 
-The seven local adapter tests use synthetic event fixtures to exercise duplicate
-delivery, ERC-20 mirror exclusion, distinct equal-valued movements, precision,
-mint/burn, malformed logs and receipt/block consistency. They do not substitute
-for live evidence or establish source authenticity.
+Os sete testes locais do adaptador usam fixtures sintéticas de eventos para exercitar entrega
+duplicada, exclusão de espelho ERC-20, movimentações distintas de igual valor, precisão,
+mint/burn, logs malformados e consistência de recibo/bloco. Eles não substituem
+evidência ao vivo nem estabelecem autenticidade de origem.
 
-## Primary references
+## Referências primárias
 
-- [Network and RPC](https://docs.arc.io/arc/references/connect-to-arc).
-- [USDC emitter and fee semantics](https://docs.arc.io/arc/references/usdc-system-events).
-- [Arc transaction finality](https://docs.arc.io/integrate/wallets/transaction-lifecycle).
+- [Rede e RPC](https://docs.arc.io/arc/references/connect-to-arc).
+- [Emissor USDC e semântica de taxas](https://docs.arc.io/arc/references/usdc-system-events).
+- [Finalidade de transação na Arc](https://docs.arc.io/integrate/wallets/transaction-lifecycle).
 
-Arc commits transactions without a probabilistic confirmation counter; the
-observer records the RPC's finalized observation, not independent consensus
-verification. Pre-Zero5 testnet history uses legacy events and is out of scope.
+A Arc confirma transações sem contador probabilístico de confirmações; o
+observador registra a observação finalizada do RPC, não verificação independente de consenso.
+O histórico de testnet pré-Zero5 usa eventos legados e está fora de escopo.
 
-## Controlled matching experiment
+## Experimento controlado de correspondência
 
-The additional `arc_observation_matching` example uses the retained real RPC
-observation together with a deliberately fabricated invoice and off-chain
-reference. It preserves the original transfer bytes and exports a sidecar marked
-`synthetic: true`. The reference is added only to a derived matching input, and
-its source string commits the sidecar under a dedicated BLAKE3 domain. The
-invoice is also marked synthetic; the worker explicitly records the mixed origin.
-The core does not independently parse/authenticate this reference sidecar.
+O exemplo adicional `arc_observation_matching` usa a observação RPC real retida
+junto com uma fatura deliberadamente fabricada e referência off-chain.
+Preserva os bytes originais da transferência e exporta um sidecar marcado
+`synthetic: true`. A referência é adicionada apenas a uma entrada derivada de correspondência, e
+sua string de origem compromete o sidecar sob um domínio BLAKE3 dedicado. A
+fatura também é marcada como sintética; o worker registra explicitamente a origem mista.
+O núcleo não analisa/autentica de forma independente esse sidecar de referência.
 
 ```powershell
 cargo run --locked -p arkhe-verify-core --example arc_observation_matching -- output/arc-live-capture-02/transfer.json output/arc-matching-new
 ```
 
-The existing predicate and verifier were not changed to accommodate the demo.
-Its explicit assertions and local package verification established:
+O predicado e o verificador existentes não foram alterados para acomodar a demonstração.
+Suas asserções explícitas e verificação local de pacote estabeleceram:
 
-| Case | Result |
+| Caso | Resultado |
 | --- | --- |
-| Original observation with no invoices | Unmatched |
-| Synthetic invoice and synthetic external reference, exact fields | Matched |
-| Invoice amount increased by one micro-unit, rebuilt coherent package | Partial |
-| Invoice payee changed, rebuilt coherent package | Unmatched |
-| Empty invoice reference | Invalid input, rejected |
-| Already committed package amount changed without rebuilding commitments | Rejected |
+| Observação original sem faturas | Unmatched |
+| Fatura sintética e referência externa sintética, campos exatos | Matched |
+| Valor da fatura aumentado em uma microunidade, pacote coerente reconstruído | Partial |
+| Recebedor da fatura alterado, pacote coerente reconstruído | Unmatched |
+| Referência vazia da fatura | Entrada inválida, rejeitada |
+| Valor de pacote já confirmado alterado sem reconstruir compromissos | Rejected |
 
-The amount case is Partial under the v1 rule, not Unmatched. Coherent scenario
-changes exercise classification; corrupting a committed package exercises
-integrity rejection. Neither is a code-mutation experiment.
+O caso de valor é `Partial` sob a regra v1, não `Unmatched`. Alterações coerentes de cenário
+exercitam classificação; corromper um pacote confirmado exercita rejeição de
+integridade. Nenhum dos dois é um experimento de mutação de código.
 
-[Results and source digest](../../output/arc-live-matching-01/results.json),
-[synthetic association](../../output/arc-live-matching-01/synthetic-association.json),
-[valid CLI verification](../../output/arc-live-matching-01/matched-verify.log), and
-[tampered CLI rejection, exit 1](../../output/arc-live-matching-01/tampered-verify.log)
-are retained. This demonstrates controlled matching over an observed transfer;
-it does not establish a real invoice, customer-provided reference, authentic
-obligation, consensus proof or independently trusted external checkpoint.
+[Resultados e digest de origem](../../output/arc-live-matching-01/results.json),
+[associação sintética](../../output/arc-live-matching-01/synthetic-association.json),
+[verificação válida via CLI](../../output/arc-live-matching-01/matched-verify.log) e
+[rejeição via CLI adulterada, saída 1](../../output/arc-live-matching-01/tampered-verify.log)
+estão retidos. Isso demonstra correspondência controlada sobre uma transferência observada;
+não estabelece uma fatura real, referência fornecida por cliente, obrigação autêntica,
+prova de consenso ou checkpoint externo confiável de forma independente.
 
-## Memo capture
+## Captura de memo
 
-Arc's documented Memo mechanism is a wrapper call
-`memo(address,bytes,bytes32,bytes)` at
-`0x5294E9927c3306DcBaDb03fe70b92e01cCede505`, emitting indexed `BeforeMemo` and
-`Memo` events around the target call. It is not assumed to be a USDC
-`transferWithMemo` token method. See [Arc transaction memos](https://docs.arc.io/arc/concepts/transaction-memos)
-and [the official tutorial/ABI](https://docs.arc.io/arc/tutorials/send-usdc-with-transaction-memo).
+O mecanismo documentado de Memo da Arc é uma chamada wrapper
+`memo(address,bytes,bytes32,bytes)` em
+`0x5294E9927c3306DcBaDb03fe70b92e01cCede505`, emitindo eventos indexados `BeforeMemo` e
+`Memo` ao redor da chamada alvo. Não se assume que seja um método de token USDC
+`transferWithMemo`. Veja [memos de transação na Arc](https://docs.arc.io/arc/concepts/transaction-memos)
+e [o tutorial/ABI oficial](https://docs.arc.io/arc/tutorials/send-usdc-with-transaction-memo).
 
-The optional memo reader uses pycryptodome 3.23.0 for Ethereum Keccak-256 (not
-SHA3-256). It was already available in the execution environment; the base
-transfer-only reader still uses the standard library alone.
+O leitor opcional de memo usa `pycryptodome 3.23.0` para Ethereum Keccak-256 (não
+SHA3-256). Ele já estava disponível no ambiente de execução; o leitor base
+apenas de transferências continua usando somente a biblioteca padrão.
 
 ```powershell
 python -m pip install -r integrations/arc-observer/requirements-memo.txt
@@ -163,32 +163,32 @@ python integrations/arc-observer/arc_memos.py output/arc-memo-new --lookback 409
 python -m unittest discover -s integrations/arc-observer -p 'test_*.py' -v
 ```
 
-The memo reader searches bounded 256-block chunks under an RPC-reported finalized
-head, stops at the first nonempty chunk and retains responses. Direct wrapper
-calls targeting USDC `transfer()` can be structurally associated only if sender,
-event provenance, ordered frame, single enclosed native movement and reconstructed
-calldata hash agree. Other/nested/multi-movement patterns are retained without
-automatic association. Dynamic bytes are length/offset/padding checked and bounded.
-Public-RPC 429 responses have bounded retries respecting numeric Retry-After up
-to ten seconds; the scan also spaces chunk queries. An initial live scan hit 429;
-the subsequent retained run completed with these controls.
+O leitor de memo busca chunks delimitados de 256 blocos sob uma cabeça finalizada reportada
+pelo RPC, para no primeiro chunk não vazio e retém as respostas. Chamadas wrapper diretas
+direcionadas a `transfer()` de USDC só podem ser estruturalmente associadas se remetente,
+proveniência de eventos, frame ordenado, movimentação nativa única englobada e hash de
+calldata reconstruído concordarem. Outros padrões/aninhados/multi-movimentação são retidos sem
+associação automática. Bytes dinâmicos têm comprimento/offset/preenchimento verificados e delimitados.
+Respostas 429 de RPC público têm retentativas delimitadas respeitando `Retry-After` numérico até
+dez segundos; a varredura também espaça consultas de chunks. Uma varredura inicial atingiu 429;
+a execução retida subsequente concluiu com esses controles.
 
-The [live memo report](../../output/arc-memo-capture-02/memos.json) found one event
-in blocks 68610133–68610388 after scanning 13 chunks. Transaction
+O [relatório de memo ao vivo](../../output/arc-memo-capture-02/memos.json) encontrou um evento
+nos blocos 68610133–68610388 após varrer 13 chunks. A transação
 `0x0fad27c8645d2e093959695f95b72c9dd6a1fe577b1f9eee8be7de6ebb5b79a0`
-has memo log index 13, associated with movement log index 11 under the supported
-direct-transfer checks. Its memo index is 795769. Source and finality remain RPC
-observations, not independent consensus proofs.
+possui índice de log de memo 13, associado ao índice de log de movimentação 11 sob as verificações
+suportadas de transferência direta. Seu índice de memo é 795769. Origem e finalidade permanecem
+observações RPC, não provas independentes de consenso.
 
-The reader does NOT populate `Transfer.reference`, fabricate an invoice, assign a
-confidence score, or change the v1 matching rule. MemoId and memo bytes are caller
-metadata; application-specific invoice mapping and authenticated evidence would
-still be required. The Python-decoded sidecar is not used as authority by Rust.
-The new [offline Rust memo profile](../../docs/ARC-MEMO-RECONCILIATION.md)
-independently consumes the raw archived responses and derives a full-memoId
-reference. This adds structural verification, not RPC/consensus authentication.
+O leitor NÃO preenche `Transfer.reference`, não fabrica fatura, não atribui
+pontuação de confiança nem altera a regra de correspondência v1. `MemoId` e bytes de memo são metadados
+do chamador; mapeamento específico de fatura por aplicação e evidência autenticada ainda
+seriam necessários. O sidecar decodificado em Python não é usado como autoridade pelo Rust.
+O novo [perfil offline de memo em Rust](../../docs/ARC-MEMO-RECONCILIATION.md)
+consome independentemente as respostas brutas arquivadas e deriva uma referência com `memoId`
+completo. Isso adiciona verificação estrutural, não autenticação de RPC/consenso.
 
-There are now 15 local Python tests: the seven base-capture tests plus eight memo
-tests covering direct-call binding, calldata mismatch, multiple movements, frame
-ordering, malformed ABI/emitter, sender/target mismatch, cross-transaction evidence
-and absent memos. These fixture tests are separate from the retained live capture.
+Existem agora 15 testes Python locais: os sete testes de captura base mais oito testes de memo
+cobrindo vínculo de chamada direta, divergência de calldata, múltiplas movimentações, ordenação
+de frame, ABI/emissor malformado, divergência de remetente/alvo, evidência entre transações
+e memos ausentes. Esses testes de fixture são separados da captura ao vivo retida.

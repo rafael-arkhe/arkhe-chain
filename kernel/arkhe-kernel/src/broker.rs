@@ -582,6 +582,7 @@ pub struct CapabilityBroker<R: PolicyResolver, J: DispatchJournal, X: Capability
     journal: J,
     executor: X,
     agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
+    authorized_bindings: std::collections::BTreeSet<(String, Digest32, Digest32)>,
 }
 impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBroker<R, J, X> {
     pub fn new(gate: ContainmentGate<R>, journal: J, executor: X) -> Self {
@@ -590,6 +591,7 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             journal,
             executor,
             agi_metrics: None,
+            authorized_bindings: std::collections::BTreeSet::new(),
         }
     }
 
@@ -711,13 +713,6 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             .gate
             .authenticated_request(intent, worker, policy, evidence)
             .await?;
-        let authorization = match self
-            .authorize_broker_admitted(intent, worker, policy, evidence)
-            .await
-        {
-            AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
-            AuthorizationDecision::Reject { reason } => return Err(reason),
-        };
         // Context/worker evidence may be refreshed on a retry. The immutable
         // dispatch binding instead fixes principal, parameters, mandate and policy.
         let mut bytes = intent.parameters_digest.0.to_vec();
@@ -727,8 +722,26 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             bytes.extend_from_slice(&request.signed_intent.intent.policy_digest);
         }
         let binding = Digest32::blake3(b"AKG:BROKER:DISPATCH:v1\0", &bytes);
-        let _checked_authorization = authorization;
         let id = intent.operation_id();
+        let binding_key = (intent.requested_by.clone(), id, binding);
+        let is_idempotent_retry = match self
+            .authorize_broker_admitted(intent, worker, policy, evidence)
+            .await
+        {
+            AuthorizationDecision::Allow {
+                authorization_ref: _,
+            } => {
+                self.authorized_bindings.insert(binding_key);
+                false
+            }
+            AuthorizationDecision::Reject { reason }
+                if reason.starts_with("INV-ARKHE-07:")
+                    && self.authorized_bindings.contains(&binding_key) =>
+            {
+                true
+            }
+            AuthorizationDecision::Reject { reason } => return Err(reason),
+        };
         let reservation = if authenticated.is_some() {
             // Consumption is global across targets/types for the same caller's
             // request nonce; changing the operation ID cannot reuse that nonce.
@@ -744,6 +757,11 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             Reservation::Replay(receipt) => return Ok(receipt),
             Reservation::Uncertain => {
                 return Err("manual reconciliation required; dispatch not repeated".into())
+            }
+            Reservation::Acquired if is_idempotent_retry => {
+                return Err(
+                    "INV-ARKHE-07: idempotent retry attempted without existing journal slot".into(),
+                )
             }
             Reservation::Acquired => {}
         }

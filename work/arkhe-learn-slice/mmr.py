@@ -21,6 +21,7 @@ plano do MMR. Para centenas de tentativas isso e irrelevante e o codigo fica
 muito menos sujeito a erro -- a aritmetica de indice do array plano e a parte
 onde implementacoes de MMR costumam errar.
 """
+
 from __future__ import annotations
 
 import blake3 as _b3
@@ -77,7 +78,7 @@ def _bag(peaks):
 def peaks(leaves):
     out, off = [], 0
     for size in _mountain_sizes(len(leaves)):
-        out.append(_peak(leaves[off:off + size]))
+        out.append(_peak(leaves[off : off + size]))
         off += size
     return out
 
@@ -110,15 +111,17 @@ def gen_proof(leaves, index):
         raise IndexError(index)
 
     # caminho dentro da montanha
-    level = list(leaves[m_off:m_off + m_size])
+    level = list(leaves[m_off : m_off + m_size])
     pos = index - m_off
     path = []
     while len(level) > 1:
         sibling = pos ^ 1
-        path.append({
-            "side": "right" if sibling > pos else "left",
-            "hash": level[sibling].hex(),
-        })
+        path.append(
+            {
+                "side": "right" if sibling > pos else "left",
+                "hash": level[sibling].hex(),
+            }
+        )
         level = [_node(level[i], level[i + 1]) for i in range(0, len(level), 2)]
         pos //= 2
 
@@ -128,7 +131,7 @@ def gen_proof(leaves, index):
         "n_leaves": n,
         "path": path,
         "peaks_left": [p.hex() for p in all_peaks[:mi]],
-        "peaks_right": [p.hex() for p in all_peaks[mi + 1:]],
+        "peaks_right": [p.hex() for p in all_peaks[mi + 1 :]],
     }
 
 

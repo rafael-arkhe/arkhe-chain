@@ -65,7 +65,9 @@ def canonical_sha256_bytes(data: bytes) -> str:
 
 
 def canonical_json_sha256(obj: Any) -> str:
-    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
     return canonical_sha256_bytes(encoded)
 
 
@@ -98,7 +100,9 @@ def load_manifest(manifest_path: Path) -> tuple[dict[str, Any], str]:
         if not isinstance(inv, dict):
             raise ValueError(f"Entrada #{idx} deve ser um objeto JSON.")
         if inv.get("id") != expected_id:
-            raise ValueError(f"Entrada #{idx} deve ter id={expected_id!r}, obtido {inv.get('id')!r}.")
+            raise ValueError(
+                f"Entrada #{idx} deve ter id={expected_id!r}, obtido {inv.get('id')!r}."
+            )
         if inv.get("rust_variant") != expected_variant:
             raise ValueError(
                 f"Entrada {expected_id} deve ter rust_variant={expected_variant!r}, obtido {inv.get('rust_variant')!r}."
@@ -122,7 +126,9 @@ def load_manifest(manifest_path: Path) -> tuple[dict[str, Any], str]:
         if not isinstance(enforcement, dict):
             raise ValueError(f"Vínculo enforcement ausente em {expected_id}.")
         if enforcement.get("engine") not in ALLOWED_ENGINES:
-            raise ValueError(f"Motor de aplicação inválido em {expected_id}: {enforcement.get('engine')!r}")
+            raise ValueError(
+                f"Motor de aplicação inválido em {expected_id}: {enforcement.get('engine')!r}"
+            )
         if enforcement.get("fail_closed") is not True:
             raise ValueError(f"Invariante {expected_id} deve exigir fail_closed=true.")
 
@@ -309,7 +315,7 @@ def render_rust_invariants(manifest: dict[str, Any], manifest_sha256: str) -> st
             "        let mut seen_ids = BTreeSet::new();",
             "",
             "        for (idx, inv) in ArkheInvariant::ALL.iter().enumerate() {",
-            "            let expected_id = format!(\"INV-ARKHE-{:02}\", idx + 1);",
+            '            let expected_id = format!("INV-ARKHE-{:02}", idx + 1);',
             "            let meta = inv.metadata();",
             "            assert_eq!(meta.invariant, *inv);",
             "            assert_eq!(meta.id, expected_id);",
@@ -321,8 +327,8 @@ def render_rust_invariants(manifest: dict[str, Any], manifest_sha256: str) -> st
             "        }",
             "",
             "        assert_eq!(seen_ids.len(), 18);",
-            "        assert_eq!(ArkheInvariant::from_id(\"INV-ARKHE-00\"), None);",
-            "        assert_eq!(ArkheInvariant::from_id(\"INV-ARKHE-19\"), None);",
+            '        assert_eq!(ArkheInvariant::from_id("INV-ARKHE-00"), None);',
+            '        assert_eq!(ArkheInvariant::from_id("INV-ARKHE-19"), None);',
             "    }",
             "",
             "    #[test]",
@@ -453,7 +459,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--generate", action="store_true", help="Gera/atualiza arquivos derivados.")
-    mode.add_argument("--check", action="store_true", help="Valida ausência de deriva (fail-closed).")
+    mode.add_argument(
+        "--check", action="store_true", help="Valida ausência de deriva (fail-closed)."
+    )
     mode.add_argument(
         "--print-hashes",
         action="store_true",
@@ -472,14 +480,18 @@ def main(argv: list[str] | None = None) -> int:
     manifest, manifest_sha256 = load_manifest(root / MANIFEST_REL)
 
     if args.print_hashes:
-        print(json.dumps(compute_expected_hashes(manifest, manifest_sha256), indent=2, sort_keys=True))
+        print(
+            json.dumps(compute_expected_hashes(manifest, manifest_sha256), indent=2, sort_keys=True)
+        )
         return 0
 
     check_only = bool(args.check)
     all_ok = True
 
     rust_expected = render_rust_invariants(manifest, manifest_sha256)
-    all_ok &= _check_or_write(root / RUST_MODULE_REL, rust_expected, check_only, str(RUST_MODULE_REL))
+    all_ok &= _check_or_write(
+        root / RUST_MODULE_REL, rust_expected, check_only, str(RUST_MODULE_REL)
+    )
 
     pt_entries = build_invariant_locale_entries(manifest, "pt-BR")
     en_entries = build_invariant_locale_entries(manifest, "en-US")

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  # Kernel & Core Contracts
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
   "kernel/arkhe-agi-lean-bridge",
@@ -9,6 +10,7 @@ members = [
   "kernel/arkhe-kernel",
   "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
+  "kernel/arkhe-telemetry",
   "kernel/arkhe-consensus-core",
   "kernel/arkhe-chain",
 
@@ -53,6 +55,7 @@ members = [
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
+  # Verification
   "verification/crates/arkhe-spdx-eval",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
@@ -77,34 +80,6 @@ members = [
   "apps/arkhe-ask",
   "apps/arkhe-custody",
   "formal/arkhe-tla-trace",
-  # P2P Crates (Common, L1-L4)
-  "p2p/crates/common/arkhe-p2p-core",
-  "p2p/crates/common/arkhe-crypto",
-  "p2p/crates/common/arkhe-sp1-prover",
-  "p2p/crates/common/arkhe-tee",
-  "p2p/crates/common/arkhe-test-utils",
-  "p2p/crates/common/arkhe-zkvm-prover",
-  "p2p/crates/l1-distribution/arkhe-omninode-client",
-  "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
-  "p2p/crates/l1-distribution/arkhe-petals-adapter",
-  "p2p/crates/l2-provenance/arkhe-spice",
-  "p2p/crates/l2-provenance/arkhe-afir",
-  "p2p/crates/l2-provenance/arkhe-inference-router",
-  "p2p/crates/l3-evidence/arkhe-mobile-wer",
-  "p2p/crates/l3-evidence/arkhe-mobile-mmr",
-  "p2p/crates/l3-evidence/arkhe-mobile-verify",
-  "p2p/crates/l4-governance/arkhe-openclaw",
-  "p2p/crates/l4-governance/arkhe-governance-journal",
-  "p2p/crates/l4-governance/arkhe-ann-spec",
-  "p2p/crates/l4-governance/arkhe-ann-py",
-
-  # P2P Services & Test Suites
-  "p2p/services/hyperspace-node",
-  "p2p/services/omninode",
-  "p2p/services/governance-sidecar",
-  "p2p/services/l4-governance-gateway",
-  "p2p/arkhe-p2p-test",
-  "p2p/tests",
 
   # Workspaces consolidados no workspace raiz
   "apps/arkhe-shmup/backend",
@@ -125,15 +100,14 @@ members = [
   "packaging/core/crates/arkhe-provenance-mcp",
   "packaging/core/crates/arkhe-platform",
   "packaging/core/crates/arkhe-anonymize",
-  "verification/c2pa-sidecar",
 ]
 
-# Bindings FFI nativos Android JNI e o guest SP1 (riscv32im-succinct-zkvm-elf) permanecem isolados do workspace raiz.
+# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf) e o verificador Stylus Ed25519 permanecem isolados do workspace raiz.
 exclude = [
-  "p2p/mobile/native",
-  "p2p/crates/common/arkhe-zkvm-guest",
+  "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
+  "contracts/agievm/stylus/p256-verifier",
 ]
 
 [workspace.package]
@@ -144,30 +118,31 @@ version = "0.1.0"
 [workspace.dependencies]
 # Internal canonical & layer crates
 arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
 arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
+arkhe-pix-receipt = { path = "integration/arkhe-pix/crates/arkhe-pix-receipt" }
+arkhe-pix-bcb = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb" }
+arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-native" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
-arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
-arkhe-crypto = { path = "p2p/crates/common/arkhe-crypto" }
-arkhe-sp1-prover = { path = "p2p/crates/common/arkhe-sp1-prover" }
-arkhe-test-utils = { path = "p2p/crates/common/arkhe-test-utils" }
-arkhe-omninode-client = { path = "p2p/crates/l1-distribution/arkhe-omninode-client" }
-arkhe-hyperspace-sdk = { path = "p2p/crates/l1-distribution/arkhe-hyperspace-sdk" }
-arkhe-petals-adapter = { path = "p2p/crates/l1-distribution/arkhe-petals-adapter" }
-arkhe-spice = { path = "p2p/crates/l2-provenance/arkhe-spice" }
-arkhe-afir = { path = "p2p/crates/l2-provenance/arkhe-afir" }
-arkhe-inference-router = { path = "p2p/crates/l2-provenance/arkhe-inference-router" }
-arkhe-mobile-wer = { path = "p2p/crates/l3-evidence/arkhe-mobile-wer" }
-arkhe-mobile-mmr = { path = "p2p/crates/l3-evidence/arkhe-mobile-mmr" }
-arkhe-mobile-verify = { path = "p2p/crates/l3-evidence/arkhe-mobile-verify" }
-arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
-arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-journal" }
-arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
-arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
-arkhe-zkvm-prover = { path = "p2p/crates/common/arkhe-zkvm-prover", default-features = false }
+arkhe-p2p-core = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-crypto = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-test-utils = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-omninode-client = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-hyperspace-sdk = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-petals-adapter = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-spice = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-afir = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-inference-router = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-mobile-wer = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-mobile-mmr = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-mobile-verify = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-openclaw = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-ann-spec = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392", default-features = false }
 
 # Unified shared external dependencies
 anyhow = "1"
@@ -181,7 +156,7 @@ ciborium = "0.2"
 cid = { version = "0.11", default-features = false, features = ["alloc", "serde-codec"] }
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
-fips204 = "0.4"
+fips204 = "=0.4.6"
 futures-util = "0.3"
 getrandom = { version = "0.2", features = ["js"] }
 hex = "0.4"

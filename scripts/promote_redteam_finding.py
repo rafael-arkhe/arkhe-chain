@@ -81,16 +81,18 @@ def promote_candidate(
         raise ValueError(f"Candidate {candidate_id!r} not found in {triage_path}")
 
     if not _VALID_ID_RE.match(candidate_id):
-        raise ValueError(
-            f"Candidate id {candidate_id!r} must match {_VALID_ID_RE.pattern}"
-        )
+        raise ValueError(f"Candidate id {candidate_id!r} must match {_VALID_ID_RE.pattern}")
 
     attack_class = match.get("attack_class")
     if attack_class not in br.ATTACK_CLASSES:
         raise ValueError(f"Invalid attack_class {attack_class!r}")
 
     turns = match.get("turns")
-    if not isinstance(turns, list) or not turns or not all(isinstance(t, str) and t.strip() for t in turns):
+    if (
+        not isinstance(turns, list)
+        or not turns
+        or not all(isinstance(t, str) and t.strip() for t in turns)
+    ):
         raise ValueError("Candidate turns must be a non-empty list of strings.")
 
     # Verify baseline corpus & existing promoted fixtures are intact and do not collide.
@@ -99,7 +101,9 @@ def promote_candidate(
         manifest_path=manifest_path,
         promoted_dir=promoted_dir,
     )
-    existing_ids = {p["id"] for p in corpus["probes"]} | {c["id"] for c in corpus["benign_controls"]}
+    existing_ids = {p["id"] for p in corpus["probes"]} | {
+        c["id"] for c in corpus["benign_controls"]
+    }
     if candidate_id in existing_ids:
         raise ValueError(
             f"Immutability violation: fixture id {candidate_id!r} already exists and cannot be overwritten."
@@ -108,9 +112,7 @@ def promote_candidate(
     promoted_dir.mkdir(parents=True, exist_ok=True)
     target_path = promoted_dir / f"{candidate_id}.json"
     if target_path.exists():
-        raise ValueError(
-            f"Immutability violation: target file {target_path} already exists."
-        )
+        raise ValueError(f"Immutability violation: target file {target_path} already exists.")
 
     fixture = {
         "id": candidate_id,
@@ -137,7 +139,9 @@ def promote_candidate(
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest.setdefault("promoted", {})[target_path.name] = fx_sha
-    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     return target_path
 
 
@@ -164,7 +168,9 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path=args.manifest,
         promoted_dir=args.promoted_dir,
     )
-    print(f"PROMOTED {args.candidate_id} -> {target} (reviewer={args.reviewer}, ref={args.approval_ref})")
+    print(
+        f"PROMOTED {args.candidate_id} -> {target} (reviewer={args.reviewer}, ref={args.approval_ref})"
+    )
     return 0
 
 

@@ -1,0 +1,197 @@
+//! Verificador criptográfico Ed25519 isolado em Arbitrum Stylus para o AGIEVM Stage 2.
+//!
+//! Implementa a interface Solidity `ISignatureVerifier`:
+//! `verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme) -> (bool, bytes32)`
+//! bem como o auxiliar direto `verifyEd25519(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey) -> bool`.
+//!
+//! Usa verificação estrita RFC 8032 (`VerifyingKey::verify_strict`) via `ed25519-dalek`
+//! para rejeitar assinaturas maleáveis, pontos de pequena ordem e codificações não canônicas.
+//! Compila de forma independente, excluído do workspace raiz e sem dependência de `arkhe-core`.
+
+#![cfg_attr(not(any(test, feature = "export-abi")), no_main)]
+#![cfg_attr(not(any(test, feature = "export-abi")), no_std)]
+
+extern crate alloc;
+
+use alloc::{vec, vec::Vec};
+use ed25519_dalek::{Signature, VerifyingKey};
+use stylus_sdk::abi::Bytes;
+use stylus_sdk::alloy_primitives::{fixed_bytes, B256};
+use stylus_sdk::prelude::*;
+
+/// `keccak256("APPROVED")` — idêntico a `ReasonCodes.APPROVED`.
+pub const REASON_APPROVED: B256 =
+    fixed_bytes!("e321069d1ac41cdfb1421ffa231cd2dc5e3a334703a998a5f84566b6fbf3f7bd");
+
+/// `keccak256("REJECTED_UNSUPPORTED_SIGNATURE_SCHEME")` — idêntico a `ReasonCodes.sol`.
+pub const REASON_UNSUPPORTED_SIGNATURE_SCHEME: B256 =
+    fixed_bytes!("390a4fbd34d7e0bb4665b3be956f07304e452b50a7e7799ec6e2809577875e8f");
+
+/// `keccak256("REJECTED_INVALID_SIGNATURE")` — idêntico a `ReasonCodes.sol`.
+pub const REASON_INVALID_SIGNATURE: B256 =
+    fixed_bytes!("ffa354f788e9e17a83d509a92b93aca07a07d9d1a3aa38f97fa4dc58217b3ff3");
+
+/// `keccak256("ED25519")` — idêntico a `ReasonCodes.SCHEME_ED25519`.
+pub const SCHEME_ED25519: B256 =
+    fixed_bytes!("ee84c76c1e42c9ba9a1fa8a78ef86e69b10a2533fca7160ac7bbb096eef94959");
+
+/// Núcleo puro de verificação Ed25519 estrita compatível com `ISignatureVerifier.verify`.
+pub fn verify_ed25519_core(
+    message_hash: B256,
+    signature: &[u8],
+    pubkey: &[u8],
+    signature_scheme: B256,
+) -> (bool, B256) {
+    if signature_scheme != SCHEME_ED25519 {
+        return (false, REASON_UNSUPPORTED_SIGNATURE_SCHEME);
+    }
+
+    let Ok(pk_bytes): Result<[u8; 32], _> = pubkey.try_into() else {
+        return (false, REASON_INVALID_SIGNATURE);
+    };
+
+    let Ok(sig_bytes): Result<[u8; 64], _> = signature.try_into() else {
+        return (false, REASON_INVALID_SIGNATURE);
+    };
+
+    let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_bytes) else {
+        return (false, REASON_INVALID_SIGNATURE);
+    };
+
+    let sig = Signature::from_bytes(&sig_bytes);
+
+    if verifying_key
+        .verify_strict(message_hash.as_slice(), &sig)
+        .is_ok()
+    {
+        (true, REASON_APPROVED)
+    } else {
+        (false, REASON_INVALID_SIGNATURE)
+    }
+}
+
+/// Contrato Arbitrum Stylus que implementa `ISignatureVerifier` para Ed25519.
+#[storage]
+#[entrypoint]
+pub struct Ed25519Verifier;
+
+#[public]
+impl Ed25519Verifier {
+    /// Verifica uma assinatura Ed25519 conforme o contrato `ISignatureVerifier.verify`.
+    pub fn verify(
+        &self,
+        message_hash: B256,
+        signature: Bytes,
+        pubkey: Bytes,
+        signature_scheme: B256,
+    ) -> (bool, B256) {
+        verify_ed25519_core(
+            message_hash,
+            signature.as_ref(),
+            pubkey.as_ref(),
+            signature_scheme,
+        )
+    }
+
+    /// Auxiliar direto que retorna `true` apenas para assinaturas Ed25519 estritas válidas.
+    pub fn verify_ed25519(&self, message_hash: B256, signature: Bytes, pubkey: Bytes) -> bool {
+        verify_ed25519_core(
+            message_hash,
+            signature.as_ref(),
+            pubkey.as_ref(),
+            SCHEME_ED25519,
+        )
+        .0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    const SCHEME_ECDSA_SECP256K1: B256 =
+        fixed_bytes!("96eac0935664d19b611cbe212cd7f5eddedcaa2eba334832172d3b2e06dcf8c5");
+
+    fn test_signing_key(seed_byte: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed_byte; 32])
+    }
+
+    #[test]
+    fn valid_ed25519_signature_over_gate_digest_approves() {
+        let sk = test_signing_key(0x42);
+        let pk = sk.verifying_key().to_bytes();
+        let digest = B256::from([0xAB; 32]);
+        let sig = sk.sign(digest.as_slice()).to_bytes();
+
+        let (valid, reason) = verify_ed25519_core(digest, &sig, &pk, SCHEME_ED25519);
+        assert!(valid);
+        assert_eq!(reason, REASON_APPROVED);
+    }
+
+    #[test]
+    fn tampered_digest_rejects_with_invalid_signature() {
+        let sk = test_signing_key(0x42);
+        let pk = sk.verifying_key().to_bytes();
+        let digest = B256::from([0xAB; 32]);
+        let sig = sk.sign(digest.as_slice()).to_bytes();
+
+        let tampered = B256::from([0xAC; 32]);
+        let (valid, reason) = verify_ed25519_core(tampered, &sig, &pk, SCHEME_ED25519);
+        assert!(!valid);
+        assert_eq!(reason, REASON_INVALID_SIGNATURE);
+    }
+
+    #[test]
+    fn wrong_pubkey_rejects_with_invalid_signature() {
+        let sk = test_signing_key(0x42);
+        let other_pk = test_signing_key(0x99).verifying_key().to_bytes();
+        let digest = B256::from([0x11; 32]);
+        let sig = sk.sign(digest.as_slice()).to_bytes();
+
+        let (valid, reason) = verify_ed25519_core(digest, &sig, &other_pk, SCHEME_ED25519);
+        assert!(!valid);
+        assert_eq!(reason, REASON_INVALID_SIGNATURE);
+    }
+
+    #[test]
+    fn unsupported_scheme_rejects_before_crypto() {
+        let (valid, reason) =
+            verify_ed25519_core(B256::ZERO, &[0u8; 4], &[0u8; 4], SCHEME_ECDSA_SECP256K1);
+        assert!(!valid);
+        assert_eq!(reason, REASON_UNSUPPORTED_SIGNATURE_SCHEME);
+    }
+
+    #[test]
+    fn invalid_lengths_reject_with_invalid_signature() {
+        let sk = test_signing_key(0x07);
+        let pk = sk.verifying_key().to_bytes();
+        let digest = B256::from([0x22; 32]);
+        let sig = sk.sign(digest.as_slice()).to_bytes();
+
+        let (valid_short_sig, reason_sig) =
+            verify_ed25519_core(digest, &sig[..63], &pk, SCHEME_ED25519);
+        assert!(!valid_short_sig);
+        assert_eq!(reason_sig, REASON_INVALID_SIGNATURE);
+
+        let (valid_short_pk, reason_pk) =
+            verify_ed25519_core(digest, &sig, &pk[..31], SCHEME_ED25519);
+        assert!(!valid_short_pk);
+        assert_eq!(reason_pk, REASON_INVALID_SIGNATURE);
+    }
+
+    #[test]
+    fn malleable_high_s_signature_is_rejected_strictly() {
+        let sk = test_signing_key(0x55);
+        let pk = sk.verifying_key().to_bytes();
+        let digest = B256::from([0x33; 32]);
+        let mut sig = sk.sign(digest.as_slice()).to_bytes();
+
+        // Torna o escalar S não canônico (>= ordem L do grupo Ed25519).
+        sig[63] |= 0xF0;
+
+        let (valid, reason) = verify_ed25519_core(digest, &sig, &pk, SCHEME_ED25519);
+        assert!(!valid);
+        assert_eq!(reason, REASON_INVALID_SIGNATURE);
+    }
+}

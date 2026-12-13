@@ -8,6 +8,7 @@ Isto responde "o candidato obedece a especificacao?" -- que nao e a mesma
 pergunta que "o candidato soa como ele?". A segunda exige juiz humano; ver
 eval/blind-test.md.
 """
+
 from __future__ import annotations
 
 import json
@@ -16,14 +17,13 @@ import re
 import statistics
 import sys
 
-sys.path.insert(0, os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pipeline"))
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pipeline")
+)
 import patterns as P  # noqa: E402
 
 FIRST_ALPHA = re.compile(r"[A-Za-zÀ-ÿ]")
-EMOJI = re.compile(
-    "[" "\U0001F300-\U0001FAFF" "\U00002600-\U000027BF" "\U0001F000-\U0001F2FF" "]"
-)
+EMOJI = re.compile("[\U0001f300-\U0001faff\U00002600-\U000027bf\U0001f000-\U0001f2ff]")
 
 # Pares reducao/padrao, iguais aos do lexicon.
 ORTHO = {
@@ -57,9 +57,9 @@ KKK_RE = re.compile(r"\bk{3,}\b", re.I)
 
 def score(lines):
     """Vetor de metricas de um conjunto de linhas."""
-    lines = [l.strip() for l in lines if l.strip()]
+    lines = [line.strip() for line in lines if line.strip()]
     n = max(len(lines), 1)
-    lens = sorted(len(l) for l in lines)
+    lens = sorted(len(line) for line in lines)
 
     starts_upper = ends_punct = has_comma = has_emoji = kkk = 0
     ortho = {k: [0, 0] for k in ORTHO}
@@ -186,13 +186,13 @@ def distance(cand, ref):
             # Dimensao indefinida num dos lados: a forma nao ocorre na
             # amostra. Fica fora da distancia e e declarada, em vez de
             # entrar como desvio maximo.
-            skipped.append({"dim": path, "cand": c, "ref": r,
-                            "motivo": "sem ocorrencia da forma na amostra"})
+            skipped.append(
+                {"dim": path, "cand": c, "ref": r, "motivo": "sem ocorrencia da forma na amostra"}
+            )
             continue
         c, r = float(c), float(r)
         d = min(abs(c - r) / scale, 1.0)
-        rows.append({"dim": path, "cand": c, "ref": r,
-                     "desvio_norm": round(d, 4), "peso": w})
+        rows.append({"dim": path, "cand": c, "ref": r, "desvio_norm": round(d, 4), "peso": w})
         num += w * d
         den += w
     rows.sort(key=lambda x: -x["desvio_norm"] * x["peso"])
@@ -206,8 +206,7 @@ def distance(cand, ref):
 
 def reference_from_lexicon(out_dir):
     """Monta o vetor de referencia a partir do lexicon medido no corpus."""
-    lex = json.load(open(os.path.join(out_dir, "persona", "lexicon.json"),
-                         encoding="utf-8"))
+    lex = json.load(open(os.path.join(out_dir, "persona", "lexicon.json"), encoding="utf-8"))
     o, red, acc = lex["ortografia"], lex["reducoes"], lex["acentuacao"]
     neg = lex["negacao"]
     sig = lex["base"]["signal_lines"]
@@ -229,10 +228,8 @@ def reference_from_lexicon(out_dir):
         # entao usamos o valor medido na amostra real (ver run_eval.py, que
         # substitui este campo pelo da amostra held-out).
         "voice_score_medio": None,
-        "reducao_pct": {k: red[k]["preferencia_reduzido_pct"]
-                        for k in ORTHO if k in red},
-        "acento_mantido_pct": {k: acc[k]["mantem_acento_pct"]
-                               for k in ACCENT if k in acc},
+        "reducao_pct": {k: red[k]["preferencia_reduzido_pct"] for k in ORTHO if k in red},
+        "acento_mantido_pct": {k: acc[k]["mantem_acento_pct"] for k in ACCENT if k in acc},
         "negacao_num_pct": round(
             100.0 * neg.get("num", 0) / max(neg.get("num", 0) + neg.get("nao_com_til", 0), 1), 1
         ),

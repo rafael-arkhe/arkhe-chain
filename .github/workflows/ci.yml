@@ -87,6 +87,7 @@ jobs:
       - run: python scripts/record_gate.py static -- make verify-static
       - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
+      - run: python scripts/record_gate.py rust-workspaces -- python scripts/check_rust_workspaces.py
       - run: python scripts/record_gate.py lockfile-integrity -- cargo metadata --format-version 1 --locked
       - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
       - run: python scripts/record_gate.py runtime-router-probes -- cargo test --locked -p arkhe-runtime --lib probe_tests
@@ -700,7 +701,7 @@ jobs:
           DATABASE_URL="$ARKHE_ASK_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite arkhe-ask rls-audit
           psql -X -v ON_ERROR_STOP=1 "$ARKHE_ASK_ADMIN_DATABASE_URL" <<'SQL'
           ALTER ROLE arkhe_ask_app LOGIN PASSWORD 'arkhe_ask_app_ci';
-          GRANT USAGE ON SCHEMA public TO arkhe_ask_app, arkhe_ask_relay;
+          GRANT USAGE ON SCHEMA public TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker;
           SQL
           for topic in "$KAFKA_TEST_TOPIC" "$KAFKA_TRACE_TEST_TOPIC" "$KAFKA_CRASH_TEST_TOPIC"; do
             docker run --rm --network host apache/kafka:3.9.1 \

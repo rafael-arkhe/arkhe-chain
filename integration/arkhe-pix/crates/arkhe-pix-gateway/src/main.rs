@@ -4,7 +4,7 @@ use arkhe_pix_bcb::DEFAULT_MAX_CLOCK_SKEW_SECS;
 use arkhe_pix_bcb_native::certificates::{NativeCertificateRegistry, RevocationChecker};
 use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
 use arkhe_pix_bcb_native::signer::{
-    MessageSigner, RemoteMessageSigner, RemoteSignerConfig, RemoteSignerEndpoint, SigningAlgorithm,
+    RemoteMessageSigner, RemoteSignerConfig, RemoteSignerEndpoint, SigningAlgorithm,
 };
 use arkhe_pix_bcb_native::x509::{
     CrlOcspRevocationChecker, HttpOcspCrlRevocationChecker, IcpBrasilPolicy,
@@ -455,7 +455,7 @@ fn build_certpia_signer(
     spec: &CertpiaSignerSpec,
     algorithm: SigningAlgorithm,
     timeout: Duration,
-) -> Result<Arc<dyn MessageSigner>> {
+) -> Result<Arc<dyn arkhe_pix_bcb_native::signer::MessageSigner>> {
     match spec {
         CertpiaSignerSpec::Pkcs11 {
             module_path,
