@@ -16,11 +16,15 @@ const browserDistFolder = join(import.meta.dirname, '../browser');
 const app = express();
 const angularApp = new AngularNodeAppEngine({ allowedHosts: ['127.0.0.1', 'localhost'] });
 
+export const CONTENT_SECURITY_POLICY =
+  "font-src 'self'; object-src 'none'; base-uri 'self'";
+
 app.use((req, res, next) => {
   const host = (req.hostname || '').toLowerCase();
   if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(host)) {
     res.status(403).json({ error: 'Host não permitido.' }); return;
   }
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
   next();
 });
 

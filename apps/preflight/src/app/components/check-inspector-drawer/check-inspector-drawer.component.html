@@ -20,7 +20,7 @@
         data-testid="drawer-close-icon"
         (click)="closed.emit()"
         class="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0">
-        <mat-icon class="text-[20px] leading-none !w-[20px] !h-[20px]">close</mat-icon>
+        <mat-icon class="text-[20px] leading-none !w-[20px] !h-[20px]" svgIcon="close"></mat-icon>
       </button>
     </div>
 
@@ -41,9 +41,7 @@
         [class.bg-slate-800/80]="check().result === 'NOT_CHECKED'"
         [class.border-slate-600/50]="check().result === 'NOT_CHECKED'"
         [class.text-slate-300]="check().result === 'NOT_CHECKED'">
-        <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]">
-          {{ check().result === 'FAIL' ? 'error' : check().result === 'WARN' ? 'warning' : check().result === 'PASS' ? 'check_circle' : 'schedule' }}
-        </mat-icon>
+        <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]" [svgIcon]="check().result === 'FAIL' ? 'error' : check().result === 'WARN' ? 'warning' : check().result === 'PASS' ? 'check_circle' : 'schedule'"></mat-icon>
         {{ check().result }}
       </span>
       <span class="inline-flex items-center px-2.5 py-1 rounded bg-[#080e1d] border border-slate-700/50 text-slate-300 font-mono text-xs">
@@ -60,7 +58,7 @@
           (click)="onCopyDiagnostics()"
           class="inline-flex items-center gap-1 font-mono text-[11px] text-slate-400 hover:text-cyan-400 transition-colors cursor-pointer"
           [class.text-emerald-400]="copied()">
-          <mat-icon class="text-[14px] leading-none !w-[14px] !h-[14px]">content_copy</mat-icon>
+          <mat-icon class="text-[14px] leading-none !w-[14px] !h-[14px]" svgIcon="content_copy"></mat-icon>
           <span>{{ copied() ? 'Copiado' : 'Copiar' }}</span>
         </button>
       </div>
@@ -75,7 +73,7 @@
     <!-- Recovery Box: Próximo Passo -->
     <div class="rounded-xl bg-cyan-500/5 border border-cyan-400/25 p-4 space-y-2">
       <div class="flex items-center gap-2 text-cyan-400 font-mono text-xs font-medium">
-        <mat-icon class="text-[18px] leading-none !w-[18px] !h-[18px]">terminal</mat-icon>
+        <mat-icon class="text-[18px] leading-none !w-[18px] !h-[18px]" svgIcon="terminal"></mat-icon>
         <span>Próximo Passo</span>
       </div>
       <p class="text-xs text-slate-300 leading-relaxed">
@@ -102,7 +100,7 @@
       (click)="rerunRequested.emit()"
       [disabled]="isVerifying()"
       class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#06b6d4] hover:bg-[#4cd7f6] disabled:opacity-60 text-[#002830] text-xs font-semibold transition-colors cursor-pointer">
-      <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" [class.animate-spin]="isVerifying()">refresh</mat-icon>
+      <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" [class.animate-spin]="isVerifying()" svgIcon="refresh"></mat-icon>
       <span>Reexecutar Check</span>
     </button>
   </div>

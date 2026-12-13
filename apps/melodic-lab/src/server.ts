@@ -14,11 +14,15 @@ const browserDistFolder = join(import.meta.dirname, '../browser');
 const app = express();
 const angularApp = new AngularNodeAppEngine({ allowedHosts: ['127.0.0.1', 'localhost'] });
 
+export const CONTENT_SECURITY_POLICY =
+  "font-src 'self'; object-src 'none'; base-uri 'self'";
+
 app.use((req, res, next) => {
   const host = (req.hostname || '').toLowerCase();
   if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(host)) {
     res.status(403).json({ error: 'Host não permitido.' }); return;
   }
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
   next();
 });
 
@@ -50,6 +54,7 @@ app.get('/api/script', (req, res) => {
 
 app.use('/api', (_req, res) => { res.status(404).json({ error: 'Endpoint não encontrado.' }); });
 app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  void _next;
   const status = (error as { status?: number }).status;
   res.status(status === 413 ? 413 : status === 400 ? 400 : 500).json({ error: status === 413 ? 'Requisição excede o limite.' : status === 400 ? 'JSON inválido.' : 'Não foi possível concluir a operação.' });
 });

@@ -1,5 +1,6 @@
 import {ChangeDetectionStrategy, Component, computed, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
+import {PreflightIconName} from '../../icons/preflight-icons';
 
 export type PipelineStepId = 'setup' | 'matrix' | 'solana' | 'export';
 
@@ -41,7 +42,7 @@ export class PipelineRailComponent {
     return `${sha.slice(0, 4)}...${sha.slice(-4)}`;
   });
 
-  iconFor(step: PipelineStepStatus, isActive: boolean): string {
+  iconFor(step: PipelineStepStatus, isActive: boolean): PreflightIconName {
     if (isActive && step.id === 'matrix') return 'shield';
     if (step.tone === 'pass') return 'check_circle';
     if (step.tone === 'fail') return 'error';

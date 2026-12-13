@@ -15,7 +15,7 @@
           (click)="continueToExport.emit()"
           class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#242a3a] border border-slate-700 hover:border-cyan-400/50 text-xs text-[#dde2f8] cursor-pointer">
           <span>Exportar Relatório</span>
-          <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">arrow_forward</mat-icon>
+          <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" svgIcon="arrow_forward"></mat-icon>
         </button>
       </div>
     </div>
@@ -109,7 +109,7 @@
             type="button"
             (click)="anchorRequested.emit()"
             class="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#080e1d] border border-rose-400/40 text-rose-300 font-mono text-[11px] cursor-pointer">
-            <mat-icon class="text-[14px] leading-none !w-[14px] !h-[14px]">refresh</mat-icon>
+            <mat-icon class="text-[14px] leading-none !w-[14px] !h-[14px]" svgIcon="refresh"></mat-icon>
             <span>Tentar Novamente</span>
           </button>
         </div>
@@ -120,7 +120,7 @@
         (click)="anchorRequested.emit()"
         [disabled]="!wallet().connected || anchorProgress().active"
         class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#06b6d4] hover:bg-[#4cd7f6] disabled:opacity-50 text-[#002830] text-xs font-semibold cursor-pointer">
-        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">anchor</mat-icon>
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" svgIcon="anchor"></mat-icon>
         <span>{{ i18n.t('actions.anchorSolana') }}</span>
       </button>
     </div>
@@ -156,7 +156,7 @@
         (click)="inspectRequested.emit(undefined)"
         [disabled]="isInspecting()"
         class="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#242a3a] border border-slate-700 hover:border-cyan-400/50 text-xs font-medium text-[#dde2f8] cursor-pointer">
-        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" [class.animate-spin]="isInspecting()">search</mat-icon>
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" [class.animate-spin]="isInspecting()" svgIcon="search"></mat-icon>
         <span>{{ isInspecting() ? 'Consultando...' : 'Inspecionar RPC' }}</span>
       </button>
     </div>
@@ -172,7 +172,7 @@
             type="button"
             (click)="inspectRequested.emit(tx.signature)"
             class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#080e1d] border border-rose-400/40 text-rose-300 font-mono text-xs cursor-pointer">
-            <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]">refresh</mat-icon>
+            <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]" svgIcon="refresh"></mat-icon>
             <span>Tentar Novamente</span>
           </button>
         </div>
@@ -188,7 +188,7 @@
         @if (explorerUrl()) {
           <a [href]="explorerUrl()" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 text-xs font-mono text-cyan-400 hover:underline">
             <span>Abrir no Solana Explorer</span>
-            <mat-icon class="text-[14px] leading-none !w-[14px] !h-[14px]">open_in_new</mat-icon>
+            <mat-icon class="text-[14px] leading-none !w-[14px] !h-[14px]" svgIcon="open_in_new"></mat-icon>
           </a>
         }
       }

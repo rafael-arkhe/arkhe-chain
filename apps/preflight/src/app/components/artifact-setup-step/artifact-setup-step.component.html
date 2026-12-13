@@ -11,7 +11,7 @@
         (click)="continueToMatrix.emit()"
         class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#06b6d4] hover:bg-[#4cd7f6] text-[#002830] text-xs font-semibold transition-colors cursor-pointer">
         <span>Ir para Matriz I1-I15b</span>
-        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">arrow_forward</mat-icon>
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" svgIcon="arrow_forward"></mat-icon>
       </button>
     </div>
 
@@ -60,7 +60,7 @@
           type="button"
           (click)="playAudio.emit('A')"
           class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#242a3a] border border-slate-700 hover:border-cyan-400/50 text-xs text-[#dde2f8] cursor-pointer shrink-0">
-          <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">{{ currentlyPlaying() === 'A' ? 'stop' : 'play_arrow' }}</mat-icon>
+          <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
           <span>{{ currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir' }}</span>
         </button>
       </div>
@@ -71,7 +71,7 @@
 
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <label class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 hover:border-cyan-400/50 text-slate-200 cursor-pointer">
-          <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]">upload_file</mat-icon>
+          <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]" svgIcon="upload_file"></mat-icon>
           <span>Enviar WAV</span>
           <input type="file" accept=".wav,audio/*" class="sr-only" (change)="uploadAudio.emit({target: 'A', event: $event})" />
         </label>
@@ -102,7 +102,7 @@
           type="button"
           (click)="playAudio.emit('B')"
           class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#242a3a] border border-slate-700 hover:border-cyan-400/50 text-xs text-[#dde2f8] cursor-pointer shrink-0">
-          <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">{{ currentlyPlaying() === 'B' ? 'stop' : 'play_arrow' }}</mat-icon>
+          <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
           <span>{{ currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir' }}</span>
         </button>
       </div>
@@ -113,7 +113,7 @@
 
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <label class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 hover:border-cyan-400/50 text-slate-200 cursor-pointer">
-          <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]">upload_file</mat-icon>
+          <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]" svgIcon="upload_file"></mat-icon>
           <span>Enviar WAV</span>
           <input type="file" accept=".wav,audio/*" class="sr-only" (change)="uploadAudio.emit({target: 'B', event: $event})" />
         </label>

@@ -3,7 +3,7 @@
     <!-- Brand + Synced Version Badge -->
     <div class="flex items-center gap-3 min-w-0">
       <div class="w-8 h-8 rounded-lg bg-cyan-400/10 border border-cyan-400/30 flex items-center justify-center text-cyan-400 shrink-0">
-        <mat-icon class="text-[18px] leading-none !w-[18px] !h-[18px]">shield</mat-icon>
+        <mat-icon class="text-[18px] leading-none !w-[18px] !h-[18px]" svgIcon="shield"></mat-icon>
       </div>
       <span class="font-semibold text-[17px] text-[#dde2f8] tracking-tight truncate">Arkhe Preflight</span>
       <span
@@ -26,7 +26,7 @@
           class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#151b2b]/90 border border-slate-700/60 hover:border-cyan-400/50 text-slate-300 hover:text-[#dde2f8] transition-colors text-xs font-mono cursor-pointer">
           <span class="w-1.5 h-1.5 rounded-full" [class]="policyDotClass()"></span>
           <span>Política: {{ policyLabel() }}</span>
-          <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px] text-slate-400">tune</mat-icon>
+          <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px] text-slate-400" svgIcon="tune"></mat-icon>
         </button>
 
         @if (policyPopoverOpen()) {
@@ -45,7 +45,7 @@
                 aria-label="Fechar política avançada"
                 (click)="closePolicyPopover()"
                 class="p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer">
-                <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">close</mat-icon>
+                <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" svgIcon="close"></mat-icon>
               </button>
             </div>
 
@@ -150,7 +150,7 @@
         data-testid="download-script-btn"
         (click)="downloadScript.emit()"
         class="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#242a3a]/80 border border-slate-700/60 hover:border-cyan-400/50 text-[#dde2f8] transition-colors text-xs font-medium cursor-pointer">
-        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px] text-slate-400">download</mat-icon>
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px] text-slate-400" svgIcon="download"></mat-icon>
         <span>Script Python {{ versionTag() }}</span>
       </button>
 
@@ -161,9 +161,7 @@
         (click)="verifyRequested.emit()"
         [disabled]="isVerifying()"
         class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#06b6d4] hover:bg-[#4cd7f6] disabled:opacity-60 text-[#002830] text-xs font-semibold transition-colors cursor-pointer">
-        <mat-icon class="text-[17px] leading-none !w-[17px] !h-[17px]" [class.animate-spin]="isVerifying()">
-          {{ isVerifying() ? 'refresh' : 'play_arrow' }}
-        </mat-icon>
+        <mat-icon class="text-[17px] leading-none !w-[17px] !h-[17px]" [class.animate-spin]="isVerifying()" [svgIcon]="isVerifying() ? 'refresh' : 'play_arrow'"></mat-icon>
         <span>{{ isVerifying() ? i18n.t('actions.running') : 'Verificar' }}</span>
       </button>
     </div>

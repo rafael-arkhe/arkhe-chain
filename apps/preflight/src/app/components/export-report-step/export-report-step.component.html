@@ -25,21 +25,21 @@
         type="button"
         (click)="copyCli.emit()"
         class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#06b6d4] hover:bg-[#4cd7f6] text-[#002830] text-xs font-semibold cursor-pointer">
-        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">content_copy</mat-icon>
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" svgIcon="content_copy"></mat-icon>
         <span>Copiar Relatório CLI</span>
       </button>
       <button
         type="button"
         (click)="downloadLedger.emit()"
         class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#242a3a] border border-slate-700 hover:border-cyan-400/50 text-xs text-[#dde2f8] cursor-pointer">
-        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">description</mat-icon>
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" svgIcon="description"></mat-icon>
         <span>{{ i18n.t('actions.downloadReport') }} JSON</span>
       </button>
       <button
         type="button"
         (click)="downloadScript.emit()"
         class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#151b2b] border border-slate-700 hover:border-cyan-400/50 text-xs text-slate-300 cursor-pointer">
-        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">download</mat-icon>
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]" svgIcon="download"></mat-icon>
         <span>Script Python {{ versionTag() }}</span>
       </button>
     </div>

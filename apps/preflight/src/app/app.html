@@ -8,7 +8,7 @@
   <!-- Toast notification -->
   @if (copyNotification()) {
     <div role="status" aria-live="polite" class="fixed bottom-6 right-6 z-50 flex items-center gap-2 bg-[#151b2b]/95 border border-cyan-400/50 text-cyan-200 text-xs px-4 py-2.5 rounded-xl shadow-2xl backdrop-blur-md">
-      <mat-icon class="text-cyan-400 text-[18px] leading-none !w-[18px] !h-[18px]">check_circle</mat-icon>
+      <mat-icon class="text-cyan-400 text-[18px] leading-none !w-[18px] !h-[18px]" svgIcon="check_circle"></mat-icon>
       <span>{{ copyNotification() }}</span>
     </div>
   }
@@ -18,7 +18,7 @@
     <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4">
       <div class="flex items-center gap-3">
         <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500/20 via-slate-800 to-indigo-500/20 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shadow-inner">
-          <mat-icon class="text-2xl" aria-hidden="true">verified_user</mat-icon>
+          <mat-icon class="text-2xl" aria-hidden="true" svgIcon="verified_user"></mat-icon>
         </div>
         <div>
           <div class="flex items-center gap-2">
@@ -30,7 +30,7 @@
             data-testid="top-error-retry-btn"
             (click)="retryTopAlert()"
             class="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#080e1d]/90 border border-rose-400/40 hover:border-rose-300 text-rose-300 font-mono text-xs transition-colors cursor-pointer">
-            <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]">refresh</mat-icon>
+            <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]" svgIcon="refresh"></mat-icon>
             <span>Tentar Novamente</span>
           </button>
         </div>
@@ -46,7 +46,7 @@
           [class.bg-slate-900]="!online()"
           [class.border-slate-800]="!online()"
           [class.text-slate-400]="!online()">
-          <mat-icon class="text-sm">{{ online() ? 'wifi' : 'wifi_off' }}</mat-icon>
+          <mat-icon class="text-sm" [svgIcon]="online() ? 'wifi' : 'wifi_off'"></mat-icon>
           <span>{{ online() ? 'Solana Online' : 'Offline' }}</span>
         </button>
 
@@ -55,7 +55,7 @@
           type="button"
           (click)="executeVerification()"
           class="px-3.5 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold transition-all shadow-md hover:shadow-cyan-500/20 flex items-center gap-1.5 cursor-pointer">
-          <mat-icon class="text-sm" [class.animate-spin]="isVerifying()">refresh</mat-icon>
+          <mat-icon class="text-sm" [class.animate-spin]="isVerifying()" svgIcon="refresh"></mat-icon>
           <span>Verificar</span>
         </button>
 
@@ -66,7 +66,7 @@
           (click)="downloadPythonScript()"
           class="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 transition-colors flex items-center gap-1 cursor-pointer"
           [attr.title]="'Baixar arkhe_preflight_v' + appVersion() + '.py'">
-          <mat-icon class="text-sm">download</mat-icon>
+          <mat-icon class="text-sm" svgIcon="download"></mat-icon>
           <span>Script Python v{{ appVersion() }}</span>
         </button>
       </div>
@@ -87,7 +87,7 @@
           [class.border-transparent]="activeGroup() !== 'verification'"
           [class.text-slate-400]="activeGroup() !== 'verification'"
           [class.hover:text-slate-200]="activeGroup() !== 'verification'">
-          <mat-icon class="text-base">verified_user</mat-icon>
+          <mat-icon class="text-base" svgIcon="verified_user"></mat-icon>
           <span>Verificação</span>
           <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">{{ passCount() }}/{{ verificationReport()?.checks?.length || 0 }}</span>
         </button>
@@ -104,7 +104,7 @@
           [class.border-transparent]="activeGroup() !== 'proofs'"
           [class.text-slate-400]="activeGroup() !== 'proofs'"
           [class.hover:text-slate-200]="activeGroup() !== 'proofs'">
-          <mat-icon class="text-base">terrain</mat-icon>
+          <mat-icon class="text-base" svgIcon="terrain"></mat-icon>
           <span>Provas &amp; MMR</span>
         </button>
 
@@ -120,7 +120,7 @@
           [class.border-transparent]="activeGroup() !== 'solana'"
           [class.text-slate-400]="activeGroup() !== 'solana'"
           [class.hover:text-slate-200]="activeGroup() !== 'solana'">
-          <mat-icon class="text-base">token</mat-icon>
+          <mat-icon class="text-base" svgIcon="token"></mat-icon>
           <span>Ancoragem Solana</span>
         </button>
 
@@ -136,7 +136,7 @@
           [class.border-transparent]="activeGroup() !== 'tools'"
           [class.text-slate-400]="activeGroup() !== 'tools'"
           [class.hover:text-slate-200]="activeGroup() !== 'tools'">
-          <mat-icon class="text-base">build</mat-icon>
+          <mat-icon class="text-base" svgIcon="build"></mat-icon>
           <span>Ferramentas</span>
         </button>
       </div>
@@ -153,7 +153,7 @@
         class="mb-6 rounded-xl bg-rose-950/70 border border-rose-500/50 backdrop-blur-md p-4 flex flex-wrap items-center justify-between gap-4">
         <div class="flex items-start gap-3 min-w-0 flex-1">
           <div class="w-9 h-9 rounded-lg bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-300 shrink-0 mt-0.5">
-            <mat-icon class="text-xl">error</mat-icon>
+            <mat-icon class="text-xl" svgIcon="error"></mat-icon>
           </div>
           <div class="min-w-0">
             <h2 class="text-sm font-semibold text-rose-100">Falha na Verificação</h2>
@@ -166,7 +166,7 @@
             data-testid="retry-verification-btn"
             (click)="executeVerification()"
             class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-900/70 hover:bg-rose-800/80 border border-rose-400/50 text-rose-100 text-xs font-medium transition-colors cursor-pointer">
-            <mat-icon class="text-base" [class.animate-spin]="isVerifying()">refresh</mat-icon>
+            <mat-icon class="text-base" [class.animate-spin]="isVerifying()" svgIcon="refresh"></mat-icon>
             <span>Tentar Novamente</span>
           </button>
           <button
@@ -175,7 +175,7 @@
             aria-label="Dispensar alerta de erro"
             (click)="dismissVerificationError()"
             class="w-8 h-8 rounded-lg flex items-center justify-center text-rose-200 hover:text-white hover:bg-rose-900/60 transition-colors cursor-pointer">
-            <mat-icon class="text-base">close</mat-icon>
+            <mat-icon class="text-base" svgIcon="close"></mat-icon>
           </button>
         </div>
       </div>
@@ -195,7 +195,7 @@
           [class.border-slate-800]="activeTab() !== 'cockpit'"
           [class.text-slate-400]="activeTab() !== 'cockpit'"
           [class.hover:text-slate-200]="activeTab() !== 'cockpit'">
-          <mat-icon class="text-sm">dashboard</mat-icon>
+          <mat-icon class="text-sm" svgIcon="dashboard"></mat-icon>
           <span>Cockpit Geral</span>
         </button>
         <button
@@ -210,7 +210,7 @@
           [class.border-slate-800]="activeTab() !== 'matrix'"
           [class.text-slate-400]="activeTab() !== 'matrix'"
           [class.hover:text-slate-200]="activeTab() !== 'matrix'">
-          <mat-icon class="text-sm">checklist</mat-icon>
+          <mat-icon class="text-sm" svgIcon="checklist"></mat-icon>
           <span>Matriz I1–I15b</span>
           <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">{{ passCount() }}/{{ filteredChecks().length }}</span>
         </button>
@@ -225,7 +225,7 @@
           [class.border-slate-800]="activeTab() !== 'audio'"
           [class.text-slate-400]="activeTab() !== 'audio'"
           [class.hover:text-slate-200]="activeTab() !== 'audio'">
-          <mat-icon class="text-sm">graphic_eq</mat-icon>
+          <mat-icon class="text-sm" svgIcon="graphic_eq"></mat-icon>
           <span>Laboratório de Áudio</span>
         </button>
       </nav>
@@ -242,7 +242,7 @@
           [class.border-slate-800]="activeTab() !== 'mmr'"
           [class.text-slate-400]="activeTab() !== 'mmr'"
           [class.hover:text-slate-200]="activeTab() !== 'mmr'">
-          <mat-icon class="text-sm">terrain</mat-icon>
+          <mat-icon class="text-sm" svgIcon="terrain"></mat-icon>
           <span>Árvore &amp; MMR</span>
         </button>
         <button
@@ -256,7 +256,7 @@
           [class.border-slate-800]="activeTab() !== 'c2pa'"
           [class.text-slate-400]="activeTab() !== 'c2pa'"
           [class.hover:text-slate-200]="activeTab() !== 'c2pa'">
-          <mat-icon class="text-sm">fingerprint</mat-icon>
+          <mat-icon class="text-sm" svgIcon="fingerprint"></mat-icon>
           <span>Manifesto C2PA (P0-1)</span>
         </button>
       </nav>
@@ -273,7 +273,7 @@
           [class.border-slate-800]="activeTab() !== 'editor'"
           [class.text-slate-400]="activeTab() !== 'editor'"
           [class.hover:text-slate-200]="activeTab() !== 'editor'">
-          <mat-icon class="text-sm">terminal</mat-icon>
+          <mat-icon class="text-sm" svgIcon="terminal"></mat-icon>
           <span>Estúdio JSON &amp; CLI</span>
         </button>
         <button
@@ -287,7 +287,7 @@
           [class.border-slate-800]="activeTab() !== 'calibration'"
           [class.text-slate-400]="activeTab() !== 'calibration'"
           [class.hover:text-slate-200]="activeTab() !== 'calibration'">
-          <mat-icon class="text-sm">query_stats</mat-icon>
+          <mat-icon class="text-sm" svgIcon="query_stats"></mat-icon>
           <span>Calibração &amp; Clopper-Pearson</span>
         </button>
         <button
@@ -301,7 +301,7 @@
           [class.border-slate-800]="activeTab() !== 'selftest'"
           [class.text-slate-400]="activeTab() !== 'selftest'"
           [class.hover:text-slate-200]="activeTab() !== 'selftest'">
-          <mat-icon class="text-sm">science</mat-icon>
+          <mat-icon class="text-sm" svgIcon="science"></mat-icon>
           <span>Vetores Dourados</span>
         </button>
 
@@ -316,7 +316,7 @@
           [class.border-transparent]="activeTab() !== 'editor'"
           [class.text-slate-400]="activeTab() !== 'editor'"
           [class.hover:text-slate-200]="activeTab() !== 'editor'">
-          <mat-icon class="text-base">terminal</mat-icon>
+          <mat-icon class="text-base" svgIcon="terminal"></mat-icon>
           <span>Estúdio JSON & CLI</span>
         </button>
       </div>
@@ -331,7 +331,7 @@
         class="mb-6 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div class="flex items-start gap-3">
           <div class="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
-            <mat-icon>gpp_bad</mat-icon>
+            <mat-icon svgIcon="gpp_bad"></mat-icon>
           </div>
           <div>
             <div class="flex items-center gap-2">
@@ -349,7 +349,7 @@
             (click)="executeVerification()"
             [disabled]="isVerifying()"
             class="px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
-            <mat-icon class="text-sm">refresh</mat-icon>
+            <mat-icon class="text-sm" svgIcon="refresh"></mat-icon>
             <span>Tentar Novamente</span>
           </button>
           <button
@@ -357,7 +357,7 @@
             (click)="verificationError.set(null)"
             aria-label="Fechar alerta de erro"
             class="px-2.5 py-2 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs cursor-pointer">
-            <mat-icon class="text-sm">close</mat-icon>
+            <mat-icon class="text-sm" svgIcon="close"></mat-icon>
           </button>
         </div>
       </div>
@@ -387,7 +387,7 @@
                   [class.bg-rose-500/20]="rep.overallStatus === 'FAIL'"
                   [class.text-rose-400]="rep.overallStatus === 'FAIL'"
                   [class.border-rose-500/30]="rep.overallStatus === 'FAIL'">
-                  <mat-icon class="text-3xl">{{ rep.overallStatus === 'PASS' ? 'verified' : 'gpp_bad' }}</mat-icon>
+                  <mat-icon class="text-3xl" [svgIcon]="rep.overallStatus === 'PASS' ? 'verified' : 'gpp_bad'"></mat-icon>
                 </div>
                 <div>
                   <div class="flex items-center gap-3">
@@ -419,14 +419,14 @@
                   type="button"
                   (click)="copyCliText()"
                   class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
-                  <mat-icon class="text-sm">content_copy</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="content_copy"></mat-icon>
                   <span>Copiar Saída CLI</span>
                 </button>
                 <button 
                   type="button"
                   (click)="downloadLedgerJson()"
                   class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
-                  <mat-icon class="text-sm">code</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="code"></mat-icon>
                   <span>Exportar JSON</span>
                 </button>
               </div>
@@ -436,7 +436,7 @@
             @if (rep.overallStatus === 'FAIL') {
               <div class="mt-5 pt-4 border-t border-rose-500/20 space-y-2">
                 <div class="text-xs font-semibold text-rose-300 flex items-center gap-1.5">
-                  <mat-icon class="text-sm">error_outline</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="error_outline"></mat-icon>
                   <span>Motivos de Reprovação (Falhas Duras):</span>
                 </div>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -452,7 +452,7 @@
                 </div>
                 @if (rep.releaseIssues.length > 0) {
                   <div class="mt-3 text-xs text-amber-300 flex items-center gap-1 font-mono">
-                    <mat-icon class="text-sm">lock</mat-icon>
+                    <mat-icon class="text-sm" svgIcon="lock"></mat-icon>
                     <span>Portões de Release: {{ rep.releaseIssues.join('; ') }}</span>
                   </div>
                 }
@@ -466,7 +466,7 @@
           <div class="flex items-center justify-between mb-3">
             <div>
               <h3 class="text-sm font-semibold text-white flex items-center gap-2">
-                <mat-icon class="text-cyan-400 text-lg">science</mat-icon>
+                <mat-icon class="text-cyan-400 text-lg" svgIcon="science"></mat-icon>
                 <span>Cenários de Teste Interativos (1-Clique)</span>
               </h3>
               <p class="text-xs text-slate-400">Selecione cenários canônicos de aprovação e ataques maliciosos para verificar as defesas criptográficas da v{{ appVersion() }}.</p>
@@ -515,7 +515,7 @@
           <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
             <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
               <span>Total de Verificações</span>
-              <mat-icon class="text-cyan-400 text-sm">fact_check</mat-icon>
+              <mat-icon class="text-cyan-400 text-sm" svgIcon="fact_check"></mat-icon>
             </div>
             <div class="text-2xl font-bold text-white">{{ filteredChecks().length }}</div>
             <div class="flex items-center gap-2 mt-2 text-[11px] text-slate-400 font-mono">
@@ -529,7 +529,7 @@
           <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
             <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
               <span>Merkle Mountain Range</span>
-              <mat-icon class="text-indigo-400 text-sm">terrain</mat-icon>
+              <mat-icon class="text-indigo-400 text-sm" svgIcon="terrain"></mat-icon>
             </div>
             <div class="text-2xl font-bold text-white">
               {{ currentLedger().anchor?.leaf_count || 0 }} <span class="text-xs text-slate-400 font-normal">folhas</span>
@@ -543,7 +543,7 @@
           <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
             <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
               <span>Política de Confiança</span>
-              <mat-icon class="text-purple-400 text-sm">policy</mat-icon>
+              <mat-icon class="text-purple-400 text-sm" svgIcon="policy"></mat-icon>
             </div>
             <div class="text-lg font-bold text-white truncate font-mono">
               {{ currentLedger().trust_policy }}
@@ -563,7 +563,7 @@
           <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
             <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
               <span>Ancoragem Blockchain</span>
-              <mat-icon class="text-emerald-400 text-sm">link</mat-icon>
+              <mat-icon class="text-emerald-400 text-sm" svgIcon="link"></mat-icon>
             </div>
             <div class="text-lg font-bold text-white truncate font-mono">
               {{ currentLedger().anchor?.tx_signature ? (currentLedger().anchor?.tx_signature || '').slice(0, 10) + '…' : 'Sem Ancoragem' }}
@@ -578,7 +578,7 @@
         <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
           <div class="flex items-center justify-between mb-4">
             <h3 class="text-sm font-semibold text-white flex items-center gap-2">
-              <mat-icon class="text-cyan-400 text-lg">audiotrack</mat-icon>
+              <mat-icon class="text-cyan-400 text-lg" svgIcon="audiotrack"></mat-icon>
               <span>Faixas de Áudio do Artefato</span>
             </h3>
             <button 
@@ -586,7 +586,7 @@
               (click)="setTab('audio')"
               class="text-xs text-cyan-400 hover:text-cyan-300 flex items-center gap-1 cursor-pointer">
               <span>Abrir Laboratório Completo</span>
-              <mat-icon class="text-xs">arrow_forward</mat-icon>
+              <mat-icon class="text-xs" svgIcon="arrow_forward"></mat-icon>
             </button>
           </div>
 
@@ -609,7 +609,7 @@
                   type="button"
                   (click)="playAudio('A')"
                   class="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-1 cursor-pointer">
-                  <mat-icon class="text-sm">{{ currentlyPlaying() === 'A' ? 'stop' : 'play_arrow' }}</mat-icon>
+                  <mat-icon class="text-sm" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
                   <span>{{ currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir Vivaldi' }}</span>
                 </button>
                 <button 
@@ -617,7 +617,7 @@
                   (click)="tamperAudio('A')"
                   class="px-3 py-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/50 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                   title="Injeta 4 bytes de ruído no áudio para disparar I1a">
-                  <mat-icon class="text-sm">pest_control</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="pest_control"></mat-icon>
                   <span>Corromper</span>
                 </button>
                 <button 
@@ -625,7 +625,7 @@
                   (click)="setAudioToMatchTarget('A')"
                   class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
                   title="Restaura áudio original">
-                  <mat-icon class="text-sm">restart_alt</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
                 </button>
               </div>
             </div>
@@ -648,7 +648,7 @@
                   type="button"
                   (click)="playAudio('B')"
                   class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1 cursor-pointer">
-                  <mat-icon class="text-sm">{{ currentlyPlaying() === 'B' ? 'stop' : 'play_arrow' }}</mat-icon>
+                  <mat-icon class="text-sm" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
                   <span>{{ currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir Richter' }}</span>
                 </button>
                 <button 
@@ -656,7 +656,7 @@
                   (click)="tamperAudio('B')"
                   class="px-3 py-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/50 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                   title="Injeta 4 bytes de ruído no áudio para disparar I1b">
-                  <mat-icon class="text-sm">pest_control</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="pest_control"></mat-icon>
                   <span>Corromper</span>
                 </button>
                 <button 
@@ -664,7 +664,7 @@
                   (click)="setAudioToMatchTarget('B')"
                   class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
                   title="Restaura áudio original">
-                  <mat-icon class="text-sm">restart_alt</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
                 </button>
               </div>
             </div>
@@ -682,7 +682,7 @@
           <div class="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 class="text-base font-semibold text-white flex items-center gap-2">
-                <mat-icon class="text-cyan-400">graphic_eq</mat-icon>
+                <mat-icon class="text-cyan-400" svgIcon="graphic_eq"></mat-icon>
                 <span>Laboratório de Formas de Onda e Verificação Criptográfica de Áudio</span>
               </h2>
               <p class="text-xs text-slate-400 mt-1">
@@ -691,7 +691,7 @@
             </div>
             @if (currentlyPlaying()) {
               <div class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-cyan-950/80 border border-cyan-700/60 text-cyan-300 text-xs font-mono animate-pulse">
-                <mat-icon class="text-sm">volume_up</mat-icon>
+                <mat-icon class="text-sm" svgIcon="volume_up"></mat-icon>
                 <span>Reproduzindo Alvo {{ currentlyPlaying() }} ({{ audioPlayProgress().toFixed(0) }}%)</span>
               </div>
             }
@@ -772,14 +772,14 @@
                   type="button"
                   (click)="playAudio('A')"
                   class="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs transition-all flex items-center gap-1.5 cursor-pointer">
-                  <mat-icon class="text-sm">{{ currentlyPlaying() === 'A' ? 'stop' : 'play_arrow' }}</mat-icon>
+                  <mat-icon class="text-sm" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
                   <span>{{ currentlyPlaying() === 'A' ? 'Parar Áudio' : 'Reproduzir Faixa' }}</span>
                 </button>
                 <button 
                   type="button"
                   (click)="downloadWav('A')"
                   class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer">
-                  <mat-icon class="text-sm">download</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="download"></mat-icon>
                   <span>Baixar WAV</span>
                 </button>
               </div>
@@ -797,7 +797,7 @@
                   (click)="tamperAudio('A')"
                   class="px-3 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/40 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                   title="Injetar ruído malicioso">
-                  <mat-icon class="text-sm">bug_report</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="bug_report"></mat-icon>
                   <span>Adulterar</span>
                 </button>
                 <button 
@@ -805,7 +805,7 @@
                   (click)="setAudioToMatchTarget('A')"
                   class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
                   title="Restaurar padrão">
-                  <mat-icon class="text-sm">restart_alt</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
                 </button>
               </div>
             </div>
@@ -883,14 +883,14 @@
                   type="button"
                   (click)="playAudio('B')"
                   class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-all flex items-center gap-1.5 cursor-pointer">
-                  <mat-icon class="text-sm">{{ currentlyPlaying() === 'B' ? 'stop' : 'play_arrow' }}</mat-icon>
+                  <mat-icon class="text-sm" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
                   <span>{{ currentlyPlaying() === 'B' ? 'Parar Áudio' : 'Reproduzir Faixa' }}</span>
                 </button>
                 <button 
                   type="button"
                   (click)="downloadWav('B')"
                   class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer">
-                  <mat-icon class="text-sm">download</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="download"></mat-icon>
                   <span>Baixar WAV</span>
                 </button>
               </div>
@@ -908,7 +908,7 @@
                   (click)="tamperAudio('B')"
                   class="px-3 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/40 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                   title="Injetar ruído malicioso">
-                  <mat-icon class="text-sm">bug_report</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="bug_report"></mat-icon>
                   <span>Adulterar</span>
                 </button>
                 <button 
@@ -916,7 +916,7 @@
                   (click)="setAudioToMatchTarget('B')"
                   class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
                   title="Restaurar padrão">
-                  <mat-icon class="text-sm">restart_alt</mat-icon>
+                  <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
                 </button>
               </div>
             </div>
@@ -926,7 +926,7 @@
         <!-- Comparative Metrics -->
         <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
           <h3 class="text-sm font-semibold text-white mb-3 flex items-center gap-2">
-            <mat-icon class="text-indigo-400">compare</mat-icon>
+            <mat-icon class="text-indigo-400" svgIcon="compare"></mat-icon>
             <span>Métricas Comparativas Acústicas e Vetoriais</span>
           </h3>
           <div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
@@ -1009,7 +1009,7 @@
           <!-- Search input -->
           <div class="relative w-64">
             <label for="matrix-search-input" class="sr-only">Buscar verificação</label>
-            <mat-icon class="absolute left-2.5 top-2 text-slate-500 text-sm" aria-hidden="true">search</mat-icon>
+            <mat-icon class="absolute left-2.5 top-2 text-slate-500 text-sm" aria-hidden="true" svgIcon="search"></mat-icon>
             <input 
               id="matrix-search-input"
               type="text"
@@ -1054,9 +1054,7 @@
                         [class.bg-slate-800]="c.result === 'NOT_CHECKED'"
                         [class.text-slate-400]="c.result === 'NOT_CHECKED'"
                         [class.border-slate-700]="c.result === 'NOT_CHECKED'">
-                        <mat-icon class="text-xs">
-                          {{ c.result === 'PASS' ? 'check' : c.result === 'FAIL' ? 'close' : c.result === 'WARN' ? 'warning' : 'remove' }}
-                        </mat-icon>
+                        <mat-icon class="text-xs" [svgIcon]="c.result === 'PASS' ? 'check' : c.result === 'FAIL' ? 'close' : c.result === 'WARN' ? 'warning' : 'remove'"></mat-icon>
                         {{ c.result }}
                       </span>
                     </td>
@@ -1151,7 +1149,7 @@
           <div class="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 class="text-base font-semibold text-white flex items-center gap-2">
-                <mat-icon class="text-indigo-400">terrain</mat-icon>
+                <mat-icon class="text-indigo-400" svgIcon="terrain"></mat-icon>
                 <span>Explorador Visual e Simulador de Merkle Mountain Range (MMR)</span>
               </h2>
               <p class="text-xs text-slate-400 mt-1">
@@ -1264,7 +1262,7 @@
         <!-- Path Fold Sequence from Current Ledger -->
         <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
           <h3 class="text-sm font-semibold text-white mb-3 flex items-center gap-2">
-            <mat-icon class="text-cyan-400">account_tree</mat-icon>
+            <mat-icon class="text-cyan-400" svgIcon="account_tree"></mat-icon>
             <span>Caminho de Inclusão Criptográfico Registrado no Ledger</span>
           </h3>
 
@@ -1306,7 +1304,7 @@
         <div class="bg-gradient-to-r from-indigo-950/40 to-slate-900 border border-indigo-500/30 rounded-2xl p-5">
           <div class="flex items-start gap-3">
             <div class="w-9 h-9 rounded-xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center shrink-0">
-              <mat-icon>security</mat-icon>
+              <mat-icon svgIcon="security"></mat-icon>
             </div>
             <div>
               <h2 class="text-sm font-bold text-white flex items-center gap-2">
@@ -1444,7 +1442,7 @@
         <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
           <div class="flex items-center gap-3">
             <div class="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 flex items-center justify-center">
-              <mat-icon>hub</mat-icon>
+              <mat-icon svgIcon="hub"></mat-icon>
             </div>
             <div>
               <div class="flex items-center gap-2">
@@ -1490,7 +1488,7 @@
           <div class="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-800/80">
             <div class="flex items-center gap-3">
               <div class="w-9 h-9 rounded-xl bg-purple-500/10 border border-purple-500/20 text-purple-400 flex items-center justify-center">
-                <mat-icon>account_balance_wallet</mat-icon>
+                <mat-icon svgIcon="account_balance_wallet"></mat-icon>
               </div>
               <div>
                 <div class="flex items-center gap-2">
@@ -1514,7 +1512,7 @@
                       (click)="copyText(solanaWallet().publicKey || '', 'Chave Pública')"
                       class="text-slate-400 hover:text-white cursor-pointer"
                       title="Copiar chave pública">
-                      <mat-icon class="text-xs">content_copy</mat-icon>
+                      <mat-icon class="text-xs" svgIcon="content_copy"></mat-icon>
                     </button>
                   } @else {
                     <span>Nenhuma carteira ativa</span>
@@ -1537,7 +1535,7 @@
                     type="button"
                     (click)="requestSolAirdrop()"
                     class="flex items-center gap-1 px-3 py-2 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 border border-purple-500/30 text-xs font-semibold cursor-pointer">
-                    <mat-icon class="text-sm">savings</mat-icon>
+                    <mat-icon class="text-sm" svgIcon="savings"></mat-icon>
                     <span>+1 SOL Airdrop</span>
                   </button>
                   <button
@@ -1551,14 +1549,14 @@
                     type="button"
                     (click)="connectPhantomOrSolflare()"
                     class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold shadow-md cursor-pointer">
-                    <mat-icon class="text-sm">account_balance_wallet</mat-icon>
+                    <mat-icon class="text-sm" svgIcon="account_balance_wallet"></mat-icon>
                     <span>Conectar Phantom / Solflare</span>
                   </button>
                   <button
                     type="button"
                     (click)="generateEphemeralWallet()"
                     class="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 cursor-pointer">
-                    <mat-icon class="text-sm">key</mat-icon>
+                    <mat-icon class="text-sm" svgIcon="key"></mat-icon>
                     <span>Gerar Carteira Devnet</span>
                   </button>
                 }
@@ -1578,7 +1576,7 @@
           <div class="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h3 class="text-sm font-bold text-white flex items-center gap-2">
-                <mat-icon class="text-cyan-400">send_and_archive</mat-icon>
+                <mat-icon class="text-cyan-400" svgIcon="send_and_archive"></mat-icon>
                 <span>Publicação & Ancoragem On-Chain em 1 Clique</span>
               </h3>
               <p class="text-xs text-slate-400 mt-1">
@@ -1591,7 +1589,7 @@
               (click)="executeAnchorToSolana()"
               [disabled]="anchorProgress().active"
               class="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs shadow-lg shadow-emerald-950/50 cursor-pointer disabled:opacity-50">
-              <mat-icon class="text-base">{{ anchorProgress().active ? 'hourglass_top' : 'rocket_launch' }}</mat-icon>
+              <mat-icon class="text-base" [svgIcon]="anchorProgress().active ? 'hourglass_top' : 'rocket_launch'"></mat-icon>
               <span>{{ anchorProgress().active ? 'Ancorando na Blockchain…' : 'Ancorar Ledger na Solana Agora' }}</span>
             </button>
           </div>
@@ -1625,7 +1623,7 @@
               <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div class="flex items-start gap-3">
                   <div class="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
-                    <mat-icon>gpp_bad</mat-icon>
+                    <mat-icon svgIcon="gpp_bad"></mat-icon>
                   </div>
                   <div class="space-y-1">
                     <div class="flex items-center gap-2">
@@ -1645,7 +1643,7 @@
                     (click)="executeAnchorToSolana()"
                     [disabled]="anchorProgress().active"
                     class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs cursor-pointer disabled:opacity-50">
-                    <mat-icon class="text-sm">refresh</mat-icon>
+                    <mat-icon class="text-sm" svgIcon="refresh"></mat-icon>
                     <span>Tentar Novamente</span>
                   </button>
                 </div>
@@ -1677,9 +1675,7 @@
               
               <div class="flex items-center justify-between">
                 <div class="flex items-center gap-2">
-                  <mat-icon class="text-sm">
-                    {{ anchorProgress().step === 'completed' ? 'check_circle' : 'sync' }}
-                  </mat-icon>
+                  <mat-icon class="text-sm" [svgIcon]="anchorProgress().step === 'completed' ? 'check_circle' : 'sync'"></mat-icon>
                   <strong class="font-bold">{{ anchorProgress().stepMessage }}</strong>
                 </div>
                 <span class="text-[10px] uppercase font-bold px-2 py-0.5 rounded bg-black/40">
@@ -1698,7 +1694,7 @@
                     rel="noopener noreferrer"
                     class="inline-flex items-center gap-1 text-[11px] text-emerald-400 hover:text-emerald-300 underline font-bold">
                     <span>Ver no Solana Explorer</span>
-                    <mat-icon class="text-xs">open_in_new</mat-icon>
+                    <mat-icon class="text-xs" svgIcon="open_in_new"></mat-icon>
                   </a>
                 </div>
               }
@@ -1711,7 +1707,7 @@
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 class="text-sm font-bold text-white flex items-center gap-2">
-                <mat-icon class="text-indigo-400">policy</mat-icon>
+                <mat-icon class="text-indigo-400" svgIcon="policy"></mat-icon>
                 <span>Inspetor & Validador On-Chain de Transação Solana</span>
               </h3>
               <p class="text-xs text-slate-400 mt-0.5">
@@ -1741,7 +1737,7 @@
           <div class="flex items-center gap-2">
             <div class="relative flex-1">
               <label for="solana-tx-signature-input" class="sr-only">Assinatura base58 da transação Solana</label>
-              <mat-icon class="absolute left-3 top-2.5 text-slate-500 text-sm" aria-hidden="true">search</mat-icon>
+              <mat-icon class="absolute left-3 top-2.5 text-slate-500 text-sm" aria-hidden="true" svgIcon="search"></mat-icon>
               <input 
                 id="solana-tx-signature-input"
                 type="text"
@@ -1756,7 +1752,7 @@
               (click)="runInspectTransaction()"
               [disabled]="isInspectingTx()"
               class="flex items-center gap-1 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs cursor-pointer disabled:opacity-50">
-              <mat-icon class="text-sm">manage_search</mat-icon>
+              <mat-icon class="text-sm" svgIcon="manage_search"></mat-icon>
               <span>{{ isInspectingTx() ? 'Consultando…' : 'Inspecionar On-Chain' }}</span>
             </button>
           </div>
@@ -1770,7 +1766,7 @@
                   role="alert"
                   class="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
                   <div class="flex items-start gap-2.5">
-                    <mat-icon class="text-rose-400 text-lg shrink-0">error</mat-icon>
+                    <mat-icon class="text-rose-400 text-lg shrink-0" svgIcon="error"></mat-icon>
                     <div>
                       <div class="flex items-center gap-2">
                         <span class="font-bold text-rose-300">Transação não confirmada no RPC</span>
@@ -1788,7 +1784,7 @@
                     (click)="runInspectTransaction(tx.signature)"
                     [disabled]="isInspectingTx()"
                     class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-50">
-                    <mat-icon class="text-sm text-cyan-400">refresh</mat-icon>
+                    <mat-icon class="text-sm text-cyan-400" svgIcon="refresh"></mat-icon>
                     <span>Inspecionar Novamente</span>
                   </button>
                 </div>
@@ -1873,7 +1869,7 @@
                     rel="noopener noreferrer"
                     class="text-cyan-400 hover:text-cyan-300 flex items-center gap-1 text-[11px]">
                     <span>Abrir no Explorador Oficial</span>
-                    <mat-icon class="text-xs">open_in_new</mat-icon>
+                    <mat-icon class="text-xs" svgIcon="open_in_new"></mat-icon>
                   </a>
                 </div>
 
@@ -1933,7 +1929,7 @@
       <div class="space-y-6">
         <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
           <h2 class="text-base font-semibold text-white flex items-center gap-2">
-            <mat-icon class="text-purple-400">query_stats</mat-icon>
+            <mat-icon class="text-purple-400" svgIcon="query_stats"></mat-icon>
             <span>Simulador Estatístico de Limite Superior Clopper-Pearson</span>
           </h2>
           <p class="text-xs text-slate-400 mt-1">
@@ -1985,7 +1981,7 @@
       <div class="space-y-4">
         <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
           <h2 class="text-base font-semibold text-white flex items-center gap-2">
-            <mat-icon class="text-cyan-400">science</mat-icon>
+            <mat-icon class="text-cyan-400" svgIcon="science"></mat-icon>
             <span>Suíte de 7 Vetores Dourados Oficiais (Golden Vectors)</span>
           </h2>
           <p class="text-xs text-slate-400 mt-1">
@@ -2033,7 +2029,7 @@
           <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
             <div>
               <h2 class="text-sm font-semibold text-white flex items-center gap-2">
-                <mat-icon class="text-cyan-400">code</mat-icon>
+                <mat-icon class="text-cyan-400" svgIcon="code"></mat-icon>
                 <span>Editor do Ledger JSON v1.1 (RFC 8785 Determinístico)</span>
               </h2>
             </div>
@@ -2042,7 +2038,7 @@
                 type="button"
                 (click)="recalculateContentHash()"
                 class="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium border border-cyan-500/30 flex items-center gap-1 cursor-pointer">
-                <mat-icon class="text-xs">calculate</mat-icon>
+                <mat-icon class="text-xs" svgIcon="calculate"></mat-icon>
                 <span>Recalcular Hashes Canônicos</span>
               </button>
               <button 
@@ -2068,14 +2064,14 @@
         <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
           <div class="flex items-center justify-between mb-3">
             <h3 class="text-sm font-semibold text-white flex items-center gap-2">
-              <mat-icon class="text-slate-400">terminal</mat-icon>
+              <mat-icon class="text-slate-400" svgIcon="terminal"></mat-icon>
               <span>Saída do Terminal CLI (Python arkhe_preflight_v{{ appVersion() }}.py)</span>
             </h3>
             <button 
               type="button"
               (click)="copyCliText()"
               class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs flex items-center gap-1 cursor-pointer">
-              <mat-icon class="text-xs">content_copy</mat-icon>
+              <mat-icon class="text-xs" svgIcon="content_copy"></mat-icon>
               <span>Copiar Saída</span>
             </button>
           </div>

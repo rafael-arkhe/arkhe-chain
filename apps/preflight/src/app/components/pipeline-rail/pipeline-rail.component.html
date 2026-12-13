@@ -30,9 +30,7 @@
             [class.text-emerald-400]="!isActive && step.tone === 'pass'"
             [class.text-rose-400]="!isActive && step.tone === 'fail'"
             [class.text-amber-400]="!isActive && step.tone === 'warn'"
-            [class.text-slate-500]="!isActive && step.tone === 'pending'">
-            {{ iconFor(step, isActive) }}
-          </mat-icon>
+            [class.text-slate-500]="!isActive && step.tone === 'pending'" [svgIcon]="iconFor(step, isActive)"></mat-icon>
 
           <div class="min-w-0 flex-1">
             <div
