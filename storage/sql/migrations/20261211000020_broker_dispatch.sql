@@ -25,7 +25,7 @@ CREATE TABLE broker_admissions (
  PRIMARY KEY(tenant_id,requested_by,operation_id)
 );
 
-CREATE TABLE broker_dispatches (
+CREATE TABLE broker_daemon_dispatches (
  tenant_id text NOT NULL,
  requested_by text NOT NULL,
  operation_id bytea NOT NULL CHECK (octet_length(operation_id)=32),
@@ -67,7 +67,7 @@ CREATE TABLE broker_reconciliation_escalations (
  FOREIGN KEY(tenant_id,requested_by,operation_id) REFERENCES broker_admissions(tenant_id,requested_by,operation_id)
 );
 
-CREATE FUNCTION arkhe_broker_dispatch_transition() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION arkhe_broker_daemon_dispatch_transition() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF ROW(NEW.tenant_id,NEW.requested_by,NEW.operation_id) IS DISTINCT FROM ROW(OLD.tenant_id,OLD.requested_by,OLD.operation_id)
  OR NOT (
@@ -88,13 +88,13 @@ BEGIN
 END $$;
 
 CREATE TRIGGER broker_admissions_immutable BEFORE UPDATE OR DELETE ON broker_admissions FOR EACH ROW EXECUTE FUNCTION arkhe_reject_mutation();
-CREATE TRIGGER broker_dispatch_transition BEFORE UPDATE ON broker_dispatches FOR EACH ROW EXECUTE FUNCTION arkhe_broker_dispatch_transition();
-CREATE TRIGGER broker_dispatch_no_delete BEFORE DELETE ON broker_dispatches FOR EACH ROW EXECUTE FUNCTION arkhe_reject_mutation();
+CREATE TRIGGER broker_daemon_dispatch_transition BEFORE UPDATE ON broker_daemon_dispatches FOR EACH ROW EXECUTE FUNCTION arkhe_broker_daemon_dispatch_transition();
+CREATE TRIGGER broker_daemon_dispatch_no_delete BEFORE DELETE ON broker_daemon_dispatches FOR EACH ROW EXECUTE FUNCTION arkhe_reject_mutation();
 CREATE TRIGGER broker_execution_immutable BEFORE UPDATE OR DELETE ON broker_execution_events FOR EACH ROW EXECUTE FUNCTION arkhe_reject_mutation();
 CREATE TRIGGER broker_reconciliation_immutable BEFORE UPDATE OR DELETE ON broker_reconciliation_escalations FOR EACH ROW EXECUTE FUNCTION arkhe_reject_mutation();
 
 DO $$ DECLARE t text; BEGIN
- FOREACH t IN ARRAY ARRAY['broker_admissions','broker_dispatches','broker_execution_events','broker_reconciliation_escalations'] LOOP
+ FOREACH t IN ARRAY ARRAY['broker_admissions','broker_daemon_dispatches','broker_execution_events','broker_reconciliation_escalations'] LOOP
   EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY',t);
   EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY',t);
   EXECUTE format('CREATE POLICY tenant_isolation_%I ON %I USING (tenant_id=arkhe_assert_tenant()) WITH CHECK (tenant_id=arkhe_assert_tenant())',t,t);
@@ -103,9 +103,9 @@ DO $$ DECLARE t text; BEGIN
  END LOOP;
 END $$;
 
-GRANT SELECT,INSERT ON broker_admissions,broker_dispatches TO arkhe_broker_enqueue;
+GRANT SELECT,INSERT ON broker_admissions,broker_daemon_dispatches TO arkhe_broker_enqueue;
 GRANT SELECT ON broker_admissions,broker_execution_events,broker_reconciliation_escalations TO arkhe_broker_enqueue;
 GRANT SELECT ON broker_admissions TO arkhe_broker_execute;
-GRANT SELECT,INSERT ON broker_dispatches,broker_execution_events,broker_reconciliation_escalations TO arkhe_broker_execute;
-GRANT UPDATE(state,attempts,fence,owner_token,lease_until,available_at,result,receipt,updated_at) ON broker_dispatches TO arkhe_broker_execute;
+GRANT SELECT,INSERT ON broker_daemon_dispatches,broker_execution_events,broker_reconciliation_escalations TO arkhe_broker_execute;
+GRANT UPDATE(state,attempts,fence,owner_token,lease_until,available_at,result,receipt,updated_at) ON broker_daemon_dispatches TO arkhe_broker_execute;
 GRANT SELECT,INSERT ON manual_reconciliation_requests TO arkhe_broker_execute;

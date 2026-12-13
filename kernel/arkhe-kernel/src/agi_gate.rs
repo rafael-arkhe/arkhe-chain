@@ -11,7 +11,6 @@ use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
-use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -80,7 +79,9 @@ pub enum AgiGateError {
 impl fmt::Display for AgiGateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable(reason) => write!(f, "AGI kernel unavailable (fail-closed): {reason}"),
+            Self::Unavailable(reason) => {
+                write!(f, "AGI kernel unavailable (fail-closed): {reason}")
+            }
             Self::Rejected(verdict) => {
                 write!(f, "AGI invariant rejected by formal verifier: {verdict}")
             }
@@ -598,4 +599,3 @@ mod tests {
         }
     }
 }
-

@@ -1,140 +1,134 @@
 # `arkhe-tee`
 
-TDX / RTMR attestation primitives for the Arkhe OS tree.
+Primitivas de atestação TDX / RTMR para a árvore do Arkhe OS.
 
-This crate is a **standalone workspace**: it declares its own `[workspace]` table
-in `Cargo.toml`, following the existing precedent in
-`arkhe-monorepo/packages/arkhe-core`. It is deliberately **not** listed in
-`safe-core-monorepo/Cargo.toml`'s `members`, because that workspace does not
-resolve today — its committed member list names crates that are absent from disk
+Este crate é um **workspace autônomo**: ele declara sua própria tabela `[workspace]`
+em `Cargo.toml`, seguindo o precedente existente em
+`arkhe-monorepo/packages/arkhe-core`. Ele deliberadamente **não** está listado em
+`members` de `safe-core-monorepo/Cargo.toml`, porque esse workspace não resolve hoje —
+sua lista de membros confirmada cita crates ausentes em disco
 (`arkhe-geometric-verifier`, `arkhe-security`, `arkhe-buzz-relay`,
-`arkhe-web-gateway`, `arkhe-mcp-server`, `arkhe-orcid`, `arkhe-change`), so
-`cargo metadata` fails at the root. Nothing outside this directory was modified.
+`arkhe-web-gateway`, `arkhe-mcp-server`, `arkhe-orcid`, `arkhe-change`), fazendo com que
+`cargo metadata` falhe na raiz. Nada fora deste diretório foi modificado.
 
-## What is here
+## O que há aqui
 
-| Module | Purpose |
+| Módulo | Finalidade |
 |---|---|
-| `report_data` | `report_data = BLAKE3("ARKHE-TEE" \|\| payload)` zero-padded to 64 bytes. Pure, deterministic. |
-| `quote_meta` | Extracts `MRTD`, `MR_CONFIG_ID`, `MR_OWNER`, `MR_OWNER_CONFIG`, `RTMR0..3`, `report_data` and `MR_SERVICE_TD` from a quote. |
-| `collateral_cache` | Stores `QuoteCollateralV3` on disk with a TTL and explicit provenance (`Fresh` / `LocalCache` / `StaleCache`). |
-| `verifier` | Fetches collateral from a PCCS, falls back to the cache, then verifies with `dcap_qvl::verify::verify`. |
-| `rtmr` | Extends RTMRs through the Linux TSM sysfs interface or `/dev/tdx-guest`. |
-| `binding` | `ProvenanceBinding`: GDID + binary hash + quote version + `MRTD` + RTMRs + `report_data`. |
-| `invariant` | Crate-local invariants `TEE-01..TEE-04` with executable checks. |
+| `report_data` | `report_data = BLAKE3("ARKHE-TEE" \|\| payload)` preenchido com zeros até 64 bytes. Puro e determinístico. |
+| `quote_meta` | Extrai `MRTD`, `MR_CONFIG_ID`, `MR_OWNER`, `MR_OWNER_CONFIG`, `RTMR0..3`, `report_data` e `MR_SERVICE_TD` de um quote. |
+| `collateral_cache` | Armazena `QuoteCollateralV3` em disco com TTL e proveniência explícita (`Fresh` / `LocalCache` / `StaleCache`). |
+| `verifier` | Obtém colateral de um PCCS, recorre ao cache como fallback e verifica com `dcap_qvl::verify::verify`. |
+| `rtmr` | Estende RTMRs através da interface sysfs TSM do Linux ou `/dev/tdx-guest`. |
+| `binding` | `ProvenanceBinding`: GDID + hash do binário + versão do quote + `MRTD` + RTMRs + `report_data`. |
+| `invariant` | Invariantes locais ao crate `TEE-01..TEE-04` com verificações executáveis. |
 
-## Dependencies
+## Dependências
 
-* **`dcap-qvl` 0.6.3** (MIT) — quote decoding and the full DCAP verification path.
-  The APIs used are its real public surface:
+* **`dcap-qvl` 0.6.3** (MIT) — decodificação de quote e caminho completo de verificação DCAP.
+  As APIs usadas são sua superfície pública real:
   * `dcap_qvl::collateral::CollateralClient::with_default_http(url)` + `.fetch(quote)`
   * `dcap_qvl::PHALA_PCCS_URL`
   * `dcap_qvl::verify::verify(raw_quote, collateral, now_secs)`
-  * `dcap_qvl::quote::Quote::parse` and `Report::as_td10()` / `Report::as_td15()`
-* **`tdx-quote` is deliberately absent.** Its real license is
-  `AGPL-3.0-or-later`; depending on it would contaminate this crate's
-  `MIT OR Apache-2.0` terms. Everything the original design wanted from it —
-  quote v4/v5 parsing, `report_data`, the RTMRs, `MRTD` — is already reachable
-  through `dcap-qvl`. If it ever becomes genuinely necessary, it must be added
-  behind a **default-off** feature (e.g. `agpl-tdx-quote`) with the license
-  consequence documented in the manifest; it is not present today, at any
-  feature setting.
+  * `dcap_qvl::quote::Quote::parse` e `Report::as_td10()` / `Report::as_td15()`
+* **`tdx-quote` está deliberadamente ausente.** Sua licença real é
+  `AGPL-3.0-or-later`; depender dele contaminaria os termos `MIT OR Apache-2.0`
+  deste crate. Tudo o que o design original queria dele — parsing de quote v4/v5,
+  `report_data`, RTMRs e `MRTD` — já é acessível por meio de `dcap-qvl`. Caso venha a
+  se tornar genuinamente necessário, deverá ser adicionado atrás de uma feature
+  **desabilitada por padrão** (ex.: `agpl-tdx-quote`) com a consequência de licença
+  documentada no manifesto; ele não está presente hoje em nenhuma configuração de feature.
 
-### Backend swap: `rustcrypto` instead of `ring`
+### Troca de backend: `rustcrypto` em vez de `ring`
 
-`dcap-qvl`'s default features include `ring`, a crypto backend whose build script
-compiles C and assembly for the *target*. That builds natively on MSVC, but it
-makes any cross-target build depend on a cross C toolchain. The crate therefore
-pins `default-features = false, features = ["std", "rustcrypto", "default-x509"]`.
-With `ring` unenabled, `dcap_qvl::verify::verify` resolves to the pure-Rust
-`rustcrypto` backend — the predictable choice `dcap-qvl`'s own documentation
-recommends. Verification behaviour is unchanged.
+As features padrão do `dcap-qvl` incluem `ring`, um backend criptográfico cujo script de
+build compila C e assembly para o *alvo*. Isso compila nativamente no MSVC, mas faz qualquer
+compilação cruzada depender de uma toolchain C cruzada. O crate, portanto, fixa
+`default-features = false, features = ["std", "rustcrypto", "default-x509"]`.
+Com `ring` desabilitado, `dcap_qvl::verify::verify` resolve para o backend `rustcrypto` em
+Rust puro — a escolha previsível recomendada pela própria documentação do `dcap-qvl`.
+O comportamento de verificação permanece inalterado.
 
 ### Feature flags
 
-| Feature | Default | Effect |
+| Feature | Padrão | Efeito |
 |---|---|---|
-| `pccs` | on | Compiles the live PCCS collateral client. This is the **only** thing in the graph that pulls a TLS stack: `dcap-qvl/report` → `reqwest` → `rustls` → `aws-lc-sys`, a C library. |
+| `pccs` | ativada | Compila o cliente de colateral PCCS ao vivo. É o **único** elemento no grafo que puxa uma pilha TLS: `dcap-qvl/report` → `reqwest` → `rustls` → `aws-lc-sys`, uma biblioteca em C. |
 
-Turning `pccs` **off** yields a cache-only offline verifier: quote verification
-stays fully available, the network path returns a clear `CollateralFetch` error,
-and the build needs no C toolchain at all. That is what makes the Linux
-cross-check reproducible:
+Desativar `pccs` produz um verificador offline baseado apenas em cache: a verificação de quote
+permanece totalmente disponível, o caminho de rede retorna um erro claro `CollateralFetch` e
+o build não exige nenhuma toolchain C. É isso que torna a verificação cruzada para Linux
+reproduzível:
 
 ```console
 $ cargo check --target x86_64-unknown-linux-gnu --all-targets --no-default-features   # exit 0
 $ cargo check --target x86_64-unknown-linux-gnu --all-targets                         # exit 101 (see below)
 ```
 
-The second command fails **before `arkhe-tee` is ever compiled**, inside
-`aws-lc-sys`'s build script (`cc-rs: failed to find tool "x86_64-linux-gnu-gcc"`),
-because this host has no Linux cross C compiler. Cargo features are additive, so
-enabling `pccs` cannot be prevented from that side; the `--no-default-features`
-run is the honest proof that this crate's own Linux-only code compiles.
+O segundo comando falha **antes mesmo de `arkhe-tee` ser compilado**, dentro do script de
+build do `aws-lc-sys` (`cc-rs: failed to find tool "x86_64-linux-gnu-gcc"`), porque este host
+não possui compilador C cruzado para Linux. Features Cargo são aditivas, logo habilitar `pccs`
+não pode ser impedido desse lado; a execução com `--no-default-features` é a prova honesta de
+que o código exclusivo para Linux deste crate compila.
 
-## What the tests actually prove
+## O que os testes realmente provam
 
-`cargo test` covers, entirely without hardware and without network access:
+`cargo test` cobre, inteiramente sem hardware e sem acesso à rede:
 
-* **Pure logic** — `report_data` derivation (determinism, 32-byte digest plus
-  32 zero bytes, payload and domain sensitivity); the RTMR extension law
-  `SHA-384(previous || new)` including a published SHA-384 known-answer vector;
-  the agent-artifact digest; index validation; and the ioctl request-number
-  arithmetic.
-* **Real parsing paths** — quotes are synthesised locally with `scale` (the same
-  codec `dcap-qvl` decodes with) and pushed through the real
-  `dcap_qvl::quote::Quote::parse`, for TD10 (quote v4), TD15 (quote v5) and SGX
-  (which must be rejected with an explicit error). `report_data` mismatches are
-  detected against these parsed quotes.
-* **Cache behaviour** — write/read JSON round-trips, TTL boundaries, stale vs
-  fresh classification, provenance rewriting on load, absent cache, and corrupt
-  cache (reported, never trusted).
-* **Verification failure modes** — `dcap_qvl::verify::verify` returns `Err` for
-  garbage input and for a well-formed but unsigned quote; it never panics.
-* **Fail-closed behaviour** — with no reachable PCCS and no cache, verification
-  returns a typed error rather than a result.
+* **Lógica pura** — derivação de `report_data` (determinismo, digest de 32 bytes mais
+  32 bytes zero, sensibilidade à carga útil e ao domínio); a lei de extensão RTMR
+  `SHA-384(previous || new)` incluindo um vetor conhecido publicado de SHA-384;
+  o digest de artefato do agente; validação de índice; e aritmética de número de requisição ioctl.
+* **Caminhos reais de parsing** — quotes são sintetizados localmente com `scale` (o mesmo
+  codec com o qual `dcap-qvl` decodifica) e enviados pelo `dcap_qvl::quote::Quote::parse` real,
+  para TD10 (quote v4), TD15 (quote v5) e SGX (que deve ser rejeitado com erro explícito).
+  Divergências em `report_data` são detectadas nesses quotes analisados.
+* **Comportamento do cache** — round-trips JSON de escrita/leitura, limites de TTL, classificação
+  obsoleto vs. recente, reescrita de proveniência ao carregar, cache ausente e cache corrompido
+  (reportado, nunca confiado).
+* **Modos de falha de verificação** — `dcap_qvl::verify::verify` retorna `Err` para entrada
+  inválida e para um quote bem-formado mas não assinado; nunca entra em pânico.
+* **Comportamento fail-closed** — sem PCCS acessível e sem cache, a verificação retorna um erro
+  tipado em vez de um resultado.
 
-## What is **not** verified here
+## O que **não** é verificado aqui
 
-**No line of this crate has been run on TDX hardware.** Specifically, none of
-the following has been observed to work:
+**Nenhuma linha deste crate foi executada em hardware TDX.** Especificamente, nenhum dos
+itens abaixo foi observado em funcionamento:
 
-* generating a real TDX quote, or verifying one against Intel's live trust chain;
-* fetching real collateral from a real PCCS (`pccs.phala.network` or any other) —
-  every test either fails before reaching the network or uses synthetic
-  collateral with no valid signature;
-* extending an RTMR on a real TD, or reading one back;
-* the kernel ABI of the RTMR extension path. `TDX_EXTEND_RTMR_IOCTL` is
-  *computed* from `size_of::<TdxExtendRtmrReq>()` rather than transcribed, and
-  the struct layout (`data[64]` + `u64` index, 72 bytes) is an assumption. The
-  original design note's hard-coded `0x40085403` decomposes as `_IOW('T', 3, 8)`
-  — an 8-byte size field, inconsistent with any 56- or 72-byte payload. A test
-  pins that decomposition so the discrepancy cannot be forgotten, but **the
-  correct ABI must be confirmed against the target kernel's headers**;
-* whether writing to `/sys/kernel/tsm/mr/rtmrN` extends the register or replaces
-  it. The code assumes *extend* and submits the raw digest;
-* whether `dcap_qvl::verify`'s TCB policy accepts a given production platform.
+* gerar um quote TDX real ou verificar um contra a cadeia de confiança ativa da Intel;
+* obter colateral real de um PCCS real (`pccs.phala.network` ou qualquer outro) —
+  todo teste falha antes de atingir a rede ou usa colateral sintético sem assinatura válida;
+* estender um RTMR em um TD real ou ler um de volta;
+* a ABI de kernel do caminho de extensão RTMR. `TDX_EXTEND_RTMR_IOCTL` é *calculado* a partir
+  de `size_of::<TdxExtendRtmrReq>()` em vez de transcrito, e o layout da struct (`data[64]` +
+  índice `u64`, 72 bytes) é uma suposição. O valor fixo `0x40085403` da nota de design original
+  decompõe-se como `_IOW('T', 3, 8)` — um campo de tamanho de 8 bytes, inconsistente com qualquer
+  carga útil de 56 ou 72 bytes. Um teste fixa essa decomposição para que a discrepância não seja
+  esquecida, mas **a ABI correta deve ser confirmada nos cabeçalhos do kernel alvo**;
+* se escrever em `/sys/kernel/tsm/mr/rtmrN` estende o registrador ou o substitui. O código
+  assume *estender* e envia o digest bruto;
+* se a política de TCB do `dcap_qvl::verify` aceita uma determinada plataforma de produção.
 
-Consequently, `RtmrExtension` separates three distinct claims — `submitted`,
-`expected` (the locally computed SHA-384 law) and `observed` (read back from the
-register) — so that a caller can tell them apart rather than trusting a
-successful write. Off Linux, every hardware operation returns
-`TeeError::RtmrUnsupportedPlatform`; the crate compiles and its pure logic is
-tested on Windows and Linux alike.
+Consequentemente, `RtmrExtension` separa três alegações distintas — `submitted`,
+`expected` (a lei SHA-384 calculada localmente) e `observed` (lido de volta do registrador) —
+para que o chamador possa distingui-las em vez de confiar em uma escrita bem-sucedida. Fora
+do Linux, toda operação de hardware retorna `TeeError::RtmrUnsupportedPlatform`; o crate compila
+e sua lógica pura é testada tanto no Windows quanto no Linux.
 
-## Invariants
+## Invariantes
 
-Identifiers are crate-local (`TEE-*`) and intentionally do **not** reuse the
-repository's governed canonical ID spaces (`I6xx`, `I-xx`).
+Os identificadores são locais ao crate (`TEE-*`) e intencionalmente **não** reutilizam os
+espaços de IDs canônicos governados do repositório (`I6xx`, `I-xx`).
 
-| ID | Statement |
+| ID | Declaração |
 |---|---|
-| `TEE-01` | `report_data` is exactly 64 bytes: domain-tagged BLAKE3 in the first 32, zeros in the last 32, deterministically derived. |
-| `TEE-02` | An RTMR extension is `SHA-384(previous \|\| new)` over full 48-byte operands — never truncated, never reordered. |
-| `TEE-03` | Collateral that did not come from a live PCCS fetch is reported as `degraded` and is never classified `Fresh`. |
-| `TEE-04` | A quote whose `MRTD`, RTMRs or `report_data` disagree with a recorded `ProvenanceBinding` is rejected, naming the field that moved. |
+| `TEE-01` | `report_data` tem exatamente 64 bytes: BLAKE3 com tag de domínio nos primeiros 32 e zeros nos últimos 32, derivado deterministicamente. |
+| `TEE-02` | Uma extensão RTMR é `SHA-384(previous \|\| new)` sobre operandos completos de 48 bytes — nunca truncada, nunca reordenada. |
+| `TEE-03` | Colateral que não veio de uma busca PCCS ao vivo é reportado como `degraded` e nunca é classificado como `Fresh`. |
+| `TEE-04` | Um quote cujos `MRTD`, RTMRs ou `report_data` divirjam de um `ProvenanceBinding` registrado é rejeitado, nomeando o campo que mudou. |
 
-## Usage
+## Uso
 
 ```rust,no_run
 use std::time::Duration;
@@ -164,11 +158,11 @@ match verifier.verify(&quote) {
 # }
 ```
 
-`TdxVerifier` also exposes `verify_async` for use inside an existing async
-runtime; the synchronous `verify` returns `TeeError::NestedRuntime` rather than
-panicking when called from within one. A `network_timeout` of zero disables the
-network path entirely, which is how strictly offline operation is expressed.
+`TdxVerifier` também expõe `verify_async` para uso dentro de um runtime assíncrono existente;
+o método síncrono `verify` retorna `TeeError::NestedRuntime` em vez de entrar em pânico quando
+chamado dentro de um. Um `network_timeout` igual a zero desabilita completamente o caminho de
+rede, expressando operação estritamente offline.
 
-## License
+## Licença
 
-`MIT OR Apache-2.0`, matching the rest of the tree.
+`MIT OR Apache-2.0`, acompanhando o restante da árvore.

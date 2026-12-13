@@ -1,5 +1,3 @@
-import { Dialog, DialogRef } from '@angular/cdk/dialog';
-import { OverlayContainer } from '@angular/cdk/overlay';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { App } from './app';
@@ -11,6 +9,7 @@ import { MelodicContourD3 } from './components/melodic-contour-d3';
 import { SCRIPT_VIEWER_DIALOG_TITLE_ID, ScriptViewerModal } from './components/script-viewer-modal';
 import { SmithWatermanView } from './components/smith-waterman-view';
 import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
+import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog';
 
 function assertAllControlsLabeled(root: HTMLElement, expectedCount: number): void {
   const controls = Array.from(root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select'));
@@ -35,30 +34,36 @@ describe('Melodic Lab Accessibility', () => {
   });
 
   afterEach(() => {
-    const dialog = TestBed.inject(Dialog, null, { optional: true });
+    const dialog = TestBed.inject(NativeDialogService, null, { optional: true });
     dialog?.closeAll();
   });
 
-  describe('CDK Dialog modals', () => {
-    it('opens CustomBenchmarkModal in CDK overlay with dialog ARIA attributes and Escape dismissal', async () => {
+  describe('Native <dialog> modals', () => {
+    it('opens CustomBenchmarkModal in native <dialog> with ARIA attributes, Escape dismissal, and focus restoration', async () => {
       await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
       const fixture = TestBed.createComponent(App);
       fixture.detectChanges();
 
-      const overlayContainer = TestBed.inject(OverlayContainer);
+      const opener = (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>(
+        'button[aria-label="Abrir Comparador de Entrada Personalizada"]',
+      );
+      expect(opener).toBeTruthy();
+      opener?.focus();
+      expect(document.activeElement).toBe(opener);
+
       const dialogRef = await fixture.componentInstance.openCustomModal();
       fixture.detectChanges();
 
-      const container = overlayContainer.getContainerElement().querySelector('cdk-dialog-container');
-      expect(container).toBeTruthy();
-      expect(container?.getAttribute('role')).toBe('dialog');
-      expect(container?.getAttribute('aria-modal')).toBe('true');
-      expect(container?.getAttribute('aria-labelledby')).toBe(CUSTOM_BENCHMARK_DIALOG_TITLE_ID);
+      const dialog = document.querySelector<HTMLDialogElement>('dialog.melodic-dialog');
+      expect(dialog).toBeTruthy();
+      expect(dialog?.hasAttribute('open')).toBe(true);
+      expect(dialog?.getAttribute('aria-modal')).toBe('true');
+      expect(dialog?.getAttribute('aria-labelledby')).toBe(CUSTOM_BENCHMARK_DIALOG_TITLE_ID);
 
-      const title = container?.querySelector(`#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`);
+      const title = dialog?.querySelector(`#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`);
       expect(title?.textContent).toContain('Comparador Melódico Personalizado');
 
-      const closeBtn = container?.querySelector<HTMLButtonElement>(
+      const closeBtn = dialog?.querySelector<HTMLButtonElement>(
         'button[aria-label="Fechar comparador melódico personalizado"]',
       );
       expect(closeBtn).toBeTruthy();
@@ -68,32 +73,33 @@ describe('Melodic Lab Accessibility', () => {
         closed = true;
       });
 
-      document.body.dispatchEvent(
+      document.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }),
       );
       fixture.detectChanges();
       expect(closed).toBe(true);
+      expect(document.querySelector('dialog.melodic-dialog')).toBeNull();
+      expect(document.activeElement).toBe(opener);
     });
 
-    it('opens ScriptViewerModal in CDK overlay with dialog ARIA attributes and labeled close button', async () => {
+    it('opens ScriptViewerModal in native <dialog> with ARIA attributes, backdrop dismissal, and labeled close button', async () => {
       await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
       const fixture = TestBed.createComponent(App);
       fixture.detectChanges();
 
-      const overlayContainer = TestBed.inject(OverlayContainer);
       const dialogRef = await fixture.componentInstance.openScriptModal();
       fixture.detectChanges();
 
-      const container = overlayContainer.getContainerElement().querySelector('cdk-dialog-container');
-      expect(container).toBeTruthy();
-      expect(container?.getAttribute('role')).toBe('dialog');
-      expect(container?.getAttribute('aria-modal')).toBe('true');
-      expect(container?.getAttribute('aria-labelledby')).toBe(SCRIPT_VIEWER_DIALOG_TITLE_ID);
+      const dialog = document.querySelector<HTMLDialogElement>('dialog.melodic-dialog');
+      expect(dialog).toBeTruthy();
+      expect(dialog?.hasAttribute('open')).toBe(true);
+      expect(dialog?.getAttribute('aria-modal')).toBe('true');
+      expect(dialog?.getAttribute('aria-labelledby')).toBe(SCRIPT_VIEWER_DIALOG_TITLE_ID);
 
-      const title = container?.querySelector(`#${SCRIPT_VIEWER_DIALOG_TITLE_ID}`);
+      const title = dialog?.querySelector(`#${SCRIPT_VIEWER_DIALOG_TITLE_ID}`);
       expect(title?.textContent).toContain('arkhe_melodic_pipeline.py');
 
-      const closeBtn = container?.querySelector<HTMLButtonElement>(
+      const closeBtn = dialog?.querySelector<HTMLButtonElement>(
         'button[aria-label="Fechar visualizador do script Python"]',
       );
       expect(closeBtn).toBeTruthy();
@@ -105,13 +111,27 @@ describe('Melodic Lab Accessibility', () => {
       closeBtn?.click();
       fixture.detectChanges();
       expect(closed).toBe(true);
+      expect(document.querySelector('dialog.melodic-dialog')).toBeNull();
+
+      // Re-open and verify backdrop click dismissal
+      const dialogRef2 = await fixture.componentInstance.openScriptModal();
+      fixture.detectChanges();
+      let closedByBackdrop = false;
+      dialogRef2.closed.subscribe(() => {
+        closedByBackdrop = true;
+      });
+      const dialog2 = document.querySelector<HTMLDialogElement>('dialog.melodic-dialog');
+      dialog2?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      fixture.detectChanges();
+      expect(closedByBackdrop).toBe(true);
+      expect(document.querySelector('dialog.melodic-dialog')).toBeNull();
     });
 
-    it('injects DialogRef in ScriptViewerModal and closes on close button click', async () => {
+    it('injects NativeDialogRef in ScriptViewerModal and closes on close button click', async () => {
       const closeSpy = vi.fn();
       await TestBed.configureTestingModule({
         imports: [ScriptViewerModal],
-        providers: [{ provide: DialogRef, useValue: { close: closeSpy } }],
+        providers: [{ provide: NativeDialogRef, useValue: { close: closeSpy } }],
       }).compileComponents();
 
       const fixture = TestBed.createComponent(ScriptViewerModal);
@@ -136,7 +156,7 @@ describe('Melodic Lab Accessibility', () => {
     it('labels all 6 melody inputs in CustomBenchmarkModal', async () => {
       await TestBed.configureTestingModule({
         imports: [CustomBenchmarkModal],
-        providers: [{ provide: DialogRef, useValue: { close: vi.fn() } }],
+        providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
       }).compileComponents();
       const fixture = TestBed.createComponent(CustomBenchmarkModal);
       fixture.detectChanges();

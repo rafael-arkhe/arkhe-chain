@@ -1,4 +1,4 @@
-arkhe-state::resume returns Resume::Unavailable(UnavailableReason::NotImplemented) for Kind::Atomic
-and Resume::Unavailable(UnavailableReason::NotConfigured) for unconfigured Kind::Journal.
-atomic::Step and journal::Tx are identifiers only.
-formal/spec/resume.tla is TLC-checked in CI and validated against deterministic Rust traces via formal/arkhe-tla-trace.
+arkhe-state::resume returns Resume::Unavailable(UnavailableReason::NotImplemented) for Kind::Atomic,
+Resume::Unavailable(UnavailableReason::NotConfigured | StorageError) for Kind::Journal without a valid PostgreSQL connection, and Resume::Journal when connected.
+arkhe-state::resume_from deterministically recovers fenced checkpoints from durable Kind::Atomic and Kind::Journal stores, returning ResumeOutcome::Empty, ResumeOutcome::Recovered, or StateError.
+formal/spec/resume.tla is TLC-checked in CI and validated against deterministic Rust traces for both resume() and resume_from() via formal/arkhe-tla-trace.

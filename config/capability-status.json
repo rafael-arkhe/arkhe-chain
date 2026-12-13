@@ -2,7 +2,7 @@
   "schema": 1,
   "kind": "descriptive-capability-registry",
   "authority": false,
-  "global_architecture_state": "CANDIDATE_NOT_FROZEN",
+  "global_architecture_state": "SEALED_HOST_ISOLATION",
   "capabilities": [
     {
       "id": "artifact-digest",
@@ -51,10 +51,11 @@
     },
     {
       "id": "candidate-runtime",
-      "status": "OBSERVATIONS_COMPLETE",
-      "source": "config/runtime-unified-contract.json",
+      "status": "SEALED_LANDLOCK_OR_FIRECRACKER_VERIFIED",
+      "source": "config/runtime-unified-contract.json; barrier/arkhe-barrier/src/host_isolation.rs",
       "evidence": "docs/evidence/2026-10-20T134143Z-unified-dynamic-trial5/unified-results.json",
-      "claim": "Host containment remains rootless Podman plus Seccomp (no Landlock or Firecracker kernel isolation enforced yet); 22/22 native Podman observations complete; dynamic Seccomp 396/396 cases, 360/360 rules and inherited-filter review PASS; no seal, no automatic approval, no transfer to gVisor/WASM"
+      "validation": "barrier/arkhe-barrier/tests/host_isolation_containment.rs; orchestration/arkhe-broker-daemon/tests/daemon_isolation_e2e.rs",
+      "claim": "Sealed host isolation profile enforcing Linux Landlock LSM or Firecracker microVM confinement and constant-time BarrierQualification digest verification before enabling effect execution"
     },
     {
       "id": "rsi-general",

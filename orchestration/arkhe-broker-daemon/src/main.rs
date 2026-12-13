@@ -1,23 +1,27 @@
 //! `arkhe-broker-daemon` — isolated broker daemon binary.
 //!
 //! Runs under a dedicated non-root OS UID, connects to PostgreSQL with the
-//! restricted `arkhe_broker_execute` role, serves the `SO_PEERCRED`-authenticated
-//! Unix socket kill switch, recovers `arkhe-state` checkpoints on startup,
-//! spawns the asynchronous reconciler worker, and processes fenced jobs.
+//! restricted `arkhe_broker_execute` role, enforces Linux Landlock LSM or
+//! Firecracker microVM host isolation and sealed `BarrierQualification` digest
+//! verification, signs operational receipts via a non-exportable KMS/HSM signer
+//! handle, serves the `SO_PEERCRED`-authenticated Unix socket kill switch,
+//! recovers `arkhe-state` checkpoints on startup, spawns the asynchronous
+//! reconciler worker, and processes fenced jobs through configured external
+//! provider adapters (failing closed on unmapped actions/scopes).
 
-use arkhe_barrier::container::OsPreemptionDriver;
+use arkhe_barrier::{container::OsPreemptionDriver, enforce_host_isolation};
 use arkhe_broker_daemon::{
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, ProcessOutcome},
     kill_switch::{serve_unix_socket_with_shutdown, KillSwitchController},
-    providers::HttpProviderAdapter,
+    kms::{BrokerReceiptSigner, KmsSignerConfig},
+    providers::ProviderAdapterRegistry,
     queue::PgBrokerDispatchStore,
     reconciler::ReconcilerWorker,
 };
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
 use arkhe_supervisor::WorkerSupervisor;
 use clap::Parser;
-use ed25519_dalek::SigningKey;
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -26,18 +30,24 @@ use std::{
 
 #[derive(Parser)]
 #[command(
-    about = "Isolated Arkhe broker daemon with OS barrier, capability gate, and async reconciliation"
+    about = "Isolated Arkhe broker daemon with OS barrier, capability gate, KMS custody, provider adapters, and async reconciliation"
 )]
 struct Args {
     /// Path to operator-owned BrokerDaemonConfig JSON file.
     #[arg(long)]
     config: PathBuf,
-    /// Path to 32-byte hex Ed25519 broker receipt signing key (owner-only 0600).
+    /// External KMS/HSM signing endpoint URL (overrides config.kms_signer / ARKHE_BROKER_KMS_URL).
     #[arg(long)]
-    signing_key: PathBuf,
-    /// Path to sealed runtime-unified-contract.json verified against BarrierQualification on startup.
+    kms_url: Option<String>,
+    /// Non-exportable KMS/HSM key handle ID (overrides config.kms_signer / ARKHE_BROKER_KMS_KEY_ID).
     #[arg(long)]
-    runtime_contract: Option<PathBuf>,
+    kms_key_id: Option<String>,
+    /// Pinned 32-byte Ed25519 KMS public key hex (overrides config.kms_signer / ARKHE_BROKER_KMS_PUBLIC_KEY_HEX).
+    #[arg(long)]
+    kms_public_key_hex: Option<String>,
+    /// Optional env var name holding the KMS bearer token (overrides config.kms_signer / ARKHE_BROKER_KMS_TOKEN_ENV).
+    #[arg(long)]
+    kms_token_env: Option<String>,
     /// Process at most one job and exit (useful for supervised oneshot execution).
     #[arg(long, default_value_t = false)]
     once: bool,
@@ -46,28 +56,59 @@ struct Args {
     heartbeat_file: Option<PathBuf>,
 }
 
-fn load_signing_key(path: &PathBuf) -> Result<SigningKey, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(path)
-            .map_err(|e| format!("signing key {} inaccessible: {e}", path.display()))?;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "signing key {} permissions {:o} are too permissive (must be 0600)",
-                path.display(),
-                mode
-            ));
-        }
-    }
-    let raw =
-        std::fs::read_to_string(path).map_err(|e| format!("failed to read signing key: {e}"))?;
-    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid hex signing key: {e}"))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "signing key must be 32 bytes".to_owned())?;
-    Ok(SigningKey::from_bytes(&arr))
+fn resolve_kms_signer(
+    args: &Args,
+    config: &BrokerDaemonConfig,
+) -> Result<Arc<dyn BrokerReceiptSigner>, String> {
+    let endpoint_url = args
+        .kms_url
+        .clone()
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_URL").ok())
+        .or_else(|| config.kms_signer.as_ref().map(|c| c.endpoint_url.clone()))
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            "FAIL_CLOSED: KMS/HSM signer endpoint is required (--kms-url, ARKHE_BROKER_KMS_URL, or config.kms_signer.endpoint_url)"
+                .to_owned()
+        })?;
+    let key_id = args
+        .kms_key_id
+        .clone()
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_KEY_ID").ok())
+        .or_else(|| config.kms_signer.as_ref().map(|c| c.key_id.clone()))
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            "FAIL_CLOSED: KMS/HSM key_id is required (--kms-key-id, ARKHE_BROKER_KMS_KEY_ID, or config.kms_signer.key_id)"
+                .to_owned()
+        })?;
+    let public_key_hex = args
+        .kms_public_key_hex
+        .clone()
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_PUBLIC_KEY_HEX").ok())
+        .or_else(|| config.kms_signer.as_ref().map(|c| c.public_key_hex.clone()))
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            "FAIL_CLOSED: KMS/HSM public_key_hex is required (--kms-public-key-hex, ARKHE_BROKER_KMS_PUBLIC_KEY_HEX, or config.kms_signer.public_key_hex)"
+                .to_owned()
+        })?;
+    let bearer_token_env = args
+        .kms_token_env
+        .clone()
+        .or_else(|| std::env::var("ARKHE_BROKER_KMS_TOKEN_ENV").ok())
+        .or_else(|| {
+            config
+                .kms_signer
+                .as_ref()
+                .and_then(|c| c.bearer_token_env.clone())
+        })
+        .filter(|v| !v.trim().is_empty());
+
+    let kms_cfg = KmsSignerConfig {
+        endpoint_url,
+        key_id,
+        public_key_hex,
+        bearer_token_env,
+    };
+    kms_cfg.build_signer()
 }
 
 fn unix_now() -> i64 {
@@ -102,7 +143,11 @@ async fn main() {
         let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
     }
     if let Err(err) = res {
-        tracing::error!(service = "arkhe-broker-daemon", error = %err, "arkhe-broker-daemon exited with error");
+        tracing::error!(
+            service = "arkhe-broker-daemon",
+            error = %err,
+            "arkhe-broker-daemon exited with error"
+        );
         std::process::exit(1);
     }
 }
@@ -114,24 +159,48 @@ async fn run() -> Result<(), String> {
     let config: BrokerDaemonConfig =
         serde_json::from_str(&raw_cfg).map_err(|e| format!("invalid daemon config: {e}"))?;
 
-    // 1. Verify OS UID isolation, credential directory permissions, signing key,
-    //    and sealed BarrierQualification against rootless Podman + Seccomp contract.
+    // 1. Verify OS UID isolation, credential directory permissions, sealed
+    //    BarrierQualification digest, host kernel isolation, and KMS signer handle.
     let uid = config.verify_process_isolation()?;
-    let signing_key = load_signing_key(&args.signing_key)?;
-    let contract_path = args
-        .runtime_contract
-        .or_else(|| config.runtime_contract_path.clone())
-        .unwrap_or_else(|| PathBuf::from("config/runtime-unified-contract.json"));
-    let qualification_digest =
-        config.verify_barrier_qualification_startup(&contract_path, unix_now())?;
+    if config.sealed_qualification_digest_hex.is_none() {
+        return Err(
+            "FAIL_CLOSED: sealed_qualification_digest_hex is required in BrokerDaemonConfig"
+                .to_owned(),
+        );
+    }
+    config.verify_sealed_qualification()?;
+    let host_policy = config.host_isolation.as_ref().ok_or_else(|| {
+        "FAIL_CLOSED: host_isolation (landlock_lsm or firecracker_micro_vm) is required in BrokerDaemonConfig"
+            .to_owned()
+    })?;
+    let isolation_attestation = enforce_host_isolation(host_policy)?;
+    let receipt_signer = resolve_kms_signer(&args, &config)?;
 
-    // 2. Bind concrete external provider adapters using credentials from 0700 credential_dir.
-    let provider_adapter = Arc::new(HttpProviderAdapter::from_config(&config)?);
+    // 2. Build configurable external provider adapter registry (fail-closed on unmapped actions).
+    let allow_loopback_http = matches!(
+        std::env::var("ARKHE_BROKER_ALLOW_LOOPBACK_HTTP")
+            .ok()
+            .as_deref(),
+        Some("1") | Some("true")
+    );
+    let provider_registry = Arc::new(ProviderAdapterRegistry::from_configs(
+        &config.providers,
+        config.credential_dir.as_deref(),
+        allow_loopback_http,
+    )?);
 
     // 3. Connect to PostgreSQL under the restricted arkhe_broker_execute role.
     let db_url = std::env::var("ARKHE_BROKER_DATABASE_URL")
         .map_err(|_| "ARKHE_BROKER_DATABASE_URL is required".to_owned())?;
     let store = Arc::new(PgBrokerDispatchStore::connect(&db_url, &config.tenant_id).await?);
+
+    // 4. Open persisted kill switch (fail-closed conservative Halted on brand-new DB)
+    //    and start restricted SO_PEERCRED Unix socket listener.
+    let kill_switch = Arc::new(KillSwitchController::open(
+        &config.kill_switch_db_path,
+        InitialKillSwitchMode::Halted,
+    )?);
+    let driver = Arc::new(OsPreemptionDriver);
 
     let drain_timeout = std::env::var("ARKHE_BROKER_SHUTDOWN_TIMEOUT_MS")
         .ok()
@@ -140,28 +209,24 @@ async fn run() -> Result<(), String> {
         .map(Duration::from_millis)
         .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
 
-    // 4. Open persisted kill switch (fail-closed conservative Halted on brand-new DB)
-    //    and start restricted SO_PEERCRED Unix socket listener under WorkerSupervisor.
-    let kill_switch = Arc::new(KillSwitchController::open(
-        &config.kill_switch_db_path,
-        InitialKillSwitchMode::Halted,
-    )?);
-    let driver = Arc::new(OsPreemptionDriver);
-    let mut supervisor = WorkerSupervisor::new(drain_timeout);
+    let supervisor = WorkerSupervisor::new(drain_timeout);
+    let shutdown_token = supervisor.shutdown_token();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
     let ks_task = serve_unix_socket_with_shutdown(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
         driver.clone(),
-        supervisor.shutdown_token(),
+        shutdown_token.clone(),
     )
     .await?;
-    supervisor.track("ks_task", ks_task);
 
-    // 5. Recover in-flight checkpoints from arkhe-state and start async reconciler.
+    // 5. Recover in-flight checkpoints from arkhe-state and start async reconciler
+    //    bound to the configured ProviderAdapterRegistry.
     let reconciler = Arc::new(ReconcilerWorker::new(
         store.clone(),
-        provider_adapter.clone(),
+        provider_registry.clone(),
         config.state_kind,
         config.state_path.clone(),
         config.max_reconcile_attempts,
@@ -170,6 +235,9 @@ async fn run() -> Result<(), String> {
     tracing::info!(
         event = "broker_daemon_started",
         uid,
+        isolation_backend = %isolation_attestation.backend,
+        kms_key_id = receipt_signer.key_id().unwrap_or("unknown"),
+        provider_adapters = provider_registry.len(),
         recovered_uncertain = recovered.len(),
         providers = provider_adapter.provider_count(),
         qualification_digest = %hex::encode(qualification_digest),
@@ -181,28 +249,29 @@ async fn run() -> Result<(), String> {
         Duration::from_millis(config.reconcile_interval_ms),
     );
 
-    // 6. Run broker dispatch loop under WorkerSupervisor.
-    let daemon = Arc::new(BrokerDaemon::new(
+    // 6. Run broker dispatch loop bound to ProviderAdapterRegistry & KMS signer.
+    let daemon = BrokerDaemon::new_with_signer(
         config,
         store,
         kill_switch,
-        provider_adapter,
+        provider_registry,
         driver,
-        signing_key,
-    ));
+        receipt_signer,
+    );
 
     if args.once {
-        let outcome = daemon.process_one(unix_now()).await;
-        if let Ok(ref out) = outcome {
+        let result = daemon.process_one(unix_now()).await;
+        if let Ok(ref outcome) = result {
             tracing::info!(
                 event = "oneshot_complete",
-                outcome = ?out,
+                outcome = ?outcome,
                 "broker oneshot job complete"
             );
         }
+        let _ = shutdown_tx.send(true);
         supervisor.trigger_shutdown();
-        let _ = supervisor.drain().await;
-        return outcome.map(|_| ());
+        arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+        return result.map(|_| ());
     }
 
     let heartbeat_file = args.heartbeat_file.or_else(|| {
@@ -214,41 +283,42 @@ async fn run() -> Result<(), String> {
     });
 
     touch_heartbeat(heartbeat_file.as_deref());
+    let shutdown = arkhe_broker_daemon::shutdown_signal();
+    tokio::pin!(shutdown);
 
-    let daemon_loop = Arc::clone(&daemon);
-    supervisor.spawn("dispatch_loop", move |shutdown| async move {
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => {
-                    break;
-                }
-                res = daemon_loop.process_one(unix_now()) => {
-                    match res {
-                        Ok(ProcessOutcome::Idle) => {
-                            touch_heartbeat(heartbeat_file.as_deref());
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                        }
-                        Ok(outcome) => {
-                            touch_heartbeat(heartbeat_file.as_deref());
-                            tracing::info!(
-                                event = "job_processed",
-                                outcome = ?outcome,
-                                "broker job processed"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                service = "arkhe-broker-daemon",
-                                error = %err,
-                                "arkhe-broker-daemon dispatch error"
-                            );
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                let _ = shutdown_tx.send(true);
+                supervisor.trigger_shutdown();
+                break;
+            }
+            res = daemon.process_one(unix_now()) => {
+                match res {
+                    Ok(ProcessOutcome::Idle) => {
+                        touch_heartbeat(heartbeat_file.as_deref());
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    Ok(outcome) => {
+                        touch_heartbeat(heartbeat_file.as_deref());
+                        tracing::info!(
+                            event = "job_processed",
+                            outcome = ?outcome,
+                            "broker job processed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            service = "arkhe-broker-daemon",
+                            error = %err,
+                            "arkhe-broker-daemon dispatch error"
+                        );
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
             }
         }
-    });
+    }
 
     let report = supervisor.wait_for_shutdown_and_drain().await;
     if !report.is_clean() {
