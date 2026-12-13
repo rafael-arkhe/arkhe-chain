@@ -39,6 +39,10 @@ pub use safety_client::{
     PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
     SafetyPlaneStatus, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
+pub use safety_plane_client::{
+    SafetyPlaneIpcClient, SafetyPlaneReceipt, SafetyPlaneStatus as SafetyPlaneIpcStatus,
+    DEFAULT_SAFETY_PLANE_TIMEOUT_MS, SAFETY_PLANE_SOCKET_ENV, SAFETY_PLANE_TIMEOUT_MS_ENV,
+};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -321,6 +325,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     enforce_capability_gate: bool,
     capability_checker: Option<Arc<dyn CapabilityChecker>>,
     safety_plane_client: Option<Arc<dyn SafetyPlaneClient>>,
+    safety_plane_ipc_client: Option<Arc<SafetyPlaneIpcClient>>,
     safety_state: EStopState,
     emergency_stop: bool,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
@@ -378,6 +383,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: false,
             capability_checker: None,
             safety_plane_client: None,
+            safety_plane_ipc_client: None,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -460,6 +466,23 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     pub fn with_safety_plane_client(mut self, client: Arc<dyn SafetyPlaneClient>) -> Self {
         self.safety_plane_client = Some(client);
         self
+    }
+
+    /// Attach a live fail-closed `SafetyPlaneIpcClient` talking to `safety_plane_daemon`
+    /// over a Unix domain socket (`CG-1`, `CG-5`).
+    pub fn with_safety_plane_ipc_client(mut self, client: Arc<SafetyPlaneIpcClient>) -> Self {
+        self.safety_plane_ipc_client = Some(client);
+        self
+    }
+
+    /// Convenience builder attaching a `SafetyPlaneIpcClient` for the given Unix socket path.
+    pub fn with_safety_plane_socket(self, socket_path: PathBuf, timeout: Duration) -> Self {
+        self.with_safety_plane_ipc_client(Arc::new(SafetyPlaneIpcClient::new(socket_path, timeout)))
+    }
+
+    /// Read-only access to the attached `SafetyPlaneIpcClient`, if configured.
+    pub fn safety_plane_ipc_client(&self) -> Option<&Arc<SafetyPlaneIpcClient>> {
+        self.safety_plane_ipc_client.as_ref()
     }
 
     /// Phase 1 (pre-dispatch) fail-closed actuation check against `arkhe-safety-daemon` (`CG-1`, `CG-5`).
@@ -565,6 +588,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: false,
             capability_checker: None,
             safety_plane_client: None,
+            safety_plane_ipc_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -594,6 +618,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: true,
             capability_checker: None,
             safety_plane_client: None,
+            safety_plane_ipc_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -943,6 +968,17 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             return AuthorizationDecision::Reject {
                 reason: "emergency stop".into(),
             };
+        }
+        if let Some(client) = &self.safety_plane_ipc_client {
+            if let Err(err) = client.pre_dispatch_blocking(
+                &intent.digest().to_hex(),
+                intent_action_name(&intent.intent_type),
+                &intent.requested_by,
+            ) {
+                return AuthorizationDecision::Reject {
+                    reason: format!("safety plane pre-dispatch rejected: {err}"),
+                };
+            }
         }
         if let Err(err) = self.agi_gate.ensure_available() {
             return AuthorizationDecision::Reject {
@@ -1651,6 +1687,18 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 }
             }
         }
+        if let Some(client) = &self.safety_plane_ipc_client {
+            if let Err(err) = client
+                .pre_dispatch(
+                    &intent.digest().to_hex(),
+                    intent_action_name(&intent.intent_type),
+                    &intent.requested_by,
+                )
+                .await
+            {
+                return reject(&format!("safety plane pre-dispatch rejected: {err}"));
+            }
+        }
         if let Err(err) = self.agi_gate.check(metrics) {
             return reject(&format!("AGI formal gate rejected: {err}"));
         }
@@ -1829,7 +1877,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } else {
                 None
             };
-        self.authorize_checked_with_proof(
+        let (decision, outcomes) = self.authorize_checked_with_proof(
             intent,
             Some(worker),
             policy,
@@ -1838,7 +1886,24 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             now,
             true,
             attestation,
-        )
+        );
+        if let (Some(client), AuthorizationDecision::Allow { authorization_ref }) =
+            (&self.safety_plane_ipc_client, &decision)
+        {
+            if let Err(err) = client
+                .record_post_execution(
+                    &intent.digest().to_hex(),
+                    &authorization_ref.to_hex(),
+                    "ALLOW",
+                )
+                .await
+            {
+                return reject(&format!(
+                    "safety plane post-execution receipt failed: {err}"
+                ));
+            }
+        }
+        (decision, outcomes)
     }
 
     fn authorize_checked(
@@ -2047,6 +2112,7 @@ pub mod governed_execution;
 pub mod host_telemetry;
 pub mod kill_switch_model;
 pub mod safety_client;
+pub mod safety_plane_client;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;

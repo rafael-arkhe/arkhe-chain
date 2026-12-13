@@ -1607,6 +1607,10 @@ name = "arkhe-gate"
 version = "0.1.0"
 dependencies = [
  "arkhe-safety-core",
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
