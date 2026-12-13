@@ -276,8 +276,7 @@ fn http_execution_rpc_sends_bearer_token_and_maps_401_to_gateway_auth() {
         ChainError::GatewayAuth
     );
     assert_eq!(
-        HttpExecutionRpc::new(&endpoint)
-            .with_bearer_token("good-token")
+        HttpExecutionRpc::with_bearer_token(&endpoint, "good-token")
             .execution_hash(1)
             .unwrap(),
         [0xef; 32]
