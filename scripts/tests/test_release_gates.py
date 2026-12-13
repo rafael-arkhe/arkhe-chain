@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -31,6 +32,10 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.SALESFORCE_ROOT_WORKFLOW_REL,
         rg.SALESFORCE_OPERATIONS_REL,
         rg.SALESFORCE_IMPLEMENTATION_REL,
+        rg.ONPREM_PROFILE_REL,
+        rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
+        rg.WINDOWS_RELEASE_WORKFLOW_REL,
+        rg.WINDOWS_MSI_WORKFLOW_REL,
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
         "integration/arkhe-crm-bridge/Cargo.toml",
@@ -103,10 +108,81 @@ class ReleaseGatesTests(unittest.TestCase):
 
         # All external gates remain OPEN while code readiness is READY
         gates = manifest["gates"]
-        for gate_id in ("M1", "M4", "salesforce_crm_bridge"):
+        for gate_id in (
+            "M1",
+            "M4",
+            "salesforce_crm_bridge",
+            "onprem_operational_signoffs",
+            "windows_signed_release",
+        ):
             self.assertEqual(gates[gate_id]["code_readiness"]["status"], "READY", msg=gate_id)
             self.assertEqual(gates[gate_id]["external_evidence"]["status"], "OPEN", msg=gate_id)
             self.assertEqual(gates[gate_id]["overall_status"], "OPEN", msg=gate_id)
+
+        # Tiered release policy separates Technical Preview from Commercial GA
+        tiers = manifest["release_tier"]
+        tp = tiers["technical_preview"]
+        ga = tiers["commercial_ga"]
+        self.assertFalse(tp["claims_production_readiness"])
+        self.assertEqual(tp["code_readiness"]["status"], "READY")
+        self.assertTrue(tp["code_readiness"]["windows_workflows_sha_pinned"])
+        self.assertTrue(tp["code_readiness"]["cosign_oidc_attestation_configured"])
+        self.assertTrue(tp["code_readiness"]["windows_msi_marked_unsigned_preview"])
+        self.assertEqual(tp["external_evidence"]["blocking_gates"], ["M1"])
+        self.assertFalse(tp["eligible"])
+        self.assertEqual(tp["status"], "OPEN")
+
+        self.assertTrue(ga["claims_production_readiness"])
+        self.assertEqual(ga["onprem_signoffs"]["required_count"], 6)
+        self.assertEqual(ga["onprem_signoffs"]["completed_count"], 0)
+        self.assertEqual(ga["onprem_signoffs"]["status"], "OPEN")
+        self.assertFalse(ga["eligible"])
+        self.assertEqual(ga["status"], "OPEN")
+
+    def test_freshness_check_fails_when_release_workflow_changes_without_status_md_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            wf_path = repo / rg.WINDOWS_RELEASE_WORKFLOW_REL
+            wf_path.write_text(wf_path.read_text(encoding="utf-8") + "\n# simulated workflow tweak\n", encoding="utf-8")
+            _, errors = rg.run_all_checks(repo)
+            self.assertTrue(any("freshness drift" in e for e in errors), msg=errors)
+
+    def test_freshness_check_fails_when_manifest_changes_without_status_md_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            # Add valid third-party Gate 0 report and update manifest, but leave docs/STATUS.md stale
+            report_path = repo / "docs/evidence/2026-12-12-ext-audit/GATE0-REPORT-ext-partner.md"
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(_valid_gate0_report_text(), encoding="utf-8")
+            manifest = rg.build_release_gate_manifest(repo)
+            (repo / rg.MANIFEST_REL).write_text(rg.format_manifest_json(manifest), encoding="utf-8")
+            _, errors = rg.run_all_checks(repo)
+            self.assertTrue(any("freshness drift" in e for e in errors), msg=errors)
+
+    def test_unpinned_windows_workflow_marks_technical_preview_code_not_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            wf_path = repo / rg.WINDOWS_MSI_WORKFLOW_REL
+            text, replaced = re.subn(
+                r"taiki-e/install-action@[0-9a-f]{40}",
+                "taiki-e/install-action@v2",
+                wf_path.read_text(encoding="utf-8"),
+            )
+            self.assertGreaterEqual(replaced, 1)
+            wf_path.write_text(text, encoding="utf-8")
+            manifest = rg.build_release_gate_manifest(repo)
+            tp = manifest["release_tier"]["technical_preview"]
+            self.assertFalse(tp["code_readiness"]["windows_workflows_sha_pinned"])
+            self.assertEqual(tp["code_readiness"]["status"], "NOT_READY")
+
+    def test_status_md_rejects_premature_commercial_ga_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            status_path = repo / rg.STATUS_MD_REL
+            text = status_path.read_text(encoding="utf-8") + "\n- Commercial GA fechado e pronto.\n"
+            status_path.write_text(text, encoding="utf-8")
+            _, errors = rg.run_all_checks(repo)
+            self.assertTrue(any("Commercial GA" in e for e in errors), msg=errors)
 
     def test_drift_checker_fails_when_status_md_contradicts_bill_commercial(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -203,6 +279,93 @@ class ReleaseGatesTests(unittest.TestCase):
             self.assertEqual(manifest["gates"]["M4"]["overall_status"], "CLOSED")
             self.assertEqual(manifest["gates"]["salesforce_crm_bridge"]["external_evidence"]["status"], "CLOSED")
             self.assertEqual(manifest["gates"]["salesforce_crm_bridge"]["overall_status"], "CLOSED")
+
+    def test_onprem_signoffs_reject_synthetic_and_close_when_all_six_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            profile_path = repo / rg.ONPREM_PROFILE_REL
+            base_text = profile_path.read_text(encoding="utf-8")
+
+            # Synthetic/author entry must never close a sign-off
+            synthetic_text = base_text.replace(
+                "| Pending CI run on target commit | | |",
+                "| PASS | 2026-12-13T01:00:00Z | rafael-arkhe |",
+                1,
+            )
+            profile_path.write_text(synthetic_text, encoding="utf-8")
+            manifest = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest["gates"]["onprem_operational_signoffs"]["external_evidence"]["completed_signoffs_count"], 0)
+            self.assertEqual(manifest["gates"]["onprem_operational_signoffs"]["overall_status"], "OPEN")
+
+            # Completing all 6 sign-offs with valid UTC timestamps and real operators closes the gate
+            completed_text = base_text
+            for placeholder in (
+                "Pending CI run on target commit",
+                "Pending target host rehearsal",
+                "Pending partner billing close",
+            ):
+                completed_text = completed_text.replace(
+                    f"| {placeholder} | | |",
+                    "| PASS | 2026-12-13T02:00:00Z | Ops Engineer (Acme Corp) |",
+                )
+            profile_path.write_text(completed_text, encoding="utf-8")
+            manifest2 = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest2["gates"]["onprem_operational_signoffs"]["external_evidence"]["completed_signoffs_count"], 6)
+            self.assertEqual(manifest2["gates"]["onprem_operational_signoffs"]["external_evidence"]["status"], "CLOSED")
+            self.assertEqual(manifest2["gates"]["onprem_operational_signoffs"]["overall_status"], "CLOSED")
+
+    def test_windows_signed_release_rejects_synthetic_and_closes_with_valid_attestation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            ev_path = repo / rg.WINDOWS_ATTESTATION_EVIDENCE_REL
+            ev_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # Synthetic attestation must stay OPEN
+            ev_path.write_text(
+                json.dumps(
+                    {
+                        "release_tag": "intra-v0.2.0",
+                        "authenticode_verified": True,
+                        "cosign_attestation_verified": True,
+                        "synthetic": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest["gates"]["windows_signed_release"]["overall_status"], "OPEN")
+
+            # Valid attestation closes the gate
+            ev_path.write_text(
+                json.dumps(
+                    {
+                        "release_tag": "intra-v0.2.0",
+                        "authenticode_verified": True,
+                        "cosign_attestation_verified": True,
+                        "signer": "azure-trusted-signing",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest2 = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest2["gates"]["windows_signed_release"]["code_readiness"]["all_actions_pinned"], True)
+            self.assertEqual(manifest2["gates"]["windows_signed_release"]["external_evidence"]["status"], "CLOSED")
+            self.assertEqual(manifest2["gates"]["windows_signed_release"]["overall_status"], "CLOSED")
+
+    def test_status_md_summary_block_drift_detected_and_synced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            status_path = repo / rg.STATUS_MD_REL
+            text = status_path.read_text(encoding="utf-8")
+            drifted = text.replace("`0/6` aprovações operacionais", "`6/6` aprovações operacionais")
+            status_path.write_text(drifted, encoding="utf-8")
+            _, errors = rg.run_all_checks(repo)
+            self.assertTrue(any("release gate summary block" in e for e in errors), msg=errors)
+
+            manifest = rg.build_release_gate_manifest(repo)
+            rg.sync_status_md(repo, manifest)
+            _, errors_after = rg.run_all_checks(repo)
+            self.assertEqual(errors_after, [], msg=errors_after)
 
 
 if __name__ == "__main__":

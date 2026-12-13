@@ -65,8 +65,6 @@ class EthicsModule:
             verdict = "ALLOW"
             penalty = 0.0
             reasons.append("within frozen norms")
-        else:
-            reasons.append(f"unknown action rejected fail-closed: {action}")
 
         return {
             "verdict": verdict,
