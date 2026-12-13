@@ -48,16 +48,24 @@ describe('CalibrationTabComponent', () => {
     expect(statusBox?.textContent).toContain('Aprova Portão');
 
     const trialsInput = el.querySelector('#cp-trials-input') as HTMLInputElement;
-    expect(trialsInput.classList.contains('preflight-input-border')).toBe(true);
+    expect(trialsInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(trialsInput.classList.contains('arkhe-form-control')).toBe(true);
+    expect(trialsInput.type).toBe('number');
     trialsInput.value = '200';
     trialsInput.dispatchEvent(new Event('input'));
     expect(trialsSpy).toHaveBeenCalledWith('200');
 
     const failuresInput = el.querySelector('#cp-failures-input') as HTMLInputElement;
-    expect(failuresInput.classList.contains('preflight-input-border')).toBe(true);
+    expect(failuresInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(failuresInput.classList.contains('arkhe-form-control')).toBe(true);
+    expect(failuresInput.type).toBe('number');
     failuresInput.value = '3';
     failuresInput.dispatchEvent(new Event('input'));
     expect(failuresSpy).toHaveBeenCalledWith('3');
+
+    const statusRegion = el.querySelector('arkhe-status-region [role="status"]');
+    expect(statusRegion?.getAttribute('aria-live')).toBe('polite');
+    expect(statusRegion?.textContent).toContain('Aprova Portão');
 
     fixture.componentRef.setInput('cpFailures', 10);
     fixture.componentRef.setInput('cpUpperComputed', {
@@ -66,10 +74,6 @@ describe('CalibrationTabComponent', () => {
       passesGate: false,
     });
     fixture.detectChanges();
-    vi.advanceTimersByTime(299);
-    expect(announceSpy).not.toHaveBeenCalled();
-
-    vi.advanceTimersByTime(1);
     expect(announceSpy).toHaveBeenCalledWith(
       expect.stringContaining('Rejeita Portão'),
       'polite'

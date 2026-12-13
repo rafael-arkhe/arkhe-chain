@@ -211,17 +211,8 @@ exceptions = []
 
 [workspaces."rafael-arkhe/arkhe-chain"]
 root = "."
-ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml"]
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "verification/spdx-zk-guest"
-reason = "Alvo guest zkVM (RISC Zero) incompatível com o host Linux padrão"
-ci_workflow = ".github/workflows/security.yml"
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "apps/arkhe-shmup-unity/Tests/Conformance/native"
-reason = "Biblioteca FFI nativa de conformidade Unity compilada com target-dir isolado"
-ci_workflow = ".github/workflows/unity-conformance.yml"
+ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml", ".github/workflows/single-workspace-guard.yml"]
+exceptions = []
 
 [workspaces."rafael-arkhe/arkhe"]
 root = "."

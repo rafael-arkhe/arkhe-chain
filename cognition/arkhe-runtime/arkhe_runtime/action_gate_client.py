@@ -17,11 +17,13 @@ from typing import Any
 from arkhe_runtime.episodic_memory import (
     RECEIPT_ANCHORED_TOPIC0,
     ZERO_BYTES32_HEX,
+    EpisodicMemoryAdapter,
     compute_mmr_root,
     decode_receipt_anchored_log,
     keccak256,
     keccak256_hex,
 )
+from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
 REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
@@ -418,11 +420,12 @@ class LocalActionGateSimulator:
         data_bytes = (
             _encode_bytes32(chat_seed) + _encode_uint256(sequence) + _encode_bytes32(mmr_root)
         )
+        tx_hash = keccak256_hex(f"tx:{sequence}:{receipt_hash}".encode())
         self.logs.append(
             {
                 "address": "0x000000000000000000000000000000000000a11c",
                 "blockNumber": hex(sequence),
-                "transactionHash": keccak256_hex(f"tx:{sequence}:{receipt_hash}".encode()),
+                "transactionHash": tx_hash,
                 "topics": [
                     RECEIPT_ANCHORED_TOPIC0,
                     receipt_hash,
@@ -448,9 +451,61 @@ class LocalActionGateSimulator:
             nonce=nonce,
             prompt=prompt,
             action=action,
+            tx_hash=tx_hash,
         )
 
     def rpc_transport(self, method: str, params: list[Any]) -> Any:
         if method == "eth_getLogs":
             return list(self.logs)
         raise RuntimeError(f"método não suportado pelo simulador local: {method}")
+
+
+class EvmActionGateAdapter:
+    """Adaptador de compatibilidade que expõe o `ActionGateClient` EVM no contrato `wormgraph_client.ActionGateClient`."""
+
+    def __init__(
+        self,
+        client: ActionGateClient,
+        *,
+        episodic_memory: EpisodicMemoryAdapter | None = None,
+    ) -> None:
+        self.client = client
+        self.episodic_memory = episodic_memory
+        self.history: list[ActionGateReceipt] = []
+
+    def execute_action(
+        self,
+        *,
+        goal: str,
+        anchor_state: str,
+        action: str,
+        telemetry: dict[str, Any],
+        step_index: int,
+        causal_parents: tuple[str, ...] = (),
+    ) -> ActionGateExecutionResult:
+        del causal_parents
+        receipt = self.client.execute_action(
+            action=action,
+            goal=goal,
+            anchor=anchor_state,
+            telemetry=telemetry,
+            step_index=step_index,
+        )
+        self.history.append(receipt)
+        if receipt.approved and self.episodic_memory is not None:
+            self.episodic_memory.record_local_metadata(
+                receipt.receipt_hash,
+                action=action,
+                goal=goal,
+                anchor_state=anchor_state,
+                outcome="APPROVED",
+            )
+        return ActionGateExecutionResult(
+            approved=bool(receipt.approved),
+            reason_code=receipt.reason_code,
+            receipt_hash=receipt.receipt_hash if receipt.approved else None,
+            chat_seed=receipt.chat_seed if receipt.approved else None,
+            reply_hash=receipt.reply_hash if receipt.approved else None,
+            reply=("0x" + receipt.reply.hex()) if receipt.approved else "",
+            metadata=receipt.to_dict(),
+        )
