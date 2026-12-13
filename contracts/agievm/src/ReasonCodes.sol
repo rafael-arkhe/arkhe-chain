@@ -48,6 +48,18 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_UNPINNED_SKILL = keccak256("REJECTED_UNPINNED_SKILL");
     bytes32 internal constant REJECTED_REVOKED_SKILL = keccak256("REJECTED_REVOKED_SKILL");
 
+    // Códigos canônicos de verificação duplo fator BN254 + TEE e ciclo de vida de esquemas de prova.
+    bytes32 internal constant REJECTED_DEPRECATED_PROOF_SCHEME =
+        keccak256("REJECTED_DEPRECATED_PROOF_SCHEME");
+    bytes32 internal constant REJECTED_MISSING_TEE_ATTESTATION =
+        keccak256("REJECTED_MISSING_TEE_ATTESTATION");
+    bytes32 internal constant REJECTED_INVALID_TEE_ATTESTATION =
+        keccak256("REJECTED_INVALID_TEE_ATTESTATION");
+    bytes32 internal constant REJECTED_INVALID_ZK_PROOF = keccak256("REJECTED_INVALID_ZK_PROOF");
+
+    bytes32 internal constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 =
+        keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
+
     bytes32 internal constant SCHEME_ECDSA_SECP256K1 = keccak256("ECDSA_SECP256K1");
     bytes32 internal constant SCHEME_EIP1271 = keccak256("EIP1271");
     bytes32 internal constant SCHEME_P256_SECP256R1 = keccak256("P256_SECP256R1");
