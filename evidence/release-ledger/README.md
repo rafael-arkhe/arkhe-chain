@@ -1,0 +1,21 @@
+# Ledger Imutável de Evidências de Release (`evidence/release-ledger/`)
+
+Este diretório armazena exclusivamente pacotes de evidências criptograficamente assinados e verificados offline por [`scripts/verify_release_evidence.py`](../../scripts/verify_release_evidence.py).
+
+## Estrutura por Portão
+
+| Subdiretório | Schema Canônico | Portão de Release |
+|---|---|---|
+| `m1/` | `arkhe-evidence-m1-audit/v1` | `M1` — Auditoria independente Gate 0 (exigido para `Technical Preview` e `Commercial GA`) |
+| `m4/` | `arkhe-evidence-m4-payment/v1` | `M4` — Primeiro cliente pagante externo (`Commercial GA`) |
+| `salesforce/` | `arkhe-evidence-salesforce-sandbox/v1` | `salesforce_crm_bridge` — Validação real em org sandbox (`Commercial GA`) |
+| `windows/` | `arkhe-evidence-windows-release/v1` | `windows_signed_release` — Assinatura Authenticode + Cosign OIDC (`Commercial GA`) |
+| `podman/` | `arkhe-evidence-podman-containment/v1` | `podman_runtime_containment` — Suíte completa de 22 vetores com `runtime_verified: true` (`Commercial GA`) |
+| `onprem/` | `arkhe-evidence-onprem-rehearsals/v1` | `onprem_production_profile` — 6 aprovações operacionais no host do cliente (`Commercial GA`) |
+| `onprem-staging/` | `arkhe-evidence-onprem-rehearsals/v1` (`environment_tier: "ephemeral_staging"`) | Ensaios efêmeros de pré-onboarding (não fecham o portão de produção) |
+
+## Regras de Ingestão (Fail-Closed)
+
+1. Utilize o workflow guiado [`.github/workflows/evidence-intake.yml`](../../.github/workflows/evidence-intake.yml) ou a CLI [`scripts/intake_release_evidence.py`](../../scripts/intake_release_evidence.py) para abrir um pull request verificado.
+2. Nunca envie evidências sintéticas, faturas `draft`, fixtures `gate0-lab` ou autoauditorias do autor (`rafael-arkhe`).
+3. Após ingestão, `config/release-gates.json` e `docs/STATUS.md` são sincronizados automaticamente por `python3 scripts/check_release_gates.py --write-manifest --sync-status`.

@@ -102,6 +102,12 @@ fn fail_closed_without_barrier_grant() {
     assert_eq!(report.health, RingHealth::Healthy);
     assert!(master.all_drives_safe());
     assert!(!master.all_drives_operational());
+
+    let snapshot = master.telemetry_snapshot();
+    assert_eq!(snapshot.transport_kind, "in-memory-simulation");
+    assert!(!snapshot.hardware_connected);
+    assert!(!snapshot.energized);
+    assert!(!snapshot.barrier_permitted);
 }
 
 #[test]
@@ -319,4 +325,162 @@ fn async_sdo_channel_reads_and_writes_coe_objects() {
 
     let r4 = master.try_pop_sdo_response().unwrap();
     assert!(matches!(r4.result, Err(SdoError::ReadOnlyObject { .. })));
+}
+
+#[test]
+fn ethercrab_transport_implements_redundant_ring_and_fails_closed_on_missing_nic() {
+    fn assert_transport<T: arkhe_ethercat_bus::RedundantRingTransport + Send>() {}
+    assert_transport::<arkhe_ethercat_bus::EtherCrabRedundantRing>();
+
+    let cfg = arkhe_ethercat_bus::EtherCrabHardwareConfig::default_1khz(
+        "arkhe_nonexistent_nic0",
+        "arkhe_nonexistent_nic1",
+    );
+    let err = arkhe_ethercat_bus::EtherCrabRedundantRing::connect(cfg)
+        .err()
+        .expect("interface inexistente deve falhar de forma explícita");
+    assert!(matches!(
+        err,
+        arkhe_ethercat_bus::EtherCrabError::InterfaceOpen { .. }
+    ));
+}
+
+#[test]
+fn ethercrab_wire_33dof_frame_packing_wkc_reconciliation_and_dc_offset_reporting() {
+    use arkhe_ethercat_bus::{
+        pack_rx_pdos, reconcile_dual_port_cycle, unpack_tx_pdos, PortExchangeMetrics, RxPdo,
+        TransportMode, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES, WKC_PER_SLAVE,
+    };
+
+    // 1. Empacotamento e desempacotamento real ethercrab-wire de 33 DOF
+    let rx_commands: [RxPdo; DOF_COUNT] = core::array::from_fn(|i| RxPdo {
+        controlword: 0x000F,
+        target_position_rad: (i as f32) * 0.02 - 0.3,
+        target_velocity_rad_s: 0.1 * (i as f32),
+        target_torque_nm: 1.5 + (i as f32) * 0.25,
+        mode_of_operation: OperationMode::CyclicSynchronousPosition as i8,
+    });
+    let mut rx_wire = [0u8; RX_PDO_BYTES * DOF_COUNT];
+    pack_rx_pdos(&rx_commands, &mut rx_wire);
+
+    let mut tx_wire = [0u8; TX_PDO_BYTES * DOF_COUNT];
+    for i in 0..DOF_COUNT {
+        let tx = TxPdo {
+            statusword: Cia402State::OperationEnabled.to_statusword(),
+            error_code: 0,
+            actual_position_rad: rx_commands[i].target_position_rad,
+            actual_velocity_rad_s: rx_commands[i].target_velocity_rad_s,
+            actual_torque_nm: rx_commands[i].target_torque_nm,
+            temperature_c: 34.0 + (i as f32) * 0.1,
+        };
+        ethercrab_wire::EtherCrabWireWrite::pack_to_slice_unchecked(
+            &tx,
+            &mut tx_wire[i * TX_PDO_BYTES..(i + 1) * TX_PDO_BYTES],
+        );
+    }
+
+    let mut decoded = [TxPdo::default(); DOF_COUNT];
+    unpack_tx_pdos(&tx_wire, &mut decoded);
+    for i in 0..DOF_COUNT {
+        assert_eq!(decoded[i].state(), Cia402State::OperationEnabled);
+        assert!((decoded[i].actual_position_rad - rx_commands[i].target_position_rad).abs() < 1e-6);
+        assert!((decoded[i].actual_torque_nm - rx_commands[i].target_torque_nm).abs() < 1e-6);
+    }
+
+    // 2. Reconciliação WKC e DC offset em anel íntegro
+    let all_served = [true; DOF_COUNT];
+    let healthy = reconcile_dual_port_cycle(
+        10,
+        PortExchangeMetrics {
+            wkc: EXPECTED_RING_WKC,
+            slaves_served: DOF_COUNT,
+            dc_offset_ns: Some(420),
+            link_ok: true,
+        },
+        PortExchangeMetrics {
+            wkc: EXPECTED_RING_WKC,
+            slaves_served: DOF_COUNT,
+            dc_offset_ns: Some(-780),
+            link_ok: true,
+        },
+        &all_served,
+    );
+    assert_eq!(healthy.health, RingHealth::Healthy);
+    assert_eq!(healthy.reconciled_wkc, EXPECTED_RING_WKC);
+    assert!(!healthy.bidirectional_active);
+    assert_eq!(healthy.dc_offset_ns, -780);
+
+    // 3. Reconciliação WKC e DC offset em quebra simples (18 primária + 15 secundária)
+    let degraded = reconcile_dual_port_cycle(
+        11,
+        PortExchangeMetrics {
+            wkc: 18 * WKC_PER_SLAVE,
+            slaves_served: 18,
+            dc_offset_ns: Some(1_250),
+            link_ok: true,
+        },
+        PortExchangeMetrics {
+            wkc: 15 * WKC_PER_SLAVE,
+            slaves_served: 15,
+            dc_offset_ns: Some(950),
+            link_ok: true,
+        },
+        &all_served,
+    );
+    assert_eq!(
+        degraded.health,
+        RingHealth::DegradedSingleBreak {
+            break_after_slave: Some(17),
+            primary_wkc: 54,
+            secondary_wkc: 45,
+        }
+    );
+    assert_eq!(degraded.reconciled_wkc, EXPECTED_RING_WKC);
+    assert!(degraded.bidirectional_active);
+    assert_eq!(degraded.dc_offset_ns, 1_250);
+
+    // 4. Reconciliação em perda dupla de enlace
+    let mut partial_served = [false; DOF_COUNT];
+    for slot in partial_served.iter_mut().take(10) {
+        *slot = true;
+    }
+    for slot in partial_served.iter_mut().skip(23) {
+        *slot = true;
+    }
+    let fault = reconcile_dual_port_cycle(
+        12,
+        PortExchangeMetrics {
+            wkc: 10 * WKC_PER_SLAVE,
+            slaves_served: 10,
+            dc_offset_ns: Some(2_100),
+            link_ok: true,
+        },
+        PortExchangeMetrics {
+            wkc: 10 * WKC_PER_SLAVE,
+            slaves_served: 10,
+            dc_offset_ns: None,
+            link_ok: true,
+        },
+        &partial_served,
+    );
+    assert_eq!(
+        fault.health,
+        RingHealth::DoubleBreakFault {
+            reconciled_wkc: 60,
+            expected_wkc: EXPECTED_RING_WKC,
+        }
+    );
+    assert!(!fault.bidirectional_active);
+    assert_eq!(fault.dc_offset_ns, 2_100);
+
+    // 5. Verifica serialização de transport_mode no BusTelemetrySnapshot
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let snap = master.telemetry_snapshot();
+    assert_eq!(snap.transport_mode, TransportMode::Simulation);
+    let json = serde_json::to_value(&snap).unwrap();
+    assert_eq!(json["transport_mode"], "simulation");
+    assert_eq!(
+        serde_json::to_value(TransportMode::Hardware).unwrap(),
+        "hardware"
+    );
 }
