@@ -11,27 +11,7 @@ use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::pgvector::PgVectorStore;
 use arkhe_ask::providers::{EchoProvider, InMemoryStore};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-fn touch_heartbeat(path: Option<&Path>) {
-    let Some(path) = path else {
-        return;
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let payload = format!("{now}\n");
-    let tmp = path.with_extension("heartbeat.tmp");
-    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
-        return;
-    }
-    let _ = std::fs::write(path, payload);
-}
+use std::sync::Arc;
 
 fn dev_corpus() -> Vec<StoredChunk> {
     vec![StoredChunk {
@@ -142,11 +122,6 @@ async fn main() {
         .await
         .expect("telemetry initialization");
     let listen = std::env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".into());
-    let drain_timeout_secs = std::env::var("ARKHE_SHUTDOWN_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(15);
-    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(drain_timeout_secs));
 
     let (llm, embedder) = select_llm();
     let store = select_store(embedder);
@@ -197,40 +172,12 @@ async fn main() {
                 .expect("outbox migrations and anchor replay verification"),
         );
         let topic = std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
-        let heartbeat_file = std::env::var("ARKHE_HEARTBEAT_FILE")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        tokio::spawn(async move {
-            loop {
-                match KafkaBus::connect(
-                    brokers.split(',').map(str::to_string).collect(),
-                    topic.clone(),
-                )
-                .await
-                {
-                    Ok(bus) => loop {
-                        let result = async {
-                            worker.relay_once(&bus).await?;
-                            worker.consume_once(&bus).await?;
-                            Ok::<_, String>(())
-                        }
-                        .await;
-                        if let Err(err) = result {
-                            tracing::warn!(service = "arkhe-ask", error = %err, "proof worker retry");
-                            break;
-                        }
-                        touch_heartbeat(heartbeat_file.as_deref());
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    },
-                    Err(err) => {
-                        tracing::warn!(service = "arkhe-ask", error = %err, "Kafka connect retry")
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        });
+        let backend = Arc::new(PgKafkaOutboxBackend::new(
+            Arc::clone(&journal),
+            brokers.split(',').map(str::to_string).collect(),
+            topic,
+        ));
+        outbox_worker = Some(spawn_outbox_worker(backend, worker_config, shutdown_rx));
         tracing::info!(
             service = "arkhe-ask",
             proof_journal = "postgres-outbox-kafka",

@@ -122,11 +122,7 @@ async fn outbox_survives_publication_failure_and_detects_event_id_conflicts() {
     journal.enqueue(&event).await.unwrap();
     journal.enqueue(&event).await.unwrap();
     assert!(journal.relay_once(&Offline).await.is_err());
-    let (pending,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM ask_verified_outbox WHERE published_at IS NULL")
-            .fetch_one(journal.pool())
-            .await
-            .unwrap();
+    let pending = journal.pending_outbox_count().await.unwrap() as i64;
     let mut conflicting = event.clone();
     conflicting.proof.tenant_id = "tenant-b".into();
     let collision = journal.enqueue(&conflicting).await;
@@ -168,11 +164,17 @@ async fn kafka_replays_lost_ack_once_and_rehydrates_wormgraph() {
         .await
         .unwrap();
     assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let mut tx = journal.pool().begin().await.unwrap();
+    sqlx::query("SELECT set_config('app.tenant_id', 'tenant-a', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let (payload,): (serde_json::Value,) =
         sqlx::query_as("SELECT payload FROM ask_verified_outbox")
-            .fetch_one(journal.pool())
+            .fetch_one(&mut *tx)
             .await
             .unwrap();
+    tx.commit().await.unwrap();
     let event: VerifiedEvent = serde_json::from_value(payload).unwrap();
     struct LostAck<'a>(&'a KafkaBus);
     #[async_trait]
@@ -274,11 +276,17 @@ async fn durable_trace_context_survives_journal_restart_and_kafka() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     response.into_body().collect().await.unwrap();
+    let mut tx = journal.pool().begin().await.unwrap();
+    sqlx::query("SELECT set_config('app.tenant_id', 'tenant-a', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let (context,): (serde_json::Value,) =
         sqlx::query_as("SELECT trace_context FROM ask_verified_outbox")
-            .fetch_one(journal.pool())
+            .fetch_one(&mut *tx)
             .await
             .unwrap();
+    tx.commit().await.unwrap();
     assert!(
         context["traceparent"]
             .as_str()

@@ -105,16 +105,18 @@ async fn crash_between_enqueue_and_publish_keeps_trace_context() {
         "helper did not reach the crash point: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let (pending,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM ask_verified_outbox WHERE published_at IS NULL")
-            .fetch_one(journal.pool())
-            .await
-            .unwrap();
+    let pending = journal.pending_outbox_count().await.unwrap() as i64;
+    let mut tx = journal.pool().begin().await.unwrap();
+    sqlx::query("SELECT set_config('app.tenant_id', 'tenant-a', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let (context,): (serde_json::Value,) =
         sqlx::query_as("SELECT trace_context FROM ask_verified_outbox")
-            .fetch_one(journal.pool())
+            .fetch_one(&mut *tx)
             .await
             .unwrap();
+    tx.commit().await.unwrap();
     let parent = context["traceparent"]
         .as_str()
         .unwrap()

@@ -338,10 +338,7 @@ impl PgProofJournal {
         pool: PgPool,
         custody: Option<Arc<AskCustodyConfig>>,
     ) -> Result<Self, String> {
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        crate::providers::pgvector::run_migrations_if_privileged(&pool).await?;
         let graph = Arc::new(WormGraph::new());
         let rows: Vec<(serde_json::Value, Option<String>, Option<serde_json::Value>)> =
             sqlx::query_as(
@@ -378,18 +375,20 @@ impl PgProofJournal {
         &self.pool
     }
 
-    pub async fn pending_outbox_count(&self) -> Result<u64, String> {
-        let (count,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM ask_verified_outbox WHERE published_at IS NULL")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-        Ok(count.max(0) as u64)
-    }
-
     pub async fn enqueue(&self, event: &VerifiedEvent) -> Result<(), String> {
         event.envelope()?;
+        if event.proof.tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
+        let trace_context =
+            serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(&event.proof.tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let result = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
             VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -399,13 +398,14 @@ impl PgProofJournal {
         .bind(&event.event_id)
         .bind(&event.proof.tenant_id)
         .bind(payload)
-        .bind(serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?)
-        .execute(&self.pool)
+        .bind(trace_context)
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         if result.rows_affected() != 1 {
             return Err("event id bound to different payload".into());
         }
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -413,6 +413,10 @@ impl PgProofJournal {
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay")]
     pub async fn relay_once(&self, publisher: &dyn EventPublisher) -> Result<bool, String> {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let row: Option<(String, serde_json::Value,serde_json::Value)> = sqlx::query_as(
             "SELECT event_id,payload,trace_context FROM ask_verified_outbox WHERE published_at IS NULL
              ORDER BY created_at,event_id FOR UPDATE SKIP LOCKED LIMIT 1",
@@ -453,6 +457,11 @@ impl PgProofJournal {
         tx: &mut Transaction<'_, Postgres>,
         event: &VerifiedEvent,
     ) -> Result<EvidenceEnvelope, String> {
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(&event.proof.tenant_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let expected: Option<(String, serde_json::Value)> =
             sqlx::query_as("SELECT tenant_id,payload FROM ask_verified_outbox WHERE event_id=$1")
                 .bind(&event.event_id)
@@ -611,11 +620,17 @@ impl PgProofJournal {
 
     /// Count unpublished rows currently pending in `ask_verified_outbox`.
     pub async fn pending_outbox_count(&self) -> Result<u64, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let (count,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM ask_verified_outbox WHERE published_at IS NULL")
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(count.max(0) as u64)
     }
 
@@ -711,14 +726,18 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
                     match driver.tick(&bus).await {
                         Ok(snapshot) => {
                             backoff_state.reset();
-                            crate::telemetry::set_outbox_pending_rows(snapshot.pending_outbox_rows);
-                            crate::telemetry::set_kafka_offset_lag(snapshot.kafka_offset_lag);
+                            crate::telemetry::record_outbox_pending_rows(
+                                snapshot.pending_outbox_rows,
+                            );
+                            crate::telemetry::record_kafka_consumer_offset_lag(
+                                snapshot.kafka_offset_lag,
+                            );
                             if backoff.sleep_or_shutdown(poll_interval, &shutdown).await {
                                 break;
                             }
                         }
                         Err(err) => {
-                            crate::telemetry::record_worker_retry("relay");
+                            crate::telemetry::record_outbox_worker_retry("relay");
                             let delay = backoff_state.next_delay();
                             tracing::warn!(
                                 worker = "proof_outbox",
@@ -737,7 +756,7 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
                 }
             }
             Err(err) => {
-                crate::telemetry::record_worker_retry("connect");
+                crate::telemetry::record_outbox_worker_retry("connect");
                 let delay = backoff_state.next_delay();
                 tracing::warn!(
                     worker = "proof_outbox",

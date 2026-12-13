@@ -180,6 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
         federation: None,
+        telemetry_verifying_key: None,
     });
     let app = build_router(state).merge(control_plane_routes);
 
