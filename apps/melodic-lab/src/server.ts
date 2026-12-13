@@ -6,6 +6,7 @@ import {
 } from '@angular/ssr/node';
 import express from 'express';
 import { reportApi } from './report-api';
+import { createPrometheusMetrics } from './metrics';
 import { join } from 'node:path';
 import { readFileSync, existsSync } from 'node:fs';
 
@@ -13,6 +14,14 @@ const browserDistFolder = join(import.meta.dirname, '../browser');
 
 const app = express();
 const angularApp = new AngularNodeAppEngine({ allowedHosts: ['127.0.0.1', 'localhost'] });
+const prometheusMetrics = createPrometheusMetrics('arkhe-melodic-lab', new Set([
+  '/',
+  '/metrics',
+  '/api/health',
+  '/api/credentials/status',
+  '/api/script',
+  '/api/reports',
+]));
 
 app.use((req, res, next) => {
   const host = (req.hostname || '').toLowerCase();
@@ -21,6 +30,9 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+app.use(prometheusMetrics.middleware);
+app.get('/metrics', prometheusMetrics.handler);
 
 app.use(express.json({ limit: '2mb' }));
 

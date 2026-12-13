@@ -181,7 +181,10 @@ impl StripeClient for HttpStripeClient {
             let mut params = vec![
                 ("mode".to_string(), "subscription".to_string()),
                 ("client_reference_id".to_string(), req.tenant_id.clone()),
-                ("line_items[0][price]".to_string(), req.stripe_price_id.clone()),
+                (
+                    "line_items[0][price]".to_string(),
+                    req.stripe_price_id.clone(),
+                ),
                 ("line_items[0][quantity]".to_string(), "1".to_string()),
                 ("success_url".to_string(), req.success_url.clone()),
                 ("cancel_url".to_string(), req.cancel_url.clone()),
@@ -207,12 +210,16 @@ impl StripeClient for HttpStripeClient {
             let id = json
                 .get("id")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| StripeApiError::permanent(Some(200), "stripe checkout response missing id"))?
+                .ok_or_else(|| {
+                    StripeApiError::permanent(Some(200), "stripe checkout response missing id")
+                })?
                 .to_string();
             let url = json
                 .get("url")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| StripeApiError::permanent(Some(200), "stripe checkout response missing url"))?
+                .ok_or_else(|| {
+                    StripeApiError::permanent(Some(200), "stripe checkout response missing url")
+                })?
                 .to_string();
             Ok(StripeSessionResponse { id, url })
         })
@@ -233,12 +240,16 @@ impl StripeClient for HttpStripeClient {
             let id = json
                 .get("id")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| StripeApiError::permanent(Some(200), "stripe portal response missing id"))?
+                .ok_or_else(|| {
+                    StripeApiError::permanent(Some(200), "stripe portal response missing id")
+                })?
                 .to_string();
             let url = json
                 .get("url")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| StripeApiError::permanent(Some(200), "stripe portal response missing url"))?
+                .ok_or_else(|| {
+                    StripeApiError::permanent(Some(200), "stripe portal response missing url")
+                })?
                 .to_string();
             Ok(StripeSessionResponse { id, url })
         })
@@ -257,10 +268,7 @@ impl StripeClient for HttpStripeClient {
                     "payload[stripe_customer_id]".to_string(),
                     payload.payload.stripe_customer_id.clone(),
                 ),
-                (
-                    "payload[value]".to_string(),
-                    payload.payload.value.clone(),
-                ),
+                ("payload[value]".to_string(), payload.payload.value.clone()),
             ];
             let json = self
                 .post_form("/v1/billing/meter_events", &params, &payload.identifier)

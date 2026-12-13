@@ -209,10 +209,11 @@ async fn activate(
 }
 
 pub fn router(cfg: Arc<Config>) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/v1/activate", post(activate))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
-        .with_state((cfg, reqwest::Client::new()))
+        .with_state((cfg, reqwest::Client::new()));
+    arkhe_observability::instrument_router(app, "arkhe-license-issuer")
 }
 
 #[tokio::main]

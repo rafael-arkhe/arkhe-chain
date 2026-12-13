@@ -34,3 +34,10 @@ pub fn calibration_routes<S: Clone + Send + Sync + 'static>(
         .route("/v1/calibration/cohorts/{cohort}/snapshot", snapshot)
         .route("/v1/calibration/assess", assess)
 }
+
+/// Instruments a finalized Axum router with the shared Prometheus `/metrics`
+/// endpoint and low-cardinality `http_requests_total` / `http_request_duration_seconds`
+/// middleware from `arkhe-observability`.
+pub fn instrument_with_metrics(router: Router, service: &'static str) -> Router {
+    arkhe_observability::instrument_router(router, service)
+}

@@ -183,10 +183,7 @@ pub fn resolve_traceparent(headers: &HeaderMap) -> String {
 }
 
 /// `GET /readyz`: verifies PostgreSQL connectivity when configured.
-pub async fn readyz(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> axum::response::Response {
+pub async fn readyz(State(state): State<AppState>, headers: HeaderMap) -> axum::response::Response {
     let locale = crate::http_error::resolve_locale(&headers);
     if let Some(pool) = &state.pool {
         if sqlx::query("SELECT 1").execute(pool).await.is_err() {
@@ -213,12 +210,14 @@ pub async fn readyz(
 
 /// `GET /metrics`: Prometheus text exposition format.
 pub async fn metrics_http(State(state): State<AppState>) -> axum::response::Response {
-    let body = state.cloud.metrics.render_prometheus();
+    let domain_metrics = state.cloud.metrics.render_prometheus();
+    let http_metrics = arkhe_observability::render_metrics();
+    let body = format!("{domain_metrics}{http_metrics}");
     (
         StatusCode::OK,
         [(
             axum::http::header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            HeaderValue::from_static(arkhe_observability::PROMETHEUS_CONTENT_TYPE),
         )],
         body,
     )

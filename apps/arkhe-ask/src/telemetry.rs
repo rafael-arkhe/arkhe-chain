@@ -8,7 +8,7 @@ use axum::{
     Router,
 };
 use axum_prometheus::{EndpointLabel, PrometheusMetricLayerBuilder};
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::PrometheusHandle;
 use opentelemetry::{global, propagation::Extractor, trace::TracerProvider};
 use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider, Resource};
 use std::{collections::HashMap, sync::OnceLock};
@@ -17,26 +17,15 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 fn metrics() -> &'static PrometheusHandle {
-    static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
-    HANDLE.get_or_init(|| {
-        let handle = PrometheusBuilder::new()
-            .set_buckets_for_metric(
-                metrics_exporter_prometheus::Matcher::Full(
-                    "axum_http_requests_duration_seconds".into(),
-                ),
-                &[
-                    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-                ],
-            )
-            .expect("valid metric buckets")
-            .install_recorder()
-            .expect("metrics recorder already installed");
+    let handle = arkhe_observability::prometheus_handle();
+    static DESCRIBED: OnceLock<()> = OnceLock::new();
+    DESCRIBED.get_or_init(|| {
         metrics::describe_counter!(
             "arkhe_gate_decisions_total",
             "Citation support gate outcomes, independent of HTTP journal success"
         );
-        handle
-    })
+    });
+    handle
 }
 pub fn instrument(app: Router) -> Router {
     let handle = metrics().clone();
@@ -45,7 +34,7 @@ pub fn instrument(app: Router) -> Router {
             "unmatched".into()
         }))
         .build();
-    app.route(
+    let app = app.route(
         "/metrics",
         get(move || {
             let handle = handle.clone();
@@ -54,15 +43,16 @@ pub fn instrument(app: Router) -> Router {
                 (
                     [(
                         axum::http::header::CONTENT_TYPE,
-                        "text/plain; version=0.0.4; charset=utf-8",
+                        arkhe_observability::PROMETHEUS_CONTENT_TYPE,
                     )],
                     handle.render(),
                 )
             }
         }),
-    )
-    .layer(layer)
-    .layer(middleware::from_fn(http_span))
+    );
+    arkhe_observability::apply_http_metrics_layer(app, "arkhe-ask")
+        .layer(layer)
+        .layer(middleware::from_fn(http_span))
 }
 struct Headers<'a>(&'a axum::http::HeaderMap);
 impl Extractor for Headers<'_> {

@@ -230,15 +230,16 @@ async fn commit(
             })?;
         cognitive_proposal_hash = Some(cog_hash);
         if derived_formal_state.is_none() {
-            derived_formal_state =
-                Some(AgiStateMetrics::from_cognitive_proposal(&eval.proposal).map_err(|_| {
+            derived_formal_state = Some(
+                AgiStateMetrics::from_cognitive_proposal(&eval.proposal).map_err(|_| {
                     HttpApiError::new(
                         StatusCode::FORBIDDEN,
                         locale,
                         "FORMAL_VERIFICATION_REJECTED",
                         "http.error.FORMAL_VERIFICATION_REJECTED",
                     )
-                })?);
+                })?,
+            );
         }
         work.worker_record.unwrap_or(eval.record)
     } else {
@@ -786,5 +787,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     .with_state(state)
     .merge(runs)
     .merge(tasks)
-    .layer(DefaultBodyLimit::max(262144))
+    .layer(DefaultBodyLimit::max(262144));
+    http_routes::instrument_with_metrics(router, "arkhe-runtime")
 }

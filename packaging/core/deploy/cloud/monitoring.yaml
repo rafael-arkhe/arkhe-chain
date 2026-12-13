@@ -33,8 +33,83 @@ metadata:
   namespace: arkhe-verify-cloud
 spec:
   groups:
-    - name: arkhe-verify.slo
+    - name: arkhe-verify.slo-recording
+      interval: 30s
       rules:
+        - record: arkhe:http_requests:rate5m
+          expr: sum by (job, service) (rate(http_requests_total[5m]))
+        - record: arkhe:http_requests:rate30m
+          expr: sum by (job, service) (rate(http_requests_total[30m]))
+        - record: arkhe:http_requests:rate1h
+          expr: sum by (job, service) (rate(http_requests_total[1h]))
+        - record: arkhe:http_requests:rate6h
+          expr: sum by (job, service) (rate(http_requests_total[6h]))
+        - record: arkhe:http_requests:rate3d
+          expr: sum by (job, service) (rate(http_requests_total[3d]))
+        - record: arkhe:http_requests:error_ratio5m
+          expr: (sum by (job, service) (rate(http_requests_total{status=~"5.."}[5m])) or (0 * arkhe:http_requests:rate5m)) / (arkhe:http_requests:rate5m > 0)
+        - record: arkhe:http_requests:error_ratio30m
+          expr: (sum by (job, service) (rate(http_requests_total{status=~"5.."}[30m])) or (0 * arkhe:http_requests:rate30m)) / (arkhe:http_requests:rate30m > 0)
+        - record: arkhe:http_requests:error_ratio1h
+          expr: (sum by (job, service) (rate(http_requests_total{status=~"5.."}[1h])) or (0 * arkhe:http_requests:rate1h)) / (arkhe:http_requests:rate1h > 0)
+        - record: arkhe:http_requests:error_ratio6h
+          expr: (sum by (job, service) (rate(http_requests_total{status=~"5.."}[6h])) or (0 * arkhe:http_requests:rate6h)) / (arkhe:http_requests:rate6h > 0)
+        - record: arkhe:http_requests:error_ratio3d
+          expr: (sum by (job, service) (rate(http_requests_total{status=~"5.."}[3d])) or (0 * arkhe:http_requests:rate3d)) / (arkhe:http_requests:rate3d > 0)
+    - name: arkhe-verify.slo
+      interval: 30s
+      rules:
+        - alert: ArkheHighErrorBudgetBurnFast
+          expr: |
+            (
+              arkhe:http_requests:error_ratio5m > (14.4 * 0.001)
+              and
+              arkhe:http_requests:error_ratio1h > (14.4 * 0.001)
+            )
+            and
+            arkhe:http_requests:rate5m > 0
+          for: 2m
+          labels:
+            severity: critical
+            tier: page
+            burn_rate: "14.4x"
+            pager: oncall-sre
+          annotations:
+            summary: "Fast error-budget burn (14.4x over 5m/1h) on {{ $labels.service }}"
+        - alert: ArkheHighErrorBudgetBurnMedium
+          expr: |
+            (
+              arkhe:http_requests:error_ratio30m > (6 * 0.001)
+              and
+              arkhe:http_requests:error_ratio6h > (6 * 0.001)
+            )
+            and
+            arkhe:http_requests:rate30m > 0
+          for: 15m
+          labels:
+            severity: critical
+            tier: page
+            burn_rate: "6x"
+            pager: oncall-sre
+          annotations:
+            summary: "Medium error-budget burn (6x over 30m/6h) on {{ $labels.service }}"
+        - alert: ArkheHighErrorBudgetBurnSlow
+          expr: |
+            (
+              arkhe:http_requests:error_ratio6h > (3 * 0.001)
+              and
+              arkhe:http_requests:error_ratio3d > (3 * 0.001)
+            )
+            and
+            arkhe:http_requests:rate6h > 0
+          for: 1h
+          labels:
+            severity: warning
+            tier: ticket
+            burn_rate: "3x"
+            pager: oncall-sre
+          annotations:
+            summary: "Slow error-budget burn (3x over 6h/3d) on {{ $labels.service }}"
         - alert: ArkheVerifyHighLatencyP99
           expr: histogram_quantile(0.99, sum(rate(arkhe_verify_duration_seconds_bucket[5m])) by (le)) > 0.25
           for: 5m
@@ -43,6 +118,14 @@ spec:
             pager: oncall-sre
           annotations:
             summary: "Arkhe Verify p99 verification latency exceeds 250ms SLO"
+        - alert: ArkheBillingHighLatencyP99
+          expr: histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{service="arkhe-billing-api"}[5m])) by (le)) > 0.5
+          for: 5m
+          labels:
+            severity: warning
+            pager: oncall-billing
+          annotations:
+            summary: "Arkhe Billing API p99 HTTP latency exceeds 500ms SLO"
         - alert: ArkheVerifyPostgresUnavailable
           expr: increase(arkhe_postgres_observations_total{status="unavailable"}[5m]) > 0
           for: 2m
@@ -52,7 +135,7 @@ spec:
           annotations:
             summary: "Arkhe Verify PostgreSQL observation persistence unavailable"
         - alert: ArkheVerifyStripeWebhookFailures
-          expr: increase(arkhe_stripe_webhooks_total{status="rejected"}[10m]) > 5
+          expr: increase(arkhe_stripe_webhooks_total{status="rejected"}[10m]) > 5 or increase(arkhe_billing_webhooks_total{status="rejected"}[10m]) > 5
           for: 5m
           labels:
             severity: warning

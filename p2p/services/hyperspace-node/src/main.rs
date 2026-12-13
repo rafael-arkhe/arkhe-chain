@@ -4,11 +4,22 @@ use std::net::SocketAddr;
 #[tokio::main]
 async fn main() {
     println!("Starting Arkhe Hyperspace Node Service...");
-    let node_id = std::env::var("HYPERSPACE_NODE_ID").unwrap_or_else(|_| "node_hyperspace_1".into());
+    let node_id =
+        std::env::var("HYPERSPACE_NODE_ID").unwrap_or_else(|_| "node_hyperspace_1".into());
     let bind_addr: SocketAddr = std::env::var("HYPERSPACE_BIND_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9100".into())
         .parse()
         .expect("HYPERSPACE_BIND_ADDR must be a valid SocketAddr");
+
+    let metrics_addr: SocketAddr = std::env::var("HYPERSPACE_METRICS_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9102".into())
+        .parse()
+        .expect("HYPERSPACE_METRICS_ADDR must be a valid SocketAddr");
+    if let Err(err) =
+        arkhe_observability::spawn_metrics_http_server(metrics_addr, "hyperspace-node").await
+    {
+        eprintln!("Hyperspace metrics listener error: {err}");
+    }
 
     let engine = MysticetiConsensusEngine::new(node_id);
     println!("Hyperspace Mysticeti DAG consensus engine initialized");

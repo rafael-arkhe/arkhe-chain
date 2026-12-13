@@ -38,11 +38,12 @@ pub struct ErrorResponse {
 
 /// Builds the authenticated Axum router for the L4 Governance Gateway.
 pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/health", get(health_handler::<K>))
         .route("/v1/trust-root", get(trust_root_handler::<K>))
         .route("/v2/rsi/ingest", post(ingest_handler::<K>))
-        .with_state(state)
+        .with_state(state);
+    arkhe_observability::instrument_router(app, "l4-governance-gateway")
 }
 
 async fn health_handler<K: GatewayKeyProvider>(

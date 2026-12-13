@@ -1,4 +1,28 @@
 groups:
+  - name: arkhe_verify_slo_recording
+    interval: 30s
+    rules:
+      - record: arkhe:http_requests:rate5m
+        expr: sum by (job, service) (rate(http_requests_total[5m]))
+      - record: arkhe:http_requests:rate30m
+        expr: sum by (job, service) (rate(http_requests_total[30m]))
+      - record: arkhe:http_requests:rate1h
+        expr: sum by (job, service) (rate(http_requests_total[1h]))
+      - record: arkhe:http_requests:rate6h
+        expr: sum by (job, service) (rate(http_requests_total[6h]))
+      - record: arkhe:http_requests:rate3d
+        expr: sum by (job, service) (rate(http_requests_total[3d]))
+      - record: arkhe:http_requests:error_ratio5m
+        expr: (sum by (job, service) (rate(http_requests_total{status=~"5.."}[5m])) or (0 * arkhe:http_requests:rate5m)) / (arkhe:http_requests:rate5m > 0)
+      - record: arkhe:http_requests:error_ratio30m
+        expr: (sum by (job, service) (rate(http_requests_total{status=~"5.."}[30m])) or (0 * arkhe:http_requests:rate30m)) / (arkhe:http_requests:rate30m > 0)
+      - record: arkhe:http_requests:error_ratio1h
+        expr: (sum by (job, service) (rate(http_requests_total{status=~"5.."}[1h])) or (0 * arkhe:http_requests:rate1h)) / (arkhe:http_requests:rate1h > 0)
+      - record: arkhe:http_requests:error_ratio6h
+        expr: (sum by (job, service) (rate(http_requests_total{status=~"5.."}[6h])) or (0 * arkhe:http_requests:rate6h)) / (arkhe:http_requests:rate6h > 0)
+      - record: arkhe:http_requests:error_ratio3d
+        expr: (sum by (job, service) (rate(http_requests_total{status=~"5.."}[3d])) or (0 * arkhe:http_requests:rate3d)) / (arkhe:http_requests:rate3d > 0)
+
   - name: arkhe_verify_onprem
     interval: 30s
     rules:
@@ -22,20 +46,62 @@ groups:
           summary: "Arkhe Verify /health probe failed"
           description: "Internal synthetic probe against http://verify:8080/health has failed for 1 minute."
 
-      - alert: ArkheVerifyHighErrorRate
+      - alert: ArkheVerifyHighErrorBudgetBurnFast
         expr: |
           (
-            sum(rate(http_requests_total{job="arkhe-verify",status=~"5.."}[5m]))
-            /
-            clamp_min(sum(rate(http_requests_total{job="arkhe-verify"}[5m])), 1)
-          ) > 0.01
-        for: 5m
+            arkhe:http_requests:error_ratio5m{job="arkhe-verify"} > (14.4 * 0.001)
+            and
+            arkhe:http_requests:error_ratio1h{job="arkhe-verify"} > (14.4 * 0.001)
+          )
+          and
+          arkhe:http_requests:rate5m{job="arkhe-verify"} > 0
+        for: 2m
         labels:
-          severity: warning
+          severity: critical
+          tier: page
+          burn_rate: "14.4x"
           profile: single-host-onprem
         annotations:
-          summary: "Arkhe Verify 5xx error rate exceeds 1%"
-          description: "More than 1% of verification requests returned HTTP 5xx over the last 5 minutes."
+          summary: "Arkhe Verify fast error-budget burn (14.4x over 5m/1h)"
+          description: "HTTP 5xx error ratio on job=arkhe-verify exceeded 1.44% across both 5m and 1h windows."
+
+      - alert: ArkheVerifyHighErrorBudgetBurnMedium
+        expr: |
+          (
+            arkhe:http_requests:error_ratio30m{job="arkhe-verify"} > (6 * 0.001)
+            and
+            arkhe:http_requests:error_ratio6h{job="arkhe-verify"} > (6 * 0.001)
+          )
+          and
+          arkhe:http_requests:rate30m{job="arkhe-verify"} > 0
+        for: 15m
+        labels:
+          severity: critical
+          tier: page
+          burn_rate: "6x"
+          profile: single-host-onprem
+        annotations:
+          summary: "Arkhe Verify medium error-budget burn (6x over 30m/6h)"
+          description: "HTTP 5xx error ratio on job=arkhe-verify exceeded 0.6% across both 30m and 6h windows."
+
+      - alert: ArkheVerifyHighErrorBudgetBurnSlow
+        expr: |
+          (
+            arkhe:http_requests:error_ratio6h{job="arkhe-verify"} > (3 * 0.001)
+            and
+            arkhe:http_requests:error_ratio3d{job="arkhe-verify"} > (3 * 0.001)
+          )
+          and
+          arkhe:http_requests:rate6h{job="arkhe-verify"} > 0
+        for: 1h
+        labels:
+          severity: warning
+          tier: ticket
+          burn_rate: "3x"
+          profile: single-host-onprem
+        annotations:
+          summary: "Arkhe Verify slow error-budget burn (3x over 6h/3d)"
+          description: "HTTP 5xx error ratio on job=arkhe-verify exceeded 0.3% across both 6h and 3d windows."
 
       - alert: ArkhePostgresDown
         expr: pg_up{job="arkhe-postgres"} == 0

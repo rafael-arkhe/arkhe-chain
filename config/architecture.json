@@ -23,6 +23,7 @@
     "barrier/arkhe-barrier",
     "state/arkhe-state",
     "probes/arkhe-probes",
+    "probes/arkhe-observability",
     "evidence/arkhe-mmr",
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-memory",

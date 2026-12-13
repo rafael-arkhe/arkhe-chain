@@ -10,7 +10,9 @@ arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p
 arkhe-crypto.workspace = true
 arkhe-afir.workspace = true
 arkhe-hyperspace-sdk.workspace = true
+arkhe-observability = { path = "../../../probes/arkhe-observability", default-features = false, features = ["tokio-server"] }
 ed25519-dalek.workspace = true
+metrics = "0.24"
 hex.workspace = true
 rand.workspace = true
 tokio.workspace = true

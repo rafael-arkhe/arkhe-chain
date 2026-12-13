@@ -722,8 +722,14 @@ async fn status_handler<E: EvidenceReader + 'static, Q: BrokerDispatchEnqueue + 
 pub fn router<E: EvidenceReader + 'static, Q: BrokerDispatchEnqueue + 'static>(
     endpoint: Arc<ControlPlaneEndpoint<E, Q>>,
 ) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/v1/dispatch/admit", post(admit_handler::<E, Q>))
         .route("/v1/dispatch/{operation_id}", get(status_handler::<E, Q>))
-        .with_state(endpoint)
+        .with_state(endpoint);
+    arkhe_observability::instrument_router_at(
+        app,
+        "/v1/dispatch/metrics",
+        "arkhe-control-plane",
+        None,
+    )
 }

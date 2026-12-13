@@ -5,7 +5,9 @@
 use crate::db;
 use crate::stripe_client::{StripeApiError, StripeClient};
 use crate::BillingMetrics;
-use arkhe_platform::{build_stripe_usage_payload, BillingLedger, LedgerMeterEvent, StripeBillingConfig};
+use arkhe_platform::{
+    build_stripe_usage_payload, BillingLedger, LedgerMeterEvent, StripeBillingConfig,
+};
 use sqlx::PgPool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -131,7 +133,10 @@ impl MeterSyncWorker {
         report
     }
 
-    async fn resolve_account(&self, tenant_id: &str) -> Option<arkhe_platform::TenantBillingAccount> {
+    async fn resolve_account(
+        &self,
+        tenant_id: &str,
+    ) -> Option<arkhe_platform::TenantBillingAccount> {
         if let Some(acc) = self.ledger.get_account(tenant_id) {
             return Some(acc);
         }
@@ -151,7 +156,8 @@ impl MeterSyncWorker {
         persist_db: bool,
         report: &mut SyncPassReport,
     ) {
-        let payload = match build_stripe_usage_payload(&self.stripe_config, stripe_customer_id, ev) {
+        let payload = match build_stripe_usage_payload(&self.stripe_config, stripe_customer_id, ev)
+        {
             Ok(p) => p,
             Err(err) => {
                 tracing::warn!(
@@ -161,7 +167,9 @@ impl MeterSyncWorker {
                     "failed to build stripe usage payload"
                 );
                 report.failed += 1;
-                self.metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .meter_sync_failed
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             }
         };
@@ -188,7 +196,9 @@ impl MeterSyncWorker {
                                     "failed to persist stripe_usage_record_id in postgres"
                                 );
                                 report.failed += 1;
-                                self.metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                                self.metrics
+                                    .meter_sync_failed
+                                    .fetch_add(1, Ordering::Relaxed);
                                 return;
                             }
                         }
@@ -204,11 +214,15 @@ impl MeterSyncWorker {
                             "failed to mark meter event synced in ledger"
                         );
                         report.failed += 1;
-                        self.metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .meter_sync_failed
+                            .fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                     report.flushed += 1;
-                    self.metrics.meter_sync_flushed.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .meter_sync_flushed
+                        .fetch_add(1, Ordering::Relaxed);
                     return;
                 }
                 Err(StripeApiError {
@@ -219,7 +233,9 @@ impl MeterSyncWorker {
                     let delay = self.retry_policy.delay_for_attempt(attempt);
                     attempt += 1;
                     report.retries += 1;
-                    self.metrics.meter_sync_retries.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .meter_sync_retries
+                        .fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         tenant_id = %ev.tenant_id,
                         idempotency_key = %ev.idempotency_key,
@@ -239,7 +255,9 @@ impl MeterSyncWorker {
                         "stripe meter event submission failed permanently or exhausted retries"
                     );
                     report.failed += 1;
-                    self.metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .meter_sync_failed
+                        .fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             }

@@ -2,6 +2,15 @@ global:
   scrape_interval: 10s
   evaluation_interval: 10s
 
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+rule_files:
+  - ../prometheus/rules/slo-recording-rules.yml
+  - ../prometheus/rules/slo-burn-rate-alerts.yml
+
 scrape_configs:
   - job_name: arkhe-solana-swap-gateway
     metrics_path: /v1/solana/swap/metrics
@@ -11,3 +20,13 @@ scrape_configs:
     static_configs:
       - targets:
           - solana-swap-gateway:8090
+        labels:
+          service: arkhe-solana-swap-gateway
+
+  - job_name: arkhe-solana-provenance-mcp
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - arkhe-solana-provenance-mcp:8080
+        labels:
+          service: arkhe-solana-provenance-mcp
