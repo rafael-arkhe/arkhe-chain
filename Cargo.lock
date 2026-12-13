@@ -4671,6 +4671,7 @@ dependencies = [
  "arkhe-hyperspace-sdk",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-p2p-guard",
  "ed25519-dalek 2.2.0",
  "hex",
  "opentelemetry",

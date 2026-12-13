@@ -142,11 +142,6 @@ async fn main() {
         .await
         .expect("telemetry initialization");
     let listen = std::env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".into());
-    let drain_timeout_secs = std::env::var("ARKHE_SHUTDOWN_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(15);
-    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(drain_timeout_secs));
 
     let (llm, embedder) = select_llm();
     let store = select_store(embedder);
@@ -182,9 +177,7 @@ async fn main() {
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
     let outbox_worker: Option<tokio::task::JoinHandle<()>> = None;
     let app = if !brokers.trim().is_empty() {
-        use arkhe_ask::events::{
-            spawn_outbox_worker, AskCustodyConfig, PgKafkaOutboxBackend, PgProofJournal,
-        };
+        use arkhe_ask::events::{AskCustodyConfig, KafkaBus, PgProofJournal};
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(5)
             .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required by outbox"))

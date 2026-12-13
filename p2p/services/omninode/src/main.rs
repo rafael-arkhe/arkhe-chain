@@ -36,7 +36,7 @@ async fn main() {
             .with_check(SyncHealthCheck::new("storage_and_server", move || {
                 ready_flag.load(Ordering::Acquire)
             }));
-        match arkhe_health::axum::spawn_loopback_server(health_addr, registry).await {
+        match arkhe_health::axum::spawn_loopback_server(health_addr, Arc::new(registry)).await {
             Ok((bound_addr, _handle)) => {
                 tracing::info!(
                     service = "omninode",
