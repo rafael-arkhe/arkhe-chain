@@ -26,8 +26,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # 1.100.1
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
       - name: Format, clippy, unit and integration tests for arkhe-health-agent
         working-directory: orchestration/arkhe-health-agent

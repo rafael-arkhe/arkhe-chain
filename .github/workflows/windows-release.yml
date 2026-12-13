@@ -84,10 +84,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Rust CI (1.96.0 + wasm32 + wasm-pack + rust-cache, sccache disabled)
+      - name: Setup Rust CI (1.100.1 + wasm32 + wasm-pack + rust-cache, sccache disabled)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
-          toolchain: "1.96.0"
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 

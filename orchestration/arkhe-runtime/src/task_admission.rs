@@ -198,7 +198,7 @@ pub struct TaskAgiMetrics {
 }
 
 impl TaskAgiMetrics {
-    fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
+    pub fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
         let prev = AgiStateMetrics {
             safety_e6: self.prev_safety_e6,
             utility_e6: self.prev_utility_e6,
@@ -236,7 +236,6 @@ impl TaskAgiMetrics {
         }
     }
 }
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRunReport {

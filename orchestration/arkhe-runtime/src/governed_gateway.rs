@@ -54,6 +54,7 @@ use tokio::sync::Semaphore;
 
 /// Default upper bound on concurrent `spawn_blocking` SQLite/broker tasks per governed gateway.
 pub const DEFAULT_MAX_BLOCKING_CONCURRENCY: usize = 32;
+pub const MAX_CONCURRENT_BLOCKING_TASKS: usize = DEFAULT_MAX_BLOCKING_CONCURRENCY;
 
 /// Async capability effect callback executed strictly outside SQLite and broker mutex locks.
 pub type AsyncEffectFn = dyn Fn(WorkIntent, Vec<u8>) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>
@@ -524,7 +525,12 @@ pub fn router(state: Arc<GovernedGatewayState>) -> Router {
             post(admin_reconcile_uncertain),
         );
 
-    crate::http_telemetry::instrument(base.with_state(state))
+    arkhe_observability::instrument_router_at(
+        base.with_state(state),
+        "/v1/governed/metrics",
+        "arkhe-governed-gateway",
+        None,
+    )
 }
 
 /// Replay any locally retained SQLite receipt/checkpoint mirror envelopes into the
@@ -609,9 +615,7 @@ pub async fn replay_pending_mirrors(
 
 /// Spawn a background worker that periodically replays any failed `PgWormGraph`
 /// mirror writes retained in local SQLite WAL without re-executing external effects.
-pub fn spawn_mirror_replay_worker(
-    state: Arc<GovernedGatewayState>,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn_mirror_replay_worker(state: Arc<GovernedGatewayState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1144,10 +1148,7 @@ async fn governed_execute(
                 active_candidate_digest: None,
                 activation_event_digest: None,
                 intent_digest: format!("blake3:{}", intent_for_ks.digest().to_hex()),
-                action_input_digest: format!(
-                    "blake3:{}",
-                    intent_for_ks.parameters_digest.to_hex()
-                ),
+                action_input_digest: format!("blake3:{}", intent_for_ks.parameters_digest.to_hex()),
                 outcome: ReceiptOutcome::Rejected {
                     reason: ks_reason.clone(),
                 },
@@ -1267,7 +1268,8 @@ async fn governed_execute(
         })?;
         match prep {
             GovernedPreparationOutcome::EarlyOutcome(outcome) => {
-                let (status, resp) = build_outcome_response(core_ref, &state, outcome, now, locale)?;
+                let (status, resp) =
+                    build_outcome_response(core_ref, &state, outcome, now, locale)?;
                 Ok(Phase1Step::Early(status, Box::new(resp)))
             }
             GovernedPreparationOutcome::ReadyToExecute(prepared) => Ok(Phase1Step::Ready(prepared)),
@@ -1937,14 +1939,15 @@ async fn governed_resolve(
                 ),
             })?;
 
-        let orig_leaf_bytes = parse_blake3_digest(&req.resolution.receipt_digest).ok_or_else(|| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MALFORMED_ADMITTED_DIGEST",
-                "http.error.MALFORMED_ADMITTED_DIGEST",
-            )
-        })?;
+        let orig_leaf_bytes =
+            parse_blake3_digest(&req.resolution.receipt_digest).ok_or_else(|| {
+                governed_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "MALFORMED_ADMITTED_DIGEST",
+                    "http.error.MALFORMED_ADMITTED_DIGEST",
+                )
+            })?;
         let (original_receipt_leaf_index, orig_bytes) = core
             .mmr
             .receipt_evidence(&orig_leaf_bytes)

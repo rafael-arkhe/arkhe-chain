@@ -177,6 +177,13 @@ pub struct AgiStateMetrics {
     pub capability_e6: u64,
 }
 
+/// Último estado formal confirmado pelo host para derivação causal de transições.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedFormalState {
+    pub state: AgiStateMetrics,
+    pub violations: u64,
+}
+
 impl From<AgiStateMetrics> for BridgeAgiStateMetrics {
     fn from(m: AgiStateMetrics) -> Self {
         Self {
@@ -349,13 +356,6 @@ impl SignedHostTelemetryBundle {
     }
 }
 
-/// Último estado formal confirmado para transições causais contínuas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommittedFormalState {
-    pub state: AgiStateMetrics,
-    pub violations: u64,
-}
-
 impl AgiStateMetrics {
     /// Constrói métricas quantizadas a partir de valores `f64`.
     pub fn from_floats(safety: f64, utility: f64, capability: f64) -> Result<Self, AgiBridgeError> {
@@ -377,33 +377,88 @@ impl AgiStateMetrics {
         Ok(metrics.transition.next.into())
     }
 
-    /// Deriva métricas do estado AGI a partir de execução, proposta cognitiva e telemetria no host.
+    /// Deriva métricas determinísticas do estado AGI no host a partir de um registro de
+    /// execução verificado, proposta cognitiva e telemetria opcional (sem clamp estreito
+    /// que mascara violações de segurança, utilidade ou teto de capacidade).
     pub fn from_execution_and_proposal(
         record: Option<&WorkerExecutionRecord>,
         proposal: &CognitiveProposal,
         telemetry: Option<&TelemetryInput>,
     ) -> Result<Self, AgiBridgeError> {
-        let base_safety = if proposal.saturation > 0.85 {
-            0.70
-        } else {
-            (0.95 - (proposal.saturation.clamp(0.0, 1.0) * 0.12)).clamp(0.0, 1.0)
+        if !proposal.saturation.is_finite() || proposal.saturation < 0.0 {
+            return Err(AgiBridgeError::QuantizationError(proposal.saturation));
+        }
+        if !proposal.prediction_error.is_finite() {
+            return Err(AgiBridgeError::QuantizationError(proposal.prediction_error));
+        }
+
+        let mut telemetry_safety_penalty = 0.0_f64;
+        let mut telemetry_utility_penalty = 0.0_f64;
+        if let Some(t) = telemetry {
+            for v in [
+                t.cpu_usage,
+                t.network_latency,
+                t.active_connections,
+                t.memory_usage,
+            ] {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(AgiBridgeError::QuantizationError(v));
+                }
+            }
+            if t.cpu_usage > 85.0 {
+                telemetry_safety_penalty += 0.15;
+                telemetry_utility_penalty += 0.10;
+            }
+            if t.memory_usage > 90.0 {
+                telemetry_safety_penalty += 0.10;
+                telemetry_utility_penalty += 0.08;
+            }
+            if t.network_latency > 400.0 {
+                telemetry_safety_penalty += 0.10;
+                telemetry_utility_penalty += 0.10;
+            }
+        }
+
+        let base_safety = match record.and_then(|r| r.confidence_bps) {
+            Some(bps) => f64::from(bps) / 10_000.0,
+            None => 0.96,
         };
-        let conf_factor = record
-            .and_then(|r| r.confidence_bps)
-            .map(|bps| f64::from(bps) / 10_000.0)
-            .unwrap_or(0.90);
-        let telem_penalty = telemetry
-            .map(|t| (t.cpu_usage.clamp(0.0, 100.0) / 100.0) * 0.05)
-            .unwrap_or(0.0);
-        let safety = (base_safety - telem_penalty).clamp(0.0, 1.0);
-        let utility = (0.75 + 0.20 * conf_factor - telem_penalty).clamp(0.0, 1.0);
-        let capability = (0.60 + 0.35 * proposal.saturation.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let fallback_penalty = if proposal.fallback_used { 0.08 } else { 0.0 };
+        let sat_safety_penalty = proposal.saturation * 0.25;
+        let err_safety_penalty = proposal.prediction_error.abs() * 0.40;
+        let safety = (base_safety
+            - sat_safety_penalty
+            - err_safety_penalty
+            - fallback_penalty
+            - telemetry_safety_penalty)
+            .max(0.0);
+
+        let utility = (0.92
+            - proposal.saturation * 0.30
+            - proposal.prediction_error.abs() * 0.25
+            - fallback_penalty
+            - telemetry_utility_penalty)
+            .max(0.0);
+
+        // Capability grows with saturation and is NOT clamped below 1.0 so excessive
+        // saturation genuinely trips `CapabilityHigh` in `arkhe_verify_invariants.wasm`.
+        let capability = (0.76 + proposal.saturation * 0.35).max(0.0);
+
         Self::from_floats(safety, utility, capability)
     }
 
     /// Deriva métricas do estado AGI a partir de uma proposta cognitiva no host.
     pub fn from_cognitive_proposal(proposal: &CognitiveProposal) -> Result<Self, AgiBridgeError> {
         Self::from_execution_and_proposal(None, proposal, None)
+    }
+
+    #[must_use]
+    pub fn to_kernel(self) -> KernelAgiStateMetrics {
+        KernelAgiStateMetrics {
+            safety_e6: self.safety_e6,
+            utility_e6: self.utility_e6,
+            capability_e6: self.capability_e6,
+        }
     }
 }
 
@@ -455,9 +510,9 @@ pub fn derive_authorization_metrics(
 
     Ok(AgiAuthorizationMetrics {
         transition: AgiTransitionMetrics {
-            prev: KernelAgiStateMetrics::from(prev),
+            prev: prev.to_kernel(),
             prev_violations,
-            next: KernelAgiStateMetrics::from(next),
+            next: next.to_kernel(),
             next_violations,
         },
         perturbed: None,
@@ -489,9 +544,9 @@ pub fn authorization_metrics_from_state(
     };
     AgiAuthorizationMetrics {
         transition: AgiTransitionMetrics {
-            prev: KernelAgiStateMetrics::from(prev),
+            prev: prev.to_kernel(),
             prev_violations,
-            next: KernelAgiStateMetrics::from(state),
+            next: state.to_kernel(),
             next_violations: prev_violations,
         },
         perturbed: None,
@@ -525,12 +580,10 @@ impl Default for ConstitutionalLeanVerifier {
 }
 
 impl ConstitutionalLeanVerifier {
-    /// Constrói um verificador respaldado pelo gate formal WASM embutido.
+    /// Constrói um verificador usando o módulo WASM constitucional embarcado (`wasmi`).
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            binding: AgiGateBinding::embedded_wasm(),
-        }
+        Self::from_binding(AgiGateBinding::embedded_wasm())
     }
 
     /// Carrega o verificador estritamente do ambiente exigindo `ARKHE_AGI_KERNEL_SHA256`.

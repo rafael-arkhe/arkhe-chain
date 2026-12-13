@@ -13,7 +13,9 @@ use p256::ecdsa::{
     Signature as P256Signature, VerifyingKey as P256VerifyingKey,
 };
 use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
-use rsa::{pkcs1::DecodeRsaPublicKey, traits::PublicKeyParts as _, Pkcs1v15Sign, Pss, RsaPublicKey};
+use rsa::{
+    pkcs1::DecodeRsaPublicKey, traits::PublicKeyParts as _, Pkcs1v15Sign, Pss, RsaPublicKey,
+};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use spki::SubjectPublicKeyInfoRef;
 use x509_cert::{
@@ -75,11 +77,24 @@ const OID_SUBJECT_KEY_IDENTIFIER: ObjectIdentifier = ObjectIdentifier::new_unwra
 const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 /// OID 2.5.29.15 (id-ce-keyUsage)
 const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+/// OID 2.5.29.31 (id-ce-cRLDistributionPoints)
+const OID_CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
+/// OID 1.3.6.1.5.5.7.1.1 (id-pe-authorityInfoAccess)
+const OID_AUTHORITY_INFO_ACCESS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.1");
+/// OID 1.3.6.1.5.5.7.48.1 (id-ad-ocsp)
+const OID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1");
 /// OID 2.5.29.37 (id-ce-extKeyUsage)
 const OID_EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
+/// OID 2.5.29.31 (id-ce-cRLDistributionPoints)
+const OID_CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
+/// OID 1.3.6.1.5.5.7.1.1 (id-pe-authorityInfoAccess)
+const OID_AUTHORITY_INFO_ACCESS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.1");
+/// OID 1.3.6.1.5.5.7.48.1 (id-ad-ocsp)
+const OID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1");
 /// OID 1.3.6.1.5.5.7.3.8 (id-kp-timeStamping)
-pub const OID_KP_TIMESTAMPING: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
+pub const OID_KP_TIMESTAMPING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
 /// OID 1.3.6.1.4.1.99999.1 (Arkhe default TSA policy OID)
 const OID_ARKHE_TSA_POLICY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1");
 /// OID 2.5.29.31 (id-ce-cRLDistributionPoints)
@@ -509,7 +524,9 @@ fn parse_rsassa_pss_params(params_der: Option<&[u8]>) -> Result<(CmsDigestAlg, u
     Ok((hash, resolved_salt_len))
 }
 
-fn parse_rsa_public_key_from_spki(spki: SubjectPublicKeyInfoRef<'_>) -> Result<RsaPublicKey, String> {
+fn parse_rsa_public_key_from_spki(
+    spki: SubjectPublicKeyInfoRef<'_>,
+) -> Result<RsaPublicKey, String> {
     if spki.algorithm.oid != OID_RSA_ENCRYPTION && spki.algorithm.oid != OID_RSASSA_PSS {
         return Err("signer SPKI is not RSA".into());
     }
@@ -556,15 +573,21 @@ fn verify_rsa_pss(
     let (digest_alg, salt_len) = parse_rsassa_pss_params(params_der)?;
     let digest = digest_alg.digest(message);
     let result = match digest_alg {
-        CmsDigestAlg::Sha256 => {
-            rsa_pub.verify(Pss::new_with_salt::<Sha256>(salt_len), &digest, signature_bytes)
-        }
-        CmsDigestAlg::Sha384 => {
-            rsa_pub.verify(Pss::new_with_salt::<Sha384>(salt_len), &digest, signature_bytes)
-        }
-        CmsDigestAlg::Sha512 => {
-            rsa_pub.verify(Pss::new_with_salt::<Sha512>(salt_len), &digest, signature_bytes)
-        }
+        CmsDigestAlg::Sha256 => rsa_pub.verify(
+            Pss::new_with_salt::<Sha256>(salt_len),
+            &digest,
+            signature_bytes,
+        ),
+        CmsDigestAlg::Sha384 => rsa_pub.verify(
+            Pss::new_with_salt::<Sha384>(salt_len),
+            &digest,
+            signature_bytes,
+        ),
+        CmsDigestAlg::Sha512 => rsa_pub.verify(
+            Pss::new_with_salt::<Sha512>(salt_len),
+            &digest,
+            signature_bytes,
+        ),
     };
     result.map_err(|_| "RSA-PSS signature verification failed".to_string())
 }
@@ -650,8 +673,9 @@ fn verify_sig_with_spki(
     } else if sig_alg_oid == OID_SHA512_WITH_RSA {
         verify_rsa_pkcs1v15(spki, CmsDigestAlg::Sha512, message, signature_bytes)
     } else if sig_alg_oid == OID_RSA_ENCRYPTION {
-        let digest_alg = cms_digest_alg
-            .ok_or_else(|| "rsaEncryption signatureAlgorithm requires CMS digestAlgorithm".to_string())?;
+        let digest_alg = cms_digest_alg.ok_or_else(|| {
+            "rsaEncryption signatureAlgorithm requires CMS digestAlgorithm".to_string()
+        })?;
         verify_rsa_pkcs1v15(spki, digest_alg, message, signature_bytes)
     } else if sig_alg_oid == OID_RSASSA_PSS {
         verify_rsa_pss(spki, sig_alg_params, message, signature_bytes)
@@ -680,194 +704,6 @@ fn verify_sig_with_spki(
     } else {
         Err(format!("unsupported signature algorithm OID {sig_alg_oid}"))
     }
-}
-
-#[allow(dead_code)]
-fn check_tsa_eku(leaf: &Certificate) -> Result<(), String> {
-    let Some(exts) = &leaf.tbs_certificate.extensions else {
-        return Err("TSA leaf certificate missing ExtendedKeyUsage extension".into());
-    };
-    for ext in exts.iter() {
-        if ext.extn_id == OID_EXT_KEY_USAGE {
-            let seq = expect_tag(ext.extn_value.as_bytes(), 0x30, "ExtendedKeyUsage")?;
-            if !seq.rest.is_empty() {
-                return Err("trailing bytes in ExtendedKeyUsage".into());
-            }
-            let mut cursor = seq.value;
-            while !cursor.is_empty() {
-                let oid_tlv = expect_tag(cursor, 0x06, "KeyPurposeId")?;
-                let oid = ObjectIdentifier::from_der(oid_tlv.raw)
-                    .map_err(|_| "invalid OID in ExtendedKeyUsage".to_string())?;
-                if oid == OID_KP_TIMESTAMPING {
-                    return Ok(());
-                }
-                cursor = oid_tlv.rest;
-            }
-            return Err("TSA leaf ExtendedKeyUsage missing id-kp-timeStamping".into());
-        }
-    }
-    Err("TSA leaf certificate missing ExtendedKeyUsage (id-kp-timeStamping)".into())
-}
-
-#[allow(dead_code)]
-fn cert_matches_sid(cert: &Certificate, sid: Tlv<'_>) -> Result<bool, String> {
-    match sid.tag {
-        // IssuerAndSerialNumber ::= SEQUENCE { issuer Name, serialNumber CertificateSerialNumber }
-        0x30 => {
-            let issuer_tlv = expect_tag(sid.value, 0x30, "IssuerAndSerialNumber.issuer")?;
-            let serial_tlv =
-                expect_tag(issuer_tlv.rest, 0x02, "IssuerAndSerialNumber.serialNumber")?;
-            if !serial_tlv.rest.is_empty() {
-                return Err("trailing bytes in IssuerAndSerialNumber".into());
-            }
-            let cert_issuer_der = cert
-                .tbs_certificate
-                .issuer
-                .to_der()
-                .map_err(|_| "failed to encode cert issuer".to_string())?;
-            let cert_serial_der = cert
-                .tbs_certificate
-                .serial_number
-                .to_der()
-                .map_err(|_| "failed to encode cert serial".to_string())?;
-            Ok(cert_issuer_der.as_slice() == issuer_tlv.raw
-                && cert_serial_der.as_slice() == serial_tlv.raw)
-        }
-        // [0] IMPLICIT SubjectKeyIdentifier
-        0x80 => {
-            let Some(exts) = &cert.tbs_certificate.extensions else {
-                return Ok(false);
-            };
-            for ext in exts.iter() {
-                if ext.extn_id == OID_SUBJECT_KEY_IDENTIFIER {
-                    let ski_oct =
-                        expect_tag(ext.extn_value.as_bytes(), 0x04, "SubjectKeyIdentifier")?;
-                    return Ok(ski_oct.value == sid.value);
-                }
-            }
-            Ok(false)
-        }
-        other => Err(format!("unsupported CMS SignerInfo.sid tag 0x{other:02x}")),
-    }
-}
-
-#[allow(dead_code)]
-fn build_ordered_chain_for_signer(
-    certs: &[Certificate],
-    sid: Tlv<'_>,
-) -> Result<Vec<Certificate>, String> {
-    let mut signer_idx = None;
-    for (idx, cert) in certs.iter().enumerate() {
-        if cert_matches_sid(cert, sid)? {
-            signer_idx = Some(idx);
-            break;
-        }
-    }
-    let signer_idx = signer_idx.ok_or_else(|| {
-        "RFC 3161 SignerInfo.sid does not match any embedded CMS certificate".to_string()
-    })?;
-
-    let mut ordered = vec![certs[signer_idx].clone()];
-    let mut used = vec![false; certs.len()];
-    used[signer_idx] = true;
-
-    while ordered.len() < MAX_CERT_CHAIN_LEN {
-        let current = ordered.last().expect("non-empty chain");
-        if current.tbs_certificate.issuer == current.tbs_certificate.subject {
-            break;
-        }
-        let next = certs.iter().enumerate().find(|(idx, c)| {
-            !used[*idx] && c.tbs_certificate.subject == current.tbs_certificate.issuer
-        });
-        let Some((next_idx, next_cert)) = next else {
-            break;
-        };
-        used[next_idx] = true;
-        ordered.push(next_cert.clone());
-    }
-    Ok(ordered)
-}
-
-#[allow(dead_code)]
-fn verify_embedded_crls(
-    crls: &[CertificateList],
-    ordered_chain: &[Certificate],
-    pinned_root_certs_der: &[Vec<u8>],
-    gen_time: u64,
-) -> Result<(), String> {
-    if crls.is_empty() {
-        return Ok(());
-    }
-    let mut issuers: Vec<Certificate> = ordered_chain.to_vec();
-    for root_der in pinned_root_certs_der {
-        let root = Certificate::from_der(root_der)
-            .map_err(|_| "invalid pinned root X.509 DER certificate".to_string())?;
-        issuers.push(root);
-    }
-
-    for crl in crls {
-        let issuer_cert = issuers
-            .iter()
-            .find(|c| c.tbs_certificate.subject == crl.tbs_cert_list.issuer)
-            .ok_or_else(|| {
-                "embedded CMS CRL issuer not found in verified chain or pinned roots".to_string()
-            })?;
-
-        if let Some(exts) = &issuer_cert.tbs_certificate.extensions {
-            for ext in exts.iter() {
-                if ext.extn_id == OID_KEY_USAGE {
-                    let ku = KeyUsage::from_der(ext.extn_value.as_bytes())
-                        .map_err(|_| "malformed KeyUsage on CRL issuer".to_string())?;
-                    if !ku.0.contains(KeyUsages::CRLSign) {
-                        return Err("CRL issuer certificate missing CRLSign KeyUsage".into());
-                    }
-                }
-            }
-        }
-
-        let tbs_der = crl
-            .tbs_cert_list
-            .to_der()
-            .map_err(|_| "failed to encode TBSCertList".to_string())?;
-        let sig_bytes = crl
-            .signature
-            .as_bytes()
-            .ok_or_else(|| "malformed CRL signature bitstring".to_string())?;
-        let sig_params_der = crl
-            .signature_algorithm
-            .parameters
-            .as_ref()
-            .and_then(|p| p.to_der().ok());
-        verify_sig_with_spki(
-            crl.signature_algorithm.oid,
-            sig_params_der.as_deref(),
-            None,
-            issuer_cert
-                .tbs_certificate
-                .subject_public_key_info
-                .owned_to_ref(),
-            &tbs_der,
-            sig_bytes,
-        )
-        .map_err(|e| format!("embedded CMS CRL signature verification failed: {e}"))?;
-
-        if let Some(revoked_list) = &crl.tbs_cert_list.revoked_certificates {
-            for cert in ordered_chain {
-                if cert.tbs_certificate.issuer != crl.tbs_cert_list.issuer {
-                    continue;
-                }
-                for entry in revoked_list.iter() {
-                    if entry.serial_number == cert.tbs_certificate.serial_number {
-                        let rev_unix = entry.revocation_date.to_unix_duration().as_secs();
-                        if rev_unix <= gen_time {
-                            return Err("TSA certificate is revoked in embedded CMS CRL".into());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Verify an X.509 certificate chain `[leaf, intermediate...]` against a set of
@@ -963,7 +799,9 @@ pub fn verify_x509_chain(
             .as_ref()
             .map(|p| p.to_der())
             .transpose()
-            .map_err(|_| "failed to encode certificate signatureAlgorithm parameters".to_string())?;
+            .map_err(|_| {
+                "failed to encode certificate signatureAlgorithm parameters".to_string()
+            })?;
         verify_sig_with_spki(
             child.signature_algorithm.oid,
             sig_params_der.as_deref(),
@@ -1090,11 +928,9 @@ fn match_signer_cert_index(sid: Tlv<'_>, certs: &[Certificate]) -> Result<usize,
                 };
                 for ext in exts.iter() {
                     if ext.extn_id == OID_SUBJECT_KEY_IDENTIFIER {
-                        if let Ok(ski_tlv) = expect_tag(
-                            ext.extn_value.as_bytes(),
-                            0x04,
-                            "SubjectKeyIdentifier",
-                        ) {
+                        if let Ok(ski_tlv) =
+                            expect_tag(ext.extn_value.as_bytes(), 0x04, "SubjectKeyIdentifier")
+                        {
                             if ski_tlv.value == sid.value {
                                 return Ok(idx);
                             }
@@ -1147,7 +983,7 @@ fn verify_tsa_leaf_eku(leaf: &Certificate) -> Result<(), String> {
             let eku = ExtendedKeyUsage::from_der(ext.extn_value.as_bytes()).map_err(|_| {
                 "malformed ExtendedKeyUsage extension on TSA leaf certificate".to_string()
             })?;
-            if eku.0.iter().any(|oid| *oid == OID_KP_TIMESTAMPING) {
+            if eku.0.contains(&OID_KP_TIMESTAMPING) {
                 return Ok(());
             }
             return Err(
@@ -1194,7 +1030,9 @@ fn verify_cms_crls(
                 .as_ref()
                 .map(|p| p.to_der())
                 .transpose()
-                .map_err(|_| "failed to encode CMS CRL signatureAlgorithm parameters".to_string())?;
+                .map_err(|_| {
+                    "failed to encode CMS CRL signatureAlgorithm parameters".to_string()
+                })?;
             verify_sig_with_spki(
                 crl.signature_algorithm.oid,
                 sig_params_der.as_deref(),
@@ -1341,7 +1179,7 @@ pub fn verify_rfc3161_cms_token_with_crls(
             return Err("CMS SignedData CRL set exceeds bounds".into());
         }
         let crl = CertificateList::from_der(extra_crl_der)
-            .map_err(|_| "malformed external X.509 CRL".to_string())?;
+            .map_err(|_| "malformed extra X.509 CRL DER".to_string())?;
         crls.push(crl);
     }
     if certs.is_empty() {
@@ -1493,8 +1331,8 @@ pub fn embed_crls_in_cms_token(token_der: &[u8], crls_der: &[Vec<u8>]) -> Result
         cursor = existing_crls.rest;
     }
     for crl in crls_der {
-        let _ = CertificateList::from_der(crl)
-            .map_err(|_| "malformed X.509 CRL".to_string())?;
+        let _ =
+            CertificateList::from_der(crl).map_err(|_| "malformed X.509 CRL DER".to_string())?;
         crls_inner.extend_from_slice(crl);
     }
     let signer_infos = expect_tag(cursor, 0x31, "SignedData.signerInfos")?;
@@ -2116,7 +1954,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let leaf_der = build_p256_tsa_leaf_cert_der(
+        let leaf_der = build_p256_tsa_leaf_cert_der_with_cdp(
             2,
             "Arkhe Test TSA Signer",
             "Arkhe Test TSA Root CA",
@@ -2125,6 +1963,7 @@ mod tests {
             leaf_key.verifying_key(),
             &root_key,
             true,
+            Some("https://crl.arkhe.test/tsa.crl"),
         )
         .unwrap();
         (root_der, leaf_der, root_key, leaf_key)
@@ -2284,7 +2123,7 @@ mod tests {
                 parameters: Some(curve_any),
             },
             subject_public_key: BitString::from_bytes(
-                subject_vk.to_encoded_point(false).as_bytes(),
+                subject_vk.to_sec1_point(false).as_bytes(),
             )
             .unwrap(),
         };
@@ -2701,14 +2540,9 @@ mod tests {
             false,
         )
         .unwrap();
-        let no_eku_token = build_rfc3161_cms_token_der(
-            &imprint,
-            302,
-            5_000,
-            &leaf_key,
-            &[no_eku_leaf_der],
-        )
-        .unwrap();
+        let no_eku_token =
+            build_rfc3161_cms_token_der(&imprint, 302, 5_000, &leaf_key, &[no_eku_leaf_der])
+                .unwrap();
         let err =
             verify_rfc3161_cms_token(&no_eku_token, &imprint, std::slice::from_ref(&root_der))
                 .unwrap_err();

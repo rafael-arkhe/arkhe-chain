@@ -59,6 +59,7 @@ const CHECKPOINT_DOMAIN: &[u8] = b"ARKHE:SOLANA-SWAP-CHECKPOINT:v1\0";
 const CONFIRMATION_DOMAIN: &[u8] = b"ARKHE:SOLANA-SWAP-CONFIRMATION:v1\0";
 const MAX_CONCURRENT_SOLANA_RPC_REQUESTS: usize = 8;
 pub const DEFAULT_MAX_BLOCKING_CONCURRENCY: usize = 32;
+pub const MAX_CONCURRENT_BLOCKING_TASKS: usize = DEFAULT_MAX_BLOCKING_CONCURRENCY;
 
 pub const SWAP_AUTH_SCHEMA: &str = "arkhe-solana-swap-auth/v1";
 pub const SWAP_RECEIPT_SCHEMA: &str = "arkhe-zerox-decision-receipt/v1";
@@ -413,7 +414,6 @@ pub struct SolanaSwapGatewayState {
     pub test_signer_calls: AtomicU64,
     pub real_signatures_produced: AtomicU64,
     pub broadcast_calls: AtomicU64,
-    pub http_metrics: Arc<crate::http_telemetry::HttpMetrics>,
 }
 
 impl SolanaSwapGatewayState {
@@ -454,7 +454,6 @@ impl SolanaSwapGatewayState {
             test_signer_calls: AtomicU64::new(0),
             real_signatures_produced: AtomicU64::new(0),
             broadcast_calls: AtomicU64::new(0),
-            http_metrics: Arc::new(crate::http_telemetry::HttpMetrics::default()),
         }
     }
 
@@ -818,12 +817,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn swap_err(
-    status: StatusCode,
-    locale: Locale,
-    code: &'static str,
-    key: &str,
-) -> HttpApiError {
+fn swap_err(status: StatusCode, locale: Locale, code: &'static str, key: &str) -> HttpApiError {
     HttpApiError::new(status, locale, code, key)
 }
 
@@ -1275,24 +1269,24 @@ async fn signing_boundary(
 
     // 1. Verify Ed25519 signature & validity window on authorization envelope (outside lock)
     let auth_vk = state.auth_signer.verifying_key();
-    let precheck_err: Option<(&'static str, String)> =
-        if let Err((code, detail)) = verify_signed_authorization(&req.authorization, &auth_vk, now)
-        {
-            Some((code, detail))
-        } else if received_sha256 != req.authorization.payload.compiled_message_sha256
-            || received_blake3 != req.authorization.payload.compiled_message_blake3
-        {
-            // 2. Verify exact message digest binding BEFORE consuming authorization or touching key sink
-            Some((
+    let precheck_err: Option<(&'static str, String)> = if let Err((code, detail)) =
+        verify_signed_authorization(&req.authorization, &auth_vk, now)
+    {
+        Some((code, detail))
+    } else if received_sha256 != req.authorization.payload.compiled_message_sha256
+        || received_blake3 != req.authorization.payload.compiled_message_blake3
+    {
+        // 2. Verify exact message digest binding BEFORE consuming authorization or touching key sink
+        Some((
                 "MESSAGE_DIGEST_MISMATCH_AFTER_AUTHORIZATION",
                 format!(
                     "Delivered message digest ({received_sha256}) differs from authorized digest ({}). Key was not called.",
                     req.authorization.payload.compiled_message_sha256
                 ),
             ))
-        } else {
-            None
-        };
+    } else {
+        None
+    };
 
     if let Some((code, detail)) = precheck_err {
         let auth_id_for_db = auth_id.clone();
@@ -1794,14 +1788,16 @@ async fn confirm_receipt_internal(
     let receipt_id_for_read = receipt_id.clone();
     let stored = state
         .run_store_blocking(locale, move |store| {
-            let Some(stored) = store.get_receipt_bundle(&receipt_id_for_read).map_err(|_| {
-                swap_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "SWAP_STORE_UNAVAILABLE",
-                    "http.error.SWAP_STORE_UNAVAILABLE",
-                )
-            })?
+            let Some(stored) = store
+                .get_receipt_bundle(&receipt_id_for_read)
+                .map_err(|_| {
+                    swap_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "SWAP_STORE_UNAVAILABLE",
+                        "http.error.SWAP_STORE_UNAVAILABLE",
+                    )
+                })?
             else {
                 return Err(swap_err(
                     StatusCode::NOT_FOUND,
@@ -2480,13 +2476,18 @@ async fn get_metrics_prometheus(
         state.real_signatures_produced.load(Ordering::SeqCst),
         state.broadcast_calls.load(Ordering::SeqCst),
     );
-    let body = format!("{body}{}", state.http_metrics.render_prometheus());
+    let http_metrics = arkhe_observability::render_metrics();
+    let combined = if http_metrics.is_empty() {
+        body
+    } else {
+        format!("{body}{http_metrics}")
+    };
     Ok((
         [(
             header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            HeaderValue::from_static(arkhe_observability::PROMETHEUS_CONTENT_TYPE),
         )],
-        body,
+        combined,
     )
         .into_response())
 }
@@ -2889,8 +2890,8 @@ async fn track_tx_for_reconciliation(
                     "http.error.SWAP_RECEIPT_NOT_FOUND",
                 ));
             };
-            let decision: SolanaSwapDecisionReceipt =
-                serde_json::from_slice(&stored.leaf_json).map_err(|_| {
+            let decision: SolanaSwapDecisionReceipt = serde_json::from_slice(&stored.leaf_json)
+                .map_err(|_| {
                     swap_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         locale,
@@ -3138,7 +3139,7 @@ async fn wrap_with_guard_http(
 }
 
 pub fn router(state: Arc<SolanaSwapGatewayState>) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/v1/solana/swap/health", get(health))
         .route("/v1/solana/swap/metrics", get(get_metrics_prometheus))
         .route("/v1/solana/swap/openapi.json", get(get_openapi_spec))
@@ -3188,9 +3189,6 @@ pub fn router(state: Arc<SolanaSwapGatewayState>) -> Router {
         .route("/v1/solana/swap/verify-bundle", post(verify_bundle_http))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn(security_headers_middleware))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state.http_metrics),
-            crate::http_telemetry::scoped_http_metrics_middleware,
-        ))
-        .with_state(state)
+        .with_state(state);
+    arkhe_observability::apply_http_metrics_layer(app, "arkhe-solana-swap-gateway")
 }

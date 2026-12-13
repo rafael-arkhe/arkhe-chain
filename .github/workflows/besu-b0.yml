@@ -32,10 +32,10 @@ jobs:
       NODE_PATH: ${{ github.workspace }}/ops/local/besu-tools/node_modules
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Setup Rust CI (1.96.0 + wasm32 + wasm-pack + rust-cache + sccache)
+      - name: Setup Rust CI (1.100.1 + wasm32 + wasm-pack + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
-          toolchain: "1.96.0"
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
           tools: wasm-pack
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
