@@ -15,7 +15,7 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tracing::Instrument;
 
-const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const READINESS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 pub struct HttpGatewayState<K: GatewayKeyProvider> {
     pub service: Arc<L4GatewayService<K>>,
@@ -333,7 +333,12 @@ mod probe_tests {
             ready: Arc::clone(&ready_flag),
         };
         let service = Arc::new(
-            L4GatewayService::new(keystore, RsiVerificationPolicy::default(), &store_path).unwrap(),
+            L4GatewayService::new(
+                keystore,
+                RsiVerificationPolicy::with_training_defaults(Vec::new()),
+                &store_path,
+            )
+            .unwrap(),
         );
         let state = HttpGatewayState {
             service: Arc::clone(&service),

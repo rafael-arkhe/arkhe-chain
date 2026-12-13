@@ -7,6 +7,11 @@ async fn main() {
     let telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
         .await
         .expect("falha ao inicializar telemetria do Hyperspace Node");
+    let _ = arkhe_observability::prometheus_handle();
+    metrics::describe_histogram!(
+        "hyperspace_message_duration_seconds",
+        "Latência de processamento de mensagens P2P do Hyperspace Node em segundos."
+    );
     tracing::info!(
         service = "hyperspace-node",
         "Iniciando serviço Arkhe Hyperspace Node"
@@ -52,7 +57,11 @@ async fn main() {
     if let Err(err) =
         arkhe_observability::spawn_metrics_http_server(metrics_addr, "hyperspace-node").await
     {
-        eprintln!("Hyperspace metrics listener error: {err}");
+        tracing::error!(
+            service = "hyperspace-node",
+            error = %err,
+            "Erro ao iniciar endpoint /metrics do Hyperspace Node"
+        );
     }
 
     tracing::info!(

@@ -7,7 +7,7 @@ description = "Mestre EtherCAT nativo em Rust baseado em EtherCrab com topologia
 
 [features]
 default = []
-dev-sim = ["dep:ed25519-dalek"]
+dev-sim = []
 
 [[bin]]
 name = "arkhe-ethercat-daemon"
@@ -15,9 +15,11 @@ path = "src/bin/arkhe-ethercat-daemon.rs"
 
 [dependencies]
 arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
+arkhe-safety-core = { path = "../../kernel/arkhe-safety-core" }
+arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
 blake3.workspace = true
 clap.workspace = true
-ed25519-dalek = { workspace = true, optional = true }
+ed25519-dalek.workspace = true
 ethercrab = { version = "0.7.1", default-features = false, features = ["std"] }
 ethercrab-wire = { version = "0.3.0", features = ["std"] }
 hex.workspace = true

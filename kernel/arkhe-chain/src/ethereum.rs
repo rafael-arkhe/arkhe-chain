@@ -460,12 +460,12 @@ impl HttpExecutionRpc {
             self.custom_root_ca_pem.as_deref(),
         )
         .map_err(|err| {
-                if err == ChainError::RpcAuth && self.anchor_contract.is_none() {
-                    ChainError::GatewayAuth
-                } else {
-                    err
-                }
-            })?;
+            if err == ChainError::RpcAuth && self.anchor_contract.is_none() {
+                ChainError::GatewayAuth
+            } else {
+                err
+            }
+        })?;
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| ChainError::RpcUnavailable)?;
         if value.get("error").is_some_and(|e| !e.is_null()) {

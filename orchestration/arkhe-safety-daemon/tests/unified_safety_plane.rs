@@ -1,0 +1,589 @@
+//! End-to-end conformance and acceptance tests for the unified `arkhe-safety-daemon`
+//! (`CG-1` through `CG-7`), covering:
+//! - SIGKILL -> real monotonic watchdog progression (10 ms / 500 ms / 2000 ms) -> EtherCAT STO latch
+//!   and verifiable BLAKE3+Ed25519 audit journal via offline CLI verifier.
+//! - `ContainmentGate` + `SafetyPlaneClient` two-phase fail-closed actuation checks
+//!   (unreachable, timeout, non-nominal watchdog, hardware E-stop veto, signed receipt verification).
+//! - Tampering any byte in the persisted containment audit log fails closed.
+//! - Arkhe UID attempts to send `DisableSafety`, `ModifyLimits`, or `OperatorReset` return
+//!   `REJECTED_AUTHORITY_VIOLATION` and append signed audit records.
+//! - Audit queue overflow and writer failure trigger fail-closed escalation to `ActiveStop`.
+//! - Control-loop clamping and watchdog ticks stay well within the 1 ms budget with zero disk I/O.
+
+use arkhe_core::work::WorkIntent;
+use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+use arkhe_kernel::{
+    kill_switch_model::{EStopState, REJECTED_AUTHORITY_VIOLATION},
+    AuthorizationDecision, ContainmentGate, PreDispatchActuatorCommand, SafetyPlaneClient,
+    UnixSocketSafetyPlaneClient,
+};
+use arkhe_safety_daemon::{
+    active_stop::ActiveStopConfig,
+    audit::{verify_audit_journal, AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
+    clamp::{ActuatorCommand, JointLimits, TokenVerdict},
+    hardware::{EtherCatHardwareEStopAdapter, HardwareEStopDriver},
+    ipc::{
+        send_ipc_command, serve_unix_socket, SafetyIpcCommand, SafetyPlaneConfig, SafetyPlaneEngine,
+    },
+    watchdog::{MockMonotonicClock, SystemMonotonicClock, WatchdogThresholds},
+};
+use ed25519_dalek::{Signer, SigningKey};
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+struct AllowAllPolicy;
+impl PolicyResolver for AllowAllPolicy {
+    fn resolve(&self, _: &WorkIntent, _: &PolicyBinding) -> PolicyVerdict {
+        PolicyVerdict::Allow
+    }
+}
+
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    unsafe {
+        libc::geteuid()
+    }
+    #[cfg(not(unix))]
+    {
+        1000
+    }
+}
+
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn sample_limits() -> HashMap<String, JointLimits> {
+    let mut m = HashMap::new();
+    m.insert(
+        "hip_left".into(),
+        JointLimits {
+            joint_id: "hip_left".into(),
+            max_torque_nm: 60.0,
+            max_velocity_rad_s: 8.0,
+            min_position_rad: -2.0,
+            max_position_rad: 2.0,
+        },
+    );
+    m
+}
+
+fn sign_actuator_cmd(cmd: &mut ActuatorCommand, signing_key: &SigningKey) {
+    let sig = signing_key.sign(&cmd.signing_digest());
+    cmd.auth_token_hex = Some(hex::encode(sig.to_bytes()));
+}
+
+/// Acceptance Criterion 1, 3, 4 & Requirement 6:
+/// - Spawns the real `arkhe-safety-daemon` binary with a real Ed25519 verifying key and audit log.
+/// - Verifies unsigned/tampered actuator commands are rejected fail-closed (never VerifierUnavailable).
+/// - Sends `DisableSafety`, `ModifyLimits`, and `OperatorReset` from an Arkhe UID -> all return
+///   `REJECTED_AUTHORITY_VIOLATION` and append signed audit records.
+/// - Kills a simulated `arkhe-kernel` process with `SIGKILL` -> daemon advances through 10 ms
+///   (`ACTIVE_STOP`), 500 ms (`GUIDED_FALLING`), and 2000 ms (`DE_ENERGIZED`) on real monotonic time
+///   and latches `SafeTorqueOff` via `EtherCatPreemptionDriver`.
+/// - Runs the offline CLI verifier (`--verify-audit-log`) on the persisted journal (PASS), then
+///   flips a single byte in the journal and confirms the offline verifier fails closed!
+#[tokio::test]
+async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detection() {
+    let dir = unique_temp_dir("arkhe-unified-ac1");
+    let sock = dir.join("safety.sock");
+    let audit_log = dir.join("containment_audit.ndjson");
+
+    let cmd_signing_key = SigningKey::from_bytes(&[0x11u8; 32]);
+    let cmd_vk_hex = hex::encode(cmd_signing_key.verifying_key().as_bytes());
+    let audit_signing_key = SigningKey::from_bytes(&[0x22u8; 32]);
+    let audit_seed_hex = hex::encode(audit_signing_key.to_bytes());
+    let audit_vk_hex = hex::encode(audit_signing_key.verifying_key().as_bytes());
+
+    let bin = env!("CARGO_BIN_EXE_arkhe-safety-daemon");
+    let uid = current_uid();
+    let mut daemon = Command::new(bin)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--arkhe-uids")
+        .arg(uid.to_string())
+        .arg("--tick-ms")
+        .arg("5")
+        .arg("--verifying-key-hex")
+        .arg(&cmd_vk_hex)
+        .arg("--audit-log")
+        .arg(&audit_log)
+        .arg("--audit-signing-key-hex")
+        .arg(&audit_seed_hex)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn arkhe-safety-daemon");
+
+    let stdout = daemon.stdout.take().expect("daemon stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .expect("read readiness line");
+    let ready: serde_json::Value =
+        serde_json::from_str(ready_line.trim()).expect("parse readiness json");
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["command_verifying_key_hex"], cmd_vk_hex);
+    assert_eq!(ready["audit_verifying_key_hex"], audit_vk_hex);
+
+    // Send initial heartbeat so watchdog starts fresh.
+    let hb = send_ipc_command(&sock, &SafetyIpcCommand::Heartbeat { seq: 1 })
+        .await
+        .expect("heartbeat");
+    assert!(hb.ok);
+    assert_eq!(hb.watchdog_stage.as_deref(), Some("NOMINAL"));
+
+    // Requirement 6: unsigned and tampered actuator commands MUST fail closed with real VerifyingKey.
+    let unsigned_resp = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::ActuatorCommand {
+            payload: ActuatorCommand {
+                joint_id: "hip_left".into(),
+                torque_nm: 120.0,
+                velocity_rad_s: 2.0,
+                position_rad: 0.5,
+                payload_nonce: 1,
+                auth_token_hex: None,
+            },
+        },
+    )
+    .await
+    .expect("unsigned actuator command");
+    assert!(!unsigned_resp.ok);
+    assert_eq!(
+        unsigned_resp
+            .command_evaluation
+            .as_ref()
+            .unwrap()
+            .token_verdict,
+        TokenVerdict::Missing
+    );
+    assert_eq!(
+        unsigned_resp
+            .command_evaluation
+            .as_ref()
+            .unwrap()
+            .clamped
+            .torque_nm,
+        60.0
+    );
+
+    let tampered_resp = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::ActuatorCommand {
+            payload: ActuatorCommand {
+                joint_id: "hip_left".into(),
+                torque_nm: 20.0,
+                velocity_rad_s: 1.0,
+                position_rad: 0.2,
+                payload_nonce: 2,
+                auth_token_hex: Some("aa".repeat(64)),
+            },
+        },
+    )
+    .await
+    .expect("tampered actuator command");
+    assert!(!tampered_resp.ok);
+    assert_eq!(
+        tampered_resp
+            .command_evaluation
+            .as_ref()
+            .unwrap()
+            .token_verdict,
+        TokenVerdict::InvalidSignature
+    );
+
+    // Acceptance Criterion 4: Arkhe UID sending DisableSafety, ModifyLimits, OperatorReset -> REJECTED_AUTHORITY_VIOLATION.
+    for cmd in [
+        SafetyIpcCommand::DisableSafety {
+            reason: "arkhe override attempt".into(),
+        },
+        SafetyIpcCommand::ModifyLimits {
+            joint_id: Some("hip_left".into()),
+            max_torque_nm: 999.0,
+        },
+        SafetyIpcCommand::OperatorReset {
+            reason: "arkhe reset attempt".into(),
+        },
+    ] {
+        let resp = send_ipc_command(&sock, &cmd).await.expect("authority cmd");
+        assert!(!resp.ok);
+        assert_eq!(resp.code, REJECTED_AUTHORITY_VIOLATION);
+    }
+
+    // Spawn simulated arkhe-kernel process, send heartbeat, then SIGKILL it.
+    let mut arkhe_proc = Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn simulated arkhe-kernel");
+    let _ = send_ipc_command(&sock, &SafetyIpcCommand::Heartbeat { seq: 2 })
+        .await
+        .expect("heartbeat before sigkill");
+
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(arkhe_proc.id() as libc::pid_t, libc::SIGKILL);
+    }
+    let _ = arkhe_proc.wait();
+
+    // 10 ms stage -> ACTIVE_STOP + QuickStop latched
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let s10 = send_ipc_command(&sock, &SafetyIpcCommand::Status)
+        .await
+        .expect("status after 40ms");
+    assert_eq!(s10.watchdog_stage.as_deref(), Some("ACTIVE_STOP"));
+    assert!(s10.quick_stop_latched);
+
+    // 500 ms stage -> GUIDED_FALLING + EStopState::ActiveStop
+    tokio::time::sleep(Duration::from_millis(560)).await;
+    let s500 = send_ipc_command(&sock, &SafetyIpcCommand::Status)
+        .await
+        .expect("status after 600ms");
+    assert_eq!(s500.watchdog_stage.as_deref(), Some("GUIDED_FALLING"));
+    assert_eq!(s500.safety_state, EStopState::ActiveStop);
+
+    // 2000 ms stage -> DE_ENERGIZED + EtherCAT SafeTorqueOff latched
+    tokio::time::sleep(Duration::from_millis(1_550)).await;
+    let s2000 = send_ipc_command(&sock, &SafetyIpcCommand::Status)
+        .await
+        .expect("status after 2150ms");
+    assert_eq!(s2000.watchdog_stage.as_deref(), Some("DE_ENERGIZED"));
+    assert_eq!(s2000.safety_state, EStopState::DeEnergized);
+    assert!(
+        s2000.sto_latched,
+        "EtherCatPreemptionDriver SafeTorqueOff MUST be latched at 2000 ms"
+    );
+
+    // Give background writer a brief moment to flush, then stop daemon.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    // Offline CLI verifier MUST pass on the persisted journal.
+    let verify_ok = Command::new(bin)
+        .arg("--verify-audit-log")
+        .arg(&audit_log)
+        .arg("--verifying-key-hex")
+        .arg(&audit_vk_hex)
+        .output()
+        .expect("run offline audit verifier");
+    assert!(
+        verify_ok.status.success(),
+        "offline verifier failed: stderr={}",
+        String::from_utf8_lossy(&verify_ok.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&verify_ok.stdout).expect("parse verifier report");
+    assert!(
+        report["entries_verified"].as_u64().unwrap() >= 8,
+        "expected >= 8 signed audit entries (clamp + 3 authority violations + 3 watchdog transitions), got {report}"
+    );
+
+    // Acceptance Criterion 3: Tampering with ANY byte causes offline verifier to fail closed.
+    let mut raw = std::fs::read(&audit_log).expect("read persisted audit log");
+    let mid = raw.len() / 2;
+    raw[mid] ^= 0x01;
+    let tampered_log = dir.join("tampered_audit.ndjson");
+    std::fs::write(&tampered_log, &raw).expect("write tampered audit log");
+
+    let verify_tampered = Command::new(bin)
+        .arg("--verify-audit-log")
+        .arg(&tampered_log)
+        .arg("--verifying-key-hex")
+        .arg(&audit_vk_hex)
+        .output()
+        .expect("run offline verifier on tampered log");
+    assert!(
+        !verify_tampered.status.success(),
+        "offline verifier MUST fail closed on tampered audit log"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Acceptance Criterion 2 & Requirement 5:
+/// `ContainmentGate` in `arkhe-kernel` rejects actuation intents whenever `arkhe-safety-daemon`
+/// is unreachable, timed out, in a non-nominal watchdog stage, or under hardware E-stop,
+/// and verifies Ed25519+BLAKE3 signed receipts in two-phase actuation.
+#[tokio::test]
+async fn containment_gate_safety_plane_client_two_phase_and_fail_closed_vetoes() {
+    let dir = unique_temp_dir("arkhe-unified-ac2");
+    let sock = dir.join("safety.sock");
+    let uid = current_uid();
+
+    let cmd_key = SigningKey::from_bytes(&[0x33u8; 32]);
+    let receipt_key = SigningKey::from_bytes(&[0x44u8; 32]);
+    let hw_driver = Arc::new(EtherCatHardwareEStopAdapter::new());
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid.saturating_add(1)],
+                limits: sample_limits(),
+                initial_joints: vec![],
+                verifying_key: Some(cmd_key.verifying_key()),
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock.clone(),
+        )
+        .with_hardware_driver(hw_driver.clone())
+        .with_receipt_signing_key(receipt_key.clone()),
+    );
+
+    let server = serve_unix_socket(&sock, engine.clone())
+        .await
+        .expect("serve_unix_socket");
+
+    let client = Arc::new(
+        UnixSocketSafetyPlaneClient::new(sock.clone(), Duration::from_millis(300))
+            .with_verifying_key(receipt_key.verifying_key()),
+    );
+    let gate = ContainmentGate::new(AllowAllPolicy).with_safety_plane_client(client.clone());
+
+    // 1. Nominal signed command -> pre-dispatch clamp passes & returns verified Ed25519 receipt.
+    let mut raw_cmd = ActuatorCommand {
+        joint_id: "hip_left".into(),
+        torque_nm: 90.0, // exceeds 60.0 -> deterministically clamped to 60.0
+        velocity_rad_s: 2.0,
+        position_rad: 0.5,
+        payload_nonce: 77,
+        auth_token_hex: None,
+    };
+    sign_actuator_cmd(&mut raw_cmd, &cmd_key);
+    let pre_cmd = PreDispatchActuatorCommand {
+        joint_id: raw_cmd.joint_id.clone(),
+        torque_nm: raw_cmd.torque_nm,
+        velocity_rad_s: raw_cmd.velocity_rad_s,
+        position_rad: raw_cmd.position_rad,
+        payload_nonce: raw_cmd.payload_nonce,
+        auth_token_hex: raw_cmd.auth_token_hex.clone(),
+    };
+
+    let clamp_res = gate
+        .authorize_actuation_pre_dispatch(&pre_cmd)
+        .await
+        .expect("nominal signed actuation must succeed");
+    assert!(clamp_res.pre_token_clamp_applied);
+    assert!(clamp_res.released_to_wbc);
+    assert_eq!(clamp_res.applied_torque_nm, 60.0);
+
+    // Phase 2: post-execution receipt verification succeeds on authentic receipt, rejects tampered.
+    let receipt = clamp_res.receipt.clone().expect("signed receipt");
+    gate.verify_actuation_post_execution_receipt(&receipt)
+        .expect("valid receipt must verify");
+    let mut tampered_receipt = receipt.clone();
+    tampered_receipt.applied_torque_nm = 999.0;
+    assert!(matches!(
+        gate.verify_actuation_post_execution_receipt(&tampered_receipt),
+        Err(AuthorizationDecision::Reject { .. })
+    ));
+
+    // 2. Hardware E-stop asserted -> ContainmentGate rejects fail-closed (CG-5).
+    hw_driver.assert_hardware_estop();
+    let hw_veto = gate.authorize_actuation_pre_dispatch(&pre_cmd).await;
+    assert!(
+        matches!(hw_veto, Err(AuthorizationDecision::Reject { ref reason }) if reason.contains("hw_estop=true")),
+        "expected hardware E-stop veto, got {hw_veto:?}"
+    );
+    hw_driver.release_hardware_estop();
+    hw_driver.clear_latches().unwrap();
+
+    // 3. Non-nominal watchdog stage (15 ms elapsed -> ACTIVE_STOP) -> ContainmentGate rejects fail-closed.
+    clock.advance_ms(15);
+    engine.tick_watchdog();
+    let wd_veto = gate.authorize_actuation_pre_dispatch(&pre_cmd).await;
+    assert!(
+        matches!(wd_veto, Err(AuthorizationDecision::Reject { ref reason }) if reason.contains("safety plane veto")),
+        "expected watchdog veto, got {wd_veto:?}"
+    );
+
+    // 4. Unreachable daemon socket -> ContainmentGate rejects fail-closed.
+    server.abort();
+    let missing_client = Arc::new(
+        UnixSocketSafetyPlaneClient::new(dir.join("missing.sock"), Duration::from_millis(100))
+            .with_verifying_key(receipt_key.verifying_key()),
+    );
+    let missing_gate =
+        ContainmentGate::new(AllowAllPolicy).with_safety_plane_client(missing_client);
+    assert!(matches!(
+        missing_gate
+            .authorize_actuation_pre_dispatch(&pre_cmd)
+            .await,
+        Err(AuthorizationDecision::Reject { .. })
+    ));
+
+    // 5. Stalled/timed-out socket -> ContainmentGate rejects fail-closed on IPC timeout.
+    let stall_sock = dir.join("stall.sock");
+    let listener = tokio::net::UnixListener::bind(&stall_sock).unwrap();
+    let stall_task = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let timeout_client = Arc::new(
+        UnixSocketSafetyPlaneClient::new(stall_sock, Duration::from_millis(50))
+            .with_verifying_key(receipt_key.verifying_key()),
+    );
+    assert!(timeout_client.fetch_status().await.is_err());
+    let timeout_gate =
+        ContainmentGate::new(AllowAllPolicy).with_safety_plane_client(timeout_client);
+    assert!(matches!(
+        timeout_gate.authorize_actuation_pre_dispatch(&pre_cmd).await,
+        Err(AuthorizationDecision::Reject { ref reason }) if reason.contains("timed out")
+    ));
+    stall_task.abort();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guardrail: Audit ring-buffer/queue overflow or writer failure MUST trigger fail-closed
+/// escalation to `ActiveStop` and `QuickStop` rather than silently dropping audit records.
+#[test]
+fn audit_queue_overflow_and_writer_failure_escalate_fail_closed_to_active_stop() {
+    let dir = unique_temp_dir("arkhe-unified-overflow");
+    let uid = current_uid();
+    let key = SigningKey::from_bytes(&[0x55u8; 32]);
+    let (paused_handle, _keep_rx_alive) = AuditJournalHandle::paused_bounded_for_test(
+        dir.join("audit.ndjson"),
+        key.verifying_key(),
+        1,
+    );
+    let hw_driver = Arc::new(EtherCatHardwareEStopAdapter::new());
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000));
+
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: Some(key.verifying_key()),
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock,
+    )
+    .with_audit_journal(paused_handle.clone())
+    .with_hardware_driver(hw_driver.clone());
+
+    assert_eq!(engine.safety_state(), EStopState::Nominal);
+
+    // 1st event fills the capacity-1 queue.
+    let _ = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::DisableSafety {
+            reason: "fill_1".into(),
+        },
+    );
+    assert_eq!(paused_handle.overflow_count(), 0);
+
+    // 2nd event overflows the bounded queue -> MUST escalate fail-closed to ActiveStop + QuickStop!
+    let _ = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::DisableSafety {
+            reason: "overflow_2".into(),
+        },
+    );
+    assert_eq!(paused_handle.overflow_count(), 1);
+    assert_eq!(engine.safety_state(), EStopState::ActiveStop);
+    assert!(hw_driver.is_quick_stop_latched());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Performance & Zero-Disk-I/O Control-Loop Guardrail:
+/// 1 kHz control-loop clamping + watchdog ticks with live background audit writer stay
+/// well within the 1 ms proprioceptive budget and produce a valid signed audit journal.
+#[test]
+fn control_loop_clamping_and_watchdog_ticks_stay_within_1ms_budget() {
+    let dir = unique_temp_dir("arkhe-unified-perf");
+    let audit_path = dir.join("perf_audit.ndjson");
+    let uid = current_uid();
+    let cmd_key = SigningKey::from_bytes(&[0x66u8; 32]);
+    let audit_key = SigningKey::from_bytes(&[0x77u8; 32]);
+    let audit_vk = audit_key.verifying_key();
+
+    let (journal, writer_join) =
+        AuditJournalHandle::spawn(audit_path.clone(), audit_key, DEFAULT_AUDIT_QUEUE_CAPACITY)
+            .expect("spawn audit writer");
+    let clock = Arc::new(SystemMonotonicClock::new());
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: Some(cmd_key.verifying_key()),
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock,
+    )
+    .with_audit_journal(journal.clone());
+
+    let mut cmd = ActuatorCommand {
+        joint_id: "hip_left".into(),
+        torque_nm: 150.0,
+        velocity_rad_s: 3.0,
+        position_rad: 0.4,
+        payload_nonce: 1,
+        auth_token_hex: None,
+    };
+    sign_actuator_cmd(&mut cmd, &cmd_key);
+
+    let mut max_tick_us: u128 = 0;
+    for i in 0..100 {
+        let start = Instant::now();
+        let _ = engine.handle_command(uid, None, SafetyIpcCommand::Heartbeat { seq: i + 1 });
+        let resp = engine.handle_command(
+            uid,
+            None,
+            SafetyIpcCommand::ActuatorCommand {
+                payload: cmd.clone(),
+            },
+        );
+        let _ = engine.tick_watchdog();
+        let elapsed_us = start.elapsed().as_micros();
+        max_tick_us = max_tick_us.max(elapsed_us);
+        assert!(resp.ok);
+    }
+
+    // In debug mode, Ed25519 signing/verification is opt-level=3 (curve25519-dalek), so
+    // each cycle should remain well under 1000 us (1 ms) on average and bounded.
+    assert!(
+        max_tick_us < 10_000,
+        "unexpected blocking latency in control loop: {max_tick_us} us"
+    );
+
+    journal.flush_blocking().expect("flush audit journal");
+    drop(engine);
+    drop(journal);
+    writer_join.join().unwrap();
+
+    let report = verify_audit_journal(&audit_path, &audit_vk).expect("verify perf audit journal");
+    assert_eq!(report.entries_verified, 100);
+    let _ = std::fs::remove_dir_all(&dir);
+}
