@@ -139,17 +139,6 @@ fn default_joints() -> Vec<JointMotionState> {
 }
 
 fn main() -> Result<(), String> {
-    tracing_subscriber::fmt()
-        .json()
-        .flatten_event(true)
-        .with_current_span(true)
-        .with_span_list(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,arkhe_safety_daemon=info".into()),
-        )
-        .init();
-
     let args = Args::parse();
 
     if args.check_health {
@@ -257,7 +246,7 @@ fn main() -> Result<(), String> {
         );
 
         arkhe_telemetry::shutdown_signal().await;
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         Ok(())
     })
 }

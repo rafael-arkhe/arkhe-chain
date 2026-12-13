@@ -632,7 +632,7 @@ impl SafetyPlaneEngine {
                     }
                 }
             }
-            SafetyIpcCommand::Status | SafetyIpcCommand::Health => SafetyIpcResponse {
+            SafetyIpcCommand::Status => SafetyIpcResponse {
                 ok: inner.watchdog_level == WatchdogLevel::Healthy
                     && inner.safety_state == EStopState::Nominal,
                 code: "OK".into(),
@@ -834,10 +834,8 @@ mod health_tests {
 
     #[tokio::test]
     async fn unix_socket_health_probe_reflects_watchdog_state() {
-        let dir = std::env::temp_dir().join(format!(
-            "arkhe-safety-health-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-safety-health-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket_path = dir.join("safety.sock");
 

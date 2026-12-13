@@ -9,6 +9,31 @@ async fn main() {
         .await
         .expect("falha ao inicializar telemetria do OmniNode");
     tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
+    let health_addr: SocketAddr = std::env::var("OMNINODE_HEALTH_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9002".into())
+        .parse()
+        .expect("OMNINODE_HEALTH_ADDR must be a valid SocketAddr");
+    let health_state = OmniNodeHealthState::new(false);
+    let _health_task = match spawn_loopback_health_server(health_addr, health_state.clone()).await {
+        Ok((addr, handle)) => {
+            tracing::info!(
+                service = "omninode",
+                health_addr = %addr,
+                "Sondas HTTP OmniNode em /healthz e /readyz"
+            );
+            Some(handle)
+        }
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                health_addr = %health_addr,
+                error = %err,
+                "Erro ao iniciar servidor de sondas OmniNode"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
     let metrics_addr: SocketAddr = std::env::var("OMNINODE_METRICS_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9101".into())
         .parse()
@@ -32,6 +57,8 @@ async fn main() {
     if let Err(err) = server.run().await {
         health_state.set_ready(false);
         tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
+        telemetry.shutdown().await;
         std::process::exit(1);
     }
+    telemetry.shutdown().await;
 }

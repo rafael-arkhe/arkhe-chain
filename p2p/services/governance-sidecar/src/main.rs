@@ -102,7 +102,7 @@ async fn main() {
             }
             _ => {
                 tracing::error!(service = "governance-sidecar", arg = %arg, "Argumento desconhecido");
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(2);
             }
         }
@@ -207,7 +207,7 @@ async fn main() {
                     error = %e,
                     "Falha ao ler configuração"
                 );
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(1);
             }
         };
@@ -215,7 +215,7 @@ async fn main() {
             Ok(cfg) => cfg,
             Err(e) => {
                 tracing::error!(error = %e, "Configuração JSON inválida");
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(1);
             }
         };
@@ -224,7 +224,7 @@ async fn main() {
                 Ok(key) => key,
                 Err(e) => {
                     tracing::error!(error = %e, "Falha ao carregar chave privada do sidecar");
-                    arkhe_telemetry::shutdown(telemetry).await;
+                    telemetry.shutdown().await;
                     std::process::exit(1);
                 }
             },
@@ -234,7 +234,7 @@ async fn main() {
             Ok(map) => map,
             Err(e) => {
                 tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos validadores");
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(1);
             }
         };
@@ -242,7 +242,7 @@ async fn main() {
             Ok(map) => map,
             Err(e) => {
                 tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos operadores humanos");
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(1);
             }
         };
@@ -259,7 +259,7 @@ async fn main() {
             Ok(keys) => keys,
             Err(e) => {
                 tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves de telemetria");
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(1);
             }
         };
@@ -291,7 +291,7 @@ async fn main() {
         Ok(engine) => engine,
         Err(e) => {
             tracing::error!(service = "governance-sidecar", error = %e, "Falha ao inicializar GovernanceEngine");
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -305,7 +305,7 @@ async fn main() {
                 error = %e,
                 "Falha ao abrir socket IPC"
             );
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -325,7 +325,7 @@ async fn main() {
             1
         }
     };
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     if exit_code != 0 {
         std::process::exit(exit_code);
     }

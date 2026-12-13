@@ -9,9 +9,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tracing::Instrument;
+
+const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct HttpGatewayState<K: GatewayKeyProvider> {
     pub service: Arc<L4GatewayService<K>>,

@@ -93,6 +93,55 @@ enum Command {
         #[arg(long, default_value_t = false)]
         allow_unsigned_sbom: bool,
     },
+    /// Sign an SPDX-2.3 SBOM and artifact binding with an Ed25519 SBOM issuer key.
+    SignSbom {
+        #[arg(long)]
+        spdx: String,
+        #[arg(long)]
+        artifact: String,
+        #[arg(long)]
+        key_id: String,
+        /// Environment variable containing the 32-byte hex-encoded Ed25519 signing seed.
+        #[arg(long)]
+        signing_key_env: Option<String>,
+        /// File path containing the 32-byte hex-encoded Ed25519 signing seed.
+        #[arg(long)]
+        signing_key_file: Option<String>,
+        /// Output path for the SbomIssuerSignature JSON array (writes to stdout if omitted).
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Sign the adopted SPDX-2.3 license obligation policy into a governance SignedPolicyBundle.
+    SignLicensePolicy {
+        #[arg(long)]
+        key_id: String,
+        #[arg(long, default_value = "arkhe-governance")]
+        issuer: String,
+        #[arg(long)]
+        sbom_issuer_key_id: String,
+        #[arg(long)]
+        sbom_issuer_pubkey_hex: String,
+        #[arg(long, default_value_t = 1)]
+        version: u64,
+        #[arg(long, default_value_t = 1)]
+        min_version: u64,
+        #[arg(long)]
+        issued_at: i64,
+        #[arg(long)]
+        expires_at: i64,
+        /// Environment variable containing the 32-byte hex-encoded Ed25519 governance signing seed.
+        #[arg(long)]
+        signing_key_env: Option<String>,
+        /// File path containing the 32-byte hex-encoded Ed25519 governance signing seed.
+        #[arg(long)]
+        signing_key_file: Option<String>,
+        /// Output path for the SignedPolicyBundle JSON file.
+        #[arg(long)]
+        out_bundle: String,
+        /// Optional output path for the public TrustStore JSON file.
+        #[arg(long)]
+        out_trust_store: Option<String>,
+    },
     /// Manage the offline entitlement for paid kits.
     License {
         #[command(subcommand)]
@@ -281,13 +330,12 @@ fn main() -> anyhow::Result<()> {
                 String::from_utf8(spdx_bytes).context("SPDX SBOM file is not valid UTF-8")?;
             let artifact_bytes = bounded_release_read(&artifact, MAX_ARTIFACT_BYTES)?;
             let bundle_bytes = bounded_release_read(&policy_bundle, 256 * 1024)?;
-            let bundle: SignedPolicyBundle = serde_json::from_slice(&bundle_bytes)
-                .context("parse SignedPolicyBundle JSON")?;
+            let bundle: SignedPolicyBundle =
+                serde_json::from_slice(&bundle_bytes).context("parse SignedPolicyBundle JSON")?;
             let trust_bytes = bounded_release_read(&trust, 64 * 1024)?;
             let trust_json =
                 std::str::from_utf8(&trust_bytes).context("trust store is not valid UTF-8")?;
-            let trust_store =
-                load_trust_store_from_json(trust_json).map_err(anyhow::Error::new)?;
+            let trust_store = load_trust_store_from_json(trust_json).map_err(anyhow::Error::new)?;
 
             let effective_now = match now {
                 Some(ts) => ts,
@@ -334,6 +382,52 @@ fn main() -> anyhow::Result<()> {
                     "artifact_digest": output.artifact_digest,
                 }))?
             );
+        }
+        Command::SignSbom {
+            spdx,
+            artifact,
+            key_id,
+            signing_key_env,
+            signing_key_file,
+            out,
+        } => {
+            run_sign_sbom(
+                &spdx,
+                &artifact,
+                &key_id,
+                signing_key_env.as_deref(),
+                signing_key_file.as_deref(),
+                out.as_deref(),
+            )?;
+        }
+        Command::SignLicensePolicy {
+            key_id,
+            issuer,
+            sbom_issuer_key_id,
+            sbom_issuer_pubkey_hex,
+            version,
+            min_version,
+            issued_at,
+            expires_at,
+            signing_key_env,
+            signing_key_file,
+            out_bundle,
+            out_trust_store,
+        } => {
+            run_sign_license_policy(
+                &key_id,
+                &issuer,
+                &sbom_issuer_key_id,
+                &sbom_issuer_pubkey_hex,
+                version,
+                min_version,
+                issued_at,
+                expires_at,
+                signing_key_env.as_deref(),
+                signing_key_file.as_deref(),
+                &out_bundle,
+                out_trust_store.as_deref(),
+            )?;
         }
         Command::License { command } => license(command)?,
     }
@@ -476,6 +570,7 @@ struct TrustStoreAnchorEntry {
     public_key_hex: String,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_trust_store_file(
     path: &str,
 ) -> anyhow::Result<arkhe_governance::policy_bundle::TrustStore> {
@@ -527,6 +622,7 @@ fn load_signing_key(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_verify_spdx(
     policy_bundle_path: &str,
     trust_store_path: &str,
@@ -671,6 +767,8 @@ fn run_sign_license_policy(
         permitted_obligations,
         require_zk: false,
         zk_config: None,
+        require_tee: false,
+        tee_config: None,
         trusted_sbom_issuers: BTreeMap::from([(sbom_issuer_key_id.to_string(), sbom_pubkey)]),
         sbom_issuer_threshold: 1,
     };

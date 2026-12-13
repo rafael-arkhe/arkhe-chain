@@ -10,12 +10,6 @@ use arkhe_pix_bcb_native::x509::{
     CrlOcspRevocationChecker, IcpBrasilPolicy, InMemoryRevocationSource,
     OcspWithCrlFallbackChecker, RevocationEvidence, TrustAnchorStore,
 };
-#[cfg(feature = "psp-http")]
-use arkhe_pix_bcb_native::x509::{extract_crl_distribution_points, extract_ocsp_responders};
-#[cfg(feature = "psp-http")]
-use const_oid::db::rfc5280::{
-    ID_AD_OCSP, ID_CE_CRL_DISTRIBUTION_POINTS, ID_PE_AUTHORITY_INFO_ACCESS,
-};
 use const_oid::db::rfc5280::{
     ID_AD_OCSP, ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_CRL_DISTRIBUTION_POINTS,
     ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE, ID_KP_CLIENT_AUTH, ID_PE_AUTHORITY_INFO_ACCESS,
@@ -799,8 +793,6 @@ fn crl_and_ocsp_revocation_failure_modes_fail_closed() {
     ));
 
     // OCSP: Good -> succeeds (with valid root CRL for intermediate CA)
-    let inter_fp = certificate_sha256(&ca.inter_der);
-    let root_crl = build_crl(&ca.root_dn, &ca.root_key, NOW - 60, Some(GOOD_UNTIL), &[]);
     let good_ocsp = build_ocsp_response(
         &leaf,
         &ca.inter_cert,

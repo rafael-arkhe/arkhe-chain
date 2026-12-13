@@ -383,10 +383,7 @@ impl InMemoryCustodyJournal {
         }
     }
 
-    pub fn with_rekor_submitter(
-        mut self,
-        rekor: Arc<dyn arkhe_chain::RekorSubmitter>,
-    ) -> Self {
+    pub fn with_rekor_submitter(mut self, rekor: Arc<dyn arkhe_chain::RekorSubmitter>) -> Self {
         self.rekor = Some(rekor);
         self
     }
@@ -484,10 +481,7 @@ impl PgProofJournal {
         })
     }
 
-    pub fn with_rekor_submitter(
-        mut self,
-        rekor: Arc<dyn arkhe_chain::RekorSubmitter>,
-    ) -> Self {
+    pub fn with_rekor_submitter(mut self, rekor: Arc<dyn arkhe_chain::RekorSubmitter>) -> Self {
         self.rekor = Some(rekor);
         self
     }
@@ -759,7 +753,8 @@ impl PgProofJournal {
                 .map_err(|e| e.to_string())?;
             if let Some((stored_payload, stored_env, stored_policy)) = already_anchored {
                 let policy_hex = cfg.policy_digest.to_hex();
-                if stored_payload != value || stored_policy.as_deref() != Some(policy_hex.as_str()) {
+                if stored_payload != value || stored_policy.as_deref() != Some(policy_hex.as_str())
+                {
                     return Err("anchor id collision".into());
                 }
                 let envelope: EvidenceEnvelope =

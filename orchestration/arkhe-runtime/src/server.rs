@@ -3,7 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    federation::{FederationCoordinator, FederationError},
+    federation::FederationCoordinator,
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
@@ -847,12 +847,17 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         },
     }));
     let health_store = state.store.clone();
-    let health_registry = Arc::new(arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
-        arkhe_health::AsyncHealthCheck::new("evidence_store", move || {
-            let store = Arc::clone(&health_store);
-            async move { arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok()) }
-        }),
-    ));
+    let health_registry =
+        Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
+                arkhe_health::AsyncHealthCheck::new("evidence_store", move || {
+                    let store = Arc::clone(&health_store);
+                    async move {
+                        arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok())
+                    }
+                }),
+            ),
+        );
     let router = http_routes::versioned_routes_raw(
         get(health),
         post(commit),
