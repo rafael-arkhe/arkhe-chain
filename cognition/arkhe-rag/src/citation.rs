@@ -96,6 +96,13 @@ pub enum CitationError {
         claim: String,
         score: f64,
     },
+    SemanticContradiction {
+        claim: String,
+        chunk: String,
+        verdict: NliLabel,
+        entailment_score: f64,
+        contradiction_score: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +319,10 @@ pub fn count_negations(text: &str) -> usize {
         i += 1;
     }
     count
+}
+
+pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
+    count_negations(claim) % 2 != count_negations(evidence) % 2
 }
 
 fn keyword_set(text: &str) -> HashSet<String> {
