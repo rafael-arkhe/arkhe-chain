@@ -307,12 +307,7 @@ impl StripeBillingWebhookEvent {
             }
             StripeWebhookKind::SubscriptionChanged(d)
             | StripeWebhookKind::SubscriptionDeleted(d) => {
-                if d.tenant_id
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .is_empty()
-                {
+                if d.tenant_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
                     d.tenant_id = Some(tenant_id);
                 }
             }
@@ -446,15 +441,17 @@ fn json_datetime(val: &serde_json::Value) -> Option<DateTime<Utc>> {
     None
 }
 
-fn parse_invoice_webhook_data(obj: &serde_json::Value) -> anyhow::Result<StripeWebhookInvoiceData> {
+fn parse_invoice_webhook_data(
+    obj: &serde_json::Value,
+) -> anyhow::Result<StripeWebhookInvoiceData> {
     let stripe_invoice_id = json_str(obj, "stripe_invoice_id")
         .or_else(|| json_str(obj, "id"))
         .ok_or_else(|| anyhow::anyhow!("invoice webhook missing stripe_invoice_id / id"))?;
     let stripe_customer_id = json_str(obj, "stripe_customer_id")
         .or_else(|| json_str(obj, "customer"))
         .ok_or_else(|| anyhow::anyhow!("invoice webhook missing stripe_customer_id / customer"))?;
-    let stripe_payment_intent_id =
-        json_str(obj, "stripe_payment_intent_id").or_else(|| json_str(obj, "payment_intent"));
+    let stripe_payment_intent_id = json_str(obj, "stripe_payment_intent_id")
+        .or_else(|| json_str(obj, "payment_intent"));
     let stripe_subscription_id = json_str(obj, "stripe_subscription_id")
         .or_else(|| json_str(obj, "subscription"))
         .or_else(|| {
@@ -465,15 +462,14 @@ fn parse_invoice_webhook_data(obj: &serde_json::Value) -> anyhow::Result<StripeW
     let tenant_id = json_str(obj, "tenant_id")
         .or_else(|| json_metadata_str(obj, "tenant_id"))
         .or_else(|| json_nested_metadata_str(obj, &["subscription_details"], "tenant_id"))
-        .or_else(|| json_nested_metadata_str(obj, &["parent", "subscription_details"], "tenant_id"))
+        .or_else(|| {
+            json_nested_metadata_str(obj, &["parent", "subscription_details"], "tenant_id")
+        })
         .or_else(|| {
             obj.get("lines")
                 .and_then(|l| l.get("data"))
                 .and_then(serde_json::Value::as_array)
-                .and_then(|arr| {
-                    arr.iter()
-                        .find_map(|item| json_metadata_str(item, "tenant_id"))
-                })
+                .and_then(|arr| arr.iter().find_map(|item| json_metadata_str(item, "tenant_id")))
         })
         .unwrap_or_default();
     let plan_tier = json_str(obj, "plan_tier")
@@ -492,11 +488,14 @@ fn parse_invoice_webhook_data(obj: &serde_json::Value) -> anyhow::Result<StripeW
         .or_else(|| obj.get("amount_paid").and_then(serde_json::Value::as_i64))
         .or_else(|| obj.get("amount_due").and_then(serde_json::Value::as_i64))
         .unwrap_or(0);
-    let paid_at = obj.get("paid_at").and_then(json_datetime).or_else(|| {
-        obj.get("status_transitions")
-            .and_then(|st| st.get("paid_at"))
-            .and_then(json_datetime)
-    });
+    let paid_at = obj
+        .get("paid_at")
+        .and_then(json_datetime)
+        .or_else(|| {
+            obj.get("status_transitions")
+                .and_then(|st| st.get("paid_at"))
+                .and_then(json_datetime)
+        });
     let hosted_invoice_url = json_str(obj, "hosted_invoice_url");
     let invoice_pdf_url = json_str(obj, "invoice_pdf_url").or_else(|| json_str(obj, "invoice_pdf"));
     Ok(StripeWebhookInvoiceData {
@@ -1298,12 +1297,10 @@ impl BillingLedger {
                     }
                     StripeWebhookKind::SubscriptionChanged(data)
                     | StripeWebhookKind::SubscriptionDeleted(data) => {
-                        let tid = data.tenant_id.clone().or_else(|| {
-                            guard
-                                .customer_to_tenant
-                                .get(&data.stripe_customer_id)
-                                .cloned()
-                        });
+                        let tid = data
+                            .tenant_id
+                            .clone()
+                            .or_else(|| guard.customer_to_tenant.get(&data.stripe_customer_id).cloned());
                         (None, tid.and_then(|t| guard.accounts.get(&t).cloned()))
                     }
                 };
@@ -2191,7 +2188,10 @@ mod tests {
                 assert_eq!(inv.tenant_id, "acme");
                 assert_eq!(inv.currency, "USD");
                 assert_eq!(inv.amount_paid_minor, 250);
-                assert_eq!(inv.paid_at, DateTime::<Utc>::from_timestamp(1764590400, 0));
+                assert_eq!(
+                    inv.paid_at,
+                    DateTime::<Utc>::from_timestamp(1764590400, 0)
+                );
             }
             other => panic!("expected Invoice variant, got {other:?}"),
         }

@@ -31,8 +31,13 @@ jobs:
   supply-chain:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
@@ -42,14 +47,81 @@ jobs:
         uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # cargo-audit, cargo-deny
         with:
           tool: cargo-audit,cargo-deny@0.20.2
+      - name: Install pinned cargo-sbom (v0.10.0) with SHA-256 verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin" "${RUNNER_TEMP}/sbom-tools"
+          SBOM_URL="https://github.com/psastras/sbom-rs/releases/download/cargo-sbom-v0.10.0/cargo-sbom-x86_64-unknown-linux-gnu"
+          SBOM_SHA256="860a50d3e009c72fefc12506869cc11ea34d240c65da65cda2c491ed2aaa34f3"
+          curl -fsSL -o "${RUNNER_TEMP}/sbom-tools/cargo-sbom" "$SBOM_URL"
+          printf '%s  %s\n' "$SBOM_SHA256" "${RUNNER_TEMP}/sbom-tools/cargo-sbom" | sha256sum -c -
+          install -m 0755 "${RUNNER_TEMP}/sbom-tools/cargo-sbom" "$HOME/.local/bin/cargo-sbom"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Workspace dependency policy (root deny.toml)
         run: cargo deny --locked check --warn unmaintained
       - name: Dependency vulnerability audit (root Cargo.lock)
         run: cargo audit --file Cargo.lock
       - name: Generate authentic SPDX-2.3 and CycloneDX 1.5 SBOMs
         run: bash scripts/generate-sbom.sh dist/sbom Cargo.lock
-      - name: Verify SPDX-2.3 SBOM against governance-signed SignedPolicyBundle
+      - name: Install Cosign for protected-branch keyless OIDC SBOM attestation
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v2.4.1"
+      - name: Setup Node.js for offline Sigstore OIDC verification
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.22.2"
+      - name: Setup pnpm for offline Sigstore OIDC verification
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v4
+        with:
+          version: "11.25.0"
+      - name: Sign and verify SPDX-2.3 SBOM via keyless Sigstore OIDC on protected branches
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+        shell: bash
         run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --filter @arkhe/sigstore-verifier
+          cosign initialize
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle dist/sbom/arkhe-os.spdx.json.sigstore.json \
+            dist/sbom/arkhe-os.spdx.json
+          cp "$HOME/.sigstore/root/targets/trusted_root.json" dist/sbom/trusted_root.json
+          ROOT_SHA256=$(sha256sum dist/sbom/trusted_root.json | awk '{print $1}')
+          NOW=$(date +%s)
+          EARLIEST=$((NOW - 3600))
+          LATEST=$((NOW + 300))
+          EXPECTED_IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/security.yml@${GITHUB_REF}"
+          cat > /tmp/security-cosign-policy.json <<EOF
+          {
+            "certificateIdentity": "${EXPECTED_IDENTITY}",
+            "certificateOidcIssuer": "https://token.actions.githubusercontent.com",
+            "trustedRootSha256": "${ROOT_SHA256}",
+            "earliestSigningTime": ${EARLIEST},
+            "latestSigningTime": ${LATEST}
+          }
+          EOF
+          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
+            --spdx dist/sbom/arkhe-os.spdx.json \
+            --artifact Cargo.lock \
+            --policy-bundle config/license-policy.signed.json \
+            --trust config/license-policy-trust.json \
+            --sigstore-bundle dist/sbom/arkhe-os.spdx.json.sigstore.json \
+            --trusted-root dist/sbom/trusted_root.json \
+            --sigstore-policy /tmp/security-cosign-policy.json \
+            --cosign-verifier integrations/cosign/cli.mjs
+      - name: Verify governance policy bundle and SPDX-2.3 obligations on pull requests
+        if: github.event_name == 'pull_request' || (github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/'))
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
+            --policy-bundle config/license-policy.signed.json \
+            --trust config/license-policy-trust.json \
+            --verify-bundle-only
           cargo run --locked -p arkhe-verify-cli -- verify-spdx \
             --spdx dist/sbom/arkhe-os.spdx.json \
             --artifact Cargo.lock \

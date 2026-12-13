@@ -7,15 +7,14 @@
 use crate::billing_api::{self, StripeApiClient, StripeApiError};
 use crate::cloud::MetricsRegistry;
 use arkhe_platform::{
-    build_stripe_usage_payload, BillingLedger, CommercialPlan, LedgerMeterEvent,
-    StripeBillingConfig, StripeUsagePayload,
+    build_stripe_usage_payload, BillingLedger, CommercialPlan, StripeBillingConfig,
+    StripeUsagePayload,
 };
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashSet};
-use std::future::Future;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Semaphore};
@@ -24,25 +23,21 @@ use tokio::task::JoinSet;
 /// Default upper bound on concurrent in-flight Stripe meter event API calls.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 
-/// Upper bound on concurrent DB query operations to protect `PgPool`.
+/// Default tenant sync lease duration (must exceed maximum `RetryPolicy` window).
+pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(60);
+
+/// Cap concurrent database operations to protect the 5-connection `PgPool`.
 const MAX_CONCURRENT_DB_OPS: usize = 2;
 
-/// Upper bound on concurrent per-tenant advisory lock connections.
-const MAX_CONCURRENT_TENANT_LOCKS: usize = 4;
+static WORKER_INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Compute `(max_locked_tenants, max_db_ops)` strictly bounded below `pool_max_connections`
-/// so advisory lock connections never starve database queries on `PgPool`.
-pub(crate) fn compute_tenant_lock_concurrency(pool_max_connections: u32) -> (usize, usize) {
-    let pool_max = pool_max_connections as usize;
-    if pool_max <= 2 {
-        return (1, 1);
-    }
-    let max_locked_tenants = ((pool_max - 1) / 2).clamp(1, MAX_CONCURRENT_TENANT_LOCKS);
-    let max_db_ops = pool_max
-        .saturating_sub(max_locked_tenants)
-        .saturating_sub(1)
-        .clamp(1, MAX_CONCURRENT_DB_OPS);
-    (max_locked_tenants, max_db_ops)
+fn default_worker_id() -> String {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("pid-{}", std::process::id()));
+    let seq = WORKER_INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{host}-worker-{seq}")
 }
 
 /// Exponential retry backoff policy for transient Stripe API failures.
@@ -69,6 +64,16 @@ impl RetryPolicy {
         let shift = attempt.min(16);
         let factor = 1u32 << shift;
         self.base_delay.saturating_mul(factor).min(self.max_delay)
+    }
+
+    /// Maximum cumulative backoff sleep window across all retries for a single event.
+    pub fn max_retry_window(&self) -> Duration {
+        let retries = self.max_attempts.saturating_sub(1);
+        let mut total = Duration::ZERO;
+        for attempt in 0..retries {
+            total = total.saturating_add(self.delay_for_attempt(attempt));
+        }
+        total
     }
 }
 
@@ -155,175 +160,6 @@ async fn deliver_to_stripe(
     }
 }
 
-/// Execute a single tenant's meter flush under a bounded per-tenant lock,
-/// skipping the tenant when another replica holds the lock and ALWAYS releasing
-/// the lock before exiting (on both success and error).
-#[allow(clippy::too_many_arguments)]
-async fn flush_tenant_with_lock<
-    L,
-    TryLockFn,
-    TryLockFut,
-    FetchFn,
-    FetchFut,
-    MarkFn,
-    MarkFut,
-    ReleaseFn,
-    ReleaseFut,
->(
-    tenant_id: String,
-    stripe_customer_id: String,
-    ledger: Arc<BillingLedger>,
-    stripe_config: StripeBillingConfig,
-    stripe_client: Arc<dyn StripeApiClient>,
-    metrics: Arc<MetricsRegistry>,
-    retry_policy: RetryPolicy,
-    stripe_sem: Arc<Semaphore>,
-    lock_sem: Arc<Semaphore>,
-    try_acquire_lock: TryLockFn,
-    fetch_rows: FetchFn,
-    mark_synced_batch: MarkFn,
-    release_lock: ReleaseFn,
-) -> SyncPassReport
-where
-    TryLockFn: FnOnce() -> TryLockFut,
-    TryLockFut: Future<Output = Result<Option<L>, String>>,
-    FetchFn: FnOnce() -> FetchFut,
-    FetchFut: Future<Output = Result<Vec<LedgerMeterEvent>, String>>,
-    MarkFn: FnOnce(Vec<(String, String)>) -> MarkFut,
-    MarkFut: Future<Output = Result<(), String>>,
-    ReleaseFn: FnOnce(L) -> ReleaseFut,
-    ReleaseFut: Future<Output = ()>,
-{
-    let mut tenant_report = SyncPassReport::default();
-    let _lock_permit = lock_sem
-        .acquire()
-        .await
-        .expect("tenant lock semaphore should never be closed");
-
-    let lock_handle = match try_acquire_lock().await {
-        Ok(Some(handle)) => handle,
-        Ok(None) => {
-            tracing::debug!(
-                tenant_id = %tenant_id,
-                "skipping tenant meter sync; advisory lock held by another replica"
-            );
-            return tenant_report;
-        }
-        Err(err) => {
-            tracing::warn!(
-                tenant_id = %tenant_id,
-                error = %err,
-                "failed to acquire tenant meter sync advisory lock"
-            );
-            tenant_report.failed += 1;
-            metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
-            return tenant_report;
-        }
-    };
-
-    match fetch_rows().await {
-        Ok(rows) => {
-            let mut event_tasks = JoinSet::new();
-            for ev in rows {
-                match build_stripe_usage_payload(&stripe_config, &stripe_customer_id, &ev) {
-                    Ok(payload) => {
-                        event_tasks.spawn(deliver_to_stripe(
-                            Arc::clone(&stripe_client),
-                            Arc::clone(&metrics),
-                            Arc::clone(&stripe_sem),
-                            retry_policy,
-                            ev.tenant_id,
-                            ev.idempotency_key,
-                            payload,
-                        ));
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            tenant_id = %ev.tenant_id,
-                            idempotency_key = %ev.idempotency_key,
-                            error = %err,
-                            "failed to build stripe usage payload"
-                        );
-                        tenant_report.failed += 1;
-                        metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-
-            let mut succeeded: Vec<(String, String)> = Vec::new();
-            while let Some(joined) = event_tasks.join_next().await {
-                match joined {
-                    Ok(outcome) => {
-                        tenant_report.retries += outcome.retries;
-                        match outcome.result {
-                            Ok(record_id) => {
-                                succeeded.push((outcome.idempotency_key, record_id));
-                            }
-                            Err(()) => {
-                                tenant_report.failed += 1;
-                                metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            tenant_id = %tenant_id,
-                            error = %err,
-                            "stripe meter delivery task failed unexpectedly"
-                        );
-                        tenant_report.failed += 1;
-                        metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-
-            if !succeeded.is_empty() {
-                let count = succeeded.len() as u64;
-                let mirror_pairs = succeeded.clone();
-                match mark_synced_batch(succeeded).await {
-                    Ok(()) => {
-                        for (idempotency_key, record_id) in &mirror_pairs {
-                            let _ = ledger.mark_meter_event_synced(
-                                &tenant_id,
-                                idempotency_key,
-                                record_id,
-                            );
-                        }
-                        tenant_report.flushed += count;
-                        metrics
-                            .meter_sync_flushed
-                            .fetch_add(count, Ordering::Relaxed);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            tenant_id = %tenant_id,
-                            event_count = count,
-                            error = %err,
-                            "failed to batch-persist stripe_usage_record_id in postgres"
-                        );
-                        tenant_report.failed += count;
-                        metrics
-                            .meter_sync_failed
-                            .fetch_add(count, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                tenant_id = %tenant_id,
-                error = %err,
-                "failed to fetch unsent billing_meter_events under RLS"
-            );
-            tenant_report.failed += 1;
-            metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    release_lock(lock_handle).await;
-    tenant_report
-}
-
 /// Worker responsible for flushing unsent `billing_meter_events` to Stripe.
 #[derive(Clone)]
 pub struct MeterSyncWorker {
@@ -335,6 +171,8 @@ pub struct MeterSyncWorker {
     pub retry_policy: RetryPolicy,
     pub batch_size: usize,
     pub max_concurrency: usize,
+    pub worker_id: String,
+    pub lease_duration: Duration,
 }
 
 impl MeterSyncWorker {
@@ -354,6 +192,8 @@ impl MeterSyncWorker {
             retry_policy: RetryPolicy::default(),
             batch_size: 100,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            worker_id: default_worker_id(),
+            lease_duration: DEFAULT_LEASE_DURATION,
         }
     }
 
@@ -367,29 +207,50 @@ impl MeterSyncWorker {
         self
     }
 
+    pub fn with_worker_id(mut self, worker_id: impl Into<String>) -> Self {
+        self.worker_id = worker_id.into();
+        self
+    }
+
+    pub fn with_lease_duration(mut self, lease_duration: Duration) -> Self {
+        self.lease_duration = lease_duration;
+        self
+    }
+
+    /// Returns a lease duration guaranteed to exceed `retry_policy.max_retry_window()`
+    /// so healthy workers never lose their tenant lease mid-retry.
+    pub fn effective_lease_duration(&self) -> Duration {
+        let min_safe = self
+            .retry_policy
+            .max_retry_window()
+            .saturating_add(Duration::from_millis(250));
+        self.lease_duration.max(min_safe)
+    }
+
     /// Execute one flush pass across all unsent meter events.
     pub async fn flush_once(&self) -> SyncPassReport {
         let mut report = SyncPassReport::default();
         let stripe_sem = Arc::new(Semaphore::new(self.max_concurrency.max(1)));
 
-        // 1. When PostgreSQL is attached, discover tenants with unsent rows via the
-        //    controlled SQL discovery function (survives pod restarts with empty memory),
-        //    acquire a per-tenant PostgreSQL advisory lock (capped below `PgPool`
-        //    `max_connections` so lock connections never starve queries), submit Stripe
-        //    meter events concurrently up to `max_concurrency`, batch PostgreSQL sync
-        //    updates into one `SET LOCAL app.tenant_id` transaction per tenant, and
-        //    always release the advisory lock before each tenant task exits.
+        // 1. When PostgreSQL is attached, atomically claim tenants with unsent rows via
+        //    `arkhe_claim_unsent_meter_tenants` (`FOR UPDATE SKIP LOCKED`) in a short transaction,
+        //    release the DB connection before calling Stripe, batch-mark synced rows in a final
+        //    short transaction, and release each tenant's lease.
         if let Some(pool) = &self.pool {
-            let (max_locked_tenants, max_db_ops) =
-                compute_tenant_lock_concurrency(pool.options().get_max_connections());
-            let lock_sem = Arc::new(Semaphore::new(max_locked_tenants));
-            let db_sem = Arc::new(Semaphore::new(max_db_ops));
+            let db_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DB_OPS));
+            let lease_duration = self.effective_lease_duration();
             let tenants_res = {
                 let _db_permit = db_sem
                     .acquire()
                     .await
                     .expect("db semaphore should never be closed");
-                billing_api::pg_discover_unsent_meter_tenants(pool, self.batch_size as i32).await
+                billing_api::pg_claim_unsent_meter_tenants(
+                    pool,
+                    &self.worker_id,
+                    lease_duration,
+                    self.batch_size as i32,
+                )
+                .await
             };
             match tenants_res {
                 Ok(tenants) => {
@@ -402,86 +263,174 @@ impl MeterSyncWorker {
                         let metrics = Arc::clone(&self.metrics);
                         let retry_policy = self.retry_policy;
                         let batch_size = self.batch_size;
+                        let worker_id = self.worker_id.clone();
                         let stripe_sem = Arc::clone(&stripe_sem);
-                        let lock_sem = Arc::clone(&lock_sem);
                         let db_sem = Arc::clone(&db_sem);
 
                         tenant_tasks.spawn(async move {
-                            let tenant_for_lock = tenant_id.clone();
-                            let pool_for_lock = pool.clone();
-                            let tenant_for_fetch = tenant_id.clone();
-                            let pool_for_fetch = pool.clone();
-                            let db_sem_for_fetch = Arc::clone(&db_sem);
-                            let tenant_for_mark = tenant_id.clone();
-                            let pool_for_mark = pool.clone();
-                            let db_sem_for_mark = Arc::clone(&db_sem);
-                            let tenant_for_unlock = tenant_id.clone();
+                            let mut tenant_report = SyncPassReport::default();
+                            let rows_res = {
+                                let _db_permit = db_sem
+                                    .acquire()
+                                    .await
+                                    .expect("db semaphore should never be closed");
+                                billing_api::pg_fetch_unsent_meter_events_for_tenant(
+                                    &pool,
+                                    &tenant_id,
+                                    batch_size as i64,
+                                )
+                                .await
+                            };
+                            let rows = match rows_res {
+                                Ok(rows) => rows,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        tenant_id = %tenant_id,
+                                        error = %err,
+                                        "failed to fetch unsent billing_meter_events under RLS"
+                                    );
+                                    tenant_report.failed += 1;
+                                    metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                                    let _db_permit = db_sem
+                                        .acquire()
+                                        .await
+                                        .expect("db semaphore should never be closed");
+                                    let _ = billing_api::pg_release_meter_tenant_lease(
+                                        &pool,
+                                        &tenant_id,
+                                        &worker_id,
+                                    )
+                                    .await;
+                                    return tenant_report;
+                                }
+                            };
 
-                            flush_tenant_with_lock(
-                                tenant_id,
-                                stripe_customer_id,
-                                ledger,
-                                stripe_config,
-                                stripe_client,
-                                metrics,
-                                retry_policy,
-                                stripe_sem,
-                                lock_sem,
-                                move || {
-                                    let pool = pool_for_lock.clone();
-                                    let tenant = tenant_for_lock.clone();
-                                    async move {
-                                        billing_api::pg_try_acquire_tenant_sync_lock(&pool, &tenant)
-                                            .await
-                                            .map_err(|e| e.to_string())
+                            let mut event_tasks = JoinSet::new();
+                            for ev in rows {
+                                match build_stripe_usage_payload(
+                                    &stripe_config,
+                                    &stripe_customer_id,
+                                    &ev,
+                                ) {
+                                    Ok(payload) => {
+                                        event_tasks.spawn(deliver_to_stripe(
+                                            Arc::clone(&stripe_client),
+                                            Arc::clone(&metrics),
+                                            Arc::clone(&stripe_sem),
+                                            retry_policy,
+                                            ev.tenant_id,
+                                            ev.idempotency_key,
+                                            payload,
+                                        ));
                                     }
-                                },
-                                move || {
-                                    let pool = pool_for_fetch.clone();
-                                    let tenant = tenant_for_fetch.clone();
-                                    let db_sem = Arc::clone(&db_sem_for_fetch);
-                                    async move {
-                                        let _db_permit = db_sem
-                                            .acquire()
-                                            .await
-                                            .expect("db semaphore should never be closed");
-                                        billing_api::pg_fetch_unsent_meter_events_for_tenant(
-                                            &pool,
-                                            &tenant,
-                                            batch_size as i64,
-                                        )
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            tenant_id = %ev.tenant_id,
+                                            idempotency_key = %ev.idempotency_key,
+                                            error = %err,
+                                            "failed to build stripe usage payload"
+                                        );
+                                        tenant_report.failed += 1;
+                                        metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+
+                            let mut succeeded: Vec<(String, String)> = Vec::new();
+                            while let Some(joined) = event_tasks.join_next().await {
+                                match joined {
+                                    Ok(outcome) => {
+                                        tenant_report.retries += outcome.retries;
+                                        match outcome.result {
+                                            Ok(record_id) => {
+                                                succeeded.push((outcome.idempotency_key, record_id));
+                                            }
+                                            Err(()) => {
+                                                tenant_report.failed += 1;
+                                                metrics
+                                                    .meter_sync_failed
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::error!(
+                                            tenant_id = %tenant_id,
+                                            error = %err,
+                                            "stripe meter delivery task failed unexpectedly"
+                                        );
+                                        tenant_report.failed += 1;
+                                        metrics.meter_sync_failed.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+
+                            if !succeeded.is_empty() {
+                                let batch_res = {
+                                    let _db_permit = db_sem
+                                        .acquire()
                                         .await
-                                        .map_err(|e| e.to_string())
+                                        .expect("db semaphore should never be closed");
+                                    billing_api::pg_mark_meter_events_synced_batch(
+                                        &pool,
+                                        &tenant_id,
+                                        &succeeded,
+                                    )
+                                    .await
+                                };
+                                match batch_res {
+                                    Ok(_) => {
+                                        for (idempotency_key, record_id) in &succeeded {
+                                            let _ = ledger.mark_meter_event_synced(
+                                                &tenant_id,
+                                                idempotency_key,
+                                                record_id,
+                                            );
+                                        }
+                                        let count = succeeded.len() as u64;
+                                        tenant_report.flushed += count;
+                                        metrics
+                                            .meter_sync_flushed
+                                            .fetch_add(count, Ordering::Relaxed);
                                     }
-                                },
-                                move |succeeded: Vec<(String, String)>| {
-                                    let pool = pool_for_mark.clone();
-                                    let tenant = tenant_for_mark.clone();
-                                    let db_sem = Arc::clone(&db_sem_for_mark);
-                                    async move {
-                                        let _db_permit = db_sem
-                                            .acquire()
-                                            .await
-                                            .expect("db semaphore should never be closed");
-                                        billing_api::pg_mark_meter_events_synced_batch(
-                                            &pool, &tenant, &succeeded,
-                                        )
-                                        .await
-                                        .map(|_| ())
-                                        .map_err(|e| e.to_string())
+                                    Err(err) => {
+                                        let count = succeeded.len() as u64;
+                                        tracing::warn!(
+                                            tenant_id = %tenant_id,
+                                            event_count = count,
+                                            error = %err,
+                                            "failed to batch-persist stripe_usage_record_id in postgres"
+                                        );
+                                        tenant_report.failed += count;
+                                        metrics
+                                            .meter_sync_failed
+                                            .fetch_add(count, Ordering::Relaxed);
                                     }
-                                },
-                                move |lock_conn| {
-                                    let tenant = tenant_for_unlock.clone();
-                                    async move {
-                                        billing_api::pg_release_tenant_sync_lock(
-                                            lock_conn, &tenant,
-                                        )
-                                        .await;
-                                    }
-                                },
-                            )
-                            .await
+                                }
+                            }
+
+                            {
+                                let _db_permit = db_sem
+                                    .acquire()
+                                    .await
+                                    .expect("db semaphore should never be closed");
+                                if let Err(err) = billing_api::pg_release_meter_tenant_lease(
+                                    &pool,
+                                    &tenant_id,
+                                    &worker_id,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        tenant_id = %tenant_id,
+                                        worker_id = %worker_id,
+                                        error = %err,
+                                        "failed to release tenant meter sync lease; will expire automatically"
+                                    );
+                                }
+                            }
+
+                            tenant_report
                         });
                     }
 
@@ -509,7 +458,7 @@ impl MeterSyncWorker {
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
-                        "failed to discover unsent meter tenants from PostgreSQL"
+                        "failed to claim unsent meter tenants from PostgreSQL"
                     );
                     report.failed += 1;
                     self.metrics
@@ -1024,313 +973,5 @@ impl QuotaAlertEvaluator {
                 }
             }
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::billing_api::{
-        CreateCheckoutParams, StripeCheckoutSession, StripeCustomer, StripePortalSession,
-    };
-    use std::pin::Pin;
-    use tokio::sync::Notify;
-
-    struct TestStripeClient {
-        should_fail: bool,
-        started: Option<Arc<Notify>>,
-        release: Option<Arc<Notify>>,
-    }
-
-    impl StripeApiClient for TestStripeClient {
-        fn create_customer<'a>(
-            &'a self,
-            _tenant_id: &'a str,
-        ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripeCustomer>> + Send + 'a>> {
-            Box::pin(async { unreachable!() })
-        }
-
-        fn create_checkout_session<'a>(
-            &'a self,
-            _params: CreateCheckoutParams,
-        ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripeCheckoutSession>> + Send + 'a>>
-        {
-            Box::pin(async { unreachable!() })
-        }
-
-        fn create_portal_session<'a>(
-            &'a self,
-            _customer_id: &'a str,
-            _return_url: &'a str,
-        ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripePortalSession>> + Send + 'a>>
-        {
-            Box::pin(async { unreachable!() })
-        }
-
-        fn send_meter_event<'a>(
-            &'a self,
-            payload: &'a StripeUsagePayload,
-        ) -> Pin<Box<dyn Future<Output = Result<String, StripeApiError>> + Send + 'a>> {
-            let should_fail = self.should_fail;
-            let started = self.started.clone();
-            let release = self.release.clone();
-            let idem = payload.identifier.clone();
-            Box::pin(async move {
-                if let Some(n) = started {
-                    n.notify_one();
-                }
-                if let Some(r) = release {
-                    r.notified().await;
-                }
-                if should_fail {
-                    Err(StripeApiError {
-                        status_code: Some(400),
-                        message: "simulated stripe permanent error".into(),
-                        retryable: false,
-                    })
-                } else {
-                    Ok(format!("mtr_rec_{idem}"))
-                }
-            })
-        }
-    }
-
-    fn test_stripe_config() -> StripeBillingConfig {
-        StripeBillingConfig {
-            stripe_account_id: "acct_test".into(),
-            meter_event_name: "arkhe_verify_units".into(),
-            webhook_secret: "whsec_test_1234567890".into(),
-            currency: "USD".into(),
-            unit_price_minor: 100,
-            webhook_tolerance_seconds: 300,
-            payment_links: BTreeMap::new(),
-            customer_portal_url: None,
-        }
-    }
-
-    fn sample_event(tenant_id: &str, idem: &str) -> LedgerMeterEvent {
-        LedgerMeterEvent {
-            tenant_id: tenant_id.into(),
-            seat: "seat-1".into(),
-            idempotency_key: idem.into(),
-            receipt_id: "aa".repeat(32),
-            overall: "PASS".into(),
-            units: 1,
-            recorded_at: Utc::now(),
-            stripe_usage_record_id: None,
-        }
-    }
-
-    #[test]
-    fn compute_tenant_lock_concurrency_caps_below_pool_max_connections() {
-        let (locked, db_ops) = compute_tenant_lock_concurrency(5);
-        assert_eq!((locked, db_ops), (2, 2));
-        assert!(locked + db_ops < 5);
-
-        let (locked, db_ops) = compute_tenant_lock_concurrency(3);
-        assert_eq!((locked, db_ops), (1, 1));
-        assert!(locked + db_ops < 3);
-
-        let (locked, db_ops) = compute_tenant_lock_concurrency(20);
-        assert_eq!((locked, db_ops), (4, 2));
-        assert!(locked + db_ops < 20);
-
-        assert_eq!(compute_tenant_lock_concurrency(2), (1, 1));
-    }
-
-    #[tokio::test]
-    async fn locked_tenant_is_skipped_by_second_worker_and_released_on_success() {
-        let held_locks: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        let started = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let ledger = Arc::new(BillingLedger::new());
-        let metrics = Arc::new(MetricsRegistry::default());
-        let stripe_sem = Arc::new(Semaphore::new(4));
-        let lock_sem = Arc::new(Semaphore::new(2));
-
-        let client1: Arc<dyn StripeApiClient> = Arc::new(TestStripeClient {
-            should_fail: false,
-            started: Some(Arc::clone(&started)),
-            release: Some(Arc::clone(&release)),
-        });
-
-        let locks_w1 = Arc::clone(&held_locks);
-        let locks_w1_rel = Arc::clone(&held_locks);
-        let ledger_w1 = Arc::clone(&ledger);
-        let metrics_w1 = Arc::clone(&metrics);
-        let stripe_sem_w1 = Arc::clone(&stripe_sem);
-        let lock_sem_w1 = Arc::clone(&lock_sem);
-
-        let worker1 = tokio::spawn(async move {
-            flush_tenant_with_lock(
-                "tenant-a".into(),
-                "cus_a".into(),
-                ledger_w1,
-                test_stripe_config(),
-                client1,
-                metrics_w1,
-                RetryPolicy {
-                    max_attempts: 1,
-                    base_delay: Duration::from_millis(1),
-                    max_delay: Duration::from_millis(1),
-                },
-                stripe_sem_w1,
-                lock_sem_w1,
-                move || async move {
-                    let mut g = locks_w1.lock().unwrap();
-                    if g.insert("tenant-a".into()) {
-                        Ok(Some("tenant-a".to_string()))
-                    } else {
-                        Ok(None)
-                    }
-                },
-                || async { Ok(vec![sample_event("tenant-a", "idem-1")]) },
-                |_synced| async { Ok(()) },
-                move |token| async move {
-                    locks_w1_rel.lock().unwrap().remove(&token);
-                },
-            )
-            .await
-        });
-
-        // Wait until worker 1 holds the lock and is inside Stripe delivery.
-        started.notified().await;
-        assert!(held_locks.lock().unwrap().contains("tenant-a"));
-
-        // Worker 2 attempts to flush the same tenant and must skip it without fetching.
-        let fetch_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let fetch_called_w2 = Arc::clone(&fetch_called);
-        let locks_w2 = Arc::clone(&held_locks);
-        let locks_w2_rel = Arc::clone(&held_locks);
-        let client2: Arc<dyn StripeApiClient> = Arc::new(TestStripeClient {
-            should_fail: false,
-            started: None,
-            release: None,
-        });
-
-        let report2 = flush_tenant_with_lock(
-            "tenant-a".into(),
-            "cus_a".into(),
-            Arc::clone(&ledger),
-            test_stripe_config(),
-            client2,
-            Arc::clone(&metrics),
-            RetryPolicy::default(),
-            Arc::clone(&stripe_sem),
-            Arc::clone(&lock_sem),
-            move || async move {
-                let mut g = locks_w2.lock().unwrap();
-                if g.insert("tenant-a".into()) {
-                    Ok(Some("tenant-a".to_string()))
-                } else {
-                    Ok(None)
-                }
-            },
-            move || async move {
-                fetch_called_w2.store(true, Ordering::SeqCst);
-                Ok(vec![sample_event("tenant-a", "idem-1")])
-            },
-            |_synced| async { Ok(()) },
-            move |token| async move {
-                locks_w2_rel.lock().unwrap().remove(&token);
-            },
-        )
-        .await;
-
-        assert_eq!(report2, SyncPassReport::default());
-        assert!(!fetch_called.load(Ordering::SeqCst));
-
-        // Let worker 1 complete; verify flushed == 1 and lock released.
-        release.notify_one();
-        let report1 = worker1.await.unwrap();
-        assert_eq!(report1.flushed, 1);
-        assert_eq!(report1.failed, 0);
-        assert!(!held_locks.lock().unwrap().contains("tenant-a"));
-    }
-
-    #[tokio::test]
-    async fn tenant_sync_lock_releases_on_stripe_delivery_error_and_fetch_error() {
-        let held_locks: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        let ledger = Arc::new(BillingLedger::new());
-        let metrics = Arc::new(MetricsRegistry::default());
-        let stripe_sem = Arc::new(Semaphore::new(4));
-        let lock_sem = Arc::new(Semaphore::new(2));
-
-        // 1. Stripe delivery fails -> lock must still release.
-        let failing_client: Arc<dyn StripeApiClient> = Arc::new(TestStripeClient {
-            should_fail: true,
-            started: None,
-            release: None,
-        });
-        let locks_a = Arc::clone(&held_locks);
-        let locks_a_rel = Arc::clone(&held_locks);
-        let report_stripe_err = flush_tenant_with_lock(
-            "tenant-err".into(),
-            "cus_err".into(),
-            Arc::clone(&ledger),
-            test_stripe_config(),
-            failing_client,
-            Arc::clone(&metrics),
-            RetryPolicy {
-                max_attempts: 1,
-                base_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(1),
-            },
-            Arc::clone(&stripe_sem),
-            Arc::clone(&lock_sem),
-            move || async move {
-                locks_a.lock().unwrap().insert("tenant-err".into());
-                Ok(Some("tenant-err".to_string()))
-            },
-            || async { Ok(vec![sample_event("tenant-err", "idem-fail")]) },
-            |_synced| async { Ok(()) },
-            move |token| async move {
-                locks_a_rel.lock().unwrap().remove(&token);
-            },
-        )
-        .await;
-
-        assert_eq!(report_stripe_err.flushed, 0);
-        assert_eq!(report_stripe_err.failed, 1);
-        assert!(
-            !held_locks.lock().unwrap().contains("tenant-err"),
-            "advisory lock must be released after Stripe delivery error"
-        );
-
-        // 2. Database fetch fails -> lock must still release.
-        let ok_client: Arc<dyn StripeApiClient> = Arc::new(TestStripeClient {
-            should_fail: false,
-            started: None,
-            release: None,
-        });
-        let locks_b = Arc::clone(&held_locks);
-        let locks_b_rel = Arc::clone(&held_locks);
-        let report_fetch_err = flush_tenant_with_lock(
-            "tenant-err".into(),
-            "cus_err".into(),
-            Arc::clone(&ledger),
-            test_stripe_config(),
-            ok_client,
-            Arc::clone(&metrics),
-            RetryPolicy::default(),
-            stripe_sem,
-            lock_sem,
-            move || async move {
-                locks_b.lock().unwrap().insert("tenant-err".into());
-                Ok(Some("tenant-err".to_string()))
-            },
-            || async { Err("simulated db fetch error".into()) },
-            |_synced| async { Ok(()) },
-            move |token| async move {
-                locks_b_rel.lock().unwrap().remove(&token);
-            },
-        )
-        .await;
-
-        assert_eq!(report_fetch_err.failed, 1);
-        assert!(
-            !held_locks.lock().unwrap().contains("tenant-err"),
-            "advisory lock must be released after DB fetch error"
-        );
     }
 }

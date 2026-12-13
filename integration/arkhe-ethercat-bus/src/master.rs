@@ -546,6 +546,11 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.sdo_channel.try_pop_response()
     }
 
+    /// Retorna se o mestre está atualmente autorizado e com energização solicitada.
+    pub fn is_energized(&self) -> bool {
+        self.energized
+    }
+
     /// Produz um snapshot serializável da telemetria de 33 DOF para o runtime cognitivo.
     pub fn telemetry_snapshot(&self) -> BusTelemetrySnapshot {
         BusTelemetrySnapshot {
@@ -569,6 +574,13 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
                 .filter(|r| r.requires_reconciliation)
                 .count(),
         }
+    }
+
+    /// Envia imediatamente um quadro de parada segura (Quick Stop ou STO) nos 33 drives.
+    pub fn send_safe_stop_frame(&mut self, mode: SafeStopMode) {
+        self.energized = false;
+        self.safe_stop_mode = mode;
+        self.apply_safe_stop_frame(mode);
     }
 
     fn apply_safe_stop_frame(&mut self, mode: SafeStopMode) {

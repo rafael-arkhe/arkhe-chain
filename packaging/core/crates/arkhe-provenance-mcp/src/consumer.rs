@@ -59,8 +59,6 @@ impl MeterEventConsumer {
     /// 1. Persist to PostgreSQL `billing_meter_events` under `SET LOCAL app.tenant_id`
     ///    (or in-memory `BillingLedger` when PostgreSQL is absent).
     /// 2. Explicitly acknowledge the broker message ONLY after persistence succeeds.
-    ///    Unsent PostgreSQL rows are discovered automatically by [`MeterSyncWorker`]
-    ///    via `arkhe_discover_unsent_meter_tenants`.
     pub async fn process_message(
         &self,
         msg: BrokerMessage<MeterUsageEvent>,
