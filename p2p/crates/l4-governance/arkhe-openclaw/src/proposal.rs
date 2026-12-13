@@ -72,7 +72,27 @@ impl SelfImprovementProposal {
         arkhe_core::hash_domain(PROPOSAL_HASH_DOMAIN, &encoded)
     }
 
+    /// Creates a proposal with fail-closed default scope (`ProposalScope::ProtectedWeights`).
     pub fn new(
+        proposer_id: String,
+        description: String,
+        new_weights_cid: String,
+        eval_verdict_hash: Digest32,
+        submitted_at: u64,
+        scope: ProposalScope,
+    ) -> Self {
+        Self::new_with_scope(
+            proposer_id,
+            description,
+            new_weights_cid,
+            eval_verdict_hash,
+            submitted_at,
+            ProposalScope::ProtectedWeights,
+        )
+    }
+
+    /// Creates a scope-bound `SelfImprovementProposal` whose `proposal_id` commits to `scope`.
+    pub fn new_with_scope(
         proposer_id: String,
         description: String,
         new_weights_cid: String,
@@ -228,5 +248,34 @@ mod tests {
             ProposalScope::Standard,
         );
         assert_eq!(prop_a.proposal_id, prop_a_repeat.proposal_id);
+    }
+
+    #[test]
+    fn test_proposal_id_commits_to_scope_and_detects_tampering() {
+        let verdict = arkhe_core::hash_blake3(b"verdict-scope");
+        let standard = SelfImprovementProposal::new_with_scope(
+            "agent-alpha".into(),
+            "Runtime tuning".into(),
+            "cid-1".into(),
+            verdict,
+            1770000000,
+            ProposalScope::Standard,
+        );
+        let protected = SelfImprovementProposal::new_with_scope(
+            "agent-alpha".into(),
+            "Runtime tuning".into(),
+            "cid-1".into(),
+            verdict,
+            1770000000,
+            ProposalScope::ProtectedWeights,
+        );
+        assert_ne!(standard.proposal_id, protected.proposal_id);
+        assert!(standard.verify_id());
+        assert!(protected.verify_id());
+
+        // Downgrading scope from ProtectedWeights -> Standard invalidates proposal_id
+        let mut tampered = protected;
+        tampered.scope = ProposalScope::Standard;
+        assert!(!tampered.verify_id());
     }
 }

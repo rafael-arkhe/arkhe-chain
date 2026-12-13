@@ -30,6 +30,14 @@ fn test_openclaw_domain_separator_constants_are_canonical() {
         "ARKHE:OPENCLAW:BFT_APPROVAL_RECEIPT:v1"
     );
     assert_eq!(
+        HUMAN_QUORUM_REGISTRY_DOMAIN,
+        "ARKHE:OPENCLAW:HUMAN_QUORUM_REGISTRY:v1"
+    );
+    assert_eq!(
+        HUMAN_QUORUM_ATTESTATION_DOMAIN,
+        "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2"
+    );
+    assert_eq!(
         HUMAN_QUORUM_DOMAIN,
         "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2"
     );

@@ -197,7 +197,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         "quadratic-agi".to_string(),
         "Update LoRA policy weights".to_string(),
         "bafk2-weights-v2".to_string(),
-        hash_blake3(b"eval-verdict"),
+        acc_hash,
         current_unix_timestamp(),
         ProposalScope::ProtectedWeights,
     );
@@ -221,6 +221,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     downgraded.scope = ProposalScope::Standard;
     let rejected_downgrade = client
         .send(&IpcRequest::SubmitProposal {
+            protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
             proposal: downgraded,
             round: 1,
@@ -304,6 +305,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     // 6. Submit protected proposal with BFT QuorumCertificate -> RequiresHumanQuorum, no lease yet
     let prop_resp = client
         .send(&IpcRequest::SubmitProposal {
+            protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
             proposal: proposal.clone(),
             round: 1,
@@ -368,7 +370,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     .unwrap();
 
     let quorum_resp = client
-        .send(&IpcRequest::SubmitHumanQuorumSignatures {
+        .send(&IpcRequest::SubmitHumanQuorumAttestations {
             runtime_id: "quadratic-agi".to_string(),
             proposal_id: prop_id_hex,
             attestations: vec![att0, att1],
@@ -376,7 +378,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         .await
         .unwrap();
 
-    match quorum_resp {
+    let envelope = match quorum_resp {
         IpcResponse::ProposalEvaluated { result } => {
             assert_eq!(result.human_signatures_collected, 2);
             let permit = result
@@ -396,8 +398,39 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
                     current_unix_timestamp(),
                 )
                 .unwrap();
+
+            // Verify offline against pinned ValidatorSet and HumanQuorumRegistry
+            let permit = GovernanceExecutionGate::verify_envelope(
+                &env,
+                &validator_set,
+                &human_registry,
+                now,
+                DEFAULT_MAX_ATTESTATION_AGE_SECS,
+            )
+            .expect("offline SignedGovernanceEnvelope verification must pass");
+            assert_eq!(permit.proposal_id, proposal.proposal_id);
+            assert_eq!(permit.verdict, ProposalVerdict::RequiresHumanQuorum);
+            assert_eq!(permit.verified_human_signers.len(), 2);
+            env
         }
         other => panic!("Expected certified ProposalEvaluated, got {other:?}"),
+    };
+
+    // 6b. Verify the SignedGovernanceEnvelope via IPC VerifyGovernanceEnvelope
+    let verify_resp = client
+        .send(&IpcRequest::VerifyGovernanceEnvelope {
+            runtime_id: "quadratic-agi".to_string(),
+            envelope,
+            now: Some(now),
+        })
+        .await
+        .unwrap();
+    match verify_resp {
+        IpcResponse::EnvelopeVerified { permit } => {
+            assert_eq!(permit.proposal_id, proposal.proposal_id);
+            assert_eq!(permit.scope, ProposalScope::ProtectedWeights);
+        }
+        other => panic!("Expected EnvelopeVerified, got {other:?}"),
     }
 
     // 9. Verify hash-chained audit ledger

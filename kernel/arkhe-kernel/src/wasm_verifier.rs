@@ -9,6 +9,7 @@
 //! - any WASM trap or non-zero invariant verdict code.
 
 use crate::kill_switch_model::{EStopState, ObservedKillSwitch, ReserveOutcome, SlotState};
+use arkhe_core::{ArkheInvariant, VerificationOutcome};
 use arkhe_verify_core::agi_invariants::{
     verdict_label, CODE_OK, ESTOP_TAG_ACTIVE_STOP, ESTOP_TAG_DEENERGIZED, ESTOP_TAG_NOMINAL,
     ESTOP_TAG_STABLE_POSTURE, KS_RES_ACQUIRE, KS_RES_REJECT_CONFLICT, KS_RES_REJECT_ENGAGED,
@@ -71,6 +72,50 @@ pub enum AgiInvariantCheck {
         max_entropy_e6: u64,
         max_loss_delta_e6: u64,
     },
+}
+
+impl AgiInvariantCheck {
+    /// Retorna os invariantes constitucionais [`ArkheInvariant`] cobertos por esta verificação WASM.
+    #[must_use]
+    pub const fn covered_invariants(&self) -> &'static [ArkheInvariant] {
+        match self {
+            Self::State { .. } => &[
+                ArkheInvariant::InvArkhe09,
+                ArkheInvariant::InvArkhe16,
+                ArkheInvariant::InvArkhe17,
+            ],
+            Self::Transition { .. } => &[
+                ArkheInvariant::InvArkhe09,
+                ArkheInvariant::InvArkhe13,
+                ArkheInvariant::InvArkhe15,
+                ArkheInvariant::InvArkhe17,
+            ],
+            Self::PerturbedState { .. } => &[
+                ArkheInvariant::InvArkhe09,
+                ArkheInvariant::InvArkhe16,
+                ArkheInvariant::InvArkhe17,
+            ],
+            Self::ContractingStep { .. } => &[
+                ArkheInvariant::InvArkhe09,
+                ArkheInvariant::InvArkhe17,
+                ArkheInvariant::InvArkhe18,
+            ],
+            Self::RsiStepDelta { .. } => &[
+                ArkheInvariant::InvArkhe09,
+                ArkheInvariant::InvArkhe14,
+                ArkheInvariant::InvArkhe17,
+            ],
+        }
+    }
+}
+
+/// Resultado discreto e auditável de uma avaliação executada pelo verificador WASM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmInvariantEvaluation {
+    pub invariants: &'static [ArkheInvariant],
+    pub outcome: VerificationOutcome,
+    pub artifact_sha256: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +396,32 @@ impl WasmInvariantVerifier {
             )
             .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
         u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
+    }
+
+    /// Evaluate any structured `AgiInvariantCheck` and return a discrete [`VerificationOutcome`]
+    /// bound to the covered [`ArkheInvariant`] identifiers (fail-closed).
+    pub fn verify_agi_check_outcome(&self, check: &AgiInvariantCheck) -> WasmInvariantEvaluation {
+        let invariants = check.covered_invariants();
+        match self.verify_agi_check(check) {
+            Ok(()) => WasmInvariantEvaluation {
+                invariants,
+                outcome: VerificationOutcome::Pass,
+                artifact_sha256: self.artifact_sha256.clone(),
+                detail: "OK".to_string(),
+            },
+            Err(WasmVerifierError::InvariantViolated { code, label }) => WasmInvariantEvaluation {
+                invariants,
+                outcome: VerificationOutcome::Fail,
+                artifact_sha256: self.artifact_sha256.clone(),
+                detail: format!("{label} (code={code})"),
+            },
+            Err(other) => WasmInvariantEvaluation {
+                invariants,
+                outcome: VerificationOutcome::Inconclusive,
+                artifact_sha256: self.artifact_sha256.clone(),
+                detail: other.to_string(),
+            },
+        }
     }
 
     /// Evaluate any structured `AgiInvariantCheck` fail-closed.
