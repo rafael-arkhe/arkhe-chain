@@ -21,7 +21,7 @@ use arkhe_exec_adapter::{
 };
 use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{
-    broker::AsyncCapabilityExecutor, classify, intent_action_name, Classification,
+    broker::AsyncCapabilityExecutor, classify, Classification,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

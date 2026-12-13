@@ -19,13 +19,17 @@ use arkhe_l10n::Locale;
 use arkhe_metacognition::{
     assess_with_snapshot,
     self_model::{
-        calibrate_history, outcome_payload_digest, prediction_payload_digest, CalibrationReport,
-        HistoryStatus, ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
+        advance_calibration_accumulator, calibration_worker_record, outcome_payload_digest,
+        prediction_payload_digest, CalibrationReport, CohortAccumulator, HistoryStatus,
+        ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
     },
     CalibrationSnapshotContext, SelfAssessment,
 };
 use arkhe_wormgraph::postgres::{
-    calibration::{CalibrationPairRow, CalibrationSnapshotRow},
+    calibration::{
+        CalibrationAdvanceDecision, CalibrationCommitPayload, CalibrationPairRow,
+        CalibrationSnapshotRow,
+    },
     PgWormGraph,
 };
 use axum::{
@@ -578,90 +582,167 @@ impl CalibrationProjectionService {
         })
     }
 
-    /// Reconcile/rebuild the canonical `CalibrationReport` snapshot for a cohort
-    /// from its persisted append-only `calibration_pairs` and `wormgraph_records`.
+    /// Incrementally reconcile/advance the canonical `CalibrationReport` snapshot
+    /// for a cohort from its latest persisted `CohortAccumulator` checkpoint and
+    /// only delta `calibration_pairs` after `last_pair_sequence`, falling back to
+    /// deterministic full rebuild from sequence 1 when no checkpoint exists.
     pub async fn reconcile_cohort(
         &self,
         cohort_digest: Digest32,
     ) -> Result<MaterializedSnapshot, CalibrationError> {
-        let rows = self
+        let minimum_samples = self.minimum_samples;
+        let checkpoint = self
             .store
-            .load_calibration_pairs(cohort_digest)
-            .await
-            .map_err(CalibrationError::Storage)?;
+            .advance_calibration_cohort::<_, CalibrationError>(
+                cohort_digest,
+                |latest, delta_rows| {
+                    // Fast path: existing incremental checkpoint with no new pairs and unchanged threshold.
+                    if let Some(cp) = latest {
+                        if cp.snapshot.accumulator_state.is_some()
+                            && delta_rows.is_empty()
+                            && cp.snapshot.minimum_samples == minimum_samples
+                        {
+                            return Ok(CalibrationAdvanceDecision::Unchanged);
+                        }
+                    }
 
-        let mut samples = Vec::with_capacity(rows.len());
-        let mut envelopes = Vec::with_capacity(rows.len() * 2);
-        for (pair, pred_env, out_env) in rows {
-            samples.push(ResolvedPrediction {
-                prediction_ref: pair.prediction_ref,
-                outcome_ref: pair.outcome_ref,
-                predicted_bps: pair.predicted_bps,
-                observed: pair.observed,
-                predicted_at: pair.predicted_at,
-                resolved_at: pair.resolved_at,
-            });
-            envelopes.push(pred_env);
-            envelopes.push(out_env);
-        }
+                    let (prev_acc, prev_snapshot_digest, prev_report_env, prev_watermark) =
+                        match latest {
+                            Some(cp) => match &cp.snapshot.accumulator_state {
+                                Some(acc_json) => {
+                                    let acc: CohortAccumulator =
+                                        serde_json::from_value(acc_json.clone()).map_err(|e| {
+                                            CalibrationError::Storage(format!(
+                                                "corrupt CohortAccumulator JSON: {e}"
+                                            ))
+                                        })?;
+                                    (
+                                        Some(acc),
+                                        Some(cp.snapshot.report_digest),
+                                        Some(cp.report_envelope.clone()),
+                                        cp.snapshot.last_pair_sequence,
+                                    )
+                                }
+                                // Legacy snapshot without accumulator_state: rebuild from sequence 1.
+                                None => (None, None, None, 0),
+                            },
+                            None => (None, None, None, 0),
+                        };
 
-        let reader = SnapshotReader::from_snapshot(envelopes)
-            .map_err(|e| CalibrationError::Storage(format!("snapshot build failed: {e}")))?;
-        let (report, worker_record) =
-            calibrate_history(cohort_digest, self.minimum_samples, &samples, &reader)
-                .map_err(|e| CalibrationError::InvalidInput(e.into()))?;
+                    let mut samples = Vec::with_capacity(delta_rows.len());
+                    let mut envelopes = Vec::with_capacity(
+                        delta_rows.len() * 2 + usize::from(prev_report_env.is_some()),
+                    );
+                    let mut seen_hashes = HashSet::with_capacity(envelopes.capacity());
+                    if let Some(env) = prev_report_env {
+                        if seen_hashes.insert(env.record_hash) {
+                            envelopes.push(env);
+                        }
+                    }
+                    let mut last_pair_sequence = prev_watermark;
+                    for row in delta_rows {
+                        last_pair_sequence = last_pair_sequence.max(row.pair_sequence);
+                        samples.push(ResolvedPrediction {
+                            prediction_ref: row.pair.prediction_ref,
+                            outcome_ref: row.pair.outcome_ref,
+                            predicted_bps: row.pair.predicted_bps,
+                            observed: row.pair.observed,
+                            predicted_at: row.pair.predicted_at,
+                            resolved_at: row.pair.resolved_at,
+                        });
+                        if seen_hashes.insert(row.prediction_envelope.record_hash) {
+                            envelopes.push(row.prediction_envelope.clone());
+                        }
+                        if seen_hashes.insert(row.outcome_envelope.record_hash) {
+                            envelopes.push(row.outcome_envelope.clone());
+                        }
+                    }
 
-        let report_digest = report.object_digest();
-        let report_bytes =
-            serde_json::to_vec(&report).map_err(|e| CalibrationError::Storage(e.to_string()))?;
-        let report_envelope = EvidenceEnvelope {
-            record_hash: report_digest,
-            kind: CALIBRATION_REPORT_KIND.into(),
-            subject: cohort_digest,
-            payload_digest: report_digest,
-            policy_digest: None,
-            causal_parents: vec![worker_record.digest()],
-        };
+                    let reader = SnapshotReader::from_snapshot(envelopes).map_err(|e| {
+                        CalibrationError::Storage(format!("snapshot build failed: {e}"))
+                    })?;
+                    let (next_acc, report, worker_record) = advance_calibration_accumulator(
+                        prev_acc.as_ref(),
+                        prev_snapshot_digest,
+                        cohort_digest,
+                        minimum_samples,
+                        &samples,
+                        &reader,
+                    )
+                    .map_err(|e| CalibrationError::InvalidInput(e.into()))?;
 
-        let status_str = match report.status() {
-            HistoryStatus::InsufficientHistory => "InsufficientHistory",
-            HistoryStatus::DescriptiveMetricsAvailable => "DescriptiveMetricsAvailable",
-        };
-        let row = CalibrationSnapshotRow {
-            cohort_digest,
-            snapshot_sequence: 0,
-            report_digest,
-            history_digest: report.history_digest(),
-            worker_record_hash: worker_record.digest(),
-            sample_count: report.count(),
-            minimum_samples: report.minimum_samples(),
-            status: status_str.into(),
-        };
-        let committed = self
-            .store
-            .commit_calibration_snapshot(
-                report_digest,
-                &report_bytes,
-                &report_envelope,
-                &worker_record,
-                &row,
+                    let report_digest = report.object_digest();
+                    let report_bytes = serde_json::to_vec(&report)
+                        .map_err(|e| CalibrationError::Storage(e.to_string()))?;
+                    let accumulator_state = serde_json::to_value(&next_acc)
+                        .map_err(|e| CalibrationError::Storage(e.to_string()))?;
+                    let report_envelope = EvidenceEnvelope {
+                        record_hash: report_digest,
+                        kind: CALIBRATION_REPORT_KIND.into(),
+                        subject: cohort_digest,
+                        payload_digest: report_digest,
+                        policy_digest: None,
+                        causal_parents: vec![worker_record.digest()],
+                    };
+
+                    let status_str = match report.status() {
+                        HistoryStatus::InsufficientHistory => "InsufficientHistory",
+                        HistoryStatus::DescriptiveMetricsAvailable => "DescriptiveMetricsAvailable",
+                    };
+                    let row = CalibrationSnapshotRow {
+                        cohort_digest,
+                        snapshot_sequence: 0,
+                        report_digest,
+                        history_digest: report.history_digest(),
+                        worker_record_hash: worker_record.digest(),
+                        sample_count: report.count(),
+                        minimum_samples: report.minimum_samples(),
+                        status: status_str.into(),
+                        last_pair_sequence,
+                        accumulator_state: Some(accumulator_state),
+                    };
+
+                    Ok(CalibrationAdvanceDecision::Commit(
+                        CalibrationCommitPayload {
+                            report_digest,
+                            report_bytes,
+                            report_envelope,
+                            worker_record,
+                            snapshot: row,
+                        },
+                    ))
+                },
             )
-            .await
-            .map_err(map_storage_err)?;
+            .await?;
+
+        let report: CalibrationReport =
+            serde_json::from_slice(&checkpoint.report_bytes).map_err(|e| {
+                CalibrationError::Storage(format!("corrupt CalibrationReport JSON: {e}"))
+            })?;
+        let worker_record = calibration_worker_record(
+            checkpoint.snapshot.history_digest,
+            checkpoint.snapshot.report_digest,
+            checkpoint.worker_envelope.causal_parents.clone(),
+        );
+        if worker_record.digest() != checkpoint.snapshot.worker_record_hash {
+            return Err(CalibrationError::Storage(
+                "reconstructed calibration worker record digest mismatch".into(),
+            ));
+        }
 
         Ok(MaterializedSnapshot {
             summary: SnapshotSummary {
-                cohort_digest: committed.cohort_digest,
-                snapshot_sequence: committed.snapshot_sequence,
-                report_digest: committed.report_digest,
-                history_digest: committed.history_digest,
-                worker_record_hash: committed.worker_record_hash,
-                sample_count: committed.sample_count,
-                minimum_samples: committed.minimum_samples,
+                cohort_digest: checkpoint.snapshot.cohort_digest,
+                snapshot_sequence: checkpoint.snapshot.snapshot_sequence,
+                report_digest: checkpoint.snapshot.report_digest,
+                history_digest: checkpoint.snapshot.history_digest,
+                worker_record_hash: checkpoint.snapshot.worker_record_hash,
+                sample_count: checkpoint.snapshot.sample_count,
+                minimum_samples: checkpoint.snapshot.minimum_samples,
                 status: report.status(),
             },
             report,
-            report_envelope,
+            report_envelope: checkpoint.report_envelope,
             worker_record,
         })
     }
@@ -795,6 +876,12 @@ fn map_storage_err(err: String) -> CalibrationError {
         CalibrationError::Conflict(err)
     } else {
         CalibrationError::Storage(err)
+    }
+}
+
+impl From<String> for CalibrationError {
+    fn from(err: String) -> Self {
+        map_storage_err(err)
     }
 }
 
