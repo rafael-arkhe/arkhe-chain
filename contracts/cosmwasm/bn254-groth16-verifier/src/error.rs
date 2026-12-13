@@ -1,0 +1,39 @@
+use cosmwasm_std::StdError;
+use thiserror::Error;
+
+/// Códigos de erro fail-closed do verificador CosmWasm BN254 + TEE.
+#[derive(Error, Debug, PartialEq)]
+pub enum ContractError {
+    #[error("{0}")]
+    Std(#[from] StdError),
+
+    #[error("Não autorizado: operação restrita à governança")]
+    Unauthorized {},
+
+    #[error("REJECTED_INVALID_ZK_PROOF: chave de verificação BN254 não configurada")]
+    VerifyingKeyNotConfigured {},
+
+    #[error("REJECTED_INVALID_ZK_PROOF: chave de verificação BN254 inválida: {reason}")]
+    InvalidVerifyingKey { reason: String },
+
+    #[error("REJECTED_INVALID_ZK_PROOF: prova Groth16 BN254 inválida: {reason}")]
+    InvalidZkProof { reason: String },
+
+    #[error("REJECTED_MISSING_TEE_ATTESTATION: atestação TEE WAVS/SGX ausente")]
+    MissingTeeAttestation {},
+
+    #[error("REJECTED_INVALID_TEE_ATTESTATION: atestação TEE inválida: {reason}")]
+    InvalidTeeAttestation { reason: String },
+
+    #[error("REJECTED_DEPRECATED_PROOF_SCHEME: esquema de prova '{scheme_id}' não está ativo")]
+    DeprecatedProofScheme { scheme_id: String },
+
+    #[error("Esquema de prova já registrado: {scheme_id}")]
+    ProofSchemeAlreadyRegistered { scheme_id: String },
+
+    #[error("Esquema de prova não encontrado ou transição inválida: {scheme_id}")]
+    InvalidProofSchemeTransition { scheme_id: String },
+
+    #[error("Orçamento de gás BN254 excedido: estimado {estimated} > limite {limit}")]
+    GasBudgetExceeded { estimated: u64, limit: u64 },
+}

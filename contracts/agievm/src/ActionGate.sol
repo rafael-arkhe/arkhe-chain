@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IChatModel} from "./IChatModel.sol";
+import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
@@ -142,6 +143,8 @@ contract ActionGate {
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
     bool public rip7212Enabled;
+    address public zkVerifier;
+    address public teeVerifier;
 
     // Supervisão de vivacidade Juno x/clock v2 (ADR-020).
     bool public heartbeatEnforced;
@@ -406,6 +409,12 @@ contract ActionGate {
         if (modelAddr == address(0)) {
             return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
         }
+        {
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(modelId, false);
+            if (!schemeOk) {
+                return _rejected(schemeReason);
+            }
+        }
 
         // 5. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
         lastNonce[signerKey] = nonce;
@@ -636,10 +645,16 @@ contract ActionGate {
             }
         }
 
-        // 5. Resolução do modelo via ModelRegistry
+        // 5. Resolução do modelo via ModelRegistry e verificação de ciclo de vida do esquema de prova
         address modelAddr = modelRegistry.resolve(req.modelId);
         if (modelAddr == address(0)) {
             return _rejectedTyped(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+        {
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(req.modelId, false);
+            if (!schemeOk) {
+                return _rejectedTyped(schemeReason);
+            }
         }
 
         // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
@@ -953,6 +968,68 @@ contract ActionGate {
 
         if (!stylusOk || stylusRetSize != 32 || stylusWord != 1) {
             return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        }
+
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Verifica o ciclo de vida do `proofSchemeId` do modelo em modo fail-closed.
+    ///      Se o esquema estiver `DEPRECATED` ou `REVOKED` (não `ACTIVE`), retorna `REJECTED_DEPRECATED_PROOF_SCHEME`.
+    ///      Se o esquema exigir duplo fator e a chamada não fornecer prova dupla (`hasDualFactor == false`),
+    ///      retorna `REJECTED_MISSING_TEE_ATTESTATION`.
+    function _checkModelProofScheme(bytes32 modelId, bool hasDualFactor)
+        internal
+        view
+        returns (bool valid, bytes32 reasonCode)
+    {
+        bytes32 schemeId = modelRegistry.proofSchemeOf(modelId);
+        if (schemeId == bytes32(0)) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        if (modelRegistry.proofSchemeStatus(schemeId) != ModelRegistry.ProofSchemeStatus.ACTIVE) {
+            return (false, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        }
+        if (!hasDualFactor && modelRegistry.proofSchemeRequiresDualFactor(schemeId)) {
+            return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Exige verificação simultânea de prova BN254 Groth16 e atestação TEE WAVS/SGX
+    ///      vinculadas ao mesmo digest `messageHash`. Falha fechada em qualquer erro.
+    function _verifyDualFactor(
+        bytes32 messageHash,
+        bytes32 modelId,
+        DualFactorProof calldata dualFactor
+    ) internal view returns (bool valid, bytes32 reasonCode) {
+        if (dualFactor.teeAttestation.length == 0 || teeVerifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        if (zkVerifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+
+        uint256 expectedMsgField = uint256(messageHash) % BN254_SCALAR_FIELD;
+        uint256 expectedModelField = uint256(modelId) % BN254_SCALAR_FIELD;
+        if (
+            dualFactor.publicInputs[0] != expectedMsgField
+                || dualFactor.publicInputs[1] != expectedModelField
+        ) {
+            return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+
+        bool zkOk = IDualFactorGroth16Verifier(zkVerifier).verifyProof(
+            dualFactor.a, dualFactor.b, dualFactor.c, dualFactor.publicInputs
+        );
+        if (!zkOk) {
+            return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+
+        bool teeOk = IDualFactorTeeVerifier(teeVerifier).verifyAttestation(
+            messageHash, dualFactor.teeAttestation
+        );
+        if (!teeOk) {
+            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
         return (true, ReasonCodes.APPROVED);
