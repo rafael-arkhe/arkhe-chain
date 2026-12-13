@@ -44,6 +44,10 @@ jobs:
 
   windows-release:
     name: windows-signed-release-and-cosign
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/windows-release.yml
     with:
       version: ${{ inputs.release_tag || github.ref_name }}
