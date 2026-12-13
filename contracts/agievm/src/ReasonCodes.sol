@@ -44,17 +44,11 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_INDETERMINATE = keccak256("REJECTED_INDETERMINATE");
     bytes32 internal constant SAFETY_VETO = keccak256("SAFETY_VETO");
 
-    // Códigos canônicos da integração Arkhe–Juno (PinnedSkillRegistry v1.2).
-    // Conversões seguras para bytes32: todos os literais ASCII têm comprimento <= 32 bytes.
-    // forge-lint: disable-next-line(unsafe-typecast)
-    bytes32 internal constant SKILL_APPROVED = bytes32("APPROVED");
-    // forge-lint: disable-next-line(unsafe-typecast)
-    bytes32 internal constant REJECTED_UNPINNED_SKILL = bytes32("REJECTED_UNPINNED_SKILL");
-    // forge-lint: disable-next-line(unsafe-typecast)
-    bytes32 internal constant REJECTED_REVOKED_SKILL = bytes32("REJECTED_REVOKED_SKILL");
-    // forge-lint: disable-next-line(unsafe-typecast)
+    // Códigos canônicos da integração Arkhe–Juno (PinnedSkillRegistry).
+    bytes32 internal constant REJECTED_UNPINNED_SKILL = keccak256("REJECTED_UNPINNED_SKILL");
+    bytes32 internal constant REJECTED_REVOKED_SKILL = keccak256("REJECTED_REVOKED_SKILL");
     bytes32 internal constant REJECTED_SKILL_HASH_MISMATCH =
-        bytes32("REJECTED_SKILL_HASH_MISMATCH");
+        keccak256("REJECTED_SKILL_HASH_MISMATCH");
 
     bytes32 internal constant SCHEME_ECDSA_SECP256K1 = keccak256("ECDSA_SECP256K1");
     bytes32 internal constant SCHEME_EIP1271 = keccak256("EIP1271");
