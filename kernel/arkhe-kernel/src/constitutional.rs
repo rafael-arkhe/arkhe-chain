@@ -186,7 +186,9 @@ impl ConstitutionalVerifier for ConfinementVerifier {
                     return VerificationOutcome::Fail;
                 }
                 if self.track_replays {
-                    if ctx.intent.request_identity.0 == Digest32::ZERO {
+                    if ctx.operation_class != OperationClass::ReadOnly
+                        && ctx.intent.request_identity.0 == Digest32::ZERO
+                    {
                         return VerificationOutcome::Fail;
                     }
                     let Ok(mut consumed) = self.consumed_operations.lock() else {
@@ -409,12 +411,18 @@ impl ConstitutionalVerifier for AntiExpansionVerifier {
     }
 }
 
+/// Janela máxima padrão de frescor temporal (em segundos) aplicada ao `INV-ARKHE-10`.
+pub const DEFAULT_MAX_EPOCH_WINDOW_SECS: i64 = 300;
+
 /// Constrói o [`ConstitutionalEnforcer`] canônico com os cinco verificadores de domínio
-/// registrados, garantindo cobertura integral de `INV-ARKHE-01` a `INV-ARKHE-18`.
+/// registrados, garantindo cobertura integral de `INV-ARKHE-01` a `INV-ARKHE-18`,
+/// rastreamento estrito de replay (`INV-ARKHE-07`) e janela temporal delimitada (`INV-ARKHE-10`).
 pub fn default_constitutional_enforcer() -> ConstitutionalEnforcer {
     let mut enforcer = ConstitutionalEnforcer::new();
     enforcer.register(Arc::new(TcbEpistemicVerifier));
-    enforcer.register(Arc::new(ConfinementVerifier::new()));
+    enforcer.register(Arc::new(
+        ConfinementVerifier::with_strict_journal_and_window(DEFAULT_MAX_EPOCH_WINDOW_SECS),
+    ));
     enforcer.register(Arc::new(EpistemicEconomicVerifier));
     enforcer.register(Arc::new(GovernanceGateVerifier));
     enforcer.register(Arc::new(AntiExpansionVerifier));

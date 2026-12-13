@@ -3,7 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    federation::{FederationCoordinator, FederationError},
+    federation::FederationCoordinator,
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
@@ -845,6 +845,12 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                 "invariant.no-direct-identifier".into(),
             )],
         },
+        capability_gate: arkhe_kernel::CapabilityGate {
+            capabilities: Vec::new(),
+        },
+        capability_checker: Some(Arc::new(
+            arkhe_kernel::UnixSocketCapabilityChecker::from_env(),
+        )),
     }));
     let health_store = state.store.clone();
     let health_registry = Arc::new(arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(

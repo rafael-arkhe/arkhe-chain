@@ -39,7 +39,7 @@ use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError},
     kill_switch_model::EStopState,
     wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier},
-    AuthorizationDecision, ContainmentGate,
+    CapabilityChecker, CapabilityGate, ContainmentGate,
 };
 use axum::{
     extract::State,
@@ -61,6 +61,10 @@ pub struct TaskEndpoint<S> {
     /// Which invariant module may stand as the analysis for which task class.
     /// Nothing is allowed by default.
     pub profile: InvariantProfile,
+    /// Portão de capacidades pré-provisionado (fail-closed quando vazio).
+    pub capability_gate: CapabilityGate,
+    /// Verificador assíncrono externo opcional de capacidades (ex.: `UnixSocketCapabilityChecker`).
+    pub capability_checker: Option<Arc<dyn CapabilityChecker>>,
 }
 
 /// Deterministic, fuel- and memory-bounded WASM invariant for AGI state, transition,
@@ -395,23 +399,17 @@ where
     };
 
     let binding = e.profile.binding();
-    let cap_expires = u64::try_from(admission.intent.claimed_created_at)
-        .unwrap_or(0)
-        .saturating_add(1);
-    let gate = ContainmentGate::with_capability_gate(
+    let mut gate = ContainmentGate::with_capability_gate(
         e.profile.clone(),
-        arkhe_kernel::CapabilityGate {
-            capabilities: vec![arkhe_kernel::capability_for_intent(
-                &admission.intent,
-                &binding,
-                cap_expires,
-            )],
-        },
+        e.capability_gate.clone(),
         state.safety_state,
     )
     .with_agi_gate_binding(state.agi_gate.clone());
+    if let Some(checker) = &e.capability_checker {
+        gate = gate.with_capability_checker(Arc::clone(checker));
+    }
     match gate
-        .authorize_admitted_with_metrics(
+        .authorize_admitted_with_receipt(
             &admission.intent,
             &admission.analysis,
             &binding,
@@ -420,9 +418,10 @@ where
         )
         .await
     {
-        AuthorizationDecision::Allow { authorization_ref } => Ok(Json(json!({
+        Ok(receipt) => Ok(Json(json!({
             "decision": "ADMITTED",
-            "authorization_ref": authorization_ref.to_hex(),
+            "authorization_ref": receipt.authorization_ref.to_hex(),
+            "constitutional_receipt": receipt,
             "analysis": admission.analysis_hash().to_hex(),
             "source": admission.source.to_hex(),
             "output": admission.output.to_hex(),
@@ -430,7 +429,7 @@ where
             "invariant_version": admission.analysis.module_version,
             "operation_id": admission.intent.operation_id().to_hex(),
         }))),
-        AuthorizationDecision::Reject { .. } => Err(HttpApiError::new(
+        Err(_) => Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
             "AUTHORIZATION_REJECTED",

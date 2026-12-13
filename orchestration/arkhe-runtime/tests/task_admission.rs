@@ -40,6 +40,15 @@ async fn post(store: Arc<WormGraph>, auth: Option<&str>, payload: &str) -> (Stat
             version: 1,
             allowed: vec![(WorkIntentType::Publish, INVARIANT.into())],
         },
+        capability_gate: arkhe_kernel::CapabilityGate {
+            capabilities: vec![arkhe_kernel::Capability {
+                principal: "ops".into(),
+                action: "Publish".into(),
+                scope: "exec-adapter-test".into(),
+                expires_at: 1_800_000_000,
+            }],
+        },
+        capability_checker: None,
     }));
     let mut req = Request::builder()
         .method("POST")
@@ -237,6 +246,15 @@ async fn post_wasm_agi(
                 version: 1,
                 allowed: vec![(WorkIntentType::Publish, WasmAgiInvariant::ID.into())],
             },
+            capability_gate: arkhe_kernel::CapabilityGate {
+                capabilities: vec![arkhe_kernel::Capability {
+                    principal: "ops".into(),
+                    action: "Publish".into(),
+                    scope: "exec-adapter-wasm-agi-test".into(),
+                    expires_at: 1_800_000_000,
+                }],
+            },
+            capability_checker: None,
         }),
         safety_state,
     );
