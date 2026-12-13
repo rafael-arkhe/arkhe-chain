@@ -239,6 +239,15 @@ impl SqliteDispatchJournal {
         Self::open_with_kill_switch_mode(path, InitialKillSwitchMode::Halted)
     }
 
+    /// Execute `PRAGMA wal_checkpoint(TRUNCATE)` on the writer connection so
+    /// committed WAL frames are merged into the main database file and the
+    /// `-wal` file is truncated to zero bytes once all readers have closed.
+    pub fn checkpoint_wal_truncate(&mut self) -> Result<(), String> {
+        self.connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format!("sqlite wal_checkpoint(TRUNCATE) failed: {e}"))
+    }
+
     pub fn open_with_kill_switch_mode(
         path: &Path,
         initial_mode: InitialKillSwitchMode,

@@ -59,5 +59,5 @@ async fn main() {
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await
         .expect("erro fatal no servidor HTTP do gateway L4");
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
 }
