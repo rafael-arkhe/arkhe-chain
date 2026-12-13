@@ -478,8 +478,10 @@ contract ActionGate {
     }
 
     /// @notice Executa uma ação tipada (`CHAT` ou `TOOL_CALL`) aplicando verificação fail-closed de skill pinado para `TOOL_CALL`.
-    /// @dev Para `ActionType.TOOL_CALL`, exige `skillHash != bytes32(0)` e `pinnedSkillRegistry.isPinned(dappName, skillHash)`;
-    ///      caso contrário retorna `REJECTED_UNPINNED_SKILL` sem consumir nonce nem invocar `IChatModel.chat()`.
+    /// @dev Para `ActionType.TOOL_CALL`, consulta `pinnedSkillRegistry.verifySkill(dappName, skillHash)` e exige
+    ///      `bytes32("APPROVED")` e `skillHash != bytes32(0)`; caso contrário rejeita em modo fail-closed com o
+    ///      código exato retornado (`REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou
+    ///      `REJECTED_SKILL_HASH_MISMATCH`) sem consumir nonce nem invocar `IChatModel.chat()`.
     function executeTypedAction(TypedActionRequest calldata req)
         external
         returns (TypedGateResult memory result)
@@ -748,9 +750,10 @@ contract ActionGate {
         return (true, ReasonCodes.APPROVED);
     }
 
-    /// @dev Verifica em modo fail-closed revogação e pin de skill para ações `ActionType.TOOL_CALL`.
-    ///      Verifica primeiro `isRevoked` (retornando `REJECTED_REVOKED_SKILL`) e depois `isPinned`
-    ///      (retornando `REJECTED_UNPINNED_SKILL`). Ações diferentes de `TOOL_CALL` não exigem pin de skill.
+    /// @dev Verifica em modo fail-closed o estado do pin e a correspondência de `skillHash` para `ActionType.TOOL_CALL`
+    ///      via `pinnedSkillRegistry.verifySkill(dappName, skillHash)`. Se o código retornado for diferente de
+    ///      `bytes32("APPROVED")`, rejeita com o código exato (`REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou
+    ///      `REJECTED_SKILL_HASH_MISMATCH`). Ações diferentes de `TOOL_CALL` não exigem pin de skill.
     function _verifySkillPin(
         ActionType actionType,
         string calldata dappName,
@@ -759,23 +762,19 @@ contract ActionGate {
         if (actionType != ActionType.TOOL_CALL) {
             return (true, ReasonCodes.APPROVED);
         }
-        if (skillHash == bytes32(0) || bytes(dappName).length == 0) {
+        if (bytes(dappName).length == 0) {
             return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
         }
         address registryAddr = address(pinnedSkillRegistry);
         if (registryAddr == address(0) || registryAddr.code.length == 0) {
             return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
         }
-        try pinnedSkillRegistry.isRevoked(dappName, skillHash) returns (bool revoked) {
-            if (revoked) {
-                return (false, ReasonCodes.REJECTED_REVOKED_SKILL);
+        try pinnedSkillRegistry.verifySkill(dappName, skillHash) returns (bytes32 verifyCode) {
+            if (verifyCode != ReasonCodes.SKILL_APPROVED) {
+                return (false, verifyCode);
             }
-        } catch {
-            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
-        }
-        try pinnedSkillRegistry.isPinned(dappName, skillHash) returns (bool pinned) {
-            if (!pinned) {
-                return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+            if (skillHash == bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
             }
             return (true, ReasonCodes.APPROVED);
         } catch {
