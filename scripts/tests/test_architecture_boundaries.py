@@ -12,6 +12,7 @@ from check_architecture import (  # noqa: E402
     check_preflight_verifier,
     function_body,
 )
+from check_architecture_registry import validate_repository  # noqa: E402
 
 
 class ArchitectureBoundariesTests(unittest.TestCase):
@@ -155,6 +156,47 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                 any("20261212000023.sql" in err for err in errors),
                 errors,
             )
+
+    def test_architecture_registry_rejects_os_mirror_and_agpl_domain_crates(self):
+        registry_path = ROOT / "architecture-registry.toml"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create minimal canonical reserved crates for arkhe-chain
+            for rel, name in [
+                ("kernel/arkhe-core", "arkhe-core"),
+                ("kernel/arkhe-kernel", "arkhe-kernel"),
+                ("governance/arkhe-governance", "arkhe-governance"),
+                ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
+                ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
+                ("orchestration/arkhe-runtime", "arkhe-runtime"),
+            ]:
+                crate_dir = root / rel
+                crate_dir.mkdir(parents=True, exist_ok=True)
+                (crate_dir / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
+                    encoding="utf-8",
+                )
+
+            (root / "formal").mkdir(parents=True, exist_ok=True)
+            (root / "formal/constitutional_invariants.json").write_bytes(
+                (ROOT / "formal/constitutional_invariants.json").read_bytes()
+            )
+
+            self.assertEqual(
+                validate_repository(root, "rafael-arkhe/arkhe-chain", registry_path),
+                [],
+            )
+
+            # Adding an os/ directory must fail closed
+            os_crate = root / "os/crates/arkhe-os-wormgraph"
+            os_crate.mkdir(parents=True)
+            (os_crate / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-os-wormgraph"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            errors = validate_repository(root, "rafael-arkhe/arkhe-chain", registry_path)
+            self.assertTrue(any("Espelho OS (AGPL-3.0-only)" in e for e in errors), errors)
+            self.assertTrue(any("arkhe-os-wormgraph" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

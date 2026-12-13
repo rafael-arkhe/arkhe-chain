@@ -167,13 +167,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
+    let capability_checker = Arc::new(UnixSocketCapabilityChecker::from_env());
     let state = Arc::new(LiveState {
         runtime: Runtime {
-            gate: ContainmentGate::with_agi_gate_and_capability_checker(
+            gate: ContainmentGate::with_agi_gate(
                 policy_resolver,
                 AgiGateBinding::from_env_strict(),
-                Arc::new(UnixSocketCapabilityChecker::from_env()),
-            ),
+            )
+            .with_capability_checker(capability_checker),
         },
         store,
         policy,

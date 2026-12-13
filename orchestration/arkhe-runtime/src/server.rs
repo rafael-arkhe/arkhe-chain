@@ -189,7 +189,7 @@ async fn commit(
         ));
     }
 
-    // Layer 1: Bounded cognitive proposal via PythonCognitionBridge (required for Protected work).
+    // Layer 1: Optional bounded cognitive proposal via PythonCognitionBridge.
     let mut cognitive_proposal_hash: Option<Digest32> = None;
     let worker_record = if let Some(telemetry) = work.telemetry {
         let Some(bridge) = s.cognition_bridge.clone() else {
@@ -290,8 +290,8 @@ async fn commit(
                 HttpApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     locale,
-                    "EVIDENCE_COMMIT_FAILED",
-                    "http.error.EVIDENCE_COMMIT_FAILED",
+                    "FORMAL_VERIFIER_UNAVAILABLE",
+                    "http.error.FORMAL_VERIFIER_UNAVAILABLE",
                 )
             })?;
         let state: AgiStateMetrics = verified_metrics.transition.next.into();
@@ -338,7 +338,7 @@ async fn commit(
         let formal_verdict_hash = Some(f_hash);
         let formal_verdict_str = Some(verdict.to_string());
 
-        // Layer 3: Containment (`Gate::decide` + `ContainmentGate` with embedded WASM gate).
+        // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
         let authorization_ref = match s
             .runtime
             .authorize_protected_work(
@@ -640,6 +640,141 @@ async fn object(
         })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederatedWorkPayload {
+    pub protocol_version: String,
+    pub requested_by: String,
+    pub intent_type: String,
+    pub target_digest_hex: String,
+    pub parameters_digest_hex: String,
+    #[serde(default)]
+    pub context_refs_hex: Vec<String>,
+    pub request_identity_hex: String,
+    pub claimed_created_at: i64,
+    pub prompt: String,
+    pub canonical_digest_hex: String,
+    pub signer_public_key_hex: String,
+    pub signature_hex: String,
+}
+
+struct NoopCapabilityExecutor;
+
+#[async_trait::async_trait]
+impl AsyncCapabilityExecutor for NoopCapabilityExecutor {
+    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        Ok(intent.digest().0.to_vec())
+    }
+}
+
+async fn federated_work(
+    State(s): State<Arc<LiveState>>,
+    headers: HeaderMap,
+    Json(payload): Json<FederatedWorkPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
+    if payload.requested_by != s.actor {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "ACTOR_MISMATCH",
+            "http.error.ACTOR_MISMATCH",
+        ));
+    }
+    let Some(coordinator) = &s.federation else {
+        return Err(HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "FEDERATION_NOT_CONFIGURED",
+            "http.error.EVIDENCE_STORE_UNAVAILABLE",
+        ));
+    };
+    let decode_hex = |v: &str| {
+        hex::decode(v).map_err(|_| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "INVALID_DIGEST",
+                "http.error.INVALID_DIGEST",
+            )
+        })
+    };
+    let mut context_refs = Vec::with_capacity(payload.context_refs_hex.len());
+    for h in &payload.context_refs_hex {
+        context_refs.push(decode_hex(h)?);
+    }
+    let proto_intent = arkhe_federation_proto::WorkIntent {
+        protocol_version: payload.protocol_version,
+        requested_by: payload.requested_by,
+        intent_type: payload.intent_type,
+        target_digest: decode_hex(&payload.target_digest_hex)?,
+        parameters_digest: decode_hex(&payload.parameters_digest_hex)?,
+        context_refs,
+        request_identity: decode_hex(&payload.request_identity_hex)?,
+        claimed_created_at: payload.claimed_created_at,
+        prompt: payload.prompt,
+        canonical_digest: decode_hex(&payload.canonical_digest_hex)?,
+        signer_public_key: decode_hex(&payload.signer_public_key_hex)?,
+        signature: decode_hex(&payload.signature_hex)?,
+    };
+    let outcome = match &s.dispatch {
+        Some(dispatch) => {
+            coordinator
+                .execute_federated_work(
+                    &s.runtime.gate,
+                    s.store.as_ref(),
+                    dispatch.executor.as_ref(),
+                    &s.policy,
+                    proto_intent,
+                )
+                .await
+        }
+        None => {
+            let noop = NoopCapabilityExecutor;
+            coordinator
+                .execute_federated_work(
+                    &s.runtime.gate,
+                    s.store.as_ref(),
+                    &noop,
+                    &s.policy,
+                    proto_intent,
+                )
+                .await
+        }
+    }
+    .map_err(|err| {
+        let status = match err {
+            FederationError::ProtocolVersionMismatch { .. }
+            | FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,
+            FederationError::FormalVerdictRejected { .. }
+            | FederationError::ContainmentRejected(_) => StatusCode::FORBIDDEN,
+            FederationError::ServiceUnavailable { .. }
+            | FederationError::EvidenceCommitFailed(_)
+            | FederationError::ExecutionFailed(_)
+            | FederationError::ReceiptVerificationFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        HttpApiError::new(
+            status,
+            locale,
+            err.error_code(),
+            "http.error.AUTHORIZATION_REJECTED",
+        )
+    })?;
+
+    Ok(Json(json!({
+        "status": "EXECUTED",
+        "latency_ms": outcome.latency_ms,
+        "intent_digest": hex::encode(outcome.verified.intent_digest),
+        "proposal_digest": hex::encode(outcome.verified.proposal_digest),
+        "verdict_digest": hex::encode(outcome.verified.verdict_digest),
+        "evidence_digest": hex::encode(outcome.verified.evidence_digest),
+        "receipt_digest": hex::encode(outcome.verified.receipt_digest),
+        "evidence_anchor_digest": outcome.evidence_anchor_digest.map(hex::encode),
+        "bundle": outcome.bundle,
+    })))
+}
+
 pub fn build_router(state: Arc<LiveState>) -> Router {
     let runs = run_report::router(Arc::new(RunEndpoint {
         store: state.store.clone(),
@@ -667,6 +802,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         get(object),
         get(retention),
     )
+    .route("/v1/federated/work", post(federated_work))
     .with_state(state)
     .merge(runs)
     .merge(tasks)

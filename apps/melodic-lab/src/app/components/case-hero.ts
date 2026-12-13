@@ -16,7 +16,7 @@ import { PipelineService } from '../services/pipeline.service';
         <!-- Main Description -->
         <div class="max-w-3xl space-y-3">
           <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-amber-400/10 border border-amber-400/20 text-amber-300 text-xs font-mono">
-            <mat-icon class="text-sm">gavel</mat-icon>
+            <mat-icon class="text-sm" svgIcon="gavel"></mat-icon>
             <span>BENCHMARK DE MUSICOLOGIA FORENSE · ESTUDO DE CASO</span>
           </div>
 
@@ -32,7 +32,7 @@ import { PipelineService } from '../services/pipeline.service';
           <!-- Historical quote / context callout -->
           @if (activePreset().historicalQuote) {
             <div class="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80 flex items-start space-x-3 text-xs text-slate-300">
-              <mat-icon class="text-amber-400 shrink-0 mt-0.5 text-base">format_quote</mat-icon>
+              <mat-icon class="text-amber-400 shrink-0 mt-0.5 text-base" svgIcon="format_quote"></mat-icon>
               <div class="space-y-1">
                 <p class="italic text-slate-200">
                   "{{ activePreset().historicalQuote }}"

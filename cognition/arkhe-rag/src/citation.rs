@@ -314,7 +314,7 @@ fn negation_count(text: &str) -> usize {
 }
 
 pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
-    negation_count(claim) % 2 != negation_count(evidence) % 2
+    count_negations(claim) % 2 != count_negations(evidence) % 2
 }
 
 fn keyword_set(text: &str) -> HashSet<String> {

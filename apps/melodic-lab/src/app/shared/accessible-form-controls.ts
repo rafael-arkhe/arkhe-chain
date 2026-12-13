@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, computed, input, output } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
+import { MelodicLabIconName } from '../icons/melodic-lab-icons';
 
 let nextControlUid = 0;
 
@@ -33,13 +34,12 @@ export interface AccessibleSelectOption {
           (keydown.enter)="enterPressed.emit()"
           [class]="inputClass()"
         />
-        @if (leadingIcon()) {
+        @if (leadingIcon(); as iconName) {
           <mat-icon
             class="text-slate-500 absolute left-2.5 top-2.5 text-base pointer-events-none"
             aria-hidden="true"
-          >
-            {{ leadingIcon() }}
-          </mat-icon>
+            [svgIcon]="iconName"
+          ></mat-icon>
         }
       </div>
     </div>
@@ -59,7 +59,7 @@ export class AccessibleTextInput {
   readonly inputClass = input<string>(
     'w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-amber-500 outline-none',
   );
-  readonly leadingIcon = input<string>('');
+  readonly leadingIcon = input<MelodicLabIconName | ''>('');
 
   readonly valueChange = output<string>();
   readonly enterPressed = output<void>();
@@ -99,7 +99,7 @@ export class AccessibleTextInput {
         </select>
         @if (showDropdownIcon()) {
           <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-slate-400">
-            <mat-icon class="text-base" aria-hidden="true">arrow_drop_down</mat-icon>
+            <mat-icon class="text-base" aria-hidden="true" svgIcon="arrow_drop_down"></mat-icon>
           </div>
         }
       </div>

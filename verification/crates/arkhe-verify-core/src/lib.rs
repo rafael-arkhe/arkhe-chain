@@ -9,7 +9,7 @@ pub mod aid;
 #[cfg(feature = "full")]
 pub mod anchor_attestation;
 #[cfg(feature = "full")]
-pub mod budget_pco;
+pub mod attestation;
 #[cfg(feature = "full")]
 pub mod c2pa;
 #[cfg(feature = "full")]
