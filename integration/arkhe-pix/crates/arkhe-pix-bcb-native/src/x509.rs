@@ -189,7 +189,7 @@ pub struct TrustAnchorStore {
 impl Default for TrustAnchorStore {
     /// Loads the bundled official ITI ICP-Brasil AC-Raiz root CA certificates.
     fn default() -> Self {
-        Self::bundled_icp_brasil().expect("bundled official ITI ICP-Brasil AC-Raiz roots are valid")
+        Self::icp_brasil_default().expect("bundled official ITI ICP-Brasil AC-Raiz roots are valid")
     }
 }
 
@@ -208,29 +208,6 @@ impl TrustAnchorStore {
             roots: Vec::new(),
             intermediates: Vec::new(),
         }
-    }
-
-    /// Loads the four bundled official ITI ICP-Brasil AC-Raiz root CA certificates
-    /// (`v5`, `v10`, `v11`, and `v12`).
-    pub fn bundled_icp_brasil() -> Result<Self, CertificateError> {
-        let mut store = Self::empty();
-        for pem in BUNDLED_ICP_BRASIL_ROOT_PEMS {
-            let parsed = parse_pem_certificates(pem.as_bytes())?;
-            if parsed.is_empty() {
-                return Err(CertificateError::UntrustedChain(
-                    "bundled ITI ICP-Brasil AC-Raiz PEM contains no certificates".into(),
-                ));
-            }
-            for cert in parsed {
-                store.add_root_ca(&cert.der)?;
-            }
-        }
-        if store.is_empty() {
-            return Err(CertificateError::UntrustedChain(
-                "bundled ITI ICP-Brasil AC-Raiz store is empty".into(),
-            ));
-        }
-        Ok(store)
     }
 
     /// Loads one or more self-signed root CA certificates from a PEM bundle.
@@ -345,11 +322,11 @@ impl TrustAnchorStore {
         }
     }
 
-    /// Alias for [`TrustAnchorStore::with_override_or_default`].
-    pub fn load_icp_brasil_or_override(
+    /// Alias for [`TrustAnchorStore::load_icp_brasil_or_override`].
+    pub fn with_override_or_default(
         override_path: Option<&Path>,
     ) -> Result<Self, CertificateError> {
-        Self::with_override_or_default(override_path)
+        Self::load_icp_brasil_or_override(override_path)
     }
 
     pub fn add_root_ca(&mut self, bytes: &[u8]) -> Result<&mut Self, CertificateError> {
@@ -479,8 +456,6 @@ pub fn verify_certificate_for_registration(
             earliest_good_until.map_or(decision.good_until, |cur| cur.min(decision.good_until)),
         );
     }
-
-    let revocation_good_until = earliest_good_until.ok_or(CertificateError::TrustNotChecked)?;
 
     Ok(Registration {
         certificate_sha256: cert_fp,
@@ -1434,6 +1409,19 @@ impl HttpOcspRevocationSource {
             agent,
         })
     }
+
+    /// Alias for [`HttpOcspRevocationSource::from_certificate_aia`].
+    pub fn from_aia(timeout: std::time::Duration) -> Result<Self, CertificateError> {
+        Self::from_certificate_aia(timeout)
+    }
+
+    /// Alias for [`HttpOcspRevocationSource::new`].
+    pub fn with_url(
+        ocsp_url: impl Into<String>,
+        timeout: std::time::Duration,
+    ) -> Result<Self, CertificateError> {
+        Self::new(ocsp_url, timeout)
+    }
 }
 
 #[cfg(feature = "psp-http")]
@@ -1560,3 +1548,7 @@ impl RevocationChecker for HttpOcspCrlRevocationChecker {
         }))
     }
 }
+
+/// Alias for [`OcspWithCrlFallbackChecker`].
+#[cfg(feature = "psp-http")]
+pub type HttpOcspCrlRevocationChecker = OcspWithCrlFallbackChecker;

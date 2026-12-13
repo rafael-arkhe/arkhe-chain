@@ -40,6 +40,17 @@ pub enum NativeBcbError {
     NoCredentials,
 }
 
+/// Configuration for automatic OAuth2 `client_credentials` token acquisition and refresh
+/// over the `CERTPIC` mTLS channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuth2Config {
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub scope: Option<String>,
+    pub refresh_margin_secs: u64,
+}
+
 #[derive(Debug, Clone)]
 struct CachedOAuthToken {
     access_token: String,
@@ -52,9 +63,8 @@ pub struct NativeBcbClient {
     pub base_url: String,
     signer: Option<Arc<dyn signer::MessageSigner>>,
     transport: Option<Arc<dyn psp::PspTransport>>,
-    bearer_token: Option<String>,
     oauth2: Option<OAuth2Config>,
-    cached_token: Mutex<Option<CachedOAuthToken>>,
+    bearer_token: RwLock<Option<CachedBearerToken>>,
 }
 
 impl NativeBcbClient {
@@ -63,9 +73,8 @@ impl NativeBcbClient {
             base_url: base_url.into(),
             signer: None,
             transport: None,
-            bearer_token: None,
             oauth2: None,
-            cached_token: Mutex::new(None),
+            bearer_token: RwLock::new(None),
         }
     }
 
@@ -79,14 +88,90 @@ impl NativeBcbClient {
         self
     }
 
-    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.bearer_token = Some(token.into());
-        self
-    }
-
     pub fn with_oauth2(mut self, config: OAuth2Config) -> Self {
         self.oauth2 = Some(config);
         self
+    }
+
+    pub fn with_bearer_token(self, token: impl Into<String>) -> Self {
+        if let Ok(mut guard) = self.bearer_token.write() {
+            *guard = Some(CachedBearerToken {
+                token: token.into(),
+                expires_at: None,
+            });
+        }
+        self
+    }
+
+    /// Acquires an OAuth2 `client_credentials` bearer token over the mTLS `CERTPIC` channel
+    /// and caches it inside this client with its `expires_in` expiry window.
+    pub fn authenticate_oauth2(
+        &self,
+        registry: &certificates::NativeCertificateRegistry,
+        channel_fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        config: &OAuth2TokenConfig,
+    ) -> Result<OAuth2TokenResponse, NativeBcbError> {
+        registry.authorize(
+            channel_fingerprint,
+            certificates::Purpose::CertpicChannel,
+            environment,
+            now,
+        )?;
+        let transport = self
+            .transport
+            .as_ref()
+            .ok_or(NativeBcbError::NoCredentials)?;
+        if config.client_id.trim().is_empty() || config.client_secret.trim().is_empty() {
+            return Err(NativeBcbError::InvalidRequest(
+                "OAuth2 client_id and client_secret must not be empty".into(),
+            ));
+        }
+
+        let basic =
+            BASE64_STANDARD.encode(format!("{}:{}", config.client_id, config.client_secret));
+        let mut form = String::from("grant_type=client_credentials");
+        if let Some(scope) = &config.scope {
+            let trimmed = scope.trim();
+            if !trimmed.is_empty() {
+                form.push_str("&scope=");
+                form.push_str(&percent_encode_form_component(trimmed));
+            }
+        }
+
+        let http_request = psp::PspHttpRequest {
+            method: "POST".to_string(),
+            url: config.token_url.clone(),
+            channel_certificate_sha256: *channel_fingerprint,
+            bearer_token: None,
+            content_type: Some("application/x-www-form-urlencoded".to_string()),
+            extra_headers: vec![("Authorization".to_string(), format!("Basic {basic}"))],
+            body: form.into_bytes(),
+        };
+
+        let response = transport.send(&http_request)?;
+        if !(200..300).contains(&response.status) {
+            return Err(NativeBcbError::Transport(psp::TransportError::HttpStatus {
+                status: response.status,
+                body: String::from_utf8_lossy(&response.body).into_owned(),
+            }));
+        }
+
+        let parsed: OAuth2TokenResponse =
+            serde_json::from_slice(&response.body).map_err(|err| {
+                NativeBcbError::InvalidResponse(format!("parse OAuth2 token response: {err}"))
+            })?;
+        parsed.validate().map_err(NativeBcbError::InvalidResponse)?;
+
+        let expires_at = now.saturating_add(parsed.expires_in);
+        if let Ok(mut guard) = self.bearer_token.write() {
+            *guard = Some(CachedBearerToken {
+                token: parsed.access_token.clone(),
+                expires_at: Some(expires_at),
+            });
+        }
+        Ok(parsed)
     }
 
     /// Enforces `Purpose::CertpiaMessage` and `Environment::Pix` authorization
@@ -154,10 +239,12 @@ impl NativeBcbClient {
             .as_ref()
             .ok_or(NativeBcbError::NoCredentials)?;
 
-        if let Ok(guard) = self.cached_token.lock() {
+        if let Ok(guard) = self.bearer_token.read() {
             if let Some(cached) = guard.as_ref() {
-                if now.saturating_add(oauth2.refresh_margin_secs) < cached.expires_at {
-                    return Ok(cached.access_token.clone());
+                if let Some(expires_at) = cached.expires_at {
+                    if now.saturating_add(oauth2.refresh_margin_secs) < expires_at {
+                        return Ok(cached.token.clone());
+                    }
                 }
             }
         }
@@ -173,8 +260,8 @@ impl NativeBcbClient {
 
         let mut extra_headers = Vec::new();
         if !oauth2.client_id.is_empty() {
-            let credentials = format!("{}:{}", oauth2.client_id, oauth2.client_secret);
-            let encoded = BASE64_STANDARD.encode(credentials);
+            let encoded =
+                BASE64_STANDARD.encode(format!("{}:{}", oauth2.client_id, oauth2.client_secret));
             extra_headers.push(("Authorization".to_string(), format!("Basic {encoded}")));
         }
 
@@ -203,10 +290,10 @@ impl NativeBcbClient {
         parsed.validate().map_err(NativeBcbError::InvalidResponse)?;
 
         let expires_at = now.saturating_add(parsed.expires_in);
-        if let Ok(mut guard) = self.cached_token.lock() {
-            *guard = Some(CachedOAuthToken {
-                access_token: parsed.access_token.clone(),
-                expires_at,
+        if let Ok(mut guard) = self.bearer_token.write() {
+            *guard = Some(CachedBearerToken {
+                token: parsed.access_token.clone(),
+                expires_at: Some(expires_at),
             });
         }
         Ok(parsed.access_token)
@@ -222,9 +309,22 @@ impl NativeBcbClient {
         if self.oauth2.is_some() {
             let token =
                 self.acquire_oauth_token(registry, channel_fingerprint, environment, now)?;
-            Ok(Some(token))
-        } else {
-            Ok(self.bearer_token.clone())
+            return Ok(Some(token));
+        }
+        let guard = self
+            .bearer_token
+            .read()
+            .map_err(|_| NativeBcbError::InvalidRequest("bearer token lock poisoned".into()))?;
+        match guard.as_ref() {
+            None => Ok(None),
+            Some(cached) => {
+                if let Some(expires_at) = cached.expires_at {
+                    if now >= expires_at {
+                        return Err(NativeBcbError::NoCredentials);
+                    }
+                }
+                Ok(Some(cached.token.clone()))
+            }
         }
     }
 
@@ -353,6 +453,26 @@ impl NativeBcbClient {
         Ok(parsed)
     }
 
+    /// Alias for [`NativeBcbClient::create_cob_with_txid`] (`PUT /cob/{txid}`).
+    pub fn put_cob(
+        &self,
+        registry: &certificates::NativeCertificateRegistry,
+        channel_fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        txid: &str,
+        request: &CobRequest,
+    ) -> Result<CobResponse, NativeBcbError> {
+        self.create_cob_with_txid(
+            registry,
+            channel_fingerprint,
+            environment,
+            now,
+            txid,
+            request,
+        )
+    }
+
     /// Queries an immediate Pix charge by `txid` via BCB Pix API v2.10.0 `GET /cob/{txid}`.
     pub fn get_cob(
         &self,
@@ -464,6 +584,18 @@ impl NativeBcbClient {
             .validate(Some(e2eid))
             .map_err(NativeBcbError::InvalidResponse)?;
         Ok(parsed)
+    }
+
+    /// Alias for [`NativeBcbClient::get_pix`] (`GET /pix/{e2eid}`).
+    pub fn get_pix_settlement(
+        &self,
+        registry: &certificates::NativeCertificateRegistry,
+        channel_fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        e2eid: &str,
+    ) -> Result<PixSettlementResponse, NativeBcbError> {
+        self.get_pix(registry, channel_fingerprint, environment, now, e2eid)
     }
 }
 

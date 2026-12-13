@@ -669,3 +669,296 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
     gw_thread.join().unwrap();
     psp_thread.join().unwrap();
 }
+
+#[test]
+fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_502() {
+    use arkhe_pix_bcb::BcbError;
+    use arkhe_pix_bcb_native::signer::{
+        RemoteMessageSigner, RemoteSignerConfig, RemoteSignerEndpoint, SigningAlgorithm,
+    };
+    use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    use signature::Verifier;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let not_before = now - 3_600;
+    let not_after = now + 86_400;
+
+    let ca_dn = "CN=AC Raiz ICP-Brasil E2E Sign,O=ICP-Brasil,C=BR";
+    let ca_key = SigningKey::random(&mut OsRng);
+    let ca_cert = build_cert(
+        10,
+        ca_dn,
+        ca_dn,
+        &ca_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: true,
+                    path_len_constraint: Some(0),
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+            ),
+        ],
+    );
+
+    // Distinct CERTPIA key and certificate (DigitalSignature + NonRepudiation, no clientAuth EKU).
+    let certpia_key = SigningKey::random(&mut OsRng);
+    let certpia_cert = build_cert(
+        11,
+        "CN=certpia-e2e.pix.example.br,O=Participante E2E,C=BR",
+        ca_dn,
+        &certpia_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature | KeyUsages::NonRepudiation),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+        ],
+    );
+
+    let ca_der = ca_cert.to_der().unwrap();
+    let certpia_der = certpia_cert.to_der().unwrap();
+    let certpia_pem = certpia_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+    let certpia_fp = certificate_sha256(&certpia_der);
+
+    let mut anchors = TrustAnchorStore::empty();
+    anchors.add_root_ca(&ca_der).unwrap();
+    let mut native_registry = NativeCertificateRegistry::empty();
+    let enrolled_fp = native_registry
+        .register_x509(
+            certpia_pem.as_bytes(),
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &anchors,
+            &IcpBrasilPolicy::default(),
+            &GoodRevocation(now + 3_600),
+            now,
+        )
+        .unwrap();
+    assert_eq!(enrolled_fp, certpia_fp);
+
+    // Mock signing sidecar:
+    //   req 0 -> HTTP 200 with valid ECDSA P-256 signature from certpia_key
+    //   req 1 -> HTTP 503 (must map to HTTP 502 from gateway)
+    //   req 2 -> sleeps past signer timeout (must map to HTTP 502 from gateway)
+    let sidecar_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sidecar_addr = sidecar_listener.local_addr().unwrap();
+    let sidecar_key = certpia_key.clone();
+    let sidecar_thread = thread::spawn(move || {
+        for step in 0..3 {
+            let (mut stream, _) = sidecar_listener.accept().unwrap();
+            let mut data = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers_str = String::from_utf8_lossy(&data[..header_end]);
+            let content_length: usize = headers_str
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + content_length {
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&tmp[..n]);
+            }
+            let req_json: serde_json::Value =
+                serde_json::from_slice(&data[header_end..header_end + content_length]).unwrap();
+
+            match step {
+                0 => {
+                    let raw_payload = BASE64_STANDARD
+                        .decode(req_json["payload_b64"].as_str().unwrap())
+                        .unwrap();
+                    let sig: DerSignature = sidecar_key.sign(&raw_payload);
+                    let body = serde_json::json!({
+                        "certificate_sha256": req_json["certificate_sha256"],
+                        "algorithm": "ES256",
+                        "signature_b64": BASE64_STANDARD.encode(sig.as_bytes()),
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+                1 => {
+                    let body = r#"{"error":"sidecar HSM error"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+                2 => {
+                    thread::sleep(Duration::from_millis(500));
+                }
+                _ => unreachable!(),
+            }
+        }
+    });
+
+    let remote_signer = Arc::new(
+        RemoteMessageSigner::new(RemoteSignerConfig {
+            endpoint: RemoteSignerEndpoint::parse(&format!("http://{sidecar_addr}/v1/sign"))
+                .unwrap(),
+            algorithm: SigningAlgorithm::EcdsaP256Sha256,
+            server_ca_certs_pem: None,
+            timeout: Duration::from_millis(200),
+        })
+        .unwrap(),
+    );
+
+    let native_client = Arc::new(
+        NativeBcbClient::new("https://psp.unused.local/pix/v2").with_signer(remote_signer),
+    );
+
+    let node_sk = EdSigningKey::from_bytes(&[81; 32]);
+    let gw_sk = EdSigningKey::from_bytes(&[82; 32]);
+    let broker_sk = EdSigningKey::from_bytes(&[83; 32]);
+
+    let client_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "app-node-sign",
+        node_sk.verifying_key(),
+        now - 100,
+        now + 3_600,
+    )
+    .unwrap()])
+    .unwrap();
+    let gateway_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "pix-gw-sign",
+        gw_sk.verifying_key(),
+        now - 100,
+        now + 3_600,
+    )
+    .unwrap()])
+    .unwrap();
+    let broker_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "pix-broker-sign",
+        broker_sk.verifying_key(),
+        now - 100,
+        now + 3_600,
+    )
+    .unwrap()])
+    .unwrap();
+
+    let gateway = PixGatewayServer::new(
+        PixGatewayConfig {
+            gateway_key_id: "pix-gw-sign".into(),
+            gateway_signing_key: gw_sk,
+            broker_key_id: "pix-broker-sign".into(),
+            broker_signing_key: broker_sk,
+            client_keys,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
+            attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+        },
+        native_client,
+        Arc::new(native_registry),
+    )
+    .unwrap();
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_thread = thread::spawn(move || {
+        gateway.serve_tcp(gw_listener, Some(4)).unwrap();
+    });
+
+    let gw_client = GatewayHttpClient::new(GatewayClientConfig {
+        endpoint: GatewayEndpoint::Tcp(gw_addr),
+        host_header: "pix-gateway.internal".into(),
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(5),
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        client_auth: GatewayClientAuth::new("app-node-sign", node_sk).unwrap(),
+        gateway_keys,
+    })
+    .unwrap();
+
+    let app_client = BcbClient::new("gateway://pix", gw_client);
+    let attestations = app_client.fetch_attestations(Environment::Pix).unwrap();
+    assert_eq!(attestations.len(), 1);
+    let app_registry = CertificateRegistry::new(attestations, &broker_keys, now).unwrap();
+
+    // 1. POST /v1/sign returns HTTP 200 with a cryptographically valid ECDSA P-256 signature.
+    let payload = b"spi-message-to-sign-via-remote-sidecar";
+    let signed = app_client
+        .prepare_message_signing(&app_registry, &certpia_fp, Environment::Pix, now, payload)
+        .unwrap();
+    assert_eq!(signed.certificate_sha256, hex::encode(certpia_fp));
+    assert_eq!(signed.algorithm, "ES256");
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(signed.signature_b64.as_bytes())
+        .unwrap();
+    let der_sig = DerSignature::try_from(sig_bytes.as_slice()).unwrap();
+    certpia_key
+        .verifying_key()
+        .verify(payload, &der_sig)
+        .unwrap();
+
+    // 2. Sidecar HTTP 503 fails closed and maps to HTTP 502 from gateway.
+    let err_503 = app_client
+        .prepare_message_signing(&app_registry, &certpia_fp, Environment::Pix, now, payload)
+        .unwrap_err();
+    assert!(
+        matches!(err_503, BcbError::GatewayHttpStatus { status: 502, .. }),
+        "expected HTTP 502 on sidecar 503, got {err_503:?}"
+    );
+
+    // 3. Sidecar timeout fails closed and maps to HTTP 502 from gateway.
+    let err_timeout = app_client
+        .prepare_message_signing(&app_registry, &certpia_fp, Environment::Pix, now, payload)
+        .unwrap_err();
+    assert!(
+        matches!(err_timeout, BcbError::GatewayHttpStatus { status: 502, .. }),
+        "expected HTTP 502 on sidecar timeout, got {err_timeout:?}"
+    );
+
+    gw_thread.join().unwrap();
+    sidecar_thread.join().unwrap();
+}

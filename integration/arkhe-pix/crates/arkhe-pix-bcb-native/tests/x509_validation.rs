@@ -9,8 +9,8 @@ use arkhe_pix_bcb_native::certificates::{
 use arkhe_pix_bcb_native::x509::HttpOcspCrlRevocationChecker;
 use arkhe_pix_bcb_native::x509::{
     certificate_sha256, extract_crl_distribution_points, extract_ocsp_urls, public_key_sha256,
-    CrlOcspRevocationChecker, IcpBrasilPolicy, InMemoryRevocationSource, RevocationEvidence,
-    TrustAnchorStore,
+    CrlOcspRevocationChecker, IcpBrasilPolicy, InMemoryRevocationSource,
+    OcspWithCrlFallbackChecker, RevocationEvidence, TrustAnchorStore,
 };
 use const_oid::db::rfc5280::{
     ID_AD_OCSP, ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_CRL_DISTRIBUTION_POINTS,
@@ -1349,4 +1349,44 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
         Err(CertificateError::TrustNotChecked)
     );
     handle4.join().unwrap();
+}
+
+#[test]
+fn bundled_icp_brasil_roots_parse_all_four_official_iti_fingerprints() {
+    use arkhe_pix_bcb_native::x509::{parse_pem_certificates, BUNDLED_ICP_BRASIL_ROOTS_PEM};
+
+    let parsed = parse_pem_certificates(BUNDLED_ICP_BRASIL_ROOTS_PEM.as_bytes()).unwrap();
+    assert_eq!(parsed.len(), 4);
+
+    let store = TrustAnchorStore::icp_brasil_default().unwrap();
+    assert_eq!(store.root_count(), 4);
+
+    let actual_fps: Vec<String> = parsed
+        .iter()
+        .map(|cert| {
+            certificate_sha256(&cert.der)
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .collect();
+
+    let expected_fps = [
+        // ICP-Brasilv5.pem
+        "CA:A5:3F:C6:09:1C:69:51:88:7C:97:6E:37:8F:6E:F8:9A:A6:37:7C:55:D9:7B:64:75:42:2B:71:ED:7E:9B:17",
+        // ICP-Brasilv10.pem
+        "6E:0B:FF:06:9A:26:99:4C:15:DE:2C:48:88:CC:54:AF:84:88:2E:54:95:B7:FB:F6:6B:E9:CC:FF:EC:74:89:F6",
+        // ICP-Brasilv11.pem
+        "14:06:71:00:58:18:0F:A4:08:1A:AB:3F:24:6F:17:02:42:9C:55:2A:11:FA:31:43:B8:4C:88:CB:3A:B8:E5:E7",
+        // ICP-Brasilv12.pem
+        "D8:47:8E:37:CE:19:C6:90:CF:65:73:81:E6:8F:E6:00:E4:E1:A0:42:53:68:30:F0:68:47:E0:3E:55:4C:4B:01",
+    ];
+
+    for expected in expected_fps {
+        assert!(
+            actual_fps.iter().any(|fp| fp == expected),
+            "missing official ITI AC-Raiz root fingerprint {expected}; found {actual_fps:?}"
+        );
+    }
 }

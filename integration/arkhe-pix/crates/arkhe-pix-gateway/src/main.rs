@@ -3,7 +3,9 @@ use arkhe_pix_bcb::certificates::{Environment, Purpose, TrustBrokerKey, TrustBro
 use arkhe_pix_bcb::DEFAULT_MAX_CLOCK_SKEW_SECS;
 use arkhe_pix_bcb_native::certificates::{NativeCertificateRegistry, RevocationChecker};
 use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
-use arkhe_pix_bcb_native::signer::{MessageSigner, SigningAlgorithm};
+use arkhe_pix_bcb_native::signer::{
+    RemoteMessageSigner, RemoteSignerConfig, RemoteSignerEndpoint, SigningAlgorithm,
+};
 use arkhe_pix_bcb_native::x509::{
     CrlOcspRevocationChecker, HttpOcspCrlRevocationChecker, IcpBrasilPolicy,
     InMemoryRevocationSource, RevocationEvidence, TrustAnchorStore,
@@ -66,6 +68,26 @@ struct Args {
     /// Optional intermediate CA certificate(s) for CERTPIC chain validation (repeatable).
     #[arg(long)]
     certpic_intermediate: Vec<PathBuf>,
+
+    /// Optional PEM/DER leaf CERTPIA certificate file for Pix message signing.
+    #[arg(long)]
+    certpia_cert: Option<PathBuf>,
+
+    /// Optional intermediate CA certificate(s) for CERTPIA chain validation (repeatable).
+    #[arg(long)]
+    certpia_intermediate: Vec<PathBuf>,
+
+    /// Optional remote signing sidecar URL (`https://...`, loopback `http://...`, or `unix:///...` / socket path).
+    #[arg(long)]
+    certpia_signer_url: Option<String>,
+
+    /// Optional PEM bundle of trusted CA certificates for pinning an HTTPS `--certpia-signer-url`.
+    #[arg(long)]
+    certpia_signer_ca: Option<PathBuf>,
+
+    /// Signing algorithm used by the CERTPIA remote signer (`RS256`, `ES256`, `ES384`).
+    #[arg(long, default_value = "RS256")]
+    certpia_algorithm: String,
 
     /// PEM bundle of trusted PSP server CA certificates.
     #[arg(long)]
@@ -577,6 +599,63 @@ fn main() -> Result<()> {
     );
 
     let mut client = NativeBcbClient::new(args.psp_base_url).with_transport(transport);
+    match (&args.certpia_cert, &args.certpia_signer_url) {
+        (Some(certpia_path), Some(signer_url)) => {
+            let certpia_bytes = std::fs::read(certpia_path)
+                .with_context(|| format!("read CERTPIA cert {}", certpia_path.display()))?;
+            let mut certpia_inter_buffers = Vec::with_capacity(args.certpia_intermediate.len());
+            for path in &args.certpia_intermediate {
+                certpia_inter_buffers
+                    .push(std::fs::read(path).with_context(|| {
+                        format!("read CERTPIA intermediate {}", path.display())
+                    })?);
+            }
+            let certpia_inter_slices: Vec<&[u8]> =
+                certpia_inter_buffers.iter().map(Vec::as_slice).collect();
+
+            let certpia_fp = registry
+                .register_x509(
+                    &certpia_bytes,
+                    &certpia_inter_slices,
+                    Purpose::CertpiaMessage,
+                    Environment::Pix,
+                    &anchors,
+                    &IcpBrasilPolicy::default(),
+                    rev_checker.as_ref(),
+                    now,
+                )
+                .context("validate and enroll CERTPIA certificate")?;
+
+            let algorithm = parse_signing_algorithm(&args.certpia_algorithm)?;
+            let endpoint =
+                RemoteSignerEndpoint::parse(signer_url).context("parse --certpia-signer-url")?;
+            let server_ca_certs_pem = match &args.certpia_signer_ca {
+                Some(path) => Some(
+                    std::fs::read(path)
+                        .with_context(|| format!("read CERTPIA signer CA {}", path.display()))?,
+                ),
+                None => None,
+            };
+            let remote_signer = Arc::new(
+                RemoteMessageSigner::new(RemoteSignerConfig {
+                    endpoint,
+                    algorithm,
+                    server_ca_certs_pem,
+                    timeout,
+                })
+                .context("initialize CERTPIA remote message signer")?,
+            );
+            client = client.with_signer(remote_signer);
+            eprintln!("enrolled CERTPIA certificate ({})", hex::encode(certpia_fp));
+        }
+        (Some(_), None) => {
+            bail!("--certpia-signer-url is required when --certpia-cert is provided");
+        }
+        (None, Some(_)) => {
+            bail!("--certpia-cert is required when --certpia-signer-url is provided");
+        }
+        (None, None) => {}
+    }
     if let Some(token_url) = args.oauth_token_url {
         client = client.with_oauth2(OAuth2Config {
             token_url,
@@ -704,357 +783,13 @@ fn parse_signing_key(hex_str: &str) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&bytes))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arkhe_pix_bcb_native::certificates::{
-        NativeCertificateError, RevocationCheckInput, RevocationDecision,
-    };
-    use const_oid::db::rfc5280::{
-        ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
-        ID_KP_CLIENT_AUTH,
-    };
-    use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
-    use const_oid::ObjectIdentifier;
-    use der::asn1::{BitString, OctetString, UtcTime};
-    use der::Encode;
-    use p256::ecdsa::{DerSignature, SigningKey as P256SigningKey};
-    use p256::pkcs8::EncodePublicKey;
-    use rand_core::OsRng;
-    use signature::Signer;
-    use std::str::FromStr;
-    use x509_cert::ext::pkix::certpolicy::PolicyInformation;
-    use x509_cert::ext::pkix::{
-        BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, KeyUsages,
-    };
-    use x509_cert::ext::Extension;
-    use x509_cert::name::Name;
-    use x509_cert::serial_number::SerialNumber;
-    use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
-    use x509_cert::time::{Time, Validity};
-    use x509_cert::{Certificate, TbsCertificate, Version};
-
-    const ICP_BRASIL_PIX_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.76.1.2.101.1");
-
-    fn base_cli_args() -> Vec<&'static str> {
-        vec![
-            "arkhe-pix-gateway",
-            "--psp-base-url",
-            "https://psp.example.com/pix/v2",
-            "--certpic-cert",
-            "/tmp/certpic.pem",
-            "--certpic-key",
-            "/tmp/certpic.key",
-            "--psp-server-ca",
-            "/tmp/ca.pem",
-            "--gateway-key-id",
-            "gw-1",
-            "--gateway-signing-key-hex",
-            "0101010101010101010101010101010101010101010101010101010101010101",
-            "--client-key",
-            "node-1=0202020202020202020202020202020202020202020202020202020202020202",
-            "--listen-tcp",
-            "127.0.0.1:8443",
-        ]
-    }
-
-    #[test]
-    fn startup_validation_accepts_no_certpia_and_rejects_partial_certpia_configurations() {
-        // No CERTPIA flags -> None
-        let args = Args::try_parse_from(base_cli_args()).unwrap();
-        assert!(validate_certpia_config(&args).unwrap().is_none());
-
-        // --certpia-cert without --certpia-signer-backend -> rejected
-        let mut partial = base_cli_args();
-        partial.extend(["--certpia-cert", "/tmp/certpia.pem"]);
-        let args = Args::try_parse_from(partial).unwrap();
-        assert!(validate_certpia_config(&args).is_err());
-
-        // Signer backend without --certpia-cert -> rejected
-        let mut partial = base_cli_args();
-        partial.extend(["--certpia-signer-backend", "pkcs11"]);
-        let args = Args::try_parse_from(partial).unwrap();
-        assert!(validate_certpia_config(&args).is_err());
-
-        // Partial PKCS#11 (missing PIN and key label) -> rejected
-        let mut partial = base_cli_args();
-        partial.extend([
-            "--certpia-cert",
-            "/tmp/certpia.pem",
-            "--certpia-signer-backend",
-            "pkcs11",
-            "--pkcs11-module",
-            "/usr/lib/softhsm/libsofthsm2.so",
-        ]);
-        let args = Args::try_parse_from(partial).unwrap();
-        assert!(validate_certpia_config(&args).is_err());
-
-        // Partial AWS KMS (missing server CA) -> rejected
-        let mut partial = base_cli_args();
-        partial.extend([
-            "--certpia-cert",
-            "/tmp/certpia.pem",
-            "--certpia-signer-backend",
-            "aws-kms",
-            "--aws-kms-key-id",
-            "arn:aws:kms:sa-east-1:123456789012:key/pix-certpia",
-            "--aws-kms-region",
-            "sa-east-1",
-            "--aws-kms-access-key-id",
-            "AKIAEXAMPLE",
-            "--aws-kms-secret-access-key",
-            "secret-example",
-        ]);
-        let args = Args::try_parse_from(partial).unwrap();
-        assert!(validate_certpia_config(&args).is_err());
-
-        // Mixing PKCS#11 and AWS KMS flags -> rejected
-        let mut mixed = base_cli_args();
-        mixed.extend([
-            "--certpia-cert",
-            "/tmp/certpia.pem",
-            "--certpia-signer-backend",
-            "pkcs11",
-            "--pkcs11-module",
-            "/usr/lib/softhsm/libsofthsm2.so",
-            "--pkcs11-user-pin",
-            "1234",
-            "--pkcs11-key-label",
-            "pix-certpia",
-            "--aws-kms-region",
-            "sa-east-1",
-        ]);
-        let args = Args::try_parse_from(mixed).unwrap();
-        assert!(validate_certpia_config(&args).is_err());
-
-        // Complete PKCS#11 configuration -> accepted
-        let mut complete_pkcs11 = base_cli_args();
-        complete_pkcs11.extend([
-            "--certpia-cert",
-            "/tmp/certpia.pem",
-            "--certpia-signer-backend",
-            "pkcs11",
-            "--pkcs11-module",
-            "/usr/lib/softhsm/libsofthsm2.so",
-            "--pkcs11-user-pin",
-            "1234",
-            "--pkcs11-key-label",
-            "pix-certpia",
-        ]);
-        let args = Args::try_parse_from(complete_pkcs11).unwrap();
-        assert!(validate_certpia_config(&args).unwrap().is_some());
-
-        // Complete AWS KMS configuration -> accepted
-        let mut complete_kms = base_cli_args();
-        complete_kms.extend([
-            "--certpia-cert",
-            "/tmp/certpia.pem",
-            "--certpia-signer-backend",
-            "aws-kms",
-            "--aws-kms-key-id",
-            "arn:aws:kms:sa-east-1:123456789012:key/pix-certpia",
-            "--aws-kms-region",
-            "sa-east-1",
-            "--aws-kms-access-key-id",
-            "AKIAEXAMPLE",
-            "--aws-kms-secret-access-key",
-            "secret-example",
-            "--aws-kms-server-ca",
-            "/tmp/kms-ca.pem",
-        ]);
-        let args = Args::try_parse_from(complete_kms).unwrap();
-        assert!(validate_certpia_config(&args).unwrap().is_some());
-    }
-
-    struct GoodRevocation(u64);
-    impl RevocationChecker for GoodRevocation {
-        fn check_revocation(
-            &self,
-            _input: &RevocationCheckInput<'_>,
-        ) -> std::result::Result<RevocationDecision, NativeCertificateError> {
-            Ok(RevocationDecision {
-                revoked: false,
-                good_until: self.0,
-            })
+fn parse_signing_algorithm(raw: &str) -> Result<SigningAlgorithm> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "RS256" | "RSA-PKCS1V15-SHA256" => Ok(SigningAlgorithm::RsaPkcs1v15Sha256),
+        "ES256" | "ECDSA-P256-SHA256" => Ok(SigningAlgorithm::EcdsaP256Sha256),
+        "ES384" | "ECDSA-P384-SHA384" => Ok(SigningAlgorithm::EcdsaP384Sha384),
+        other => {
+            bail!("unsupported --certpia-algorithm '{other}' (expected RS256, ES256, or ES384)")
         }
-    }
-
-    fn alg() -> AlgorithmIdentifierOwned {
-        AlgorithmIdentifierOwned {
-            oid: ECDSA_WITH_SHA_256,
-            parameters: None,
-        }
-    }
-
-    fn utc(ts: u64) -> Time {
-        Time::UtcTime(UtcTime::from_unix_duration(Duration::from_secs(ts)).unwrap())
-    }
-
-    fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension {
-        Extension {
-            extn_id: oid,
-            critical,
-            extn_value: OctetString::new(value.to_der().unwrap()).unwrap(),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_cert(
-        serial: u64,
-        subject_dn: &str,
-        issuer_dn: &str,
-        subject_key: &P256SigningKey,
-        issuer_key: &P256SigningKey,
-        not_before: u64,
-        not_after: u64,
-        extensions: Vec<Extension>,
-    ) -> Certificate {
-        let spki_der = subject_key.verifying_key().to_public_key_der().unwrap();
-        let tbs = TbsCertificate {
-            version: Version::V3,
-            serial_number: SerialNumber::from(serial),
-            signature: alg(),
-            issuer: Name::from_str(issuer_dn).unwrap(),
-            validity: Validity {
-                not_before: utc(not_before),
-                not_after: utc(not_after),
-            },
-            subject: Name::from_str(subject_dn).unwrap(),
-            subject_public_key_info: SubjectPublicKeyInfoOwned::try_from(spki_der.as_bytes())
-                .unwrap(),
-            issuer_unique_id: None,
-            subject_unique_id: None,
-            extensions: Some(extensions),
-        };
-        let tbs_der = tbs.to_der().unwrap();
-        let sig: DerSignature = issuer_key.sign(&tbs_der);
-        Certificate {
-            tbs_certificate: tbs,
-            signature_algorithm: alg(),
-            signature: BitString::from_bytes(sig.as_bytes()).unwrap(),
-        }
-    }
-
-    #[test]
-    fn startup_enrollment_rejects_reuse_of_certpic_public_key_for_certpia() {
-        let now = 1_760_000_000u64;
-        let not_before = now - 3_600;
-        let not_after = now + 86_400;
-
-        let ca_dn = "CN=AC Raiz Startup Test,O=ICP-Brasil,C=BR";
-        let ca_key = P256SigningKey::random(&mut OsRng);
-        let ca_cert = build_cert(
-            1,
-            ca_dn,
-            ca_dn,
-            &ca_key,
-            &ca_key,
-            not_before,
-            not_after,
-            vec![
-                ext(
-                    ID_CE_BASIC_CONSTRAINTS,
-                    true,
-                    &BasicConstraints {
-                        ca: true,
-                        path_len_constraint: Some(0),
-                    },
-                ),
-                ext(
-                    ID_CE_KEY_USAGE,
-                    true,
-                    &KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
-                ),
-            ],
-        );
-
-        let shared_key = P256SigningKey::random(&mut OsRng);
-        let certpic = build_cert(
-            2,
-            "CN=certpic.pix.example.br,O=Participante,C=BR",
-            ca_dn,
-            &shared_key,
-            &ca_key,
-            not_before,
-            not_after,
-            vec![
-                ext(
-                    ID_CE_KEY_USAGE,
-                    true,
-                    &KeyUsage(KeyUsages::DigitalSignature.into()),
-                ),
-                ext(
-                    ID_CE_EXT_KEY_USAGE,
-                    false,
-                    &ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH]),
-                ),
-                ext(
-                    ID_CE_CERTIFICATE_POLICIES,
-                    false,
-                    &CertificatePolicies(vec![PolicyInformation {
-                        policy_identifier: ICP_BRASIL_PIX_OID,
-                        policy_qualifiers: None,
-                    }]),
-                ),
-            ],
-        );
-        // CERTPIA with proper key usage (DigitalSignature + NonRepudiation, no ClientAuth)
-        // but reusing the exact same public key as CERTPIC.
-        let reused_certpia = build_cert(
-            3,
-            "CN=certpia.pix.example.br,O=Participante,C=BR",
-            ca_dn,
-            &shared_key,
-            &ca_key,
-            not_before,
-            not_after,
-            vec![
-                ext(
-                    ID_CE_KEY_USAGE,
-                    true,
-                    &KeyUsage(KeyUsages::DigitalSignature | KeyUsages::NonRepudiation),
-                ),
-                ext(
-                    ID_CE_CERTIFICATE_POLICIES,
-                    false,
-                    &CertificatePolicies(vec![PolicyInformation {
-                        policy_identifier: ICP_BRASIL_PIX_OID,
-                        policy_qualifiers: None,
-                    }]),
-                ),
-            ],
-        );
-
-        let mut anchors = TrustAnchorStore::empty();
-        anchors.add_root_ca(&ca_cert.to_der().unwrap()).unwrap();
-        let rev = GoodRevocation(now + 3_600);
-
-        let mut registry = NativeCertificateRegistry::empty();
-        registry
-            .register_x509(
-                &certpic.to_der().unwrap(),
-                &[],
-                Purpose::CertpicChannel,
-                Environment::Pix,
-                &anchors,
-                &IcpBrasilPolicy::default(),
-                &rev,
-                now,
-            )
-            .unwrap();
-
-        let err = enroll_certpia_certificate(
-            &mut registry,
-            &reused_certpia.to_der().unwrap(),
-            &[],
-            &anchors,
-            &rev,
-            now,
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<NativeCertificateError>(),
-            Some(&NativeCertificateError::ReusedCredential)
-        );
     }
 }
