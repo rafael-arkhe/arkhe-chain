@@ -1,3 +1,0 @@
-# Arkhe OS Root Filesystem Table
-UUID=00000000-0000-0000-0000-000000000001 / bcachefs rw,noatime,nodiratime,discard=async 0 0
-UUID=00000000-0000-0000-0000-000000000002 /var/lib/arkhe bcachefs rw,noatime,nodiratime,discard=async 0 2

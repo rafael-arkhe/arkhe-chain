@@ -44,28 +44,33 @@ jobs:
       - name: Run @arkhe/i18n-pt-br unit tests
         run: node --test packages/i18n-pt-br/tests/*.test.mjs
 
+      - name: Upload built @arkhe/i18n-pt-br package directory
+        if: github.event_name == 'release'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: i18n-pt-br-pkg-${{ github.sha }}
+          path: |
+            packages/i18n-pt-br/package.json
+            packages/i18n-pt-br/README.md
+            packages/i18n-pt-br/dist
+            packages/i18n-pt-br/catalogs
+          if-no-files-found: error
+          retention-days: 7
+
   publish-package:
     name: Publish @arkhe/i18n-pt-br to GitHub Packages
     needs: validate-i18n
     if: github.event_name == 'release'
-    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-          registry-url: https://npm.pkg.github.com
-          scope: "@arkhe"
-
-      - name: Build @arkhe/i18n-pt-br
-        run: node packages/i18n-pt-br/scripts/build.mjs
-
-      - name: Publish @arkhe/i18n-pt-br
-        working-directory: packages/i18n-pt-br
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm publish
+      id-token: write
+      attestations: write
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-npm-publish.yml@bbd41831c9f3aa183146f5fcfcfd2dbbb0067d7c
+    with:
+      artifact_name: i18n-pt-br-pkg-${{ github.sha }}
+      package_dir: "."
+      output_artifact_name: i18n-pt-br-npm-tarball-${{ github.sha }}
+      scope: "@arkhe"
+      registry_url: https://npm.pkg.github.com
+      node_version: "22"
