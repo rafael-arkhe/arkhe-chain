@@ -21,16 +21,15 @@ function parseCsp(header: string): Map<string, string[]> {
   return directives;
 }
 
-test('src/index.html and src/styles.css block external font CDNs and bundle local Fontsource fonts', () => {
+test('src/index.html and src/styles.css block external font CDNs and use @arkhe/ui-tokens offline typography', () => {
   assert.doesNotMatch(indexHtml, /fonts\.googleapis\.com/i);
   assert.doesNotMatch(indexHtml, /fonts\.gstatic\.com/i);
   assert.doesNotMatch(indexHtml, /<link\b[^>]*\bhref\s*=\s*["']https?:\/\//i);
 
   assert.doesNotMatch(stylesCss, /fonts\.googleapis\.com/i);
   assert.doesNotMatch(stylesCss, /fonts\.gstatic\.com/i);
-  assert.match(stylesCss, /@import\s+["']@fontsource-variable\/plus-jakarta-sans["'];/);
-  assert.match(stylesCss, /@import\s+["']@fontsource-variable\/jetbrains-mono["'];/);
-  assert.match(stylesCss, /@import\s+["']@fontsource\/material-icons["'];/);
+  assert.doesNotMatch(stylesCss, /@fontsource\/material-icons/i);
+  assert.match(stylesCss, /@import\s+["']@arkhe\/ui-tokens\/tokens\.css["'];/);
 });
 
 test('Express SSR server wires strict offline Content-Security-Policy headers', async () => {

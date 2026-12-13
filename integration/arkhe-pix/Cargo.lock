@@ -77,10 +77,13 @@ name = "arkhe-pix-bcb-native"
 version = "0.1.0"
 dependencies = [
  "arkhe-pix-bcb",
+ "base64 0.22.1",
  "const-oid",
  "cryptoki",
  "der",
  "ecdsa",
+ "hex",
+ "hmac",
  "p256",
  "p384",
  "rand_core",
@@ -105,12 +108,21 @@ name = "arkhe-pix-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-pix-bcb-native",
  "arkhe-pix-receipt",
  "clap",
+ "const-oid",
+ "der",
  "ed25519-dalek",
  "hex",
+ "p256",
+ "rand_core",
+ "rustls",
+ "rustls-pki-types",
  "serde_jcs",
  "serde_json",
+ "signature",
+ "x509-cert",
 ]
 
 [[package]]

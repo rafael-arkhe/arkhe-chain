@@ -196,15 +196,9 @@ importers:
       '@arkhe/i18n-pt-br':
         specifier: workspace:*
         version: link:../../packages/i18n-pt-br
-      '@fontsource-variable/jetbrains-mono':
-        specifier: ^5.3.1
-        version: 5.3.1
-      '@fontsource-variable/plus-jakarta-sans':
-        specifier: ^5.3.1
-        version: 5.3.1
-      '@fontsource/material-icons':
-        specifier: ^5.3.1
-        version: 5.3.1
+      '@arkhe/ui-tokens':
+        specifier: workspace:*
+        version: link:../../packages/ui-tokens
       '@google/genai':
         specifier: ^2.4.0
         version: 2.30.0(@modelcontextprotocol/sdk@1.32.1(supports-color@7.2.0)(zod@4.6.6))(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
@@ -311,15 +305,9 @@ importers:
       '@arkhe/preflight-a11y':
         specifier: workspace:*
         version: link:../../packages/preflight-a11y/dist
-      '@fontsource-variable/jetbrains-mono':
-        specifier: ^5.3.1
-        version: 5.3.1
-      '@fontsource-variable/plus-jakarta-sans':
-        specifier: ^5.3.1
-        version: 5.3.1
-      '@fontsource/material-icons':
-        specifier: ^5.3.1
-        version: 5.3.1
+      '@arkhe/ui-tokens':
+        specifier: workspace:*
+        version: link:../../packages/ui-tokens
       '@google/genai':
         specifier: ^2.4.0
         version: 2.30.0(@modelcontextprotocol/sdk@1.32.1(supports-color@7.2.0)(zod@4.6.6))(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
@@ -1294,15 +1282,6 @@ packages:
     peerDependenciesMeta:
       '@noble/hashes':
         optional: true
-
-  '@fontsource-variable/jetbrains-mono@5.3.1':
-    resolution: {integrity: sha512-vMT6GZLekHGSS+WxmiIcIiA7rStudDPKVMNezDVonS/8cVB12vyF0bhGAHWWBJuTq4c8VYf36/N+eMLhlPsQBg==}
-
-  '@fontsource-variable/plus-jakarta-sans@5.3.1':
-    resolution: {integrity: sha512-gAU0yNCltN+rvUKNdc5KkVfI8fli4yNd9LFvxQd+EQ7qArbV9CmcfrrDQMZvKYQat6XDqpQSOVZr0OKOJopqEg==}
-
-  '@fontsource/material-icons@5.3.1':
-    resolution: {integrity: sha512-U1CGh48bSq2o4G7PtPL+Z1eFw9ge0QA8eGV+2Zdsnn8a2bxIaIkQUOQ9F1WXY+7JkG7OhGI5sPFfSjWdyUMJLA==}
 
   '@gar/promise-retry@1.0.3':
     resolution: {integrity: sha512-GmzA9ckNokPypTg10pgpeHNQe7ph+iIKKmhKu3Ob9ANkswreCx7R3cKmY781K8QK3AqVL3xVh9A42JvIAbkkSA==}
@@ -6316,12 +6295,6 @@ snapshots:
   '@exodus/bytes@1.16.0(@noble/hashes@1.8.0)':
     optionalDependencies:
       '@noble/hashes': 1.8.0
-
-  '@fontsource-variable/jetbrains-mono@5.3.1': {}
-
-  '@fontsource-variable/plus-jakarta-sans@5.3.1': {}
-
-  '@fontsource/material-icons@5.3.1': {}
 
   '@gar/promise-retry@1.0.3': {}
 

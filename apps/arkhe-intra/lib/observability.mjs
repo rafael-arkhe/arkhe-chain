@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-const endpoints = new Set(['govtech','health','ready','metrics','login','logout','me','dashboard','audit','documents','assistant','enterprise','enterprise/personas','enterprise/preview','enterprise/commit','enterprise/representation/challenge','enterprise/representation/record','billing','billing/webhook','credentials','registration','registration/invitation','recovery/inspect','recovery/request','development','evaluations','accounts']);
+const endpoints = new Set(['govtech','health','ready','metrics','login','logout','me','dashboard','audit','documents','assistant','enterprise','enterprise/personas','enterprise/preview','enterprise/commit','enterprise/representation/challenge','enterprise/representation/record','billing','billing/usage','billing/invoices','billing/webhook','credentials','registration','registration/invitation','recovery/inspect','recovery/request','development','evaluations','accounts']);
 const buckets = [.01,.05,.1,.5,1,5,10,30];
 const observations = new Map();
 export function operationRoute(segments) { const value = segments.join('/'); return endpoints.has(value) ? value : endpoints.has(segments[0]) ? segments[0] : 'other'; }

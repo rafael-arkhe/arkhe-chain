@@ -14,7 +14,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <mat-icon class="text-amber-400 text-lg">grid_on</mat-icon>
+            <mat-icon class="text-amber-400 text-lg" svgIcon="grid_on"></mat-icon>
             Matriz de Alinhamento por Programação Dinâmica Smith-Waterman
           </h2>
           <p class="text-xs text-slate-400">
@@ -157,7 +157,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <div class="text-[11px] text-slate-400">
             @if (hoveredCell()!.cell.inTrace) {
               <span class="text-emerald-400 font-bold flex items-center gap-1">
-                <mat-icon class="text-xs">star</mat-icon> No Alinhamento Ótimo de Traceback
+                <mat-icon class="text-xs" svgIcon="star"></mat-icon> No Alinhamento Ótimo de Traceback
               </span>
             } @else {
               <span>Célula não ótima</span>
