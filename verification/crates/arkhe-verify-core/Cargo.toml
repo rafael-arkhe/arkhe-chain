@@ -65,11 +65,31 @@ c2pa-standard = [
     "dep:spki",
     "dep:x509-cert",
 ]
+kernel-verifier = [
+    "dep:arkhe-core",
+    "dep:arkhe-mmr",
+    "dep:arkhe-spdx-eval",
+    "dep:blake3",
+    "dep:ed25519-dalek",
+    "dep:hex",
+    "dep:postcard",
+    "dep:risc0-zkvm",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:thiserror",
+]
+zk-prover = [
+    "kernel-verifier",
+    "risc0-zkvm/prove",
+    "dep:risc0-binfmt",
+    "dep:risc0-zkos-v1compat",
+]
 full = [
     "wasm-verifier",
+    "kernel-verifier",
     "c2pa-standard",
-    "dep:arkhe-core",
-    "dep:arkhe-spdx-eval",
     "dep:arkhe-verify-primitives",
     "dep:fips204",
     "dep:getrandom",
@@ -78,7 +98,6 @@ full = [
     "dep:risc0-zkvm",
     "dep:rsa",
     "dep:sha3",
-    "dep:subtle",
     "dep:spdx",
 ]
 zk-prover = ["full", "risc0-zkvm/prove", "dep:risc0-binfmt", "dep:risc0-zkos-v1compat"]

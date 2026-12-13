@@ -3,7 +3,7 @@ use cosmwasm_std::{Addr, Binary};
 
 use crate::state::{AnchoredReceipt, IssuerRateLimit};
 
-/// Mensagem de instanciação do contrato `ReceiptAnchor`.
+/// Mensagem de instanciação do contrato `ReceiptAnchor` (esquema v1.3).
 #[cw_serde]
 pub struct InstantiateMsg {
     /// Endereço administrativo do contrato (governança).
@@ -19,18 +19,24 @@ pub struct InstantiateMsg {
     /// Duração opcional da janela de rate limit em segundos (padrão: 3600).
     #[serde(default)]
     pub rate_limit_window_secs: Option<u64>,
+    /// Limite máximo de ancoragens por emissor em um mesmo bloco (padrão: `10`).
+    #[serde(default)]
+    pub max_anchors_per_block: Option<u64>,
+    /// Limite máximo de ancoragens por emissor em um mesmo dia UTC (padrão: `1000`).
+    #[serde(default)]
+    pub max_anchors_per_day: Option<u64>,
     /// Endereço opcional pré-declarado do receptor Axelar GMP (permanece inativo até governança).
     #[serde(default)]
     pub gmp_receiver: Option<String>,
 }
 
-/// Mensagens de execução do contrato `ReceiptAnchor`.
+/// Mensagens de execução do contrato `ReceiptAnchor` (esquema v1.3).
 #[cw_serde]
 pub enum ExecuteMsg {
     /// Ancora um novo recibo imutável indexado por `receipt_hash`, exigindo relayer autorizado,
-    /// emissor conhecido, cota de rate limit disponível, verificação explícita `is_low_s`
-    /// (`REJECTED_HIGH_S_SIGNATURE`) antes de `secp256k1_verify`, sequência monotônica,
-    /// encadeamento por `parent_hash` e atualização da raiz MMR.
+    /// emissor conhecido, verificação explícita `is_low_s` (`REJECTED_HIGH_S_SIGNATURE`) antes de
+    /// `secp256k1_verify`, conformidade com limites de taxa por emissor (janela, bloco e dia UTC),
+    /// sequência monotônica, encadeamento por `parent_hash` e atualização da raiz MMR.
     AnchorReceipt {
         source_chain: String,
         receipt_hash: String,
@@ -60,11 +66,17 @@ pub enum ExecuteMsg {
     /// Governança (`admin`): configura e ativa/desativa o receptor Axelar GMP sem migrar estado.
     ConfigureGmpReceiver { gmp_receiver: String, enabled: bool },
 
-    /// Governança (`admin`): atualiza os parâmetros de rate limit por emissor.
+    /// Governança (`admin`): atualiza os parâmetros de rate limit por janela fixa por emissor.
     UpdateRateLimit { max_receipts: u64, window_secs: u64 },
+
+    /// Governança (`admin`): atualiza os limites de taxa por bloco e por dia UTC por emissor.
+    UpdateRateLimits {
+        max_anchors_per_block: u64,
+        max_anchors_per_day: u64,
+    },
 }
 
-/// Mensagens de consulta do contrato `ReceiptAnchor`.
+/// Mensagens de consulta do contrato `ReceiptAnchor` (esquema v1.3).
 #[cw_serde]
 #[derive(QueryResponses)]
 pub enum QueryMsg {
@@ -84,7 +96,7 @@ pub enum QueryMsg {
     #[returns(IssuerRateLimitResponse)]
     GetIssuerRateLimit { emitter_address: String },
 
-    /// Retorna a configuração atual de governança, allowlists, rate limit e GMP.
+    /// Retorna a configuração atual de governança, allowlists, limites de taxa e GMP.
     #[returns(ConfigResponse)]
     GetConfig {},
 }
@@ -119,6 +131,8 @@ pub struct ConfigResponse {
     pub emitter_addresses: Vec<String>,
     pub rate_limit_max_receipts: u64,
     pub rate_limit_window_secs: u64,
+    pub max_anchors_per_block: u64,
+    pub max_anchors_per_day: u64,
     pub gmp_enabled: bool,
     pub gmp_receiver: Option<Addr>,
 }

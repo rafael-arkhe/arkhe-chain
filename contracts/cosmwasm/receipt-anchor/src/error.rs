@@ -49,12 +49,12 @@ pub enum ContractError {
         reason: String,
     },
 
-    /// Rejeita emissor que excedeu a cota de recibos na janela de rate limit vigente.
-    #[error("REJECTED_RATE_LIMIT_EXCEEDED: emissor '{emitter_address}' excedeu o limite de {limit} recibos por janela de {window_secs}s")]
+    /// Rejeita ancoragem quando o emissor excede a cota configurada por janela, bloco ou dia UTC.
+    #[error("REJECTED_RATE_LIMIT_EXCEEDED: emissor '{emitter_address}' atingiu o limite de {limit} ancoragens por {window}")]
     RateLimitExceeded {
         emitter_address: String,
+        window: String,
         limit: u64,
-        window_secs: u64,
     },
 
     /// Rejeita instanciação ou atualização sem ao menos um relayer autorizado (fail-closed).

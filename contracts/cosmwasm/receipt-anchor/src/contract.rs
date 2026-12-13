@@ -14,12 +14,22 @@ use crate::msg::{
 };
 use crate::state::{
     AnchorState, AnchoredReceipt, Config, IssuerRateLimit, ANCHOR_STATE, CONFIG,
-    DEFAULT_RATE_LIMIT_MAX_RECEIPTS, DEFAULT_RATE_LIMIT_WINDOW_SECS, ISSUER_RATE_LIMITS, PEAKS,
-    RECEIPTS, RECEIPT_HASH_BY_SEQUENCE, ZERO_BYTES32_HEX,
+    DEFAULT_RATE_LIMIT_MAX_RECEIPTS, DEFAULT_RATE_LIMIT_WINDOW_SECS, EMITTER_BLOCK_COUNTS,
+    EMITTER_DAY_COUNTS, ISSUER_RATE_LIMITS, PEAKS, RECEIPTS, RECEIPT_HASH_BY_SEQUENCE,
+    ZERO_BYTES32_HEX,
 };
 
 const CONTRACT_NAME: &str = "crates.io:receipt-anchor";
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Limite padrão de ancoragens por emissor em um mesmo bloco.
+pub const DEFAULT_MAX_ANCHORS_PER_BLOCK: u64 = 10;
+
+/// Limite padrão de ancoragens por emissor em um mesmo dia UTC.
+pub const DEFAULT_MAX_ANCHORS_PER_DAY: u64 = 1_000;
+
+/// Quantidade de segundos em um dia UTC.
+const SECONDS_PER_DAY: u64 = 86_400;
 
 /// Ordem do subgrupo secp256k1 (`n`) em big-endian de 32 bytes.
 pub const SECP256K1_N: [u8; 32] = [
@@ -196,7 +206,8 @@ fn decode_emitter_pubkey(raw: &str) -> Result<(String, Vec<u8>), String> {
 
 /// Verificação explícita `is_low_s` (`1 <= s <= SECP256K1_HALF_N`) para assinaturas compactas de 64 bytes.
 ///
-/// DEVE ser executada antes de qualquer chamada a `deps.api.secp256k1_verify`.
+/// DEVE ser executada antes de qualquer chamada a `deps.api.secp256k1_verify`, pois
+/// `cosmwasm_std::crypto::secp256k1_verify` aceita assinaturas high-`s` por padrão.
 pub fn is_low_s(sig: &[u8]) -> bool {
     if sig.len() != 64 {
         return false;
@@ -249,6 +260,41 @@ fn validate_signature_before_verify(
     Ok(())
 }
 
+/// Verifica os limites de taxa por emissor (por bloco e por dia UTC) sem mutar estado.
+fn check_rate_limit(
+    storage: &dyn Storage,
+    config: &Config,
+    emitter_address: &str,
+    env: &Env,
+) -> Result<(u64, u64, u64, u64), ContractError> {
+    let block_height = env.block.height;
+    let utc_day = env.block.time.seconds() / SECONDS_PER_DAY;
+
+    let block_count = EMITTER_BLOCK_COUNTS
+        .may_load(storage, (emitter_address, block_height))?
+        .unwrap_or(0);
+    if block_count >= config.max_anchors_per_block {
+        return Err(ContractError::RateLimitExceeded {
+            emitter_address: emitter_address.to_string(),
+            window: "bloco".to_string(),
+            limit: config.max_anchors_per_block,
+        });
+    }
+
+    let day_count = EMITTER_DAY_COUNTS
+        .may_load(storage, (emitter_address, utc_day))?
+        .unwrap_or(0);
+    if day_count >= config.max_anchors_per_day {
+        return Err(ContractError::RateLimitExceeded {
+            emitter_address: emitter_address.to_string(),
+            window: "dia UTC".to_string(),
+            limit: config.max_anchors_per_day,
+        });
+    }
+
+    Ok((block_height, block_count, utc_day, day_count))
+}
+
 /// Inicializa o contrato validando `admin`, `allowed_relayers`, `emitter_addresses`,
 /// limites de rate limit e o receptor Axelar GMP opcional (inicialmente inativo).
 #[cfg_attr(not(feature = "library"), entry_point)]
@@ -298,6 +344,12 @@ pub fn instantiate(
     let rate_limit_window_secs = msg
         .rate_limit_window_secs
         .unwrap_or(DEFAULT_RATE_LIMIT_WINDOW_SECS);
+    let max_anchors_per_block = msg
+        .max_anchors_per_block
+        .unwrap_or(DEFAULT_MAX_ANCHORS_PER_BLOCK);
+    let max_anchors_per_day = msg
+        .max_anchors_per_day
+        .unwrap_or(DEFAULT_MAX_ANCHORS_PER_DAY);
 
     if rate_limit_max_receipts == 0 {
         return Err(ContractError::EmptyField {
@@ -321,6 +373,8 @@ pub fn instantiate(
         emitter_addresses: emitter_addresses.clone(),
         rate_limit_max_receipts,
         rate_limit_window_secs,
+        max_anchors_per_block,
+        max_anchors_per_day,
         gmp_enabled: false,
         gmp_receiver,
     };
@@ -347,6 +401,8 @@ pub fn instantiate(
             rate_limit_max_receipts.to_string(),
         )
         .add_attribute("rate_limit_window_secs", rate_limit_window_secs.to_string())
+        .add_attribute("max_anchors_per_block", max_anchors_per_block.to_string())
+        .add_attribute("max_anchors_per_day", max_anchors_per_day.to_string())
         .add_attribute("gmp_enabled", "false"))
 }
 
@@ -412,6 +468,10 @@ pub fn execute(
             max_receipts,
             window_secs,
         } => execute_update_rate_limit(deps, info, max_receipts, window_secs),
+        ExecuteMsg::UpdateRateLimits {
+            max_anchors_per_block,
+            max_anchors_per_day,
+        } => execute_update_rate_limits(deps, info, max_anchors_per_block, max_anchors_per_day),
     }
 }
 
@@ -526,6 +586,30 @@ fn execute_update_rate_limit(
         .add_attribute("rate_limit_window_secs", window_secs.to_string()))
 }
 
+fn execute_update_rate_limits(
+    deps: DepsMut,
+    info: MessageInfo,
+    max_anchors_per_block: u64,
+    max_anchors_per_day: u64,
+) -> Result<Response, ContractError> {
+    let mut config = CONFIG.load(deps.storage)?;
+    ensure_admin(&config, &info.sender)?;
+
+    if !info.funds.is_empty() {
+        return Err(ContractError::UnexpectedFunds {});
+    }
+
+    config.max_anchors_per_block = max_anchors_per_block;
+    config.max_anchors_per_day = max_anchors_per_day;
+    CONFIG.save(deps.storage, &config)?;
+
+    Ok(Response::new()
+        .add_attribute("action", "update_rate_limits")
+        .add_attribute("admin", info.sender)
+        .add_attribute("max_anchors_per_block", max_anchors_per_block.to_string())
+        .add_attribute("max_anchors_per_day", max_anchors_per_day.to_string()))
+}
+
 fn execute_receive_gmp_receipt(
     deps: DepsMut,
     env: Env,
@@ -580,6 +664,7 @@ fn execute_anchor(
         });
     }
 
+    // 3. Rejeitar fundos anexados e campos obrigatórios vazios.
     if !info.funds.is_empty() {
         return Err(ContractError::UnexpectedFunds {});
     }
@@ -596,35 +681,12 @@ fn execute_anchor(
         });
     }
 
-    // 3. Aplicar rate limiting por emissor antes da verificação criptográfica e persistência.
-    let now = env.block.time.seconds();
-    let current_limit = ISSUER_RATE_LIMITS.may_load(deps.storage, normalized_emitter.as_str())?;
-    let next_limit = match current_limit {
-        Some(limit_state)
-            if now.saturating_sub(limit_state.window_start) < config.rate_limit_window_secs =>
-        {
-            if limit_state.count >= config.rate_limit_max_receipts {
-                return Err(ContractError::RateLimitExceeded {
-                    emitter_address: normalized_emitter,
-                    limit: config.rate_limit_max_receipts,
-                    window_secs: config.rate_limit_window_secs,
-                });
-            }
-            IssuerRateLimit {
-                window_start: limit_state.window_start,
-                count: limit_state.count + 1,
-            }
-        }
-        _ => IssuerRateLimit {
-            window_start: now,
-            count: 1,
-        },
-    };
-
-    // 4. Executar verificação explícita `is_low_s` (`REJECTED_HIGH_S_SIGNATURE`) ANTES de
-    // `deps.api.secp256k1_verify`.
+    // 4. Verificação explícita `is_low_s` (`REJECTED_HIGH_S_SIGNATURE`) ANTES de
+    // `deps.api.secp256k1_verify` (mitigação de maleabilidade).
     validate_signature_before_verify(input.signature.as_slice(), &normalized_emitter)?;
 
+    // 5. Verificar `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")` contra `pubkey_bytes`
+    // decodificado de `emitter_address` via `deps.api.secp256k1_verify`.
     let (_canonical_hex, pubkey_bytes) =
         decode_emitter_pubkey(&normalized_emitter).map_err(|reason| {
             ContractError::InvalidSignature {
@@ -659,14 +721,41 @@ fn execute_anchor(
         }
     }
 
-    // 5. Rejeitar duplicatas (imutabilidade WORM).
+    // 6. Verificar limites de taxa por emissor (janela fixa, por bloco e por dia UTC).
+    let now = env.block.time.seconds();
+    let current_limit = ISSUER_RATE_LIMITS.may_load(deps.storage, normalized_emitter.as_str())?;
+    let next_limit = match current_limit {
+        Some(limit_state)
+            if now.saturating_sub(limit_state.window_start) < config.rate_limit_window_secs =>
+        {
+            if limit_state.count >= config.rate_limit_max_receipts {
+                return Err(ContractError::RateLimitExceeded {
+                    emitter_address: normalized_emitter,
+                    window: format!("janela de {}s", config.rate_limit_window_secs),
+                    limit: config.rate_limit_max_receipts,
+                });
+            }
+            IssuerRateLimit {
+                window_start: limit_state.window_start,
+                count: limit_state.count + 1,
+            }
+        }
+        _ => IssuerRateLimit {
+            window_start: now,
+            count: 1,
+        },
+    };
+    let (block_height, block_count, utc_day, day_count) =
+        check_rate_limit(deps.storage, &config, &normalized_emitter, &env)?;
+
+    // 7. Rejeitar duplicatas (imutabilidade WORM).
     if RECEIPTS.has(deps.storage, input.receipt_hash.as_str()) {
         return Err(ContractError::DuplicateReceipt {
             receipt_hash: input.receipt_hash,
         });
     }
 
-    // 6. Atualizar sequência monotônica, `parent_hash`, raiz MMR (Keccak-256) e cota do emissor.
+    // 8. Atualizar sequência monotônica, `parent_hash`, raiz MMR (Keccak-256) e contadores de rate limit.
     let mut anchor_state = ANCHOR_STATE.load(deps.storage)?;
     let parent_hash = anchor_state.latest_receipt_hash.clone();
     let leaf_index = anchor_state.sequence;
@@ -687,8 +776,6 @@ fn execute_anchor(
     anchor_state.max_peak_height = new_max_peak_height;
     ANCHOR_STATE.save(deps.storage, &anchor_state)?;
 
-    ISSUER_RATE_LIMITS.save(deps.storage, normalized_emitter.as_str(), &next_limit)?;
-
     let record = AnchoredReceipt {
         source_chain: input.source_chain.clone(),
         receipt_hash: input.receipt_hash.clone(),
@@ -703,6 +790,17 @@ fn execute_anchor(
 
     RECEIPTS.save(deps.storage, input.receipt_hash.as_str(), &record)?;
     RECEIPT_HASH_BY_SEQUENCE.save(deps.storage, seq, &input.receipt_hash)?;
+    ISSUER_RATE_LIMITS.save(deps.storage, normalized_emitter.as_str(), &next_limit)?;
+    EMITTER_BLOCK_COUNTS.save(
+        deps.storage,
+        (normalized_emitter.as_str(), block_height),
+        &block_count.saturating_add(1),
+    )?;
+    EMITTER_DAY_COUNTS.save(
+        deps.storage,
+        (normalized_emitter.as_str(), utc_day),
+        &day_count.saturating_add(1),
+    )?;
 
     Ok(Response::new()
         .add_attribute("action", "anchor_receipt")
@@ -779,6 +877,8 @@ fn query_get_config(deps: Deps) -> StdResult<ConfigResponse> {
         emitter_addresses: config.emitter_addresses,
         rate_limit_max_receipts: config.rate_limit_max_receipts,
         rate_limit_window_secs: config.rate_limit_window_secs,
+        max_anchors_per_block: config.max_anchors_per_block,
+        max_anchors_per_day: config.max_anchors_per_day,
         gmp_enabled: config.gmp_enabled,
         gmp_receiver: config.gmp_receiver,
     })
@@ -996,6 +1096,376 @@ mod tests {
     }
 
     #[test]
+    fn instantiate_deduplicates_allowlists_and_normalizes_emitters() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer_a = deps.api.addr_make("relayer_a");
+        let relayer_b = deps.api.addr_make("relayer_b");
+
+        let emitter_compressed = emitter_pubkey_hex(7, true);
+        let emitter_uncompressed = emitter_pubkey_hex(9, false);
+
+        let msg = InstantiateMsg {
+            admin: admin.to_string(),
+            allowed_relayers: vec![
+                relayer_a.to_string(),
+                relayer_b.to_string(),
+                relayer_a.to_string(),
+            ],
+            emitter_addresses: vec![
+                format!("0x{}", emitter_compressed.to_ascii_uppercase()),
+                emitter_compressed.clone(),
+                format!("0X{emitter_uncompressed}"),
+            ],
+            rate_limit_max_receipts: None,
+            rate_limit_window_secs: None,
+            max_anchors_per_block: None,
+            max_anchors_per_day: None,
+            gmp_receiver: None,
+        };
+
+        let info = message_info(&admin, &[]);
+        let res = instantiate(deps.as_mut(), mock_env(), info, msg).unwrap();
+        assert_eq!(res.attributes.len(), 9);
+
+        let raw = query(deps.as_ref(), mock_env(), QueryMsg::GetConfig {}).unwrap();
+        let cfg: ConfigResponse = from_json(raw).unwrap();
+        assert_eq!(cfg.admin, admin);
+        assert_eq!(cfg.allowed_relayers, vec![relayer_a, relayer_b]);
+        assert_eq!(
+            cfg.emitter_addresses,
+            vec![emitter_compressed, emitter_uncompressed]
+        );
+        assert_eq!(cfg.rate_limit_max_receipts, DEFAULT_RATE_LIMIT_MAX_RECEIPTS);
+        assert_eq!(cfg.rate_limit_window_secs, DEFAULT_RATE_LIMIT_WINDOW_SECS);
+        assert_eq!(cfg.max_anchors_per_block, DEFAULT_MAX_ANCHORS_PER_BLOCK);
+        assert_eq!(cfg.max_anchors_per_day, DEFAULT_MAX_ANCHORS_PER_DAY);
+        assert!(!cfg.gmp_enabled);
+        assert_eq!(cfg.gmp_receiver, None);
+    }
+
+    #[test]
+    fn instantiate_rejects_empty_or_invalid_allowlists() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer = deps.api.addr_make("relayer");
+        let emitter = emitter_pubkey_hex(7, true);
+
+        let err = instantiate(
+            deps.as_mut(),
+            mock_env(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![],
+                emitter_addresses: vec![emitter],
+                rate_limit_max_receipts: None,
+                rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
+                gmp_receiver: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, ContractError::EmptyAllowlist {});
+
+        let empty_emitters_err = instantiate(
+            deps.as_mut(),
+            mock_env(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string()],
+                emitter_addresses: vec![],
+                rate_limit_max_receipts: None,
+                rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
+                gmp_receiver: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(empty_emitters_err, ContractError::EmptyEmitterAllowlist {});
+
+        let invalid_emitter_err = instantiate(
+            deps.as_mut(),
+            mock_env(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string()],
+                emitter_addresses: vec!["0xdeadbeef".to_string()],
+                rate_limit_max_receipts: None,
+                rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
+                gmp_receiver: None,
+            },
+        )
+        .unwrap_err();
+        assert!(invalid_emitter_err
+            .to_string()
+            .contains("REJECTED_INVALID_EMITTER_PUBKEY"));
+    }
+
+    #[test]
+    fn authorized_relayer_and_known_emitter_anchor_receipt_and_get_receipt_returns_data() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer = deps.api.addr_make("relayer");
+        let env = mock_env();
+
+        let source_chain = "arkhe-mainnet".to_string();
+        let receipt_hash =
+            "0x9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".to_string();
+        let timestamp = 1_765_000_000u64;
+        let (emitter_hex, signature) =
+            sign_canonical_payload(7, &source_chain, &receipt_hash, timestamp);
+        let emitter_uncompressed = emitter_pubkey_hex(9, false);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string()],
+                emitter_addresses: vec![
+                    format!("0x{emitter_hex}"),
+                    format!("0x{emitter_uncompressed}"),
+                ],
+                rate_limit_max_receipts: None,
+                rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
+                gmp_receiver: None,
+            },
+        )
+        .unwrap();
+
+        // Submete com prefixo `0x` e maiúsculas para validar normalização consistente.
+        let exec_res = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: format!("0x{}", emitter_hex.to_ascii_uppercase()),
+                signature: signature.clone(),
+            },
+        )
+        .unwrap();
+
+        assert!(exec_res
+            .attributes
+            .iter()
+            .any(|attr| attr.key == "action" && attr.value == "anchor_receipt"));
+        assert!(exec_res
+            .attributes
+            .iter()
+            .any(|attr| attr.key == "emitter_address" && attr.value == emitter_hex));
+
+        let raw = query(
+            deps.as_ref(),
+            env.clone(),
+            QueryMsg::GetReceipt {
+                receipt_hash: receipt_hash.clone(),
+            },
+        )
+        .unwrap();
+        let resp: ReceiptResponse = from_json(raw).unwrap();
+        let anchored = resp.receipt.expect("recibo deve estar persistido");
+
+        assert_eq!(anchored.source_chain, source_chain);
+        assert_eq!(anchored.receipt_hash, receipt_hash);
+        assert_eq!(anchored.emitter_address, emitter_hex);
+        assert_eq!(anchored.timestamp, timestamp);
+        assert_eq!(anchored.anchored_at, env.block.time.seconds());
+        assert_eq!(anchored.signature, signature);
+
+        // Também valida assinatura com chave pública não comprimida de 65 bytes.
+        let receipt_hash_2 =
+            "0x1111111111111111111111111111111111111111111111111111111111111111".to_string();
+        let (_, sig_2) = sign_canonical_payload(9, &source_chain, &receipt_hash_2, timestamp + 1);
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash_2.clone(),
+                timestamp: timestamp + 1,
+                emitter_address: emitter_uncompressed.clone(),
+                signature: sig_2.clone(),
+            },
+        )
+        .unwrap();
+
+        let raw_2 = query(
+            deps.as_ref(),
+            env,
+            QueryMsg::GetReceipt {
+                receipt_hash: receipt_hash_2,
+            },
+        )
+        .unwrap();
+        let resp_2: ReceiptResponse = from_json(raw_2).unwrap();
+        let anchored_2 = resp_2
+            .receipt
+            .expect("segundo recibo deve estar persistido");
+        assert_eq!(anchored_2.emitter_address, emitter_uncompressed);
+        assert_eq!(anchored_2.signature, sig_2);
+    }
+
+    #[test]
+    fn unauthorized_relayer_is_rejected_with_explicit_error() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer = deps.api.addr_make("relayer");
+        let attacker = deps.api.addr_make("attacker");
+        let env = mock_env();
+
+        let source_chain = "arkhe-mainnet".to_string();
+        let receipt_hash = "0xdeadbeef".to_string();
+        let timestamp = 1_765_000_001u64;
+        let (emitter_hex, signature) =
+            sign_canonical_payload(3, &source_chain, &receipt_hash, timestamp);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string()],
+                emitter_addresses: vec![emitter_hex.clone()],
+                rate_limit_max_receipts: None,
+                rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
+                gmp_receiver: None,
+            },
+        )
+        .unwrap();
+
+        for unauthorized in [&attacker, &admin] {
+            let err = execute(
+                deps.as_mut(),
+                env.clone(),
+                message_info(unauthorized, &[]),
+                ExecuteMsg::AnchorReceipt {
+                    source_chain: source_chain.clone(),
+                    receipt_hash: receipt_hash.clone(),
+                    timestamp,
+                    emitter_address: emitter_hex.clone(),
+                    signature: signature.clone(),
+                },
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                err,
+                ContractError::UnauthorizedRelayer {
+                    sender: unauthorized.to_string(),
+                }
+            );
+            assert!(
+                err.to_string().contains("REJECTED_UNAUTHORIZED_RELAYER"),
+                "mensagem de erro deve conter REJECTED_UNAUTHORIZED_RELAYER, obtido: {err}"
+            );
+        }
+
+        let raw = query(deps.as_ref(), env, QueryMsg::GetReceipt { receipt_hash }).unwrap();
+        let resp: ReceiptResponse = from_json(raw).unwrap();
+        assert_eq!(resp.receipt, None);
+    }
+
+    #[test]
+    fn unknown_emitter_is_rejected_with_explicit_error() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer = deps.api.addr_make("relayer");
+        let env = mock_env();
+
+        let known_emitter = emitter_pubkey_hex(7, true);
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string()],
+                emitter_addresses: vec![known_emitter],
+                rate_limit_max_receipts: None,
+                rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
+                gmp_receiver: None,
+            },
+        )
+        .unwrap();
+
+        let source_chain = "arkhe-mainnet".to_string();
+        let receipt_hash =
+            "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let timestamp = 1_765_000_005u64;
+        let (unknown_emitter, valid_sig_for_unknown) =
+            sign_canonical_payload(99, &source_chain, &receipt_hash, timestamp);
+
+        // 1. Chave pública secp256k1 válida mas não registrada em `emitter_addresses`.
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: unknown_emitter.clone(),
+                signature: valid_sig_for_unknown.clone(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ContractError::UnknownEmitter {
+                emitter_address: unknown_emitter,
+            }
+        );
+        assert!(
+            err.to_string().contains("REJECTED_UNKNOWN_EMITTER"),
+            "mensagem de erro deve conter REJECTED_UNKNOWN_EMITTER, obtido: {err}"
+        );
+
+        // 2. Identificador arbitrário fora da allowlist também falha em etapa 2 com REJECTED_UNKNOWN_EMITTER.
+        let arbitrary_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain,
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: "not-a-registered-emitter".to_string(),
+                signature: valid_sig_for_unknown,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            arbitrary_err
+                .to_string()
+                .contains("REJECTED_UNKNOWN_EMITTER"),
+            "mensagem de erro deve conter REJECTED_UNKNOWN_EMITTER, obtido: {arbitrary_err}"
+        );
+
+        let raw = query(deps.as_ref(), env, QueryMsg::GetReceipt { receipt_hash }).unwrap();
+        let resp: ReceiptResponse = from_json(raw).unwrap();
+        assert_eq!(resp.receipt, None);
+    }
+
+    #[test]
     fn high_s_signature_is_rejected_before_secp256k1_verify_is_ever_called() {
         let (mut deps, verify_calls) = spy_dependencies();
         let admin = deps.api.inner.addr_make("admin");
@@ -1023,6 +1493,8 @@ mod tests {
                 emitter_addresses: vec![emitter_hex.clone()],
                 rate_limit_max_receipts: None,
                 rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
                 gmp_receiver: None,
             },
         )
@@ -1095,6 +1567,8 @@ mod tests {
                 emitter_addresses: vec![emitter_a.clone(), emitter_b.clone()],
                 rate_limit_max_receipts: Some(2),
                 rate_limit_window_secs: Some(60),
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
                 gmp_receiver: None,
             },
         )
@@ -1139,8 +1613,8 @@ mod tests {
             err,
             ContractError::RateLimitExceeded {
                 emitter_address: emitter_a.clone(),
+                window: "janela de 60s".to_string(),
                 limit: 2,
-                window_secs: 60,
             }
         );
         assert!(err.to_string().contains("REJECTED_RATE_LIMIT_EXCEEDED"));
@@ -1191,6 +1665,518 @@ mod tests {
     }
 
     #[test]
+    fn invalid_tampered_malformed_and_high_s_signatures_are_rejected_fail_closed() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer = deps.api.addr_make("relayer");
+        let env = mock_env();
+
+        let source_chain = "arkhe-mainnet".to_string();
+        let receipt_hash =
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let timestamp = 1_765_000_010u64;
+        let (emitter_hex, valid_signature) =
+            sign_canonical_payload(11, &source_chain, &receipt_hash, timestamp);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string()],
+                emitter_addresses: vec![emitter_hex.clone()],
+                rate_limit_max_receipts: None,
+                rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
+                gmp_receiver: None,
+            },
+        )
+        .unwrap();
+
+        // 1. Assinatura adulterada (bit invertido).
+        let mut tampered_bytes = valid_signature.to_vec();
+        tampered_bytes[0] ^= 0xff;
+        let tampered_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex.clone(),
+                signature: Binary::from(tampered_bytes),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            tampered_err
+                .to_string()
+                .contains("REJECTED_INVALID_SIGNATURE"),
+            "erro esperado REJECTED_INVALID_SIGNATURE, obtido: {tampered_err}"
+        );
+
+        // 2. Assinatura válida para outro timestamp (payload canônico divergente).
+        let wrong_payload_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp: timestamp + 1,
+                emitter_address: emitter_hex.clone(),
+                signature: valid_signature.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            wrong_payload_err
+                .to_string()
+                .contains("REJECTED_INVALID_SIGNATURE"),
+            "erro esperado REJECTED_INVALID_SIGNATURE, obtido: {wrong_payload_err}"
+        );
+
+        // 3. Assinatura gerada por outro par de chaves.
+        let (_other_emitter, other_signature) =
+            sign_canonical_payload(19, &source_chain, &receipt_hash, timestamp);
+        let mismatch_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex.clone(),
+                signature: other_signature,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            mismatch_err
+                .to_string()
+                .contains("REJECTED_INVALID_SIGNATURE"),
+            "erro esperado REJECTED_INVALID_SIGNATURE, obtido: {mismatch_err}"
+        );
+
+        // 4. Assinatura malformada (tamanho diferente de 64 bytes).
+        let malformed_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex.clone(),
+                signature: Binary::from(vec![0x01, 0x02, 0x03]),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            malformed_err
+                .to_string()
+                .contains("REJECTED_INVALID_SIGNATURE"),
+            "erro esperado REJECTED_INVALID_SIGNATURE, obtido: {malformed_err}"
+        );
+
+        // 5. Assinatura high-`s` (r || (n - s)) rejeitada explicitamente com REJECTED_HIGH_S_SIGNATURE.
+        let high_s_signature = to_high_s_signature(&valid_signature);
+        let high_s_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain,
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex,
+                signature: high_s_signature,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            high_s_err.to_string().contains("REJECTED_HIGH_S_SIGNATURE"),
+            "erro esperado REJECTED_HIGH_S_SIGNATURE para high-s, obtido: {high_s_err}"
+        );
+
+        // Garante que nenhum estado foi gravado após as rejeições.
+        let raw = query(deps.as_ref(), env, QueryMsg::GetReceipt { receipt_hash }).unwrap();
+        let resp: ReceiptResponse = from_json(raw).unwrap();
+        assert_eq!(resp.receipt, None);
+    }
+
+    /// Teste falsificável de maleabilidade high-`s` (v1.3):
+    /// 1. Gera uma assinatura low-`s` válida `(r, s)` sobre `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")`.
+    /// 2. Constrói sua gêmea matematicamente válida high-`s` `(r, N - s)`.
+    /// 3. Comprova que `deps.api.secp256k1_verify` isoladamente aceita `(r, N - s)`.
+    /// 4. Comprova que `execute_anchor` rejeita `(r, N - s)` com `REJECTED_HIGH_S_SIGNATURE`
+    ///    antes de `secp256k1_verify` e aceita a assinatura canônica low-`s`.
+    #[test]
+    fn falsifiable_high_s_malleability_is_rejected_before_secp256k1_verify() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer = deps.api.addr_make("relayer");
+        let env = mock_env();
+
+        let source_chain = "arkhe-mainnet".to_string();
+        let receipt_hash =
+            "0x7777777777777777777777777777777777777777777777777777777777777777".to_string();
+        let timestamp = 1_765_555_555u64;
+
+        let (emitter_hex, low_s_sig) =
+            sign_canonical_payload(23, &source_chain, &receipt_hash, timestamp);
+        let high_s_sig = to_high_s_signature(&low_s_sig);
+
+        assert!(is_low_s(low_s_sig.as_slice()));
+        assert!(!is_low_s(high_s_sig.as_slice()));
+
+        let (_normalized, pubkey_bytes) = decode_emitter_pubkey(&emitter_hex).unwrap();
+        let msg_hash = Sha256::digest(format!("{source_chain}:{receipt_hash}:{timestamp}"));
+
+        // Prova falsificável: secp256k1_verify puro aceita a assinatura high-`s` (r, N - s).
+        assert!(
+            deps.api
+                .secp256k1_verify(&msg_hash, high_s_sig.as_slice(), &pubkey_bytes)
+                .unwrap(),
+            "secp256k1_verify isolado deve aceitar a assinatura gêmea high-s (r, N - s)"
+        );
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string()],
+                emitter_addresses: vec![emitter_hex.clone()],
+                rate_limit_max_receipts: None,
+                rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
+                gmp_receiver: None,
+            },
+        )
+        .unwrap();
+
+        // execute_anchor DEVE rejeitar a gêmea high-`s` com REJECTED_HIGH_S_SIGNATURE.
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex.clone(),
+                signature: high_s_sig,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ContractError::HighSSignature {
+                emitter_address: emitter_hex.clone(),
+            }
+        );
+        assert!(
+            err.to_string().contains("REJECTED_HIGH_S_SIGNATURE"),
+            "erro esperado REJECTED_HIGH_S_SIGNATURE, obtido: {err}"
+        );
+
+        // Nenhum recibo persistido após rejeição high-`s`.
+        let raw_before = query(
+            deps.as_ref(),
+            env.clone(),
+            QueryMsg::GetReceipt {
+                receipt_hash: receipt_hash.clone(),
+            },
+        )
+        .unwrap();
+        let resp_before: ReceiptResponse = from_json(raw_before).unwrap();
+        assert_eq!(resp_before.receipt, None);
+
+        // A assinatura canônica low-`s` para o mesmo payload é aceita e persistida.
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain,
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex,
+                signature: low_s_sig.clone(),
+            },
+        )
+        .unwrap();
+
+        let raw_after = query(deps.as_ref(), env, QueryMsg::GetReceipt { receipt_hash }).unwrap();
+        let resp_after: ReceiptResponse = from_json(raw_after).unwrap();
+        assert_eq!(
+            resp_after
+                .receipt
+                .expect("recibo com assinatura low-s deve ser persistido")
+                .signature,
+            low_s_sig
+        );
+    }
+
+    /// Teste de rate limit por emissor (por bloco e por dia UTC) e atualização administrativa (v1.3).
+    #[test]
+    fn per_emitter_rate_limits_enforced_and_admin_only_updatable() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer = deps.api.addr_make("relayer");
+        let outsider = deps.api.addr_make("outsider");
+        let mut env = mock_env();
+
+        let emitter_a = emitter_pubkey_hex(31, true);
+        let emitter_b = emitter_pubkey_hex(32, true);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string()],
+                emitter_addresses: vec![emitter_a.clone(), emitter_b.clone()],
+                rate_limit_max_receipts: None,
+                rate_limit_window_secs: None,
+                max_anchors_per_block: Some(2),
+                max_anchors_per_day: Some(3),
+                gmp_receiver: None,
+            },
+        )
+        .unwrap();
+
+        let cfg: ConfigResponse =
+            from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetConfig {}).unwrap()).unwrap();
+        assert_eq!(cfg.max_anchors_per_block, 2);
+        assert_eq!(cfg.max_anchors_per_day, 3);
+
+        // 1. Duas ancoragens do emissor A no mesmo bloco -> permitidas.
+        for idx in 1..=2u64 {
+            let hash = format!("0xblock_a_{idx}");
+            let (_, sig) = sign_canonical_payload(31, "arkhe-mainnet", &hash, 1_765_000_000 + idx);
+            execute(
+                deps.as_mut(),
+                env.clone(),
+                message_info(&relayer, &[]),
+                ExecuteMsg::AnchorReceipt {
+                    source_chain: "arkhe-mainnet".to_string(),
+                    receipt_hash: hash,
+                    timestamp: 1_765_000_000 + idx,
+                    emitter_address: emitter_a.clone(),
+                    signature: sig,
+                },
+            )
+            .unwrap();
+        }
+
+        // 2. Terceira ancoragem do emissor A no mesmo bloco -> REJECTED_RATE_LIMIT_EXCEEDED.
+        let (_, sig_a3) = sign_canonical_payload(31, "arkhe-mainnet", "0xblock_a_3", 1_765_000_003);
+        let block_limit_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: "arkhe-mainnet".to_string(),
+                receipt_hash: "0xblock_a_3".to_string(),
+                timestamp: 1_765_000_003,
+                emitter_address: emitter_a.clone(),
+                signature: sig_a3.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            block_limit_err
+                .to_string()
+                .contains("REJECTED_RATE_LIMIT_EXCEEDED"),
+            "erro esperado REJECTED_RATE_LIMIT_EXCEEDED, obtido: {block_limit_err}"
+        );
+
+        // 3. Emissor B possui contador independente no mesmo bloco -> permitido.
+        let (_, sig_b1) = sign_canonical_payload(32, "arkhe-mainnet", "0xblock_b_1", 1_765_000_004);
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: "arkhe-mainnet".to_string(),
+                receipt_hash: "0xblock_b_1".to_string(),
+                timestamp: 1_765_000_004,
+                emitter_address: emitter_b,
+                signature: sig_b1,
+            },
+        )
+        .unwrap();
+
+        // 4. Avança para o próximo bloco (mesmo dia UTC): 3ª ancoragem do emissor A passa,
+        //    mas a 4ª excede max_anchors_per_day (= 3).
+        env.block.height += 1;
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: "arkhe-mainnet".to_string(),
+                receipt_hash: "0xblock_a_3".to_string(),
+                timestamp: 1_765_000_003,
+                emitter_address: emitter_a.clone(),
+                signature: sig_a3,
+            },
+        )
+        .unwrap();
+
+        let (_, sig_a4) = sign_canonical_payload(31, "arkhe-mainnet", "0xday_a_4", 1_765_000_005);
+        let day_limit_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: "arkhe-mainnet".to_string(),
+                receipt_hash: "0xday_a_4".to_string(),
+                timestamp: 1_765_000_005,
+                emitter_address: emitter_a.clone(),
+                signature: sig_a4.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            day_limit_err
+                .to_string()
+                .contains("REJECTED_RATE_LIMIT_EXCEEDED"),
+            "erro esperado REJECTED_RATE_LIMIT_EXCEEDED, obtido: {day_limit_err}"
+        );
+
+        // 5. Não-admin (relayer ou outsider) NÃO pode atualizar os limites de taxa.
+        for non_admin in [&relayer, &outsider] {
+            let unauth_err = execute(
+                deps.as_mut(),
+                env.clone(),
+                message_info(non_admin, &[]),
+                ExecuteMsg::UpdateRateLimits {
+                    max_anchors_per_block: 100,
+                    max_anchors_per_day: 10_000,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                unauth_err,
+                ContractError::UnauthorizedAdmin {
+                    sender: non_admin.to_string(),
+                }
+            );
+            assert!(unauth_err
+                .to_string()
+                .contains("REJECTED_UNAUTHORIZED_ADMIN"));
+        }
+
+        // 6. Admin pode atualizar os limites de taxa e liberar a 4ª ancoragem do emissor A.
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            ExecuteMsg::UpdateRateLimits {
+                max_anchors_per_block: 5,
+                max_anchors_per_day: 5,
+            },
+        )
+        .unwrap();
+
+        let updated_cfg: ConfigResponse =
+            from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetConfig {}).unwrap()).unwrap();
+        assert_eq!(updated_cfg.max_anchors_per_block, 5);
+        assert_eq!(updated_cfg.max_anchors_per_day, 5);
+
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: "arkhe-mainnet".to_string(),
+                receipt_hash: "0xday_a_4".to_string(),
+                timestamp: 1_765_000_005,
+                emitter_address: emitter_a.clone(),
+                signature: sig_a4,
+            },
+        )
+        .unwrap();
+
+        // 7. Avançar 1 dia UTC (86_400 segundos) reinicia a janela diária.
+        env.block.time = env.block.time.plus_seconds(SECONDS_PER_DAY);
+        env.block.height += 1;
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            ExecuteMsg::UpdateRateLimits {
+                max_anchors_per_block: 2,
+                max_anchors_per_day: 1,
+            },
+        )
+        .unwrap();
+
+        let (_, sig_next_day) =
+            sign_canonical_payload(31, "arkhe-mainnet", "0xnext_day_1", 1_765_100_000);
+        execute(
+            deps.as_mut(),
+            env,
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: "arkhe-mainnet".to_string(),
+                receipt_hash: "0xnext_day_1".to_string(),
+                timestamp: 1_765_100_000,
+                emitter_address: emitter_a,
+                signature: sig_next_day,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn query_nonexistent_receipt_returns_none_deterministically() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer = deps.api.addr_make("relayer");
+        let env = mock_env();
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string()],
+                emitter_addresses: vec![emitter_pubkey_hex(7, true)],
+                rate_limit_max_receipts: None,
+                rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
+                gmp_receiver: None,
+            },
+        )
+        .unwrap();
+
+        let raw = query(
+            deps.as_ref(),
+            env,
+            QueryMsg::GetReceipt {
+                receipt_hash: "0x0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_string(),
+            },
+        )
+        .unwrap();
+        let resp: ReceiptResponse = from_json(raw).unwrap();
+        assert_eq!(resp, ReceiptResponse { receipt: None });
+    }
+
+    #[test]
     fn monotonic_sequence_parent_hash_chaining_and_mmr_root_match_wormgraph() {
         let mut deps = mock_dependencies();
         let admin = deps.api.addr_make("admin");
@@ -1208,6 +2194,8 @@ mod tests {
                 emitter_addresses: vec![emitter.clone()],
                 rate_limit_max_receipts: Some(10),
                 rate_limit_window_secs: Some(3600),
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
                 gmp_receiver: None,
             },
         )
@@ -1298,6 +2286,8 @@ mod tests {
                     emitter_addresses: vec![format!("0x{emitter_hex}")],
                     rate_limit_max_receipts: Some(100),
                     rate_limit_window_secs: Some(3600),
+                    max_anchors_per_block: None,
+                    max_anchors_per_day: None,
                     gmp_receiver: None,
                 },
                 &[],
@@ -1450,6 +2440,8 @@ mod tests {
                 emitter_addresses: vec![emitter_hex.clone()],
                 rate_limit_max_receipts: None,
                 rate_limit_window_secs: None,
+                max_anchors_per_block: None,
+                max_anchors_per_day: None,
                 gmp_receiver: None,
             },
         )
@@ -1542,5 +2534,163 @@ mod tests {
 
         // Garante que StdError não seja importado sem uso em configurações estritas.
         let _ = StdError::generic_err("ok");
+    }
+
+    #[test]
+    fn cw_multi_test_end_to_end_anchor_reject_and_query() {
+        let mut app = App::default();
+        let admin = app.api().addr_make("admin");
+        let relayer = app.api().addr_make("relayer");
+        let outsider = app.api().addr_make("outsider");
+
+        let source_chain = "arkhe-testnet-1".to_string();
+        let receipt_hash =
+            "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b".to_string();
+        let timestamp = 1_765_123_456u64;
+        let (emitter_hex, signature) =
+            sign_canonical_payload(42, &source_chain, &receipt_hash, timestamp);
+
+        let code = ContractWrapper::new(execute, instantiate, query);
+        let code_id = app.store_code(Box::new(code));
+
+        let contract_addr = app
+            .instantiate_contract(
+                code_id,
+                admin.clone(),
+                &InstantiateMsg {
+                    admin: admin.to_string(),
+                    allowed_relayers: vec![relayer.to_string()],
+                    emitter_addresses: vec![format!("0x{emitter_hex}")],
+                    rate_limit_max_receipts: None,
+                    rate_limit_window_secs: None,
+                    max_anchors_per_block: None,
+                    max_anchors_per_day: None,
+                    gmp_receiver: None,
+                },
+                &[],
+                "arkhe-receipt-anchor",
+                Some(admin.to_string()),
+            )
+            .unwrap();
+
+        // 1. Relayer autorizado + emissor conhecido + assinatura low-s válida -> sucesso.
+        app.execute_contract(
+            relayer.clone(),
+            contract_addr.clone(),
+            &ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex.clone(),
+                signature: signature.clone(),
+            },
+            &[],
+        )
+        .unwrap();
+
+        let stored: ReceiptResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::GetReceipt {
+                    receipt_hash: receipt_hash.clone(),
+                },
+            )
+            .unwrap();
+        let receipt = stored.receipt.expect("recibo ancorado deve ser retornado");
+        assert_eq!(receipt.source_chain, source_chain);
+        assert_eq!(receipt.receipt_hash, receipt_hash);
+        assert_eq!(receipt.emitter_address, emitter_hex);
+        assert_eq!(receipt.timestamp, timestamp);
+        assert_eq!(receipt.anchored_at, app.block_info().time.seconds());
+        assert_eq!(receipt.signature, signature);
+
+        // 2. Relayer autorizado + emissor desconhecido -> REJECTED_UNKNOWN_EMITTER.
+        let (unknown_emitter, unknown_sig) =
+            sign_canonical_payload(77, &source_chain, "sha256:unknown", 1_765_123_458);
+        let unknown_err = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::AnchorReceipt {
+                    source_chain: source_chain.clone(),
+                    receipt_hash: "sha256:unknown".to_string(),
+                    timestamp: 1_765_123_458,
+                    emitter_address: unknown_emitter,
+                    signature: unknown_sig,
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            unknown_err
+                .root_cause()
+                .to_string()
+                .contains("REJECTED_UNKNOWN_EMITTER"),
+            "erro esperado REJECTED_UNKNOWN_EMITTER, obtido: {unknown_err:?}"
+        );
+
+        // 3. Relayer autorizado + emissor conhecido + assinatura high-s -> REJECTED_HIGH_S_SIGNATURE.
+        let (_, valid_sig_2) =
+            sign_canonical_payload(42, &source_chain, "sha256:high-s", 1_765_123_459);
+        let high_s_err = app
+            .execute_contract(
+                relayer,
+                contract_addr.clone(),
+                &ExecuteMsg::AnchorReceipt {
+                    source_chain: source_chain.clone(),
+                    receipt_hash: "sha256:high-s".to_string(),
+                    timestamp: 1_765_123_459,
+                    emitter_address: emitter_hex.clone(),
+                    signature: to_high_s_signature(&valid_sig_2),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            high_s_err
+                .root_cause()
+                .to_string()
+                .contains("REJECTED_HIGH_S_SIGNATURE"),
+            "erro esperado REJECTED_HIGH_S_SIGNATURE, obtido: {high_s_err:?}"
+        );
+
+        // 4. Relayer não autorizado -> REJECTED_UNAUTHORIZED_RELAYER mesmo com emissor/assinatura válidos.
+        let unauth_hash = "sha256:unauthorized".to_string();
+        let (_, unauth_sig) =
+            sign_canonical_payload(42, &source_chain, &unauth_hash, 1_765_123_457);
+        let unauth_err = app
+            .execute_contract(
+                outsider,
+                contract_addr.clone(),
+                &ExecuteMsg::AnchorReceipt {
+                    source_chain,
+                    receipt_hash: unauth_hash,
+                    timestamp: 1_765_123_457,
+                    emitter_address: emitter_hex,
+                    signature: unauth_sig,
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            unauth_err
+                .root_cause()
+                .to_string()
+                .contains("REJECTED_UNAUTHORIZED_RELAYER"),
+            "erro esperado REJECTED_UNAUTHORIZED_RELAYER, obtido: {unauth_err:?}"
+        );
+
+        // 5. Consulta de hash inexistente retorna None.
+        let missing: ReceiptResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr,
+                &QueryMsg::GetReceipt {
+                    receipt_hash: "sha256:nao-existe".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(missing.receipt, None);
     }
 }

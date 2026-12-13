@@ -12,7 +12,7 @@ pub const DEFAULT_RATE_LIMIT_WINDOW_SECS: u64 = 3_600;
 pub const ZERO_BYTES32_HEX: &str =
     "0x0000000000000000000000000000000000000000000000000000000000000000";
 
-/// Configuração de governança, allowlists, rate limit e receptor Axelar GMP do contrato.
+/// Configuração de governança, allowlists, limites de taxa e receptor Axelar GMP do contrato (esquema v1.3).
 #[cw_serde]
 pub struct Config {
     /// Endereço administrativo do contrato (governança).
@@ -26,6 +26,10 @@ pub struct Config {
     pub rate_limit_max_receipts: u64,
     /// Duração da janela de rate limit por emissor em segundos.
     pub rate_limit_window_secs: u64,
+    /// Limite máximo de ancoragens por emissor em um mesmo bloco.
+    pub max_anchors_per_block: u64,
+    /// Limite máximo de ancoragens por emissor em um mesmo dia UTC.
+    pub max_anchors_per_day: u64,
     /// Indica se o hook de recepção Axelar GMP está ativo (inativo por padrão até governança).
     pub gmp_enabled: bool,
     /// Endereço do contrato receptor Axelar GMP configurado via governança (quando definido).
@@ -54,7 +58,7 @@ pub struct IssuerRateLimit {
     pub count: u64,
 }
 
-/// Registro persistido de um recibo ancorado on-chain.
+/// Registro persistido de um recibo ancorado on-chain (esquema v1.3).
 #[cw_serde]
 pub struct AnchoredReceipt {
     /// Identificador da cadeia de origem do recibo (ex.: `"arkhe-mainnet"`).
@@ -92,5 +96,11 @@ pub const RECEIPTS: Map<&str, AnchoredReceipt> = Map::new("receipts");
 /// Índice secundário de `sequence` para `receipt_hash`.
 pub const RECEIPT_HASH_BY_SEQUENCE: Map<u64, String> = Map::new("receipt_hash_by_sequence");
 
-/// Estado de rate limit por emissor normalizado.
+/// Estado de rate limit por janela fixa por emissor normalizado.
 pub const ISSUER_RATE_LIMITS: Map<&str, IssuerRateLimit> = Map::new("issuer_rate_limits");
+
+/// Contagem de ancoragens por emissor e altura de bloco: `(emitter_address, block_height) -> count`.
+pub const EMITTER_BLOCK_COUNTS: Map<(&str, u64), u64> = Map::new("emitter_block_counts");
+
+/// Contagem de ancoragens por emissor e dia UTC (`block_time / 86_400`): `(emitter_address, utc_day) -> count`.
+pub const EMITTER_DAY_COUNTS: Map<(&str, u64), u64> = Map::new("emitter_day_counts");
