@@ -68,7 +68,14 @@
 
     <!-- Primary workflow navigation bar (4 grouped tabs) -->
     <div class="border-t border-slate-800/60 bg-slate-950/40">
-      <div role="tablist" aria-label="Navegação do Preflight Studio" class="max-w-7xl mx-auto px-4 sm:px-6 flex overflow-x-auto no-scrollbar gap-4 text-xs">
+      <div
+        arkheTabList
+        #preflightTabs="arkheTabList"
+        idPrefix="preflight-nav"
+        [activeTab]="activeGroup()"
+        (activeTabChange)="onGroupTabChange($event)"
+        aria-label="Navegação do Preflight Studio"
+        class="max-w-7xl mx-auto px-4 sm:px-6 flex overflow-x-auto no-scrollbar gap-4 text-xs">
         <button 
           #groupTab
           type="button"
