@@ -125,7 +125,7 @@ contract MetacognitiveGateTest {
         gate = new MetacognitiveGate(
             ed25519Verifier, registry, policy, scopes, signers, INITIAL_MODEL_HASH
         );
-        registry.setMetacognitiveGate(address(gate));
+        registry.setGateAdapter(address(gate));
     }
 
     function _signProposal(MetacognitiveGate.Proposal memory proposal, bytes memory pubkey)
@@ -173,7 +173,8 @@ contract MetacognitiveGateTest {
         assert(d1.status == ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
         assert(registry.activeModelId() == MODEL_V1_ID);
         assert(registry.resolve(MODEL_V1_ID) == address(modelV1));
-        assert(registry.resolveActive() == address(modelV1));
+        (, address activeAddrV1) = registry.resolveActive();
+        assert(activeAddrV1 == address(modelV1));
         assert(registry.modelCount() == 1);
 
         // Captura recibo histórico da versão 1 antes do upgrade para versão 2.
@@ -192,7 +193,8 @@ contract MetacognitiveGateTest {
         assert(d2.approved);
         assert(d2.status == ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
         assert(registry.activeModelId() == MODEL_V2_ID);
-        assert(registry.resolveActive() == address(modelV2));
+        (, address activeAddrV2) = registry.resolveActive();
+        assert(activeAddrV2 == address(modelV2));
         assert(registry.modelCount() == 2);
 
         // Versão 1 ainda resolve ao endereço imutável original e replay() retorna exatamente o mesmo resultado.
@@ -395,9 +397,9 @@ contract MetacognitiveGateTest {
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.registerModel(MODEL_V1_ID, address(modelV1));
 
-        // setMetacognitiveGate não pode ser reconfigurado.
-        vm.expectRevert(ModelRegistry.GateAlreadySet.selector);
-        registry.setMetacognitiveGate(address(0xCAFE));
+        // setGateAdapter não pode ser reconfigurado.
+        vm.expectRevert(ModelRegistry.GateAdapterAlreadySet.selector);
+        registry.setGateAdapter(address(0xCAFE));
 
         // Registra v1 via gate e verifica que tentar sobrescrever MODEL_V1_ID é bloqueado.
         MetacognitiveGate.Proposal memory p1 = _validProposal(
