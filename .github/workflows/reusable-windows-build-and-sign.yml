@@ -237,6 +237,33 @@ jobs:
             cosign sign-blob --yes --new-bundle-format --bundle "$artifact.sigstore.json" "$artifact"
           }
 
+      - name: Export and sign release-ledger bundle (arkhe-evidence-windows-release/v1)
+        shell: pwsh
+        env:
+          ARKHE_NORMALIZED_VERSION: ${{ steps.ver.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+          CI_RUN_ID: ${{ github.run_id }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('intra-v{0}', steps.ver.outputs.version) }}
+          CERT_IDENTITY: ${{ format('https://github.com/{0}/.github/workflows/reusable-windows-build-and-sign.yml@{1}', github.repository, github.ref) }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "$env:ARKHE_NORMALIZED_VERSION"
+          $distName = "Arkhe-$ver-windows-x64"
+          python scripts/export_ledger_bundle.py windows `
+            --sha256sums "dist/SHA256SUMS.json" `
+            --msi "dist/$distName.msi" `
+            --release-tag "$env:RELEASE_TAG" `
+            --version "$ver" `
+            --channel "$env:ARKHE_RELEASE_CHANNEL" `
+            --signing-provider "$env:ARKHE_SIGNING_PROVIDER" `
+            --commit-sha "$env:COMMIT_SHA" `
+            --ci-run-id "$env:CI_RUN_ID" `
+            --signer-identity "github-actions@arkhe-chain" `
+            --certificate-identity "$env:CERT_IDENTITY" `
+            --cosign-bundle-path "ledger-windows-release.json.sigstore.json" `
+            --out "dist/ledger-windows-release.json"
+          cosign sign-blob --yes --new-bundle-format --bundle "dist/ledger-windows-release.json.sigstore.json" "dist/ledger-windows-release.json"
+
       - name: Attest Windows release artifacts via Sigstore OIDC
         id: attest_windows
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
@@ -247,6 +274,7 @@ jobs:
             dist/SHA256SUMS.json
             dist/update-manifest.json
             dist/velopack/ArkheIntra-${{ env.ARKHE_RELEASE_CHANNEL }}-Setup.exe
+            dist/ledger-windows-release.json
           create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
 
       - name: Upload signed Windows release bundle and update feed
@@ -263,6 +291,8 @@ jobs:
             dist/SHA256SUMS.json.sigstore.json
             dist/update-manifest.json
             dist/update-manifest.json.sigstore.json
+            dist/ledger-windows-release.json
+            dist/ledger-windows-release.json.sigstore.json
             dist/velopack/**
             ${{ steps.attest_windows.outputs.bundle-path }}
           if-no-files-found: error

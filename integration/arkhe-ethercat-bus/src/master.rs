@@ -49,6 +49,10 @@ pub struct BusTelemetrySnapshot {
     pub lower_dof_count: usize,
     pub energized: bool,
     pub barrier_permitted: bool,
+    /// Identificador explícito do tipo de transporte (ex.: `"in-memory-simulation"`).
+    pub transport_kind: String,
+    /// Indica se a telemetria provém de hardware físico EtherCAT conectado (sempre `false` em simulação).
+    pub hardware_connected: bool,
     pub ring: RingCycleReport,
     pub last_cycle_duration_ns: u64,
     pub max_jitter_ns: u64,
@@ -171,6 +175,8 @@ pub struct EtherCatMaster<T: RedundantRingTransport> {
     cycle_seq: u64,
     energized: bool,
     safe_stop_mode: SafeStopMode,
+    transport_kind: String,
+    hardware_connected: bool,
     last_ring_report: RingCycleReport,
     last_cycle_duration_ns: u64,
     max_jitter_ns: u64,
@@ -178,8 +184,30 @@ pub struct EtherCatMaster<T: RedundantRingTransport> {
 }
 
 impl<T: RedundantRingTransport> EtherCatMaster<T> {
-    /// Cria um novo mestre EtherCAT em estado seguro (drives desenergizados e fail-closed).
+    /// Identificador padrão do transporte simulado em memória.
+    pub const SIMULATED_TRANSPORT_KIND: &'static str = "in-memory-simulation";
+
+    /// Cria um novo mestre EtherCAT em estado seguro (drives desenergizados e fail-closed),
+    /// rotulando o transporte como simulação em memória (`hardware_connected = false`).
     pub fn new(transport: T) -> Self {
+        Self::with_transport_metadata(transport, Self::SIMULATED_TRANSPORT_KIND, false)
+    }
+
+    /// Cria um mestre EtherCAT declarando explicitamente o tipo de transporte e se há hardware físico.
+    ///
+    /// Por segurança (fail-closed), transportes identificados como simulação nunca podem reportar
+    /// `hardware_connected = true`.
+    pub fn with_transport_metadata(
+        transport: T,
+        transport_kind: impl Into<String>,
+        hardware_connected: bool,
+    ) -> Self {
+        let transport_kind = transport_kind.into();
+        let hardware_connected = if transport_kind.contains("simulation") {
+            false
+        } else {
+            hardware_connected
+        };
         let initial_feedback = core::array::from_fn(|i| JointFeedback::initial(JointId::ALL[i]));
         Self {
             transport,
@@ -195,6 +223,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             cycle_seq: 0,
             energized: false,
             safe_stop_mode: SafeStopMode::QuickStop,
+            transport_kind,
+            hardware_connected,
             last_ring_report: RingCycleReport {
                 cycle_seq: 0,
                 primary_wkc: 0,
@@ -271,6 +301,11 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
     /// Retorna o log de reconciliações de preempção da barreira.
     pub fn reconciliation_log(&self) -> &[ReconciliationRecord] {
         self.barrier.reconciliation_log()
+    }
+
+    /// Conclui a reconciliação explícita de operador após inspeção dos 33 drives.
+    pub fn acknowledge_reconciliation(&mut self) {
+        self.barrier.acknowledge_reconciliation();
     }
 
     /// Solicita concessão mediada da `arkhe-barrier` para autorizar a energização dos drives.
@@ -525,6 +560,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             lower_dof_count: LOWER_DOF_COUNT,
             energized: self.energized,
             barrier_permitted: self.barrier.is_energize_permitted(),
+            transport_kind: self.transport_kind.clone(),
+            hardware_connected: self.hardware_connected,
             ring: self.last_ring_report,
             last_cycle_duration_ns: self.last_cycle_duration_ns,
             max_jitter_ns: self.max_jitter_ns,

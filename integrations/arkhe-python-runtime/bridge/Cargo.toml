@@ -22,8 +22,7 @@ default = ["gate", "mmr", "ethercat", "simulation", "perception"]
 gate = ["dep:arkhe-core", "dep:arkhe-kernel", "dep:arkhe-governance"]
 mmr = ["dep:arkhe-verify-core"]
 ethercat = ["dep:arkhe-ethercat-bus", "dep:arkhe-barrier"]
-simulation = []
-dev-auth = ["dep:ed25519-dalek"]
+dev-auth = ["ethercat", "dep:ed25519-dalek"]
 perception = ["dep:arkhe-perception"]
 
 [dependencies]
@@ -35,6 +34,7 @@ arkhe-ethercat-bus = { path = "../../../integration/arkhe-ethercat-bus", optiona
 arkhe-barrier = { path = "../../../barrier/arkhe-barrier", optional = true }
 arkhe-perception = { path = "../../../cognition/arkhe-perception", optional = true }
 ed25519-dalek = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 
