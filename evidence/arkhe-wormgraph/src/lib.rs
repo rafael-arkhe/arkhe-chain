@@ -153,6 +153,7 @@ pub mod absence;
 pub mod akg_mmr;
 pub mod anchor;
 pub mod binding;
+pub mod cosmwasm_anchor;
 pub mod custody;
 pub mod decision;
 pub mod detection;

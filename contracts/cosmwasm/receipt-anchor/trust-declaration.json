@@ -1,0 +1,42 @@
+{
+  "$schema": "./trust-declaration.schema.json",
+  "schema_version": "1.0.0",
+  "contract_name": "crates.io:receipt-anchor",
+  "bridge_protocol": "axelar-gmp",
+  "destination_networks": [
+    {
+      "chain_id": "juno-1",
+      "environment": "mainnet",
+      "feepay_enabled": true,
+      "feepay_wallet_limit": 100
+    },
+    {
+      "chain_id": "uni-7",
+      "environment": "testnet",
+      "feepay_enabled": true,
+      "feepay_wallet_limit": 100
+    }
+  ],
+  "axelar_consensus_trust": {
+    "axelar_chain_id": "axelar-dojo-1",
+    "validator_set_size": 50,
+    "voting_model": "quadratic_voting",
+    "quorum_threshold": {
+      "numerator": 2,
+      "denominator": 3,
+      "decimal": 0.6666666667
+    }
+  },
+  "cw_hooks_enabled": false,
+  "cw_hooks_exclusion_reason": "Neutralizado pela Proposta 380 da Juno; integração cw-hooks explicitamente excluída.",
+  "security_invariants": {
+    "low_s_before_secp256k1_verify": true,
+    "high_s_rejection_code": "REJECTED_HIGH_S_SIGNATURE",
+    "unauthorized_relayer_rejection_code": "REJECTED_UNAUTHORIZED_RELAYER",
+    "rate_limit_rejection_code": "REJECTED_RATE_LIMIT_EXCEEDED",
+    "axelar_source_rejection_code": "REJECTED_UNAUTHORIZED_AXELAR_SOURCE",
+    "fail_closed_on_invalid_trust_declaration": true,
+    "mmr_hash_algorithm": "keccak256",
+    "mmr_compatibility": "contracts/agievm/src/WormGraphReceiptAnchor.sol"
+  }
+}

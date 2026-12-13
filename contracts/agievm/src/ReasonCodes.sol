@@ -49,6 +49,11 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_REVOKED_SKILL = keccak256("REJECTED_REVOKED_SKILL");
     bytes32 internal constant REJECTED_SKILL_HASH_MISMATCH =
         keccak256("REJECTED_SKILL_HASH_MISMATCH");
+    bytes32 internal constant REJECTED_HIGH_S_SIGNATURE = keccak256("REJECTED_HIGH_S_SIGNATURE");
+    bytes32 internal constant REJECTED_RATE_LIMIT_EXCEEDED =
+        keccak256("REJECTED_RATE_LIMIT_EXCEEDED");
+    bytes32 internal constant REJECTED_UNAUTHORIZED_RELAYER =
+        keccak256("REJECTED_UNAUTHORIZED_RELAYER");
 
     // Códigos canônicos de decaimento de confiança (Trust Decay) e Mandato DAO.
     bytes32 internal constant REJECTED_LOW_TRUST = keccak256("REJECTED_LOW_TRUST");
