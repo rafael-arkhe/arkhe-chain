@@ -1,3 +1,5 @@
+export type {JumbfContainerType, JumbfScanResult} from '../services/jumbf-c2pa-scanner';
+
 export type CheckResultStatus = 'PASS' | 'FAIL' | 'WARN' | 'NOT_CHECKED';
 export type CheckSeverity = 'hard' | 'external' | 'heuristic';
 export type VerificationMode = 'sanity' | 'release';

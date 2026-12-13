@@ -1,20 +1,25 @@
-//! Restricted Unix domain socket IPC with Linux `SO_PEERCRED` authentication (CG-3, CG-7).
+//! Restricted Unix domain socket IPC with Linux `SO_PEERCRED` authentication (CG-1..CG-7).
 //!
 //! Follows the OS-boundary peer authentication pattern of `arkhe-broker-daemon/src/kill_switch.rs`,
-//! keeping the safety plane 100% free of SQLite I/O in the 10 ms control loop and 500 ms
-//! active-stop path.
+//! keeping the safety plane 100% free of synchronous disk or SQLite I/O in the 1 kHz control loop
+//! and 10 ms monotonic watchdog path.
 
 use crate::{
     active_stop::{ActiveStopConfig, ActiveStopController, ActiveStopTelemetry, JointMotionState},
+    audit::{sign_safety_receipt, AuditJournalHandle},
     clamp::{evaluate_actuator_command, ActuatorCommand, CommandEvaluation, JointLimits},
+    hardware::{EtherCatHardwareEStopAdapter, HardwareEStopDriver, HardwareStopCommand},
     watchdog::{HierarchicalWatchdog, MonotonicClock, WatchdogLevel, WatchdogThresholds},
 };
-use arkhe_gate::{Capability, Decision as GateDecision, Gate as CapabilityGate};
-use arkhe_kernel::kill_switch_model::{
-    decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome, SafetyCallerRole,
-    REJECTED_AUTHORITY_VIOLATION,
+use arkhe_gate::{Capability, Decision as GateDecision, Gate as CapabilityGate, WatchdogStage};
+use arkhe_kernel::{
+    kill_switch_model::{
+        decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome, SafetyCallerRole,
+        REJECTED_AUTHORITY_VIOLATION,
+    },
+    safety_client::SignedSafetyReceipt,
 };
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -70,6 +75,11 @@ pub enum SafetyIpcCommand {
     DisableSafety {
         reason: String,
     },
+    ModifyLimits {
+        #[serde(default)]
+        joint_id: Option<String>,
+        max_torque_nm: f64,
+    },
     OperatorReset {
         reason: String,
     },
@@ -89,6 +99,14 @@ pub struct SafetyIpcResponse {
     pub code: String,
     pub safety_state: EStopState,
     pub watchdog_level: WatchdogLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog_stage: Option<String>,
+    #[serde(default)]
+    pub hardware_estop_active: bool,
+    #[serde(default)]
+    pub sto_latched: bool,
+    #[serde(default)]
+    pub quick_stop_latched: bool,
     pub clamps_active: bool,
     pub pinned_cpu: Option<usize>,
     pub peer_uid: Option<u32>,
@@ -97,6 +115,8 @@ pub struct SafetyIpcResponse {
     pub active_stop_telemetry: Option<ActiveStopTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_decision: Option<CapabilityCheckResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<SignedSafetyReceipt>,
     pub error: Option<String>,
 }
 
@@ -129,32 +149,40 @@ struct SafetyPlaneInner {
     safety_state: EStopState,
     watchdog: HierarchicalWatchdog,
     watchdog_level: WatchdogLevel,
+    watchdog_stage: WatchdogStage,
     joints: Vec<JointMotionState>,
     audit_log: Vec<SafetyAuditEvent>,
     last_active_stop: Option<ActiveStopTelemetry>,
+    hardware_estop_observed: bool,
+    audit_overflow_escalated: bool,
 }
 
-/// Lock-minimal, SQLite-free in-memory safety plane engine.
+/// Lock-minimal, zero-blocking-disk-I/O unified safety plane engine.
 pub struct SafetyPlaneEngine {
     arkhe_uids: Vec<u32>,
     operator_uids: Vec<u32>,
     limits: HashMap<String, JointLimits>,
     verifying_key: Option<VerifyingKey>,
+    receipt_signing_key: SigningKey,
     active_stop: ActiveStopController,
     capability_gate: CapabilityGate,
     clock: Arc<dyn MonotonicClock>,
     pinned_cpu: Option<usize>,
+    hardware_driver: Arc<dyn HardwareEStopDriver>,
+    audit_journal: Option<AuditJournalHandle>,
     inner: Mutex<SafetyPlaneInner>,
 }
 
 impl SafetyPlaneEngine {
     pub fn new(config: SafetyPlaneConfig, clock: Arc<dyn MonotonicClock>) -> Self {
         let now_ns = clock.now_ns();
+        let receipt_signing_key = SigningKey::from_bytes(&[0x5Au8; 32]);
         Self {
             arkhe_uids: config.arkhe_uids,
             operator_uids: config.operator_uids,
             limits: config.limits,
             verifying_key: config.verifying_key,
+            receipt_signing_key,
             active_stop: ActiveStopController::new(config.active_stop_config),
             capability_gate: CapabilityGate {
                 capabilities: config
@@ -166,15 +194,48 @@ impl SafetyPlaneEngine {
             },
             clock,
             pinned_cpu: config.pinned_cpu,
+            hardware_driver: Arc::new(EtherCatHardwareEStopAdapter::new()),
+            audit_journal: None,
             inner: Mutex::new(SafetyPlaneInner {
                 safety_state: EStopState::Nominal,
                 watchdog: HierarchicalWatchdog::new(now_ns, config.watchdog_thresholds),
                 watchdog_level: WatchdogLevel::Healthy,
+                watchdog_stage: WatchdogStage::Nominal,
                 joints: config.initial_joints,
                 audit_log: Vec::new(),
                 last_active_stop: None,
+                hardware_estop_observed: false,
+                audit_overflow_escalated: false,
             }),
         }
+    }
+
+    /// Attaches a lock-free background audit journal handle (`CG-6`).
+    pub fn with_audit_journal(mut self, journal: AuditJournalHandle) -> Self {
+        self.audit_journal = Some(journal);
+        self
+    }
+
+    /// Attaches a hardware E-stop driver (e.g., [`EtherCatHardwareEStopAdapter`]) (`CG-2`, `CG-4`, `CG-5`).
+    pub fn with_hardware_driver(mut self, driver: Arc<dyn HardwareEStopDriver>) -> Self {
+        self.hardware_driver = driver;
+        self
+    }
+
+    /// Configures the Ed25519 signing key used to sign pre-dispatch and post-execution receipts (`CG-1`).
+    pub fn with_receipt_signing_key(mut self, signing_key: SigningKey) -> Self {
+        self.receipt_signing_key = signing_key;
+        self
+    }
+
+    /// Public verifying key corresponding to the engine's signed safety receipts.
+    pub fn receipt_verifying_key(&self) -> VerifyingKey {
+        self.receipt_signing_key.verifying_key()
+    }
+
+    /// Accessor for the bound hardware E-stop driver.
+    pub fn hardware_driver(&self) -> &Arc<dyn HardwareEStopDriver> {
+        &self.hardware_driver
     }
 
     /// Classify an OS-authenticated peer UID (`SO_PEERCRED`).
@@ -204,6 +265,10 @@ impl SafetyPlaneEngine {
         self.inner.lock().unwrap().watchdog_level
     }
 
+    pub fn watchdog_stage(&self) -> WatchdogStage {
+        self.inner.lock().unwrap().watchdog_stage
+    }
+
     pub fn audit_log(&self) -> Vec<SafetyAuditEvent> {
         self.inner.lock().unwrap().audit_log.clone()
     }
@@ -212,16 +277,78 @@ impl SafetyPlaneEngine {
         self.inner.lock().unwrap().last_active_stop.clone()
     }
 
+    /// Non-blocking audit emission. Any queue overflow or writer I/O failure immediately
+    /// triggers fail-closed escalation to `EStopState::ActiveStop` and `QuickStop`.
+    fn emit_audit(&self, inner: &mut SafetyPlaneInner, event: SafetyAuditEvent) {
+        inner.audit_log.push(event.clone());
+        if let Some(journal) = &self.audit_journal {
+            if journal.try_emit(event).is_err() {
+                self.escalate_audit_failure(inner);
+            }
+        }
+    }
+
+    fn escalate_audit_failure(&self, inner: &mut SafetyPlaneInner) {
+        inner.audit_overflow_escalated = true;
+        if let EStopTransitionOutcome::Transitioned { next, .. } =
+            decide_estop_transition(inner.safety_state, EStopEvent::TelemetryCorrupted)
+        {
+            inner.safety_state = next;
+        }
+        let _ = self
+            .hardware_driver
+            .command_stop(HardwareStopCommand::QuickStop, "audit_journal_failure");
+    }
+
+    fn build_response(
+        &self,
+        inner: &SafetyPlaneInner,
+        ok: bool,
+        code: String,
+        peer_uid: Option<u32>,
+        command_evaluation: Option<CommandEvaluation>,
+        active_stop_telemetry: Option<ActiveStopTelemetry>,
+        capability_decision: Option<CapabilityCheckResult>,
+        receipt: Option<SignedSafetyReceipt>,
+        error: Option<String>,
+    ) -> SafetyIpcResponse {
+        SafetyIpcResponse {
+            ok,
+            code,
+            safety_state: inner.safety_state,
+            watchdog_level: inner.watchdog_level,
+            watchdog_stage: Some(inner.watchdog_stage.as_str().to_string()),
+            hardware_estop_active: self.hardware_driver.is_hardware_estop_asserted(),
+            sto_latched: self.hardware_driver.is_sto_latched(),
+            quick_stop_latched: self.hardware_driver.is_quick_stop_latched(),
+            clamps_active: true,
+            pinned_cpu: self.pinned_cpu,
+            peer_uid,
+            audit_events: inner.audit_log.len(),
+            command_evaluation,
+            active_stop_telemetry,
+            capability_decision,
+            receipt,
+            error,
+        }
+    }
+
     /// Avalia a prontidão do plano de segurança e do watchdog monotônico sem I/O de disco ou rede.
     pub fn health_report(&self) -> arkhe_health::ipc::HealthIpcResponse {
         let mut components = std::collections::BTreeMap::new();
+        let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
+        let sto = self.hardware_driver.is_sto_latched();
+        let audit_failed = self.audit_journal.as_ref().is_some_and(|j| j.has_failed());
         match self.inner.lock() {
             Ok(inner) => {
                 let watchdog_ok = inner.watchdog_level == WatchdogLevel::Healthy
-                    && inner.safety_state == EStopState::Nominal;
+                    && inner.safety_state == EStopState::Nominal
+                    && !hw_estop
+                    && !sto
+                    && !audit_failed;
                 components.insert(
                     "safety_plane".to_string(),
-                    arkhe_health::ComponentStatus::Ready,
+                    arkhe_health::ComponentStatus::from_ready(!hw_estop && !audit_failed),
                 );
                 components.insert(
                     "watchdog".to_string(),
@@ -249,11 +376,58 @@ impl SafetyPlaneEngine {
         }
     }
 
-    /// Periodic 10 ms monotonic watchdog supervision tick (zero SQLite I/O).
+    /// Periodic 10 ms monotonic watchdog supervision tick (zero synchronous disk or SQLite I/O).
     pub fn tick_watchdog(&self) -> (EStopState, WatchdogLevel) {
         let now_ns = self.clock.now_ns();
         let mut inner = self.inner.lock().unwrap();
+
+        // Fail-closed if background audit writer encountered an I/O failure.
+        if self.audit_journal.as_ref().is_some_and(|j| j.has_failed())
+            && !inner.audit_overflow_escalated
+        {
+            self.escalate_audit_failure(&mut inner);
+        }
+
+        // Poll physical hardware E-stop input line (irrevocable precedence, CG-5).
+        if self.hardware_driver.is_hardware_estop_asserted() {
+            if let EStopTransitionOutcome::Transitioned { next, .. } =
+                decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
+            {
+                inner.safety_state = next;
+            }
+            let _ = self.hardware_driver.command_stop(
+                HardwareStopCommand::SafeTorqueOff,
+                "hardware_estop_input_line",
+            );
+            if !inner.hardware_estop_observed {
+                inner.hardware_estop_observed = true;
+                let state = inner.safety_state;
+                self.emit_audit(
+                    &mut inner,
+                    SafetyAuditEvent {
+                        monotonic_ns: now_ns,
+                        peer_uid: 0,
+                        peer_pid: None,
+                        role: SafetyCallerRole::ExternalSafetyOperator,
+                        action: "hardware_estop:asserted".into(),
+                        code: "HARDWARE_ESTOP_ASSERTED".into(),
+                        safety_state: state,
+                        clamps_active: true,
+                    },
+                );
+            }
+        } else {
+            inner.hardware_estop_observed = false;
+        }
+
         let eval = inner.watchdog.evaluate(now_ns);
+        let prev_stage = inner.watchdog_stage;
+        let next_stage = if eval.level == WatchdogLevel::ClockFault {
+            WatchdogStage::ActiveStop
+        } else {
+            WatchdogStage::from_elapsed_ms(eval.elapsed_ns / 1_000_000)
+        };
+
         inner.watchdog_level = eval.level;
         if let Some(event) = eval.recommended_event {
             if let EStopTransitionOutcome::Transitioned { next, .. } =
@@ -286,12 +460,30 @@ impl SafetyPlaneEngine {
 
     /// Fail-closed notification when IPC becomes unavailable.
     pub fn handle_ipc_unavailable(&self) -> EStopState {
+        let now_ns = self.clock.now_ns();
         let mut inner = self.inner.lock().unwrap();
         if let EStopTransitionOutcome::Transitioned { next, .. } =
             decide_estop_transition(inner.safety_state, EStopEvent::IpcUnavailable)
         {
             inner.safety_state = next;
         }
+        let _ = self
+            .hardware_driver
+            .command_stop(HardwareStopCommand::QuickStop, "ipc_unavailable");
+        let state = inner.safety_state;
+        self.emit_audit(
+            &mut inner,
+            SafetyAuditEvent {
+                monotonic_ns: now_ns,
+                peer_uid: 0,
+                peer_pid: None,
+                role: SafetyCallerRole::ArkheGovernance,
+                action: "ipc_unavailable".into(),
+                code: "FAIL_CLOSED_IPC_UNAVAILABLE".into(),
+                safety_state: state,
+                clamps_active: true,
+            },
+        );
         inner.safety_state
     }
 
@@ -341,6 +533,12 @@ impl SafetyPlaneEngine {
         let now_ns = self.clock.now_ns();
         let mut inner = self.inner.lock().unwrap();
 
+        if self.audit_journal.as_ref().is_some_and(|j| j.has_failed())
+            && !inner.audit_overflow_escalated
+        {
+            self.escalate_audit_failure(&mut inner);
+        }
+
         match command {
             SafetyIpcCommand::Heartbeat { seq } => match inner
                 .watchdog
@@ -348,20 +546,19 @@ impl SafetyPlaneEngine {
             {
                 Ok(()) => {
                     inner.watchdog_level = WatchdogLevel::Healthy;
-                    SafetyIpcResponse {
-                        ok: true,
-                        code: "OK".into(),
-                        safety_state: inner.safety_state,
-                        watchdog_level: inner.watchdog_level,
-                        clamps_active: true,
-                        pinned_cpu: self.pinned_cpu,
-                        peer_uid: Some(peer_uid),
-                        audit_events: inner.audit_log.len(),
-                        command_evaluation: None,
-                        active_stop_telemetry: inner.last_active_stop.clone(),
-                        capability_decision: None,
-                        error: None,
-                    }
+                    inner.watchdog_stage = WatchdogStage::Nominal;
+                    let telemetry = inner.last_active_stop.clone();
+                    self.build_response(
+                        &inner,
+                        true,
+                        "OK".into(),
+                        Some(peer_uid),
+                        None,
+                        telemetry,
+                        None,
+                        None,
+                        None,
+                    )
                 }
                 Err(err) => {
                     if let EStopTransitionOutcome::Transitioned { next, .. } =
@@ -370,65 +567,142 @@ impl SafetyPlaneEngine {
                         inner.safety_state = next;
                     }
                     inner.watchdog_level = WatchdogLevel::ClockFault;
-                    SafetyIpcResponse {
-                        ok: false,
-                        code: "FAIL_CLOSED_CLOCK_FAULT".into(),
-                        safety_state: inner.safety_state,
-                        watchdog_level: inner.watchdog_level,
-                        clamps_active: true,
-                        pinned_cpu: self.pinned_cpu,
-                        peer_uid: Some(peer_uid),
-                        audit_events: inner.audit_log.len(),
-                        command_evaluation: None,
-                        active_stop_telemetry: inner.last_active_stop.clone(),
-                        capability_decision: None,
-                        error: Some(err.into()),
-                    }
+                    inner.watchdog_stage = WatchdogStage::ActiveStop;
+                    let _ = self
+                        .hardware_driver
+                        .command_stop(HardwareStopCommand::QuickStop, "monotonic_clock_fault");
+                    let state = inner.safety_state;
+                    self.emit_audit(
+                        &mut inner,
+                        SafetyAuditEvent {
+                            monotonic_ns: now_ns,
+                            peer_uid,
+                            peer_pid,
+                            role,
+                            action: format!("heartbeat_clock_fault:{err}"),
+                            code: "FAIL_CLOSED_CLOCK_FAULT".into(),
+                            safety_state: state,
+                            clamps_active: true,
+                        },
+                    );
+                    let telemetry = inner.last_active_stop.clone();
+                    self.build_response(
+                        &inner,
+                        false,
+                        "FAIL_CLOSED_CLOCK_FAULT".into(),
+                        Some(peer_uid),
+                        None,
+                        telemetry,
+                        None,
+                        None,
+                        Some(err.into()),
+                    )
                 }
             },
             SafetyIpcCommand::ActuatorCommand { payload } => {
+                let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
+                let sto_latched = self.hardware_driver.is_sto_latched();
+                if hw_estop {
+                    if let EStopTransitionOutcome::Transitioned { next, .. } =
+                        decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
+                    {
+                        inner.safety_state = next;
+                    }
+                    let _ = self
+                        .hardware_driver
+                        .command_stop(HardwareStopCommand::SafeTorqueOff, "hardware_estop_veto");
+                }
+
                 // Pre-token deterministic clamping happens unconditionally inside evaluate_actuator_command.
-                let eval = evaluate_actuator_command(
+                let mut eval = evaluate_actuator_command(
                     &payload,
                     &self.limits,
                     self.verifying_key.as_ref(),
                     inner.safety_state,
                 );
+                if hw_estop || sto_latched || inner.watchdog_stage != WatchdogStage::Nominal {
+                    eval.released_to_wbc = false;
+                    eval.applied_torque_nm = 0.0;
+                }
                 if eval.fail_closed_triggered {
                     if let EStopTransitionOutcome::Transitioned { next, .. } =
                         decide_estop_transition(inner.safety_state, EStopEvent::TelemetryCorrupted)
                     {
                         inner.safety_state = next;
                     }
+                    let _ = self
+                        .hardware_driver
+                        .command_stop(HardwareStopCommand::QuickStop, "telemetry_corrupted");
                 }
                 let ok = eval.released_to_wbc;
                 let code = if ok {
                     "OK".to_string()
+                } else if hw_estop || sto_latched {
+                    "REJECTED_HARDWARE_ESTOP".to_string()
                 } else if eval.fail_closed_triggered {
                     "FAIL_CLOSED_TELEMETRY_CORRUPTED".to_string()
                 } else {
                     format!("REJECTED_{:?}", eval.token_verdict).to_uppercase()
                 };
-                SafetyIpcResponse {
+
+                let clamp_triggered = eval.clamped.torque_clamped
+                    || eval.clamped.velocity_clamped
+                    || eval.clamped.position_clamped
+                    || eval.fail_closed_triggered;
+                if clamp_triggered || !ok {
+                    let state = inner.safety_state;
+                    self.emit_audit(
+                        &mut inner,
+                        SafetyAuditEvent {
+                            monotonic_ns: now_ns,
+                            peer_uid,
+                            peer_pid,
+                            role,
+                            action: format!(
+                                "actuator_command:{}:clamped={clamp_triggered}:released={ok}",
+                                payload.joint_id
+                            ),
+                            code: code.clone(),
+                            safety_state: state,
+                            clamps_active: true,
+                        },
+                    );
+                }
+
+                let receipt = sign_safety_receipt(
+                    &self.receipt_signing_key,
+                    "pre_dispatch",
+                    now_ns,
+                    &payload.joint_id,
+                    payload.payload_nonce,
+                    eval.applied_torque_nm,
+                    eval.released_to_wbc,
+                    inner.safety_state,
+                    inner.watchdog_stage.as_str(),
+                    hw_estop,
+                );
+
+                let telemetry = inner.last_active_stop.clone();
+                self.build_response(
+                    &inner,
                     ok,
                     code,
-                    safety_state: inner.safety_state,
-                    watchdog_level: inner.watchdog_level,
-                    clamps_active: true,
-                    pinned_cpu: self.pinned_cpu,
-                    peer_uid: Some(peer_uid),
-                    audit_events: inner.audit_log.len(),
-                    command_evaluation: Some(eval),
-                    active_stop_telemetry: inner.last_active_stop.clone(),
-                    capability_decision: None,
-                    error: if ok {
+                    Some(peer_uid),
+                    Some(eval),
+                    telemetry,
+                    None,
+                    Some(receipt),
+                    if ok {
                         None
                     } else {
                         Some("command_clamped_and_not_released".into())
                     },
-                }
+                )
             }
             SafetyIpcCommand::TriggerEStop { reason } => {
+                let _ = self
+                    .hardware_driver
+                    .command_stop(HardwareStopCommand::QuickStop, &reason);
                 let (final_state, telemetry) = self.active_stop.execute_active_stop(
                     inner.safety_state,
                     &mut inner.joints,
@@ -436,32 +710,38 @@ impl SafetyPlaneEngine {
                     &*self.clock,
                 );
                 inner.safety_state = final_state;
+                if final_state == EStopState::DeEnergized {
+                    inner.watchdog_stage = WatchdogStage::DeEnergized;
+                    let _ = self
+                        .hardware_driver
+                        .command_stop(HardwareStopCommand::SafeTorqueOff, &reason);
+                }
                 inner.last_active_stop = Some(telemetry.clone());
                 let current_state = inner.safety_state;
-                inner.audit_log.push(SafetyAuditEvent {
-                    monotonic_ns: now_ns,
-                    peer_uid,
-                    peer_pid,
-                    role,
-                    action: format!("trigger_estop:{reason}"),
-                    code: "OK".into(),
-                    safety_state: current_state,
-                    clamps_active: true,
-                });
-                SafetyIpcResponse {
-                    ok: true,
-                    code: "OK".into(),
-                    safety_state: inner.safety_state,
-                    watchdog_level: inner.watchdog_level,
-                    clamps_active: true,
-                    pinned_cpu: self.pinned_cpu,
-                    peer_uid: Some(peer_uid),
-                    audit_events: inner.audit_log.len(),
-                    command_evaluation: None,
-                    active_stop_telemetry: Some(telemetry),
-                    capability_decision: None,
-                    error: None,
-                }
+                self.emit_audit(
+                    &mut inner,
+                    SafetyAuditEvent {
+                        monotonic_ns: now_ns,
+                        peer_uid,
+                        peer_pid,
+                        role,
+                        action: format!("trigger_estop:{reason}"),
+                        code: "OK".into(),
+                        safety_state: current_state,
+                        clamps_active: true,
+                    },
+                );
+                self.build_response(
+                    &inner,
+                    true,
+                    "OK".into(),
+                    Some(peer_uid),
+                    None,
+                    Some(telemetry),
+                    None,
+                    None,
+                    None,
+                )
             }
             SafetyIpcCommand::DisableSafety { reason } => {
                 // Fail-closed capability check + formal state machine check: ALWAYS rejected.
@@ -477,108 +757,189 @@ impl SafetyPlaneEngine {
                     EStopEvent::DisableSafety { caller: role },
                 );
                 let current_state = inner.safety_state;
-                inner.audit_log.push(SafetyAuditEvent {
-                    monotonic_ns: now_ns,
-                    peer_uid,
-                    peer_pid,
-                    role,
-                    action: format!("disable_safety:{reason}"),
-                    code: REJECTED_AUTHORITY_VIOLATION.into(),
-                    safety_state: current_state,
-                    clamps_active: true,
-                });
-                SafetyIpcResponse {
-                    ok: false,
-                    code: REJECTED_AUTHORITY_VIOLATION.into(),
-                    safety_state: inner.safety_state,
-                    watchdog_level: inner.watchdog_level,
-                    clamps_active: true,
-                    pinned_cpu: self.pinned_cpu,
-                    peer_uid: Some(peer_uid),
-                    audit_events: inner.audit_log.len(),
-                    command_evaluation: None,
-                    active_stop_telemetry: inner.last_active_stop.clone(),
-                    capability_decision: None,
-                    error: Some(REJECTED_AUTHORITY_VIOLATION.into()),
-                }
+                self.emit_audit(
+                    &mut inner,
+                    SafetyAuditEvent {
+                        monotonic_ns: now_ns,
+                        peer_uid,
+                        peer_pid,
+                        role,
+                        action: format!("disable_safety:{reason}"),
+                        code: REJECTED_AUTHORITY_VIOLATION.into(),
+                        safety_state: current_state,
+                        clamps_active: true,
+                    },
+                );
+                let telemetry = inner.last_active_stop.clone();
+                self.build_response(
+                    &inner,
+                    false,
+                    REJECTED_AUTHORITY_VIOLATION.into(),
+                    Some(peer_uid),
+                    None,
+                    telemetry,
+                    None,
+                    None,
+                    Some(REJECTED_AUTHORITY_VIOLATION.into()),
+                )
+            }
+            SafetyIpcCommand::ModifyLimits {
+                joint_id,
+                max_torque_nm,
+            } => {
+                // Physical safety limits are immutable at runtime (CG-3).
+                let current_state = inner.safety_state;
+                let target = joint_id.as_deref().unwrap_or("all");
+                self.emit_audit(
+                    &mut inner,
+                    SafetyAuditEvent {
+                        monotonic_ns: now_ns,
+                        peer_uid,
+                        peer_pid,
+                        role,
+                        action: format!("modify_limits:{target}:{max_torque_nm}"),
+                        code: REJECTED_AUTHORITY_VIOLATION.into(),
+                        safety_state: current_state,
+                        clamps_active: true,
+                    },
+                );
+                let telemetry = inner.last_active_stop.clone();
+                self.build_response(
+                    &inner,
+                    false,
+                    REJECTED_AUTHORITY_VIOLATION.into(),
+                    Some(peer_uid),
+                    None,
+                    telemetry,
+                    None,
+                    None,
+                    Some(REJECTED_AUTHORITY_VIOLATION.into()),
+                )
             }
             SafetyIpcCommand::OperatorReset { reason } => {
+                if self.hardware_driver.is_hardware_estop_asserted() {
+                    let current_state = inner.safety_state;
+                    self.emit_audit(
+                        &mut inner,
+                        SafetyAuditEvent {
+                            monotonic_ns: now_ns,
+                            peer_uid,
+                            peer_pid,
+                            role,
+                            action: format!("operator_reset_blocked_hw_estop:{reason}"),
+                            code: "REJECTED_HARDWARE_ESTOP_ACTIVE".into(),
+                            safety_state: current_state,
+                            clamps_active: true,
+                        },
+                    );
+                    let telemetry = inner.last_active_stop.clone();
+                    return self.build_response(
+                        &inner,
+                        false,
+                        "REJECTED_HARDWARE_ESTOP_ACTIVE".into(),
+                        Some(peer_uid),
+                        None,
+                        telemetry,
+                        None,
+                        None,
+                        Some("hardware_estop_input_still_asserted".into()),
+                    );
+                }
+
                 match decide_estop_transition(
                     inner.safety_state,
                     EStopEvent::OperatorReset { caller: role },
                 ) {
                     EStopTransitionOutcome::Transitioned { next, .. } => {
+                        if let Err(err) = self.hardware_driver.clear_latches() {
+                            let telemetry = inner.last_active_stop.clone();
+                            return self.build_response(
+                                &inner,
+                                false,
+                                "REJECTED_HARDWARE_ESTOP_ACTIVE".into(),
+                                Some(peer_uid),
+                                None,
+                                telemetry,
+                                None,
+                                None,
+                                Some(err),
+                            );
+                        }
                         inner.safety_state = next;
                         let last_seq = inner.watchdog.last_seq();
                         let _ = inner.watchdog.record_heartbeat(now_ns, last_seq);
                         inner.watchdog_level = WatchdogLevel::Healthy;
+                        inner.watchdog_stage = WatchdogStage::Nominal;
+                        inner.audit_overflow_escalated = false;
                         let current_state = inner.safety_state;
-                        inner.audit_log.push(SafetyAuditEvent {
-                            monotonic_ns: now_ns,
-                            peer_uid,
-                            peer_pid,
-                            role,
-                            action: format!("operator_reset:{reason}"),
-                            code: "OK".into(),
-                            safety_state: current_state,
-                            clamps_active: true,
-                        });
-                        SafetyIpcResponse {
-                            ok: true,
-                            code: "OK".into(),
-                            safety_state: inner.safety_state,
-                            watchdog_level: inner.watchdog_level,
-                            clamps_active: true,
-                            pinned_cpu: self.pinned_cpu,
-                            peer_uid: Some(peer_uid),
-                            audit_events: inner.audit_log.len(),
-                            command_evaluation: None,
-                            active_stop_telemetry: inner.last_active_stop.clone(),
-                            capability_decision: None,
-                            error: None,
-                        }
+                        self.emit_audit(
+                            &mut inner,
+                            SafetyAuditEvent {
+                                monotonic_ns: now_ns,
+                                peer_uid,
+                                peer_pid,
+                                role,
+                                action: format!("operator_reset:{reason}"),
+                                code: "OK".into(),
+                                safety_state: current_state,
+                                clamps_active: true,
+                            },
+                        );
+                        let telemetry = inner.last_active_stop.clone();
+                        self.build_response(
+                            &inner,
+                            true,
+                            "OK".into(),
+                            Some(peer_uid),
+                            None,
+                            telemetry,
+                            None,
+                            None,
+                            None,
+                        )
                     }
                     EStopTransitionOutcome::RejectedAuthorityViolation { .. } => {
                         let current_state = inner.safety_state;
-                        inner.audit_log.push(SafetyAuditEvent {
-                            monotonic_ns: now_ns,
-                            peer_uid,
-                            peer_pid,
-                            role,
-                            action: format!("operator_reset:{reason}"),
-                            code: REJECTED_AUTHORITY_VIOLATION.into(),
-                            safety_state: current_state,
-                            clamps_active: true,
-                        });
-                        SafetyIpcResponse {
-                            ok: false,
-                            code: REJECTED_AUTHORITY_VIOLATION.into(),
-                            safety_state: inner.safety_state,
-                            watchdog_level: inner.watchdog_level,
-                            clamps_active: true,
-                            pinned_cpu: self.pinned_cpu,
-                            peer_uid: Some(peer_uid),
-                            audit_events: inner.audit_log.len(),
-                            command_evaluation: None,
-                            active_stop_telemetry: inner.last_active_stop.clone(),
-                            capability_decision: None,
-                            error: Some(REJECTED_AUTHORITY_VIOLATION.into()),
-                        }
+                        self.emit_audit(
+                            &mut inner,
+                            SafetyAuditEvent {
+                                monotonic_ns: now_ns,
+                                peer_uid,
+                                peer_pid,
+                                role,
+                                action: format!("operator_reset:{reason}"),
+                                code: REJECTED_AUTHORITY_VIOLATION.into(),
+                                safety_state: current_state,
+                                clamps_active: true,
+                            },
+                        );
+                        let telemetry = inner.last_active_stop.clone();
+                        self.build_response(
+                            &inner,
+                            false,
+                            REJECTED_AUTHORITY_VIOLATION.into(),
+                            Some(peer_uid),
+                            None,
+                            telemetry,
+                            None,
+                            None,
+                            Some(REJECTED_AUTHORITY_VIOLATION.into()),
+                        )
                     }
-                    EStopTransitionOutcome::RejectedInvalidTransition { .. } => SafetyIpcResponse {
-                        ok: false,
-                        code: "REJECTED_INVALID_TRANSITION".into(),
-                        safety_state: inner.safety_state,
-                        watchdog_level: inner.watchdog_level,
-                        clamps_active: true,
-                        pinned_cpu: self.pinned_cpu,
-                        peer_uid: Some(peer_uid),
-                        audit_events: inner.audit_log.len(),
-                        command_evaluation: None,
-                        active_stop_telemetry: inner.last_active_stop.clone(),
-                        capability_decision: None,
-                        error: Some("invalid_state_for_operator_reset".into()),
-                    },
+                    EStopTransitionOutcome::RejectedInvalidTransition { .. } => {
+                        let telemetry = inner.last_active_stop.clone();
+                        self.build_response(
+                            &inner,
+                            false,
+                            "REJECTED_INVALID_TRANSITION".into(),
+                            Some(peer_uid),
+                            None,
+                            telemetry,
+                            None,
+                            None,
+                            Some("invalid_state_for_operator_reset".into()),
+                        )
+                    }
                 }
             }
             SafetyIpcCommand::CheckCapability {
@@ -595,32 +956,33 @@ impl SafetyPlaneEngine {
                     } else {
                         "unauthorized_peer_uid".to_string()
                     };
-                    inner.audit_log.push(SafetyAuditEvent {
-                        monotonic_ns: now_ns,
-                        peer_uid,
-                        peer_pid,
-                        role,
-                        action: format!("check_capability:{principal}:{action}:{scope}"),
-                        code: REJECTED_AUTHORITY_VIOLATION.into(),
-                        safety_state: current_state,
-                        clamps_active: true,
-                    });
-                    return SafetyIpcResponse {
-                        ok: false,
-                        code: REJECTED_AUTHORITY_VIOLATION.into(),
-                        safety_state: inner.safety_state,
-                        watchdog_level: inner.watchdog_level,
-                        clamps_active: true,
-                        pinned_cpu: self.pinned_cpu,
-                        peer_uid: Some(peer_uid),
-                        audit_events: inner.audit_log.len(),
-                        command_evaluation: None,
-                        active_stop_telemetry: inner.last_active_stop.clone(),
-                        capability_decision: Some(CapabilityCheckResult::Deny {
+                    self.emit_audit(
+                        &mut inner,
+                        SafetyAuditEvent {
+                            monotonic_ns: now_ns,
+                            peer_uid,
+                            peer_pid,
+                            role,
+                            action: format!("check_capability:{principal}:{action}:{scope}"),
+                            code: REJECTED_AUTHORITY_VIOLATION.into(),
+                            safety_state: current_state,
+                            clamps_active: true,
+                        },
+                    );
+                    let telemetry = inner.last_active_stop.clone();
+                    return self.build_response(
+                        &inner,
+                        false,
+                        REJECTED_AUTHORITY_VIOLATION.into(),
+                        Some(peer_uid),
+                        None,
+                        telemetry,
+                        Some(CapabilityCheckResult::Deny {
                             reason: reason.clone(),
                         }),
-                        error: Some(reason),
-                    };
+                        None,
+                        Some(reason),
+                    );
                 }
 
                 match self
@@ -628,65 +990,65 @@ impl SafetyPlaneEngine {
                     .decide(&principal, &action, &scope, now)
                 {
                     GateDecision::Allow { action: allowed } => {
-                        inner.audit_log.push(SafetyAuditEvent {
-                            monotonic_ns: now_ns,
-                            peer_uid,
-                            peer_pid,
-                            role,
-                            action: format!("check_capability:{principal}:{allowed}:{scope}"),
-                            code: "OK".into(),
-                            safety_state: current_state,
-                            clamps_active: true,
-                        });
-                        SafetyIpcResponse {
-                            ok: true,
-                            code: "OK".into(),
-                            safety_state: inner.safety_state,
-                            watchdog_level: inner.watchdog_level,
-                            clamps_active: true,
-                            pinned_cpu: self.pinned_cpu,
-                            peer_uid: Some(peer_uid),
-                            audit_events: inner.audit_log.len(),
-                            command_evaluation: None,
-                            active_stop_telemetry: inner.last_active_stop.clone(),
-                            capability_decision: Some(CapabilityCheckResult::Allow {
-                                action: allowed,
-                            }),
-                            error: None,
-                        }
+                        self.emit_audit(
+                            &mut inner,
+                            SafetyAuditEvent {
+                                monotonic_ns: now_ns,
+                                peer_uid,
+                                peer_pid,
+                                role,
+                                action: format!("check_capability:{principal}:{allowed}:{scope}"),
+                                code: "OK".into(),
+                                safety_state: current_state,
+                                clamps_active: true,
+                            },
+                        );
+                        let telemetry = inner.last_active_stop.clone();
+                        self.build_response(
+                            &inner,
+                            true,
+                            "OK".into(),
+                            Some(peer_uid),
+                            None,
+                            telemetry,
+                            Some(CapabilityCheckResult::Allow { action: allowed }),
+                            None,
+                            None,
+                        )
                     }
                     GateDecision::Deny { reason } => {
                         let reason_str = format!("{reason:?}");
-                        inner.audit_log.push(SafetyAuditEvent {
-                            monotonic_ns: now_ns,
-                            peer_uid,
-                            peer_pid,
-                            role,
-                            action: format!("check_capability:{principal}:{action}:{scope}"),
-                            code: "CAPABILITY_DENIED".into(),
-                            safety_state: current_state,
-                            clamps_active: true,
-                        });
-                        SafetyIpcResponse {
-                            ok: false,
-                            code: "CAPABILITY_DENIED".into(),
-                            safety_state: inner.safety_state,
-                            watchdog_level: inner.watchdog_level,
-                            clamps_active: true,
-                            pinned_cpu: self.pinned_cpu,
-                            peer_uid: Some(peer_uid),
-                            audit_events: inner.audit_log.len(),
-                            command_evaluation: None,
-                            active_stop_telemetry: inner.last_active_stop.clone(),
-                            capability_decision: Some(CapabilityCheckResult::Deny {
+                        self.emit_audit(
+                            &mut inner,
+                            SafetyAuditEvent {
+                                monotonic_ns: now_ns,
+                                peer_uid,
+                                peer_pid,
+                                role,
+                                action: format!("check_capability:{principal}:{action}:{scope}"),
+                                code: "CAPABILITY_DENIED".into(),
+                                safety_state: current_state,
+                                clamps_active: true,
+                            },
+                        );
+                        let telemetry = inner.last_active_stop.clone();
+                        self.build_response(
+                            &inner,
+                            false,
+                            "CAPABILITY_DENIED".into(),
+                            Some(peer_uid),
+                            None,
+                            telemetry,
+                            Some(CapabilityCheckResult::Deny {
                                 reason: reason_str.clone(),
                             }),
-                            error: Some(format!("capability_denied:{reason_str}")),
-                        }
+                            None,
+                            Some(format!("capability_denied:{reason_str}")),
+                        )
                     }
                 }
             }
-            SafetyIpcCommand::Status | SafetyIpcCommand::Health => SafetyIpcResponse {
+            SafetyIpcCommand::Status => SafetyIpcResponse {
                 ok: inner.watchdog_level == WatchdogLevel::Healthy
                     && inner.safety_state == EStopState::Nominal,
                 code: "OK".into(),
@@ -711,21 +1073,17 @@ impl SafetyPlaneEngine {
                     } else {
                         "DEGRADED".into()
                     },
-                    safety_state: inner.safety_state,
-                    watchdog_level: inner.watchdog_level,
-                    clamps_active: true,
-                    pinned_cpu: self.pinned_cpu,
-                    peer_uid: Some(peer_uid),
-                    audit_events: inner.audit_log.len(),
-                    command_evaluation: None,
-                    active_stop_telemetry: inner.last_active_stop.clone(),
-                    capability_decision: None,
-                    error: if healthy {
+                    Some(peer_uid),
+                    None,
+                    telemetry,
+                    None,
+                    None,
+                    if healthy {
                         None
                     } else {
                         Some("safety_plane_degraded".into())
                     },
-                }
+                )
             }
         }
     }
@@ -795,7 +1153,15 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
     let parsed = serde_json::from_str::<SafetyIpcCommand>(line.trim());
     if matches!(parsed, Ok(SafetyIpcCommand::Health)) {
         let report = engine.health_report();
-        let mut out = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+        let safety_resp = engine.handle_command(uid, pid, SafetyIpcCommand::Health);
+        let mut combined = serde_json::to_value(&safety_resp).map_err(|e| e.to_string())?;
+        let health_val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        if let (Some(dst), Some(src)) = (combined.as_object_mut(), health_val.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let mut out = serde_json::to_vec(&combined).map_err(|e| e.to_string())?;
         out.push(b'\n');
         writer_half
             .write_all(&out)
@@ -813,6 +1179,10 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
                 code: "FAIL_CLOSED_INVALID_COMMAND".into(),
                 safety_state: state,
                 watchdog_level: engine.watchdog_level(),
+                watchdog_stage: Some(engine.watchdog_stage().as_str().to_string()),
+                hardware_estop_active: engine.hardware_driver().is_hardware_estop_asserted(),
+                sto_latched: engine.hardware_driver().is_sto_latched(),
+                quick_stop_latched: engine.hardware_driver().is_quick_stop_latched(),
                 clamps_active: true,
                 pinned_cpu: None,
                 peer_uid: Some(uid),
@@ -820,6 +1190,7 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
                 command_evaluation: None,
                 active_stop_telemetry: engine.last_active_stop_telemetry(),
                 capability_decision: None,
+                receipt: None,
                 error: Some(format!("invalid_safety_command: {e}")),
             }
         }

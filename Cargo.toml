@@ -3,11 +3,13 @@ resolver = "2"
 members = [
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
-  "kernel/arkhe-telemetry",
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
+  "kernel/arkhe-safety-core",
   "kernel/arkhe-kernel",
+  "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
+  "kernel/arkhe-telemetry",
   "kernel/arkhe-consensus-core",
   "kernel/arkhe-chain",
 
@@ -77,8 +79,10 @@ members = [
   # P2P Crates (Common, L1-L4)
   "p2p/crates/common/arkhe-p2p-core",
   "p2p/crates/common/arkhe-crypto",
+  "p2p/crates/common/arkhe-sp1-prover",
   "p2p/crates/common/arkhe-tee",
   "p2p/crates/common/arkhe-test-utils",
+  "p2p/crates/common/arkhe-zkvm-prover",
   "p2p/crates/l1-distribution/arkhe-omninode-client",
   "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
   "p2p/crates/l1-distribution/arkhe-petals-adapter",
@@ -102,10 +106,10 @@ members = [
   "p2p/tests",
 ]
 
-# Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
+# Bindings FFI nativos Android JNI e o guest SP1 (riscv32im-succinct-zkvm-elf) permanecem isolados do workspace raiz.
 exclude = [
-  "orchestration/arkhe-telemetry",
   "p2p/mobile/native",
+  "p2p/crates/common/arkhe-zkvm-guest",
   "verification/spdx-zk-guest",
 ]
 
@@ -117,14 +121,15 @@ version = "0.1.0"
 [workspace.dependencies]
 # Internal canonical & layer crates
 arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
 arkhe-observability = { path = "probes/arkhe-observability" }
-arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
 arkhe-crypto = { path = "p2p/crates/common/arkhe-crypto" }
+arkhe-sp1-prover = { path = "p2p/crates/common/arkhe-sp1-prover" }
 arkhe-test-utils = { path = "p2p/crates/common/arkhe-test-utils" }
 arkhe-omninode-client = { path = "p2p/crates/l1-distribution/arkhe-omninode-client" }
 arkhe-hyperspace-sdk = { path = "p2p/crates/l1-distribution/arkhe-hyperspace-sdk" }
@@ -139,6 +144,7 @@ arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
 arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-journal" }
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
+arkhe-zkvm-prover = { path = "p2p/crates/common/arkhe-zkvm-prover", default-features = false }
 
 # Unified shared external dependencies
 anyhow = "1"

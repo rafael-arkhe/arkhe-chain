@@ -1,0 +1,32 @@
+[package]
+name = "arkhe-sp1-prover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cliente provador host SP1 BN254 Groth16 para ArkheZkVerifier.sol (rede SP1 Prover Network ou GPU local)."
+
+[features]
+default = []
+sp1-sdk = ["dep:sp1-sdk"]
+cuda = ["sp1-sdk", "sp1-sdk/cuda"]
+
+[dependencies]
+arkhe-afir.workspace = true
+arkhe-core = { package = "arkhe-p2p-core", path = "../arkhe-p2p-core" }
+arkhe-hyperspace-sdk.workspace = true
+arkhe-inference-router.workspace = true
+arkhe-openclaw.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+ciborium.workspace = true
+hex.workspace = true
+serde.workspace = true
+sp1-sdk = { version = "5.2.4", optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+arkhe-crypto.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
