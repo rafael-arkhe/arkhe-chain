@@ -1,3 +1,4 @@
+use crate::receipt::{EvaluationReceipt, EvaluatorKeyRegistry};
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
 };
@@ -67,6 +68,10 @@ pub struct GateDecision {
     pub interrupt_signal: Option<InterruptSignal>,
     pub verdict: Option<TeleologicalVerdict>,
     pub evidence_accumulator_hash: Option<String>,
+    #[serde(default)]
+    pub evaluator_receipt_hash: Option<String>,
+    #[serde(default)]
+    pub benchmark_suite_digest: Option<String>,
     pub error: Option<String>,
 }
 
@@ -159,6 +164,7 @@ pub struct L4GovernanceGate {
     authority: InterruptAuthority,
     convergence_bounds: ConvergenceBounds,
     trusted_telemetry_pubkeys: Vec<[u8; 32]>,
+    evaluator_keys: EvaluatorKeyRegistry,
 }
 
 /// Deprecated alias retained during migration from `MetacognitiveGate` to `L4GovernanceGate`.
@@ -173,6 +179,7 @@ impl L4GovernanceGate {
             authority: InterruptAuthority::new(),
             convergence_bounds: ConvergenceBounds::default(),
             trusted_telemetry_pubkeys: Vec::new(),
+            evaluator_keys: EvaluatorKeyRegistry::default(),
         }
     }
 
@@ -184,6 +191,7 @@ impl L4GovernanceGate {
             authority: InterruptAuthority::new(),
             convergence_bounds,
             trusted_telemetry_pubkeys,
+            evaluator_keys: EvaluatorKeyRegistry::default(),
         }
     }
 
@@ -221,6 +229,8 @@ impl L4GovernanceGate {
                 interrupt_signal: Some(signal),
                 verdict: None,
                 evidence_accumulator_hash: None,
+                evaluator_receipt_hash: None,
+                benchmark_suite_digest: None,
                 error: None,
             };
         }
@@ -234,6 +244,8 @@ impl L4GovernanceGate {
                 interrupt_signal: Some(signal),
                 verdict: Some(verdict),
                 evidence_accumulator_hash: None,
+                evaluator_receipt_hash: None,
+                benchmark_suite_digest: None,
                 error: None,
             };
         }
@@ -307,9 +319,10 @@ impl L4GovernanceGate {
         }
 
         GateDecision {
-            allowed: true,
-            action: GateAction::Continue,
-            reason: "Verificações do portão L4 aprovadas.".to_string(),
+            allowed: false,
+            action: GateAction::Rollback,
+            reason: "Recibo assinado do avaliador isolado é obrigatório (métricas autodeclaradas rejeitadas)."
+                .to_string(),
             interrupt_signal: Some(signal),
             verdict: Some(verdict),
             evidence_accumulator_hash: Some(acc.accumulator_hash().to_hex()),
