@@ -1,14 +1,14 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "aa69a6d0009e98276267e43d664f1c7241dba96d83ef459a08f1159163a54f3f",
+      "abi_sha256": "2abfdd0ee2907ff425d20c30f6e8fac490fb853bf06cbd311693f4cba04e0460",
       "file": "ActionGate.json",
-      "file_sha256": "9077438bb6715a1dc813332fe1351dd687788a6baa676568dd6dc3138516148d"
+      "file_sha256": "7580c795b58c622e51533e2bb06314e6939f3d28f5164ce4281e068abfadb558"
     },
-    "AgiN1GateFacade": {
-      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
-      "file": "AgiN1GateFacade.json",
-      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
+    "AegisPolicyRegistry": {
+      "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
+      "file": "AegisPolicyRegistry.json",
+      "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
     },
     "AgiN1GateFacade": {
       "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
