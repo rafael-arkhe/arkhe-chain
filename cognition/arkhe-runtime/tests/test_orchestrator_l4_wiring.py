@@ -120,7 +120,7 @@ def test_decide_mutate_false_remains_side_effect_free():
     cycle = AgenticCognitiveCycle()
     w1_before = cycle.projector.W1.copy()
     fast_t_before = cycle.curiosity.fast.T.copy()
-    checkpoints_before = len(cycle.rollback_manager.checkpoints)
+    checkpoints_before = len(cycle.rollback_manager.handles)
 
     decision = cycle.decide(NOMINAL, mutate=False)
     l4_status = cycle.evaluate_l4_gate_readonly(decision)
@@ -129,7 +129,7 @@ def test_decide_mutate_false_remains_side_effect_free():
     assert l4_status["action"] == "continue"
     assert np.array_equal(cycle.projector.W1, w1_before)
     assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
-    assert len(cycle.rollback_manager.checkpoints) == checkpoints_before
+    assert len(cycle.rollback_manager.handles) == checkpoints_before
     assert cycle.step_index == 0
 
 
@@ -166,7 +166,7 @@ def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
             )
 
     cycle = AgenticCognitiveCycle(interrupt_authority=_AlwaysHaltAuthority())
-    checkpoints_before = len(cycle.rollback_manager.checkpoints)
+    checkpoints_before = len(cycle.rollback_manager.handles)
     service = bind_service(0, cycle=cycle)
     thread = threading.Thread(target=service.serve_forever, daemon=True)
     thread.start()
@@ -186,7 +186,7 @@ def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
         assert telem["l4_gate"]["allowed"] is False
         assert telem["action"] is None
         # Strictly read-only: no checkpoints created or mutated
-        assert len(cycle.rollback_manager.checkpoints) == checkpoints_before
+        assert len(cycle.rollback_manager.handles) == checkpoints_before
     finally:
         service.shutdown()
         thread.join(timeout=2)

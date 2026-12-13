@@ -195,7 +195,7 @@ impl ArkheInvariant {
                 description: "EconomicSecurity e EpistemicValidity não são substituíveis entre si.",
                 domain: InvariantDomain::EpistemicEconomicSeparation,
                 layer: EnforcementLayer::Kernel,
-                normative_source: "rfcs/0003-epistemic-economic-separation",
+                normative_source: "arkhe-git/rfcs/0003-epistemic-economic-separation/README.md",
             },
             Self::InvArkhe12 => InvariantMetadata {
                 invariant: self,
@@ -204,7 +204,7 @@ impl ArkheInvariant {
                 description: "A compensação do verificador não determina a validade da verificação.",
                 domain: InvariantDomain::EpistemicEconomicSeparation,
                 layer: EnforcementLayer::KernelGovernanceBoundary,
-                normative_source: "rfcs/0003-epistemic-economic-separation",
+                normative_source: "arkhe-git/rfcs/0003-epistemic-economic-separation/README.md",
             },
             Self::InvArkhe13 => InvariantMetadata {
                 invariant: self,
@@ -213,7 +213,7 @@ impl ArkheInvariant {
                 description: "A evidência mantém identidade endereçada por conteúdo; a suficiência é contextual.",
                 domain: InvariantDomain::EpistemicEconomicSeparation,
                 layer: EnforcementLayer::EvidenceKernel,
-                normative_source: "rfcs/0003-epistemic-economic-separation",
+                normative_source: "arkhe-git/rfcs/0003-epistemic-economic-separation/README.md",
             },
             Self::InvArkhe14 => InvariantMetadata {
                 invariant: self,

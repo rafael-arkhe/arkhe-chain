@@ -1,90 +1,57 @@
-# Stripe Billing no Arkhe-Intra (sandbox)
+# Faturamento unificado no Arkhe-Intra (Cloud PostgreSQL Gateway)
 
-Integração REST server-side, sem dependências adicionais. A API usa a versão
-`2025-06-30.basil`; configure o endpoint de eventos com a mesma versão.
-A chave secreta e o segredo do webhook são lidos exclusivamente do ambiente do
-processo. Não os coloque em `.env`, arquivos de configuração ou scripts.
-Checkout hospedado não precisa da chave pública no navegador.
+O `arkhe-intra` delega todas as consultas de catálogo, estado de assinatura,
+sessões do Stripe Checkout e sessões do Customer Portal para o gateway cloud
+`arkhe-provenance-mcp`, mantendo uma única fonte de verdade em PostgreSQL sob
+`FORCE ROW LEVEL SECURITY` (`tenant_billing_accounts` e `stripe_webhook_events`).
 
-## Preparação
+Nenhuma tabela local SQLite (`tenant_billing`) é gravada pelo `arkhe-intra` e
+nenhuma chave secreta do Stripe (`STRIPE_SECRET_KEY` ou `STRIPE_WEBHOOK_SECRET`)
+fica exposta ao processo web do `arkhe-intra`.
 
-1. No Stripe de teste, configure produtos e preços mensais Starter e Pro. Os
-   valores comerciais não são escolhidos pelo código.
-2. Para consumo, configure um Billing Meter com agregação `sum`, chave de cliente
-   `stripe_customer_id`, chave de valor `value` e evento `arkhe_anchoring_batches`.
-   Configure um preço mensal por uso associado ao meter; cada unidade reportada
-   é um lote de 1.000 eventos, não um evento individual. Informe esse preço em
-   `STRIPE_PRICE_ANCHORING` para incluí-lo no Checkout.
-3. Configure o Customer Portal de teste.
-4. Para desenvolvimento, use `stripe listen --forward-to
-   http://127.0.0.1:3003/api/billing/webhook`. O comando fornece um segredo `whsec_`;
-   ele é diferente da chave `sk_test_`. Para um endpoint remoto, use o segredo
-   próprio do endpoint e HTTPS.
-5. Execute no PowerShell:
+## Configuração do gateway cloud
 
-   ```powershell
-   ./apps/arkhe-intra/scripts/start-billing.ps1 -StarterPrice price_EXEMPLO -ProPrice price_EXEMPLO
-   ```
+Configure no ambiente do servidor `arkhe-intra`:
 
-   O script solicita os dois segredos com entrada mascarada, inicia o Next e
-   restaura o ambiente do PowerShell ao terminar. Não grava os segredos. Também
-   ativa a exigência de cobertura paga para publicação. Fora desse launcher,
-   configure `ARKHE_BILLING_ENFORCE=true` explicitamente no ambiente SaaS.
-
-Eventos: `invoice.paid`, `invoice.payment_failed`, `invoice.updated`,
-`invoice.voided`, `invoice.marked_uncollectible`, `customer.subscription.created`,
-`customer.subscription.updated`, `customer.subscription.deleted` e
-`checkout.session.completed`.
-
-## API autenticada
-
-Faça login como **owner** na instalação. Todas as operações abaixo exigem o
-cookie de sessão e, para POST, o `Origin` configurado em `ARKHE_INTRA_ORIGIN`.
-O tenant vem de `ARKHE_BILLING_TENANT_ID`, nunca do corpo da requisição.
-Use JSON e um `operationId` único de 8–80 caracteres por intenção; em uma
-repetição, envie o mesmo corpo e o mesmo identificador. Respostas de sucesso são
-persistidas e reutilizadas. Uma tentativa pendente com mais de 23 horas exige
-reconciliação manual antes de nova tentativa, pois a janela de idempotência do
-Stripe é limitada. Não troque o identificador após timeout.
-
-| Método e rota | Corpo / resposta |
+| Variável | Descrição |
 | --- | --- |
-| `GET /api/billing` | status, plano e `anchoringAllowed` |
-| `POST /api/billing/customer` | `{ "operationId": "customer-001", "email": "financeiro@example.com" }` |
-| `POST /api/billing/checkout` | `{ "operationId": "checkout-001", "plan": "starter" }`; retorna URL hospedada |
-| `POST /api/billing/portal` | `{ "operationId": "portal-001" }`; retorna URL do portal |
-| `POST /api/billing/invoice` | `{ "operationId": "invoice-001", "amountInCents": 200000, "currency": "usd", "description": "Enterprise mensal", "coverageUntil": 1800000000 }`; substitua o timestamp por um vencimento de cobertura futuro de até 366 dias |
-| `POST /api/billing/usage` | `{ "operationId": "anchor-batch-001", "batchQuantity": 1 }` |
+| `ARKHE_BILLING_GATEWAY_URL` | URL base do `arkhe-provenance-mcp` (ex.: `https://mcp.arkhe.cloud` ou `http://127.0.0.1:8080`). Fallback: `ARKHE_PROVENANCE_MCP_URL`. |
+| `ARKHE_BILLING_BEARER_TOKEN` | Credencial Bearer (OIDC JWT ou `CallerToken`) do tenant. O `tenant_id` é derivado estritamente da credencial verificada no `arkhe-provenance-mcp`, nunca do navegador. Fallback: `ARKHE_PROVENANCE_MCP_TOKEN`. |
+| `ARKHE_BILLING_ENFORCE` | `true` para exigir assinatura ativa ou em avaliação (`active` ou `trialing`) em `publish()`. Se `arkhe-provenance-mcp` estiver inacessível, o servidor falha fechado com HTTP `503`. |
 
-As faturas Enterprise são Net 30: cria draft, vincula o item explicitamente,
-finaliza e solicita envio. Cobertura Enterprise só é concedida após pagamento,
-até `coverageUntil`. A assinatura precisa estar `active`; trials não liberam
-ancoragem nesta política. Fatura vencida ou incobrável suspende a publicação;
-pagar outra fatura não elimina a pendência. O retorno do Checkout não libera
-acesso: o webhook reconcilia o estado no Stripe. Repetições de eventos usam um
-ledger durável; eventos atrasados consultam o objeto atual no Stripe.
+### Modo offline / air-gapped
 
-## Escopo operacional
+Para instalações locais independentes sem conectividade cloud, defina:
 
-Este adaptador acompanha o modelo atual de **uma instalação / um tenant e um
-processo Node**, com SQLite persistente no diretório privado do Intra. Não execute
-várias instâncias de worker contra o mesmo estado: as filas de processamento
-serializam operações dentro de um processo. Faça backup do SQLite junto com a
-instalação. Monitore falhas de entrega no Stripe e reenvie eventos perdidos.
+```bash
+ARKHE_BILLING_ENFORCE=false
+```
 
-O bloqueio está conectado à publicação Rekor em `documents.publish`. O serviço
-WormGraph não é chamado por este aplicativo: o produtor de lotes precisa chamar a
-rota de consumo após confirmar a ancoragem, mantendo um identificador estável por
-lote e uma outbox própria para tentativas. Não reportar a tentativa antes da
-confirmação. Não há cálculo automático de cotas ou ponte de autorização para
-ContainmentGate neste adaptador.
+Nesse modo, `requireBillingAccess()` libera a publicação local sem chamadas ao
+gateway e `/faturamento` informa o estado de bypass offline.
 
-A migração PostgreSQL `20261021000014_stripe_billing.sql` prepara o cadastro cloud
-com tenant textual e RLS forçado, sem conceder mutação aos clientes. Ela não é o
-armazenamento usado pelo aplicativo local e requer um worker cloud com privilégios
-específicos antes de ser usada. Nenhuma migração é aplicada automaticamente.
+## Rotas BFF autenticadas (`/api/billing`)
 
-Referências: [Checkout](https://docs.stripe.com/api/checkout/sessions/create),
-[Billing Meter Events](https://docs.stripe.com/api/billing/meter-event/create),
-[Webhooks](https://docs.stripe.com/events/manage-webhook-endpoints),
-[Finalização de fatura](https://docs.stripe.com/api/invoices/finalize).
+Todas as rotas abaixo exigem sessão autenticada de **owner** (governança) e,
+para `POST`, `Origin` permitido em `ARKHE_INTRA_ORIGIN`:
+
+| Método e rota no `arkhe-intra` | Rota no `arkhe-provenance-mcp` | Descrição |
+| --- | --- | --- |
+| `GET /api/billing` | `GET /v1/billing/account` | Retorna `tenantId`, `customerId`, `subscriptionId`, `plan`, `status`, `anchoringAllowed` e `updatedAt`. |
+| `GET /api/billing/plans` | `GET /v1/billing/plans` | Retorna o catálogo comercial (`starter`, `pro`, `enterprise`). |
+| `POST /api/billing/checkout` | `POST /v1/billing/checkout-sessions` | Cria sessão hospedada do Stripe Checkout para `{ "plan": "starter" | "pro", "currency": "BRL" | "USD" }`. |
+| `POST /api/billing/portal` | `POST /v1/billing/portal-sessions` | Cria sessão do Stripe Customer Portal com retorno para `/faturamento`. |
+
+## Política de ancoragem e webhooks
+
+- Assinaturas nos estados **`active`** e **`trialing`** retornam
+  `anchoring_allowed: true` e liberam a publicação de documentos em
+  `documents.publish()`.
+- Demais estados (`incomplete`, `past_due`, `canceled`, `unpaid`, `paused`,
+  `unconfigured`) bloqueiam a publicação com HTTP `402` e exibem um aviso
+  direto com link para `/faturamento` na tela do documento.
+- Webhooks do Stripe devem apontar diretamente para o gateway cloud em
+  `POST /v1/billing/webhooks/stripe` no `arkhe-provenance-mcp`, onde são
+  verificados com HMAC-SHA256 e persistidos em PostgreSQL com `SET LOCAL app.tenant_id`.
+- Consumo medido (`POST /api/billing/usage`) e faturamento manual Enterprise
+  Net 30 permanecem reservados ao endpoint administrativo corporativo.
