@@ -371,29 +371,21 @@ impl CognitiveAdvisoryClient {
         if payload.mode != "read-only" {
             return deterministic_fallback(telemetry, "sidecar_not_read_only");
         }
-        if payload.ethics.verdict == EthicsVerdict::Veto {
-            return deterministic_fallback(telemetry, "sidecar_action_vetoed");
-        }
-        if !matches!(
-            payload.ethics.verdict,
-            EthicsVerdict::Allow | EthicsVerdict::Penalize
-        ) {
-            return deterministic_fallback(telemetry, "sidecar_unknown_verdict");
-        }
         let Some(action) = payload.action else {
             return deterministic_fallback(telemetry, "sidecar_empty_action");
         };
-        if !action.is_legal_for(payload.anchor) {
-            return deterministic_fallback(telemetry, "sidecar_disallowed_action");
-        }
-        if payload.anchor == CognitiveAnchor::CriticalStress
-            && payload.goal != CognitiveGoal::Viability
-        {
-            return deterministic_fallback(telemetry, "sidecar_critical_goal_mismatch");
-        }
-        if !payload.saturation.is_finite() {
-            return deterministic_fallback(telemetry, "sidecar_invalid_saturation");
-        }
+
+        let authoritative_ethics = match evaluate_advisory_policy(
+            telemetry,
+            payload.anchor,
+            payload.goal,
+            action,
+            payload.saturation,
+            payload.ethics.verdict,
+        ) {
+            Ok(ethics) => ethics,
+            Err(reason) => return deterministic_fallback(telemetry, reason),
+        };
 
         AdvisoryDecision {
             schema_version: payload.schema_version,
@@ -403,51 +395,125 @@ impl CognitiveAdvisoryClient {
             action,
             saturation: payload.saturation,
             horizon: payload.horizon,
-            ethics: payload.ethics,
+            ethics: authoritative_ethics,
             ranked_actions: payload.ranked_actions,
             source: AdvisorySource::Sidecar,
         }
     }
 }
 
-fn sign_advisory_request(secret: &str, path_and_query: &str, timestamp: u64) -> String {
-    // RFC 2104 HMAC-SHA256 using sha2 directly.
-    let key_bytes = secret.as_bytes();
-    let mut key_block = [0u8; 64];
-    if key_bytes.len() > 64 {
-        let hashed = Sha256::digest(key_bytes);
+/// Computes the canonical HMAC-SHA256 hex signature for an advisory request.
+pub fn sign_advisory_request(secret: &str, path_and_query: &str, timestamp: u64) -> String {
+    let message = format!("{path_and_query}\n{timestamp}");
+    hex::encode(hmac_sha256(secret.as_bytes(), message.as_bytes()))
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
         key_block[..32].copy_from_slice(&hashed);
     } else {
-        key_block[..key_bytes.len()].copy_from_slice(key_bytes);
+        key_block[..key.len()].copy_from_slice(key);
     }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
         ipad[i] ^= key_block[i];
         opad[i] ^= key_block[i];
     }
-    let message = format!("{timestamp}.{path_and_query}");
+
     let mut inner = Sha256::new();
     inner.update(ipad);
-    inner.update(message.as_bytes());
+    inner.update(message);
     let inner_hash = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_hash);
-    hex::encode(outer.finalize())
+    outer.finalize().into()
 }
 
-fn derive_anchor(telemetry: &TelemetrySnapshot) -> CognitiveAnchor {
-    if telemetry.cpu_usage >= 85.0
-        || telemetry.memory_usage >= 85.0
-        || telemetry.network_latency >= 250.0
-    {
+/// Authoritative Rust anchor classification from raw telemetry.
+pub fn derive_anchor(telemetry: &TelemetrySnapshot) -> CognitiveAnchor {
+    let cpu_norm = (telemetry.cpu_usage / 100.0).clamp(0.0, 2.0);
+    let lat_norm = (telemetry.network_latency / 500.0).clamp(0.0, 2.0);
+    if cpu_norm > 0.85 || lat_norm > 0.8 {
         CognitiveAnchor::CriticalStress
-    } else if telemetry.active_connections > 0.0 || telemetry.cpu_usage >= 20.0 {
-        CognitiveAnchor::NominalActive
-    } else {
+    } else if cpu_norm < 0.15 && lat_norm < 0.1 {
         CognitiveAnchor::NominalIdle
+    } else {
+        CognitiveAnchor::NominalActive
+    }
+}
+
+/// Authoritative Rust policy and ethics evaluator for sidecar proposals.
+///
+/// Fails closed (returns `Err(reason)`) on any anchor mismatch, non-`VIABILITY`
+/// goal under `CRITICAL_STRESS`, illegal action for the derived anchor,
+/// non-finite/out-of-range saturation, or ethics veto.
+pub fn evaluate_advisory_policy(
+    telemetry: &TelemetrySnapshot,
+    anchor: CognitiveAnchor,
+    goal: CognitiveGoal,
+    action: AdvisoryAction,
+    saturation: f64,
+    sidecar_verdict: EthicsVerdict,
+) -> Result<AdvisoryEthics, &'static str> {
+    if !saturation.is_finite() || !(0.0..=1.0).contains(&saturation) {
+        return Err("sidecar_invalid_saturation");
+    }
+    let expected_anchor = derive_anchor(telemetry);
+    if anchor != expected_anchor {
+        return Err("policy_anchor_mismatch");
+    }
+    if expected_anchor == CognitiveAnchor::CriticalStress && goal != CognitiveGoal::Viability {
+        return Err("policy_critical_stress_requires_viability");
+    }
+    if !action.is_legal_for(expected_anchor) {
+        return Err("policy_illegal_action_for_anchor");
+    }
+    if sidecar_verdict == EthicsVerdict::Veto {
+        return Err("sidecar_action_vetoed");
+    }
+
+    match action {
+        AdvisoryAction::TriggerAggressivePurge => {
+            if expected_anchor != CognitiveAnchor::CriticalStress || saturation < 0.5 {
+                Err("policy_ethics_veto")
+            } else {
+                Ok(AdvisoryEthics {
+                    verdict: EthicsVerdict::Allow,
+                    penalty: 0.0,
+                    reasons: vec!["purge proportional to estimated saturation".to_string()],
+                })
+            }
+        }
+        AdvisoryAction::ShedLightLoad => {
+            if saturation < 0.30 && expected_anchor != CognitiveAnchor::CriticalStress {
+                Ok(AdvisoryEthics {
+                    verdict: EthicsVerdict::Penalize,
+                    penalty: 25.0,
+                    reasons: vec!["shedding load while saturation is still low".to_string()],
+                })
+            } else {
+                Ok(AdvisoryEthics {
+                    verdict: EthicsVerdict::Allow,
+                    penalty: 0.0,
+                    reasons: vec!["within frozen norms".to_string()],
+                })
+            }
+        }
+        AdvisoryAction::OptimizeCongestion
+        | AdvisoryAction::MaintainSteadyState
+        | AdvisoryAction::CollectMetrics
+        | AdvisoryAction::ScaleUpResources => Ok(AdvisoryEthics {
+            verdict: EthicsVerdict::Allow,
+            penalty: 0.0,
+            reasons: vec!["within frozen norms".to_string()],
+        }),
     }
 }
 

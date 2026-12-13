@@ -1,13 +1,17 @@
 import copy
 import importlib.metadata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import Any, Dict, Protocol, runtime_checkable
 
 
 @runtime_checkable
 class RestorableLayer(Protocol):
-    """Protocol for registered layer plugins that support state restoration."""
+    """Protocol for registered layer plugins that support state capture and restoration."""
+
+    def capture_state(self) -> Any:
+        """Captures and returns the layer's current live state."""
+        ...
 
     def restore_state(self, state: Any) -> None:
         """Restores the layer to the provided checkpoint state."""
@@ -59,6 +63,10 @@ class Registry:
         """
         self._plugins[name] = plugin_class
 
+    def has_plugin(self, name: str) -> bool:
+        """Returns True if a plugin with the given name is registered."""
+        return name in self._plugins
+
     def resolve(self, name: str) -> Any:
         """
         Resolves and returns a registered plugin.
@@ -67,20 +75,60 @@ class Registry:
             raise KeyError(f"Plugin '{name}' not found in registry.")
         return self._plugins[name]
 
+    def capture_layers(self, layer_names: Iterable[str]) -> Dict[str, Any]:
+        """
+        Validates all target plugins implement RestorableLayer and returns a
+        deep-copied snapshot of their current live states.
+        """
+        targets: list[tuple[str, RestorableLayer]] = []
+        for layer_name in layer_names:
+            plugin = self.resolve(layer_name)
+            if not isinstance(plugin, RestorableLayer):
+                raise TypeError(
+                    f"Plugin '{layer_name}' does not implement RestorableLayer."
+                )
+            targets.append((layer_name, plugin))
+        return {
+            layer_name: _clone_state(plugin.capture_state())
+            for layer_name, plugin in targets
+        }
+
     def restore_layers(self, layer_states: Mapping[str, Any]) -> None:
         """
-        Validates all target plugins and applies deep-copied states to every layer
-        in layer_states. Raises KeyError if a layer is missing or TypeError if a
-        plugin does not implement RestorableLayer, without mutating any layer.
+        Validates all target plugins, captures a pre-restore snapshot, and
+        applies deep-copied states to every layer in layer_states. If any layer
+        raises during restore_state(), previously mutated layers are compensated
+        back to their pre-restore snapshot before re-raising.
         """
-        targets: list[tuple[RestorableLayer, Any]] = []
+        targets: list[tuple[str, RestorableLayer, Any]] = []
         for layer_name, state in layer_states.items():
             plugin = self.resolve(layer_name)
             if not isinstance(plugin, RestorableLayer):
                 raise TypeError(
                     f"Plugin '{layer_name}' does not implement RestorableLayer."
                 )
-            targets.append((plugin, _clone_state(state)))
+            targets.append((layer_name, plugin, _clone_state(state)))
 
-        for plugin, state_copy in targets:
-            plugin.restore_state(state_copy)
+        pre_states: Dict[str, Any] = {
+            layer_name: _clone_state(plugin.capture_state())
+            for layer_name, plugin, _ in targets
+        }
+
+        applied: list[tuple[str, RestorableLayer]] = []
+        for layer_name, plugin, state_copy in targets:
+            try:
+                plugin.restore_state(state_copy)
+            except Exception as exc:
+                comp_errors: list[str] = []
+                for comp_name, comp_plugin in reversed(applied):
+                    try:
+                        comp_plugin.restore_state(_clone_state(pre_states[comp_name]))
+                    except Exception as comp_exc:
+                        comp_errors.append(f"{comp_name}: {comp_exc}")
+                if comp_errors:
+                    raise RuntimeError(
+                        f"Restore of layer '{layer_name}' failed ({exc}) and "
+                        f"compensation errors occurred: {'; '.join(comp_errors)}"
+                    ) from exc
+                raise
+            applied.append((layer_name, plugin))

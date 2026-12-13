@@ -198,7 +198,7 @@ pub struct TaskAgiMetrics {
 }
 
 impl TaskAgiMetrics {
-    pub fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
+    fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
         let prev = AgiStateMetrics {
             safety_e6: self.prev_safety_e6,
             utility_e6: self.prev_utility_e6,
@@ -209,6 +209,21 @@ impl TaskAgiMetrics {
             utility_e6: self.next_utility_e6,
             capability_e6: self.next_capability_e6,
         };
+        let perturbed = self
+            .perturbation_radius_e6
+            .map(|radius_e6| AgiPerturbedStateMetrics {
+                state: next,
+                radius_e6,
+            });
+        let rsi_step_delta = self.rsi_step_delta.map(|rsi| AgiRsiStepDeltaMetrics {
+            weight_norm_e6: rsi.weight_norm_e6,
+            loss_before_e6: rsi.loss_before_e6,
+            loss_after_e6: rsi.loss_after_e6,
+            entropy_e6: rsi.entropy_e6,
+            min_entropy_e6: rsi.min_entropy_e6,
+            max_entropy_e6: rsi.max_entropy_e6,
+            max_loss_delta_e6: rsi.max_loss_delta_e6,
+        });
         AgiAuthorizationMetrics {
             transition: AgiTransitionMetrics {
                 prev,
@@ -216,21 +231,8 @@ impl TaskAgiMetrics {
                 next,
                 next_violations: self.next_violations,
             },
-            perturbed: self
-                .perturbation_radius_e6
-                .map(|radius_e6| AgiPerturbedStateMetrics {
-                    state: next,
-                    radius_e6,
-                }),
-            rsi_step_delta: self.rsi_step_delta.map(|d| AgiRsiStepDeltaMetrics {
-                weight_norm_e6: d.weight_norm_e6,
-                loss_before_e6: d.loss_before_e6,
-                loss_after_e6: d.loss_after_e6,
-                entropy_e6: d.entropy_e6,
-                min_entropy_e6: d.min_entropy_e6,
-                max_entropy_e6: d.max_entropy_e6,
-                max_loss_delta_e6: d.max_loss_delta_e6,
-            }),
+            perturbed,
+            rsi_step_delta,
         }
     }
 }
@@ -325,7 +327,7 @@ where
         )
     })?;
 
-    let explicit_agi_metrics = report
+    let agi_metrics = report
         .agi_metrics
         .map(TaskAgiMetrics::into_authorization_metrics)
         .ok_or_else(|| {
@@ -342,8 +344,8 @@ where
             )
         })?;
 
-    // Enforce the formal gate fail-closed before committing.
-    if let Err(err) = state.agi_gate.check(&explicit_agi_metrics) {
+    // Enforce the Lean 4 AGIKernel formal gate fail-closed before committing or authorizing.
+    if let Err(err) = state.agi_gate.check(&agi_metrics) {
         return Err(agi_gate_error_to_http(err, locale));
     }
 
@@ -392,8 +394,6 @@ where
             ));
         }
     };
-
-    let _ = &explicit_agi_metrics;
 
     let binding = e.profile.binding();
     let cap_expires = u64::try_from(admission.intent.claimed_created_at)

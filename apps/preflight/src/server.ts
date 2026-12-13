@@ -8,6 +8,7 @@ import express from 'express';
 import preflightScriptContent from '../../../verification/preflight/arkhe_preflight.py';
 import preflightVersionManifest from '../../../verification/preflight/version.json';
 import { preflightApi } from './preflight-api';
+import { OFFLINE_CSP as CONTENT_SECURITY_POLICY, securityHeadersMiddleware } from './security-headers';
 import { solanaApi } from './solana-api';
 import {join} from 'node:path';
 
@@ -16,6 +17,8 @@ const browserDistFolder = join(import.meta.dirname, '../browser');
 const app = express();
 const angularApp = new AngularNodeAppEngine({ allowedHosts: ['127.0.0.1', 'localhost'] });
 
+export { CONTENT_SECURITY_POLICY };
+
 app.use((req, res, next) => {
   const host = (req.hostname || '').toLowerCase();
   if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(host)) {
@@ -23,6 +26,8 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+app.use(securityHeadersMiddleware);
 
 app.use(express.json({limit: '25mb'}));
 

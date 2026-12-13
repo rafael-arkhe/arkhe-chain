@@ -345,7 +345,6 @@ impl<R: PolicyResolver> Runtime<R> {
         X: AsyncCapabilityExecutor,
     {
         // Layer 1: Bounded cognitive proposal (never holds execution authority).
-        let _telemetry_for_metrics = telemetry.clone();
         let evaluation = self
             .evaluate_cognitive_proposal_async(bridge, intent.clone(), telemetry, policy.clone())
             .await;

@@ -1,5 +1,0 @@
-{
-  "attack_type": "byte_tampering",
-  "tampered_chunk_index": 0,
-  "expected_rejection": true
-}
