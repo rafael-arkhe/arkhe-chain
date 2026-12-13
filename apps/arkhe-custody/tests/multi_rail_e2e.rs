@@ -603,6 +603,21 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
     let mut bad_btc = bundle.clone();
     bad_btc.bitcoin_anchor.as_mut().unwrap().broadcast = false;
     assert!(verify_custody_bundle_offline(&bad_btc, &trust).is_err());
+
+    // Non-empty ocsp_responses_der_b64 must be rejected fail-closed with unsupported-collateral error.
+    let mut with_ocsp = bundle.clone();
+    with_ocsp
+        .revocation_collateral
+        .ocsp_responses_der_b64
+        .push(STANDARD.encode([
+            0x30, 0x09, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        ]));
+    let ocsp_err = verify_custody_bundle_offline(&with_ocsp, &trust)
+        .expect_err("offline verification must reject non-empty ocsp_responses_der_b64");
+    assert!(
+        ocsp_err.to_string().to_lowercase().contains("ocsp"),
+        "expected unsupported OCSP collateral error, got: {ocsp_err}"
+    );
 }
 
 #[tokio::test]
@@ -732,4 +747,167 @@ async fn revoked_tsa_leaf_in_crl_is_rejected_at_seal_and_offline() {
     kms_handle.abort();
     crl_handle.abort();
     tsa_handle.abort();
+}
+
+#[tokio::test]
+async fn commit_fails_closed_with_tsa_error_when_trust_anchors_empty() {
+    let snapshot_sk = SigningKey::from_bytes(&[0x81; 32]);
+    let snapshot_trust =
+        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
+    let kms_sk = SigningKey::from_bytes(&[0x82; 32]);
+
+    let kms_sk_srv = kms_sk.clone();
+    let kms_router = Router::new().route(
+        "/v1/sign",
+        post(move |Json(body): Json<Value>| {
+            let sk = kms_sk_srv.clone();
+            async move {
+                let digest = STANDARD
+                    .decode(body["digest_b64"].as_str().unwrap())
+                    .unwrap();
+                let sig = sk.sign(&digest);
+                Json(json!({
+                    "signature_b64": STANDARD.encode(sig.to_bytes()),
+                    "key_id": "kms-key-01"
+                }))
+            }
+        }),
+    );
+    let (kms_base, kms_handle) = spawn_axum(kms_router).await;
+
+    let root_seed = [0x83u8; 32];
+    let leaf_seed = [0x84u8; 32];
+    let not_before = 1_760_000_000u64;
+    let not_after = 1_800_000_000u64;
+    let gen_time = 1_770_000_000u64;
+
+    let crl_bytes_holder: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let crl_holder_srv = Arc::clone(&crl_bytes_holder);
+    let crl_router = Router::new().route(
+        "/tsa.crl",
+        get(move || {
+            let holder = Arc::clone(&crl_holder_srv);
+            async move {
+                let bytes = holder.lock().unwrap().clone();
+                ([(header::CONTENT_TYPE, "application/pkix-crl")], bytes)
+            }
+        }),
+    );
+    let (crl_base, crl_handle) = spawn_axum(crl_router).await;
+    let crl_url = format!("{crl_base}/tsa.crl");
+
+    let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_from_seeds(
+        &root_seed,
+        &leaf_seed,
+        not_before,
+        not_after,
+        Some(&crl_url),
+    )
+    .unwrap();
+    let clean_crl_der = build_p256_crl_der(
+        &root_cert_der,
+        &root_seed,
+        gen_time - 60,
+        gen_time + 86_400,
+        &[],
+    )
+    .unwrap();
+    *crl_bytes_holder.lock().unwrap() = clean_crl_der;
+
+    let root_for_tsa = root_cert_der.clone();
+    let leaf_for_tsa = leaf_cert_der.clone();
+    let tsa_router = Router::new().route(
+        "/tsa",
+        post(move |body: Bytes| {
+            let root = root_for_tsa.clone();
+            let leaf = leaf_for_tsa.clone();
+            async move {
+                let imprint = extract_tsq_imprint(&body);
+                let token_der = build_rfc3161_cms_token_from_seed(
+                    &imprint,
+                    3,
+                    gen_time,
+                    &leaf_seed,
+                    &[leaf, root],
+                )
+                .unwrap();
+                let resp_der = build_rfc3161_cms_resp_der(&token_der);
+                (
+                    [(header::CONTENT_TYPE, "application/timestamp-reply")],
+                    resp_der,
+                )
+            }
+        }),
+    );
+    let (tsa_base, tsa_handle) = spawn_axum(tsa_router).await;
+
+    // Empty tsa_trust_anchors_der with verify_tsa_on_commit = true MUST fail closed with CustodyError::Tsa.
+    let service = CustodyService::new(
+        Arc::new(InMemoryCustodyStore::default()),
+        snapshot_trust,
+        Arc::new(
+            HttpKmsCheckpointSigner::new(
+                format!("{kms_base}/v1/sign"),
+                "tok",
+                "kms-key-01",
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        ),
+        Arc::new(
+            HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
+        ),
+        Vec::new(),
+        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        None,
+        None,
+    );
+
+    let req = make_signed_commit_request(&snapshot_sk);
+    let err = service
+        .commit(req)
+        .await
+        .expect_err("commit must fail closed when tsa_trust_anchors_der is empty");
+    assert!(
+        matches!(err, arkhe_custody::CustodyError::Tsa(_)),
+        "expected CustodyError::Tsa, got: {err:?}"
+    );
+
+    kms_handle.abort();
+    crl_handle.abort();
+    tsa_handle.abort();
+}
+
+#[tokio::test]
+async fn revocation_fetcher_fails_closed_without_cdp_crl_when_collateral_required() {
+    use arkhe_custody::revocation::RevocationFetcher;
+
+    let root_seed = [0x91u8; 32];
+    let leaf_seed = [0x92u8; 32];
+    let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_from_seeds(
+        &root_seed,
+        &leaf_seed,
+        1_760_000_000,
+        1_800_000_000,
+        None,
+    )
+    .unwrap();
+    let token_der = build_rfc3161_cms_token_from_seed(
+        &[0xaa; 32],
+        4,
+        1_770_000_000,
+        &leaf_seed,
+        &[leaf_cert_der, root_cert_der],
+    )
+    .unwrap();
+
+    let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+    let err = fetcher
+        .fetch_for_cms_token(&token_der)
+        .await
+        .expect_err("require_collateral=true must fail closed when no CDP CRL is present");
+    assert!(
+        matches!(err, arkhe_custody::CustodyError::Revocation(_)),
+        "expected CustodyError::Revocation, got: {err:?}"
+    );
 }

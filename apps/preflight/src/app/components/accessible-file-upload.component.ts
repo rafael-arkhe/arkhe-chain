@@ -1,8 +1,56 @@
-import {ChangeDetectionStrategy, Component, ElementRef, input, output, signal, viewChild} from '@angular/core';
+import {ChangeDetectionStrategy, Component, input, output, signal} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {PreflightIconName} from '../icons/preflight-icons';
 
 let nextUploadInputId = 0;
+
+const AUDIO_EXTENSIONS = new Set([
+  '.wav',
+  '.wave',
+  '.mp3',
+  '.flac',
+  '.m4a',
+  '.mp4',
+  '.aac',
+  '.ogg',
+  '.opus',
+  '.aif',
+  '.aiff',
+]);
+
+export function matchesFileAccept(file: File, accept: string): boolean {
+  const tokens = accept
+    .split(',')
+    .map(t => t.trim().toLowerCase())
+    .filter(Boolean);
+  if (tokens.length === 0 || tokens.includes('*/*')) {
+    return true;
+  }
+
+  const fileName = (file.name || '').toLowerCase();
+  const fileType = (file.type || '').toLowerCase();
+
+  for (const token of tokens) {
+    if (token.startsWith('.')) {
+      if (fileName.endsWith(token)) return true;
+    } else if (token.endsWith('/*')) {
+      const prefix = token.slice(0, -1); // e.g. "audio/"
+      if (fileType.startsWith(prefix)) return true;
+      if (prefix === 'audio/') {
+        for (const ext of AUDIO_EXTENSIONS) {
+          if (fileName.endsWith(ext)) return true;
+        }
+      }
+    } else {
+      if (fileType === token) return true;
+      if (token === 'application/json' && (fileType === 'text/json' || fileName.endsWith('.json'))) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
 
 @Component({
   selector: 'app-accessible-file-upload',
@@ -10,85 +58,77 @@ let nextUploadInputId = 0;
   imports: [MatIconModule],
   template: `
     @if (variant() === 'dropzone') {
-      <div
-        role="button"
-        tabindex="0"
-        data-testid="landing-dropzone"
-        [attr.aria-label]="ariaLabel() || heading()"
-        [attr.aria-describedby]="inputId() + '-desc'"
-        [attr.aria-disabled]="disabled() ? 'true' : null"
-        (dragenter)="onDragOver($event)"
+      <section
+        [attr.aria-label]="ariaLabel()"
+        data-testid="landing-intake-dropzone"
+        (dragenter)="onDragEnter($event)"
         (dragover)="onDragOver($event)"
         (dragleave)="onDragLeave($event)"
         (drop)="onDrop($event)"
-        (click)="openFileDialog()"
-        (keydown)="onDropzoneKeydown($event)"
-        class="rounded-xl border border-dashed px-6 py-7 flex flex-col items-center justify-center text-center transition-all cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:outline-offset-2 focus-visible:ring-2 focus-visible:ring-cyan-400/40"
-        [class.border-cyan-400]="isDragOver()"
-        [class.bg-cyan-950/30]="isDragOver()"
-        [class.ring-2]="isDragOver()"
-        [class.ring-cyan-400/30]="isDragOver()"
-        [class.border-cyan-500/50]="!isDragOver()"
-        [class.bg-slate-950/60]="!isDragOver()"
-        [class.hover:border-cyan-400]="!isDragOver()"
-        [class.hover:bg-slate-950/80]="!isDragOver()">
-        <div
-          class="w-11 h-11 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 mb-3 transition-transform"
-          [class.scale-110]="isDragOver()">
-          <mat-icon class="text-[24px]" aria-hidden="true" [svgIcon]="icon()"></mat-icon>
+        class="rounded-2xl border border-dashed backdrop-blur-md px-5 py-3 flex flex-col sm:flex-row items-center justify-between gap-4 transition-colors"
+        [class.border-cyan-400]="isDragging()"
+        [class.bg-cyan-950/30]="isDragging()"
+        [class.border-cyan-500/50]="!isDragging()"
+        [class.bg-slate-900/60]="!isDragging()"
+        [class.hover:border-cyan-400/80]="!isDragging()">
+        <div class="flex items-center gap-3.5 min-w-0">
+          <div class="w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
+            <mat-icon class="text-[20px]" aria-hidden="true" [svgIcon]="icon()"></mat-icon>
+          </div>
+          <div class="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3 min-w-0">
+            <p class="text-sm text-slate-100 font-medium">
+              {{ isDragging() ? 'Solte os arquivos aqui para iniciar a verificação' : dropHint() }}
+            </p>
+            @if (formatHint()) {
+              <span class="text-[11px] font-mono text-slate-300 bg-slate-950/80 border border-slate-700/70 px-2 py-0.5 rounded-lg w-fit shrink-0">
+                {{ formatHint() }}
+              </span>
+            }
+          </div>
         </div>
 
-        <h2 class="text-lg sm:text-xl font-semibold text-white tracking-tight mb-1.5">
-          {{ isDragOver() ? 'Solte os arquivos para verificar localmente' : heading() }}
-        </h2>
-
-        <p [id]="inputId() + '-desc'" class="text-sm text-slate-400 max-w-2xl mb-4">
-          {{ subtitle() }}
-        </p>
-
-        <span
-          class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800/90 border border-cyan-500/45 text-cyan-300 hover:bg-cyan-500/15 transition-colors text-sm font-medium">
-          <mat-icon class="text-[18px]" aria-hidden="true" svgIcon="folder_open"></mat-icon>
-          <span>{{ buttonLabel() }}</span>
-        </span>
-
-        <input
-          #fileInput
-          type="file"
-          [id]="inputId()"
-          [attr.accept]="accept()"
-          [attr.multiple]="multiple() ? '' : null"
-          [disabled]="disabled()"
-          tabindex="-1"
-          class="sr-only"
-          (click)="$event.stopPropagation()"
-          (change)="onFileChange($event)" />
-
-        <span class="sr-only" role="status" aria-live="polite">{{ statusAnnouncement() }}</span>
-      </div>
+        <label
+          [attr.for]="inputId()"
+          [attr.title]="tooltip()"
+          class="shrink-0 relative px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-within:outline-2 focus-within:outline-cyan-400 focus-within:outline-offset-2 focus-visible:outline-2 focus-visible:outline-cyan-400">
+          <mat-icon class="text-sm text-cyan-400" aria-hidden="true" [svgIcon]="icon()"></mat-icon>
+          <span>{{ label() }}</span>
+          @if (srLabelSuffix()) {
+            <span class="sr-only"> {{ srLabelSuffix() }}</span>
+          }
+          <input
+            type="file"
+            [id]="inputId()"
+            [attr.accept]="accept()"
+            [multiple]="multiple()"
+            class="sr-only"
+            (change)="onFileChange($event)" />
+        </label>
+      </section>
     } @else {
       <label
         [attr.for]="inputId()"
         [attr.title]="tooltip()"
-        (dragenter)="onDragOver($event)"
+        (dragenter)="onDragEnter($event)"
         (dragover)="onDragOver($event)"
         (dragleave)="onDragLeave($event)"
         (drop)="onDrop($event)"
-        class="relative px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-within:outline-2 focus-within:outline-cyan-400 focus-within:outline-offset-2 transition-colors"
-        [class.ring-2]="isDragOver()"
-        [class.ring-cyan-400]="isDragOver()">
+        class="relative px-3 py-2 rounded-xl text-slate-200 text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors focus-within:outline-2 focus-within:outline-cyan-400 focus-within:outline-offset-2 focus-visible:outline-2 focus-visible:outline-cyan-400"
+        [class.bg-cyan-950/60]="isDragging()"
+        [class.ring-2]="isDragging()"
+        [class.ring-cyan-400]="isDragging()"
+        [class.bg-slate-800]="!isDragging()"
+        [class.hover:bg-slate-700]="!isDragging()">
         <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="icon()"></mat-icon>
         <span>{{ label() }}</span>
         @if (srLabelSuffix()) {
           <span class="sr-only"> {{ srLabelSuffix() }}</span>
         }
         <input
-          #fileInput
           type="file"
           [id]="inputId()"
           [attr.accept]="accept()"
-          [attr.multiple]="multiple() ? '' : null"
-          [disabled]="disabled()"
+          [multiple]="multiple()"
           class="sr-only"
           (change)="onFileChange($event)" />
       </label>
@@ -102,7 +142,10 @@ export class AccessibleFileUploadComponent {
   readonly tooltip = input<string>('Substituir por arquivo local');
   readonly accept = input<string>('audio/*');
   readonly multiple = input<boolean>(false);
-  readonly disabled = input<boolean>(false);
+  readonly variant = input<'button' | 'dropzone'>('button');
+  readonly dropHint = input<string>('Arraste áudio ou Ledger JSON aqui para verificação rápida');
+  readonly formatHint = input<string>('WAV · MP3 · FLAC · JSON');
+  readonly ariaLabel = input<string>('Área de importação rápida de arquivos de áudio e Ledger JSON');
   readonly icon = input<PreflightIconName>('upload_file');
   readonly inputId = input<string>(`accessible-file-upload-${++nextUploadInputId}`);
   readonly heading = input<string>('Arraste arquivos de áudio e Ledger JSON para verificar localmente');
@@ -114,85 +157,77 @@ export class AccessibleFileUploadComponent {
 
   readonly fileSelected = output<Event>();
   readonly filesSelected = output<File[]>();
+  readonly unsupportedFilesDropped = output<string[]>();
 
-  readonly isDragOver = signal<boolean>(false);
-  readonly statusAnnouncement = signal<string>('');
+  readonly isDragging = signal<boolean>(false);
 
-  readonly fileInputRef = viewChild<ElementRef<HTMLInputElement>>('fileInput');
-
-  openFileDialog(): void {
-    if (this.disabled()) return;
-    this.fileInputRef()?.nativeElement.click();
-  }
-
-  onDropzoneKeydown(event: KeyboardEvent): void {
-    if (this.disabled()) return;
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      this.openFileDialog();
-    }
+  onDragEnter(event: DragEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    this.isDragging.set(true);
   }
 
   onDragOver(event: DragEvent): void {
-    if (this.disabled()) return;
     event.preventDefault();
     event.stopPropagation();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = 'copy';
     }
-    if (!this.isDragOver()) {
-      this.isDragOver.set(true);
+    if (!this.isDragging()) {
+      this.isDragging.set(true);
     }
   }
 
   onDragLeave(event: DragEvent): void {
     event.preventDefault();
     event.stopPropagation();
-    const currentTarget = event.currentTarget as HTMLElement | null;
-    const relatedTarget = event.relatedTarget as Node | null;
-    if (currentTarget && relatedTarget && currentTarget.contains(relatedTarget)) {
+    const current = event.currentTarget as HTMLElement | null;
+    const related = event.relatedTarget as Node | null;
+    if (current && related && current.contains(related)) {
       return;
     }
-    this.isDragOver.set(false);
+    this.isDragging.set(false);
   }
 
   onDrop(event: DragEvent): void {
-    if (this.disabled()) return;
     event.preventDefault();
     event.stopPropagation();
-    this.isDragOver.set(false);
+    this.isDragging.set(false);
 
-    const droppedFiles = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
-    if (droppedFiles.length === 0) return;
+    const fileList = event.dataTransfer?.files;
+    if (!fileList || fileList.length === 0) return;
 
-    const files = this.multiple() ? droppedFiles : [droppedFiles[0]];
-    this.statusAnnouncement.set(
-      files.length === 1
-        ? `Arquivo recebido: ${files[0].name}`
-        : `${files.length} arquivos recebidos para verificação local`
-    );
-    this.filesSelected.emit(files);
+    const allFiles = Array.from(fileList);
+    const accepted: File[] = [];
+    const rejected: string[] = [];
+
+    for (const file of allFiles) {
+      if (matchesFileAccept(file, this.accept())) {
+        accepted.push(file);
+      } else {
+        rejected.push(file.name);
+      }
+    }
+
+    if (rejected.length > 0) {
+      this.unsupportedFilesDropped.emit(rejected);
+    }
+
+    if (accepted.length === 0) return;
+
+    const toEmit = this.multiple() ? accepted : [accepted[0]];
+    this.filesSelected.emit(toEmit);
   }
 
   onFileChange(event: Event): void {
     this.fileSelected.emit(event);
     const inputEl = event.target as HTMLInputElement | null;
-    const picked = inputEl?.files ? Array.from(inputEl.files) : [];
-    if (picked.length > 0) {
-      this.statusAnnouncement.set(
-        picked.length === 1
-          ? `Arquivo selecionado: ${picked[0].name}`
-          : `${picked.length} arquivos selecionados para verificação local`
-      );
-      this.filesSelected.emit(picked);
-    }
-    // Reset input value so re-selecting the exact same file still fires change
-    if (inputEl && 'value' in inputEl) {
-      try {
-        inputEl.value = '';
-      } catch {
-        // Ignore in synthetic test events with readonly value
-      }
+    const fileList = inputEl?.files;
+    if (!fileList || fileList.length === 0) return;
+
+    const accepted = Array.from(fileList).filter(f => matchesFileAccept(f, this.accept()));
+    if (accepted.length > 0) {
+      this.filesSelected.emit(this.multiple() ? accepted : [accepted[0]]);
     }
   }
 }

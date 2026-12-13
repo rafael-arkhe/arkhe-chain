@@ -1,30 +1,42 @@
 import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild, viewChildren} from '@angular/core';
-import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
-import {
-  ArkheTabDirective,
-  ArkheTabListDirective,
-  ArkheTabPanelDirective,
-} from '@arkhe/preflight-a11y';
 import {
   ArkheLedger,
   C2PAManifestDetail,
   GoldenVectorResult,
+  JumbfScanResult,
   PreflightCheck,
   PreflightVerificationReport,
   TrustPolicy,
   VerificationMode
 } from './models/arkhe.types';
-import {ArkheVerifierService, RegisteredAudioResult} from './services/arkhe-verifier.service';
 import {C2PAVerifiedStatus} from './services/preflight-verifier-core';
+import {
+  ClopperPearsonResult,
+  LocalJumbfNotice,
+  MmrEdgeVisual,
+  MmrMountainResult,
+  MmrNodeVisual,
+  MmrSvgVisual
+} from './models/tab-views.types';
+import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, base58Encode} from './services/crypto-utils';
-import {AccessibleFileUploadComponent} from './components/accessible-file-upload.component';
-import {AccessibleDialogComponent} from './components/accessible-dialog.component';
 import {PREFLIGHT_VERSION} from './preflight-version';
+import {CockpitTabComponent} from './components/cockpit-tab.component';
+import {AudioTabComponent} from './components/audio-tab.component';
+import {MatrixTabComponent} from './components/matrix-tab.component';
+import {MmrTabComponent} from './components/mmr-tab.component';
+import {C2paTabComponent} from './components/c2pa-tab.component';
+import {SolanaTabComponent} from './components/solana-tab.component';
+import {CalibrationTabComponent} from './components/calibration-tab.component';
+import {SelftestTabComponent} from './components/selftest-tab.component';
+import {EditorTabComponent} from './components/editor-tab.component';
+
+export type {MmrEdgeVisual, MmrNodeVisual};
 
 export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
 
@@ -39,58 +51,20 @@ export type NavTab =
   | 'selftest' 
   | 'editor';
 
-export interface MmrNodeVisual {
-  id: string;
-  label: string;
-  x: number;
-  y: number;
-  height: number;
-  isPeak: boolean;
-  isInPath: boolean;
-  isTargetLeaf: boolean;
-}
-
-export interface MmrEdgeVisual {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-}
-
-export interface IntakeMessage {
-  id: string;
-  severity: 'error' | 'warning' | 'info';
-  title: string;
-  detail: string;
-}
-
-export const MAX_LOCAL_AUDIO_BYTES = 100 * 1024 * 1024; // 100 MB safe browser memory threshold
-export const MAX_LOCAL_JSON_BYTES = 10 * 1024 * 1024;   // 10 MB safe JSON ledger threshold
-
-const AUDIO_FILE_EXTENSIONS = new Set([
-  '.wav',
-  '.mp3',
-  '.flac',
-  '.ogg',
-  '.m4a',
-  '.aac',
-  '.opus',
-  '.webm',
-  '.aiff',
-  '.aif',
-]);
-
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
   imports: [
-    CommonModule,
     MatIconModule,
-    ArkheTabListDirective,
-    ArkheTabDirective,
-    ArkheTabPanelDirective,
-    AccessibleFileUploadComponent,
-    AccessibleDialogComponent,
+    CockpitTabComponent,
+    AudioTabComponent,
+    MatrixTabComponent,
+    MmrTabComponent,
+    C2paTabComponent,
+    SolanaTabComponent,
+    CalibrationTabComponent,
+    SelftestTabComponent,
+    EditorTabComponent
   ],
   templateUrl: './app.html',
   styleUrl: './app.css',
@@ -151,14 +125,11 @@ export class App {
   readonly audioBBytes = signal<Uint8Array | null>(this.scenarios()[0].audioBBytes);
   readonly audioAComputedSha = signal<string>('—');
   readonly audioBComputedSha = signal<string>('—');
-  readonly audioASource = signal<'demo' | 'local'>('demo');
-  readonly audioBSource = signal<'demo' | 'local'>('demo');
-
-  // Landing intake & accessibility state
-  readonly intakeMessages = signal<IntakeMessage[]>([]);
-  readonly liveAnnouncement = signal<string>('');
-  readonly scenariosExpanded = signal<boolean>(false);
-  private intakeMessageSeq = 0;
+  readonly audioAJumbfScan = signal<JumbfScanResult | null>(null);
+  readonly audioBJumbfScan = signal<JumbfScanResult | null>(null);
+  readonly audioAIsLocalUpload = signal<boolean>(false);
+  readonly audioBIsLocalUpload = signal<boolean>(false);
+  readonly intakeAudioTarget = signal<'A' | 'B'>('A');
 
   private audioAId: string | null = null;
   private audioBId: string | null = null;
@@ -177,10 +148,10 @@ export class App {
   private playbackTimer: ReturnType<typeof setInterval> | null = null;
 
   // C2PA verified objects
-  readonly c2paAVerified = signal<{integrity: string; signature: string; hard_binding: string; trust: string}>(
+  readonly c2paAVerified = signal<C2PAVerifiedStatus>(
     this.scenarios()[0].c2paAVerified
   );
-  readonly c2paBVerified = signal<{integrity: string; signature: string; hard_binding: string; trust: string}>(
+  readonly c2paBVerified = signal<C2PAVerifiedStatus>(
     this.scenarios()[0].c2paBVerified
   );
   readonly c2paAManifestDetail = signal<C2PAManifestDetail | null>(
@@ -189,6 +160,33 @@ export class App {
   readonly c2paBManifestDetail = signal<C2PAManifestDetail | null>(
     this.scenarios()[0].c2paBVerified.manifestDetail ?? null
   );
+
+  readonly localJumbfNotices = computed<LocalJumbfNotice[]>(() => {
+    const notices: LocalJumbfNotice[] = [];
+    if (this.audioAIsLocalUpload()) {
+      const scanA = this.audioAJumbfScan();
+      if (scanA) {
+        notices.push({
+          target: 'A',
+          fileName: this.audioAName(),
+          scan: scanA,
+          status: this.c2paAVerified()
+        });
+      }
+    }
+    if (this.audioBIsLocalUpload()) {
+      const scanB = this.audioBJumbfScan();
+      if (scanB) {
+        notices.push({
+          target: 'B',
+          fileName: this.audioBName(),
+          scan: scanB,
+          status: this.c2paBVerified()
+        });
+      }
+    }
+    return notices;
+  });
 
   // Verification results
   readonly verificationReport = signal<PreflightVerificationReport | null>(null);
@@ -266,7 +264,7 @@ export class App {
   });
 
   // Clopper-Pearson live calculation
-  readonly cpUpperComputed = computed(() => {
+  readonly cpUpperComputed = computed<ClopperPearsonResult>(() => {
     const k = this.cpFailures();
     const n = this.cpTrials();
     const alpha = this.cpAlpha();
@@ -287,7 +285,7 @@ export class App {
   }
 
   // MMR Mountain Calculation & Visual Tree
-  readonly calcMountainResult = computed(() => {
+  readonly calcMountainResult = computed<MmrMountainResult>(() => {
     const idx = this.calcLeafIndex();
     const count = this.calcLeafCount();
     try {
@@ -323,7 +321,7 @@ export class App {
   });
 
   // Visual SVG Tree Nodes for MMR
-  readonly mmrSvgVisual = computed(() => {
+  readonly mmrSvgVisual = computed<MmrSvgVisual>(() => {
     const count = this.calcLeafCount();
     const targetLeaf = this.calcLeafIndex();
     const nodes: MmrNodeVisual[] = [];
@@ -418,6 +416,8 @@ export class App {
     return bytes ? (bytes.length / 1024).toFixed(1) : '0';
   });
 
+  readonly cliOutput = computed(() => this.generateCliOutput());
+
   constructor() {
     this.destroyRef.onDestroy(() => {
       this.clearJsonVerifyTimer();
@@ -430,6 +430,7 @@ export class App {
     });
     this.audioARegistration = this.registerAudioBuffer('A', this.audioABytes());
     this.audioBRegistration = this.registerAudioBuffer('B', this.audioBBytes());
+    void this.loadHealthMetadata();
     void this.executeVerification();
   }
 
@@ -456,36 +457,10 @@ export class App {
     this.activeTab.set(this.lastTabByGroup[group]);
   }
 
-  onGroupTabChange(tab: string) {
-    if (tab === 'verification' || tab === 'proofs' || tab === 'solana' || tab === 'tools') {
-      this.setGroup(tab);
+  onGroupTabChange(group: string) {
+    if (group === 'verification' || group === 'proofs' || group === 'solana' || group === 'tools') {
+      this.setGroup(group);
     }
-  }
-
-  toggleScenariosExpanded() {
-    this.scenariosExpanded.update(v => !v);
-  }
-
-  dismissIntakeMessage(id: string) {
-    this.intakeMessages.update(list => list.filter(item => item.id !== id));
-  }
-
-  formatShortSha(sha: string): string {
-    if (!sha || sha === '—' || sha.length <= 18) return sha || '—';
-    return `${sha.slice(0, 8)}...${sha.slice(-8)}`;
-  }
-
-  formatC2paBadge(status: C2PAVerifiedStatus): {label: string; tone: 'pass' | 'warn' | 'fail'} {
-    if (status.integrity === 'missing' || status.signature === 'missing') {
-      return {label: 'C2PA Ausente', tone: 'warn'};
-    }
-    if (status.integrity === 'valid' && status.signature === 'valid' && status.hard_binding === 'match') {
-      if (status.trust === 'trusted') {
-        return {label: 'C2PA Válido (Confiável)', tone: 'pass'};
-      }
-      return {label: 'C2PA Válido (Não Confiável)', tone: 'warn'};
-    }
-    return {label: 'C2PA Inválido', tone: 'fail'};
   }
 
   onGroupTabKeydown(event: KeyboardEvent, currentGroup: NavGroup) {
@@ -642,12 +617,14 @@ export class App {
     this.audioBBytes.set(found.audioBBytes);
     this.audioAName.set(found.audioAName);
     this.audioBName.set(found.audioBName);
+    this.audioAIsLocalUpload.set(false);
+    this.audioBIsLocalUpload.set(false);
+    this.audioAJumbfScan.set(null);
+    this.audioBJumbfScan.set(null);
     this.c2paAVerified.set(found.c2paAVerified);
     this.c2paBVerified.set(found.c2paBVerified);
-    this.c2paAManifestDetail.set(found.c2paAVerified.manifestDetail ?? null);
-    this.c2paBManifestDetail.set(found.c2paBVerified.manifestDetail ?? null);
-    this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes);
-    this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes);
+    this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes, false);
+    this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes, false);
     void this.executeVerification();
   }
 
@@ -809,205 +786,114 @@ export class App {
   async handleAudioFileUpload(target: 'A' | 'B', event: Event) {
     const input = event.target as HTMLInputElement;
     if (!input.files || input.files.length === 0) return;
-    await this.handleIntakeFiles([input.files[0]], target);
+    await this.loadLocalAudioFile(target, input.files[0]);
   }
 
-  async handleIntakeFiles(files: File[], explicitSlot?: 'A' | 'B' | 'ledger'): Promise<void> {
+  async handleAudioFilesDrop(target: 'A' | 'B', files: File[]) {
+    if (!files || files.length === 0) return;
+    await this.loadLocalAudioFile(target, files[0]);
+  }
+
+  async handleIntakeFiles(files: File[]) {
     if (!files || files.length === 0) return;
 
-    const messages: IntakeMessage[] = [];
     const jsonFiles: File[] = [];
     const audioFiles: File[] = [];
 
     for (const file of files) {
-      const kind = this.classifyIntakeFile(file);
-      if (kind === 'unsupported') {
-        messages.push(this.createIntakeMessage(
-          'error',
-          'Tipo de arquivo não suportado',
-          `O arquivo "${file.name}" não é um áudio suportado (.wav, .mp3, .flac, .ogg, .m4a) nem um Ledger JSON (.json).`
-        ));
-        continue;
-      }
-
-      if (explicitSlot === 'ledger' && kind !== 'json') {
-        messages.push(this.createIntakeMessage(
-          'error',
-          'Formato incompatível para Ledger JSON',
-          `O arquivo "${file.name}" não é um arquivo .json válido.`
-        ));
-        continue;
-      }
-
-      if ((explicitSlot === 'A' || explicitSlot === 'B') && kind !== 'audio') {
-        messages.push(this.createIntakeMessage(
-          'error',
-          `Formato incompatível para Alvo ${explicitSlot}`,
-          `O arquivo "${file.name}" não é um arquivo de áudio suportado.`
-        ));
-        continue;
-      }
-
-      const maxBytes = kind === 'json' ? MAX_LOCAL_JSON_BYTES : MAX_LOCAL_AUDIO_BYTES;
-      if (typeof file.size === 'number' && file.size > maxBytes) {
-        const limitMb = Math.round(maxBytes / (1024 * 1024));
-        messages.push(this.createIntakeMessage(
-          'error',
-          'Arquivo excede o limite de memória local',
-          `"${file.name}" excede o limite seguro de ${limitMb} MB para processamento offline no navegador.`
-        ));
-        continue;
-      }
-
-      if (kind === 'json') {
+      const name = (file.name || '').toLowerCase();
+      const type = (file.type || '').toLowerCase();
+      if (name.endsWith('.json') || type === 'application/json' || type === 'text/json') {
         jsonFiles.push(file);
       } else {
         audioFiles.push(file);
       }
     }
 
-    let stateChanged = false;
-    const summaryParts: string[] = [];
+    // Import JSON ledger first so subsequent audio SHA-256 / JUMBF checks compare against it
+    for (const jf of jsonFiles) {
+      await this.importLedgerJsonFile(jf);
+    }
 
-    // 1. Process JSON ledger files first so SHA-256 auto-routing matches the newly imported ledger
-    for (const jsonFile of jsonFiles) {
-      const rawText = await this.readFileAsText(jsonFile);
+    if (audioFiles.length === 1) {
+      await this.loadLocalAudioFile(this.intakeAudioTarget(), audioFiles[0]);
+    } else if (audioFiles.length >= 2) {
+      await this.loadLocalAudioFile('A', audioFiles[0]);
+      await this.loadLocalAudioFile('B', audioFiles[1]);
+    }
+  }
+
+  handleUnsupportedIntakeFiles(fileNames: string[]) {
+    if (!fileNames.length) return;
+    this.showToast(`Formato não suportado ignorado: ${fileNames.join(', ')}. Use áudio ou JSON.`);
+  }
+
+  async importLedgerJsonFile(file: File): Promise<boolean> {
+    this.clearJsonVerifyTimer();
+    try {
+      const rawText = await file.text();
       const {parsed, error} = this.verifier.parseJsonRejectingDuplicates(rawText);
-      if (error || !parsed) {
-        messages.push(this.createIntakeMessage(
-          'error',
-          `Falha ao importar Ledger JSON (${jsonFile.name})`,
-          error
-            ? `Erro de validação JSON: ${error}. O estado válido anterior foi preservado.`
-            : 'O arquivo JSON não pôde ser interpretado. O estado válido anterior foi preservado.'
-        ));
-        continue;
+      if (error) {
+        this.jsonError.set(`Erro ao importar ${file.name}: ${error}`);
+        this.showToast(`Ledger JSON rejeitado (${file.name}): ${error}`);
+        return false;
       }
 
-      if (!this.isValidArkheLedgerCandidate(parsed)) {
-        messages.push(this.createIntakeMessage(
-          'error',
-          `Estrutura de Ledger Arkhe inválida (${jsonFile.name})`,
-          'O JSON deve conter target_a, target_b, schema_version e trust_policy. O estado válido anterior foi preservado.'
-        ));
-        continue;
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        !(parsed as Record<string, unknown>)['target_a'] ||
+        !(parsed as Record<string, unknown>)['target_b']
+      ) {
+        const msg = 'Estrutura de Ledger Arkhe inválida (campos target_a e target_b obrigatórios).';
+        this.jsonError.set(msg);
+        this.showToast(msg);
+        return false;
       }
 
-      this.clearJsonVerifyTimer();
-      this.currentLedger.set(parsed);
-      this.rawJsonString.set(JSON.stringify(parsed, null, 2));
+      const ledger = parsed as ArkheLedger;
+      this.currentLedger.set(ledger);
+      this.rawJsonString.set(JSON.stringify(ledger, null, 2));
       this.jsonError.set(null);
-      this.ledgerFileName.set(jsonFile.name);
-      this.ledgerSource.set('local');
-      stateChanged = true;
-      summaryParts.push(`Ledger ${jsonFile.name}`);
+      void this.executeVerification();
+      this.showToast(`Ledger JSON importado: ${file.name}`);
+      return true;
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : 'Falha ao ler arquivo JSON.';
+      this.jsonError.set(msg);
+      this.showToast(`Falha ao importar JSON: ${msg}`);
+      return false;
     }
+  }
 
-    // 2. Process audio files inside the Web Worker (SHA-256 + WASM C2PA parsing)
-    if ((explicitSlot === 'A' || explicitSlot === 'B') && audioFiles.length > 0) {
-      const audioFile = audioFiles[0];
-      try {
-        const arrayBuffer = await audioFile.arrayBuffer();
-        const bytes = new Uint8Array(arrayBuffer);
-        if (explicitSlot === 'A') {
-          this.audioABytes.set(bytes);
-          this.audioAName.set(audioFile.name);
-          this.audioASource.set('local');
-          this.audioARegistration = this.registerAudioBuffer('A', bytes, 'local', audioFile.name);
-        } else {
-          this.audioBBytes.set(bytes);
-          this.audioBName.set(audioFile.name);
-          this.audioBSource.set('local');
-          this.audioBRegistration = this.registerAudioBuffer('B', bytes, 'local', audioFile.name);
-        }
-        stateChanged = true;
-        summaryParts.push(`Alvo ${explicitSlot}: ${audioFile.name}`);
-      } catch (err: unknown) {
-        const detail = err instanceof Error ? err.message : String(err);
-        messages.push(this.createIntakeMessage(
-          'error',
-          `Falha ao processar áudio (${audioFile.name})`,
-          detail
-        ));
-      }
+  async loadLocalAudioFile(target: 'A' | 'B', file: File) {
+    const arrayBuffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuffer);
 
-      this.intakeMessages.set(messages);
-      if (stateChanged) {
-        void this.executeVerification();
-        const summary = `Importado localmente: ${summaryParts.join(' · ')}`;
-        this.liveAnnouncement.set(summary);
-        this.showToast(summary);
-      } else if (messages.length > 0) {
-        this.liveAnnouncement.set(messages[0].title);
-      }
-      return;
-    }
+    // Clear static demo C2PA state immediately so uploaded audio never shows fake trusted status
+    const pendingStructuralStatus: C2PAVerifiedStatus = {
+      integrity: 'scanning',
+      signature: 'not_checked_browser',
+      hard_binding: 'not_checked',
+      trust: 'not_checked_cli_required',
+      source: 'browser_jumbf_scan'
+    };
 
-    interface PreparedAudio {
-      file: File;
-      bytes: Uint8Array;
-      reg: RegisteredAudioResult;
-    }
-
-    const preparedAudios: PreparedAudio[] = [];
-    for (const audioFile of audioFiles) {
-      try {
-        const arrayBuffer = await audioFile.arrayBuffer();
-        const bytes = new Uint8Array(arrayBuffer);
-        const reg = await this.verifier.registerAudio(bytes);
-        preparedAudios.push({file: audioFile, bytes, reg});
-      } catch (err: unknown) {
-        const detail = err instanceof Error ? err.message : String(err);
-        messages.push(this.createIntakeMessage(
-          'error',
-          `Falha ao processar áudio (${audioFile.name})`,
-          detail
-        ));
-      }
-    }
-
-    const assignedSlots = new Set<'A' | 'B'>();
-    const unmatchedAudios: PreparedAudio[] = [];
-    const ledger = this.currentLedger();
-
-    for (const item of preparedAudios) {
-      if (explicitSlot === 'A' || explicitSlot === 'B') {
-        this.applyRegisteredLocalAudio(explicitSlot, item.file.name, item.bytes, item.reg, messages);
-        assignedSlots.add(explicitSlot);
-        stateChanged = true;
-        summaryParts.push(`Alvo ${explicitSlot}: ${item.file.name}`);
-      } else if (item.reg.sha256 === ledger.target_a?.sha256 && !assignedSlots.has('A')) {
-        this.applyRegisteredLocalAudio('A', item.file.name, item.bytes, item.reg, messages);
-        assignedSlots.add('A');
-        stateChanged = true;
-        summaryParts.push(`Alvo A (SHA-256 match): ${item.file.name}`);
-      } else if (item.reg.sha256 === ledger.target_b?.sha256 && !assignedSlots.has('B')) {
-        this.applyRegisteredLocalAudio('B', item.file.name, item.bytes, item.reg, messages);
-        assignedSlots.add('B');
-        stateChanged = true;
-        summaryParts.push(`Alvo B (SHA-256 match): ${item.file.name}`);
-      } else {
-        unmatchedAudios.push(item);
-      }
-    }
-
-    for (const item of unmatchedAudios) {
-      const slot: 'A' | 'B' = !assignedSlots.has('A') ? 'A' : !assignedSlots.has('B') ? 'B' : 'A';
-      this.applyRegisteredLocalAudio(slot, item.file.name, item.bytes, item.reg, messages);
-      assignedSlots.add(slot);
-      stateChanged = true;
-      summaryParts.push(`Alvo ${slot}: ${item.file.name}`);
-    }
-
-    this.intakeMessages.set(messages);
-
-    if (stateChanged) {
-      await this.executeVerification();
-      const summary = `Importado localmente: ${summaryParts.join(' · ')}`;
-      this.liveAnnouncement.set(summary);
-      this.showToast(summary);
-    } else if (messages.length > 0) {
-      this.liveAnnouncement.set(messages[0].title);
+    if (target === 'A') {
+      this.audioABytes.set(bytes);
+      this.audioAName.set(file.name);
+      this.audioAIsLocalUpload.set(true);
+      this.audioAJumbfScan.set(null);
+      this.c2paAVerified.set(pendingStructuralStatus);
+      this.audioARegistration = this.registerAudioBuffer('A', bytes, true);
+    } else {
+      this.audioBBytes.set(bytes);
+      this.audioBName.set(file.name);
+      this.audioBIsLocalUpload.set(true);
+      this.audioBJumbfScan.set(null);
+      this.c2paBVerified.set(pendingStructuralStatus);
+      this.audioBRegistration = this.registerAudioBuffer('B', bytes, true);
     }
   }
 
@@ -1019,16 +905,20 @@ export class App {
         this.audioASource.set('demo');
         this.audioAName.set(scn.audioAName);
         this.audioABytes.set(bytes);
+        this.audioAName.set(scn.audioAName);
+        this.audioAIsLocalUpload.set(false);
+        this.audioAJumbfScan.set(null);
         this.c2paAVerified.set(scn.c2paAVerified);
-        this.c2paAManifestDetail.set(scn.c2paAVerified.manifestDetail ?? null);
-        this.audioARegistration = this.registerAudioBuffer('A', bytes);
+        this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
         this.audioBSource.set('demo');
         this.audioBName.set(scn.audioBName);
         this.audioBBytes.set(bytes);
+        this.audioBName.set(scn.audioBName);
+        this.audioBIsLocalUpload.set(false);
+        this.audioBJumbfScan.set(null);
         this.c2paBVerified.set(scn.c2paBVerified);
-        this.c2paBManifestDetail.set(scn.c2paBVerified.manifestDetail ?? null);
-        this.audioBRegistration = this.registerAudioBuffer('B', bytes);
+        this.audioBRegistration = this.registerAudioBuffer('B', bytes, false);
       }
       void this.executeVerification();
       this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
@@ -1362,122 +1252,57 @@ export class App {
 
   // --- Private Helpers ---
 
-  private createIntakeMessage(
-    severity: IntakeMessage['severity'],
-    title: string,
-    detail: string
-  ): IntakeMessage {
-    return {
-      id: `intake-msg-${++this.intakeMessageSeq}`,
-      severity,
-      title,
-      detail,
-    };
-  }
-
-  private classifyIntakeFile(file: File): 'json' | 'audio' | 'unsupported' {
-    const name = (file.name || '').toLowerCase();
-    const type = (file.type || '').toLowerCase();
-
-    if (name.endsWith('.json') || type === 'application/json' || type === 'text/json') {
-      return 'json';
-    }
-    if (type.startsWith('audio/')) {
-      return 'audio';
-    }
-    const dotIdx = name.lastIndexOf('.');
-    if (dotIdx !== -1 && AUDIO_FILE_EXTENSIONS.has(name.slice(dotIdx))) {
-      return 'audio';
-    }
-    return 'unsupported';
-  }
-
-  private async readFileAsText(file: File): Promise<string> {
-    if (typeof file.text === 'function') {
-      return file.text();
-    }
-    const buffer = await file.arrayBuffer();
-    return new TextDecoder('utf-8').decode(new Uint8Array(buffer));
-  }
-
-  private isValidArkheLedgerCandidate(value: unknown): value is ArkheLedger {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      return false;
-    }
-    const candidate = value as Record<string, unknown>;
-    return (
-      typeof candidate['schema_version'] === 'string' &&
-      typeof candidate['trust_policy'] === 'string' &&
-      typeof candidate['target_a'] === 'object' &&
-      candidate['target_a'] !== null &&
-      typeof candidate['target_b'] === 'object' &&
-      candidate['target_b'] !== null
-    );
-  }
-
-  private applyRegisteredLocalAudio(
+  private buildStructuralC2paStatus(
     target: 'A' | 'B',
-    fileName: string,
-    bytes: Uint8Array,
-    reg: RegisteredAudioResult,
-    messages: IntakeMessage[]
-  ): void {
-    const prevId = target === 'A' ? this.audioAId : this.audioBId;
-    if (prevId && prevId !== reg.audioId) {
-      this.verifier.releaseAudio(prevId);
+    scan: JumbfScanResult,
+    computedSha: string
+  ): C2PAVerifiedStatus {
+    if (!scan.detected) {
+      return {
+        integrity: 'missing_manifest',
+        signature: 'missing_manifest',
+        hard_binding: 'missing_manifest',
+        trust: 'missing_manifest',
+        source: 'browser_jumbf_scan',
+        jumbf: scan
+      };
     }
 
-    const normalizedStatus = {
-      integrity: reg.c2paStatus.integrity,
-      signature: reg.c2paStatus.signature,
-      hard_binding: reg.c2paStatus.hard_binding,
-      trust: reg.c2paStatus.trust ?? 'missing',
+    const ledger = this.currentLedger();
+    const declaredSha = target === 'A' ? ledger.target_a.sha256 : ledger.target_b.sha256;
+    const declaredC2paSha =
+      target === 'A'
+        ? ledger.c2pa?.a?.manifestDetail?.hardBindingSha256
+        : ledger.c2pa?.b?.manifestDetail?.hardBindingSha256;
+
+    let hardBinding = 'not_checked';
+    if (scan.hardBindingDigestHex) {
+      const digest = scan.hardBindingDigestHex.toLowerCase();
+      if (
+        digest === computedSha.toLowerCase() ||
+        digest === declaredSha.toLowerCase() ||
+        (declaredC2paSha && digest === declaredC2paSha.toLowerCase())
+      ) {
+        hardBinding = 'match';
+      } else {
+        hardBinding = 'mismatch';
+      }
+    }
+
+    return {
+      integrity: 'structural_only',
+      signature: 'not_checked_browser',
+      hard_binding: hardBinding,
+      trust: 'not_checked_cli_required',
+      source: 'browser_jumbf_scan',
+      jumbf: scan
     };
-
-    if (target === 'A') {
-      this.audioASeq++;
-      this.audioARegistration = null;
-      this.audioAId = reg.audioId;
-      this.audioARegisteredBytes = bytes;
-      this.audioABytes.set(bytes);
-      this.audioAName.set(fileName);
-      this.audioAComputedSha.set(reg.sha256);
-      this.audioASource.set('local');
-      this.c2paAVerified.set(normalizedStatus);
-      this.c2paAManifestDetail.set(reg.c2paManifestDetail);
-    } else {
-      this.audioBSeq++;
-      this.audioBRegistration = null;
-      this.audioBId = reg.audioId;
-      this.audioBRegisteredBytes = bytes;
-      this.audioBBytes.set(bytes);
-      this.audioBName.set(fileName);
-      this.audioBComputedSha.set(reg.sha256);
-      this.audioBSource.set('local');
-      this.c2paBVerified.set(normalizedStatus);
-      this.c2paBManifestDetail.set(reg.c2paManifestDetail);
-    }
-
-    if (reg.c2paError) {
-      messages.push(this.createIntakeMessage(
-        'error',
-        `Erro no Manifesto C2PA de Alvo ${target} (${fileName})`,
-        reg.c2paError
-      ));
-    } else if (!reg.hasC2paManifest) {
-      messages.push(this.createIntakeMessage(
-        'warning',
-        `Manifesto C2PA ausente em Alvo ${target} (${fileName})`,
-        `Nenhum superbox JUMBF C2PA 2.4 foi encontrado neste áudio. Os cheques I10v${target} e I10c refletem status ausente.`
-      ));
-    }
   }
 
   private registerAudioBuffer(
     target: 'A' | 'B',
     bytes: Uint8Array | null,
-    source: 'demo' | 'local' = 'demo',
-    fileName?: string
+    isLocalUpload = false
   ): Promise<void> | null {
     const existingId = target === 'A' ? this.audioAId : this.audioBId;
     const existingBytes = target === 'A' ? this.audioARegisteredBytes : this.audioBRegisteredBytes;
@@ -1499,8 +1324,13 @@ export class App {
     }
 
     if (!bytes) {
-      if (target === 'A') this.audioAComputedSha.set('—');
-      else this.audioBComputedSha.set('—');
+      if (target === 'A') {
+        this.audioAComputedSha.set('—');
+        this.audioAJumbfScan.set(null);
+      } else {
+        this.audioBComputedSha.set('—');
+        this.audioBJumbfScan.set(null);
+      }
       return null;
     }
 
@@ -1516,10 +1346,18 @@ export class App {
         this.audioAId = result.audioId;
         this.audioARegisteredBytes = bytes;
         this.audioAComputedSha.set(result.sha256);
+        this.audioAJumbfScan.set(result.jumbfScan);
+        if (isLocalUpload) {
+          this.c2paAVerified.set(this.buildStructuralC2paStatus('A', result.jumbfScan, result.sha256));
+        }
       } else {
         this.audioBId = result.audioId;
         this.audioBRegisteredBytes = bytes;
         this.audioBComputedSha.set(result.sha256);
+        this.audioBJumbfScan.set(result.jumbfScan);
+        if (isLocalUpload) {
+          this.c2paBVerified.set(this.buildStructuralC2paStatus('B', result.jumbfScan, result.sha256));
+        }
       }
 
       if (source === 'local') {

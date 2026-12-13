@@ -1,0 +1,20 @@
+/* @arkhe/offline-web-policy — Tokens tipográficos canônicos somente locais.
+ * Zero requisições remotas de fontes para preservar CSP estrita (font-src 'self').
+ * Compatível com Tailwind CSS v3, Tailwind CSS v4 e CSS puro. */
+
+:root {
+  /* Pilha canônica do design system Arkhe */
+  --arkhe-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  --arkhe-font-display: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --arkhe-font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  /* Subconjunto tipográfico para arkhe-chain/site */
+  --arkhe-site-font-display: 'Syne', ui-sans-serif, sans-serif;
+  --arkhe-site-font-body: 'Instrument Sans', ui-sans-serif, sans-serif;
+  --arkhe-site-font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+
+  /* Subconjunto tipográfico para arkhe-solana/frontend */
+  --arkhe-solana-font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+  --arkhe-solana-font-display: 'Space Grotesk', 'Inter', system-ui, sans-serif;
+  --arkhe-solana-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}

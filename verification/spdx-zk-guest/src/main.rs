@@ -7,10 +7,10 @@
 //! `arkhe_spdx_eval::evaluate_spdx_document`, and commits ONLY the public
 //! cryptographic commitments (`ZkSpdxPublicInputs`) to the zkVM journal.
 
-use arkhe_spdx_eval::{execute_spdx_zk_guest, SpdxZkGuestInput};
+use arkhe_spdx_eval::{decode_guest_input, execute_spdx_zk_guest};
 use risc0_zkvm::guest::env;
 
-const MAX_GUEST_INPUT_BYTES: usize = 17 * 1024 * 1024;
+const MAX_GUEST_INPUT_BYTES: usize = 21 * 1024 * 1024;
 
 fn main() {
     let mut len_bytes = [0u8; 4];
@@ -22,8 +22,7 @@ fn main() {
     );
     let mut raw_input = vec![0u8; len];
     env::read_slice(&mut raw_input);
-    let guest_input: SpdxZkGuestInput =
-        postcard::from_bytes(&raw_input).expect("failed to decode SpdxZkGuestInput");
+    let guest_input = decode_guest_input(&raw_input).expect("failed to decode SpdxZkGuestInput");
     let public_inputs =
         execute_spdx_zk_guest(&guest_input).expect("SPDX-2.3 ZK compliance verification failed");
     let journal_bytes =
