@@ -14,6 +14,8 @@ export {
   type ArkheErrorViewProps,
   type ArkheLoadingSkeletonProps,
   type ArkheNotFoundViewProps,
+  type ArkheRecoveryAction,
+  type ArkheRecoveryShortcut,
 } from './recovery.js';
 export {
   ArkheFooter,
