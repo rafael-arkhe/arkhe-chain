@@ -65,18 +65,6 @@ impl ZkmlBackend for FailClosedZkmlBackend {
     }
 }
 
-#[cfg(feature = "zkml-halo2-ipa")]
-#[path = "zkml_ipa.rs"]
-mod halo2_ipa;
-
-#[cfg(feature = "zkml-halo2-ipa")]
-pub use halo2_ipa::{
-    commit_quantized_input, commit_quantized_model, commit_quantized_output,
-    evaluate_quantized_mlp, Halo2IpaZkmlBackend, Halo2IpaZkmlProver, QuantizedMlpWeights,
-    QuantizedModelArchitecture, VerifiedQuantizedInferenceProof, QUANTIZED_MLP_HIDDEN_DIM,
-    QUANTIZED_MLP_INPUT_DIM, QUANTIZED_MLP_OUTPUT_DIM,
-};
-
 #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
 mod risc0_stark {
     use arkhe_core::Digest32;
@@ -225,62 +213,6 @@ mod risc0_stark {
 #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
 pub use risc0_stark::{Risc0ProofEnvelope, Risc0ZkmlBackend, Risc0ZkmlJournal};
 
-/// Backend composto que roteia provas Halo2-IPA e RISC0-STARK para seus respectivos
-/// verificadores criptográficos reais com listas de permissões explícitas.
-#[cfg(all(
-    feature = "zkml-halo2-ipa",
-    feature = "zkml-risc0",
-    not(target_arch = "wasm32")
-))]
-#[derive(Clone, Debug)]
-pub struct CompositeZkmlBackend {
-    halo2_ipa: Halo2IpaZkmlBackend,
-    risc0: Risc0ZkmlBackend,
-}
-
-#[cfg(all(
-    feature = "zkml-halo2-ipa",
-    feature = "zkml-risc0",
-    not(target_arch = "wasm32")
-))]
-impl CompositeZkmlBackend {
-    pub fn new(halo2_ipa: Halo2IpaZkmlBackend, risc0: Risc0ZkmlBackend) -> Self {
-        Self { halo2_ipa, risc0 }
-    }
-
-    pub fn with_allowlists(
-        allowed_vk_digests: Vec<Digest32>,
-        allowed_image_ids: Vec<Digest32>,
-    ) -> Self {
-        Self {
-            halo2_ipa: Halo2IpaZkmlBackend::with_allowed_vk_digests(allowed_vk_digests),
-            risc0: Risc0ZkmlBackend::with_allowed_image_ids(allowed_image_ids),
-        }
-    }
-}
-
-#[cfg(all(
-    feature = "zkml-halo2-ipa",
-    feature = "zkml-risc0",
-    not(target_arch = "wasm32")
-))]
-impl ZkmlBackend for CompositeZkmlBackend {
-    fn verify(
-        &self,
-        proof: &ZkmlProof,
-        input_digest: &Digest32,
-        output_digest: &Digest32,
-    ) -> Result<(), ZkmlError> {
-        match proof.proof_system.as_str() {
-            HALO2_IPA_PROOF_SYSTEM => self.halo2_ipa.verify(proof, input_digest, output_digest),
-            RISC0_PROOF_SYSTEM => self.risc0.verify(proof, input_digest, output_digest),
-            _ => Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: proof.proof_system.clone(),
-            }),
-        }
-    }
-}
-
 /// Verificador ZKML fail-closed que delega para um [`ZkmlBackend`] explicitamente configurado.
 pub struct ZkmlVerifier {
     backend: Box<dyn ZkmlBackend>,
@@ -290,7 +222,7 @@ impl ZkmlVerifier {
     /// Cria um verificador estritamente fail-closed ([`FailClosedZkmlBackend`]).
     ///
     /// Nenhum backend criptográfico é habilitado sem uma lista de permissões explícita
-    /// de chaves de verificação ou `image_id`s.
+    /// de `image_id`s ou um [`ZkmlBackend`] auditado explicitamente configurado.
     pub fn new() -> Self {
         Self::fail_closed()
     }
@@ -302,34 +234,11 @@ impl ZkmlVerifier {
         }
     }
 
-    /// Cria um verificador respaldado pelo backend transparente Halo2-IPA (curvas Pasta,
-    /// sem trusted setup) com lista de permissões obrigatória de digests de `VerifyingKey`.
-    #[cfg(feature = "zkml-halo2-ipa")]
-    pub fn halo2_ipa(allowed_vk_digests: Vec<Digest32>) -> Self {
-        Self::with_backend(Halo2IpaZkmlBackend::with_allowed_vk_digests(
-            allowed_vk_digests,
-        ))
-    }
-
     /// Cria um verificador respaldado pelo backend real RISC0-STARK
     /// com lista de permissões obrigatória de `image_id`s.
     #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
     pub fn risc0_stark(allowed_image_ids: Vec<Digest32>) -> Self {
         Self::with_backend(Risc0ZkmlBackend::with_allowed_image_ids(allowed_image_ids))
-    }
-
-    /// Cria um verificador composto que aceita provas Halo2-IPA e RISC0-STARK
-    /// com listas de permissões explícitas para ambos os sistemas.
-    #[cfg(all(
-        feature = "zkml-halo2-ipa",
-        feature = "zkml-risc0",
-        not(target_arch = "wasm32")
-    ))]
-    pub fn composite(allowed_vk_digests: Vec<Digest32>, allowed_image_ids: Vec<Digest32>) -> Self {
-        Self::with_backend(CompositeZkmlBackend::with_allowlists(
-            allowed_vk_digests,
-            allowed_image_ids,
-        ))
     }
 
     /// Cria um verificador respaldado por uma implementação concreta de [`ZkmlBackend`].
@@ -446,213 +355,40 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "zkml-halo2-ipa")]
-    fn sample_quantized_weights() -> QuantizedMlpWeights {
-        QuantizedMlpWeights {
-            w1: [
-                [3, -2, 5, 1],
-                [-4, 6, -1, 2],
-                [2, 1, -3, -5],
-                [-1, -2, 4, 3],
-            ],
-            b1: [10, -5, 4, -8],
-            w2: [[2, -3, 1, 4], [-1, 5, -2, 3]],
-            b2: [7, -3],
-        }
-    }
-
-    #[cfg(feature = "zkml-halo2-ipa")]
     #[test]
-    fn halo2_ipa_proves_quantized_inference_and_rejects_any_tampering() {
-        let weights = sample_quantized_weights();
-        // Inclui entradas positivas e negativas para exercitar ambos os ramos da ativação ReLU.
-        let input = [4, -7, 3, -2];
-        let expected_output = evaluate_quantized_mlp(&weights, &input);
+    fn halo2_kzg_payloads_always_fail_closed() {
+        let model = arkhe_core::hash_blake3(b"llama3-weights");
+        let in_d = arkhe_core::hash_blake3(b"prompt");
+        let out_d = arkhe_core::hash_blake3(b"completion");
 
-        let bundle = Halo2IpaZkmlProver::prove_quantized_mlp(&weights, &input)
-            .expect("prova transparente Halo2-IPA deve ser gerada");
-        assert_eq!(bundle.output, expected_output);
-        assert_eq!(bundle.proof.proof_system, HALO2_IPA_PROOF_SYSTEM);
-
-        let vk = Halo2IpaZkmlProver::verifying_key_digest(QuantizedModelArchitecture::Mlp4x4x2);
-        assert_eq!(bundle.vk_digest, vk);
-
-        // Verificador padrão sem lista de permissões falha de forma fechada.
-        assert!(matches!(
-            ZkmlVerifier::new().verify(&bundle.proof, &bundle.input_digest, &bundle.output_digest),
-            Err(ZkmlError::UnimplementedProofSystem { .. })
-        ));
-
-        // Lista de permissões com VK confiável aceita a prova transparente Halo2-IPA.
-        let pinned = ZkmlVerifier::halo2_ipa(vec![vk]);
-        assert!(pinned
-            .verify(&bundle.proof, &bundle.input_digest, &bundle.output_digest)
-            .is_ok());
-
-        // 1. Alterar qualquer único peso (w1, b1, w2, b2) do modelo invalida a verificação.
-        let mut altered_w1 = weights.clone();
-        altered_w1.w1[0][0] += 1;
-        let mut wrong_w1_proof = bundle.proof.clone();
-        wrong_w1_proof.model_commitment = commit_quantized_model(&altered_w1);
-        assert!(matches!(
-            pinned.verify(&wrong_w1_proof, &bundle.input_digest, &bundle.output_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        let mut altered_b1 = weights.clone();
-        altered_b1.b1[2] -= 1;
-        let mut wrong_b1_proof = bundle.proof.clone();
-        wrong_b1_proof.model_commitment = commit_quantized_model(&altered_b1);
-        assert!(matches!(
-            pinned.verify(&wrong_b1_proof, &bundle.input_digest, &bundle.output_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        let mut altered_w2 = weights.clone();
-        altered_w2.w2[1][3] += 1;
-        let mut wrong_w2_proof = bundle.proof.clone();
-        wrong_w2_proof.model_commitment = commit_quantized_model(&altered_w2);
-        assert!(matches!(
-            pinned.verify(&wrong_w2_proof, &bundle.input_digest, &bundle.output_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        let mut altered_b2 = weights.clone();
-        altered_b2.b2[0] += 1;
-        let mut wrong_b2_proof = bundle.proof.clone();
-        wrong_b2_proof.model_commitment = commit_quantized_model(&altered_b2);
-        assert!(matches!(
-            pinned.verify(&wrong_b2_proof, &bundle.input_digest, &bundle.output_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // Limites de quantização são validados antes de provar.
-        let mut out_of_range = weights.clone();
-        out_of_range.w1[0][0] = 128;
-        assert!(matches!(
-            Halo2IpaZkmlProver::prove_quantized_mlp(&out_of_range, &input),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 2. Alterar qualquer único elemento de entrada invalida a verificação.
-        let mut altered_input = input;
-        altered_input[1] += 1;
-        let altered_input_digest = commit_quantized_input(&altered_input);
-        assert!(matches!(
-            pinned.verify(&bundle.proof, &altered_input_digest, &bundle.output_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 3. Alterar qualquer digest de saída (forjando logits) invalida a verificação.
-        let altered_output = [bundle.output[0] + 1, bundle.output[1]];
-        let altered_output_digest = commit_quantized_output(&altered_output);
-        assert!(matches!(
-            pinned.verify(&bundle.proof, &bundle.input_digest, &altered_output_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 4. Prova adulterada falha na verificação criptográfica IPA.
-        let mut tampered = bundle.proof.clone();
-        let last = tampered.proof_bytes.len() - 1;
-        tampered.proof_bytes[last] ^= 0xFF;
-        assert!(matches!(
-            pinned.verify(&tampered, &bundle.input_digest, &bundle.output_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 5. Lista de permissões vazia falha de forma fechada.
-        let empty_allowlist = ZkmlVerifier::halo2_ipa(vec![]);
-        assert!(matches!(
-            empty_allowlist.verify(&bundle.proof, &bundle.input_digest, &bundle.output_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 6. VK fora da lista de permissões falha de forma fechada.
-        let untrusted_vk = ZkmlVerifier::halo2_ipa(vec![arkhe_core::hash_blake3(b"other-vk")]);
-        assert!(matches!(
-            untrusted_vk.verify(&bundle.proof, &bundle.input_digest, &bundle.output_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 7. Envelopes legados `Halo2-KZG` e `ARKHE-HALO2-KZG-v2` são rejeitados com UnimplementedProofSystem.
-        let mut legacy_kzg_bytes = b"ARKHE-HALO2-KZG-v2".to_vec();
-        legacy_kzg_bytes.extend_from_slice(vk.as_bytes());
-        legacy_kzg_bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x40]);
-        legacy_kzg_bytes.extend_from_slice(&[0xAA; 64]);
-
-        let legacy_kzg_proof = ZkmlProof {
-            proof_system: LEGACY_HALO2_KZG_PROOF_SYSTEM.into(),
-            model_commitment: bundle.model_commitment,
-            proof_bytes: legacy_kzg_bytes.clone(),
+        let mut legacy_payload = b"ARKHE-HALO2-v1".to_vec();
+        legacy_payload.extend_from_slice(&[0xAA; 64]);
+        let legacy_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: model,
+            proof_bytes: legacy_payload,
         };
+
+        let mut v2_payload = b"ARKHE-HALO2-KZG-v2".to_vec();
+        v2_payload.extend_from_slice(&[0xBB; 64]);
+        let v2_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: model,
+            proof_bytes: v2_payload,
+        };
+
+        let verifier = ZkmlVerifier::new();
         assert_eq!(
-            pinned.verify(
-                &legacy_kzg_proof,
-                &bundle.input_digest,
-                &bundle.output_digest
-            ),
+            verifier.verify(&legacy_proof, &in_d, &out_d),
             Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: LEGACY_HALO2_KZG_PROOF_SYSTEM.into(),
+                proof_system: HALO2_PROOF_SYSTEM.into(),
             })
         );
-
-        let disguised_legacy_kzg = ZkmlProof {
-            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
-            model_commitment: bundle.model_commitment,
-            proof_bytes: legacy_kzg_bytes,
-        };
         assert_eq!(
-            pinned.verify(
-                &disguised_legacy_kzg,
-                &bundle.input_digest,
-                &bundle.output_digest
-            ),
+            verifier.verify(&v2_proof, &in_d, &out_d),
             Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: LEGACY_HALO2_KZG_PROOF_SYSTEM.into(),
+                proof_system: HALO2_PROOF_SYSTEM.into(),
             })
-        );
-    }
-
-    #[cfg(feature = "zkml-halo2-ipa")]
-    #[test]
-    #[ignore = "benchmark manual: execute com `cargo test --release -p arkhe-spice --features zkml-halo2-ipa halo2_ipa_benchmark_native -- --ignored --nocapture`"]
-    fn halo2_ipa_benchmark_native() {
-        use std::time::Instant;
-
-        let weights = sample_quantized_weights();
-        let input = [4, -7, 3, -2];
-
-        let t_setup = Instant::now();
-        let vk = Halo2IpaZkmlProver::verifying_key_digest(QuantizedModelArchitecture::Mlp4x4x2);
-        let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
-
-        let verifier = ZkmlVerifier::halo2_ipa(vec![vk]);
-
-        const ITERS: usize = 5;
-        let mut prove_total_ms = 0.0;
-        let mut verify_total_ms = 0.0;
-        let mut proof_size = 0usize;
-
-        for _ in 0..ITERS {
-            let t_prove = Instant::now();
-            let bundle = Halo2IpaZkmlProver::prove_quantized_mlp(&weights, &input)
-                .expect("prova Halo2-IPA deve ser gerada");
-            prove_total_ms += t_prove.elapsed().as_secs_f64() * 1000.0;
-            proof_size = bundle.proof.proof_bytes.len();
-
-            let t_verify = Instant::now();
-            verifier
-                .verify(&bundle.proof, &bundle.input_digest, &bundle.output_digest)
-                .expect("prova Halo2-IPA deve verificar");
-            verify_total_ms += t_verify.elapsed().as_secs_f64() * 1000.0;
-        }
-
-        println!(
-            "HALO2-IPA BENCHMARK (native, Mlp4x4x2, k=11): setup={:.2}ms prove_avg={:.2}ms verify_avg={:.2}ms proof_bytes={}",
-            setup_ms,
-            prove_total_ms / ITERS as f64,
-            verify_total_ms / ITERS as f64,
-            proof_size
         );
     }
 
@@ -746,35 +482,26 @@ mod tests {
         ));
     }
 
-    #[cfg(all(
-        feature = "zkml-halo2-ipa",
-        feature = "zkml-risc0",
-        not(target_arch = "wasm32")
-    ))]
+    #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
     #[test]
-    fn composite_backend_routes_halo2_ipa_and_risc0_with_mandatory_allowlists() {
-        let vk = Halo2IpaZkmlProver::verifying_key_digest(QuantizedModelArchitecture::Mlp4x4x2);
+    fn risc0_verifier_rejects_halo2_kzg_and_unknown_proof_systems_fail_closed() {
         let image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
         let weights = sample_quantized_weights();
         let input = [1, -2, 3, -4];
 
-        let composite = ZkmlVerifier::composite(vec![vk], vec![image_id]);
+        let risc0_verifier = ZkmlVerifier::risc0_stark(vec![image_id]);
 
-        let bundle = Halo2IpaZkmlProver::prove_quantized_mlp(&weights, &input)
-            .expect("prova Halo2-IPA transparente deve ser gerada");
-        assert!(composite
-            .verify(&bundle.proof, &bundle.input_digest, &bundle.output_digest)
-            .is_ok());
-
-        let forged_risc0 = ZkmlProof {
-            proof_system: RISC0_PROOF_SYSTEM.into(),
-            model_commitment: bundle.model_commitment,
-            proof_bytes: b"ARKHE-RISC0-v1forged".to_vec(),
+        let halo2_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: model,
+            proof_bytes: b"ARKHE-HALO2-KZG-v2forged".to_vec(),
         };
-        assert!(matches!(
-            composite.verify(&forged_risc0, &bundle.input_digest, &bundle.output_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
+        assert_eq!(
+            risc0_verifier.verify(&halo2_proof, &in_d, &out_d),
+            Err(ZkmlError::UnimplementedProofSystem {
+                proof_system: HALO2_PROOF_SYSTEM.into(),
+            })
+        );
 
         let legacy_kzg = ZkmlProof {
             proof_system: LEGACY_HALO2_KZG_PROOF_SYSTEM.into(),
@@ -782,7 +509,7 @@ mod tests {
             proof_bytes: b"ARKHE-HALO2-KZG-v2legacy".to_vec(),
         };
         assert_eq!(
-            composite.verify(&legacy_kzg, &bundle.input_digest, &bundle.output_digest),
+            risc0_verifier.verify(&unknown, &in_d, &out_d),
             Err(ZkmlError::UnimplementedProofSystem {
                 proof_system: LEGACY_HALO2_KZG_PROOF_SYSTEM.into(),
             })

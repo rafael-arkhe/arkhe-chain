@@ -796,12 +796,15 @@ version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
  "blake3",
- "chrono",
+ "clap",
  "ed25519-dalek 2.2.0",
  "ethercrab",
  "ethercrab-wire",
+ "hex",
+ "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -853,6 +856,16 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-governance-journal"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -947,6 +960,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arkhe-observability",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "axum 0.8.9",
  "chrono",
@@ -978,8 +992,10 @@ name = "arkhe-metacognition"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1276,8 +1292,10 @@ dependencies = [
  "arkhe-perception",
  "arkhe-verify-core",
  "ed25519-dalek 2.2.0",
+ "hex",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1349,7 +1367,6 @@ dependencies = [
  "tower 0.5.3",
  "tracing",
  "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -1406,12 +1423,8 @@ dependencies = [
  "async-trait",
  "blake3",
  "dcap-qvl",
- "getrandom 0.2.17",
- "halo2_proofs",
  "hex",
  "parity-scale-codec",
- "pasta_curves",
- "rand 0.8.8",
  "risc0-zkvm",
  "serde",
  "serde_json",
@@ -2491,16 +2504,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blake2b_simd"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3560a7b1951efe814fcd721938313adc56753ca39f4b23847d7e9a2402f5dbff"
-dependencies = [
- "arrayvec",
- "constant_time_eq 0.4.2",
-]
-
-[[package]]
 name = "blake3"
 version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2509,7 +2512,7 @@ dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq 0.6.2",
+ "constant_time_eq",
  "cpufeatures 0.3.2",
 ]
 
@@ -3026,12 +3029,6 @@ dependencies = [
  "quote",
  "unicode-xid",
 ]
-
-[[package]]
-name = "constant_time_eq"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "constant_time_eq"
@@ -3977,7 +3974,7 @@ dependencies = [
  "crypto-common 0.2.2",
  "digest 0.11.3",
  "ff 0.14.0",
- "group 0.14.0",
+ "group",
  "hybrid-array",
  "pem-rfc7468 1.0.0",
  "pkcs8 0.11.0",
@@ -4782,7 +4779,9 @@ name = "governance-sidecar"
 version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
+ "arkhe-governance-journal",
  "arkhe-health",
+ "arkhe-metacognition",
  "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-telemetry",
@@ -4795,17 +4794,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "group"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
-dependencies = [
- "ff 0.13.1",
- "rand_core 0.6.4",
- "subtle",
 ]
 
 [[package]]
@@ -4848,22 +4836,6 @@ dependencies = [
  "crunchy",
  "num-traits",
  "zerocopy",
-]
-
-[[package]]
-name = "halo2_proofs"
-version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5aca1c66059a919227dec97444a11a4350d2f9c820ca48690988f0aa0e81cbf"
-dependencies = [
- "blake2b_simd",
- "ff 0.13.1",
- "group 0.13.0",
- "indexmap 1.9.3",
- "maybe-rayon",
- "pasta_curves",
- "rand_core 0.6.4",
- "tracing",
 ]
 
 [[package]]
@@ -5294,7 +5266,6 @@ dependencies = [
  "arkhe-health",
  "arkhe-hyperspace-sdk",
  "arkhe-observability",
- "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-p2p-guard",
  "arkhe-telemetry",
@@ -5936,6 +5907,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
  "arkhe-crypto",
+ "arkhe-governance-journal",
  "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
@@ -6639,15 +6611,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "maybe-rayon"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ea1f30cedd69f0a2954655f7188c6a834246d2bcf1e315e2ac40c4b24dc9519"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7309,11 +7272,9 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-spice",
  "arkhe-tee",
- "arkhe-telemetry",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",
- "hyperspace-node-service",
  "metrics",
  "rand 0.8.8",
  "serde",
@@ -7586,21 +7547,6 @@ checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
 dependencies = [
  "base64ct",
  "rand_core 0.6.4",
- "subtle",
-]
-
-[[package]]
-name = "pasta_curves"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3437083215c505e867eea5478371feba43d7689d6d15ec0a209eb46fb0d4cda6"
-dependencies = [
- "blake2b_simd",
- "ff 0.13.1",
- "group 0.13.0",
- "lazy_static",
- "rand 0.8.8",
- "static_assertions",
  "subtle",
 ]
 
@@ -12211,7 +12157,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "795ca18b3fdb5e62bf982199278341ddcf7ebf7d32e25e212ad05d496e95f6fa"
 dependencies = [
  "ff 0.14.0",
- "group 0.14.0",
+ "group",
  "hybrid-array",
  "primefield",
 ]

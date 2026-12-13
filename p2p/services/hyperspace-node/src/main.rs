@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    let telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
+    let _telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
         .await
         .expect("falha ao inicializar telemetria do Hyperspace Node");
     tracing::info!(

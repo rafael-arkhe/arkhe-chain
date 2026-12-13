@@ -734,135 +734,37 @@ mod tests {
         assert!(report.tee_attestation_valid);
     }
 
-    #[cfg(feature = "zkml-halo2-ipa")]
     #[test]
-    fn test_halo2_ipa_transparent_zkml_verification_in_offline_bundle() {
-        let weights = arkhe_spice::QuantizedMlpWeights {
-            w1: [
-                [3, -2, 5, 1],
-                [-4, 6, -1, 2],
-                [2, 1, -3, -5],
-                [-1, -2, 4, 3],
-            ],
-            b1: [10, -5, 4, -8],
-            w2: [[2, -3, 1, 4], [-1, 5, -2, 3]],
-            b2: [7, -3],
-        };
-        let input = [4, -7, 3, -2];
-        let proved = arkhe_spice::Halo2IpaZkmlProver::prove_quantized_mlp(&weights, &input)
-            .expect("prova transparente Halo2-IPA deve ser gerada");
-
-        let keystore = StrongBoxKeyStore::init_keystore();
-        let nonce = 77777u64;
-        let app_meas = arkhe_core::hash_blake3(b"mobile_ipa_app");
-        let challenge = TitanM2AttestationBinding::compute_attestation_challenge(nonce, &app_meas);
-        let (attestation_blob, titan_root_cert) =
-            build_keymint_attestation_chain(b"ipa-device", &challenge, b"boot-key", true, 0);
-        let dev_hash = TitanM2AttestationBinding::compute_device_attestation_hash(
-            &attestation_blob,
-            nonce,
-            &app_meas,
-        );
-
-        let inference_root = arkhe_core::hash_blake3(b"ipa-inference-root");
-        let afir_key = MlDsa65KeyPair::generate();
-        let afir_pub = afir_key.public.clone();
-        let signer = AfirSigner::new(afir_key);
-        let receipt = signer
-            .issue_receipt(
-                "sess-ipa",
-                1,
-                1770000000,
-                [0x4B; 16],
-                "bafk2-poseidon-mlp4x4x2",
-                proved.input_digest,
-                proved.output_digest,
-                inference_root,
-            )
-            .unwrap();
-
-        let wer = MobileWER {
-            version: MOBILE_WER_VERSION,
-            device_attestation_hash: dev_hash,
-            app_id: arkhe_core::hash_blake3(b"arkhe.mobile.ipa"),
-            action: MobileAction::InferenceExecution {
-                model_name: "mlp-4x4x2-int8".into(),
-                token_count: 2,
-            },
-            input_digest: proved.input_digest,
-            output_digest: proved.output_digest,
-            policy_digest: arkhe_core::hash_blake3(b"policy"),
-            performed_at: 1770000000,
-            evidence_refs: vec![inference_root],
-        };
-
-        let mut mmr = LocalMmr::new();
-        let idx = mmr.append_leaf(wer.compute_hash().unwrap());
-        let mmr_proof = mmr.generate_inclusion_proof(idx).unwrap();
-        let checkpoint = SealedCheckpoint::create_and_seal(
-            1,
-            &mmr,
-            1770000000,
-            keystore.strongbox_pqc(),
-            keystore.tee_ed25519(),
-        );
-
-        let bundle = OfflineVerificationBundle {
-            wer,
-            mmr_proof,
-            sealed_checkpoint: checkpoint,
-            afir_receipt: Some(receipt),
-            titan_m2_attestation_blob: attestation_blob,
-            first_wer_nonce: nonce,
-            app_measurement: app_meas,
-            tee_quote: None,
-            dcap_collateral: None,
-            zkml_proof: Some(proved.proof.clone()),
-        };
-
-        let trust_root = OfflineTrustRoot::strict(
-            vec![keystore.strongbox_pqc().public.clone()],
-            vec![keystore.tee_ed25519().verifying_key().to_bytes()],
-            vec![afir_pub],
-        )
-        .with_titan_m2_roots(vec![titan_root_cert])
-        .with_zkml_required(true);
-
-        // Verificador padrão falha fechado
-        let default_report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
-        assert!(!default_report.zkml_proof_valid);
-        assert!(!default_report.overall_valid);
-
-        // Verificador Halo2-IPA com VK na lista de permissões aceita a prova transparente
-        let vk = arkhe_spice::Halo2IpaZkmlProver::verifying_key_digest(
-            arkhe_spice::QuantizedModelArchitecture::Mlp4x4x2,
-        );
-        let ipa_verifier = ZkmlVerifier::halo2_ipa(vec![vk]);
-        let ok_report =
-            OfflineBundleVerifier::verify_bundle_with_zkml(&bundle, &trust_root, &ipa_verifier);
-        assert!(ok_report.zkml_proof_valid);
-        assert!(ok_report.overall_valid);
-
-        // Lista de permissões vazia falha fechado
-        let empty_verifier = ZkmlVerifier::halo2_ipa(vec![]);
-        let empty_report =
-            OfflineBundleVerifier::verify_bundle_with_zkml(&bundle, &trust_root, &empty_verifier);
-        assert!(!empty_report.zkml_proof_valid);
-        assert!(!empty_report.overall_valid);
-
-        // Envelope legado Halo2-KZG falha fechado
-        let mut legacy_bundle = bundle;
-        legacy_bundle.zkml_proof = Some(ZkmlProof {
-            proof_system: arkhe_spice::LEGACY_HALO2_KZG_PROOF_SYSTEM.into(),
-            model_commitment: proved.model_commitment,
-            proof_bytes: b"ARKHE-HALO2-KZG-v2legacy".to_vec(),
+    fn test_halo2_kzg_proof_fails_closed_in_offline_bundle_verifier() {
+        let inference_root = arkhe_core::hash_blake3(b"regression_root");
+        let (mut bundle, trust_root, _) = build_signed_bundle(vec![inference_root], true);
+        bundle.zkml_proof = Some(ZkmlProof {
+            proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+            model_commitment: arkhe_core::hash_blake3(b"llama3-weights"),
+            proof_bytes: b"ARKHE-HALO2-KZG-v2forged-proof".to_vec(),
         });
-        let legacy_report = OfflineBundleVerifier::verify_bundle_with_zkml(
-            &legacy_bundle,
-            &trust_root,
-            &ipa_verifier,
-        );
-        assert!(!legacy_report.zkml_proof_valid);
-        assert!(!legacy_report.overall_valid);
+
+        let report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
+        assert!(!report.zkml_proof_valid);
+        assert!(!report.overall_valid);
+    }
+
+    #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
+    #[test]
+    fn test_halo2_kzg_proof_fails_closed_with_risc0_verifier() {
+        let inference_root = arkhe_core::hash_blake3(b"regression_root");
+        let (mut bundle, trust_root, _) = build_signed_bundle(vec![inference_root], true);
+        bundle.zkml_proof = Some(ZkmlProof {
+            proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+            model_commitment: arkhe_core::hash_blake3(b"llama3-weights"),
+            proof_bytes: b"ARKHE-HALO2-KZG-v2forged-proof".to_vec(),
+        });
+
+        let risc0_verifier =
+            ZkmlVerifier::risc0_stark(vec![arkhe_core::hash_blake3(b"risc0-guest-image")]);
+        let report =
+            OfflineBundleVerifier::verify_bundle_with_zkml(&bundle, &trust_root, &risc0_verifier);
+        assert!(!report.zkml_proof_valid);
+        assert!(!report.overall_valid);
     }
 }

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import importlib.util
 import json
 import re
 import sys
@@ -24,9 +25,27 @@ from typing import Any
 _SDK_DIR = str(Path(__file__).resolve().parents[1] / "sdk")
 if _SDK_DIR not in sys.path:
     sys.path.insert(0, _SDK_DIR)
-from arkhe_l10n import t
+from arkhe_l10n import t  # noqa: F401, E402
 
-SCHEMA = "arkhe-gate0-report-check/v2"
+
+def _load_governance_contract() -> Any | None:
+    try:
+        repo_root = Path(__file__).resolve().parents[3]
+    except IndexError:
+        return None
+    contract_path = repo_root / "scripts" / "release_governance_contract.py"
+    if not contract_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_arkhe_release_governance_contract", contract_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_CONTRACT = _load_governance_contract()
+SCHEMA = _CONTRACT.GATE0_REPORT_SCHEMA_V2 if _CONTRACT is not None else "arkhe-gate0-report-check/v2"
 DEFAULT_EXPECTED_TAG = "arkhe-verify-v0.1.0-alpha.1"
 DEFAULT_EXPECTED_COMMIT = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
 DEFAULT_EXPECTED_RUN_ID = "45625806852"
@@ -708,10 +727,9 @@ def validate_gate0_report(
             section=4,
             field="boundary_lab_fixtures",
         )
-
     error_codes = list(dict.fromkeys(detail["code"] for detail in error_details))
 
-    return {
+    payload = {
         "schema": SCHEMA,
         "report_path": str(report_path),
         "eligible_to_close_m1": len(errors) == 0,
@@ -729,6 +747,11 @@ def validate_gate0_report(
         "errors": errors,
         "warnings": warnings,
     }
+    if _CONTRACT is not None:
+        schema_errors = _CONTRACT.validate_gate0_payload_v2(payload)
+        if schema_errors:
+            raise ValueError(f"Gate 0 v2 schema contract violation: {schema_errors}")
+    return payload
 
 
 def main(argv: list[str] | None = None) -> int:

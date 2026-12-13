@@ -16,13 +16,6 @@ pub use tee::{
     evaluate_verification_policies, CollateralPolicy, TeeQuoteVerifier, TeeVerificationError,
     TeeVerifierBackend, TeeVerifierConfig, VerifiedTeeAttestation,
 };
-#[cfg(all(
-    feature = "zkml-halo2-ipa",
-    feature = "zkml-risc0",
-    not(target_arch = "wasm32")
-))]
-pub use zkml::CompositeZkmlBackend;
-#[cfg(feature = "zkml-halo2-ipa")]
 pub use zkml::{
     commit_quantized_input, commit_quantized_model, commit_quantized_output,
     evaluate_quantized_mlp, Halo2IpaZkmlBackend, Halo2IpaZkmlProver, QuantizedMlpWeights,
