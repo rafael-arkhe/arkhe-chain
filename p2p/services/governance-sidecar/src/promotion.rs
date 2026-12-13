@@ -110,8 +110,8 @@ impl WeightChunkStore {
         if normalized_sha.len() != 64 || !normalized_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("expected_sha256 inválido para upload fragmentado".to_string());
         }
-        let bytes = hex::decode(chunk_hex)
-            .map_err(|e| format!("Chunk hexadecimal inválido: {e}"))?;
+        let bytes =
+            hex::decode(chunk_hex).map_err(|e| format!("Chunk hexadecimal inválido: {e}"))?;
 
         let entry = self
             .uploads
@@ -128,7 +128,10 @@ impl WeightChunkStore {
         Ok(entry.chunks.len() == entry.total_chunks)
     }
 
-    pub fn assemble_tensors(&mut self, upload_id: &str) -> Result<BTreeMap<String, TensorData>, String> {
+    pub fn assemble_tensors(
+        &mut self,
+        upload_id: &str,
+    ) -> Result<BTreeMap<String, TensorData>, String> {
         let state = self
             .uploads
             .remove(upload_id)
@@ -174,7 +177,9 @@ pub fn resolve_weight_payload(
         } => {
             let normalized = expected_sha256.trim().to_ascii_lowercase();
             if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("expected_sha256 inválido em WeightPayload::ContentAddressed".to_string());
+                return Err(
+                    "expected_sha256 inválido em WeightPayload::ContentAddressed".to_string(),
+                );
             }
             let raw = std::fs::read(Path::new(path))
                 .map_err(|e| format!("Falha ao ler pesos content-addressed '{path}': {e}"))?;
@@ -250,7 +255,9 @@ pub fn compute_delta_norm(
     validate_tensors(before)?;
     validate_tensors(after)?;
     if before.len() != after.len() {
-        return Err("Conjunto de chaves divergente entre weights_before e weights_after".to_string());
+        return Err(
+            "Conjunto de chaves divergente entre weights_before e weights_after".to_string(),
+        );
     }
     let mut sum_sq = 0.0f64;
     for (key, b_tensor) in before {
@@ -277,7 +284,9 @@ pub fn compute_forgetting_from_probes(probes: &ReferenceProbePayload) -> Result<
     if probes.baseline_scores.is_empty()
         || probes.baseline_scores.len() != probes.candidate_scores.len()
     {
-        return Err("Vetores de sondas de referência vazios ou com comprimentos distintos".to_string());
+        return Err(
+            "Vetores de sondas de referência vazios ou com comprimentos distintos".to_string(),
+        );
     }
     let mut total_drop = 0.0f64;
     for (&base, &cand) in probes
@@ -344,7 +353,14 @@ impl PromotionTracker {
         };
 
         if req.proposal_id.trim().is_empty() {
-            return Err(reject("REJECTED_INVALID_METRICS", None, None, None, None, None));
+            return Err(reject(
+                "REJECTED_INVALID_METRICS",
+                None,
+                None,
+                None,
+                None,
+                None,
+            ));
         }
 
         if is_forbidden_scope(&req.target_scope)

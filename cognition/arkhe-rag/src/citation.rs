@@ -287,7 +287,32 @@ const STOPWORDS_LOWER: &[&str] = &[
 const NEGATION_TOKENS: &[&str] = &[
     "not", "no", "never", "none", "neither", "nor", "cannot", "without", "nowhere", "nobody",
     "nothing",
+    // Portuguese negation markers (ASCII-folded; kept out of STOPWORDS_LOWER).
+    "nao", "nunca", "jamais", "nenhum", "nenhuma", "nenhuns", "nenhumas", "nem", "sem", "ninguem",
+    "nada",
 ];
+
+fn fold_latin_diacritics(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.to_lowercase().chars() {
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        let folded = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            'ý' | 'ÿ' => 'y',
+            other => other,
+        };
+        out.push(folded);
+    }
+    out
+}
 
 fn negation_count(text: &str) -> usize {
     let mut count = 0usize;
@@ -295,7 +320,7 @@ fn negation_count(text: &str) -> usize {
     let mut idx = 0usize;
     while idx < tokens.len() {
         if let Token::Word(w) = &tokens[idx] {
-            let lower = w.to_lowercase();
+            let lower = fold_latin_diacritics(w);
             if NEGATION_TOKENS.contains(&lower.as_str()) {
                 count += 1;
             } else if idx + 2 < tokens.len()
@@ -314,7 +339,7 @@ fn negation_count(text: &str) -> usize {
 }
 
 pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
-    negation_count(claim) % 2 != negation_count(evidence) % 2
+    negation_count(claim) != negation_count(evidence)
 }
 
 fn keyword_set(text: &str) -> HashSet<String> {
@@ -343,6 +368,12 @@ pub fn keyword_overlap(a: &str, b: &str) -> f64 {
 
 impl CitationVerifier for OverlapVerifier {
     fn verify(&self, claims: &[Claim<'_>], evidence: &[Evidence<'_>]) -> Result<(), CitationError> {
+        if claims.is_empty() {
+            return Err(CitationError::InsufficientSupport {
+                claim: String::new(),
+                score: 0.0,
+            });
+        }
         for claim in claims {
             // 1. Resolve the cited chunk.
             let chunk = evidence
@@ -431,11 +462,66 @@ const ANTONYM_PAIRS: &[(&str, &str)] = &[
     ("more", "less"),
     ("always", "never"),
     ("all", "none"),
+    // Portuguese policy antonym pairs (ASCII-folded).
+    ("proibido", "permitido"),
+    ("proibida", "permitida"),
+    ("proibido", "autorizado"),
+    ("proibida", "autorizada"),
+    ("vedado", "permitido"),
+    ("vedada", "permitida"),
+    ("vedado", "autorizado"),
+    ("vedada", "autorizada"),
+    ("negado", "aprovado"),
+    ("negada", "aprovada"),
+    ("negado", "concedido"),
+    ("negada", "concedida"),
+    ("negado", "permitido"),
+    ("negada", "permitida"),
+    ("bloqueado", "liberado"),
+    ("bloqueada", "liberada"),
+    ("bloqueado", "desbloqueado"),
+    ("bloqueada", "desbloqueada"),
+    ("bloqueado", "permitido"),
+    ("bloqueada", "permitida"),
+    ("obrigatorio", "opcional"),
+    ("obrigatoria", "opcional"),
+    ("obrigatorio", "proibido"),
+    ("obrigatoria", "proibida"),
+    ("rejeitado", "aprovado"),
+    ("rejeitada", "aprovada"),
+    ("rejeitado", "aceito"),
+    ("rejeitada", "aceita"),
+    ("invalido", "valido"),
+    ("invalida", "valida"),
+    ("ilegal", "legal"),
+    ("desabilitado", "habilitado"),
+    ("desabilitada", "habilitada"),
+    ("desativado", "ativado"),
+    ("desativada", "ativada"),
+    ("inseguro", "seguro"),
+    ("insegura", "segura"),
+    ("falso", "verdadeiro"),
+    ("falsa", "verdadeira"),
+    ("excluido", "incluido"),
+    ("excluida", "incluida"),
+    ("sempre", "nunca"),
+    ("sempre", "jamais"),
 ];
 
+fn folded_keyword_set(text: &str) -> HashSet<String> {
+    tokenize(text)
+        .into_iter()
+        .filter_map(|t| match t {
+            Token::Word(w) => Some(fold_latin_diacritics(&w)),
+            _ => None,
+        })
+        .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
+        .collect()
+}
+
 fn has_antonym_inversion(premise: &str, hypothesis: &str) -> bool {
-    let p_words = keyword_set(premise);
-    let h_words = keyword_set(hypothesis);
+    let p_words = folded_keyword_set(premise);
+    let h_words = folded_keyword_set(hypothesis);
     for &(left, right) in ANTONYM_PAIRS {
         let forward = p_words.contains(left)
             && h_words.contains(right)
@@ -466,7 +552,7 @@ fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
     } else {
         h_words.difference(&p_words).count() as f32 / h_words.len() as f32
     };
-    let neg_mismatch = if (negation_count(hypothesis) % 2) != (negation_count(premise) % 2) {
+    let neg_mismatch = if has_negation_mismatch(hypothesis, premise) {
         1.0
     } else {
         0.0
@@ -1043,6 +1129,12 @@ impl NliEntailmentVerifier {
 
 impl CitationVerifier for NliEntailmentVerifier {
     fn verify(&self, claims: &[Claim<'_>], evidence: &[Evidence<'_>]) -> Result<(), CitationError> {
+        if claims.is_empty() {
+            return Err(CitationError::InsufficientSupport {
+                claim: String::new(),
+                score: 0.0,
+            });
+        }
         // 1. Fast pre-filter: exact entity matching, negation polarity, and lexical overlap.
         self.prefilter.verify(claims, evidence)?;
 

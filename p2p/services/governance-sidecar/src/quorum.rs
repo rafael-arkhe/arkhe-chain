@@ -8,6 +8,7 @@ use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{
     resolve_weight_payload, PromotionMetrics, PromotionRequest, PromotionTracker, WeightChunkStore,
 };
+use crate::receipt::{EvaluationReceipt, EvaluatorKeyRegistry};
 use arkhe_agi_lean_bridge::{default_library_path, AgiKernelValidator, AuthorityStepDeltaBounds};
 use arkhe_ann_spec::RsiEvidenceBundle;
 use arkhe_core::Digest32;
@@ -370,7 +371,6 @@ impl GovernanceEngine {
             &policy.authorized_constitutional_verifiers,
         )
         .map_err(GovernanceError::InvalidPolicy)?;
-
         let validator_set = ValidatorSet::new(
             SIDECAR_CHAIN_ID,
             SIDECAR_INITIAL_EPOCH,
@@ -569,21 +569,89 @@ impl GovernanceEngine {
         Ok((sealed, permit))
     }
 
+    /// Configura o registro de chaves públicas confiáveis/revogadas do avaliador isolado.
+    pub fn with_evaluator_keys(mut self, evaluator_keys: EvaluatorKeyRegistry) -> Self {
+        *self.gate.evaluator_keys_mut() = evaluator_keys;
+        self
+    }
+
+    /// Rotaciona chaves públicas do avaliador em tempo de execução sem recompilação.
+    pub fn rotate_evaluator_keys(
+        &mut self,
+        new_trusted: Vec<[u8; 32]>,
+        revoke: Vec<[u8; 32]>,
+    ) -> Result<(), GovernanceError> {
+        self.gate
+            .evaluator_keys_mut()
+            .rotate_keys(new_trusted, revoke)?;
+        Ok(())
+    }
+
+    /// Revoga uma chave pública de avaliador imediatamente sem recompilação.
+    pub fn revoke_evaluator_key(&mut self, pubkey: [u8; 32]) {
+        self.gate.evaluator_keys_mut().revoke_key(pubkey);
+    }
+
     fn next_lease_id(&mut self, runtime_id: &str, now: u64) -> String {
         self.lease_counter += 1;
         format!("lease-{runtime_id}-{now}-{}", self.lease_counter)
     }
 
-    fn rsi_verification_policy(&self) -> RsiVerificationPolicy {
-        let trusted_hex: Vec<String> = self
-            .trusted_telemetry_pubkeys
-            .iter()
-            .map(|pk| pk.iter().map(|b| format!("{b:02x}")).collect())
-            .collect();
-        RsiVerificationPolicy::new(trusted_hex, self.convergence_bounds)
+    /// Evaluates an independently attested `EvaluationReceipt` bound to `checkpoint_digest`
+    /// along with a required canonical `RsiEvidenceBundle`, records the decision in the
+    /// hash-chained ledger, and returns a signed `GateDecisionLease`.
+    pub fn evaluate_gate_attested(
+        &mut self,
+        runtime_id: &str,
+        checkpoint_digest: &str,
+        receipt: &EvaluationReceipt,
+        evidence_bundle: Option<&RsiEvidenceBundle>,
+    ) -> Result<GateDecisionLease, GovernanceError> {
+        let now = current_unix_timestamp();
+        let decision = self.gate.enforce_attested_with_lean_kernel(
+            checkpoint_digest,
+            receipt,
+            evidence_bundle,
+            self.lean_kernel.as_ref(),
+        );
+        let evidence_hash = decision
+            .evidence_accumulator_hash
+            .clone()
+            .unwrap_or_else(|| Digest32::ZERO.to_hex());
+
+        let ledger_entry = self.append_ledger(
+            AuditEventType::GateDecision,
+            runtime_id,
+            json!({
+                "checkpoint_digest": checkpoint_digest,
+                "evidence_hash": evidence_hash,
+                "policy_digest": self.policy.digest_hex(),
+                "evaluator_receipt_hash": decision.evaluator_receipt_hash,
+                "benchmark_suite_digest": decision.benchmark_suite_digest,
+                "allowed": decision.allowed,
+                "action": decision.action.as_str(),
+                "reason": decision.reason,
+                "error": decision.error,
+            }),
+            now,
+        )?;
+
+        let lease_id = self.next_lease_id(runtime_id, now);
+        let lease = GateDecisionLease::new_signed(
+            lease_id,
+            runtime_id.to_string(),
+            checkpoint_digest.to_string(),
+            evidence_hash,
+            decision,
+            now,
+            now + self.lease_ttl_secs,
+            ledger_entry.entry_hash,
+            &self.signing_key,
+        )?;
+        Ok(lease)
     }
 
-    /// Evaluates L4 metacognitive profile, teleological constraints, and optional
+    /// Evaluates L4 metacognitive profile, teleological constraints, and mandatory
     /// canonical `RsiEvidenceBundle`, records the decision in the hash-chained ledger,
     /// and returns a signed `GateDecisionLease`.
     pub fn evaluate_gate(
@@ -595,7 +663,8 @@ impl GovernanceEngine {
         evidence_bundle: Option<&RsiEvidenceBundle>,
     ) -> Result<GateDecisionLease, GovernanceError> {
         let now = current_unix_timestamp();
-        let decision = self.gate.enforce_with_lean_kernel(
+        let decision = self.gate.enforce_with_checkpoint_and_lean_kernel(
+            Some(checkpoint_digest),
             profile,
             constraint_outcomes,
             evidence_bundle,
@@ -613,6 +682,8 @@ impl GovernanceEngine {
                 "checkpoint_digest": checkpoint_digest,
                 "evidence_hash": evidence_hash,
                 "policy_digest": self.policy.digest_hex(),
+                "evaluator_receipt_hash": decision.evaluator_receipt_hash,
+                "benchmark_suite_digest": decision.benchmark_suite_digest,
                 "allowed": decision.allowed,
                 "action": decision.action.as_str(),
                 "reason": decision.reason,
@@ -1343,6 +1414,8 @@ impl GovernanceEngine {
                             interrupt_signal: None,
                             verdict: None,
                             evidence_accumulator_hash: Some(evidence_hash.clone()),
+                            evaluator_receipt_hash: None,
+                            benchmark_suite_digest: None,
                             error: None,
                         },
                         now,
@@ -1591,6 +1664,8 @@ impl GovernanceEngine {
                         interrupt_signal: None,
                         verdict: None,
                         evidence_accumulator_hash: Some(record.evidence_hash.clone()),
+                        evaluator_receipt_hash: None,
+                        benchmark_suite_digest: None,
                         error: None,
                     },
                     now,
@@ -1787,6 +1862,8 @@ impl GovernanceEngine {
                         interrupt_signal: None,
                         verdict: None,
                         evidence_accumulator_hash: Some(record.evidence_hash.clone()),
+                        evaluator_receipt_hash: None,
+                        benchmark_suite_digest: None,
                         error: None,
                     },
                     now,

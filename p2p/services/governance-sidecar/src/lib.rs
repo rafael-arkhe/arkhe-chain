@@ -5,7 +5,9 @@ pub mod lease;
 pub mod ledger;
 pub mod policy;
 pub mod promotion;
+pub mod prover;
 pub mod quorum;
+pub mod receipt;
 
 pub use constitutional::{
     ConstitutionalEnvelope, ConstitutionalUpdatePackage, ConstitutionalValidationEvidence,
@@ -37,8 +39,13 @@ pub use promotion::{
     PromotionRequest, PromotionTracker, ReferenceProbePayload, TensorData, WeightChunkStore,
     WeightPayload,
 };
+pub use prover::BftQuorumProofDispatcher;
 pub use quorum::{
     current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
     ProposalEvaluationResult, ProposalRecord, WeightGateEvaluationResult, WeightGateStateSnapshot,
     DEFAULT_WEIGHT_GATE_ID,
+};
+pub use receipt::{
+    ConstitutionalEnvelopeSummary, EvaluationReceipt, EvaluatorKeyRegistry,
+    GuardrailPolicyDeltaSummary, ReceiptError, StepMetricsSummary, RECEIPT_SCHEMA_VERSION,
 };

@@ -247,8 +247,9 @@ impl ConstitutionalVerifier {
             msg.extend_from_slice(&ev.report_hash);
             msg.extend_from_slice(&ev.epoch.to_le_bytes());
             msg.push(u8::from(ev.approved));
-            vk.verify_strict(&msg, &sig)
-                .map_err(|_| "Assinatura Ed25519 inválida na evidência constitucional".to_string())?;
+            vk.verify_strict(&msg, &sig).map_err(|_| {
+                "Assinatura Ed25519 inválida na evidência constitucional".to_string()
+            })?;
 
             pending_digests.push((digest, ev.epoch));
         }
