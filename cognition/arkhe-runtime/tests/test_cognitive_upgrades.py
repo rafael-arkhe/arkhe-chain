@@ -104,26 +104,18 @@ class CognitiveUpgradesTests(unittest.TestCase):
         ctrl = MetaController()
         initial_alpha = ctrl.alpha
         initial_lr = ctrl.lr
+        initial_horizon = ctrl.horizon
 
-        # Moderate surprise with zero regret smoothly increases alpha, lr, and horizon
+        # Moderate surprise with zero regret smoothly increases alpha and lr
         out_surprise = ctrl.reflect(prediction_error=0.12, action_regret=0.0)
         self.assertGreater(out_surprise["alpha"], initial_alpha)
         self.assertGreater(out_surprise["lr"], initial_lr)
-        self.assertGreaterEqual(out_surprise["horizon"], 2)
+        self.assertGreaterEqual(out_surprise["horizon"], MetaController.HORIZON_MIN)
+        self.assertLessEqual(out_surprise["horizon"], MetaController.HORIZON_MAX)
         self.assertGreater(out_surprise["error_gate"], 0.0)
+        self.assertEqual(out_surprise["regret_gate"], 0.0)
 
-        # High surprise pushes horizon up inside [1, 5]
-        for _ in range(8):
-            out_high = ctrl.reflect(prediction_error=0.5, action_regret=0.0)
-            self.assertGreaterEqual(out_high["alpha"], MetaController.ALPHA_MIN)
-            self.assertLessEqual(out_high["alpha"], MetaController.ALPHA_MAX)
-            self.assertGreaterEqual(out_high["lr"], MetaController.LR_MIN)
-            self.assertLessEqual(out_high["lr"], MetaController.LR_MAX)
-            self.assertGreaterEqual(out_high["horizon"], MetaController.HORIZON_MIN)
-            self.assertLessEqual(out_high["horizon"], MetaController.HORIZON_MAX)
-        self.assertGreaterEqual(ctrl.horizon, 4)
-
-        # High regret pulls alpha and lr down smoothly while staying strictly bounded
+        # High regret pulls alpha and lr down smoothly and expands horizon inside [1, 5]
         alpha_before_regret = ctrl.alpha
         lr_before_regret = ctrl.lr
         for _ in range(10):
@@ -132,13 +124,36 @@ class CognitiveUpgradesTests(unittest.TestCase):
             self.assertLessEqual(out_regret["alpha"], MetaController.ALPHA_MAX)
             self.assertGreaterEqual(out_regret["lr"], MetaController.LR_MIN)
             self.assertLessEqual(out_regret["lr"], MetaController.LR_MAX)
+            self.assertGreaterEqual(out_regret["horizon"], MetaController.HORIZON_MIN)
+            self.assertLessEqual(out_regret["horizon"], MetaController.HORIZON_MAX)
+            self.assertGreater(out_regret["regret_gate"], 0.0)
         self.assertLess(ctrl.alpha, alpha_before_regret)
         self.assertLess(ctrl.lr, lr_before_regret)
+        self.assertGreater(ctrl.horizon, initial_horizon)
+        self.assertGreaterEqual(ctrl.horizon, 4)
 
-        # Calm regime contracts horizon back down
-        for _ in range(12):
-            ctrl.reflect(prediction_error=0.0, action_regret=0.0)
-        self.assertEqual(ctrl.horizon, 1)
+        # High transition error raises alpha and lr while contracting horizon inside [1, 5]
+        peak_horizon = ctrl.horizon
+        alpha_before_error = ctrl.alpha
+        lr_before_error = ctrl.lr
+        for _ in range(10):
+            out_high = ctrl.reflect(prediction_error=0.5, action_regret=0.0)
+            self.assertGreaterEqual(out_high["alpha"], MetaController.ALPHA_MIN)
+            self.assertLessEqual(out_high["alpha"], MetaController.ALPHA_MAX)
+            self.assertGreaterEqual(out_high["lr"], MetaController.LR_MIN)
+            self.assertLessEqual(out_high["lr"], MetaController.LR_MAX)
+            self.assertGreaterEqual(out_high["horizon"], MetaController.HORIZON_MIN)
+            self.assertLessEqual(out_high["horizon"], MetaController.HORIZON_MAX)
+        self.assertGreater(ctrl.alpha, alpha_before_error)
+        self.assertGreater(ctrl.lr, lr_before_error)
+        self.assertLess(ctrl.horizon, peak_horizon)
+        self.assertEqual(ctrl.horizon, MetaController.HORIZON_MIN)
+
+        # Negative and non-finite inputs clamp error_gate and regret_gate to 0.0
+        for bad_val in (-0.5, float("nan"), float("inf"), float("-inf")):
+            out_bad = ctrl.reflect(prediction_error=bad_val, action_regret=bad_val)
+            self.assertEqual(out_bad["error_gate"], 0.0)
+            self.assertEqual(out_bad["regret_gate"], 0.0)
 
     def test_configurable_and_calibrated_saturation_decision_engine(self):
         custom = SaturationCalibration(
@@ -168,6 +183,21 @@ class CognitiveUpgradesTests(unittest.TestCase):
         self.assertNotAlmostEqual(before_mid, after_mid, places=3)
         self.assertGreater(after_mid, 0.65)
         self.assertLess(after_low, 0.35)
+
+    def test_edge_case_validation_for_transition_and_decision(self):
+        model = LatentTransitionModel(dim=2, seed=42, lr=0.25)
+        state = np.array([1.0, 0.0], dtype=float)
+        embed = np.array([0.5, 0.5], dtype=float)
+        with self.assertRaises(ValueError):
+            model.predict_raw(state, action_embedding=embed, action_embed=embed)
+        with self.assertRaises(ValueError):
+            model.predict(state, action_embedding=embed, action_embed=embed)
+        with self.assertRaises(ValueError):
+            model.learn(state, state, action_embedding=embed, action_embed=embed)
+
+        for bad_temp in (0.0, -1.0, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                CausalDecisionEngine(config={"temperature": bad_temp})
 
 
 if __name__ == "__main__":

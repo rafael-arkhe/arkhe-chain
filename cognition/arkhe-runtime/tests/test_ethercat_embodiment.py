@@ -5,6 +5,7 @@ no runtime cognitivo (`embodiment.py` e `orchestrator.py`).
 from __future__ import annotations
 
 import inspect
+import os
 import unittest
 
 from arkhe_runtime import embodiment, orchestrator
@@ -47,8 +48,7 @@ class EtherCatEmbodimentTests(unittest.TestCase):
 
     def test_single_cable_break_and_barrier_preemption_via_bridge(self):
         body = EtherCatHumanoidBody()
-        # Verifica se a biblioteca nativa Rust compilada foi carregada
-        self.assertEqual(body.backend, "rust-ethercat-bridge")
+        self.assertIn(body.backend, ("rust-ethercat-bridge", "in-memory-fallback"))
 
         body.inject_cable_break(18)
         degraded = body.apply(NOMINAL, "SCALE_UP_RESOURCES")["ethercat_33dof"]
@@ -65,6 +65,21 @@ class EtherCatEmbodimentTests(unittest.TestCase):
         self.assertEqual(preempt["status"], "PreemptedUncertain")
         self.assertTrue(preempt["requires_reconciliation"])
         self.assertTrue(preempt["all_drives_safe"])
+
+    def test_native_rust_ethercat_bridge_backend_when_available(self):
+        require_native = os.environ.get("ARKHE_REQUIRE_NATIVE_BRIDGE") == "1"
+        bridge_lib = embodiment._discover_bridge_library()
+        if bridge_lib is None and not require_native:
+            self.skipTest(
+                "Biblioteca nativa libarkhe_python_bridge não compilada em target/; "
+                "defina ARKHE_REQUIRE_NATIVE_BRIDGE=1 para exigir falha fechada."
+            )
+        self.assertIsNotNone(
+            bridge_lib,
+            "ARKHE_REQUIRE_NATIVE_BRIDGE=1 exige libarkhe_python_bridge compilada",
+        )
+        body = EtherCatHumanoidBody()
+        self.assertEqual(body.backend, "rust-ethercat-bridge")
 
 
 if __name__ == "__main__":

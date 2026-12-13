@@ -14,9 +14,16 @@ from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compu
 
 
 class MetaController:
-    ALPHA_BOUNDS: tuple[float, float] = (25.0, 75.0)
-    LR_BOUNDS: tuple[float, float] = (0.01, 0.20)
-    HORIZON_BOUNDS: tuple[int, int] = (1, 5)
+    ALPHA_MIN: float = 25.0
+    ALPHA_MAX: float = 75.0
+    LR_MIN: float = 0.01
+    LR_MAX: float = 0.20
+    HORIZON_MIN: int = 1
+    HORIZON_MAX: int = 5
+
+    ALPHA_BOUNDS: tuple[float, float] = (ALPHA_MIN, ALPHA_MAX)
+    LR_BOUNDS: tuple[float, float] = (LR_MIN, LR_MAX)
+    HORIZON_BOUNDS: tuple[int, int] = (HORIZON_MIN, HORIZON_MAX)
     CAPACITY_BOUNDS: tuple[int, int] = (32, 64)
 
     TARGET_ERROR: float = 0.08
@@ -77,8 +84,15 @@ class MetaController:
         return self._state_vector(capacity=capacity)
 
     def reflect(self, prediction_error: float, action_regret: float) -> dict:
-        err_signal = float(np.clip(float(prediction_error) - self.TARGET_ERROR, -0.5, 0.5))
-        regret_signal = float(np.clip((float(action_regret) - self.TARGET_REGRET) / 20.0, -1.0, 1.0))
+        raw_error = float(prediction_error)
+        raw_regret = float(action_regret)
+        safe_error = raw_error if np.isfinite(raw_error) else 0.0
+        safe_regret = raw_regret if np.isfinite(raw_regret) else 0.0
+        error_gate = float(np.tanh(max(0.0, safe_error) / 0.15))
+        regret_gate = float(np.tanh(max(0.0, safe_regret) / 10.0))
+
+        err_signal = float(np.clip(safe_error - self.TARGET_ERROR, -0.5, 0.5))
+        regret_signal = float(np.clip((safe_regret - self.TARGET_REGRET) / 20.0, -1.0, 1.0))
 
         proposed_alpha = float(
             np.clip(
@@ -161,7 +175,7 @@ class MetaController:
                 self._horizon_score = proposed_horizon_score
 
         structural = {"proposed": False, "status": "UNCHANGED", "applied": False}
-        if float(prediction_error) > 0.75:
+        if error_gate > 0.75:
             self._high_error_streak += 1
         else:
             self._high_error_streak = 0
@@ -202,6 +216,8 @@ class MetaController:
             "horizon": self.horizon,
             "replay_capacity": self.replay_capacity,
             "alpha_delta": alpha_delta,
+            "error_gate": error_gate,
+            "regret_gate": regret_gate,
             "parameter_update": param_update,
             "structural": structural,
         }
