@@ -9,6 +9,10 @@ use rand::rngs::OsRng;
 pub trait GatewayKeyProvider: Send + Sync {
     fn gateway_id(&self) -> &str;
     fn trust_root(&self) -> GatewayTrustRoot;
+    /// Verifica se o keystore está inicializado e pronto para assinar certificados.
+    fn is_ready(&self) -> bool {
+        !self.gateway_id().trim().is_empty()
+    }
     fn issue_certificate(
         &self,
         proposal_id: Digest32,

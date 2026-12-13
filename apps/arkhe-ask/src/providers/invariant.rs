@@ -6,6 +6,9 @@ use arkhe_core::{canonical::encode_value, Digest32};
 use arkhe_rag::retrieval::{Bm25Index, Document, HybridRetriever, OverlapReranker, Reranker};
 use arkhe_rag::{PinnedSnapshotKey, SignedSnapshotCheckpoint};
 use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof_at, ProofStep};
+pub use arkhe_verify_core::snapshot_checkpoint::{
+    SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
+};
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};

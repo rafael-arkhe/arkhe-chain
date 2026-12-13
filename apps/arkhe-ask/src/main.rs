@@ -180,8 +180,9 @@ async fn main() {
             .expect("outbox migrations and anchor replay verification");
         if let Ok(rekor_url) = std::env::var("ARKHE_ASK_REKOR_URL") {
             if !rekor_url.trim().is_empty() {
-                let key_hex = std::env::var("ARKHE_ASK_REKOR_SIGNING_KEY_HEX")
-                    .expect("ARKHE_ASK_REKOR_SIGNING_KEY_HEX is required when ARKHE_ASK_REKOR_URL is set");
+                let key_hex = std::env::var("ARKHE_ASK_REKOR_SIGNING_KEY_HEX").expect(
+                    "ARKHE_ASK_REKOR_SIGNING_KEY_HEX is required when ARKHE_ASK_REKOR_URL is set",
+                );
                 let key_bytes: [u8; 32] = hex::decode(key_hex.trim())
                     .expect("valid hex for ARKHE_ASK_REKOR_SIGNING_KEY_HEX")
                     .try_into()
@@ -189,9 +190,7 @@ async fn main() {
                 let origin = std::env::var("ARKHE_ASK_REKOR_ORIGIN")
                     .unwrap_or_else(|_| arkhe_chain::DEFAULT_REKOR_ORIGIN.into());
                 let mut submitter = arkhe_chain::HttpRekorSubmitter::from_secret_bytes(
-                    rekor_url,
-                    origin,
-                    &key_bytes,
+                    rekor_url, origin, &key_bytes,
                 )
                 .expect("valid Rekor HTTP submitter configuration");
                 if let Ok(store_dir) = std::env::var("ARKHE_ASK_REKOR_WITNESS_DIR") {
@@ -215,9 +214,9 @@ async fn main() {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(15_000);
-            let kafka_lease = arkhe_health::heartbeat::HeartbeatLease::new(
-                Duration::from_millis(kafka_max_age_ms),
-            );
+            let kafka_lease = arkhe_health::heartbeat::HeartbeatLease::new(Duration::from_millis(
+                kafka_max_age_ms,
+            ));
             health.register(arkhe_health::heartbeat::HeartbeatCheck::new(
                 "kafka_relay",
                 Arc::clone(&kafka_lease),

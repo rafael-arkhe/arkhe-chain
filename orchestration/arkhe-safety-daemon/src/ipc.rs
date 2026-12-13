@@ -632,9 +632,8 @@ impl SafetyPlaneEngine {
                     }
                 }
             }
-            SafetyIpcCommand::Status | SafetyIpcCommand::Health => SafetyIpcResponse {
-                ok: inner.watchdog_level == WatchdogLevel::Healthy
-                    && inner.safety_state == EStopState::Nominal,
+            SafetyIpcCommand::Status => SafetyIpcResponse {
+                ok: true,
                 code: "OK".into(),
                 safety_state: inner.safety_state,
                 watchdog_level: inner.watchdog_level,
@@ -647,6 +646,32 @@ impl SafetyPlaneEngine {
                 capability_decision: None,
                 error: None,
             },
+            SafetyIpcCommand::Health => {
+                let healthy = inner.safety_state == EStopState::Nominal
+                    && inner.watchdog_level == WatchdogLevel::Healthy;
+                SafetyIpcResponse {
+                    ok: healthy,
+                    code: if healthy {
+                        "OK".into()
+                    } else {
+                        "DEGRADED".into()
+                    },
+                    safety_state: inner.safety_state,
+                    watchdog_level: inner.watchdog_level,
+                    clamps_active: true,
+                    pinned_cpu: self.pinned_cpu,
+                    peer_uid: Some(peer_uid),
+                    audit_events: inner.audit_log.len(),
+                    command_evaluation: None,
+                    active_stop_telemetry: inner.last_active_stop.clone(),
+                    capability_decision: None,
+                    error: if healthy {
+                        None
+                    } else {
+                        Some("safety_plane_degraded".into())
+                    },
+                }
+            }
         }
     }
 }
@@ -808,10 +833,8 @@ mod health_tests {
 
     #[tokio::test]
     async fn unix_socket_health_probe_reflects_watchdog_state() {
-        let dir = std::env::temp_dir().join(format!(
-            "arkhe-safety-health-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-safety-health-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket_path = dir.join("safety.sock");
 

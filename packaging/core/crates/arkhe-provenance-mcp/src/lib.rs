@@ -228,8 +228,7 @@ pub fn router(pool: Option<PgPool>) -> Router {
 }
 
 pub fn router_with(state: AppState) -> Router {
-    let metrics = Arc::clone(&state.cloud.metrics);
-    Router::new()
+    let app = Router::new()
         .route("/health", get(health))
         .route("/readyz", get(cloud::readyz))
         .route("/metrics", get(cloud::metrics_http))
@@ -263,11 +262,8 @@ pub fn router_with(state: AppState) -> Router {
             post(cloud::stripe_webhook_http),
         )
         .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
-        .layer(axum::middleware::from_fn_with_state(
-            metrics,
-            cloud::http_metrics_middleware,
-        ))
-        .with_state(state)
+        .with_state(state);
+    arkhe_observability::apply_http_metrics_layer(app, "arkhe-verify")
 }
 
 #[derive(Debug, Deserialize)]
@@ -2056,6 +2052,9 @@ mod tests {
             tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"),
             "{tm}"
         );
+        assert!(tm.contains("http_requests_total"), "{tm}");
+        assert!(tm.contains("http_request_duration_seconds_bucket"), "{tm}");
+        assert!(tm.contains("service=\"arkhe-verify\""), "{tm}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

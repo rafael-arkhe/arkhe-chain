@@ -461,7 +461,7 @@ async fn handle_peer(
                 },
             }
         }
-        Ok(KillSwitchCommand::Status) => match controller.state() {
+        Ok(KillSwitchCommand::Status) | Ok(KillSwitchCommand::Health) => match controller.state() {
             Ok(state) => KillSwitchResponse {
                 ok: true,
                 engaged: state.engaged,

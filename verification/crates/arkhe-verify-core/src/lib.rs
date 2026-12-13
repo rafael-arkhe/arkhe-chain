@@ -63,6 +63,8 @@ pub mod rfc3161;
 #[cfg(feature = "full")]
 pub mod rfc9421;
 #[cfg(feature = "full")]
+pub mod snapshot_checkpoint;
+#[cfg(feature = "full")]
 pub mod solana_swap;
 #[cfg(feature = "full")]
 pub mod spdx_zk;

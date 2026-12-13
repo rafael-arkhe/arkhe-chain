@@ -9,18 +9,22 @@ use std::sync::{
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .json()
-        .flatten_event(true)
-        .with_current_span(true)
-        .with_span_list(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,omninode_service=info".into()),
-        )
-        .init();
-
+    let _telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
+        .await
+        .expect("falha ao inicializar telemetria do OmniNode");
     tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
+    let metrics_addr: SocketAddr = std::env::var("OMNINODE_METRICS_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9101".into())
+        .parse()
+        .expect("OMNINODE_METRICS_ADDR must be a valid SocketAddr");
+    if let Err(err) = arkhe_observability::spawn_metrics_http_server(metrics_addr, "omninode").await
+    {
+        tracing::error!(
+            service = "omninode",
+            error = %err,
+            "Erro ao iniciar endpoint /metrics do OmniNode"
+        );
+    }
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, 9001);
     let ready = Arc::new(AtomicBool::new(true));
