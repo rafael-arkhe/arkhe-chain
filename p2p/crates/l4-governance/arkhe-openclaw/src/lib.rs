@@ -10,7 +10,8 @@ pub use bft::{
 };
 pub use gate::{
     GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
-    HumanQuorumAttestation, HumanQuorumRegistry, ProposalScope, SignedGovernanceEnvelope,
+    GovernanceVerificationContext, HumanQuorumAttestation, HumanQuorumRegistry,
+    InMemoryReplayStore, ProposalScope, ReplayProtectionStore, SignedGovernanceEnvelope,
     DEFAULT_ATTESTATION_MAX_AGE_SECS, DEFAULT_ATTESTATION_MAX_FUTURE_SKEW_SECS,
     DEFAULT_MAX_ATTESTATION_AGE_SECS,
 };

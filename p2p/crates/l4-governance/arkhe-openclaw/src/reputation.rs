@@ -236,6 +236,19 @@ impl AgentReputation {
         self.update_score();
     }
 
+    /// Calcula de forma determinística `reputation_bps` a partir dos contadores canônicos.
+    pub fn compute_reputation_bps(
+        successful_inferences: u64,
+        disputed_inferences: u64,
+        equivocation_slashes: u64,
+    ) -> u32 {
+        compute_reputation_bps(
+            successful_inferences,
+            disputed_inferences,
+            equivocation_slashes,
+        )
+    }
+
     fn update_score(&mut self) {
         self.reputation_bps = compute_reputation_bps(
             self.successful_inferences,
@@ -638,6 +651,61 @@ mod tests {
             "Corte de equivocação deve reduzir reputação em pelo menos 50% (antes={}, depois={})",
             before,
             rep.reputation_bps()
+        );
+    }
+
+    #[test]
+    fn test_reputation_deserialization_rejects_forged_reputation_bps() {
+        #[derive(Serialize)]
+        struct ForgedReputation {
+            validator_pubkey: ValidatorPubkey,
+            bonded_stake: u64,
+            enrolled_epoch: u64,
+            probation_epochs: u64,
+            successful_inferences: u64,
+            disputed_inferences: u64,
+            equivocation_slashes: u64,
+            reputation_bps: u32,
+        }
+
+        let pk = gen_pubkey();
+        // Pontuação inflada apesar de disputas registradas
+        let forged_disputed = ForgedReputation {
+            validator_pubkey: pk,
+            bonded_stake: DEFAULT_MIN_VALIDATOR_BOND,
+            enrolled_epoch: 0,
+            probation_epochs: 1,
+            successful_inferences: 1,
+            disputed_inferences: 10,
+            equivocation_slashes: 0,
+            reputation_bps: MAX_REPUTATION_BPS,
+        };
+        let encoded_cbor = arkhe_core::to_canonical_cbor(&forged_disputed).unwrap();
+        assert!(
+            arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded_cbor).is_err(),
+            "Desserialização CBOR de reputation_bps forjado deve falhar"
+        );
+        let encoded_json = serde_json::to_string(&forged_disputed).unwrap();
+        assert!(
+            serde_json::from_str::<AgentReputation>(&encoded_json).is_err(),
+            "Desserialização JSON de reputation_bps forjado deve falhar"
+        );
+
+        // Pontuação inflada ignorando corte de equivocação
+        let forged_slashed = ForgedReputation {
+            validator_pubkey: pk,
+            bonded_stake: DEFAULT_MIN_VALIDATOR_BOND,
+            enrolled_epoch: 0,
+            probation_epochs: 1,
+            successful_inferences: 100,
+            disputed_inferences: 1,
+            equivocation_slashes: 1,
+            reputation_bps: 9_523, // base_bps sem o deslocamento >> 1
+        };
+        let encoded_slashed = arkhe_core::to_canonical_cbor(&forged_slashed).unwrap();
+        assert!(
+            arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded_slashed).is_err(),
+            "Desserialização deve rejeitar reputation_bps que ignora equivocation_slashes"
         );
     }
 }
