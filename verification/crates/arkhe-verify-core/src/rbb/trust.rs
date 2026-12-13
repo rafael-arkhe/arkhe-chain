@@ -10,12 +10,13 @@ use std::collections::HashSet;
 
 pub const ATTEST_CONTEXT: &[u8] = b"ARKHE_RBB_ATTEST_V1";
 
-/// Registro canônico de contextos FIPS 204 compartilhado com `arkhe-verify-primitives`.
+/// Registro canônico de contextos FIPS 204 não vazios compartilhado com `arkhe-verify-primitives`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fips204Context {
-    LegacyEmpty,
     WormgraphV1,
     EvidentialV2,
+    EvidentialV3,
+    HybridPqcV1,
     AfirV2,
     Rfc0002V1,
     C2paClaimV1,
@@ -26,9 +27,10 @@ pub enum Fips204Context {
 impl Fips204Context {
     pub const fn as_bytes(self) -> &'static [u8] {
         match self {
-            Self::LegacyEmpty => b"",
             Self::WormgraphV1 => b"arkhe-wormgraph-v1",
             Self::EvidentialV2 => b"arkhe-evidential-v2",
+            Self::EvidentialV3 => b"arkhe-evidential-v3",
+            Self::HybridPqcV1 => b"arkhe-hybrid-pqc-v1",
             Self::AfirV2 => b"arkhe-afir-v2",
             Self::Rfc0002V1 => b"arkhe-rfc0002-v1",
             Self::C2paClaimV1 => b"arkhe-c2pa-claim-v1",
@@ -39,9 +41,10 @@ impl Fips204Context {
 
     pub fn from_bytes(ctx: &[u8]) -> Option<Self> {
         match ctx {
-            b"" => Some(Self::LegacyEmpty),
             b"arkhe-wormgraph-v1" => Some(Self::WormgraphV1),
             b"arkhe-evidential-v2" => Some(Self::EvidentialV2),
+            b"arkhe-evidential-v3" => Some(Self::EvidentialV3),
+            b"arkhe-hybrid-pqc-v1" => Some(Self::HybridPqcV1),
             b"arkhe-afir-v2" => Some(Self::AfirV2),
             b"arkhe-rfc0002-v1" => Some(Self::Rfc0002V1),
             b"arkhe-c2pa-claim-v1" => Some(Self::C2paClaimV1),

@@ -179,6 +179,7 @@ pub struct CloudState {
     pub stripe_checkout: Option<arkhe_platform::StripeCheckoutConfig>,
     pub stripe_client: Option<Arc<dyn crate::billing_api::StripeApiClient>>,
     pub billing_ledger: Option<Arc<arkhe_platform::BillingLedger>>,
+    pub api_keys: Arc<crate::api_keys::ApiKeyStore>,
     pub metrics: Arc<MetricsRegistry>,
 }
 
@@ -470,8 +471,9 @@ pub async fn revoke_token_http(
     };
     let auth_configured = state.caller_auth.is_some()
         || state.cloud.kms_keyring.is_some()
-        || state.cloud.oidc.is_some();
-    if auth_configured && crate::authenticate_request(&state, &headers).is_err() {
+        || state.cloud.oidc.is_some()
+        || state.cloud.api_keys.has_any_keys();
+    if auth_configured && crate::authenticate_request(&state, &headers).await.is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "credencial de operador autenticada é obrigatória para revogar tokens"})),
@@ -494,11 +496,11 @@ pub async fn revoke_token_http(
 
 /// Require a verified caller credential for billing self-serve endpoints.
 /// Always returns `401 Unauthorized` when unauthenticated or when auth is not configured.
-fn require_authenticated_tenant(
+async fn require_authenticated_tenant(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, &'static str)> {
-    let caller = match crate::authenticate_request(state, headers) {
+    let caller = match crate::authenticate_request(state, headers).await {
         Ok(Some(c)) => c,
         Ok(None) => {
             state
@@ -522,7 +524,7 @@ pub async fn billing_plans_http(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers) {
+    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
         Ok(t) => t,
         Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
     };
@@ -571,7 +573,7 @@ pub async fn billing_portal_http(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers) {
+    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
         Ok(t) => t,
         Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
     };

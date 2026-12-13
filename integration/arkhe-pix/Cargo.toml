@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/arkhe-pix-receipt", "crates/arkhe-pix-bcb", "crates/arkhe-pix-bcb-native", "crates/arkhe-pix-cli", "crates/arkhe-pix-wasm"]
+members = ["crates/arkhe-pix-receipt", "crates/arkhe-pix-bcb", "crates/arkhe-pix-bcb-native", "crates/arkhe-pix-gateway", "crates/arkhe-pix-cli", "crates/arkhe-pix-wasm"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
