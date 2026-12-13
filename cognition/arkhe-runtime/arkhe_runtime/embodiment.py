@@ -1,5 +1,6 @@
-"""Incorporação motora de 33 DOF via ponte sem bloqueio para o mestre EtherCAT
-em Rust (`arkhe-ethercat-bus`), mapa estruturado de obstáculos e canais sensoriais auxiliares.
+"""Incorporação motora de 33 DOF via ponte nativa IPC fail-closed para o daemon
+EtherCAT em Rust (`arkhe-ethercat-daemon` / `arkhe-ethercat-bus`), mapa estruturado
+de obstáculos e canais sensoriais auxiliares.
 
 O código Python nunca abre sockets brutos de rede: toda comunicação com o
 barramento EtherCAT ocorre exclusivamente por buffers sem bloqueio da biblioteca
@@ -168,8 +169,19 @@ def _discover_bridge_library(explicit_path: str | Path | None = None) -> Path | 
     return None
 
 
+DEFAULT_ETHERCAT_SOCKET_PATH = "/run/arkhe-broker/ethercat-bridge.sock"
+
+
+class EtherCatTransportError(RuntimeError):
+    """Erro fail-closed quando a ponte nativa ou o daemon RT EtherCAT está indisponível."""
+
+
 class _RustEtherCatBridge:
-    """Wrapper `ctypes` sem bloqueio para a ABI C de `arkhe-python-bridge`."""
+    """Wrapper `ctypes` fail-closed para o cliente IPC de `arkhe-python-bridge`.
+
+    Toda comunicação com o daemon RT ocorre via socket Unix restrito dentro da
+    biblioteca nativa Rust; o processo Python nunca abre sockets de rede.
+    """
 
     _BUFFER_CAPACITY = 262_144
 
@@ -180,7 +192,8 @@ class _RustEtherCatBridge:
         authorization_json: str | bytes | dict | None = None,
     ):
         self._lib = ctypes.CDLL(str(library_path))
-        self._lib.arkhe_ethercat_session_new.restype = ctypes.c_void_p
+        self._lib.arkhe_ethercat_connect.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        self._lib.arkhe_ethercat_connect.restype = ctypes.c_void_p
         self._lib.arkhe_ethercat_session_free.argtypes = [ctypes.c_void_p]
         self._lib.arkhe_ethercat_authorize_json.argtypes = [
             ctypes.c_void_p,
@@ -199,27 +212,53 @@ class _RustEtherCatBridge:
             ctypes.c_char_p,
             ctypes.c_size_t,
         ]
+        self._lib.arkhe_ethercat_authorize_json.restype = ctypes.c_int32
+        self._lib.arkhe_ethercat_step_action_json.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
         self._lib.arkhe_ethercat_step_action_json.restype = ctypes.c_int32
-        self._lib.arkhe_ethercat_inject_cable_break.argtypes = [
+        self._lib.arkhe_ethercat_snapshot_json.argtypes = [
             ctypes.c_void_p,
+            ctypes.c_char_p,
             ctypes.c_size_t,
         ]
-        self._lib.arkhe_ethercat_inject_cable_break.restype = ctypes.c_int32
-        self._lib.arkhe_ethercat_repair_cable.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-        ]
-        self._lib.arkhe_ethercat_repair_cable.restype = ctypes.c_int32
+        self._lib.arkhe_ethercat_snapshot_json.restype = ctypes.c_int32
         self._lib.arkhe_ethercat_trigger_preempt_json.argtypes = [
             ctypes.c_void_p,
             ctypes.c_char_p,
             ctypes.c_size_t,
         ]
         self._lib.arkhe_ethercat_trigger_preempt_json.restype = ctypes.c_int32
+        self._lib.arkhe_ethercat_acknowledge_reconciliation.argtypes = [ctypes.c_void_p]
+        self._lib.arkhe_ethercat_acknowledge_reconciliation.restype = ctypes.c_int32
 
-        self._handle = self._lib.arkhe_ethercat_session_new()
+        self._has_fault_injection = hasattr(
+            self._lib, "arkhe_ethercat_inject_cable_break"
+        ) and hasattr(self._lib, "arkhe_ethercat_repair_cable")
+        if self._has_fault_injection:
+            self._lib.arkhe_ethercat_inject_cable_break.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            self._lib.arkhe_ethercat_inject_cable_break.restype = ctypes.c_int32
+            self._lib.arkhe_ethercat_repair_cable.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            self._lib.arkhe_ethercat_repair_cable.restype = ctypes.c_int32
+
+        self._socket_path = str(socket_path)
+        encoded_path = self._socket_path.encode("utf-8")
+        self._handle = self._lib.arkhe_ethercat_connect(encoded_path, len(encoded_path))
         if not self._handle:
-            raise RuntimeError("falha ao inicializar sessão EtherCAT nativa")
+            raise EtherCatTransportError(
+                f"daemon arkhe-ethercat-daemon inacessível no socket '{self._socket_path}' "
+                "(fail-closed: nenhum fallback em memória permitido)"
+            )
         self._buf = ctypes.create_string_buffer(self._BUFFER_CAPACITY)
         if authorization_json is not None:
             try:
@@ -263,18 +302,30 @@ class _RustEtherCatBridge:
             self._BUFFER_CAPACITY,
         )
         if written < 0:
-            raise RuntimeError(f"erro no ciclo PDO da ponte EtherCAT (código {written})")
+            raise EtherCatTransportError(
+                f"erro no ciclo PDO da ponte EtherCAT (código {written})"
+            )
         return json.loads(self._buf.raw[:written].decode("utf-8"))
 
     def inject_cable_break(self, segment: int) -> None:
+        if not self._has_fault_injection:
+            raise EtherCatTransportError(
+                "injeção de falha de cabo indisponível em build de produção "
+                "(recompilar com feature dev-sim)"
+            )
         rc = self._lib.arkhe_ethercat_inject_cable_break(self._handle, int(segment))
         if rc != 0:
-            raise RuntimeError(f"falha ao injetar quebra de cabo (código {rc})")
+            raise EtherCatTransportError(f"falha ao injetar quebra de cabo (código {rc})")
 
     def repair_cable(self, segment: int) -> None:
+        if not self._has_fault_injection:
+            raise EtherCatTransportError(
+                "reparo simulado de cabo indisponível em build de produção "
+                "(recompilar com feature dev-sim)"
+            )
         rc = self._lib.arkhe_ethercat_repair_cable(self._handle, int(segment))
         if rc != 0:
-            raise RuntimeError(f"falha ao reparar cabo (código {rc})")
+            raise EtherCatTransportError(f"falha ao reparar cabo (código {rc})")
 
     def trigger_preemption(self) -> dict:
         written = self._lib.arkhe_ethercat_trigger_preempt_json(
@@ -283,8 +334,17 @@ class _RustEtherCatBridge:
             self._BUFFER_CAPACITY,
         )
         if written < 0:
-            raise RuntimeError(f"falha ao preemptar barramento EtherCAT (código {written})")
+            raise EtherCatTransportError(
+                f"falha ao preemptar barramento EtherCAT (código {written})"
+            )
         return json.loads(self._buf.raw[:written].decode("utf-8"))
+
+    def acknowledge_reconciliation(self) -> None:
+        rc = self._lib.arkhe_ethercat_acknowledge_reconciliation(self._handle)
+        if rc != 0:
+            raise EtherCatTransportError(
+                f"falha ao registrar reconciliação pós-preempção (código {rc})"
+            )
 
     def close(self) -> None:
         handle = getattr(self, "_handle", None)
@@ -427,11 +487,11 @@ class SimulatedBody:
 
 class EtherCatHumanoidBody:
     """Incorporação humanóide de 33 DOF (18 superiores + 15 inferiores) acoplada
-    ao mestre EtherCAT em Rust por buffers sem bloqueio.
+    ao daemon RT `arkhe-ethercat-daemon` via ponte nativa `libarkhe_python_bridge`.
 
-    Substitui `SimulatedBody` no `AgenticCognitiveCycle` fornecendo telemetria
-    articular real de 33 DOF, monitoramento de anel redundante e preempção via
-    `arkhe-barrier`, preservando a projeção de 4 canais exigida pelo ciclo cognitivo.
+    Falha de forma fechada (`EtherCatTransportError`) sempre que a biblioteca nativa
+    ou o socket Unix restrito do daemon estiver indisponível, sem nunca energizar
+    um mock silencioso em memória.
     """
 
     def __init__(
@@ -484,13 +544,21 @@ class EtherCatHumanoidBody:
         return projected
 
     def inject_cable_break(self, segment: int) -> None:
-        """Injeta ruptura física de cabo no anel simulado (`0..=33`)."""
+        """Injeta ruptura física de cabo no anel simulado (`0..=33`, requer `dev-sim`)."""
         self._bridge.inject_cable_break(segment)
 
     def repair_cable(self, segment: int) -> None:
-        """Restaura um segmento de cabo previamente rompido no anel simulado."""
+        """Restaura um segmento de cabo previamente rompido no anel simulado (`dev-sim`)."""
         self._bridge.repair_cable(segment)
 
     def trigger_barrier_preemption(self) -> dict:
         """Aciona parada segura (Quick Stop) via `arkhe-barrier` com status `PreemptedUncertain`."""
         return self._bridge.trigger_preemption()
+
+    def acknowledge_reconciliation(self) -> None:
+        """Registra reconciliação explícita de operador no daemon após preempção."""
+        self._bridge.acknowledge_reconciliation()
+
+    def close(self) -> None:
+        """Encerra a conexão IPC com o daemon EtherCAT."""
+        self._bridge.close()

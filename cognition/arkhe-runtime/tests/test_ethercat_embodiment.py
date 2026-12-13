@@ -1,5 +1,5 @@
 """Testes de integração da incorporação EtherCAT de 33 DOF (18 superiores + 15 inferiores)
-no runtime cognitivo (`embodiment.py` e `orchestrator.py`).
+no runtime cognitivo (`embodiment.py` e `orchestrator.py`) via daemon RT + ponte nativa IPC.
 """
 
 from __future__ import annotations
@@ -186,6 +186,7 @@ class EtherCatEmbodimentTests(unittest.TestCase):
         self.assertFalse(energized["hardware_connected"])
 
     def test_orchestrator_defaults_to_ethercat_33dof_body(self):
+        self._start_sim_daemon(export_auth=True)
         cycle = AgenticCognitiveCycle()
         self.assertIsInstance(cycle.body, EtherCatHumanoidBody)
         self.assertEqual(cycle.body.backend, "rust-ethercat-bridge")
@@ -229,6 +230,7 @@ class EtherCatEmbodimentTests(unittest.TestCase):
             self.assertNotIn(forbidden, orch_src)
 
     def test_single_cable_break_and_barrier_preemption_via_bridge(self):
+        self._start_sim_daemon(export_auth=True)
         body = EtherCatHumanoidBody()
         # Verifica se a biblioteca nativa Rust compilada foi carregada
         self.assertEqual(body.backend, "rust-ethercat-bridge")
@@ -251,6 +253,75 @@ class EtherCatEmbodimentTests(unittest.TestCase):
         self.assertEqual(preempt["status"], "PreemptedUncertain")
         self.assertTrue(preempt["requires_reconciliation"])
         self.assertTrue(preempt["all_drives_safe"])
+        body.close()
+
+    def test_fails_closed_when_bridge_library_missing(self):
+        os.environ.pop("ARKHE_ETHERCAT_SOCKET", None)
+        os.environ.pop("ARKHE_ETHERCAT_SIMULATION", None)
+        with self.assertRaises(EtherCatTransportError) as ctx:
+            EtherCatHumanoidBody(library_path="/nonexistent/libarkhe_python_bridge.so")
+        self.assertIn("libarkhe_python_bridge", str(ctx.exception))
+
+    def test_fails_closed_when_daemon_socket_unreachable(self):
+        os.environ.pop("ARKHE_ETHERCAT_SIMULATION", None)
+        with self.assertRaises(EtherCatTransportError) as ctx:
+            EtherCatHumanoidBody(socket_path="/tmp/arkhe-nonexistent-daemon-test.sock")
+        self.assertIn("arkhe-ethercat-daemon", str(ctx.exception))
+
+    def test_simulation_requires_explicit_opt_in_and_starts_deenergized(self):
+        fixture = self._start_sim_daemon(export_auth=False)
+        os.environ.pop("ARKHE_ETHERCAT_SIMULATION", None)
+
+        # Sem opt-in explícito, conectar a um daemon --simulate falha fechado
+        with self.assertRaises(EtherCatTransportError):
+            EtherCatHumanoidBody(socket_path=fixture.socket_path, simulation=False)
+
+        # Com opt-in explícito e sem qualificação, inicia desenergizado (fail-closed)
+        body = EtherCatHumanoidBody(socket_path=fixture.socket_path, simulation=True)
+        try:
+            snap = body.snapshot()
+            self.assertEqual(snap["transport_mode"], "InMemorySimulation")
+            self.assertFalse(snap["energized"])
+            self.assertFalse(snap["barrier_permitted"])
+
+            # Qualificação sem assinatura é rejeitada pelo daemon
+            bad_auth = json.loads(json.dumps(fixture.auth_payload))
+            bad_auth["qualification"]["signature"] = ""
+            with self.assertRaises(EtherCatTransportError):
+                body.authorize(bad_auth)
+
+            # Qualificação assinada externamente autoriza e energiza
+            authorized = body.authorize(fixture.auth_payload)
+            self.assertTrue(authorized["energized"])
+            self.assertTrue(authorized["barrier_permitted"])
+        finally:
+            body.close()
+
+    def test_client_disconnect_triggers_daemon_watchdog_sto(self):
+        fixture = self._start_sim_daemon(watchdog_ms=150, export_auth=False)
+
+        # Cliente energiza os 33 drives e encerra abruptamente (simulando crash do processo Python)
+        body = EtherCatHumanoidBody(
+            socket_path=fixture.socket_path,
+            simulation=True,
+            authorization_payload=fixture.auth_payload,
+        )
+        self.assertTrue(body.last_snapshot["energized"])
+        body.close()
+
+        # Aguarda o watchdog do daemon acionar Safe Torque Off
+        time.sleep(0.08)
+
+        observer = EtherCatHumanoidBody(socket_path=fixture.socket_path, simulation=True)
+        try:
+            snap = observer.snapshot()
+            self.assertFalse(snap["energized"])
+            self.assertFalse(snap["barrier_permitted"])
+            self.assertGreaterEqual(snap["pending_reconciliations"], 1)
+            for joint in snap["joints"]:
+                self.assertEqual(joint["state"], "SwitchOnDisabled")
+        finally:
+            observer.close()
 
 
 if __name__ == "__main__":

@@ -796,12 +796,15 @@ version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
  "blake3",
- "chrono",
+ "clap",
  "ed25519-dalek 2.2.0",
  "ethercrab",
  "ethercrab-wire",
+ "hex",
+ "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -1278,8 +1281,10 @@ dependencies = [
  "arkhe-perception",
  "arkhe-verify-core",
  "ed25519-dalek 2.2.0",
+ "hex",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -7359,7 +7364,6 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-spice",
  "arkhe-tee",
- "arkhe-telemetry",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",

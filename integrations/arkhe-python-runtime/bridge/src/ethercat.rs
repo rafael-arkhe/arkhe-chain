@@ -1,9 +1,10 @@
-//! Ponte sem bloqueio entre o mestre EtherCAT nativo em Rust (`arkhe-ethercat-bus`)
-//! e o runtime cognitivo Python (`embodiment.py` / `orchestrator.py`).
+//! Cliente IPC fail-closed entre o runtime cognitivo Python (`embodiment.py`)
+//! e o daemon RT dedicado `arkhe-ethercat-daemon`.
 //!
-//! O código Python nunca acessa sockets brutos de rede; toda comunicação ocorre
-//! por meio de buffers pré-alocados sem bloqueio (`NonBlockingBusMailbox`) e
-//! serialização JSON de tamanho limitado pela ABI C.
+//! O código Python nunca abre sockets brutos de rede (`AF_PACKET` / `SOCK_RAW`)
+//! nem requer `CAP_NET_RAW` ou `CAP_SYS_NICE`. Toda comunicação ocorre sobre o
+//! socket Unix restrito (`IpcMediation::RestrictedUnixSocket`) gerenciado pelo
+//! daemon Rust, com verificação externa de `BarrierQualification` e `ChannelPolicyBinding`.
 
 #[cfg(feature = "dev-auth")]
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
@@ -47,23 +48,30 @@ pub struct PreemptionSummary {
     pub reason: String,
 }
 
-/// Sessão gerenciada do barramento EtherCAT de 33 DOF para o runtime Python.
+/// Sessão cliente IPC conectada ao `arkhe-ethercat-daemon` via socket Unix restrito.
 pub struct EtherCatBridgeSession {
-    master: EtherCatMaster<InMemoryRedundantRing>,
-}
-
-impl Default for EtherCatBridgeSession {
-    fn default() -> Self {
-        Self::new()
-    }
+    writer: UnixStream,
+    reader: BufReader<UnixStream>,
 }
 
 impl EtherCatBridgeSession {
-    /// Cria uma nova sessão em modo de simulação de anel em memória (fail-closed).
-    pub fn new() -> Self {
-        Self {
-            master: EtherCatMaster::new(InMemoryRedundantRing::new()),
-        }
+    /// Conecta ao socket Unix restrito servido pelo `arkhe-ethercat-daemon`.
+    pub fn connect(socket_path: &Path) -> Result<Self, String> {
+        let stream = UnixStream::connect(socket_path).map_err(|err| {
+            format!(
+                "falha ao conectar ao daemon EtherCAT em '{}': {err}",
+                socket_path.display()
+            )
+        })?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let reader_stream = stream
+            .try_clone()
+            .map_err(|err| format!("falha ao duplicar descritor IPC: {err}"))?;
+        Ok(Self {
+            writer: stream,
+            reader: BufReader::new(reader_stream),
+        })
     }
 
     /// Verifica um payload JSON externo contendo `BarrierQualification` e `ChannelPolicyBinding`,
@@ -136,109 +144,101 @@ impl EtherCatBridgeSession {
             isolation: spec,
         };
 
-        self.master.authorize_with_barrier(
-            b"arkhe-python-ethercat-bridge-v1",
-            Channel::LocalIpc,
-            Some(&binding),
-            Some(&qual),
-            &pubkey,
-            engine,
-            binary,
-            5_000,
-        )?;
-        self.master.request_energize()?;
-
-        for _ in 0..4 {
-            self.master.run_pdo_cycle()?;
+        let mut line = String::new();
+        let n = self
+            .reader
+            .read_line(&mut line)
+            .map_err(|err| format!("erro ao ler resposta IPC: {err}"))?;
+        if n == 0 {
+            return Err("daemon EtherCAT encerrou a conexão IPC".into());
         }
-        Ok(())
+        if n > MAX_IPC_FRAME_BYTES {
+            return Err("resposta IPC excede limite máximo".into());
+        }
+        serde_json::from_str::<IpcResponse>(line.trim())
+            .map_err(|err| format!("resposta IPC malformada: {err}"))
     }
 
-    /// Publica um perfil de comando de 33 DOF derivado de uma ação cognitiva na
-    /// caixa postal sem bloqueio e executa um ciclo PDO determinístico.
-    pub fn step_cognitive_action(
+    /// Envia `BarrierQualification` e `ChannelPolicyBinding` fornecidos pelo chamador
+    /// para verificação contra a chave pública configurada no daemon.
+    pub fn authorize(
         &mut self,
-        action: &str,
-    ) -> Result<BusTelemetrySnapshot, MasterError> {
-        let mut commands = [JointCommand::default(); DOF_COUNT];
-        match action {
-            "TRIGGER_AGRESSIVE_PURGE" | "EMERGENCY_SAFE_STOP" => {
-                // Reduz esforço motor para postura de contenção de baixa energia
-                for cmd in &mut commands {
-                    cmd.target_position_rad = 0.0;
-                    cmd.target_torque_nm = 0.0;
-                    cmd.mode = OperationMode::CyclicSynchronousPosition;
-                }
-            }
-            "SCALE_UP_RESOURCES" => {
-                // Estabilização postural coordenada nos 18 DOF superiores e 15 inferiores
-                commands[JointId::TorsoPitch.index()].target_position_rad = 0.05;
-                commands[JointId::LeftKneePitch.index()].target_position_rad = 0.25;
-                commands[JointId::RightKneePitch.index()].target_position_rad = 0.25;
-                commands[JointId::LeftHipPitch.index()].target_position_rad = -0.15;
-                commands[JointId::RightHipPitch.index()].target_position_rad = -0.15;
-            }
-            "SHED_LIGHT_LOAD" => {
-                // Redução de carga em membros superiores mantendo equilíbrio da pelve/pernas
-                commands[JointId::LeftShoulderPitch.index()].target_position_rad = 0.1;
-                commands[JointId::RightShoulderPitch.index()].target_position_rad = 0.1;
-                commands[JointId::LeftElbowPitch.index()].target_position_rad = -0.2;
-                commands[JointId::RightElbowPitch.index()].target_position_rad = -0.2;
-            }
-            "OPTIMIZE_CONGESTION" | "MAINTAIN_STEADY_STATE" | "COLLECT_METRICS" => {
-                // Postura nominal equilibrada com micro-ajuste de tronco e tornozelos
-                commands[JointId::TorsoYaw.index()].target_position_rad = 0.02;
-                commands[JointId::LeftAnklePitch.index()].target_position_rad = 0.04;
-                commands[JointId::RightAnklePitch.index()].target_position_rad = 0.04;
-            }
-            _ => {}
-        }
-
-        let mailbox = self.master.mailbox();
-        let _ = mailbox.try_publish_commands(&commands);
-        self.master.run_pdo_cycle()?;
-        Ok(self.master.telemetry_snapshot())
-    }
-
-    /// Injeta ruptura física de cabo em um segmento do anel simulado (`0..=33`).
-    pub fn inject_cable_break(&mut self, segment: usize) {
-        self.master.transport_mut().inject_cable_break(segment);
-    }
-
-    /// Repara um segmento de cabo rompido no anel simulado.
-    pub fn repair_cable(&mut self, segment: usize) {
-        self.master.transport_mut().repair_cable(segment);
-    }
-
-    /// Aciona preempção obrigatória da `arkhe-barrier` e retorna o resumo para reconciliação.
-    pub fn trigger_preemption(&mut self, cause: &str) -> PreemptionSummary {
-        let outcome = self.master.trigger_barrier_preemption(
-            "python-runtime-preempt",
-            SafeStopMode::QuickStop,
-            cause,
-        );
-        let (status, target_id, reason) = match &outcome {
-            Preemption::PreemptedUncertain { target_id, reason } => {
-                ("PreemptedUncertain", target_id.clone(), reason.clone())
-            }
-            other => (
-                "Other",
-                "python-runtime-preempt".into(),
-                format!("{other:?}"),
-            ),
-        };
-        PreemptionSummary {
-            status,
-            requires_reconciliation: outcome.requires_reconciliation(),
-            all_drives_safe: self.master.all_drives_safe(),
-            target_id,
-            reason,
+        payload: AuthorizationRequest,
+    ) -> Result<BusTelemetrySnapshot, String> {
+        match self.exchange(&IpcRequest::Authorize {
+            payload: Box::new(payload),
+        })? {
+            IpcResponse::Authorized { telemetry } => Ok(*telemetry),
+            IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("resposta inesperada para Authorize: {other:?}")),
         }
     }
 
-    /// Retorna o snapshot atual de telemetria de 33 DOF.
-    pub fn snapshot(&self) -> BusTelemetrySnapshot {
-        self.master.telemetry_snapshot()
+    /// Envia uma ação cognitiva ao daemon RT e retorna o snapshot de 33 DOF pós-ciclo.
+    pub fn step_cognitive_action(&mut self, action: &str) -> Result<BusTelemetrySnapshot, String> {
+        match self.exchange(&IpcRequest::StepAction {
+            action: action.to_string(),
+        })? {
+            IpcResponse::Telemetry { telemetry } => Ok(*telemetry),
+            IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("resposta inesperada para StepAction: {other:?}")),
+        }
+    }
+
+    /// Lê o snapshot atual de telemetria de 33 DOF do daemon.
+    pub fn snapshot(&mut self) -> Result<BusTelemetrySnapshot, String> {
+        match self.exchange(&IpcRequest::GetSnapshot)? {
+            IpcResponse::Telemetry { telemetry } => Ok(*telemetry),
+            IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("resposta inesperada para GetSnapshot: {other:?}")),
+        }
+    }
+
+    /// Dispara preempção obrigatória da `arkhe-barrier` no daemon.
+    pub fn trigger_preemption(&mut self, cause: &str) -> Result<PreemptionSummary, String> {
+        match self.exchange(&IpcRequest::TriggerPreemption {
+            cause: cause.to_string(),
+            mode: Some(SafeStopMode::QuickStop),
+        })? {
+            IpcResponse::Preempted { summary } => Ok(summary),
+            IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!(
+                "resposta inesperada para TriggerPreemption: {other:?}"
+            )),
+        }
+    }
+
+    /// Envia reconciliação explícita de operador ao daemon após preempção.
+    pub fn acknowledge_reconciliation(&mut self) -> Result<(), String> {
+        match self.exchange(&IpcRequest::AcknowledgeReconciliation)? {
+            IpcResponse::Reconciled => Ok(()),
+            IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!(
+                "resposta inesperada para AcknowledgeReconciliation: {other:?}"
+            )),
+        }
+    }
+
+    /// Injeta ruptura de cabo no daemon em modo simulação (`dev-sim` apenas).
+    #[cfg(feature = "dev-sim")]
+    pub fn inject_cable_break(&mut self, segment: usize) -> Result<(), String> {
+        match self.exchange(&IpcRequest::InjectCableBreak { segment })? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!(
+                "resposta inesperada para InjectCableBreak: {other:?}"
+            )),
+        }
+    }
+
+    /// Repara cabo no daemon em modo simulação (`dev-sim` apenas).
+    #[cfg(feature = "dev-sim")]
+    pub fn repair_cable(&mut self, segment: usize) -> Result<(), String> {
+        match self.exchange(&IpcRequest::RepairCable { segment })? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("resposta inesperada para RepairCable: {other:?}")),
+        }
     }
 }
 
@@ -259,16 +259,36 @@ fn write_json_to_buffer<T: Serialize>(value: &T, out_buf: *mut u8, out_cap: usiz
     bytes.len() as i32
 }
 
-/// Cria uma sessão EtherCAT gerenciada para uso via `ctypes` no Python.
-#[no_mangle]
-pub extern "C" fn arkhe_ethercat_session_new() -> *mut EtherCatBridgeSession {
-    Box::into_raw(Box::new(EtherCatBridgeSession::new()))
-}
-
-/// Libera a memória de uma sessão EtherCAT criada por [`arkhe_ethercat_session_new`].
+/// Conecta ao daemon RT `arkhe-ethercat-daemon` via socket Unix restrito.
+/// Retorna ponteiro nulo (fail-closed) se o daemon estiver indisponível.
 ///
 /// # Safety
-/// O ponteiro `ptr` deve ser nulo ou ter sido retornado por [`arkhe_ethercat_session_new`]
+/// Quando `socket_path_ptr` não for nulo, deve apontar para `socket_path_len` bytes UTF-8 válidos.
+#[no_mangle]
+pub unsafe extern "C" fn arkhe_ethercat_connect(
+    socket_path_ptr: *const u8,
+    socket_path_len: usize,
+) -> *mut EtherCatBridgeSession {
+    let path_str = if socket_path_ptr.is_null() || socket_path_len == 0 {
+        DEFAULT_SOCKET_PATH
+    } else {
+        let slice = unsafe { std::slice::from_raw_parts(socket_path_ptr, socket_path_len) };
+        match std::str::from_utf8(slice) {
+            Ok(s) if !s.trim().is_empty() => s.trim(),
+            _ => return std::ptr::null_mut(),
+        }
+    };
+
+    match EtherCatBridgeSession::connect(Path::new(path_str)) {
+        Ok(session) => Box::into_raw(Box::new(session)),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Libera a memória e encerra o socket IPC de uma sessão criada por [`arkhe_ethercat_connect`].
+///
+/// # Safety
+/// O ponteiro `ptr` deve ser nulo ou ter sido retornado por [`arkhe_ethercat_connect`]
 /// e ainda não liberado.
 #[no_mangle]
 pub unsafe extern "C" fn arkhe_ethercat_session_free(ptr: *mut EtherCatBridgeSession) {
@@ -309,17 +329,30 @@ pub unsafe extern "C" fn arkhe_ethercat_authorize_json(
 /// `ptr` deve apontar para uma sessão válida criada por [`arkhe_ethercat_session_new`].
 #[cfg(feature = "dev-auth")]
 #[no_mangle]
-pub unsafe extern "C" fn arkhe_ethercat_authorize_dev(ptr: *mut EtherCatBridgeSession) -> i32 {
+pub unsafe extern "C" fn arkhe_ethercat_authorize_json(
+    ptr: *mut EtherCatBridgeSession,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i32 {
     let Some(session) = (unsafe { ptr.as_mut() }) else {
         return -1;
     };
-    match session.authorize_and_energize_dev() {
-        Ok(()) => 0,
-        Err(_) => -2,
+    if payload_ptr.is_null() || payload_len == 0 || payload_len > MAX_IPC_FRAME_BYTES {
+        return -2;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) };
+    let Ok(payload) = serde_json::from_slice::<AuthorizationRequest>(slice) else {
+        return -3;
+    };
+    match session.authorize(payload) {
+        Ok(snapshot) => write_json_to_buffer(&snapshot, out_buf, out_cap),
+        Err(_) => -4,
     }
 }
 
-/// Executa um passo cognitivo no barramento de 33 DOF e escreve o snapshot JSON em `out_buf`.
+/// Executa um passo cognitivo via daemon RT e escreve o snapshot JSON em `out_buf`.
 ///
 /// # Safety
 /// `ptr`, `action_ptr` e `out_buf` devem ser válidos pelos respectivos tamanhos.
@@ -346,39 +379,26 @@ pub unsafe extern "C" fn arkhe_ethercat_step_action_json(
     }
 }
 
-/// Injeta quebra de cabo em um segmento do anel simulado (`0..=33`).
+/// Consulta o snapshot atual de telemetria de 33 DOF do daemon e escreve JSON em `out_buf`.
 ///
 /// # Safety
-/// `ptr` deve apontar para uma sessão válida.
+/// `ptr` e `out_buf` devem ser ponteiros válidos.
 #[no_mangle]
-pub unsafe extern "C" fn arkhe_ethercat_inject_cable_break(
+pub unsafe extern "C" fn arkhe_ethercat_snapshot_json(
     ptr: *mut EtherCatBridgeSession,
-    segment: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
 ) -> i32 {
     let Some(session) = (unsafe { ptr.as_mut() }) else {
         return -1;
     };
-    session.inject_cable_break(segment);
-    0
+    match session.snapshot() {
+        Ok(snapshot) => write_json_to_buffer(&snapshot, out_buf, out_cap),
+        Err(_) => -4,
+    }
 }
 
-/// Repara um segmento de cabo no anel simulado (`0..=33`).
-///
-/// # Safety
-/// `ptr` deve apontar para uma sessão válida.
-#[no_mangle]
-pub unsafe extern "C" fn arkhe_ethercat_repair_cable(
-    ptr: *mut EtherCatBridgeSession,
-    segment: usize,
-) -> i32 {
-    let Some(session) = (unsafe { ptr.as_mut() }) else {
-        return -1;
-    };
-    session.repair_cable(segment);
-    0
-}
-
-/// Dispara preempção da `arkhe-barrier` e escreve o resumo JSON em `out_buf`.
+/// Dispara preempção da `arkhe-barrier` no daemon e escreve o resumo JSON em `out_buf`.
 ///
 /// # Safety
 /// `ptr` e `out_buf` devem ser ponteiros válidos.
@@ -391,8 +411,118 @@ pub unsafe extern "C" fn arkhe_ethercat_trigger_preempt_json(
     let Some(session) = (unsafe { ptr.as_mut() }) else {
         return -1;
     };
-    let summary = session.trigger_preemption("preempção solicitada pela ponte Python");
-    write_json_to_buffer(&summary, out_buf, out_cap)
+    match session.trigger_preemption("preempção solicitada pela ponte Python") {
+        Ok(summary) => write_json_to_buffer(&summary, out_buf, out_cap),
+        Err(_) => -4,
+    }
+}
+
+/// Envia reconciliação explícita de operador ao daemon após preempção.
+///
+/// # Safety
+/// `ptr` deve apontar para uma sessão válida.
+#[no_mangle]
+pub unsafe extern "C" fn arkhe_ethercat_acknowledge_reconciliation(
+    ptr: *mut EtherCatBridgeSession,
+) -> i32 {
+    let Some(session) = (unsafe { ptr.as_mut() }) else {
+        return -1;
+    };
+    match session.acknowledge_reconciliation() {
+        Ok(()) => 0,
+        Err(_) => -4,
+    }
+}
+
+/// Injeta quebra de cabo em um segmento do anel simulado (`0..=33`).
+/// Compilado apenas quando a feature não-padrão `dev-sim` está habilitada.
+///
+/// # Safety
+/// `ptr` deve apontar para uma sessão válida.
+#[cfg(feature = "dev-sim")]
+#[no_mangle]
+pub unsafe extern "C" fn arkhe_ethercat_inject_cable_break(
+    ptr: *mut EtherCatBridgeSession,
+    segment: usize,
+) -> i32 {
+    let Some(session) = (unsafe { ptr.as_mut() }) else {
+        return -1;
+    };
+    match session.inject_cable_break(segment) {
+        Ok(()) => 0,
+        Err(_) => -4,
+    }
+}
+
+/// Repara um segmento de cabo no anel simulado (`0..=33`).
+/// Compilado apenas quando a feature não-padrão `dev-sim` está habilitada.
+///
+/// # Safety
+/// `ptr` deve apontar para uma sessão válida.
+#[cfg(feature = "dev-sim")]
+#[no_mangle]
+pub unsafe extern "C" fn arkhe_ethercat_repair_cable(
+    ptr: *mut EtherCatBridgeSession,
+    segment: usize,
+) -> i32 {
+    let Some(session) = (unsafe { ptr.as_mut() }) else {
+        return -1;
+    };
+    match session.repair_cable(segment) {
+        Ok(()) => 0,
+        Err(_) => -4,
+    }
+}
+
+/// Helper exclusivo de testes (`dev-sim`) para assinar um `AuthorizationRequest` usando
+/// uma chave de teste fornecida pelo chamador (nunca uma chave hardcoded).
+///
+/// # Safety
+/// `socket_path_ptr`, `signing_key_ptr` (32 bytes) e `out_buf` devem ser válidos.
+#[cfg(feature = "dev-sim")]
+#[no_mangle]
+pub unsafe extern "C" fn arkhe_ethercat_build_dev_auth_json(
+    socket_path_ptr: *const u8,
+    socket_path_len: usize,
+    signing_key_ptr: *const u8,
+    signing_key_len: usize,
+    expected_peer_uid: u32,
+    now: i64,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    #[derive(Serialize)]
+    struct DevAuthBundle {
+        auth: AuthorizationRequest,
+        verifying_key_hex: String,
+    }
+
+    if socket_path_ptr.is_null()
+        || socket_path_len == 0
+        || signing_key_ptr.is_null()
+        || signing_key_len != 32
+    {
+        return -1;
+    }
+    let path_slice = unsafe { std::slice::from_raw_parts(socket_path_ptr, socket_path_len) };
+    let Ok(path_str) = std::str::from_utf8(path_slice) else {
+        return -1;
+    };
+    let key_slice = unsafe { std::slice::from_raw_parts(signing_key_ptr, signing_key_len) };
+    let mut key_bytes = [0u8; 32];
+    key_bytes.copy_from_slice(key_slice);
+
+    let (auth, pubkey) = arkhe_ethercat_bus::ipc::dev_build_signed_authorization(
+        path_str,
+        expected_peer_uid,
+        key_bytes,
+        now,
+    );
+    let bundle = DevAuthBundle {
+        auth,
+        verifying_key_hex: hex::encode(pubkey),
+    };
+    write_json_to_buffer(&bundle, out_buf, out_cap)
 }
 
 #[cfg(test)]
@@ -483,15 +613,35 @@ mod tests {
         assert_eq!(snap.ring.reconciled_wkc, EXPECTED_RING_WKC);
         assert_eq!(snap.ring.health, RingHealth::Healthy);
 
-        session.inject_cable_break(18);
-        let degraded = session.step_cognitive_action("SHED_LIGHT_LOAD").unwrap();
-        assert_eq!(degraded.ring.reconciled_wkc, EXPECTED_RING_WKC);
-        assert!(degraded.ring.bidirectional_active);
+        #[cfg(feature = "dev-sim")]
+        {
+            session.inject_cable_break(18).unwrap();
+            let degraded = session.step_cognitive_action("SHED_LIGHT_LOAD").unwrap();
+            assert_eq!(degraded.ring.reconciled_wkc, EXPECTED_RING_WKC);
+            assert!(degraded.ring.bidirectional_active);
 
-        let preempt = session.trigger_preemption("teste de parada segura");
+            session.repair_cable(18).unwrap();
+            let recovered = session
+                .step_cognitive_action("MAINTAIN_STEADY_STATE")
+                .unwrap();
+            assert_eq!(recovered.ring.health, RingHealth::Healthy);
+            assert!(!recovered.ring.bidirectional_active);
+        }
+
+        let preempt = session
+            .trigger_preemption("teste de parada segura")
+            .unwrap();
         assert_eq!(preempt.status, "PreemptedUncertain");
         assert!(preempt.requires_reconciliation);
         assert!(preempt.all_drives_safe);
+
+        daemon.shutdown();
+    }
+
+    #[test]
+    fn bridge_connect_fails_closed_when_daemon_socket_is_missing() {
+        let missing = Path::new("/tmp/arkhe-nonexistent-ethercat-daemon.sock");
+        assert!(EtherCatBridgeSession::connect(missing).is_err());
     }
 
     #[test]
