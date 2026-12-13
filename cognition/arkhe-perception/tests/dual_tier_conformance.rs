@@ -179,18 +179,47 @@ fn pc6_camera_offline_mantem_entrega_ao_mcu_e_registra_worker_execution_record()
 }
 
 #[test]
-fn auditoria_gera_artefatos_com_6_de_6_invariantes_pass() {
+fn auditoria_gera_artefatos_com_invariantes_estruturais_pass_e_pc5_not_verified() {
     let report = run_conformance_audit();
-    assert_eq!(report.overall_status, "PASS");
-    assert_eq!(report.passed_invariants, 6);
+    assert_eq!(report.overall_status, "FAIL");
+    assert_eq!(report.passed_invariants, 5);
     assert_eq!(report.total_invariants, 6);
+    assert_eq!(report.target.commit_sha.len(), 40);
+    assert!(report
+        .target
+        .commit_sha
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_ne!(
+        report.target.commit_sha,
+        "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a"
+    );
+    assert_ne!(report.generated_at_utc, "2026-12-12T06:45:00Z");
+    assert!(report.generated_at_utc.ends_with('Z'));
+
     for inv in &report.invariants {
-        assert_eq!(
-            inv.status, "PASS",
-            "invariante {} falhou: {} ({})",
-            inv.id, inv.measured, inv.details
-        );
+        if inv.id == "PC-5" {
+            assert_eq!(inv.status, "NOT_VERIFIED");
+            assert!(
+                inv.details.contains("YOLOv8") && inv.details.contains("estéreo"),
+                "PC-5 deve explicar ausência de estéreo/YOLOv8: {}",
+                inv.details
+            );
+        } else {
+            assert_eq!(
+                inv.status, "PASS",
+                "invariante {} falhou: {} ({})",
+                inv.id, inv.measured, inv.details
+            );
+        }
     }
+
+    let pc5_latency = report
+        .latency_breakdown
+        .iter()
+        .find(|row| row.stage == "stereo_yolov8_obstacle_map")
+        .expect("linha de latência PC-5 presente");
+    assert_eq!(pc5_latency.status, "NOT_VERIFIED");
 
     let tmp_dir = PathBuf::from("/tmp/arkhe-perception-audit-test");
     write_audit_artifacts(&report, &tmp_dir).expect("escrita de artefatos");

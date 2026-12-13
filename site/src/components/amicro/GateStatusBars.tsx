@@ -13,7 +13,7 @@ const fill: Record<GateRow['status'], string> = {
   pending: 'bg-warn',
   partial: 'bg-accent',
   open: 'bg-open',
-  scaffold: 'bg-surface-line',
+  scaffold: 'bg-ink-muted',
 }
 
 /** Mono telemetry bars — categorical gate states, not performance metrics. */
@@ -41,7 +41,10 @@ export function GateStatusBars({ rows }: { rows: GateRow[] }) {
                   delay: reduce ? 0 : i * 0.06,
                   ease: [0.16, 1, 0.3, 1],
                 }}
-                style={{ maxWidth: row.status === 'open' ? '42%' : '100%' }}
+                style={{
+                  maxWidth:
+                    row.status === 'scaffold' ? '24%' : row.status === 'open' ? '42%' : '100%',
+                }}
               />
             </div>
           </div>
