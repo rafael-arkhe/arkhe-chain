@@ -365,6 +365,7 @@ impl MeterSyncWorker {
                                     .fetch_add(1, Ordering::Relaxed);
                             }
                         }
+                        billing_api::pg_release_tenant_sync_lock(lock_conn, &tenant_id).await;
                     }
                 }
                 Err(err) => {

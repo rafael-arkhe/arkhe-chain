@@ -77,10 +77,10 @@ pub struct EthereumLink {
     pub settled: bool,
     /// True when confirmed by an execution client or verified `AnchorAttestation`.
     pub confirmed: bool,
-    /// Persisted BLAKE3 digest of the verified `AnchorAttestation`, if settled.
-    pub attestation_digest: Option<[u8; 32]>,
-    /// Persisted BLAKE3 digest of the verified `EthereumSettlementProof`, if settled via MPT proof.
+    /// Persisted BLAKE3 digest of the verified light-client settlement proof, if settled via proof.
     pub proof_digest: Option<[u8; 32]>,
+    /// Persisted BLAKE3 digest of the verified `AnchorAttestation`, if settled via gateway.
+    pub attestation_digest: Option<[u8; 32]>,
 }
 
 pub fn ethereum_link_preimage(
@@ -126,8 +126,8 @@ pub fn ethereum_link_with_proof(
         commitment: ethereum_link_commitment(&preimage),
         settled,
         confirmed: settled,
-        attestation_digest: proof_digest,
         proof_digest,
+        attestation_digest: None,
     }
 }
 
@@ -315,12 +315,13 @@ impl ExecutionRpc for AbsentExecutionRpc {
     }
 }
 
-/// JSON-RPC `eth_getBlockByNumber` over HTTP/HTTPS with optional Bearer authentication
-/// for gateway-proxied execution endpoints.
+/// JSON-RPC client for Ethereum execution endpoints supporting bearer/API-key authentication,
+/// custom TLS root CA certificates, finalized header queries, and `eth_getProof` storage proofs.
 #[derive(Debug, Clone)]
 pub struct HttpExecutionRpc {
     pub endpoint: String,
-    pub bearer_token: Option<String>,
+    pub auth: Option<RpcAuth>,
+    pub custom_root_ca_pem: Option<Vec<u8>>,
     pub anchor_contract: Option<[u8; 20]>,
     pub storage_key: Option<[u8; 32]>,
 }
@@ -329,19 +330,29 @@ impl HttpExecutionRpc {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
-            bearer_token: None,
+            auth: None,
+            custom_root_ca_pem: None,
             anchor_contract: None,
             storage_key: None,
         }
     }
 
-    pub fn with_bearer_token(endpoint: impl Into<String>, token: impl Into<String>) -> Self {
-        Self {
-            endpoint: endpoint.into(),
-            bearer_token: Some(token.into()),
-            anchor_contract: None,
-            storage_key: None,
-        }
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.auth = Some(RpcAuth::Bearer(token.into()));
+        self
+    }
+
+    pub fn with_api_key(mut self, header: impl Into<String>, value: impl Into<String>) -> Self {
+        self.auth = Some(RpcAuth::ApiKey {
+            header: header.into(),
+            value: value.into(),
+        });
+        self
+    }
+
+    pub fn with_root_ca_pem(mut self, pem: Vec<u8>) -> Self {
+        self.custom_root_ca_pem = Some(pem);
+        self
     }
 
     pub fn with_anchor_storage(mut self, contract: [u8; 20], storage_key: [u8; 32]) -> Self {
@@ -614,8 +625,8 @@ pub(crate) fn post_json_authenticated(
     bearer_token: Option<&str>,
 ) -> Result<String, ChainError> {
     let auth = bearer_token
-        .filter(|t| !t.trim().is_empty())
-        .map(|t| RpcAuth::Bearer(t.to_string()));
+        .filter(|token| !token.trim().is_empty())
+        .map(|token| RpcAuth::Bearer(token.to_string()));
     post_json_with_config(endpoint, body, auth.as_ref(), None)
 }
 
@@ -697,7 +708,6 @@ fn read_response<S: std::io::Read + std::io::Write>(
     }
 }
 
-#[allow(dead_code)]
 fn check_http_status(head: &str) -> Result<(), ChainError> {
     if head.starts_with("HTTP/1.1 401")
         || head.starts_with("HTTP/1.0 401")
@@ -715,7 +725,6 @@ fn check_http_status(head: &str) -> Result<(), ChainError> {
     }
     Ok(())
 }
-
 fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
     let Some(split) = header_end(buf) else {
         return Ok(None);

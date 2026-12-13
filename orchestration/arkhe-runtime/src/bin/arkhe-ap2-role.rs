@@ -60,6 +60,13 @@ struct Ap2RoleConfigFile {
     trusted_checkout_keys: BTreeMap<String, String>,
 }
 
+fn decode_hex_32(raw: &str, label: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label} must decode to exactly 32 bytes"))
+}
+
 fn decode_key_map(
     raw: BTreeMap<String, String>,
     label: &str,

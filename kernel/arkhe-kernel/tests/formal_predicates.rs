@@ -232,7 +232,6 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
     (i, w, p, s)
 }
 
-#[cfg(feature = "dev-simulated-zk")]
 fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
     let artifact = b"confidential enterprise artifact".to_vec();
     let checksum: String = sha256(&artifact)
@@ -247,7 +246,6 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
     };
     let gov_key = SigningKey::from_bytes(&[51u8; 32]);
     let issuer_key = SigningKey::from_bytes(&[52u8; 32]);
-    let prover_key = SigningKey::from_bytes(&[53u8; 32]);
     let registry = governance_signed_registry(&gov_key);
     let spec = LicensePolicy {
         version: 1,
@@ -258,7 +256,6 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
         sbom_issuer_threshold: 1,
         zk_config: Some(ZkLicenseConfig {
             pinned_image_id: spdx_zk::guest_image_id(),
-            prover_public_key: prover_key.verifying_key().to_bytes(),
             sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
             governance_public_key: gov_key.verifying_key().to_bytes(),
             policy_registry_digest: registry.digest(),
@@ -273,7 +270,7 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
         policy_registry: registry,
         blinding_salt: [0xA5u8; 32],
     };
-    let receipt = spdx_zk::prove_spdx_zk(&witness, &spec, &prover_key).unwrap();
+    let receipt = spdx_zk::prove_spdx_zk(&witness, &spec).unwrap();
     let output = license_pco::propose_output(&input);
     let (i, w) = base(
         receipt.journal_digest,
@@ -455,9 +452,9 @@ async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_u
     assert!(lp.zk_receipt.is_some());
     assert!(allowed(&i, &w, &p, &s).await);
 
-    // Tampered public inputs are rejected.
-    let (i, w, p, mut s) = zk_license_fixture("MIT");
-    let Some(ProofCarryingOutput::License(lp)) = &mut s.proof else {
+    // Tampered public inputs are rejected (reusing the real STARK fixture).
+    let mut tampered_s = s.clone();
+    let Some(ProofCarryingOutput::License(lp)) = &mut tampered_s.proof else {
         unreachable!()
     };
     lp.zk_receipt
@@ -466,25 +463,23 @@ async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_u
         .public_inputs
         .policy_registry_digest
         .0[0] ^= 1;
-    assert!(!allowed(&i, &w, &p, &s).await);
+    assert!(!allowed(&i, &w, &p, &tampered_s).await);
 
     // Unpinned guest image ID is rejected.
-    let (i, w, mut p, s) = zk_license_fixture("MIT");
-    let FormalPredicate::License(spec) = &mut p.spec else {
+    let mut unpinned_p = p.clone();
+    let FormalPredicate::License(spec) = &mut unpinned_p.spec else {
         unreachable!()
     };
     spec.zk_config.as_mut().unwrap().pinned_image_id[0] ^= 1;
-    assert!(!allowed(&i, &w, &p, &s).await);
+    assert!(!allowed(&i, &w, &unpinned_p, &s).await);
 
-    // Untrusted prover key is rejected.
-    let (i, w, mut p, s) = zk_license_fixture("MIT");
-    let FormalPredicate::License(spec) = &mut p.spec else {
+    // Tampered seal bytes are rejected.
+    let mut bad_seal_s = s.clone();
+    let Some(ProofCarryingOutput::License(lp)) = &mut bad_seal_s.proof else {
         unreachable!()
     };
-    spec.zk_config.as_mut().unwrap().prover_public_key = SigningKey::from_bytes(&[99u8; 32])
-        .verifying_key()
-        .to_bytes();
-    assert!(!allowed(&i, &w, &p, &s).await);
+    lp.zk_receipt.as_mut().unwrap().seal_bytes[0] ^= 0xFF;
+    assert!(!allowed(&i, &w, &p, &bad_seal_s).await);
 }
 
 fn sign_ap2_jws(

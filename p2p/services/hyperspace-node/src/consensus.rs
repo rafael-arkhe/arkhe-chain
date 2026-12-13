@@ -587,6 +587,7 @@ mod tests {
             .expect("bind loopback");
 
         let client_key = SigningKey::generate(&mut OsRng);
+        engine.allow_client(client_key.verifying_key().to_bytes());
         let resp: HyperspaceResponse = send_authenticated_request(
             addr,
             Some(engine.public_key_bytes()),

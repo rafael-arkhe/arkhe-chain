@@ -141,14 +141,29 @@ pub struct TeeSpdxReceipt {
 pub struct ZkLicenseConfig {
     /// Pinned zkVM guest image ID for `arkhe/spdx23-obligations/v2-zk`.
     pub pinned_image_id: [u8; 32],
-    /// Pinned zkVM prover verifying key.
-    pub prover_public_key: [u8; 32],
     /// Pinned SBOM issuer verifying key whose signature is checked inside the guest.
     pub sbom_issuer_public_key: [u8; 32],
     /// Pinned governance verifying key that signed the obligation registry.
     pub governance_public_key: [u8; 32],
     /// Canonical digest of the governance-signed obligation registry.
     pub policy_registry_digest: Digest32,
+}
+
+impl ZkLicenseConfig {
+    /// Construct a `ZkLicenseConfig` pinned to the compiled `arkhe/spdx23-obligations/v2-zk`
+    /// guest ELF image ID.
+    pub fn with_pinned_guest(
+        sbom_issuer_public_key: [u8; 32],
+        governance_public_key: [u8; 32],
+        policy_registry_digest: Digest32,
+    ) -> Self {
+        Self {
+            pinned_image_id: PINNED_SPDX_ZK_IMAGE_ID,
+            sbom_issuer_public_key,
+            governance_public_key,
+            policy_registry_digest,
+        }
+    }
 }
 
 /// Governance-signed obligation table committed by digest into ZK public inputs.
@@ -211,14 +226,16 @@ impl ZkSpdxPublicInputs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZkSpdxReceipt {
+    /// Pinned zkVM guest image ID (`[u8; 32]`).
     pub guest_image_id: [u8; 32],
+    /// Public journal outputs verified against `journal_bytes`.
     pub public_inputs: ZkSpdxPublicInputs,
+    /// Canonical digest of `public_inputs`.
     pub journal_digest: Digest32,
-    pub witness_commitment: [u8; 32],
-    pub trace_root: [u8; 32],
-    pub fiat_shamir_challenge: [u8; 32],
-    pub constraint_proof: [u8; 32],
-    pub prover_signature_hex: String,
+    /// Raw public journal bytes committed by the zkVM guest.
+    pub journal_bytes: Vec<u8>,
+    /// Serialized zkVM cryptographic proof seal (`InnerReceipt`).
+    pub seal_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

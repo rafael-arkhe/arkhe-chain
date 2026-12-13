@@ -83,6 +83,7 @@ def main() -> int:
         "ARKHE_STRIPE_PRICE_ENTERPRISE",
         "ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS",
         "ARKHE_BILLING_SYNC_INTERVAL_SECS",
+        "ARKHE_ENFORCE_BILLING_STATUS",
     ]:
         if token not in deployment:
             errors.append(f"deployment.yaml missing required setting: {token}")
@@ -170,8 +171,11 @@ def main() -> int:
         encoding="utf-8"
     )
     for token in [
+        "idx_billing_meter_events_unsent",
         "arkhe_discover_unsent_meter_tenants",
+        "arkhe_resolve_tenant_by_stripe_customer",
         "SECURITY DEFINER",
+        "SET search_path = pg_catalog, public",
         "billing_meter_events",
         "tenant_billing_accounts",
         "stripe_usage_record_id IS NULL",
@@ -180,6 +184,8 @@ def main() -> int:
             errors.append(
                 f"003_meter_sync_discovery.sql missing required discovery invariant: {token}"
             )
+    if "GRANT BYPASSRLS" in sql3.upper() or "ALTER ROLE" in sql3.upper():
+        errors.append("003_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
 
     if errors:
         for err in errors:

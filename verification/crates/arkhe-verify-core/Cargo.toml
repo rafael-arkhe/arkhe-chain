@@ -29,6 +29,10 @@ thiserror = { workspace = true, optional = true }
 spdx = { version = "=0.13.5", default-features = false, optional = true }
 x509-cert = { version = "0.2.5", default-features = false, optional = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+risc0-zkos-v1compat = { version = "2.2.3", optional = true }
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["prove", "disable-dev-mode"], optional = true }
+
 [dev-dependencies]
 proptest = "=1.9.0"
 fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "ml-dsa-65"] }
@@ -39,6 +43,7 @@ default = ["full", "tee-tdx"]
 full = [
     "dep:arkhe-core",
     "dep:arkhe-mmr",
+    "dep:arkhe-spdx-eval",
     "dep:arkhe-verify-primitives",
     "dep:blake3",
     "dep:const-oid",
@@ -49,6 +54,10 @@ full = [
     "dep:hex",
     "dep:p256",
     "dep:p384",
+    "dep:postcard",
+    "dep:risc0-binfmt",
+    "dep:risc0-zkos-v1compat",
+    "dep:risc0-zkvm",
     "dep:rsa",
     "dep:serde",
     "dep:serde_json",
@@ -62,7 +71,6 @@ full = [
 ]
 tee-tdx = ["full", "dep:arkhe-tee"]
 rbb-pqc = ["full", "dep:fips204"]
-dev-simulated-zk = []
 
 [dependencies.fips204]
 version = "=0.4.6"

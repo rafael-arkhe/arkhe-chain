@@ -9,8 +9,9 @@ use arkhe_ann_spec::{
 use arkhe_core::Digest32;
 use arkhe_openclaw::{
     BftConsensusSimulator, BftError, BftRoundState, BftVote, GovernanceExecutionGate,
-    GovernanceExecutionPermit, GovernanceGateError, HumanQuorumAttestation, ProposalVerdict,
-    SelfImprovementProposal, ValidatorSet,
+    GovernanceExecutionPermit, GovernanceGateError, HumanQuorumAttestation, HumanQuorumRegistry,
+    ProposalVerdict, SelfImprovementProposal, SignedGovernanceEnvelope, ValidatorSet,
+    DEFAULT_MAX_ATTESTATION_AGE_SECS,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,8 @@ pub struct ProposalRecord {
     pub human_attestations: Vec<HumanQuorumAttestation>,
     pub human_quorum_certificate: Option<HumanQuorumCertificate>,
     pub execution_permit: Option<GovernanceExecutionPermit>,
+    #[serde(default)]
+    pub governance_envelope: Option<SignedGovernanceEnvelope>,
 }
 
 /// Outcome of submitting or updating a `SelfImprovementProposal`.
@@ -109,6 +112,12 @@ pub struct GovernanceEngine {
 impl GovernanceEngine {
     pub fn new(config: GovernanceConfig) -> Result<Self, GovernanceError> {
         let execution_gate = GovernanceExecutionGate::new(
+            config.human_operators.clone(),
+            config.human_quorum_threshold,
+        )?;
+        let human_registry = HumanQuorumRegistry::new(
+            SIDECAR_CHAIN_ID,
+            SIDECAR_INITIAL_EPOCH,
             config.human_operators.clone(),
             config.human_quorum_threshold,
         )?;
@@ -176,10 +185,6 @@ impl GovernanceEngine {
 
     pub fn sidecar_pubkey_hex(&self) -> String {
         hex::encode(self.signing_key.verifying_key().to_bytes())
-    }
-
-    pub fn validator_set(&self) -> &ValidatorSet {
-        &self.validator_set
     }
 
     pub fn execution_gate(&self) -> &GovernanceExecutionGate {
@@ -453,6 +458,7 @@ impl GovernanceEngine {
             human_attestations: Vec::new(),
             human_quorum_certificate: None,
             execution_permit: execution_permit.clone(),
+            governance_envelope: None,
         };
         self.proposals.insert(proposal.proposal_id, record);
 
@@ -465,7 +471,7 @@ impl GovernanceEngine {
             human_quorum_certificate: None,
             execution_permit,
             lease,
-            governance_envelope,
+            governance_envelope: None,
         })
     }
 
@@ -505,6 +511,7 @@ impl GovernanceEngine {
             if att.chain_id != self.human_registry.chain_id() {
                 return Err(GovernanceError::Gate(
                     GovernanceGateError::ChainIdMismatch {
+                        signer_id: att.signer_id,
                         expected: self.human_registry.chain_id().to_string(),
                         actual: att.chain_id,
                     },
@@ -512,17 +519,10 @@ impl GovernanceEngine {
             }
             if att.epoch != self.human_registry.epoch() {
                 return Err(GovernanceError::Gate(GovernanceGateError::EpochMismatch {
+                    signer_id: att.signer_id,
                     expected: self.human_registry.epoch(),
                     actual: att.epoch,
                 }));
-            }
-            if att.human_registry_hash != self.human_registry.human_registry_hash() {
-                return Err(GovernanceError::Gate(
-                    GovernanceGateError::HumanRegistryHashMismatch {
-                        expected: self.human_registry.human_registry_hash(),
-                        actual: att.human_registry_hash,
-                    },
-                ));
             }
             if att.proposal_id != record.proposal.proposal_id {
                 return Err(GovernanceError::Gate(
@@ -566,7 +566,7 @@ impl GovernanceEngine {
                     GovernanceGateError::AttestationExpired {
                         signer_id: att.signer_id,
                         signed_at: att.signed_at,
-                        now,
+                        now_unix: now,
                         max_age_secs: self.max_attestation_age_secs,
                     },
                 ));
@@ -692,6 +692,7 @@ impl GovernanceEngine {
             human_signatures_collected: collected,
             human_quorum_threshold: self.human_registry.threshold(),
             human_quorum_certificate: stored.human_quorum_certificate.clone(),
+            execution_permit: stored.execution_permit.clone(),
             lease,
             governance_envelope: envelope,
         })
