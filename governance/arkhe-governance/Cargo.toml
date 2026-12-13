@@ -23,7 +23,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 [features]
 default = []
 duckdb-backend = ["dep:duckdb"]
-dev-simulated-zk = ["arkhe-verify-core/dev-simulated-zk"]
+tdx-hardware = ["dep:libc"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dependencies.blake3]
 workspace = true

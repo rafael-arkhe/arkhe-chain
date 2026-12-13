@@ -49,13 +49,40 @@ jobs:
       - name: Generate authentic SPDX-2.3 and CycloneDX 1.5 SBOMs
         run: bash scripts/generate-sbom.sh dist/sbom Cargo.lock
       - name: Verify SPDX-2.3 SBOM against governance-signed SignedPolicyBundle
+        env:
+          ARKHE_SBOM_ISSUER_KEY_HEX: ${{ secrets.ARKHE_SBOM_ISSUER_KEY_HEX }}
         run: |
+          set -euo pipefail
           cargo run --locked -p arkhe-verify-cli -- verify-spdx \
-            --spdx dist/sbom/arkhe-os.spdx.json \
-            --artifact Cargo.lock \
             --policy-bundle config/license-policy.signed.json \
             --trust config/license-policy-trust.json \
-            --allow-unsigned-sbom
+            --verify-bundle-only
+          if [[ "${{ github.event_name }}" == "pull_request" && -z "${ARKHE_SBOM_ISSUER_KEY_HEX:-}" ]]; then
+            echo "Pull request without signing secret: running transparent SPDX obligation check (--allow-unsigned-sbom)."
+            cargo run --locked -p arkhe-verify-cli -- verify-spdx \
+              --spdx dist/sbom/arkhe-os.spdx.json \
+              --artifact Cargo.lock \
+              --policy-bundle config/license-policy.signed.json \
+              --trust config/license-policy-trust.json \
+              --allow-unsigned-sbom
+          else
+            if [[ -z "${ARKHE_SBOM_ISSUER_KEY_HEX:-}" ]]; then
+              echo "ERROR: ARKHE_SBOM_ISSUER_KEY_HEX is required for non-PR runs (main, tags, workflow_dispatch)." >&2
+              exit 1
+            fi
+            cargo run --locked -p arkhe-verify-cli -- sign-sbom \
+              --spdx dist/sbom/arkhe-os.spdx.json \
+              --artifact Cargo.lock \
+              --key-id arkhe-release-sbom-issuer-v1 \
+              --signing-key-env ARKHE_SBOM_ISSUER_KEY_HEX \
+              --out dist/sbom/arkhe-os.spdx.json.sig.json
+            cargo run --locked -p arkhe-verify-cli -- verify-spdx \
+              --spdx dist/sbom/arkhe-os.spdx.json \
+              --artifact Cargo.lock \
+              --policy-bundle config/license-policy.signed.json \
+              --trust config/license-policy-trust.json \
+              --signature dist/sbom/arkhe-os.spdx.json.sig.json
+          fi
       - name: Secret scan (crate sources)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

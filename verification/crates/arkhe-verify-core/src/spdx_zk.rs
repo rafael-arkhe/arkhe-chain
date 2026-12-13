@@ -123,7 +123,7 @@ pub fn prove_spdx_zk(
 
     // 2. Encode private witness frame and execute the real RISC Zero STARK prover.
     let encoded_input =
-        postcard::to_allocvec(&guest_input).map_err(|_| "failed to encode ZK guest input")?;
+        serde_json::to_vec(&guest_input).map_err(|_| "failed to encode ZK guest input")?;
     let input_len =
         u32::try_from(encoded_input.len()).map_err(|_| "ZK guest input exceeds u32 frame cap")?;
     let env = ExecutorEnv::builder()
@@ -304,6 +304,8 @@ mod tests {
                 gov_key.verifying_key().to_bytes(),
                 registry.digest(),
             )),
+            require_tee: false,
+            tee_config: None,
             trusted_sbom_issuers: BTreeMap::new(),
             sbom_issuer_threshold: 1,
         };
@@ -341,7 +343,7 @@ mod tests {
             policy_registry: registry,
             policy,
         };
-        let encoded = postcard::to_allocvec(&guest_input).unwrap();
+        let encoded = serde_json::to_vec(&guest_input).unwrap();
         let len = u32::try_from(encoded.len()).unwrap();
         let env = ExecutorEnv::builder()
             .write_slice(&len.to_le_bytes())

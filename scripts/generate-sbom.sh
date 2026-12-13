@@ -2,27 +2,31 @@
 set -euo pipefail
 
 # Authentic SPDX-2.3 and CycloneDX 1.5 SBOM generator for rafael-arkhe/arkhe-chain.
-# Usage: scripts/generate-sbom.sh [OUTPUT_DIR] [ARTIFACT_PATH]
+# Usage: scripts/generate-sbom.sh [OUTPUT_DIR] [ARTIFACT_PATH] [BASENAME]
 #
 # - Computes the real SHA-256 digest of ARTIFACT_PATH (default: Cargo.lock).
-# - Extracts workspace crates and resolved dependencies from `cargo metadata --locked`
-#   and `Cargo.lock` checksums.
+# - Extracts all workspace crates and resolved direct + transitive dependencies
+#   from `cargo metadata --locked` and `Cargo.lock` checksums.
+# - Fails closed on any crate with an empty/missing license or if the total
+#   SPDX package count exceeds MAX_SPDX_PACKAGES (4096).
 # - Emits:
-#   - $OUTPUT_DIR/arkhe-os.spdx.json (SPDX-2.3 bounded subset verifiable by arkhe-verify-cli)
-#   - $OUTPUT_DIR/arkhe-os.cdx.json  (CycloneDX 1.5 full dependency inventory)
+#   - $OUTPUT_DIR/${BASENAME}.spdx.json (complete SPDX-2.3 SBOM verifiable by arkhe-verify-cli)
+#   - $OUTPUT_DIR/${BASENAME}.cdx.json  (CycloneDX 1.5 full dependency inventory)
 
 OUTPUT_DIR="${1:-dist/sbom}"
 ARTIFACT_PATH="${2:-Cargo.lock}"
+BASENAME="${3:-arkhe-os}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 mkdir -p "$OUTPUT_DIR"
 
-SPDX_FILE="$OUTPUT_DIR/arkhe-os.spdx.json"
-CYCLONEDX_FILE="$OUTPUT_DIR/arkhe-os.cdx.json"
+SPDX_FILE="$OUTPUT_DIR/${BASENAME}.spdx.json"
+CYCLONEDX_FILE="$OUTPUT_DIR/${BASENAME}.cdx.json"
 
-python3 - "$REPO_ROOT" "$ARTIFACT_PATH" "$SPDX_FILE" "$CYCLONEDX_FILE" <<'PY'
+PYTHON_BIN="$(command -v python3 || command -v python)"
+"$PYTHON_BIN" - "$REPO_ROOT" "$ARTIFACT_PATH" "$SPDX_FILE" "$CYCLONEDX_FILE" <<'PY'
 import datetime
 import hashlib
 import json
@@ -81,11 +85,19 @@ def sanitize_spdx_id(raw: str) -> str:
     return re.sub(r"[^A-Za-z0-9.-]", "-", raw)
 
 
-def normalize_spdx_license(raw: str | None) -> str:
+def normalize_spdx_license(raw: str | None, pkg_label: str) -> str:
     if not raw or not raw.strip():
-        return "Apache-2.0 OR MIT"
+        raise SystemExit(
+            f"ERROR: crate {pkg_label} has an empty or missing license field; "
+            "refusing to fabricate a default license"
+        )
     # Normalize legacy Cargo slash syntax ("MIT/Apache-2.0") to valid SPDX-2.3 OR.
     parts = [part.strip() for part in raw.split("/") if part.strip()]
+    if not parts:
+        raise SystemExit(
+            f"ERROR: crate {pkg_label} has an invalid empty license expression; "
+            "refusing to fabricate a default license"
+        )
     expr = " OR ".join(parts)
     # Collapse excess whitespace.
     return re.sub(r"\s+", " ", expr).strip()
@@ -109,8 +121,9 @@ def pkg_copyright(pkg: dict) -> str:
     return f"Copyright {pkg['name']} contributors"
 
 
-# Prioritize all workspace members first, then direct workspace dependencies,
-# staying within arkhe-verify-core's strict 256-package SPDX-2.3 verification bound.
+# Include all resolved workspace members, direct dependencies, and transitive
+# dependencies from `cargo metadata --locked`, failing closed if the total
+# exceeds arkhe-spdx-eval's MAX_SPDX_PACKAGES bound (4096).
 direct_dep_ids: set[str] = set()
 for wm_id in workspace_member_ids:
     node = resolve_nodes.get(wm_id)
@@ -119,13 +132,19 @@ for wm_id in workspace_member_ids:
             if dep_id not in workspace_member_ids:
                 direct_dep_ids.add(dep_id)
 
+transitive_dep_ids = set(packages_by_id.keys()) - workspace_member_ids - direct_dep_ids
+
 ordered_workspace = sorted(
     (packages_by_id[i] for i in workspace_member_ids if i in packages_by_id),
-    key=lambda p: (p["name"], p["version"]),
+    key=lambda p: (p["name"], p["version"], p["id"]),
 )
 ordered_direct = sorted(
     (packages_by_id[i] for i in direct_dep_ids if i in packages_by_id),
-    key=lambda p: (p["name"], p["version"]),
+    key=lambda p: (p["name"], p["version"], p["id"]),
+)
+ordered_transitive = sorted(
+    (packages_by_id[i] for i in transitive_dep_ids if i in packages_by_id),
+    key=lambda p: (p["name"], p["version"], p["id"]),
 )
 
 spdx_packages = [
@@ -155,16 +174,23 @@ spdx_relationships = [
 ]
 
 seen_spdx_ids = {"SPDXRef-DOCUMENT", "SPDXRef-Package-arkhe-chain-root"}
-MAX_SPDX_PACKAGES = 256
+MAX_SPDX_PACKAGES = 4096
 
-for pkg in ordered_workspace + ordered_direct:
-    if len(spdx_packages) >= MAX_SPDX_PACKAGES:
-        break
-    spdx_id = f"SPDXRef-Package-{sanitize_spdx_id(pkg['name'])}-{sanitize_spdx_id(pkg['version'])}"
+all_resolved = ordered_workspace + ordered_direct + ordered_transitive
+if 1 + len(all_resolved) > MAX_SPDX_PACKAGES:
+    raise SystemExit(
+        f"ERROR: resolved SPDX package count ({1 + len(all_resolved)}) exceeds "
+        f"verifier limit ({MAX_SPDX_PACKAGES})"
+    )
+
+for pkg in all_resolved:
+    base_spdx_id = f"SPDXRef-Package-{sanitize_spdx_id(pkg['name'])}-{sanitize_spdx_id(pkg['version'])}"
+    spdx_id = base_spdx_id
     if spdx_id in seen_spdx_ids:
-        continue
+        suffix = hashlib.sha256(pkg["id"].encode("utf-8")).hexdigest()[:8]
+        spdx_id = f"{base_spdx_id}-{suffix}"
     seen_spdx_ids.add(spdx_id)
-    lic = normalize_spdx_license(pkg.get("license"))
+    lic = normalize_spdx_license(pkg.get("license"), f"{pkg['name']}@{pkg['version']}")
     entry: dict = {
         "SPDXID": spdx_id,
         "name": pkg["name"],
@@ -185,6 +211,12 @@ for pkg in ordered_workspace + ordered_direct:
             "relationshipType": "DEPENDS_ON",
             "relatedSpdxElement": spdx_id,
         }
+    )
+
+if len(spdx_packages) > MAX_SPDX_PACKAGES:
+    raise SystemExit(
+        f"ERROR: emitted SPDX package count ({len(spdx_packages)}) exceeds "
+        f"verifier limit ({MAX_SPDX_PACKAGES})"
     )
 
 spdx_doc = {
@@ -214,7 +246,7 @@ for pkg in all_packages:
     if bom_ref in bom_ref_by_id.values():
         bom_ref = f"{bom_ref}#{hashlib.sha256(pkg['id'].encode()).hexdigest()[:8]}"
     bom_ref_by_id[pkg["id"]] = bom_ref
-    lic = normalize_spdx_license(pkg.get("license"))
+    lic = normalize_spdx_license(pkg.get("license"), f"{pkg['name']}@{pkg['version']}")
     comp: dict = {
         "type": "library",
         "bom-ref": bom_ref,
