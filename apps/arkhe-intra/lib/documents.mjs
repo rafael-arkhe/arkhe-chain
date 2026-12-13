@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { requireBillingAccess } from './billing.mjs';
-import { documents, getDocument, saveDocument, transaction, appendEvent, events, eventCount, auditIntegrity, documentCounts, documentSummaries, pendingTaskSummaries } from './store.mjs';
+import { db, documents, getDocument, saveDocument, transaction, appendEvent, events, eventCount, auditIntegrity, documentCounts, documentSummaries, pendingTaskSummaries } from './store.mjs';
 import { digest, contentBytes, statement, verifySignature } from './crypto.mjs';
 import { anchor, checkReceipt, rekorConfig } from './rekor.mjs';
-import { trustAccounts } from './account-state.mjs';
+import { trustAccountsV2 } from './account-state.mjs';
 import { accounts } from './auth.mjs';
 import { verifyBundle } from '../public/offline/verify.mjs';
 export class Fault extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -135,6 +135,27 @@ export function exportDocument(id) {
   const doc = requireDocument(id);
   return { format: 'arkhe-intra/evidence/v2', exportedAt: new Date().toISOString(), document: doc, audit: events().filter(row => row.event.documentId === id), scope: 'Application evidence; not a WormGraph admission receipt or witnessed Rekor checkpoint.' };
 }
+function teamReadiness() {
+  let activeAuthors = 0;
+  let activeReviewers = 0;
+  try {
+    for (const account of accounts()) {
+      if (account.revoked) continue;
+      if (account.role === 'author') activeAuthors += 1;
+      else if (account.role === 'reviewer') activeReviewers += 1;
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const connection = db();
+  const pendingInvitations = connection.prepare(
+    "SELECT COUNT(*) AS count FROM credential_invitations WHERE status='pending' AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?"
+  ).get(Date.now()).count;
+  const pendingRequests = connection.prepare(
+    "SELECT COUNT(*) AS count FROM credential_requests WHERE status='pending'"
+  ).get().count;
+  return { activeAuthors, activeReviewers, pendingInvitations, pendingRequests };
+}
 export function summary(user, options = {}) {
   const mode = options?.mode ?? 'full';
   const limit = options?.limit ?? null;
@@ -146,16 +167,19 @@ export function summary(user, options = {}) {
       documents: [],
       tasks: [],
       counts: { documents: null, published: null, pending: null, events: eventsTotal },
+      team: null,
       auditIntegrity: integrity,
       rekorConfigured,
     };
   }
+  const team = user?.role === 'owner' ? teamReadiness() : null;
   if (limit != null) {
     const counts = documentCounts(user);
     return {
       documents: documentSummaries(user, { limit }),
       tasks: pendingTaskSummaries(user, { limit }),
       counts: { ...counts, events: eventsTotal },
+      team,
       auditIntegrity: integrity,
       rekorConfigured,
     };
@@ -175,13 +199,14 @@ export function summary(user, options = {}) {
       pending: tasks.length,
       events: eventsTotal,
     },
+    team,
     auditIntegrity: integrity,
     rekorConfigured,
   };
 }
 export async function verifyDocument(id) {
   const bundle = exportDocument(id);
-  const result = await verifyBundle(bundle, { accounts: trustAccounts(accounts()) }, { blake3_hex: digest });
+  const result = await verifyBundle(bundle, { format: 'arkhe-intra/trust/v2', accounts: trustAccountsV2(accounts()) }, { blake3_hex: digest });
   const config = rekorConfig();
   if (bundle.document.receipt && config) result.anchor = checkReceipt(bundle.document.receipt, bundle.document.signatures.at(-1), config.key) ? 'PASS' : 'FAIL';
   result.verdict = [result.integrity, result.state, result.signatures, result.anchor].includes('FAIL') ? 'FAIL' : [result.integrity, result.state, result.signatures, result.anchor].every(value => value === 'PASS') ? 'PASS' : 'INCONCLUSIVE';

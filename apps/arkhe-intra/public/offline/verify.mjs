@@ -3,6 +3,21 @@ const pemBytes = pem => decode(pem.replace(/-----[^-]+-----|\s/g, ''));
 const encode = value => new TextEncoder().encode(value);
 const HEX64 = /^[a-f0-9]{64}$/;
 
+function roleMatchesAt(trusted, expectedRole, signedAt, trustFormat) {
+  if (!trusted) return false;
+  if (trustFormat === 'arkhe-intra/trust/v2' && Array.isArray(trusted.roleGrants) && trusted.roleGrants.length > 0) {
+    const sigTime = signedAt ? Date.parse(signedAt) : Number.NaN;
+    return trusted.roleGrants.some(grant => {
+      if (grant.role !== expectedRole) return false;
+      if (Number.isNaN(sigTime)) return grant.validUntil == null;
+      const afterStart = grant.validFrom == null || Date.parse(grant.validFrom) <= sigTime;
+      const beforeEnd = grant.validUntil == null || sigTime <= Date.parse(grant.validUntil);
+      return afterStart && beforeEnd;
+    });
+  }
+  return trusted.role === expectedRole;
+}
+
 async function verifyV1(bundle, trust, wasm) {
   const doc = bundle.document;
   const content = JSON.stringify({ domain: 'arkhe-intra/document/v1', id: doc.id, revision: doc.revision, title: doc.title, department: doc.department, body: doc.body, authorId: doc.authorId });
@@ -12,6 +27,7 @@ async function verifyV1(bundle, trust, wasm) {
   const previousStates = ['draft', 'review', 'reviewed'];
   const expectedRoles = ['author', 'reviewer', 'owner'];
   const actors = new Set();
+  const trustFormat = trust?.format || 'arkhe-intra/trust/v1';
   for (const [index, signature] of doc.signatures.entries()) {
     let valid = false;
     const trusted = trust?.accounts?.find(account => account.id === signature.actorId && account.publicKey === signature.publicKey);
@@ -21,7 +37,8 @@ async function verifyV1(bundle, trust, wasm) {
       valid = index < 3 && !actors.has(signature.actorId) && (index !== 0 || signature.actorId === doc.authorId) && expected === signature.statement && await crypto.subtle.verify('Ed25519', key, decode(signature.signature), encode(expected));
     } catch { valid = false; }
     actors.add(signature.actorId);
-    signatures.push({ actorId: signature.actorId, action: signature.action, valid: valid && signature.action === expectedActions[index], keyStatus: trusted?.status || (trusted ? 'snapshot-active' : 'unknown'), trusted: Boolean(trusted && trusted.publicKey === signature.publicKey && trusted.role === expectedRoles[index] && (!trusted.status || trusted.status === 'active')) });
+    const keyActive = !trusted?.status || trusted.status === 'active';
+    signatures.push({ actorId: signature.actorId, action: signature.action, valid: valid && signature.action === expectedActions[index], keyStatus: trusted?.status || (trusted ? 'snapshot-active' : 'unknown'), trusted: Boolean(trusted && trusted.publicKey === signature.publicKey && roleMatchesAt(trusted, expectedRoles[index], signature.at, trustFormat) && keyActive) });
   }
   const expectedCount = { draft: 0, review: 1, reviewed: 2, approved: 3, anchoring: 3, published: 3 }[doc.state];
   const validState = expectedCount !== undefined && expectedCount === signatures.length;
@@ -33,6 +50,7 @@ async function verifyV1(bundle, trust, wasm) {
 async function verifyCycleSignatures({ docId, authorId, revision, digest, signatures, trust, wasm }) {
   const details = [];
   const actors = new Set();
+  const trustFormat = trust?.format || 'arkhe-intra/trust/v1';
   let state = 'draft';
   let chainValid = Array.isArray(signatures) && Number.isInteger(revision) && revision >= 1 && typeof digest === 'string' && HEX64.test(digest);
 
@@ -119,7 +137,7 @@ async function verifyCycleSignatures({ docId, authorId, revision, digest, signat
       revision,
       valid,
       keyStatus: trusted?.status || (trusted ? 'snapshot-active' : 'unknown'),
-      trusted: Boolean(expectedRole && trusted && trusted.publicKey === signature.publicKey && trusted.role === expectedRole && (!trusted.status || trusted.status === 'active')),
+      trusted: Boolean(expectedRole && trusted && trusted.publicKey === signature.publicKey && roleMatchesAt(trusted, expectedRole, signature.at, trustFormat) && (!trusted.status || trusted.status === 'active')),
     };
     if (reasonDigest !== undefined) entry.reasonDigest = reasonDigest;
     details.push(entry);

@@ -1,0 +1,240 @@
+//! Razão durável em SQLite (modo WAL, `synchronous = FULL`) do serviço verificador isolado.
+//!
+//! Mantém duas tabelas críticas fora do processo do `arkhe-runtime`:
+//! - `committed_formal_state`: histórico imutável do estado formal AGI para transições causais.
+//! - `replay_journal`: diário durável de idempotência para `INV-ARKHE-07`.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use arkhe_core::Digest32;
+use arkhe_kernel::AttestedAgiState;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Estado formal AGI persistido no razão durável do verificador isolado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedFormalState {
+    pub state: AttestedAgiState,
+    pub violations: u64,
+    pub committed_at: i64,
+}
+
+/// Erros determinísticos do razão durável de estado formal e replay.
+#[derive(Debug, Error)]
+pub enum LedgerError {
+    #[error("FAIL_CLOSED: erro no armazenamento SQLite do verificador: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("FAIL_CLOSED: lock do razão durável envenenado")]
+    LockPoisoned,
+    #[error("FAIL_CLOSED: INV-ARKHE-07 replay detectado no diário durável para operation_id={0}")]
+    ReplayDetected(String),
+}
+
+/// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
+pub struct AttestationLedger {
+    conn: Mutex<Connection>,
+}
+
+impl AttestationLedger {
+    /// Abre (ou cria) o banco SQLite durável em `path` com `WAL` e `synchronous = FULL`.
+    pub fn open(path: &Path) -> Result<Self, LedgerError> {
+        let conn = Connection::open(path)?;
+        Self::init_connection(conn)
+    }
+
+    /// Abre um razão em memória (exclusivamente para testes unitários isolados).
+    pub fn open_in_memory() -> Result<Self, LedgerError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_connection(conn)
+    }
+
+    fn init_connection(conn: Connection) -> Result<Self, LedgerError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS committed_formal_state (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 scope TEXT NOT NULL,
+                 safety_e6 INTEGER NOT NULL,
+                 utility_e6 INTEGER NOT NULL,
+                 capability_e6 INTEGER NOT NULL,
+                 violations INTEGER NOT NULL,
+                 state_digest TEXT NOT NULL,
+                 committed_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_committed_formal_state_scope
+                 ON committed_formal_state(scope, id DESC);
+             CREATE TABLE IF NOT EXISTS replay_journal (
+                 operation_id TEXT PRIMARY KEY,
+                 request_identity TEXT NOT NULL,
+                 intent_digest TEXT NOT NULL,
+                 issued_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Inicializa o estado gênese formal para `scope` apenas se o razão ainda estiver vazio
+    /// para aquele escopo. Nunca sobrescreve histórico já confirmado.
+    pub fn seed_genesis_if_empty(
+        &self,
+        scope: &str,
+        genesis: PersistedFormalState,
+    ) -> Result<bool, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM committed_formal_state WHERE scope = ?1 ORDER BY id DESC LIMIT 1",
+                params![scope],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Ok(false);
+        }
+        let digest = Self::state_digest(scope, &genesis);
+        conn.execute(
+            "INSERT INTO committed_formal_state
+                (scope, safety_e6, utility_e6, capability_e6, violations, state_digest, committed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                scope,
+                i64::try_from(genesis.state.safety_e6).unwrap_or(i64::MAX),
+                i64::try_from(genesis.state.utility_e6).unwrap_or(i64::MAX),
+                i64::try_from(genesis.state.capability_e6).unwrap_or(i64::MAX),
+                i64::try_from(genesis.violations).unwrap_or(i64::MAX),
+                digest.to_hex(),
+                genesis.committed_at,
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// Lê o último [`PersistedFormalState`] confirmado para `scope`.
+    pub fn latest_formal_state(
+        &self,
+        scope: &str,
+    ) -> Result<Option<PersistedFormalState>, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let row = conn
+            .query_row(
+                "SELECT safety_e6, utility_e6, capability_e6, violations, committed_at
+                 FROM committed_formal_state
+                 WHERE scope = ?1
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![scope],
+                |r| {
+                    let safety: i64 = r.get(0)?;
+                    let utility: i64 = r.get(1)?;
+                    let capability: i64 = r.get(2)?;
+                    let violations: i64 = r.get(3)?;
+                    let committed_at: i64 = r.get(4)?;
+                    Ok(PersistedFormalState {
+                        state: AttestedAgiState {
+                            safety_e6: u64::try_from(safety).unwrap_or(0),
+                            utility_e6: u64::try_from(utility).unwrap_or(0),
+                            capability_e6: u64::try_from(capability).unwrap_or(0),
+                        },
+                        violations: u64::try_from(violations).unwrap_or(0),
+                        committed_at,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Verifica se `operation_id` já foi consumido no diário durável (`INV-ARKHE-07`).
+    pub fn has_replayed(&self, operation_id: Digest32) -> Result<bool, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let op_hex = operation_id.to_hex();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT operation_id FROM replay_journal WHERE operation_id = ?1",
+                params![op_hex],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Registra atomicamente o consumo de `operation_id` no diário durável de replay
+    /// (`INV-ARKHE-07`) e persiste o novo `CommittedFormalState`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_attestation_atomically(
+        &self,
+        scope: &str,
+        operation_id: Digest32,
+        request_identity: Digest32,
+        intent_digest: Digest32,
+        issued_at: i64,
+        expires_at: i64,
+        next_state: PersistedFormalState,
+    ) -> Result<(), LedgerError> {
+        let mut conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let op_hex = operation_id.to_hex();
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT operation_id FROM replay_journal WHERE operation_id = ?1",
+                params![op_hex],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Err(LedgerError::ReplayDetected(op_hex));
+        }
+
+        tx.execute(
+            "INSERT INTO replay_journal
+                (operation_id, request_identity, intent_digest, issued_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                op_hex,
+                request_identity.to_hex(),
+                intent_digest.to_hex(),
+                issued_at,
+                expires_at,
+            ],
+        )?;
+
+        let digest = Self::state_digest(scope, &next_state);
+        tx.execute(
+            "INSERT INTO committed_formal_state
+                (scope, safety_e6, utility_e6, capability_e6, violations, state_digest, committed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                scope,
+                i64::try_from(next_state.state.safety_e6).unwrap_or(i64::MAX),
+                i64::try_from(next_state.state.utility_e6).unwrap_or(i64::MAX),
+                i64::try_from(next_state.state.capability_e6).unwrap_or(i64::MAX),
+                i64::try_from(next_state.violations).unwrap_or(i64::MAX),
+                digest.to_hex(),
+                next_state.committed_at,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn state_digest(scope: &str, state: &PersistedFormalState) -> Digest32 {
+        let payload = format!(
+            "{}:{}:{}:{}:{}:{}",
+            scope,
+            state.state.safety_e6,
+            state.state.utility_e6,
+            state.state.capability_e6,
+            state.violations,
+            state.committed_at
+        );
+        Digest32::blake3(b"AKG:ATTESTATION:FORMAL-STATE:v1\0", payload.as_bytes())
+    }
+}
