@@ -8,6 +8,48 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  workspace-metadata-gate:
+    name: Workspace Metadata & Uniqueness Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validar cargo metadata --no-deps e unicidade de pacotes nos workspaces
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          workspaces = [".", "integration/arkhe-pix"]
+          for ws in workspaces:
+              proc = subprocess.run(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  cwd=ws,
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  print(f"::error::cargo metadata falhou no workspace {ws}:\n{proc.stderr}", file=sys.stderr)
+                  sys.exit(1)
+              data = json.loads(proc.stdout)
+              names = [pkg["name"] for pkg in data.get("packages", [])]
+              dupes = sorted({name for name in names if names.count(name) > 1})
+              if dupes:
+                  print(f"::error::Pacotes duplicados no workspace {ws}: {dupes}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"ok: workspace {ws} validado ({len(names)} pacotes únicos).")
+          PY
   kernel-and-contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -34,6 +76,7 @@ jobs:
       - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
+      - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
       - run: python scripts/record_gate.py telemetry-deps -- python scripts/check_telemetry_deps.py
       - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
@@ -43,6 +86,7 @@ jobs:
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
       - run: python scripts/record_gate.py lockfile-integrity -- cargo metadata --format-version 1 --locked
       - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
+      - run: python scripts/record_gate.py runtime-router-probes -- cargo test --locked -p arkhe-runtime --lib probe_tests
       - run: python scripts/record_gate.py clippy -- cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: python scripts/record_gate.py broker-predicates -- cargo test --locked -p arkhe-kernel --features sqlite-broker --test formal_predicates --test broker_durable --test action_broker
       - run: python scripts/record_gate.py activation-durable -- cargo test --locked -p arkhe-kernel --features sqlite-activation --test activation_i5b --test end_to_end_cycle -- --nocapture
@@ -232,6 +276,7 @@ jobs:
           components: rustfmt, clippy
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
+      - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
       - run: python scripts/record_gate.py pix-format -- cargo fmt --manifest-path integration/arkhe-pix/Cargo.toml --all --check
       - run: python scripts/record_gate.py pix-clippy -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - run: python scripts/record_gate.py pix-clippy-native -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml -p arkhe-pix-bcb-native --all-targets --all-features --locked -- -D warnings
@@ -675,6 +720,11 @@ jobs:
           python scripts/record_gate.py ask-crash-recovery -- cargo test --locked -p arkhe-ask --test crash_recovery -- --ignored --nocapture
           python scripts/record_gate.py ask-providers-pgvector -- cargo test --locked -p arkhe-ask --test providers -- --ignored --skip azure_generate_returns_text --skip full_pipeline_real_llm_rejects_hallucination --nocapture
           python scripts/record_gate.py ask-rls-isolation -- cargo test --locked -p arkhe-ask --test rls_isolation -- --ignored --nocapture
+          python scripts/record_gate.py custody-build -- cargo build --locked -p arkhe-custody --all-targets
+          python scripts/record_gate.py custody-tests -- cargo test --locked -p arkhe-custody -- --nocapture
+          python scripts/record_gate.py ask-custody-e2e -- cargo test --locked -p arkhe-ask --test custody_e2e -- --nocapture
+          python scripts/record_gate.py ask-custody-snapshot-auth -- cargo test --locked -p arkhe-ask --test custody_and_snapshot_auth -- --nocapture
+          python scripts/record_gate.py ask-custody-receipts -- cargo test --locked -p arkhe-ask --test custody_receipts -- --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
