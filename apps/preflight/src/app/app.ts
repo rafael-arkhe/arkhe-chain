@@ -3,14 +3,16 @@ import {MatIconModule} from '@angular/material/icon';
 import {
   ArkheLedger,
   GoldenVectorResult,
+  JumbfScanResult,
   PreflightCheck,
   PreflightVerificationReport,
   TrustPolicy,
   VerificationMode
 } from './models/arkhe.types';
+import {C2PAVerifiedStatus} from './services/preflight-verifier-core';
 import {
-  C2paVerifiedStatus,
   ClopperPearsonResult,
+  LocalJumbfNotice,
   MmrEdgeVisual,
   MmrMountainResult,
   MmrNodeVisual,
@@ -120,6 +122,11 @@ export class App {
   readonly audioBBytes = signal<Uint8Array | null>(this.scenarios()[0].audioBBytes);
   readonly audioAComputedSha = signal<string>('—');
   readonly audioBComputedSha = signal<string>('—');
+  readonly audioAJumbfScan = signal<JumbfScanResult | null>(null);
+  readonly audioBJumbfScan = signal<JumbfScanResult | null>(null);
+  readonly audioAIsLocalUpload = signal<boolean>(false);
+  readonly audioBIsLocalUpload = signal<boolean>(false);
+  readonly intakeAudioTarget = signal<'A' | 'B'>('A');
 
   private audioAId: string | null = null;
   private audioBId: string | null = null;
@@ -138,12 +145,39 @@ export class App {
   private playbackTimer: ReturnType<typeof setInterval> | null = null;
 
   // C2PA verified objects
-  readonly c2paAVerified = signal<C2paVerifiedStatus>(
+  readonly c2paAVerified = signal<C2PAVerifiedStatus>(
     this.scenarios()[0].c2paAVerified
   );
-  readonly c2paBVerified = signal<C2paVerifiedStatus>(
+  readonly c2paBVerified = signal<C2PAVerifiedStatus>(
     this.scenarios()[0].c2paBVerified
   );
+
+  readonly localJumbfNotices = computed<LocalJumbfNotice[]>(() => {
+    const notices: LocalJumbfNotice[] = [];
+    if (this.audioAIsLocalUpload()) {
+      const scanA = this.audioAJumbfScan();
+      if (scanA) {
+        notices.push({
+          target: 'A',
+          fileName: this.audioAName(),
+          scan: scanA,
+          status: this.c2paAVerified()
+        });
+      }
+    }
+    if (this.audioBIsLocalUpload()) {
+      const scanB = this.audioBJumbfScan();
+      if (scanB) {
+        notices.push({
+          target: 'B',
+          fileName: this.audioBName(),
+          scan: scanB,
+          status: this.c2paBVerified()
+        });
+      }
+    }
+    return notices;
+  });
 
   // Verification results
   readonly verificationReport = signal<PreflightVerificationReport | null>(null);
@@ -414,6 +448,12 @@ export class App {
     this.activeTab.set(this.lastTabByGroup[group]);
   }
 
+  onGroupTabChange(group: string) {
+    if (group === 'verification' || group === 'proofs' || group === 'solana' || group === 'tools') {
+      this.setGroup(group);
+    }
+  }
+
   onGroupTabKeydown(event: KeyboardEvent, currentGroup: NavGroup) {
     const currentIndex = this.navGroups.indexOf(currentGroup);
     if (currentIndex === -1) return;
@@ -563,10 +603,14 @@ export class App {
     this.audioBBytes.set(found.audioBBytes);
     this.audioAName.set(found.audioAName);
     this.audioBName.set(found.audioBName);
+    this.audioAIsLocalUpload.set(false);
+    this.audioBIsLocalUpload.set(false);
+    this.audioAJumbfScan.set(null);
+    this.audioBJumbfScan.set(null);
     this.c2paAVerified.set(found.c2paAVerified);
     this.c2paBVerified.set(found.c2paBVerified);
-    this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes);
-    this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes);
+    this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes, false);
+    this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes, false);
     void this.executeVerification();
   }
 
@@ -728,18 +772,114 @@ export class App {
   async handleAudioFileUpload(target: 'A' | 'B', event: Event) {
     const input = event.target as HTMLInputElement;
     if (!input.files || input.files.length === 0) return;
-    const file = input.files[0];
+    await this.loadLocalAudioFile(target, input.files[0]);
+  }
+
+  async handleAudioFilesDrop(target: 'A' | 'B', files: File[]) {
+    if (!files || files.length === 0) return;
+    await this.loadLocalAudioFile(target, files[0]);
+  }
+
+  async handleIntakeFiles(files: File[]) {
+    if (!files || files.length === 0) return;
+
+    const jsonFiles: File[] = [];
+    const audioFiles: File[] = [];
+
+    for (const file of files) {
+      const name = (file.name || '').toLowerCase();
+      const type = (file.type || '').toLowerCase();
+      if (name.endsWith('.json') || type === 'application/json' || type === 'text/json') {
+        jsonFiles.push(file);
+      } else {
+        audioFiles.push(file);
+      }
+    }
+
+    // Import JSON ledger first so subsequent audio SHA-256 / JUMBF checks compare against it
+    for (const jf of jsonFiles) {
+      await this.importLedgerJsonFile(jf);
+    }
+
+    if (audioFiles.length === 1) {
+      await this.loadLocalAudioFile(this.intakeAudioTarget(), audioFiles[0]);
+    } else if (audioFiles.length >= 2) {
+      await this.loadLocalAudioFile('A', audioFiles[0]);
+      await this.loadLocalAudioFile('B', audioFiles[1]);
+    }
+  }
+
+  handleUnsupportedIntakeFiles(fileNames: string[]) {
+    if (!fileNames.length) return;
+    this.showToast(`Formato não suportado ignorado: ${fileNames.join(', ')}. Use áudio ou JSON.`);
+  }
+
+  async importLedgerJsonFile(file: File): Promise<boolean> {
+    this.clearJsonVerifyTimer();
+    try {
+      const rawText = await file.text();
+      const {parsed, error} = this.verifier.parseJsonRejectingDuplicates(rawText);
+      if (error) {
+        this.jsonError.set(`Erro ao importar ${file.name}: ${error}`);
+        this.showToast(`Ledger JSON rejeitado (${file.name}): ${error}`);
+        return false;
+      }
+
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        !(parsed as Record<string, unknown>)['target_a'] ||
+        !(parsed as Record<string, unknown>)['target_b']
+      ) {
+        const msg = 'Estrutura de Ledger Arkhe inválida (campos target_a e target_b obrigatórios).';
+        this.jsonError.set(msg);
+        this.showToast(msg);
+        return false;
+      }
+
+      const ledger = parsed as ArkheLedger;
+      this.currentLedger.set(ledger);
+      this.rawJsonString.set(JSON.stringify(ledger, null, 2));
+      this.jsonError.set(null);
+      void this.executeVerification();
+      this.showToast(`Ledger JSON importado: ${file.name}`);
+      return true;
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : 'Falha ao ler arquivo JSON.';
+      this.jsonError.set(msg);
+      this.showToast(`Falha ao importar JSON: ${msg}`);
+      return false;
+    }
+  }
+
+  async loadLocalAudioFile(target: 'A' | 'B', file: File) {
     const arrayBuffer = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuffer);
+
+    // Clear static demo C2PA state immediately so uploaded audio never shows fake trusted status
+    const pendingStructuralStatus: C2PAVerifiedStatus = {
+      integrity: 'scanning',
+      signature: 'not_checked_browser',
+      hard_binding: 'not_checked',
+      trust: 'not_checked_cli_required',
+      source: 'browser_jumbf_scan'
+    };
 
     if (target === 'A') {
       this.audioABytes.set(bytes);
       this.audioAName.set(file.name);
-      this.audioARegistration = this.registerAudioBuffer('A', bytes);
+      this.audioAIsLocalUpload.set(true);
+      this.audioAJumbfScan.set(null);
+      this.c2paAVerified.set(pendingStructuralStatus);
+      this.audioARegistration = this.registerAudioBuffer('A', bytes, true);
     } else {
       this.audioBBytes.set(bytes);
       this.audioBName.set(file.name);
-      this.audioBRegistration = this.registerAudioBuffer('B', bytes);
+      this.audioBIsLocalUpload.set(true);
+      this.audioBJumbfScan.set(null);
+      this.c2paBVerified.set(pendingStructuralStatus);
+      this.audioBRegistration = this.registerAudioBuffer('B', bytes, true);
     }
     void this.executeVerification();
     this.showToast(`Áudio ${target} importado: ${file.name} (${bytes.length} bytes)`);
@@ -751,10 +891,18 @@ export class App {
       const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
       if (target === 'A') {
         this.audioABytes.set(bytes);
-        this.audioARegistration = this.registerAudioBuffer('A', bytes);
+        this.audioAName.set(scn.audioAName);
+        this.audioAIsLocalUpload.set(false);
+        this.audioAJumbfScan.set(null);
+        this.c2paAVerified.set(scn.c2paAVerified);
+        this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
         this.audioBBytes.set(bytes);
-        this.audioBRegistration = this.registerAudioBuffer('B', bytes);
+        this.audioBName.set(scn.audioBName);
+        this.audioBIsLocalUpload.set(false);
+        this.audioBJumbfScan.set(null);
+        this.c2paBVerified.set(scn.c2paBVerified);
+        this.audioBRegistration = this.registerAudioBuffer('B', bytes, false);
       }
       void this.executeVerification();
       this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
@@ -1078,7 +1226,58 @@ export class App {
 
   // --- Private Helpers ---
 
-  private registerAudioBuffer(target: 'A' | 'B', bytes: Uint8Array | null): Promise<void> | null {
+  private buildStructuralC2paStatus(
+    target: 'A' | 'B',
+    scan: JumbfScanResult,
+    computedSha: string
+  ): C2PAVerifiedStatus {
+    if (!scan.detected) {
+      return {
+        integrity: 'missing_manifest',
+        signature: 'missing_manifest',
+        hard_binding: 'missing_manifest',
+        trust: 'missing_manifest',
+        source: 'browser_jumbf_scan',
+        jumbf: scan
+      };
+    }
+
+    const ledger = this.currentLedger();
+    const declaredSha = target === 'A' ? ledger.target_a.sha256 : ledger.target_b.sha256;
+    const declaredC2paSha =
+      target === 'A'
+        ? ledger.c2pa?.a?.manifestDetail?.hardBindingSha256
+        : ledger.c2pa?.b?.manifestDetail?.hardBindingSha256;
+
+    let hardBinding = 'not_checked';
+    if (scan.hardBindingDigestHex) {
+      const digest = scan.hardBindingDigestHex.toLowerCase();
+      if (
+        digest === computedSha.toLowerCase() ||
+        digest === declaredSha.toLowerCase() ||
+        (declaredC2paSha && digest === declaredC2paSha.toLowerCase())
+      ) {
+        hardBinding = 'match';
+      } else {
+        hardBinding = 'mismatch';
+      }
+    }
+
+    return {
+      integrity: 'structural_only',
+      signature: 'not_checked_browser',
+      hard_binding: hardBinding,
+      trust: 'not_checked_cli_required',
+      source: 'browser_jumbf_scan',
+      jumbf: scan
+    };
+  }
+
+  private registerAudioBuffer(
+    target: 'A' | 'B',
+    bytes: Uint8Array | null,
+    isLocalUpload = false
+  ): Promise<void> | null {
     const existingId = target === 'A' ? this.audioAId : this.audioBId;
     const existingBytes = target === 'A' ? this.audioARegisteredBytes : this.audioBRegisteredBytes;
     if (bytes && existingId && existingBytes === bytes) {
@@ -1099,8 +1298,13 @@ export class App {
     }
 
     if (!bytes) {
-      if (target === 'A') this.audioAComputedSha.set('—');
-      else this.audioBComputedSha.set('—');
+      if (target === 'A') {
+        this.audioAComputedSha.set('—');
+        this.audioAJumbfScan.set(null);
+      } else {
+        this.audioBComputedSha.set('—');
+        this.audioBJumbfScan.set(null);
+      }
       return null;
     }
 
@@ -1116,10 +1320,18 @@ export class App {
         this.audioAId = result.audioId;
         this.audioARegisteredBytes = bytes;
         this.audioAComputedSha.set(result.sha256);
+        this.audioAJumbfScan.set(result.jumbfScan);
+        if (isLocalUpload) {
+          this.c2paAVerified.set(this.buildStructuralC2paStatus('A', result.jumbfScan, result.sha256));
+        }
       } else {
         this.audioBId = result.audioId;
         this.audioBRegisteredBytes = bytes;
         this.audioBComputedSha.set(result.sha256);
+        this.audioBJumbfScan.set(result.jumbfScan);
+        if (isLocalUpload) {
+          this.c2paBVerified.set(this.buildStructuralC2paStatus('B', result.jumbfScan, result.sha256));
+        }
       }
     })().finally(() => {
       if (target === 'A' && this.audioARegistration === task) {

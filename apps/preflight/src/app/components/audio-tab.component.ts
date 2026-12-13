@@ -119,9 +119,9 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
                 inputId="audio-a-upload-input"
                 label="Carregar"
                 srLabelSuffix="arquivo de áudio para Deck A"
-                tooltip="Substituir por arquivo local"
+                tooltip="Arraste ou selecione um arquivo de áudio local"
                 accept="audio/*"
-                (fileSelected)="audioFileSelected.emit({target: 'A', event: $event})" />
+                (filesSelected)="audioFilesDropped.emit({target: 'A', files: $event})" />
               <button
                 type="button"
                 (click)="tamperAudio.emit('A')"
@@ -229,9 +229,9 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
                 inputId="audio-b-upload-input"
                 label="Carregar"
                 srLabelSuffix="arquivo de áudio para Deck B"
-                tooltip="Substituir por arquivo local"
+                tooltip="Arraste ou selecione um arquivo de áudio local"
                 accept="audio/*"
-                (fileSelected)="audioFileSelected.emit({target: 'B', event: $event})" />
+                (filesSelected)="audioFilesDropped.emit({target: 'B', files: $event})" />
               <button
                 type="button"
                 (click)="tamperAudio.emit('B')"
@@ -298,6 +298,7 @@ export class AudioTabComponent {
   readonly playAudio = output<'A' | 'B'>();
   readonly downloadWav = output<'A' | 'B'>();
   readonly audioFileSelected = output<{target: 'A' | 'B'; event: Event}>();
+  readonly audioFilesDropped = output<{target: 'A' | 'B'; files: File[]}>();
   readonly tamperAudio = output<'A' | 'B'>();
   readonly restoreAudio = output<'A' | 'B'>();
 }

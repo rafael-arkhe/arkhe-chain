@@ -141,6 +141,9 @@
               [failCount]="failCount()" [warnCount]="warnCount()" [currentLedger]="currentLedger()"
               [c2paAVerified]="c2paAVerified()" [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
               [audioAComputedSha]="audioAComputedSha()" [audioBComputedSha]="audioBComputedSha()" [currentlyPlaying]="currentlyPlaying()"
+              [localJumbfNotices]="localJumbfNotices()"
+              (intakeFilesSelected)="handleIntakeFiles($event)" (unsupportedIntakeFiles)="handleUnsupportedIntakeFiles($event)"
+              (downloadPythonScript)="downloadPythonScript()"
               (copyCli)="copyCliText()" (downloadLedger)="downloadLedgerJson()" (selectScenario)="selectScenario($event)"
               (toggleArtifactTrustPolicy)="toggleArtifactTrustPolicy()" (openAudioTab)="setTab('audio')"
               (playAudio)="playAudio($event)" (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)" />
@@ -153,6 +156,7 @@
               [audioAWaveformPoints]="audioAWaveformPoints()" [audioBWaveformPoints]="audioBWaveformPoints()"
               (playAudio)="playAudio($event)" (downloadWav)="downloadWav($event)"
               (audioFileSelected)="handleAudioFileUpload($event.target, $event.event)"
+              (audioFilesDropped)="handleAudioFilesDrop($event.target, $event.files)"
               (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)" />
           }
           @case ('matrix') {
@@ -161,7 +165,8 @@
               [matrixSearchQuery]="matrixSearchQuery()" [passCount]="passCount()" [failCount]="failCount()" [warnCount]="warnCount()"
               [selectedCheck]="selectedCheck()" [appVersion]="appVersion()" [releaseDate]="releaseDate()"
               (matrixFilterChange)="matrixFilter.set($event)" (matrixSearchQueryChange)="matrixSearchQuery.set($event)"
-              (openCheck)="openCheckModal($event)" (closeCheck)="closeCheckModal()" />
+              (openCheck)="openCheckModal($event)" (closeCheck)="closeCheckModal()"
+              (downloadPythonScript)="downloadPythonScript()" />
           }
           @case ('mmr') {
             <app-mmr-tab
