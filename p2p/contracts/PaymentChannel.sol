@@ -5,138 +5,114 @@ import {IZkVerifier} from "./IZkVerifier.sol";
 
 /**
  * @title PaymentChannel
- * @notice Post-quantum streaming micropayment channels settled via zkVM SNARK proofs
- *         over native ML-DSA-65 `StreamingSettlement` vouchers (no secp256k1 keys required).
- * @dev Security guarantees:
- *      - Collision-safe `channelId` derived from `(chainid, address(this), sender, recipient, senderPubkeyHash, ++channelCreationNonce)`.
- *      - On-chain SNARK verification in `settleWithProof` binding `chainId`, `verifyingContract`,
- *        `channelId`, `senderPubkeyHash`, `cumulativeAmount`, and monotonic `nonce`.
- *      - Two-phase close (`initiateClose` -> challenge period >= `MIN_CHALLENGE_PERIOD` -> `finalizeClose`)
- *        blocking unilateral fund drain while allowing higher-nonce dispute proofs during the window.
- *      - Pull-based withdrawals (`pendingWithdrawals` + `withdraw()`) replacing unsafe `.transfer()`.
+ * @dev Streaming micropayment channels inspired by Hyperspace settlement.
+ *
+ *      Security properties:
+ *      - `channelId` is derived from `address(this)`, `block.chainid`,
+ *        `msg.sender`, `recipient`, and a monotonic `channelNonce` to prevent
+ *        same-block collisions.
+ *      - Unilateral closes require `initiateClose` followed by a non-zero
+ *        dispute window (`>= MIN_CHALLENGE_PERIOD`) before `finalizeClose`,
+ *        allowing the recipient to submit their latest signed voucher via
+ *        `settlePayment`.
+ *      - Optional dual-signed `cooperativeClose` settles immediately when both
+ *        parties sign the final state.
+ *      - Payouts and refunds use pull-based `pendingWithdrawals` and a
+ *        reentrancy-guarded `withdraw()` function compatible with smart
+ *        contract wallets.
  */
 contract PaymentChannel {
+    enum ChannelState {
+        Open,
+        Closing,
+        Closed
+    }
+
     struct Channel {
         address sender;
         address recipient;
         bytes32 senderPubkeyHash;
         uint256 deposit;
         uint256 settledAmount;
-        uint64 nonce;
+        uint256 nonce;
+        uint256 challengePeriod;
         uint256 closeInitiatedAt;
-        uint256 challengeDeadline;
-        bool closed;
+        ChannelState state;
     }
 
-    struct SettlementPublicValues {
-        uint256 chainId;
-        address verifyingContract;
-        bytes32 channelId;
-        bytes32 senderPubkeyHash;
-        uint256 cumulativeAmount;
-        uint64 nonce;
-    }
-
-    /// @dev Minimum dispute window exceeding worst-case off-chain zkVM proving latency + L1 inclusion.
+    /// @dev Minimum dispute window to prevent zero-duration close bypasses.
     uint256 public constant MIN_CHALLENGE_PERIOD = 1 hours;
 
-    IZkVerifier public immutable verifier;
-    address public immutable governance;
-    bytes32 public settlementProgramVKey;
-    uint256 public challengePeriod;
-    uint256 public channelCreationNonce;
+    /// @dev secp256k1 curve order N / 2 (EIP-2 low-s malleability guard).
+    uint256 private constant SECP256K1_HALF_N =
+        0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+
+    /// @dev Domain typehash for dual-signed cooperative closes.
+    bytes32 public constant COOPERATIVE_CLOSE_TYPEHASH = keccak256(
+        "CooperativeClose(address verifyingContract,uint256 chainId,bytes32 channelId,uint256 amount,uint256 nonce)"
+    );
+
+    uint256 public channelNonce;
+    bool private _locked;
 
     mapping(bytes32 => Channel) public channels;
     mapping(address => uint256) public pendingWithdrawals;
 
-    error ZeroAddress();
-    error InvalidVKey();
-    error InvalidChallengePeriod();
-    error UnauthorizedGovernance();
-    error InvalidDeposit();
+    error ZeroDeposit();
     error InvalidRecipient();
-    error InvalidSenderPubkeyHash();
+    error ChallengePeriodTooShort();
     error ChannelNotFound();
     error ChannelAlreadyClosed();
-    error CloseAlreadyInitiated();
+    error ChannelNotOpen();
     error CloseNotInitiated();
-    error ChallengePeriodNotElapsed();
-    error UnauthorizedParticipant();
-    error InvalidChainId();
-    error InvalidVerifyingContract();
-    error ChannelIdMismatch();
-    error SenderPubkeyHashMismatch();
-    error AmountExceedsDeposit();
+    error ChallengePeriodActive();
+    error Unauthorized();
+    error ExceedsDeposit();
     error AmountCannotDecrease();
     error StaleNonce();
-    error InvalidProof();
+    error InvalidSignatureLength();
+    error MalleableSignature();
+    error InvalidSignatureV();
+    error InvalidSignature();
     error NothingToWithdraw();
     error WithdrawalFailed();
+    error Reentrancy();
 
     event ChannelOpened(
         bytes32 indexed channelId,
         address indexed sender,
         address indexed recipient,
-        bytes32 senderPubkeyHash,
         uint256 deposit,
-        uint256 creationNonce
+        uint256 challengePeriod
     );
-    event ChannelSettled(bytes32 indexed channelId, uint256 cumulativeAmount, uint64 nonce);
+    event ChannelSettled(bytes32 indexed channelId, uint256 settledAmount, uint256 nonce);
     event ChannelCloseInitiated(
         bytes32 indexed channelId,
         address indexed initiator,
         uint256 challengeDeadline
     );
-    event ChannelClosed(bytes32 indexed channelId, uint256 recipientPayout, uint256 senderRefund);
-    event WithdrawalClaimed(address indexed account, uint256 amount);
-    event SettlementProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
-    event ChallengePeriodUpdated(uint256 previousPeriod, uint256 newPeriod);
+    event ChannelClosed(bytes32 indexed channelId, uint256 payout, uint256 refund);
+    event Withdrawn(address indexed account, uint256 amount);
 
-    modifier onlyGovernance() {
-        if (msg.sender != governance) revert UnauthorizedGovernance();
+    modifier nonReentrant() {
+        if (_locked) revert Reentrancy();
+        _locked = true;
         _;
+        _locked = false;
     }
 
-    constructor(
-        IZkVerifier _verifier,
-        bytes32 _settlementProgramVKey,
-        address _governance,
-        uint256 _challengePeriod
-    ) {
-        if (address(_verifier) == address(0) || _governance == address(0)) revert ZeroAddress();
-        if (_settlementProgramVKey == bytes32(0)) revert InvalidVKey();
-        if (_challengePeriod < MIN_CHALLENGE_PERIOD) revert InvalidChallengePeriod();
-
-        verifier = _verifier;
-        settlementProgramVKey = _settlementProgramVKey;
-        governance = _governance;
-        challengePeriod = _challengePeriod;
-    }
-
-    /**
-     * @notice Opens a funded streaming payment channel pinned to the sender's ML-DSA-65 public key hash.
-     * @param recipient Worker address eligible to receive settled payouts.
-     * @param senderPubkeyHash BLAKE3 digest of the sender's ML-DSA-65 public key (1952 bytes).
-     */
-    function openChannel(address recipient, bytes32 senderPubkeyHash)
+    function openChannel(address recipient, uint256 challengePeriod)
         external
         payable
         returns (bytes32)
     {
-        if (msg.value == 0) revert InvalidDeposit();
+        if (msg.value == 0) revert ZeroDeposit();
         if (recipient == address(0) || recipient == msg.sender) revert InvalidRecipient();
-        if (senderPubkeyHash == bytes32(0)) revert InvalidSenderPubkeyHash();
+        if (challengePeriod < MIN_CHALLENGE_PERIOD) revert ChallengePeriodTooShort();
 
-        uint256 creationNonce = ++channelCreationNonce;
+        uint256 seq = ++channelNonce;
         bytes32 channelId = keccak256(
-            abi.encode(
-                block.chainid,
-                address(this),
-                msg.sender,
-                recipient,
-                senderPubkeyHash,
-                creationNonce
-            )
+            abi.encode(address(this), block.chainid, msg.sender, recipient, seq)
         );
 
         channels[channelId] = Channel({
@@ -146,53 +122,63 @@ contract PaymentChannel {
             deposit: msg.value,
             settledAmount: 0,
             nonce: 0,
+            challengePeriod: challengePeriod,
             closeInitiatedAt: 0,
-            challengeDeadline: 0,
-            closed: false
+            state: ChannelState.Open
         });
 
-        emit ChannelOpened(
-            channelId,
-            msg.sender,
-            recipient,
-            senderPubkeyHash,
-            msg.value,
-            creationNonce
-        );
+        emit ChannelOpened(channelId, msg.sender, recipient, msg.value, challengePeriod);
         return channelId;
     }
 
-    /**
-     * @notice Settles a batch of ML-DSA-65 streaming vouchers via a single SNARK proof.
-     * @dev Callable during normal operation or within an active close challenge window.
-     */
-    function settleWithProof(
-        bytes32 channelId,
-        bytes calldata publicValues,
-        bytes calldata proofBytes
-    ) external {
-        Channel storage chan = channels[channelId];
-        if (chan.sender == address(0)) revert ChannelNotFound();
-        if (chan.closed) revert ChannelAlreadyClosed();
+    function getSettlementHash(bytes32 channelId, uint256 amount, uint256 nonce)
+        public
+        view
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(address(this), block.chainid, channelId, amount, nonce));
+    }
 
-        SettlementPublicValues memory pv = abi.decode(publicValues, (SettlementPublicValues));
+    function getCooperativeCloseHash(bytes32 channelId, uint256 amount, uint256 nonce)
+        public
+        view
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode(
+                COOPERATIVE_CLOSE_TYPEHASH,
+                address(this),
+                block.chainid,
+                channelId,
+                amount,
+                nonce
+            )
+        );
+    }
 
-        if (pv.chainId != block.chainid) revert InvalidChainId();
-        if (pv.verifyingContract != address(this)) revert InvalidVerifyingContract();
-        if (pv.channelId != channelId) revert ChannelIdMismatch();
-        if (pv.senderPubkeyHash != chan.senderPubkeyHash) revert SenderPubkeyHashMismatch();
-        if (pv.cumulativeAmount > chan.deposit) revert AmountExceedsDeposit();
-        if (pv.cumulativeAmount < chan.settledAmount) revert AmountCannotDecrease();
-        if (pv.nonce <= chan.nonce) revert StaleNonce();
+    function _toEthSignedMessageHash(bytes32 messageHash) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", messageHash));
+    }
 
-        if (!verifier.verifyProof(settlementProgramVKey, publicValues, proofBytes)) {
-            revert InvalidProof();
+    function _recoverSigner(bytes32 ethSignedMessageHash, bytes calldata signature)
+        internal
+        pure
+        returns (address)
+    {
+        if (signature.length != 65) revert InvalidSignatureLength();
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := calldataload(signature.offset)
+            s := calldataload(add(signature.offset, 32))
+            v := byte(0, calldataload(add(signature.offset, 64)))
         }
-
-        chan.settledAmount = pv.cumulativeAmount;
-        chan.nonce = pv.nonce;
-
-        emit ChannelSettled(channelId, pv.cumulativeAmount, pv.nonce);
+        if (uint256(s) > SECP256K1_HALF_N) revert MalleableSignature();
+        if (v != 27 && v != 28) revert InvalidSignatureV();
+        address signer = ecrecover(ethSignedMessageHash, v, r, s);
+        if (signer == address(0)) revert InvalidSignature();
+        return signer;
     }
 
     /**
@@ -202,11 +188,16 @@ contract PaymentChannel {
     function initiateClose(bytes32 channelId) external {
         Channel storage chan = channels[channelId];
         if (chan.sender == address(0)) revert ChannelNotFound();
-        if (chan.closed) revert ChannelAlreadyClosed();
-        if (msg.sender != chan.sender && msg.sender != chan.recipient) {
-            revert UnauthorizedParticipant();
-        }
-        if (chan.challengeDeadline != 0) revert CloseAlreadyInitiated();
+        if (chan.state == ChannelState.Closed) revert ChannelAlreadyClosed();
+        if (msg.sender != chan.sender && msg.sender != chan.recipient) revert Unauthorized();
+        if (amount > chan.deposit) revert ExceedsDeposit();
+        if (amount < chan.settledAmount) revert AmountCannotDecrease();
+        if (nonce <= chan.nonce) revert StaleNonce();
+
+        bytes32 settlementHash = getSettlementHash(channelId, amount, nonce);
+        bytes32 ethSignedMessageHash = _toEthSignedMessageHash(settlementHash);
+        address recovered = _recoverSigner(ethSignedMessageHash, signature);
+        if (recovered != chan.sender) revert InvalidSignature();
 
         chan.closeInitiatedAt = block.timestamp;
         chan.challengeDeadline = block.timestamp + challengePeriod;
@@ -214,18 +205,61 @@ contract PaymentChannel {
         emit ChannelCloseInitiated(channelId, msg.sender, chan.challengeDeadline);
     }
 
-    /**
-     * @notice Phase 2 of channel closure: finalizes balances after the challenge period elapses
-     *         and credits pull-withdrawal balances for both recipient and sender.
-     */
+    function initiateClose(bytes32 channelId) external {
+        Channel storage chan = channels[channelId];
+        if (chan.sender == address(0)) revert ChannelNotFound();
+        if (chan.state != ChannelState.Open) revert ChannelNotOpen();
+        if (msg.sender != chan.sender && msg.sender != chan.recipient) revert Unauthorized();
+
+        chan.state = ChannelState.Closing;
+        chan.closeInitiatedAt = block.timestamp;
+
+        emit ChannelCloseInitiated(channelId, msg.sender, block.timestamp + chan.challengePeriod);
+    }
+
     function finalizeClose(bytes32 channelId) external {
         Channel storage chan = channels[channelId];
         if (chan.sender == address(0)) revert ChannelNotFound();
-        if (chan.closed) revert ChannelAlreadyClosed();
-        if (chan.challengeDeadline == 0) revert CloseNotInitiated();
-        if (block.timestamp < chan.challengeDeadline) revert ChallengePeriodNotElapsed();
+        if (chan.state != ChannelState.Closing) revert CloseNotInitiated();
+        if (msg.sender != chan.sender && msg.sender != chan.recipient) revert Unauthorized();
+        if (block.timestamp < chan.closeInitiatedAt + chan.challengePeriod) {
+            revert ChallengePeriodActive();
+        }
 
-        chan.closed = true;
+        _finalizePayouts(channelId, chan);
+    }
+
+    function cooperativeClose(
+        bytes32 channelId,
+        uint256 amount,
+        uint256 nonce,
+        bytes calldata senderSignature,
+        bytes calldata recipientSignature
+    ) external {
+        Channel storage chan = channels[channelId];
+        if (chan.sender == address(0)) revert ChannelNotFound();
+        if (chan.state == ChannelState.Closed) revert ChannelAlreadyClosed();
+        if (amount > chan.deposit) revert ExceedsDeposit();
+        if (amount < chan.settledAmount) revert AmountCannotDecrease();
+        if (nonce <= chan.nonce) revert StaleNonce();
+
+        bytes32 closeHash = getCooperativeCloseHash(channelId, amount, nonce);
+        bytes32 ethSignedMessageHash = _toEthSignedMessageHash(closeHash);
+        if (_recoverSigner(ethSignedMessageHash, senderSignature) != chan.sender) {
+            revert InvalidSignature();
+        }
+        if (_recoverSigner(ethSignedMessageHash, recipientSignature) != chan.recipient) {
+            revert InvalidSignature();
+        }
+
+        chan.settledAmount = amount;
+        chan.nonce = nonce;
+
+        _finalizePayouts(channelId, chan);
+    }
+
+    function _finalizePayouts(bytes32 channelId, Channel storage chan) internal {
+        chan.state = ChannelState.Closed;
         uint256 payout = chan.settledAmount;
         uint256 refund = chan.deposit - payout;
 
@@ -239,10 +273,7 @@ contract PaymentChannel {
         emit ChannelClosed(channelId, payout, refund);
     }
 
-    /**
-     * @notice Pulls accumulated settled payouts or channel refunds safely via CEI pattern.
-     */
-    function withdraw() external {
+    function withdraw() external nonReentrant {
         uint256 amount = pendingWithdrawals[msg.sender];
         if (amount == 0) revert NothingToWithdraw();
 
@@ -250,20 +281,6 @@ contract PaymentChannel {
         (bool ok,) = payable(msg.sender).call{value: amount}("");
         if (!ok) revert WithdrawalFailed();
 
-        emit WithdrawalClaimed(msg.sender, amount);
-    }
-
-    function updateSettlementProgramVKey(bytes32 newVKey) external onlyGovernance {
-        if (newVKey == bytes32(0)) revert InvalidVKey();
-        bytes32 previous = settlementProgramVKey;
-        settlementProgramVKey = newVKey;
-        emit SettlementProgramVKeyUpdated(previous, newVKey);
-    }
-
-    function updateChallengePeriod(uint256 newPeriod) external onlyGovernance {
-        if (newPeriod < MIN_CHALLENGE_PERIOD) revert InvalidChallengePeriod();
-        uint256 previous = challengePeriod;
-        challengePeriod = newPeriod;
-        emit ChallengePeriodUpdated(previous, newPeriod);
+        emit Withdrawn(msg.sender, amount);
     }
 }
