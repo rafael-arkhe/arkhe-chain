@@ -1,8 +1,8 @@
 //! Persistent, tenant-scoped implementation. Callers own evidence admission;
 //! this store does not convert untrusted input into verified evidence.
 use crate::regenerate::{
-    anchor_checkpoint, AnchoredCheckpoint, CheckpointAnchor, CheckpointBinding,
-    OrderedRecordSource, SequencedRecord, SourceError, DEFAULT_STREAM_ID,
+    advance_peaks, anchor_checkpoint, AnchoredCheckpoint, CheckpointAnchor, CheckpointBinding,
+    MmrSnapshot, OrderedRecordSource, SequencedRecord, SourceError, DEFAULT_STREAM_ID,
 };
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader, WorkEvidenceCommitter},
@@ -259,11 +259,259 @@ impl PgWormGraph {
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(result)
     }
+    async fn persist_checkpoint_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        snapshot: &MmrSnapshot,
+        covered_up_to: Digest32,
+    ) -> Result<(), String> {
+        let profile = hex::decode(arkhe_mmr::PROFILE_DIGEST_HEX).map_err(|e| e.to_string())?;
+        let peaks: Vec<Vec<u8>> = snapshot.peaks.iter().map(|p| p.0.to_vec()).collect();
+        let covered = covered_up_to.0.to_vec();
+        let res = sqlx::query(
+            "INSERT INTO mmr_checkpoints(\
+                tenant_id,stream_id,leaf_count,mmr_size,mmr_root,peaks,profile_digest,covered_up_to_hash\
+             ) VALUES($1,$2,$3,$4,$5,$6,$7,$8) \
+             ON CONFLICT(tenant_id,stream_id,leaf_count) DO NOTHING",
+        )
+        .bind(&self.tenant)
+        .bind(&self.stream_id)
+        .bind(snapshot.leaf_count as i64)
+        .bind(snapshot.mmr_size as i64)
+        .bind(snapshot.root.0.to_vec())
+        .bind(&peaks)
+        .bind(&profile)
+        .bind(&covered)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if res.rows_affected() == 0 {
+            let row = sqlx::query(
+                "SELECT mmr_root,peaks,profile_digest,covered_up_to_hash,mmr_size \
+                 FROM mmr_checkpoints \
+                 WHERE tenant_id=$1 AND stream_id=$2 AND leaf_count=$3",
+            )
+            .bind(&self.tenant)
+            .bind(&self.stream_id)
+            .bind(snapshot.leaf_count as i64)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if row
+                .try_get::<Vec<u8>, _>("mmr_root")
+                .map_err(|e| e.to_string())?
+                != snapshot.root.0
+                || row
+                    .try_get::<Vec<Vec<u8>>, _>("peaks")
+                    .map_err(|e| e.to_string())?
+                    != peaks
+                || row
+                    .try_get::<Vec<u8>, _>("profile_digest")
+                    .map_err(|e| e.to_string())?
+                    != profile
+                || row
+                    .try_get::<Vec<u8>, _>("covered_up_to_hash")
+                    .map_err(|e| e.to_string())?
+                    != covered
+                || row
+                    .try_get::<i64, _>("mmr_size")
+                    .map_err(|e| e.to_string())?
+                    != snapshot.mmr_size as i64
+            {
+                return Err("conflicting graph checkpoint".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Advance the tenant's persisted MMR peaks by the newly committed `record_hash`
+    /// in `O(log N)` time inside the caller's transaction (which must already hold
+    /// the tenant WormGraph advisory lock).
+    ///
+    /// - Steady state: 1 indexed lookup + 1 `advance_peaks` + 1 checkpoint insert.
+    /// - Idempotent replay (`rec_seq <= cp_seq`): returns existing checkpoint snapshot
+    ///   without mutating `mmr_checkpoints`.
+    /// - Legacy pre-migration tenant with uncheckpointed rows: bounded incremental
+    ///   catch-up over only the uncheckpointed tail (capped at 1,000,000 leaves).
+    pub(crate) async fn advance_checkpoint_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        record_hash: Digest32,
+    ) -> Result<MmrSnapshot, String> {
+        const MAX_CHECKPOINT_LEAVES: u64 = 1_000_000;
+
+        let state = sqlx::query(
+            "WITH cp AS (
+                 SELECT leaf_count, mmr_size, mmr_root, peaks, profile_digest, covered_up_to_hash
+                 FROM mmr_checkpoints
+                 WHERE tenant_id = $1 AND stream_id = $2
+                 ORDER BY leaf_count DESC
+                 LIMIT 1
+             ),
+             cp_rec AS (
+                 SELECT r.append_sequence AS cp_seq
+                 FROM cp
+                 JOIN wormgraph_records r
+                   ON r.tenant_id = $1 AND r.record_hash = cp.covered_up_to_hash
+             ),
+             cur_rec AS (
+                 SELECT append_sequence AS rec_seq
+                 FROM wormgraph_records
+                 WHERE tenant_id = $1 AND record_hash = $3
+             )
+             SELECT
+                 cp.leaf_count,
+                 cp.mmr_size,
+                 cp.mmr_root,
+                 cp.peaks,
+                 cp.profile_digest,
+                 cp.covered_up_to_hash,
+                 cp_rec.cp_seq,
+                 cur_rec.rec_seq,
+                 (SELECT r.append_sequence
+                  FROM wormgraph_records r
+                  WHERE r.tenant_id = $1
+                    AND r.append_sequence < cur_rec.rec_seq
+                  ORDER BY r.append_sequence DESC
+                  LIMIT 1) AS prev_seq,
+                 (SELECT r.append_sequence
+                  FROM wormgraph_records r
+                  WHERE r.tenant_id = $1
+                  ORDER BY r.append_sequence DESC
+                  LIMIT 1) AS max_seq
+             FROM cur_rec
+             LEFT JOIN cp ON TRUE
+             LEFT JOIN cp_rec ON TRUE",
+        )
+        .bind(&self.tenant)
+        .bind(&self.stream_id)
+        .bind(record_hash.0.as_slice())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "committed envelope missing from wormgraph_records".to_string())?;
+
+        let cp_leaf_count: Option<i64> = state.try_get("leaf_count").map_err(|e| e.to_string())?;
+        let cp_seq: Option<i64> = state.try_get("cp_seq").map_err(|e| e.to_string())?;
+        let rec_seq: i64 = state.try_get("rec_seq").map_err(|e| e.to_string())?;
+        let prev_seq: Option<i64> = state.try_get("prev_seq").map_err(|e| e.to_string())?;
+        let max_seq: i64 = state.try_get("max_seq").map_err(|e| e.to_string())?;
+
+        let (prev_leaf_count, prev_peaks, existing_snapshot) = if let Some(lc) = cp_leaf_count {
+            let mmr_size: i64 = state.try_get("mmr_size").map_err(|e| e.to_string())?;
+            let root: Vec<u8> = state.try_get("mmr_root").map_err(|e| e.to_string())?;
+            let raw_peaks: Vec<Vec<u8>> = state.try_get("peaks").map_err(|e| e.to_string())?;
+            let profile_digest: Vec<u8> =
+                state.try_get("profile_digest").map_err(|e| e.to_string())?;
+            let covered_up_to: Vec<u8> = state
+                .try_get("covered_up_to_hash")
+                .map_err(|e| e.to_string())?;
+            let binding = CheckpointBinding {
+                tenant_id: self.tenant.clone(),
+                stream_id: self.stream_id.clone(),
+                leaf_count: non_negative_u64(lc, "leaf_count")?,
+                mmr_size: non_negative_u64(mmr_size, "mmr_size")?,
+                root: digest_from_bytes(&root, "mmr_root")?,
+                peaks: raw_peaks
+                    .iter()
+                    .map(|p| digest_from_bytes(p, "peaks"))
+                    .collect::<Result<Vec<_>, _>>()?,
+                profile_digest: digest_from_bytes(&profile_digest, "profile_digest")?,
+                covered_up_to: digest_from_bytes(&covered_up_to, "covered_up_to_hash")?,
+            };
+            binding
+                .validate()
+                .map_err(|reason| format!("invalid checkpoint: {reason:?}"))?;
+            let snap = MmrSnapshot {
+                leaf_count: binding.leaf_count,
+                mmr_size: binding.mmr_size,
+                root: binding.root,
+                peaks: binding.peaks.clone(),
+            };
+            (binding.leaf_count, binding.peaks, Some(snap))
+        } else {
+            (0u64, Vec::new(), None)
+        };
+
+        // Fast path 1: idempotent replay of an already-checkpointed record.
+        if let (Some(cp_s), Some(snap)) = (cp_seq, existing_snapshot.as_ref()) {
+            if rec_seq <= cp_s && max_seq <= cp_s {
+                return Ok(snap.clone());
+            }
+        }
+
+        // Fast path 2: steady-state delta of exactly one newly appended leaf.
+        if prev_seq == cp_seq && rec_seq == max_seq && (cp_leaf_count.is_none() || cp_seq.is_some())
+        {
+            let snapshot = advance_peaks(prev_leaf_count, &prev_peaks, record_hash)
+                .map_err(|e| format!("checkpoint advance failed: {e:?}"))?;
+            self.persist_checkpoint_in_tx(tx, &snapshot, record_hash)
+                .await?;
+            return Ok(snapshot);
+        }
+
+        // Bounded legacy catch-up fallback for pre-migration tenants with uncheckpointed rows.
+        if prev_leaf_count >= MAX_CHECKPOINT_LEAVES {
+            return Err("graph checkpoint limit exceeded".into());
+        }
+        let remaining_limit = (MAX_CHECKPOINT_LEAVES - prev_leaf_count + 1) as i64;
+        let tail_rows: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT record_hash
+             FROM wormgraph_records
+             WHERE tenant_id = $1
+               AND ($2::bigint IS NULL OR append_sequence > $2)
+             ORDER BY append_sequence ASC
+             LIMIT $3",
+        )
+        .bind(&self.tenant)
+        .bind(cp_seq)
+        .bind(remaining_limit)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if tail_rows.is_empty() {
+            return existing_snapshot.ok_or_else(|| "missing checkpoint coverage".to_string());
+        }
+        if prev_leaf_count + tail_rows.len() as u64 > MAX_CHECKPOINT_LEAVES {
+            return Err("graph checkpoint limit exceeded".into());
+        }
+
+        let mut cur_leaf_count = prev_leaf_count;
+        let mut cur_peaks = prev_peaks;
+        let mut last_snapshot: Option<MmrSnapshot> = None;
+        let mut prev_snapshot: Option<(MmrSnapshot, Digest32)> = None;
+        let mut last_hash = record_hash;
+        let tail_len = tail_rows.len();
+
+        for (idx, raw) in tail_rows.into_iter().enumerate() {
+            let h = digest_from_bytes(&raw, "record_hash")?;
+            let snap = advance_peaks(cur_leaf_count, &cur_peaks, h)
+                .map_err(|e| format!("checkpoint advance failed: {e:?}"))?;
+            cur_leaf_count = snap.leaf_count;
+            cur_peaks = snap.peaks.clone();
+            if tail_len >= 2 && idx + 2 == tail_len {
+                prev_snapshot = Some((snap.clone(), h));
+            }
+            last_hash = h;
+            last_snapshot = Some(snap);
+        }
+
+        if let Some((penultimate, pen_hash)) = prev_snapshot {
+            self.persist_checkpoint_in_tx(tx, &penultimate, pen_hash)
+                .await?;
+        }
+        let tip = last_snapshot.ok_or_else(|| "missing checkpoint coverage".to_string())?;
+        self.persist_checkpoint_in_tx(tx, &tip, last_hash).await?;
+        Ok(tip)
+    }
+
     async fn insert_envelope(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         evidence: &EvidenceEnvelope,
-    ) -> Result<(), String> {
+    ) -> Result<MmrSnapshot, String> {
         let json = serde_json::to_value(evidence).map_err(|e| e.to_string())?;
         let parents = digest_slices(&evidence.causal_parents);
         sqlx::query("SELECT public.arkhe_wormgraph_commit_envelope($1, $2, $3, $4)")
@@ -274,7 +522,8 @@ impl PgWormGraph {
             .execute(&mut **tx)
             .await
             .map_err(map_commit_error)?;
-        Ok(())
+        self.advance_checkpoint_in_tx(tx, evidence.record_hash)
+            .await
     }
     /// Only a trusted admission verifier may call this after provenance checks.
     /// Canonical WER and envelope commit atomically and idempotently.
@@ -306,6 +555,8 @@ impl PgWormGraph {
             .execute(&mut *tx)
             .await
             .map_err(map_commit_error)?;
+        self.advance_checkpoint_in_tx(&mut tx, evidence.record_hash)
+            .await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(hash)
     }
@@ -343,6 +594,8 @@ impl PgWormGraph {
         .execute(&mut *tx)
         .await
         .map_err(map_commit_error)?;
+        self.advance_checkpoint_in_tx(&mut tx, evidence.record_hash)
+            .await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(evidence.record_hash)
     }
@@ -396,6 +649,8 @@ impl PgWormGraph {
             .execute(&mut *tx)
             .await
             .map_err(map_commit_error)?;
+        self.advance_checkpoint_in_tx(&mut tx, evidence.record_hash)
+            .await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(digest)
     }
@@ -826,6 +1081,8 @@ impl WorkEvidenceCommitter for PgWormGraph {
         .execute(&mut *tx)
         .await
         .map_err(map_commit_error)?;
+        self.advance_checkpoint_in_tx(&mut tx, evidence.record_hash)
+            .await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(evidence.record_hash)
     }

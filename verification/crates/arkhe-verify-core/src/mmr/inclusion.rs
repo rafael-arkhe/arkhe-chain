@@ -130,6 +130,58 @@ pub fn build_root_and_proof(
     Ok((root, proof))
 }
 
+/// Compute the new MMR root and rightmost-leaf inclusion proof in `O(log N)`
+/// time given only the previous leaf count, previous peaks, and the new leaf.
+///
+/// Matches `build_root_and_proof(&[prev_leaves..., new_leaf], prev_leaf_count)`
+/// bit-for-bit without reading historical leaves.
+pub fn build_append_root_and_proof_from_peaks(
+    prev_leaf_count: usize,
+    prev_peaks: &[[u8; 32]],
+    new_leaf: &[u8],
+) -> Result<([u8; 32], Vec<ProofStep>), VerifyError> {
+    if (prev_leaf_count as u64) >= u64::MAX / 2 {
+        return Err(VerifyError::InvalidInput("MMR size overflow".into()));
+    }
+    if prev_peaks.len() != prev_leaf_count.count_ones() as usize {
+        return Err(VerifyError::InvalidInput("invalid MMR peak count".into()));
+    }
+    let new_leaf_count = prev_leaf_count
+        .checked_add(1)
+        .ok_or_else(|| VerifyError::InvalidInput("MMR size overflow".into()))?;
+
+    let merges = prev_leaf_count.trailing_ones() as usize;
+    let mut peaks = Vec::with_capacity(prev_peaks.len() + 1);
+    peaks.extend_from_slice(prev_peaks);
+    let mut cur = leaf_hash(new_leaf);
+    let mut proof = Vec::with_capacity(merges + peaks.len());
+
+    for _ in 0..merges {
+        let left = peaks
+            .pop()
+            .ok_or_else(|| VerifyError::InvalidInput("invalid MMR peak count".into()))?;
+        proof.push(ProofStep {
+            kind: "node".into(),
+            direction: "left".into(),
+            hash: left,
+        });
+        cur = node_hash(&left, &cur);
+    }
+    peaks.push(cur);
+
+    let mut root = *peaks.last().expect("non-empty peaks after append");
+    for p in peaks[..peaks.len() - 1].iter().rev() {
+        root = bag_hash(p, &root, new_leaf_count);
+        proof.push(ProofStep {
+            kind: "bag".into(),
+            direction: "left".into(),
+            hash: *p,
+        });
+    }
+
+    Ok((root, proof))
+}
+
 pub fn verify_proof(
     leaf: &[u8],
     leaf_count: usize,
@@ -220,4 +272,57 @@ fn valid_shape(n: usize, proof: &[ProofStep], index: Option<usize>) -> bool {
         start += width;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_mmr::Mmr;
+
+    fn make_leaf(i: usize) -> Vec<u8> {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        bytes[8..16].copy_from_slice(&((i as u64) ^ 0xA5A5_5A5A_1234_5678).to_le_bytes());
+        bytes.to_vec()
+    }
+
+    #[test]
+    fn append_from_peaks_matches_full_build_1_to_2048() {
+        let mut mmr = Mmr::new();
+        let mut leaves: Vec<Vec<u8>> = Vec::with_capacity(2048);
+
+        for n in 1..=2048usize {
+            let prev_peaks = mmr.peaks();
+            let new_leaf = make_leaf(n);
+
+            let (inc_root, inc_proof) =
+                build_append_root_and_proof_from_peaks(n - 1, &prev_peaks, &new_leaf)
+                    .expect("incremental proof build");
+
+            let arr: [u8; 32] = new_leaf.clone().try_into().unwrap();
+            mmr.append(arr);
+            leaves.push(new_leaf.clone());
+
+            assert!(
+                verify_proof_at(&new_leaf, n, n - 1, &inc_proof, &inc_root).unwrap(),
+                "verify_proof_at failed at leaf_count={n}"
+            );
+
+            // Compare bit-for-bit with full build_root_and_proof across all 1..=2048 leaves.
+            let (full_root, full_proof) =
+                build_root_and_proof(&leaves, n - 1).expect("full proof build");
+            assert_eq!(inc_root, full_root, "full root mismatch at leaf_count={n}");
+            assert_eq!(
+                inc_proof, full_proof,
+                "full proof mismatch at leaf_count={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_from_peaks_rejects_invalid_peak_count() {
+        let leaf = make_leaf(1);
+        assert!(build_append_root_and_proof_from_peaks(0, &[[0u8; 32]], &leaf).is_err());
+        assert!(build_append_root_and_proof_from_peaks(3, &[[0u8; 32]], &leaf).is_err());
+    }
 }
