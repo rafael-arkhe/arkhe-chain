@@ -99,10 +99,9 @@ members = [
 ]
 
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
+# `verification/crates/arkhe-mmr` é mantido excluído para evitar duplicidade com `evidence/arkhe-mmr`.
 exclude = [
   "p2p/mobile/native",
-]
-exclude = [
   "verification/crates/arkhe-mmr",
 ]
 
