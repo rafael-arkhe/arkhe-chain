@@ -1,5 +1,5 @@
 use cosmwasm_schema::{cw_serde, QueryResponses};
-use cosmwasm_std::Addr;
+use cosmwasm_std::{Addr, Binary};
 
 use crate::state::AnchoredReceipt;
 
@@ -15,11 +15,17 @@ pub struct InstantiateMsg {
 /// Mensagens de execução do contrato `ReceiptAnchor`.
 #[cw_serde]
 pub enum ExecuteMsg {
-    /// Ancora um novo recibo imutável indexado por `receipt_hash`.
+    /// Ancora um novo recibo imutável indexado por `receipt_hash`, exigindo assinatura secp256k1 válida do emissor (`ActionGate`).
     AnchorReceipt {
         source_chain: String,
         receipt_hash: String,
         timestamp: u64,
+        /// Endereço do `ActionGate` emissor do recibo.
+        issuer_address: String,
+        /// Chave pública secp256k1 do emissor (codificada em base64 no JSON).
+        issuer_pubkey: Binary,
+        /// Assinatura secp256k1 de 64 bytes sobre `SHA-256(receipt_hash)` (codificada em base64 no JSON).
+        issuer_signature: Binary,
     },
 }
 

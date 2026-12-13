@@ -1,5 +1,5 @@
 use cosmwasm_schema::cw_serde;
-use cosmwasm_std::Addr;
+use cosmwasm_std::{Addr, Binary};
 use cw_storage_plus::{Item, Map};
 
 /// Configuração imutável de governança e allowlist `x/feepay` do contrato.
@@ -20,6 +20,10 @@ pub struct AnchoredReceipt {
     pub receipt_hash: String,
     /// Carimbo de tempo UNIX (segundos) reportado no recibo original.
     pub timestamp: u64,
+    /// Endereço do emissor (`ActionGate`) cuja assinatura foi verificada.
+    pub issuer_address: String,
+    /// Chave pública secp256k1 do emissor (`ActionGate`) verificada on-chain.
+    pub issuer_pubkey: Binary,
     /// Endereço do relayer autorizado que submeteu a ancoragem.
     pub relayer: Addr,
     /// Altura do bloco Juno em que o recibo foi ancorado.

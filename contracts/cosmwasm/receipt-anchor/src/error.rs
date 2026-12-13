@@ -26,4 +26,11 @@ pub enum ContractError {
     /// Rejeita anexação de fundos nativos em chamadas de ancoragem patrocinadas.
     #[error("REJECTED_UNEXPECTED_FUNDS: anchor_receipt não aceita fundos anexados")]
     UnexpectedFunds {},
+
+    /// Rejeita recibos cuja assinatura secp256k1 do emissor (`ActionGate`) seja inválida ou malformada (fail-closed).
+    #[error("REJECTED_INVALID_ISSUER_SIGNATURE: assinatura secp256k1 do emissor '{issuer_address}' é inválida ({reason})")]
+    InvalidIssuerSignature {
+        issuer_address: String,
+        reason: String,
+    },
 }
