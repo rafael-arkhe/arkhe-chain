@@ -7,13 +7,15 @@ pytest node id, that those tests exist, and that they pass.
 Usage: python scripts/check_readme_claims.py   (from the project root)
 Exit code 0 when every claim is backed, 1 otherwise.
 """
+
 from __future__ import annotations
 
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 README = ROOT / "README.md"
@@ -37,9 +39,11 @@ def readme_claims() -> list[str]:
 def collected_tests() -> set[str]:
     out = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],
-        cwd=ROOT, capture_output=True, text=True,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
     )
-    return {l.strip() for l in out.stdout.splitlines() if "::" in l}
+    return {line.strip() for line in out.stdout.splitlines() if "::" in line}
 
 
 def main() -> int:
@@ -49,7 +53,7 @@ def main() -> int:
     problems: list[str] = []
 
     if not readme:
-        problems.append(f'README.md has no bullets under a "## Features" heading')
+        problems.append('README.md has no bullets under a "## Features" heading')
 
     for claim in readme:
         if claim not in by_text:
@@ -75,7 +79,9 @@ def main() -> int:
     if to_run:
         run = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *to_run],
-            cwd=ROOT, capture_output=True, text=True,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
         )
         if run.returncode != 0:
             print(run.stdout, run.stderr, sep="\n")

@@ -3,7 +3,7 @@ import Link from 'next/link';
 import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, ArrowRight, Check, CheckCircle2, Eye, LockKeyhole } from 'lucide-react';
-import { resolveSurfaceUrls } from '@arkhe/design-system';
+import { resolveSurfaceUrls } from '@arkhe/ui';
 import { api } from '@intra/lib/client';
 import type { Preview } from '@intra/lib/enterprise-types';
 import { suggestSector } from '@intra/lib/enterprise-catalog.mjs';

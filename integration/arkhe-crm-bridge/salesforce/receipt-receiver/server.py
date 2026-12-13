@@ -11,17 +11,17 @@ from __future__ import annotations
 
 import argparse
 import base64
-from datetime import datetime, timezone
 import hmac
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -126,7 +126,9 @@ class TokenRegistry:
         self._lock = threading.Lock()
         self._tokens: dict[str, tuple[float, set[str]]] = {}
 
-    def issue(self, client_id: str, client_secret: str, scope: str | None = None) -> dict[str, object] | None:
+    def issue(
+        self, client_id: str, client_secret: str, scope: str | None = None
+    ) -> dict[str, object] | None:
         if not (
             hmac.compare_digest(client_id, self._client_id)
             and hmac.compare_digest(client_secret, self._client_secret)
@@ -330,7 +332,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Arkhe Salesforce OAuth 2.0 Receipt Receiver")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8443)
-    parser.add_argument("--db", type=Path, default=Path(os.environ.get("ARKHE_RECEIPT_DB_PATH", "receipts.sqlite")))
+    parser.add_argument(
+        "--db", type=Path, default=Path(os.environ.get("ARKHE_RECEIPT_DB_PATH", "receipts.sqlite"))
+    )
     parser.add_argument("--token-ttl", type=int, default=900)
     args = parser.parse_args()
 
@@ -342,7 +346,10 @@ def main() -> None:
     store = ReceiptStore(args.db)
     tokens = TokenRegistry(client_id, client_secret, ttl_seconds=args.token_ttl)
     server = create_server(args.host, args.port, store, tokens)
-    print(f"Arkhe OAuth receipt receiver listening on http://{args.host}:{args.port} (db={args.db})", flush=True)
+    print(
+        f"Arkhe OAuth receipt receiver listening on http://{args.host}:{args.port} (db={args.db})",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

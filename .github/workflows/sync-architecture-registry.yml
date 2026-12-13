@@ -1,0 +1,140 @@
+name: Sincronizar Registro Arquitetural Canônico
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "architecture-registry.toml"
+      - "scripts/check_architecture_registry.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-consumer-repos:
+    name: Sincronizar registro para ${{ matrix.target_repo }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_repo: rafael-arkhe/arkhe
+            base_branch: main
+          - target_repo: rafael-arkhe/arkhe-os
+            base_branch: main
+          - target_repo: rafael-arkhe/arkhe-solana
+            base_branch: init-arkhe-repo-structure-12616459070799208584
+          - target_repo: rafael-arkhe/quadratic-agi
+            base_branch: create-quadratic-agi-repo-10910192364603196741
+    steps:
+      - name: Checkout da fonte canônica (arkhe-chain)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Validar fonte canônica e calcular hashes SHA-256
+        id: source_hashes
+        run: |
+          set -euo pipefail
+          python3 source/scripts/check_architecture_registry.py \
+            --repo-root source \
+            --repo rafael-arkhe/arkhe-chain
+          registry_sha="$(sha256sum source/architecture-registry.toml | awk '{print $1}')"
+          validator_sha="$(sha256sum source/scripts/check_architecture_registry.py | awk '{print $1}')"
+          {
+            echo "registry_sha=${registry_sha}"
+            echo "validator_sha=${validator_sha}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout do repositório consumidor
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.target_repo }}
+          ref: ${{ matrix.base_branch }}
+          token: ${{ secrets.REGISTRY_SYNC_TOKEN }}
+          path: target
+          persist-credentials: false
+
+      - name: Copiar arquivos canônicos e abrir/atualizar pull request
+        env:
+          GH_TOKEN: ${{ secrets.REGISTRY_SYNC_TOKEN }}
+          TARGET_REPO: ${{ matrix.target_repo }}
+          BASE_BRANCH: ${{ matrix.base_branch }}
+          SOURCE_SHA: ${{ github.sha }}
+          REGISTRY_SHA: ${{ steps.source_hashes.outputs.registry_sha }}
+          VALIDATOR_SHA: ${{ steps.source_hashes.outputs.validator_sha }}
+          SYNC_BRANCH: chore/sync-architecture-registry
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::Segredo REGISTRY_SYNC_TOKEN ausente para abrir pull request em ${TARGET_REPO}."
+            exit 1
+          fi
+
+          mkdir -p target/scripts
+          cp source/architecture-registry.toml target/architecture-registry.toml
+          cp source/scripts/check_architecture_registry.py target/scripts/check_architecture_registry.py
+          chmod +x target/scripts/check_architecture_registry.py
+
+          actual_registry_sha="$(sha256sum target/architecture-registry.toml | awk '{print $1}')"
+          actual_validator_sha="$(sha256sum target/scripts/check_architecture_registry.py | awk '{print $1}')"
+          if [[ "${actual_registry_sha}" != "${REGISTRY_SHA}" || "${actual_validator_sha}" != "${VALIDATOR_SHA}" ]]; then
+            echo "::error::Divergência de hash SHA-256 após cópia para ${TARGET_REPO}."
+            exit 1
+          fi
+
+          python3 target/scripts/check_architecture_registry.py \
+            --repo-root target \
+            --repo "${TARGET_REPO}"
+
+          cd target
+          if git diff --quiet -- architecture-registry.toml scripts/check_architecture_registry.py; then
+            echo "Nenhuma alteração necessária em ${TARGET_REPO} (hashes já sincronizados)."
+            exit 0
+          fi
+
+          git config user.name "arkhe-registry-sync[bot]"
+          git config user.email "arkhe-registry-sync[bot]@users.noreply.github.com"
+          git checkout -B "${SYNC_BRANCH}"
+          git add architecture-registry.toml scripts/check_architecture_registry.py
+          git commit -m "chore(architecture): sincronizar registro e validador canônico (${SOURCE_SHA:0:12})"
+
+          # Nunca faz push direto na branch principal; envia apenas para a branch de PR dedicada.
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${TARGET_REPO}.git"
+          git push --force-with-lease origin "HEAD:refs/heads/${SYNC_BRANCH}"
+
+          pr_title="chore(architecture): sincronizar registro arquitetural e validador canônico"
+          pr_body="$(cat <<EOF
+          Sincronização automática a partir de \`rafael-arkhe/arkhe-chain@${SOURCE_SHA}\`.
+
+          ## Hashes SHA-256 esperados
+
+          - \`architecture-registry.toml\`: \`${REGISTRY_SHA}\`
+          - \`scripts/check_architecture_registry.py\`: \`${VALIDATOR_SHA}\`
+
+          ## Validação local
+
+          - \`python3 scripts/check_architecture_registry.py --repo ${TARGET_REPO}\` executado com sucesso (código de saída \`0\`).
+          EOF
+          )"
+
+          existing_pr="$(gh pr list --repo "${TARGET_REPO}" --head "${SYNC_BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "${existing_pr}" ]]; then
+            gh pr edit "${existing_pr}" --repo "${TARGET_REPO}" --title "${pr_title}" --body "${pr_body}"
+          else
+            gh pr create \
+              --repo "${TARGET_REPO}" \
+              --base "${BASE_BRANCH}" \
+              --head "${SYNC_BRANCH}" \
+              --title "${pr_title}" \
+              --body "${pr_body}"
+          fi

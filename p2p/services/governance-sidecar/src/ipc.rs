@@ -17,6 +17,7 @@ use arkhe_metacognition::{
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
 };
+use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -193,65 +194,45 @@ pub async fn dispatch_request(
     request: IpcRequest,
 ) -> IpcResponse {
     let start = Instant::now();
-    let op = match &request {
+    let rpc_method = match &request {
         IpcRequest::Health => "health",
         IpcRequest::EvaluateGate { .. } => "evaluate_gate",
         IpcRequest::RecordRollback { .. } => "record_rollback",
         IpcRequest::SubmitProposal { .. } => "submit_proposal",
         IpcRequest::SubmitHumanQuorumSignatures { .. } => "submit_human_quorum_signatures",
+        IpcRequest::UploadWeightChunk { .. } => "upload_weight_chunk",
+        IpcRequest::EvaluatePromotion { .. } => "evaluate_promotion",
+        IpcRequest::VerifyEvidenceBundle { .. } => "verify_evidence_bundle",
+        IpcRequest::VerifyConstitutionalUpdate { .. } => "verify_constitutional_update",
+        IpcRequest::GetPolicyManifest => "get_policy_manifest",
         IpcRequest::InitWeightGate { .. } => "init_weight_gate",
         IpcRequest::EvaluateWeightProposal { .. } => "evaluate_weight_proposal",
         IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
         IpcRequest::GetAuditLedger => "get_audit_ledger",
     };
-    let response = dispatch_request_inner(engine, request).await;
-    let status = if matches!(response, IpcResponse::Error { .. }) {
-        "error"
-    } else {
-        "ok"
-    };
-    let _ = arkhe_observability::prometheus_handle();
-    metrics::counter!(
-        "arkhe_governance_sidecar_requests_total",
-        "service" => "governance-sidecar",
-        "op" => op,
-        "status" => status,
-    )
-    .increment(1);
-    arkhe_observability::record_rpc_request("governance-sidecar", op, status, start.elapsed());
-    response
-}
-
-async fn dispatch_request_inner(
-    engine: &Arc<Mutex<GovernanceEngine>>,
-    request: IpcRequest,
-) -> IpcResponse {
     let mut guard = engine.lock().await;
-    match request {
+    let response = match request {
         IpcRequest::Health => {
-            let (ledger_len, ledger_head_hash) = {
-                let ledger = guard.ledger();
-                if let Err(err) = ledger.verify_chain() {
-                    return IpcResponse::Error {
-                        message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
-                    };
+            if let Err(err) = guard.ledger().verify_chain() {
+                IpcResponse::Error {
+                    message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
                 }
-                (ledger.len(), ledger.head_hash().to_hex())
-            };
-            let mut components = BTreeMap::new();
-            components.insert(
-                "audit_ledger".to_string(),
-                arkhe_health::ComponentStatus::Ready,
-            );
-            IpcResponse::Health {
-                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-                validator_count: guard.validator_count(),
-                human_operator_count: guard.human_operator_count(),
-                human_quorum_threshold: guard.human_quorum_threshold(),
-                ledger_len,
-                ledger_head_hash,
-                ready: true,
-                components,
+            } else {
+                let mut components = BTreeMap::new();
+                components.insert(
+                    "audit_ledger".to_string(),
+                    arkhe_health::ComponentStatus::Ready,
+                );
+                IpcResponse::Health {
+                    sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                    validator_count: guard.validator_count(),
+                    human_operator_count: guard.human_operator_count(),
+                    human_quorum_threshold: guard.human_quorum_threshold(),
+                    ledger_len: guard.ledger().len(),
+                    ledger_head_hash: guard.ledger().head_hash().to_hex(),
+                    ready: true,
+                    components,
+                }
             }
         }
         IpcRequest::EvaluateGate {
@@ -431,7 +412,21 @@ async fn dispatch_request_inner(
                 entries: ledger.entries().to_vec(),
             }
         }
-    }
+    };
+    let status = arkhe_telemetry::rpc_status(!matches!(response, IpcResponse::Error { .. }));
+    arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+    arkhe_telemetry::meter("governance-sidecar")
+        .u64_counter("governance.sidecar.requests")
+        .with_description("Total governance-sidecar Unix IPC requests handled")
+        .build()
+        .add(
+            1,
+            &[
+                KeyValue::new("rpc.method", rpc_method),
+                KeyValue::new("rpc.status", status),
+            ],
+        );
+    response
 }
 
 /// Unix domain socket IPC server for the governance sidecar.
@@ -588,59 +583,5 @@ impl SidecarIpcClient {
 
         serde_json::from_str(response_line.trim())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::quorum::GovernanceConfig;
-    use ed25519_dalek::SigningKey;
-    use std::collections::HashMap;
-
-    #[tokio::test]
-    async fn test_governance_sidecar_records_canonical_prometheus_metrics() {
-        let sidecar_key = SigningKey::from_bytes(&[7u8; 32]);
-        let human_key = SigningKey::from_bytes(&[9u8; 32]);
-        let mut validators = HashMap::new();
-        validators.insert("val-1".to_string(), sidecar_key.verifying_key());
-        let mut human_operators = HashMap::new();
-        human_operators.insert("op-1".to_string(), human_key.verifying_key());
-
-        let engine = Arc::new(Mutex::new(
-            GovernanceEngine::new(GovernanceConfig {
-                sidecar_signing_key: sidecar_key,
-                validators,
-                byzantine_nodes: 0,
-                human_operators,
-                human_quorum_threshold: 1,
-                lease_ttl_secs: 60,
-                ledger_path: None,
-                replay_journal_path: None,
-                trusted_telemetry_pubkeys: vec![[0xAAu8; 32]],
-                gateway_policy: arkhe_crypto::GatewayTrustPolicy::default(),
-            })
-            .expect("governance engine"),
-        ));
-
-        let resp = dispatch_request(&engine, IpcRequest::Health).await;
-        assert!(matches!(resp, IpcResponse::Health { ready: true, .. }));
-
-        let rendered = arkhe_observability::prometheus_handle().render();
-        assert!(
-            rendered.contains("arkhe_governance_sidecar_requests_total")
-                && rendered.contains("op=\"health\""),
-            "deve expor arkhe_governance_sidecar_requests_total:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("rpc_server_duration_seconds_bucket")
-                && rendered.contains("le=\"0.25\""),
-            "deve expor rpc_server_duration_seconds com bucket 0.25s:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("rpc_requests_total")
-                && rendered.contains("service=\"governance-sidecar\""),
-            "deve expor rpc_requests_total com label service=\"governance-sidecar\":\n{rendered}"
-        );
     }
 }

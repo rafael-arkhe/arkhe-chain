@@ -17,7 +17,34 @@ async fn postgres_journal_resume_reads_fenced_dispatch_state_without_reexecution
     let binding = [0x33u8; 32];
 
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("SET LOCAL ROLE arkhe_operations")
+    sqlx::query("SET LOCAL ROLE arkhe_broker_enqueue")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(&tenant)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for op in [uncertain_op, completed_op] {
+        sqlx::query(
+            "INSERT INTO broker_admissions(
+                tenant_id, requested_by, operation_id, policy_digest, authorization_ref,
+                action, scope, required_channels, payload, admission_digest
+             ) VALUES ($1, 'worker-a', $2, $3, $3, 'publish', 'prod', '[\"Network\"]'::jsonb, '{}'::jsonb, $3)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&tenant)
+        .bind(op.to_vec())
+        .bind(binding.to_vec())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE arkhe_broker_execute")
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -27,24 +54,22 @@ async fn postgres_journal_resume_reads_fenced_dispatch_state_without_reexecution
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO broker_dispatches(tenant_id, caller, operation_id, binding_digest, owner_token, fence, status)
-         VALUES($1, 'worker-a', $2, $3, gen_random_uuid(), 2, 'UNCERTAIN')
+        "INSERT INTO broker_daemon_dispatches(tenant_id, requested_by, operation_id, state, attempts, fence)
+         VALUES($1, 'worker-a', $2, 'UNCERTAIN', 1, 2)
          ON CONFLICT DO NOTHING",
     )
     .bind(&tenant)
     .bind(uncertain_op.to_vec())
-    .bind(binding.to_vec())
     .execute(&mut *tx)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO broker_dispatches(tenant_id, caller, operation_id, binding_digest, owner_token, fence, status, receipt)
-         VALUES($1, 'worker-a', $2, $3, gen_random_uuid(), 3, 'COMPLETED', $4)
+        "INSERT INTO broker_daemon_dispatches(tenant_id, requested_by, operation_id, state, attempts, fence, receipt)
+         VALUES($1, 'worker-a', $2, 'SUCCEEDED', 1, 3, $3)
          ON CONFLICT DO NOTHING",
     )
     .bind(&tenant)
     .bind(completed_op.to_vec())
-    .bind(binding.to_vec())
     .bind(b"done".to_vec())
     .execute(&mut *tx)
     .await

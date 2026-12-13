@@ -7,10 +7,12 @@
 //! `ContractingStep`, `PerturbedState`, and `RsiStepDelta`.
 
 use crate::wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError};
-use arkhe_agi_lean_bridge::{
-    AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
-    AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
+use arkhe_agi_lean_bridge::{AgiBridgeError, AgiKernelValidator};
+pub use arkhe_agi_lean_bridge::{
+    AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics, AgiTransitionMetrics,
+    AgiVerdictCode, FIXED_POINT_SCALE,
 };
+#[cfg(test)]
 use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
@@ -27,9 +29,10 @@ pub struct AgiAuthorizationMetrics {
     pub rsi_step_delta: Option<AgiRsiStepDeltaMetrics>,
 }
 
+#[cfg(test)]
 impl AgiAuthorizationMetrics {
-    /// Derives host-computed authorization metrics from an admitted `WorkerExecutionRecord`
-    /// for internal kernel paths that do not have cognitive telemetry or prior state history.
+    /// Test-only helper that derives synthetic authorization metrics from a `WorkerExecutionRecord`.
+    /// Production callers must supply explicit host-verified `AgiAuthorizationMetrics`.
     ///
     /// Fails closed with [`AgiGateError::Unavailable`] when `worker.confidence_bps` is `None`.
     pub fn from_admitted_worker(worker: &WorkerExecutionRecord) -> Result<Self, AgiGateError> {

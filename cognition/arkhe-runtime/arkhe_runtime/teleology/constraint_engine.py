@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Any, List, Optional, Protocol
+from typing import Any, Protocol
 
 
 class VerificationOutcome(Enum):
@@ -14,6 +14,7 @@ class PrincipleConstraint(Protocol):
     """
     Protocol for a MTF principle formalized as a constraint.
     """
+
     name: str
 
     def evaluate(self, trajectory: Any, objective: Any) -> VerificationOutcome:
@@ -29,15 +30,14 @@ class ConstraintEngine:
     Formalizes the Minimal Teleological Framework (MTF) principles
     as boundaries for admissible trajectories.
     """
-    def __init__(self, constraints: Optional[List[PrincipleConstraint]] = None):
+
+    def __init__(self, constraints: list[PrincipleConstraint] | None = None):
         self.constraints = list(constraints) if constraints is not None else []
 
     def add_constraint(self, constraint: PrincipleConstraint) -> None:
         self.constraints.append(constraint)
 
-    def verify_trajectory(
-        self, trajectory: Any, objective: Any
-    ) -> dict[str, VerificationOutcome]:
+    def verify_trajectory(self, trajectory: Any, objective: Any) -> dict[str, VerificationOutcome]:
         """
         Runs all constraints on the given trajectory.
         Returns a dictionary of constraint names to their discrete outcomes.

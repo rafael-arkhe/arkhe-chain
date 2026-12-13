@@ -92,7 +92,13 @@ def _collect_undefined_in_table(
             continue
         if name in BUILTIN_NAMES:
             continue
-        if sym.is_local() or sym.is_imported() or sym.is_parameter() or sym.is_assigned() or sym.is_namespace():
+        if (
+            sym.is_local()
+            or sym.is_imported()
+            or sym.is_parameter()
+            or sym.is_assigned()
+            or sym.is_namespace()
+        ):
             continue
         if sym.is_free() and name in enclosing_bound:
             continue
@@ -145,7 +151,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Static undefined-name linter (Python 3.12 stdlib) for governance scripts."
     )
-    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root directory.")
+    parser.add_argument(
+        "--root", type=Path, default=DEFAULT_ROOT, help="Repository root directory."
+    )
     parser.add_argument(
         "targets",
         nargs="*",
@@ -161,20 +169,33 @@ def main(argv: list[str] | None = None) -> int:
         try:
             findings = check_file_undefined_names(py_file)
         except SyntaxError as exc:
-            rel = py_file.relative_to(root).as_posix() if py_file.is_relative_to(root) else str(py_file)
+            rel = (
+                py_file.relative_to(root).as_posix()
+                if py_file.is_relative_to(root)
+                else str(py_file)
+            )
             print(f"{rel}:{exc.lineno or 1}: SyntaxError: {exc.msg}", file=sys.stderr)
             total_errors += 1
             continue
         for lineno, name in findings:
-            rel = py_file.relative_to(root).as_posix() if py_file.is_relative_to(root) else str(py_file)
+            rel = (
+                py_file.relative_to(root).as_posix()
+                if py_file.is_relative_to(root)
+                else str(py_file)
+            )
             print(f"{rel}:{lineno}: F821 undefined name `{name}`", file=sys.stderr)
             total_errors += 1
 
     if total_errors:
-        print(f"FAIL: Found {total_errors} undefined-name error(s) across {len(files)} file(s).", file=sys.stderr)
+        print(
+            f"FAIL: Found {total_errors} undefined-name error(s) across {len(files)} file(s).",
+            file=sys.stderr,
+        )
         return 1
 
-    print(f"PASS: Static undefined-name check passed ({len(files)} Python file(s) scanned, 0 errors).")
+    print(
+        f"PASS: Static undefined-name check passed ({len(files)} Python file(s) scanned, 0 errors)."
+    )
     return 0
 
 

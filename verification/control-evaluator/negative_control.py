@@ -12,6 +12,7 @@ and asserts the verdict. Run it against the 0.2 adapter alone, or against a
 
 Exit 0 only if every expectation holds for the adapter under test.
 """
+
 import argparse
 import datetime
 import json
@@ -57,8 +58,15 @@ class Runner:
         apath = os.path.join(self.tmp, f"a_{slug}.json")
         with open(apath, "w", encoding="utf-8") as fh:
             json.dump(a, fh)
-        cmd = [sys.executable, "-I", self.adapter, "--assessment", apath,
-               "--out", os.path.join(self.tmp, f"o_{slug}.json")]
+        cmd = [
+            sys.executable,
+            "-I",
+            self.adapter,
+            "--assessment",
+            apath,
+            "--out",
+            os.path.join(self.tmp, f"o_{slug}.json"),
+        ]
         if forge_obj is not None or raw_forge is not None:
             fpath = os.path.join(self.tmp, f"f_{slug}.json")
             with open(fpath, "w", encoding="utf-8") as fh:
@@ -71,15 +79,27 @@ class Runner:
         p = subprocess.run(cmd, capture_output=True, text=True)
         if p.returncode not in (0, 2):
             return f"CRASH(exit {p.returncode})", p.stderr.strip().splitlines()[-1:]
-        get = lambda k: next((l.split(":", 1)[1].strip()
-                              for l in p.stdout.splitlines() if l.startswith(k)), "")
+
+        def get(k):
+            return next(
+                (
+                    line.split(":", 1)[1].strip()
+                    for line in p.stdout.splitlines()
+                    if line.startswith(k)
+                ),
+                "",
+            )
+
         return get("verdict:"), get("reasons:")
 
 
 def scenarios(A, commit, fresh, stale):
     """Each: (tag, forge, mutate, v2_extra_args, expect_v1, expect_v2, why)."""
     tests = A["tests"]
-    clear = lambda a: a["coverage"].__setitem__("undetermined", [])
+
+    def clear(a):
+        return a["coverage"].__setitem__("undetermined", [])
+
     ok = build_forge(tests)
     bind = ["--evidence-commit", commit, "--evidence-produced-at", fresh]
 
@@ -89,8 +109,11 @@ def scenarios(A, commit, fresh, stale):
 
     def ungated_threats(a):
         inv = {i["id"] for i in a["invariants"]}
-        return [t for t in a["threat_model"]
-                if not [m for m in t.get("mitigated_by", []) or [] if m in inv]]
+        return [
+            t
+            for t in a["threat_model"]
+            if not [m for m in t.get("mitigated_by", []) or [] if m in inv]
+        ]
 
     def mark_ineligible_only(a):
         """Out of scope for the venue, but nobody accepted the risk."""
@@ -108,43 +131,115 @@ def scenarios(A, commit, fresh, stale):
     strict = bind + ["--strict-threats"]
 
     return [
-        ("sanity_admit", ok, clear, bind,
-         "ADMITTED", "ADMITTED", "the gate must be able to say yes"),
-        ("shipped", ok, None, bind,
-         "EXCLUDED", "EXCLUDED", "coverage.undetermined present"),
-        ("failing_test", build_forge(tests, fail=("T-REENTRANCY",)), clear, bind,
-         "EXCLUDED", "EXCLUDED", "a bound test failed"),
-        ("missing_test", build_forge(tests, skip=("T-ACCOUNTING-INV",)), clear, bind,
-         "EXCLUDED", "EXCLUDED", "a bound test is absent"),
-        ("no_evidence", None, clear, bind,
-         "EXCLUDED", "EXCLUDED", "no forge output at all"),
+        (
+            "sanity_admit",
+            ok,
+            clear,
+            bind,
+            "ADMITTED",
+            "ADMITTED",
+            "the gate must be able to say yes",
+        ),
+        ("shipped", ok, None, bind, "EXCLUDED", "EXCLUDED", "coverage.undetermined present"),
+        (
+            "failing_test",
+            build_forge(tests, fail=("T-REENTRANCY",)),
+            clear,
+            bind,
+            "EXCLUDED",
+            "EXCLUDED",
+            "a bound test failed",
+        ),
+        (
+            "missing_test",
+            build_forge(tests, skip=("T-ACCOUNTING-INV",)),
+            clear,
+            bind,
+            "EXCLUDED",
+            "EXCLUDED",
+            "a bound test is absent",
+        ),
+        ("no_evidence", None, clear, bind, "EXCLUDED", "EXCLUDED", "no forge output at all"),
         # --- the three fail-open holes ---
-        ("hole1_renamed_test", build_forge(tests, rename=("T-AUTH-ROLLBACK", "Disabled")),
-         clear, bind,
-         "ADMITTED", "EXCLUDED", "HOLE 1: prefix match credits a renamed test"),
-        ("hole2_stale_evidence", ok, clear,
-         ["--evidence-commit", commit, "--evidence-produced-at", stale],
-         "ADMITTED", "EXCLUDED", "HOLE 2: evidence older than the TTL"),
-        ("hole3_no_commit", ok, clear, ["--evidence-produced-at", fresh],
-         "ADMITTED", "EXCLUDED", "HOLE 3: evidence not bound to any commit"),
-        ("hole3_wrong_commit", ok, clear,
-         ["--evidence-commit", "0" * 40, "--evidence-produced-at", fresh],
-         "ADMITTED", "EXCLUDED", "HOLE 3: evidence from the wrong tree"),
+        (
+            "hole1_renamed_test",
+            build_forge(tests, rename=("T-AUTH-ROLLBACK", "Disabled")),
+            clear,
+            bind,
+            "ADMITTED",
+            "EXCLUDED",
+            "HOLE 1: prefix match credits a renamed test",
+        ),
+        (
+            "hole2_stale_evidence",
+            ok,
+            clear,
+            ["--evidence-commit", commit, "--evidence-produced-at", stale],
+            "ADMITTED",
+            "EXCLUDED",
+            "HOLE 2: evidence older than the TTL",
+        ),
+        (
+            "hole3_no_commit",
+            ok,
+            clear,
+            ["--evidence-produced-at", fresh],
+            "ADMITTED",
+            "EXCLUDED",
+            "HOLE 3: evidence not bound to any commit",
+        ),
+        (
+            "hole3_wrong_commit",
+            ok,
+            clear,
+            ["--evidence-commit", "0" * 40, "--evidence-produced-at", fresh],
+            "ADMITTED",
+            "EXCLUDED",
+            "HOLE 3: evidence from the wrong tree",
+        ),
         # --- extras closed in 0.2 ---
-        ("covers_disagree", ok, break_covers, bind,
-         "ADMITTED", "EXCLUDED", "tests[].covers contradicts bound_tests"),
+        (
+            "covers_disagree",
+            ok,
+            break_covers,
+            bind,
+            "ADMITTED",
+            "EXCLUDED",
+            "tests[].covers contradicts bound_tests",
+        ),
         # 0.1 raises JSONDecodeError here: it produces no verdict and no output
         # file. Nonzero exit makes that safe in a CI that gates on exit code,
         # and a hard error in one that parses the verdict. 0.2 fails closed.
-        ("malformed_forge", None, clear, bind,
-         "CRASH", "EXCLUDED", "unparseable forge output (0.1 crashes)"),
+        (
+            "malformed_forge",
+            None,
+            clear,
+            bind,
+            "CRASH",
+            "EXCLUDED",
+            "unparseable forge output (0.1 crashes)",
+        ),
         # --- eligible:false is NOT accepted_residual:true. These two hold the
         #     keys apart so a later edit cannot quietly conflate them. 0.2-only:
         #     0.1 has no --strict-threats flag.
-        ("threat_ineligible_only", ok, mark_ineligible_only, strict,
-         None, "EXCLUDED", "eligible:false alone must NOT excuse an ungated threat"),
-        ("threat_accepted_residual", ok, mark_accepted, strict,
-         None, "ADMITTED", "accepted_residual:true is the only thing that does"),
+        (
+            "threat_ineligible_only",
+            ok,
+            mark_ineligible_only,
+            strict,
+            None,
+            "EXCLUDED",
+            "eligible:false alone must NOT excuse an ungated threat",
+        ),
+        (
+            "threat_accepted_residual",
+            ok,
+            mark_accepted,
+            strict,
+            None,
+            "ADMITTED",
+            "accepted_residual:true is the only thing that does",
+        ),
     ]
 
 

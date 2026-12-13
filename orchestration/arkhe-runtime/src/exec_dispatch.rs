@@ -20,9 +20,7 @@ use arkhe_exec_adapter::{
     admit, invariants::NoDirectIdentifier, InvariantProfile, Registry, RunReport, TaskSpec,
 };
 use arkhe_governance::PolicyBinding;
-use arkhe_kernel::{
-    broker::AsyncCapabilityExecutor, classify, Classification,
-};
+use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -526,6 +524,8 @@ impl AsyncCapabilityExecutor for FencedBrokerDispatchExecutor {
             required_channels: self.required_channels.clone(),
             payload,
             admission_digest,
+            closed_mandate: None,
+            authenticated_nonce: None,
         };
         let enqueued = self.queue.enqueue(&job).await.map_err(|e| {
             format!("FAIL_CLOSED: falha ao enfileirar intenção no broker isolado: {e}")
@@ -666,6 +666,8 @@ impl<
             required_channels,
             payload,
             admission_digest,
+            closed_mandate: None,
+            authenticated_nonce: None,
         };
         let enqueued = self.queue.enqueue(&job).await?;
         serde_json::to_vec(&json!({

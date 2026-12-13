@@ -3,7 +3,7 @@
 pub mod attestation;
 pub mod constitutional;
 pub mod mcu_bridge;
-
+use std::collections::BTreeMap;
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -43,8 +43,11 @@ pub use safety_client::{
     PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
     SafetyPlaneStatus, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
+pub use safety_plane_client::{
+    SafetyPlaneIpcClient, SafetyPlaneReceipt, SafetyPlaneStatus as SafetyPlaneIpcStatus,
+    DEFAULT_SAFETY_PLANE_TIMEOUT_MS, SAFETY_PLANE_SOCKET_ENV, SAFETY_PLANE_TIMEOUT_MS_ENV,
+};
 use std::{
-    collections::BTreeMap,
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -325,6 +328,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     enforce_capability_gate: bool,
     capability_checker: Option<Arc<dyn CapabilityChecker>>,
     safety_plane_client: Option<Arc<dyn SafetyPlaneClient>>,
+    safety_plane_ipc_client: Option<Arc<SafetyPlaneIpcClient>>,
     safety_state: EStopState,
     emergency_stop: bool,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
@@ -382,6 +386,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: false,
             capability_checker: None,
             safety_plane_client: None,
+            safety_plane_ipc_client: None,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -464,6 +469,23 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     pub fn with_safety_plane_client(mut self, client: Arc<dyn SafetyPlaneClient>) -> Self {
         self.safety_plane_client = Some(client);
         self
+    }
+
+    /// Attach a live fail-closed `SafetyPlaneIpcClient` talking to `safety_plane_daemon`
+    /// over a Unix domain socket (`CG-1`, `CG-5`).
+    pub fn with_safety_plane_ipc_client(mut self, client: Arc<SafetyPlaneIpcClient>) -> Self {
+        self.safety_plane_ipc_client = Some(client);
+        self
+    }
+
+    /// Convenience builder attaching a `SafetyPlaneIpcClient` for the given Unix socket path.
+    pub fn with_safety_plane_socket(self, socket_path: PathBuf, timeout: Duration) -> Self {
+        self.with_safety_plane_ipc_client(Arc::new(SafetyPlaneIpcClient::new(socket_path, timeout)))
+    }
+
+    /// Read-only access to the attached `SafetyPlaneIpcClient`, if configured.
+    pub fn safety_plane_ipc_client(&self) -> Option<&Arc<SafetyPlaneIpcClient>> {
+        self.safety_plane_ipc_client.as_ref()
     }
 
     /// Phase 1 (pre-dispatch) fail-closed actuation check against `arkhe-safety-daemon` (`CG-1`, `CG-5`).
@@ -569,6 +591,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: false,
             capability_checker: None,
             safety_plane_client: None,
+            safety_plane_ipc_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -599,6 +622,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: true,
             capability_checker: None,
             safety_plane_client: None,
+            safety_plane_ipc_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -931,11 +955,56 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker_record: Option<&WorkerExecutionRecord>,
         policy: &PolicyBinding,
     ) -> AuthorizationDecision {
-        match self.authorize_with_receipt(intent, worker_record, policy) {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
-            Err(reject) => reject,
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        if self
+            .resolver
+            .authenticated_context(intent, policy)
+            .is_some()
+        {
+            return AuthorizationDecision::Reject {
+                reason: "authenticated policy requires admitted proof transport".into(),
+            };
+        }
+        if self.emergency_stop {
+            return AuthorizationDecision::Reject {
+                reason: "emergency stop".into(),
+            };
+        }
+        if let Some(client) = &self.safety_plane_ipc_client {
+            if let Err(err) = client.pre_dispatch_blocking(
+                &intent.digest().to_hex(),
+                intent_action_name(&intent.intent_type),
+                &intent.requested_by,
+            ) {
+                return AuthorizationDecision::Reject {
+                    reason: format!("safety plane pre-dispatch rejected: {err}"),
+                };
+            }
+        }
+        if let Err(err) = self.agi_gate.ensure_available() {
+            return AuthorizationDecision::Reject {
+                reason: format!("AGI formal gate rejected: {err}"),
+            };
+        }
+        // A caller-supplied record is not proof of admission. All protected
+        // intent types must use the evidence-reader path, including future types.
+        if classify(&intent.intent_type) == Classification::Protected {
+            if worker_record.is_none() {
+                return AuthorizationDecision::Reject {
+                    reason: "protected intent missing WorkerExecutionRecord".into(),
+                };
+            }
+            return AuthorizationDecision::Reject {
+                reason: "integration requires admitted evidence lookup".into(),
+            };
+        }
+        AuthorizationDecision::Reject {
+            reason: "AGI formal gate rejected: explicit host-verified AgiAuthorizationMetrics required (use authorize_with_metrics)"
+                .into(),
         }
     }
 
@@ -1012,8 +1081,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// vinculando a versão/hash do manifesto constitucional e os 18 invariantes `INV-ARKHE-XX`,
     /// populado estritamente a partir dos vereditos discretos reais executados pelos verificadores.
     ///
-    /// Falha fechado se a cobertura for inferior a 100% ou qualquer invariante retornar
-    /// veredito discreto diferente de `VerificationOutcome::Pass`.
+    /// Falha fechado se a cobertura for inferior a 100% ou qualquer invariante obrigatório
+    /// não tiver sido avaliado como `VerificationOutcome::Pass`.
     pub fn authorize_with_receipt(
         &self,
         intent: &WorkIntent,
@@ -1034,19 +1103,23 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if self.emergency_stop {
             return reject("emergency stop".into());
         }
+        if let Some(client) = &self.safety_plane_ipc_client {
+            if let Err(err) = client.pre_dispatch_blocking(
+                &intent.digest().to_hex(),
+                intent_action_name(&intent.intent_type),
+                &intent.requested_by,
+            ) {
+                return reject(format!("safety plane pre-dispatch rejected: {err}"));
+            }
+        }
         if let Err(err) = self.agi_gate.ensure_available() {
             return reject(format!("AGI formal gate rejected: {err}"));
         }
-        if let Some(worker) = worker_record {
-            let derived = match agi_gate::AgiAuthorizationMetrics::from_admitted_worker(worker) {
-                Ok(metrics) => metrics,
-                Err(err) => {
-                    return reject(format!("AGI formal gate rejected: {err}"));
-                }
-            };
-            if let Err(err) = self.agi_gate.check(&derived) {
-                return reject(format!("AGI formal gate rejected: {err}"));
-            }
+        if worker_record.is_some() {
+            return reject(
+                "AGI formal gate rejected: explicit host-verified AgiAuthorizationMetrics required (use authorize_with_metrics)"
+                    .into(),
+            );
         }
         // A caller-supplied record is not proof of admission. All protected
         // intent types must use the evidence-reader path, including future types.
@@ -1069,6 +1142,80 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             None,
             None,
         )
+    }
+
+    /// Autoriza uma intenção não protegida com métricas explícitas verificadas pelo host
+    /// (`AgiAuthorizationMetrics`), passando pelo mesmo pipeline fail-closed de 18 invariantes.
+    pub fn authorize_with_metrics(
+        &self,
+        intent: &WorkIntent,
+        worker_record: Option<&WorkerExecutionRecord>,
+        policy: &PolicyBinding,
+        metrics: &agi_gate::AgiAuthorizationMetrics,
+    ) -> AuthorizationDecision {
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        if self
+            .resolver
+            .authenticated_context(intent, policy)
+            .is_some()
+        {
+            return AuthorizationDecision::Reject {
+                reason: "authenticated policy requires admitted proof transport".into(),
+            };
+        }
+        if self.emergency_stop {
+            return AuthorizationDecision::Reject {
+                reason: "emergency stop".into(),
+            };
+        }
+        if let Some(client) = &self.safety_plane_ipc_client {
+            if let Err(err) = client.pre_dispatch_blocking(
+                &intent.digest().to_hex(),
+                intent_action_name(&intent.intent_type),
+                &intent.requested_by,
+            ) {
+                return AuthorizationDecision::Reject {
+                    reason: format!("safety plane pre-dispatch rejected: {err}"),
+                };
+            }
+        }
+        if let Err(err) = self.agi_gate.check(metrics) {
+            return AuthorizationDecision::Reject {
+                reason: format!("AGI formal gate rejected: {err}"),
+            };
+        }
+        if classify(&intent.intent_type) == Classification::Protected {
+            if worker_record.is_none() {
+                return AuthorizationDecision::Reject {
+                    reason: "protected intent missing WorkerExecutionRecord".into(),
+                };
+            }
+            return AuthorizationDecision::Reject {
+                reason: "integration requires admitted evidence lookup".into(),
+            };
+        }
+        match self.authorize_checked_with_receipt(
+            intent,
+            worker_record,
+            policy,
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+        ) {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
     }
 
     /// Constrói um recibo constitucional auditável a partir de uma decisão de autorização e
@@ -1099,6 +1246,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         _evidence: &E,
     ) -> AuthorizationDecision {
+        let policy_allowed = matches!(self.resolver.resolve(intent, policy), PolicyVerdict::Allow);
         let ctx = ConstitutionalContext {
             operation_class: OperationClass::from_intent_type(&intent.intent_type),
             intent,
@@ -1106,7 +1254,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy_id: policy.policy_id.as_str(),
             policy_digest: policy.policy_digest,
             evidence_admitted: false,
-            policy_allowed: matches!(self.resolver.resolve(intent, policy), PolicyVerdict::Allow),
+            policy_allowed,
             emergency_stop_active: self.emergency_stop,
             capability_granted: false,
             now_epoch: None,
@@ -1721,6 +1869,18 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 }
             }
         }
+        if let Some(client) = &self.safety_plane_ipc_client {
+            if let Err(err) = client
+                .pre_dispatch(
+                    &intent.digest().to_hex(),
+                    intent_action_name(&intent.intent_type),
+                    &intent.requested_by,
+                )
+                .await
+            {
+                return reject(&format!("safety plane pre-dispatch rejected: {err}"));
+            }
+        }
         if let Err(err) = self.agi_gate.check(metrics) {
             return reject(&format!("AGI formal gate rejected: {err}"));
         }
@@ -1896,7 +2056,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } else {
                 None
             };
-        self.authorize_checked_with_receipt(
+        let receipt = self.authorize_checked_with_receipt(
             intent,
             Some(worker),
             policy,
@@ -1908,7 +2068,22 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             true,
             verified_host_telemetry,
             constitutional_attestation,
-        )
+        )?;
+        if let Some(client) = &self.safety_plane_ipc_client {
+            if let Err(err) = client
+                .record_post_execution(
+                    &intent.digest().to_hex(),
+                    &receipt.authorization_ref.to_hex(),
+                    "ALLOW",
+                )
+                .await
+            {
+                return reject(&format!(
+                    "safety plane post-execution receipt failed: {err}"
+                ));
+            }
+        }
+        Ok(receipt)
     }
 
     /// Deriva sinais constitucionais discretos estritamente a partir do estado e das provas
@@ -2174,6 +2349,7 @@ pub mod governed_execution;
 pub mod host_telemetry;
 pub mod kill_switch_model;
 pub mod safety_client;
+pub mod safety_plane_client;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;
@@ -2364,16 +2540,27 @@ mod agi_gate_containment_tests {
                 rejected,
                 AuthorizationDecision::Reject { ref reason }
                     if reason.contains("AGI formal gate rejected")
-                        && reason.contains("confidence_bps")
             ),
-            "expected fail-closed rejection when confidence_bps is None, got {rejected:?}"
+            "expected fail-closed rejection without explicit metrics, got {rejected:?}"
         );
 
+        // Even with confidence_bps set, authorize() without explicit AgiAuthorizationMetrics fails closed.
         worker.confidence_bps = Some(9_500);
-        let allowed = gate.authorize(&intent, Some(&worker), &policy);
+        let rejected_without_metrics = gate.authorize(&intent, Some(&worker), &policy);
+        assert!(
+            matches!(
+                rejected_without_metrics,
+                AuthorizationDecision::Reject { ref reason }
+                    if reason.contains("AGI formal gate rejected")
+            ),
+            "expected fail-closed rejection without explicit metrics, got {rejected_without_metrics:?}"
+        );
+
+        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
+        let allowed = gate.authorize_with_metrics(&intent, Some(&worker), &policy, &metrics);
         assert!(
             matches!(allowed, AuthorizationDecision::Allow { .. }),
-            "expected Allow when confidence_bps is Some(9_500), got {allowed:?}"
+            "expected Allow with explicit AgiAuthorizationMetrics, got {allowed:?}"
         );
     }
 }

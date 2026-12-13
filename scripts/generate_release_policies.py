@@ -106,7 +106,9 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
         if not value.startswith("https://"):
             raise ValueError(f"Field {field_name!r} must be a valid https:// URL (got {value!r})")
         if WILDCARD_OR_REGEX_RE.search(value):
-            raise ValueError(f"Field {field_name!r} must not contain wildcard or regex characters: {value!r}")
+            raise ValueError(
+                f"Field {field_name!r} must not contain wildcard or regex characters: {value!r}"
+            )
 
     meta = ReleasePolicyMetadata(
         release_tag=release_tag,
@@ -118,7 +120,9 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
         rekor_url=rekor_url,
     )
     if WILDCARD_OR_REGEX_RE.search(meta.exact_oidc_subject):
-        raise ValueError(f"Generated OIDC subject contains forbidden wildcard/regex chars: {meta.exact_oidc_subject!r}")
+        raise ValueError(
+            f"Generated OIDC subject contains forbidden wildcard/regex chars: {meta.exact_oidc_subject!r}"
+        )
     return meta
 
 
@@ -263,7 +267,9 @@ def render_multicloud_workflow(existing_text: str, meta: ReleasePolicyMetadata) 
         )
         updated, count = inputs_pattern.subn(inputs_block, normalized, count=1)
         if count != 1:
-            raise ValueError("Unable to locate workflow_dispatch inputs block in multicloud-validate.yml")
+            raise ValueError(
+                "Unable to locate workflow_dispatch inputs block in multicloud-validate.yml"
+            )
 
     kind_block = _render_multicloud_kind_defaults_block(meta)
     if KIND_DEFAULTS_START in updated and KIND_DEFAULTS_END in updated:
@@ -282,7 +288,9 @@ def render_multicloud_workflow(existing_text: str, meta: ReleasePolicyMetadata) 
         )
         updated, count = kind_pattern.subn(kind_block, updated, count=1)
         if count != 1:
-            raise ValueError("Unable to locate kind-admission default image block in multicloud-validate.yml")
+            raise ValueError(
+                "Unable to locate kind-admission default image block in multicloud-validate.yml"
+            )
 
     updated = updated.replace(
         '--set image.repository="ghcr.io/sigstore/policy-controller/policy-controller"',
@@ -338,7 +346,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Deterministically render Kubernetes OIDC admission policies and multicloud-validate.yml defaults."
     )
-    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root directory.")
+    parser.add_argument(
+        "--root", type=Path, default=DEFAULT_ROOT, help="Repository root directory."
+    )
     parser.add_argument(
         "--metadata",
         type=Path,
@@ -346,8 +356,12 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Optional path to release-policy JSON metadata (default: <root>/{METADATA_REL}).",
     )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--write", action="store_true", help="Render and write all target policy files.")
-    mode.add_argument("--check", action="store_true", help="Fail non-zero if any target file has drifted.")
+    mode.add_argument(
+        "--write", action="store_true", help="Render and write all target policy files."
+    )
+    mode.add_argument(
+        "--check", action="store_true", help="Fail non-zero if any target file has drifted."
+    )
     args = parser.parse_args(argv)
 
     root = args.root.resolve()

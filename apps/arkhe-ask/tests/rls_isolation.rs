@@ -1,11 +1,13 @@
 mod support;
 
 use arkhe_ask::{
+    custody::{CustodyBatchRecord, CustodyReceiptStore, ReceiptStatus, SealedReceiptUpdate},
     events::{EventPublisher, VerifiedEvent},
     pipeline::{ChunkStore, CitationProof, Embedder},
     providers::pgvector::PgVectorStore,
 };
 use arkhe_core::Digest32;
+use arkhe_wormgraph::anchor::{SignedCheckpoint, TimestampProof};
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 
@@ -58,18 +60,37 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         assert!(force_rls, "{table} must have FORCE ROW LEVEL SECURITY");
     }
 
-    // 2. When ARKHE_ASK_ADMIN_DATABASE_URL is configured (CI), assert the app
-    //    role has NOSUPERUSER NOBYPASSRLS so RLS cannot be bypassed.
-    if std::env::var("ARKHE_ASK_ADMIN_DATABASE_URL").is_ok() {
-        let (rolname, rolsuper, rolbypassrls): (String, bool, bool) = sqlx::query_as(
-            "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+    // 2. Verify all three runtime roles enforce NOSUPERUSER NOBYPASSRLS NOINHERIT.
+    for role in [
+        "arkhe_ask_app",
+        "arkhe_ask_relay",
+        "arkhe_ask_custody_worker",
+    ] {
+        let (rolsuper, rolbypassrls, rolinherit): (bool, bool, bool) = sqlx::query_as(
+            "SELECT rolsuper, rolbypassrls, rolinherit FROM pg_roles WHERE rolname = $1",
         )
-        .fetch_one(pool)
+        .bind(role)
+        .fetch_one(&admin)
         .await
         .unwrap();
         assert!(
-            !rolsuper && !rolbypassrls,
-            "application role {rolname} must be NOSUPERUSER NOBYPASSRLS"
+            !rolsuper && !rolbypassrls && !rolinherit,
+            "role {role} must be NOSUPERUSER NOBYPASSRLS NOINHERIT"
+        );
+    }
+
+    if std::env::var("ARKHE_ASK_ADMIN_DATABASE_URL").is_ok() {
+        let (rolname, rolsuper, rolbypassrls, rolinherit): (String, bool, bool, bool) =
+            sqlx::query_as(
+                "SELECT rolname, rolsuper, rolbypassrls, rolinherit \
+                 FROM pg_roles WHERE rolname = current_user",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(
+            !rolsuper && !rolbypassrls && !rolinherit,
+            "application role {rolname} must be NOSUPERUSER NOBYPASSRLS NOINHERIT"
         );
     }
 
@@ -106,6 +127,18 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
     .await
     .unwrap();
 
+    // Exercise record_and_seal and enqueue_with_receipt under arkhe_ask_app.
+    let proof_seal = CitationProof {
+        tenant_id: "tenant-a".into(),
+        evidence_ids: vec!["doc-1".into()],
+        record_digest: Digest32::blake3(b"rls-test-seal", b"tenant-a"),
+    };
+    assert!(journal
+        .record_and_seal(&proof_seal)
+        .await
+        .unwrap()
+        .is_none());
+
     let ev_a = VerifiedEvent::new(CitationProof {
         tenant_id: "tenant-a".into(),
         evidence_ids: vec!["doc-1".into()],
@@ -116,11 +149,10 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         evidence_ids: vec!["doc-1".into()],
         record_digest: Digest32::blake3(b"rls-test", b"tenant-b"),
     });
-    journal.enqueue(&ev_a).await.unwrap();
-    journal.enqueue(&ev_b).await.unwrap();
+    journal.enqueue_with_receipt(&ev_a).await.unwrap();
+    journal.enqueue_with_receipt(&ev_b).await.unwrap();
 
-    // Exercise record_and_seal and enqueue_with_receipt under arkhe_ask_app,
-    // including empty tenant_id rejection.
+    // Exercise empty tenant_id rejection under arkhe_ask_app.
     let empty_proof = CitationProof {
         tenant_id: "   ".into(),
         evidence_ids: vec!["doc-1".into()],
@@ -139,28 +171,6 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
             .is_err(),
         "enqueue_with_receipt must reject empty tenant_id"
     );
-
-    let sealed_proof_a = CitationProof {
-        tenant_id: "tenant-a".into(),
-        evidence_ids: vec!["doc-1".into()],
-        record_digest: Digest32::blake3(b"rls-test", b"tenant-a-sealed"),
-    };
-    #[allow(deprecated)]
-    let sealed_a_res = journal.record_and_seal(&sealed_proof_a).await.unwrap();
-    assert!(sealed_a_res.is_none());
-
-    let receipt_ev_a = VerifiedEvent::new(CitationProof {
-        tenant_id: "tenant-a".into(),
-        evidence_ids: vec!["doc-1".into()],
-        record_digest: Digest32::blake3(b"rls-test", b"tenant-a-receipt"),
-    });
-    let receipt_ev_b = VerifiedEvent::new(CitationProof {
-        tenant_id: "tenant-b".into(),
-        evidence_ids: vec!["doc-1".into()],
-        record_digest: Digest32::blake3(b"rls-test", b"tenant-b-receipt"),
-    });
-    journal.enqueue_with_receipt(&receipt_ev_a).await.unwrap();
-    journal.enqueue_with_receipt(&receipt_ev_b).await.unwrap();
 
     // 4. Unscoped queries without app.tenant_id must fail closed under ask_assert_tenant().
     let unscoped_chunks: Result<Vec<(String,)>, _> = sqlx::query_as("SELECT id FROM chunks")
@@ -191,13 +201,9 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
 
     // 5. Cross-tenant SELECT isolation on chunks, ask_verified_outbox, and ask_custody_receipts,
     //    plus legacy NULL row invisibility.
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("SELECT set_config('app.tenant_id', 'tenant-a', true)")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    let mut tx = journal.rls_pool().begin_tenant("tenant-a").await.unwrap();
     let visible_chunks: Vec<(String, String)> = sqlx::query_as("SELECT tenant_id, id FROM chunks")
-        .fetch_all(&mut *tx)
+        .fetch_all(tx.conn())
         .await
         .unwrap();
     assert_eq!(
@@ -207,39 +213,35 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
     );
 
     let visible_outbox: Vec<(String,)> =
-        sqlx::query_as("SELECT tenant_id FROM ask_verified_outbox")
-            .fetch_all(&mut *tx)
+        sqlx::query_as("SELECT DISTINCT tenant_id FROM ask_verified_outbox")
+            .fetch_all(tx.conn())
             .await
             .unwrap();
     assert_eq!(
         visible_outbox,
-        vec![
-            ("tenant-a".to_string(),),
-            ("tenant-a".to_string(),),
-            ("tenant-a".to_string(),),
-        ],
+        vec![("tenant-a".to_string(),)],
         "tenant-a must see only its own outbox rows"
     );
 
     let visible_receipts: Vec<(String, String)> =
         sqlx::query_as("SELECT tenant_id, receipt_id FROM ask_custody_receipts")
-            .fetch_all(&mut *tx)
+            .fetch_all(tx.conn())
             .await
             .unwrap();
     assert_eq!(
         visible_receipts,
-        vec![("tenant-a".to_string(), receipt_ev_a.event_id.clone())],
+        vec![("tenant-a".to_string(), ev_a.event_id.clone())],
         "tenant-a must see only its own custody receipt rows"
     );
 
-    // 6. Cross-tenant INSERT must be rejected by WITH CHECK.
+    // 6. Cross-tenant INSERT must be rejected by WITH CHECK on all RLS tables.
     let cross_insert_chunk = sqlx::query(
         "INSERT INTO chunks (tenant_id, id, text, embedding) VALUES ('tenant-b', 'forged', 'evil', $1)",
     )
     .bind(pgvector::Vector::from(
         UnitEmbedder.embed("evil").await.unwrap(),
     ))
-    .execute(&mut *tx)
+    .execute(tx.conn())
     .await;
     assert!(
         cross_insert_chunk.is_err(),
@@ -247,16 +249,12 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
     );
     tx.rollback().await.unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("SELECT set_config('app.tenant_id', 'tenant-a', true)")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    let mut tx = journal.rls_pool().begin_tenant("tenant-a").await.unwrap();
     let cross_insert_outbox = sqlx::query(
         "INSERT INTO ask_verified_outbox (event_id, tenant_id, payload, trace_context) \
          VALUES ('forged-event', 'tenant-b', '{}'::jsonb, '{}'::jsonb)",
     )
-    .execute(&mut *tx)
+    .execute(tx.conn())
     .await;
     assert!(
         cross_insert_outbox.is_err(),
@@ -264,16 +262,12 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
     );
     tx.rollback().await.unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("SELECT set_config('app.tenant_id', 'tenant-a', true)")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    let mut tx = journal.rls_pool().begin_tenant("tenant-a").await.unwrap();
     let cross_insert_receipt = sqlx::query(
         "INSERT INTO ask_custody_receipts (receipt_id, tenant_id, status, record_digest_hex, payload, envelope) \
          VALUES ('forged-receipt', 'tenant-b', 'pending', '00', '{}'::jsonb, '{}'::jsonb)",
     )
-    .execute(&mut *tx)
+    .execute(tx.conn())
     .await;
     assert!(
         cross_insert_receipt.is_err(),
@@ -281,22 +275,36 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
     );
     tx.rollback().await.unwrap();
 
-    // 7. Production retrieve() only returns the caller's tenant.
+    // 7. Production retrieve() and get_receipt() only return the caller's tenant.
     let retrieved_a = store.retrieve("tenant-a", "query", 10).await.unwrap();
     assert_eq!(retrieved_a.len(), 1);
     assert_eq!(retrieved_a[0].tenant_id, "tenant-a");
     assert_eq!(retrieved_a[0].text, "Tenant A confidential data");
 
+    assert!(journal
+        .get_receipt("tenant-a", &ev_a.event_id)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(
+        journal
+            .get_receipt("tenant-a", &ev_b.event_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "tenant-a must not be able to read tenant-b's custody receipt"
+    );
+
     // 8. Outbox relay polls across both tenants via SET LOCAL ROLE arkhe_ask_relay
-    //    without superuser privileges, and arkhe_ask_relay cannot read chunks.
-    assert_eq!(journal.pending_outbox_count().await.unwrap(), 5);
+    //    without superuser privileges, and arkhe_ask_relay cannot read chunks or custody tables.
+    assert_eq!(journal.pending_outbox_count().await.unwrap(), 3);
     let published = Arc::new(Mutex::new(Vec::new()));
     let publisher = RecordingPublisher {
         published: Arc::clone(&published),
     };
-    for _ in 0..5 {
-        assert!(journal.relay_once(&publisher).await.unwrap());
-    }
+    assert!(journal.relay_once(&publisher).await.unwrap());
+    assert!(journal.relay_once(&publisher).await.unwrap());
+    assert!(journal.relay_once(&publisher).await.unwrap());
     assert!(!journal.relay_once(&publisher).await.unwrap());
     assert_eq!(journal.pending_outbox_count().await.unwrap(), 0);
     let mut seen = published.lock().unwrap().clone();
@@ -306,25 +314,132 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         vec![
             "tenant-a".to_string(),
             "tenant-a".to_string(),
-            "tenant-a".to_string(),
-            "tenant-b".to_string(),
             "tenant-b".to_string(),
         ]
     );
 
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-        .execute(&mut *tx)
+    for forbidden_table in ["chunks", "ask_custody_receipts", "ask_custody_batches"] {
+        let mut tx = journal.rls_pool().begin_relay().await.unwrap();
+        let res: Result<Vec<(i64,)>, _> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {forbidden_table}"
+        )))
+        .fetch_all(tx.conn())
+        .await;
+        assert!(
+            res.is_err(),
+            "arkhe_ask_relay must not have SELECT privileges on {forbidden_table}"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    // 9. Custody worker operations succeed under SET LOCAL ROLE arkhe_ask_custody_worker,
+    //    arkhe_ask_app cannot directly mutate ask_custody_batches, and
+    //    arkhe_ask_custody_worker cannot read chunks or ask_verified_outbox.
+    let pending_receipts = journal.list_pending_receipts(10).await.unwrap();
+    assert_eq!(pending_receipts.len(), 2);
+
+    let batch_id = "rls-test-batch-1".to_string();
+    let checkpoint = SignedCheckpoint {
+        tenant_id: "global".into(),
+        stream_id: "ask-custody".into(),
+        leaf_count: 2,
+        mmr_size: 3,
+        root: [0xAA; 32],
+        peaks: vec![[0xAA; 32]],
+        profile_digest: [0xBB; 32],
+        covered_up_to: [0xCC; 32],
+        log_id: [0xDD; 32],
+        issued_at: 1_700_000_000,
+        signature_hex: "00".repeat(64),
+        key_id: Some("rls-test-key".into()),
+        witness_signatures: Vec::new(),
+        external_timestamp: None,
+        timestamp_proof: Some(TimestampProof {
+            tsa_token_der_hex: "3000".into(),
+            tsa_cert_chain_der_hex: Vec::new(),
+            gen_time_unix: 1_700_000_000,
+        }),
+    };
+    let batch = CustodyBatchRecord {
+        batch_id: batch_id.clone(),
+        status: ReceiptStatus::Sealed,
+        policy_digest_hex: "11".repeat(32),
+        leaf_count: 2,
+        checkpoint,
+        ots_proof_hex: Some("22".repeat(16)),
+        ots_pending_commitment_hex: Some("33".repeat(32)),
+        ots_calendar_url: Some("https://calendar.example.invalid".into()),
+        ots_bitcoin_block_height: None,
+        ots_bitcoin_merkle_root_hex: None,
+    };
+    let updates: Vec<SealedReceiptUpdate> = pending_receipts
+        .iter()
+        .enumerate()
+        .map(|(idx, pending)| SealedReceiptUpdate {
+            receipt_id: pending.receipt_id.clone(),
+            envelope: pending.event.envelope().unwrap(),
+            leaf_index: idx,
+            leaf_count: 2,
+            mmr_inclusion_steps: Vec::new(),
+        })
+        .collect();
+    journal.commit_sealed_batch(&batch, &updates).await.unwrap();
+
+    let pending_ots = journal.list_pending_ots_batches(10).await.unwrap();
+    assert_eq!(pending_ots.len(), 1);
+    assert_eq!(pending_ots[0].batch_id, batch_id);
+
+    journal
+        .mark_batch_anchored(&batch_id, &"44".repeat(16), 880_000, &"55".repeat(32))
         .await
         .unwrap();
-    let relay_chunks: Result<Vec<(String,)>, _> = sqlx::query_as("SELECT id FROM chunks")
-        .fetch_all(&mut *tx)
-        .await;
-    assert!(
-        relay_chunks.is_err(),
-        "arkhe_ask_relay must not have SELECT privileges on chunks"
+    assert!(journal
+        .list_pending_ots_batches(10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let anchored_a = journal
+        .get_receipt("tenant-a", &ev_a.event_id)
+        .await
+        .unwrap()
+        .expect("tenant-a anchored receipt visible");
+    assert_eq!(anchored_a.status, ReceiptStatus::Anchored);
+    assert_eq!(
+        anchored_a.bundle.as_ref().map(|b| b.batch_id.as_str()),
+        Some(batch_id.as_str())
     );
-    tx.rollback().await.unwrap();
+    assert!(journal
+        .get_receipt("tenant-a", &ev_b.event_id)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Direct INSERT into ask_custody_batches under arkhe_ask_app must be denied.
+    let direct_batch_insert = sqlx::query(
+        "INSERT INTO ask_custody_batches (batch_id, status, policy_digest, leaf_count, checkpoint) \
+         VALUES ('forged-batch', 'sealed', '00', 1, '{}'::jsonb)",
+    )
+    .execute(pool)
+    .await;
+    assert!(
+        direct_batch_insert.is_err(),
+        "arkhe_ask_app must not have direct INSERT privileges on ask_custody_batches"
+    );
+
+    for forbidden_table in ["chunks", "ask_verified_outbox"] {
+        let mut tx = journal.rls_pool().begin_custody_worker().await.unwrap();
+        let res: Result<Vec<(i64,)>, _> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {forbidden_table}"
+        )))
+        .fetch_all(tx.conn())
+        .await;
+        assert!(
+            res.is_err(),
+            "arkhe_ask_custody_worker must not have SELECT privileges on {forbidden_table}"
+        );
+        tx.rollback().await.unwrap();
+    }
 
     support::cleanup(&journal, admin, schema).await;
 }
