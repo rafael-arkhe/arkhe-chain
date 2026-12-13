@@ -17,6 +17,8 @@ export interface WorkerVerificationPayload {
   audioBSha256?: string;
   c2paAVerified?: C2PAVerifiedStatus;
   c2paBVerified?: C2PAVerifiedStatus;
+  c2paVerifyAvailable?: boolean;
+  c2paInstalledVersion?: string | null;
   online?: boolean;
   solanaRpcUrl?: string;
 }

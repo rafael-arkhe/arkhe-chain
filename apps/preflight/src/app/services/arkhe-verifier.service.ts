@@ -94,6 +94,8 @@ export interface RunPreflightVerificationParams {
   audioBSha256?: string;
   c2paAVerified?: C2PAVerifiedStatus;
   c2paBVerified?: C2PAVerifiedStatus;
+  c2paVerifyAvailable?: boolean;
+  c2paInstalledVersion?: string | null;
   online?: boolean;
   solanaRpcUrl?: string;
 }
@@ -316,6 +318,8 @@ export class ArkheVerifierService {
         audioBSha256,
         c2paAVerified: params.c2paAVerified,
         c2paBVerified: params.c2paBVerified,
+        c2paVerifyAvailable: params.c2paVerifyAvailable,
+        c2paInstalledVersion: params.c2paInstalledVersion,
         online: params.online,
         solanaRpcUrl: params.solanaRpcUrl
       });
@@ -332,6 +336,8 @@ export class ArkheVerifierService {
       audioBSha256: audioBId && this.workerRegisteredAudioIds.has(audioBId) ? undefined : audioBSha256,
       c2paAVerified: params.c2paAVerified,
       c2paBVerified: params.c2paBVerified,
+      c2paVerifyAvailable: params.c2paVerifyAvailable,
+      c2paInstalledVersion: params.c2paInstalledVersion,
       online: params.online,
       solanaRpcUrl: params.solanaRpcUrl
     };

@@ -74,6 +74,8 @@ export interface PreflightVerificationCoreParams {
   audioBSha256?: string;
   c2paAVerified?: C2PAVerifiedStatus;
   c2paBVerified?: C2PAVerifiedStatus;
+  c2paVerifyAvailable?: boolean;
+  c2paInstalledVersion?: string | null;
   online?: boolean;
   solanaRpcUrl?: string;
 }
@@ -1397,67 +1399,90 @@ export async function runPreflightVerificationCore(
 
   // 8. C2PA Verification (I10)
   const effectivePolicy = ledger.trust_policy;
+  const c2paVerifyAvailable = params.c2paVerifyAvailable ?? true;
+  const c2paInstalledVersion =
+    params.c2paInstalledVersion !== undefined ? params.c2paInstalledVersion : '1.0.0';
+
   if (mode === 'release') {
-    const verifiedData: Record<'A' | 'B', C2PAVerifiedStatus | null> = {
-      A: params.c2paAVerified || null,
-      B: params.c2paBVerified || null
-    };
-
-    for (const suffix of ['A', 'B'] as const) {
-      const v = verifiedData[suffix];
-      if (!v) {
-        checks.push({
-          id: `I10v${suffix}`,
-          name: `C2PA verificado ${suffix}`,
-          result: 'FAIL',
-          detail: 'arquivo ausente em release',
-          severity: 'hard',
-          category: 'c2pa'
-        });
-      } else {
-        const baseOk = v.integrity === 'valid' && v.signature === 'valid' && v.hard_binding === 'match';
-        let ok = baseOk;
-        if (effectivePolicy === 'signer_trusted') {
-          ok = baseOk && !!v.trust && ACCEPTED_TRUST_STATUSES.has(v.trust);
-        }
-        const detail = `integrity=${v.integrity} signature=${v.signature} hard_binding=${v.hard_binding} trust=${v.trust} policy=${effectivePolicy}`;
-        checks.push({
-          id: `I10v${suffix}`,
-          name: `C2PA verificado ${suffix}`,
-          result: ok ? 'PASS' : 'FAIL',
-          detail,
-          severity: ok ? 'external' : 'hard',
-          category: 'c2pa'
-        });
-      }
-    }
-
-    // I10c
-    if (ledger.c2pa && verifiedData.A && verifiedData.B) {
-      const declA = ledger.c2pa.a;
-      const declB = ledger.c2pa.b;
-      const vA = verifiedData.A;
-      const vB = verifiedData.B;
-
-      const matchA = declA.integrity === vA.integrity &&
-                     declA.signature === vA.signature &&
-                     declA.hard_binding === vA.hard_binding &&
-                     declA.trust === vA.trust;
-
-      const matchB = declB.integrity === vB.integrity &&
-                     declB.signature === vB.signature &&
-                     declB.hard_binding === vB.hard_binding &&
-                     declB.trust === vB.trust;
-
-      if (matchA && matchB) {
-        checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'PASS', detail: 'consistente', severity: 'hard', category: 'c2pa'});
-      } else {
-        checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'declarado ≠ verificado', severity: 'hard', category: 'c2pa'});
-      }
-    } else if (ledger.c2pa) {
-      checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'NOT_CHECKED', detail: 'verificação incompleta', severity: 'external', category: 'c2pa'});
+    if (!c2paVerifyAvailable) {
+      checks.push({
+        id: 'I10vA',
+        name: 'C2PA verify disponível',
+        result: 'FAIL',
+        detail: 'encypher-c2pa não instalado',
+        severity: 'hard',
+        category: 'c2pa'
+      });
+      checks.push({
+        id: 'I10vB',
+        name: 'C2PA verify disponível',
+        result: 'FAIL',
+        detail: 'encypher-c2pa não instalado',
+        severity: 'hard',
+        category: 'c2pa'
+      });
     } else {
-      checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'bloco c2pa ausente', severity: 'hard', category: 'c2pa'});
+      const verifiedData: Record<'A' | 'B', C2PAVerifiedStatus | null> = {
+        A: params.c2paAVerified || null,
+        B: params.c2paBVerified || null
+      };
+
+      for (const suffix of ['A', 'B'] as const) {
+        const v = verifiedData[suffix];
+        if (!v) {
+          checks.push({
+            id: `I10v${suffix}`,
+            name: `C2PA verificado ${suffix}`,
+            result: 'FAIL',
+            detail: 'arquivo ausente em release',
+            severity: 'hard',
+            category: 'c2pa'
+          });
+        } else {
+          const baseOk = v.integrity === 'valid' && v.signature === 'valid' && v.hard_binding === 'match';
+          let ok = baseOk;
+          if (effectivePolicy === 'signer_trusted') {
+            ok = baseOk && !!v.trust && ACCEPTED_TRUST_STATUSES.has(v.trust);
+          }
+          const detail = `integrity=${v.integrity} signature=${v.signature} hard_binding=${v.hard_binding} trust=${v.trust} policy=${effectivePolicy}`;
+          checks.push({
+            id: `I10v${suffix}`,
+            name: `C2PA verificado ${suffix}`,
+            result: ok ? 'PASS' : 'FAIL',
+            detail,
+            severity: ok ? 'external' : 'hard',
+            category: 'c2pa'
+          });
+        }
+      }
+
+      // I10c
+      if (ledger.c2pa && verifiedData.A && verifiedData.B) {
+        const declA = ledger.c2pa.a;
+        const declB = ledger.c2pa.b;
+        const vA = verifiedData.A;
+        const vB = verifiedData.B;
+
+        const matchA = declA.integrity === vA.integrity &&
+                       declA.signature === vA.signature &&
+                       declA.hard_binding === vA.hard_binding &&
+                       declA.trust === vA.trust;
+
+        const matchB = declB.integrity === vB.integrity &&
+                       declB.signature === vB.signature &&
+                       declB.hard_binding === vB.hard_binding &&
+                       declB.trust === vB.trust;
+
+        if (matchA && matchB) {
+          checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'PASS', detail: 'consistente', severity: 'hard', category: 'c2pa'});
+        } else {
+          checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'declarado ≠ verificado', severity: 'hard', category: 'c2pa'});
+        }
+      } else if (ledger.c2pa) {
+        checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'NOT_CHECKED', detail: 'verificação incompleta', severity: 'external', category: 'c2pa'});
+      } else {
+        checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'bloco c2pa ausente', severity: 'hard', category: 'c2pa'});
+      }
     }
   } else {
     // sanity mode
@@ -1482,7 +1507,7 @@ export async function runPreflightVerificationCore(
   }
 
   // 9. Trust Context Binding (I10ctx) - P0-1, P0-2, P0-3
-  const ctxChecks = checkTrustContext(ledger, mode, true, '1.0.0');
+  const ctxChecks = checkTrustContext(ledger, mode, c2paVerifyAvailable, c2paInstalledVersion);
   checks = checks.concat(ctxChecks);
 
   // 10. Statistical Calibration (I11, I11b, I11c, I11d) - P1-1

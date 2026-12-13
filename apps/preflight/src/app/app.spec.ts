@@ -3,7 +3,7 @@ import {vi} from 'vitest';
 import {App} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {sha256Sync} from './services/crypto-utils';
-import {PreflightCheck, PreflightVerificationReport} from './models/arkhe.types';
+import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
 
 const flushMicrotasks = () => new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -513,5 +513,184 @@ describe('App (Arkhe Preflight Studio)', () => {
     fixture.detectChanges();
     expect(app.activeGroup()).toBe('verification');
     expect(document.activeElement).toBe(tabs[0]);
+  });
+
+  it('drops ledger JSON and audio files on the landing Cockpit, calls /api/c2pa/inspect, and drives I10vA/I10vB/I10c/I10ctx', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const scenario = app.scenarios()[0];
+    const ledgerJson = JSON.stringify(scenario.ledger);
+    const ledgerFile = {
+      name: 'release_ledger.json',
+      type: 'application/json',
+      size: ledgerJson.length,
+      text: async () => ledgerJson,
+      arrayBuffer: async () => new TextEncoder().encode(ledgerJson).buffer,
+    } as unknown as File;
+
+    const audioAFile = {
+      name: 'vivaldi_master.wav',
+      type: 'audio/wav',
+      size: scenario.audioABytes.byteLength,
+      arrayBuffer: async () => scenario.audioABytes.buffer.slice(0),
+    } as unknown as File;
+
+    const audioBFile = {
+      name: 'richter_recomposed.wav',
+      type: 'audio/wav',
+      size: scenario.audioBBytes.byteLength,
+      arrayBuffer: async () => scenario.audioBBytes.buffer.slice(0),
+    } as unknown as File;
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/c2pa/inspect') {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            verifier: 'encypher-c2pa',
+            installedVersion: '1.0.0',
+            status: {
+              integrity: 'valid',
+              signature: 'valid',
+              hard_binding: 'match',
+              trust: 'trusted',
+            },
+            manifestDetail: {
+              claimGenerator: 'Arkhe Mastering Studio v23',
+              title: 'Master Recording',
+              format: 'audio/wav',
+              hardBindingSha256: scenario.ledger.target_a.sha256,
+              certificate: {
+                subject: 'CN=Arkhe Vault',
+                issuer: 'DigiCert Content Credentials CA',
+                serialNumber: '01:02:03',
+                validFrom: '2026-01-01T00:00:00Z',
+                validTo: '2028-12-31T23:59:59Z',
+                fingerprintSha256: 'ab'.repeat(32),
+                status: 'trusted',
+              },
+              assertions: [],
+            },
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response('{}', {status: 404});
+    });
+
+    await app.handleLandingFiles([ledgerFile, audioAFile, audioBFile]);
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+      expect(app.c2paAInspectState()).toBe('verified');
+      expect(app.c2paBInspectState()).toBe('verified');
+    });
+    fixture.detectChanges();
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/c2pa/inspect',
+      expect.objectContaining({method: 'POST'}),
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    const report = app.verificationReport();
+    expect(report).toBeTruthy();
+    expect(report?.checks.find(c => c.id === 'I10vA')?.result).toBe('PASS');
+    expect(report?.checks.find(c => c.id === 'I10vB')?.result).toBe('PASS');
+    expect(report?.checks.find(c => c.id === 'I10c')?.result).toBe('PASS');
+    expect(report?.checks.find(c => c.id === 'I10ctx')?.result).toBe('PASS');
+
+    const el = fixture.nativeElement as HTMLElement;
+    const inspector = el.querySelector('[data-testid="c2pa-inspector-card"]');
+    expect(inspector?.textContent).toContain('encypher-c2pa v1.0.0');
+    expect(inspector?.textContent).toContain('DigiCert Content Credentials CA');
+    expect(inspector?.textContent).toContain('I10ctx PASS');
+  });
+
+  it('degrades gracefully on 503 C2PA verifier unavailable while keeping SHA-256 and MMR checks active', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const scenario = app.scenarios()[0];
+    const audioAFile = {
+      name: 'vivaldi_master.wav',
+      type: 'audio/wav',
+      size: scenario.audioABytes.byteLength,
+      arrayBuffer: async () => scenario.audioABytes.buffer.slice(0),
+    } as unknown as File;
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          available: false,
+          code: 'C2PA_VERIFIER_UNAVAILABLE',
+          error: 'Verificador C2PA local indisponível.',
+          remediation: 'Instale com pip install encypher-c2pa.',
+          verifier: null,
+          installedVersion: null,
+        }),
+        {status: 503, headers: {'Content-Type': 'application/json'}},
+      ),
+    );
+
+    await app.handleLandingFiles([audioAFile]);
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+      expect(app.c2paBackendAvailable()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const report = app.verificationReport();
+    expect(report?.checks.find(c => c.id === 'I1a')?.result).toBe('PASS');
+    expect(report?.checks.find(c => c.id === 'I8b')?.result).toBe('PASS');
+    expect(report?.checks.find(c => c.id === 'I10vA')?.result).toBe('FAIL');
+    expect(report?.checks.find(c => c.id === 'I10ctx')?.result).toBe('FAIL');
+
+    const el = fixture.nativeElement as HTMLElement;
+    const banner = el.querySelector('[data-testid="c2pa-unavailable-banner"]');
+    expect(banner?.textContent).toContain('Verificador C2PA local indisponível');
+    expect(banner?.textContent).toContain('pip install encypher-c2pa');
+  });
+
+  it('handles dragover, dragleave, and drop on the landing dropzone and surfaces 413 payload limits', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const dropzone = el.querySelector('[data-testid="landing-dropzone"]') as HTMLElement | null;
+    expect(dropzone).toBeTruthy();
+
+    dropzone!.dispatchEvent(new Event('dragover', {bubbles: true, cancelable: true}));
+    fixture.detectChanges();
+    expect(dropzone!.classList.contains('border-cyan-400')).toBe(true);
+
+    dropzone!.dispatchEvent(new Event('dragleave', {bubbles: true, cancelable: true}));
+    fixture.detectChanges();
+    expect(dropzone!.classList.contains('border-cyan-400')).toBe(false);
+
+    const oversizedFile = {
+      name: 'huge_master.wav',
+      type: 'audio/wav',
+      size: 26 * 1024 * 1024,
+      arrayBuffer: async () => new ArrayBuffer(0),
+    } as unknown as File;
+
+    await app.handleLandingFiles([oversizedFile]);
+    fixture.detectChanges();
+
+    const errorBanner = el.querySelector('[data-testid="dropzone-error-banner"]');
+    expect(errorBanner?.textContent).toContain('25 MB');
   });
 });
