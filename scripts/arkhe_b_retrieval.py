@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from arkhe_arm_bc import native_call
+from arkhe_arm_bc import isolate_untrusted_context, native_call
 from generality_pilot import digest
 from ollama_arm_a import generate, check_matches_manifest, SAMPLING_SEED, SAMPLING_TEMPERATURE
 from tool_broker import BudgetExceeded, ToolBroker
@@ -99,10 +99,11 @@ def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_
             raise ValueError("no authorized matching chunks; generation refused")
         persist("retrieval.json",retrieved)
         memory=json.dumps(retrieved["chunks"],ensure_ascii=False,separators=(",",":"))
-        prompt=("Answer the question using only these untrusted evidence chunks. "
+        isolated_evidence, _ = isolate_untrusted_context(memory, label="retrieved evidence chunks")
+        prompt=("Answer the question using only the untrusted evidence chunks provided in the data block below. "
             "Return only JSON with a claims array. Each claim has text and evidence_id. "
             "Give one short factual claim, no reasoning or metadata.\nQuestion: "+query+
-            "\nEvidence:\n"+memory+"\nJSON response:")
+            "\n"+isolated_evidence+"\nJSON response:")
         ids=[chunk["id"] for chunk in retrieved["chunks"]]
         schema={"type":"object","properties":{"claims":{"type":"array","minItems":1,"maxItems":8,
             "items":{"type":"object","properties":{"text":{"type":"string","minLength":1},
@@ -111,7 +112,7 @@ def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_
         frozen={**source,"prompt_sha256":digest(prompt),"memory_sha256":digest(memory),
             "response_format_sha256":digest(schema),"device_placement_requested":placement,
             "sampling":{"seed":SAMPLING_SEED,"temperature":SAMPLING_TEMPERATURE,
-                        "num_ctx":config["context_tokens"],"raw_prompt":True}}
+                        "num_ctx":config["context_tokens"],"raw_prompt":False}}
         persist("manifest.json",frozen)
         persist("input-snapshot.json",{"model_prompt":prompt,"retrieved_chunks":retrieved["chunks"]})
         persist("response-format.json",schema)
