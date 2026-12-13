@@ -42,7 +42,7 @@
     "intra:setup": "pnpm --filter @arkhe/intra run setup",
     "build:intra": "pnpm ensure:wasm && pnpm --filter @arkhe/intra... build",
     "test:intra": "pnpm ensure:wasm && pnpm --filter @arkhe/intra test",
-    "test:e2e": "pnpm ensure:wasm && pnpm --filter @arkhe/intra test:e2e",
+    "test:e2e": "pnpm ensure:wasm && pnpm --filter @arkhe/govtech... build && pnpm --filter @arkhe/intra test:e2e",
     "test:crm-receiver": "python3 -m unittest discover -s integration/arkhe-crm-bridge/receipt-receiver/tests -p 'test_*.py' -v",
     "test:windows-packaging": "python3 -m unittest discover -s packaging/windows/tests -p 'test_*.py' -v",
     "start:intra": "pnpm --filter @arkhe/intra start",
