@@ -21,6 +21,14 @@ contract ActionGate {
     error Unauthorized();
     error InvalidScheme();
     error ReceiptAnchorAlreadySet();
+    error InvalidTrustScore();
+    error InvalidTrustThreshold();
+
+    struct TrustRecord {
+        uint256 trustScore;
+        uint64 updatedAt;
+        bool exists;
+    }
 
     enum ActionType {
         CHAT,
@@ -92,6 +100,16 @@ contract ActionGate {
     event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
     event P256StylusVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event Rip7212EnabledUpdated(bool enabled);
+    event TrustDecayConfigured(
+        bool enabled, uint256 lambdaPerDay, uint256 minEffectiveTrustThreshold
+    );
+    event SignerTrustUpdated(bytes32 indexed signerKey, uint256 trustScore, uint64 updatedAt);
+
+    uint256 public constant TRUST_SCALE = 1_000_000;
+    uint256 public constant SECONDS_PER_DAY = 86_400;
+    uint256 internal constant WAD = 1e18;
+    uint256 internal constant E_WAD = 2_718_281_828_459_045_235;
+    uint256 internal constant MAX_DECAY_EXPONENT_FP = 20_000_000; // 20.0 * 1e6 (e^-20 < 1e-8)
 
     bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
@@ -120,6 +138,10 @@ contract ActionGate {
     bool public rip7212Enabled;
 
     mapping(bytes32 => uint256) public lastNonce;
+    mapping(bytes32 => TrustRecord) public signerTrustRecords;
+    bool public trustDecayEnabled;
+    uint256 public trustDecayLambda;
+    uint256 public minEffectiveTrust;
 
     constructor(
         ISafetyPlane safetyPlane_,
@@ -190,6 +212,92 @@ contract ActionGate {
         address previous = address(pinnedSkillRegistry);
         pinnedSkillRegistry = pinnedSkillRegistry_;
         emit PinnedSkillRegistryUpdated(previous, address(pinnedSkillRegistry_));
+    }
+
+    /// @notice Configura o decaimento monotônico de confiança em ponto fixo (`1e6`):
+    ///         `effective_trust = trust_score * exp(-lambda * days)`.
+    /// @dev Só pode aumentar o rigor (rejeitar com `REJECTED_INSUFFICIENT_TRUST`) e jamais relaxar `SafetyPlane`.
+    function configureTrustDecay(
+        bool enabled,
+        uint256 lambdaPerDay,
+        uint256 minTrustThreshold
+    ) external onlyDeployer {
+        if (minTrustThreshold > TRUST_SCALE) revert InvalidTrustThreshold();
+        trustDecayEnabled = enabled;
+        trustDecayLambda = lambdaPerDay;
+        minEffectiveTrust = minTrustThreshold;
+        emit TrustDecayConfigured(enabled, lambdaPerDay, minTrustThreshold);
+    }
+
+    /// @notice Registra a pontuação base de confiança (`[0, 1_000_000]`) e o timestamp de atualização
+    ///         lidos do `agent-registry` (`codeId 69`) na Juno `uni-7`.
+    function setSignerTrust(bytes32 signerKey, uint256 trustScore, uint64 updatedAt)
+        external
+        onlyDeployer
+    {
+        if (trustScore > TRUST_SCALE) revert InvalidTrustScore();
+        signerTrustRecords[signerKey] =
+            TrustRecord({trustScore: trustScore, updatedAt: updatedAt, exists: true});
+        emit SignerTrustUpdated(signerKey, trustScore, updatedAt);
+    }
+
+    /// @notice Calcula `effective_trust = trust_score * exp(-lambda * days)` em aritmética inteira
+    ///         determinística de ponto fixo (`1e6`), usando `1 / exp(x)` em precisão interna `1e18`
+    ///         para garantir monotonicidade não-crescente estrita e limite superior `<= trust_score`.
+    function computeEffectiveTrust(
+        uint256 trustScore,
+        uint256 lambdaPerDay,
+        uint256 elapsedDays
+    ) public pure returns (uint256) {
+        if (trustScore == 0) {
+            return 0;
+        }
+        if (lambdaPerDay == 0 || elapsedDays == 0) {
+            return trustScore;
+        }
+        // Evita overflow em `lambdaPerDay * elapsedDays` e zera para expoentes >= 20.0 (e^-20 < 2.1e-9).
+        if (elapsedDays > MAX_DECAY_EXPONENT_FP / lambdaPerDay) {
+            return 0;
+        }
+        uint256 xFp = lambdaPerDay * elapsedDays;
+        if (xFp >= MAX_DECAY_EXPONENT_FP) {
+            return 0;
+        }
+
+        uint256 k = xFp / TRUST_SCALE;
+        uint256 rFp = xFp % TRUST_SCALE;
+        uint256 rWad = rFp * 1e12; // 0 <= rWad < 1e18
+
+        // exp(r) via série de Taylor com termos estritamente não-negativos (monotônica crescente em r).
+        uint256 expRWad = WAD;
+        uint256 term = WAD;
+        for (uint256 i = 1; i <= 12; i++) {
+            term = (term * rWad) / (i * WAD);
+            expRWad += term;
+        }
+
+        // exp(k) = e^k em WAD (k <= 19 => e^19 ~ 1.78e8, sem risco de overflow).
+        uint256 expKWad = WAD;
+        for (uint256 j = 0; j < k; j++) {
+            expKWad = (expKWad * E_WAD) / WAD;
+        }
+
+        uint256 expXWad = (expKWad * expRWad) / WAD;
+        if (expXWad <= WAD) {
+            return trustScore;
+        }
+        return (trustScore * WAD) / expXWad;
+    }
+
+    /// @notice Retorna a confiança efetiva atual de um `signerKey` considerando `block.timestamp`.
+    function getEffectiveTrust(bytes32 signerKey) public view returns (uint256) {
+        TrustRecord memory rec = signerTrustRecords[signerKey];
+        if (!rec.exists) {
+            return 0;
+        }
+        uint256 elapsedDays =
+            block.timestamp > rec.updatedAt ? (block.timestamp - rec.updatedAt) / SECONDS_PER_DAY : 0;
+        return computeEffectiveTrust(rec.trustScore, trustDecayLambda, elapsedDays);
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de ação tipada (inclui `actionType`, `dappName` e `skillHash`).
@@ -275,6 +383,14 @@ contract ActionGate {
         // 3. Verificação monotônica de nonce por signatário + esquema
         if (nonce <= lastNonce[signerKey]) {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
+        }
+
+        // 3b. Verificação de decaimento monotônico de confiança (somente aumenta rigor, nunca relaxa SafetyPlane)
+        if (trustDecayEnabled) {
+            (bool trustOk, bytes32 trustReason) = _verifyTrustDecay(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
         }
 
         // 4. Resolução do modelo via ModelRegistry
@@ -373,6 +489,14 @@ contract ActionGate {
             return _rejectedTyped(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
 
+        // 3b. Verificação de decaimento monotônico de confiança (somente aumenta rigor, nunca relaxa SafetyPlane)
+        if (trustDecayEnabled) {
+            (bool trustOk, bytes32 trustReason) = _verifyTrustDecay(signerKey);
+            if (!trustOk) {
+                return _rejectedTyped(trustReason);
+            }
+        }
+
         // 4. Verificação fail-closed de pin de skill para ActionType.TOOL_CALL
         {
             (bool skillValid, bytes32 skillReason) =
@@ -457,6 +581,22 @@ contract ActionGate {
             reply: answer.reply,
             skillHash: req.skillHash
         });
+    }
+
+    function _verifyTrustDecay(bytes32 signerKey)
+        internal
+        view
+        returns (bool valid, bytes32 reasonCode)
+    {
+        TrustRecord memory rec = signerTrustRecords[signerKey];
+        if (!rec.exists) {
+            return (false, ReasonCodes.REJECTED_INSUFFICIENT_TRUST);
+        }
+        uint256 effectiveTrust = getEffectiveTrust(signerKey);
+        if (effectiveTrust < minEffectiveTrust) {
+            return (false, ReasonCodes.REJECTED_INSUFFICIENT_TRUST);
+        }
+        return (true, ReasonCodes.APPROVED);
     }
 
     /// @dev Verifica em modo fail-closed revogação e pin de skill para ações `ActionType.TOOL_CALL`.

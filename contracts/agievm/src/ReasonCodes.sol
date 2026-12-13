@@ -44,9 +44,12 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_INDETERMINATE = keccak256("REJECTED_INDETERMINATE");
     bytes32 internal constant SAFETY_VETO = keccak256("SAFETY_VETO");
 
-    // Códigos canônicos da integração Arkhe–Juno (PinnedSkillRegistry).
+    // Códigos canônicos da integração Arkhe–Juno (PinnedSkillRegistry, ponte uni-7 e trust decay).
     bytes32 internal constant REJECTED_UNPINNED_SKILL = keccak256("REJECTED_UNPINNED_SKILL");
     bytes32 internal constant REJECTED_REVOKED_SKILL = keccak256("REJECTED_REVOKED_SKILL");
+    bytes32 internal constant REJECTED_NO_MANDATE = keccak256("REJECTED_NO_MANDATE");
+    bytes32 internal constant REJECTED_INSUFFICIENT_TRUST =
+        keccak256("REJECTED_INSUFFICIENT_TRUST");
 
     bytes32 internal constant SCHEME_ECDSA_SECP256K1 = keccak256("ECDSA_SECP256K1");
     bytes32 internal constant SCHEME_EIP1271 = keccak256("EIP1271");

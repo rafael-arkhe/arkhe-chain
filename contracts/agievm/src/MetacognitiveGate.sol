@@ -10,6 +10,8 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///         com autenticação Ed25519 delegada ao verificador isolado em Arbitrum Stylus.
 contract MetacognitiveGate {
     error ZeroAddress();
+    error Unauthorized();
+    error AlreadyRetired();
     error EmptyAllowedScopes();
     error ForbiddenScope(string scope);
     error InvalidSignerPubkey();
@@ -76,8 +78,14 @@ contract MetacognitiveGate {
         bytes32 proofHash
     );
 
+    event GateRetired(address indexed retiredBy, address indexed replacementBridge);
+
+    address public immutable deployer;
     ISignatureVerifier public immutable ed25519Verifier;
     ModelRegistry public immutable modelRegistry;
+
+    bool public retired;
+    address public replacementBridge;
 
     uint256 public immutable maxDeltaNorm;
     uint256 public immutable maxBudgetRatio;
@@ -115,6 +123,7 @@ contract MetacognitiveGate {
             revert EmptyAuthorizedSigners();
         }
 
+        deployer = msg.sender;
         ed25519Verifier = ed25519Verifier_;
         modelRegistry = modelRegistry_;
 
@@ -218,6 +227,19 @@ contract MetacognitiveGate {
         return false;
     }
 
+    /// @notice Congela permanentemente o caminho legado EVM do MetacognitiveGate quando a ponte `uni-7` é vinculada.
+    function retire(address replacementBridge_) external {
+        if (msg.sender != deployer && msg.sender != address(modelRegistry)) {
+            revert Unauthorized();
+        }
+        if (replacementBridge_ == address(0)) revert ZeroAddress();
+        if (retired) revert AlreadyRetired();
+
+        retired = true;
+        replacementBridge = replacementBridge_;
+        emit GateRetired(msg.sender, replacementBridge_);
+    }
+
     /// @notice Avalia uma proposta assinada em Ed25519 aplicando MG-1 a MG-7 em modo fail-closed.
     /// @dev Em caso de aprovação, anexa a nova versão no `ModelRegistry` e avança `activeModelId`.
     function evaluateAndRegister(
@@ -225,6 +247,11 @@ contract MetacognitiveGate {
         bytes calldata signature,
         bytes calldata pubkey
     ) external returns (GateDecision memory decision) {
+        // 0. Caminho legado congelado após vinculação da ponte CosmWasm `uni-7`.
+        if (retired) {
+            return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE);
+        }
+
         // 1. Autenticação do signatário autorizado + verificação Ed25519 via Stylus.
         if (pubkey.length != 32 || !authorizedSigners[keccak256(pubkey)]) {
             return _finalize(proposal, false, ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER);
