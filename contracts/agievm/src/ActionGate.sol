@@ -21,6 +21,11 @@ contract ActionGate {
     error Unauthorized();
     error InvalidScheme();
     error ReceiptAnchorAlreadySet();
+    error UnauthorizedHeartbeatRelayer();
+    error NonMonotonicHeartbeatHeight(uint64 providedHeight, uint64 lastHeight);
+    error NonMonotonicHeartbeatTimestamp(uint64 providedTimestamp, uint64 lastTimestamp);
+    error HeartbeatTimestampTooFarInFuture(uint64 providedTimestamp, uint256 maxAllowedTimestamp);
+    error InvalidHeartbeatProofHash();
 
     enum ActionType {
         CHAT,
@@ -92,11 +97,20 @@ contract ActionGate {
     event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
     event P256StylusVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event Rip7212EnabledUpdated(bool enabled);
+    event HeartbeatConfigUpdated(bool enforced, uint64 ttlSeconds);
+    event HeartbeatRelayerUpdated(address indexed previousRelayer, address indexed newRelayer);
+    event HeartbeatRecorded(
+        uint64 indexed junoHeight,
+        uint64 junoTimestamp,
+        bytes32 indexed proofHash,
+        address indexed relayer
+    );
 
     bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
     uint256 internal constant P256_STYLUS_GAS_CAP = 250_000;
     address internal constant RIP7212_PRECOMPILE = address(0x0100);
+    uint64 public constant MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 30;
 
     // Parâmetros canônicos da curva NIST P-256 (secp256r1) para defesa em profundidade.
     uint256 internal constant P256_P =
@@ -118,6 +132,14 @@ contract ActionGate {
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
     bool public rip7212Enabled;
+
+    // Supervisão de vivacidade Juno x/clock v2 (ADR-020).
+    bool public heartbeatEnforced;
+    uint64 public heartbeatTtlSeconds;
+    uint64 public lastHeartbeatTimestamp;
+    uint64 public lastHeartbeatBlockHeight;
+    bytes32 public lastHeartbeatProofHash;
+    address public heartbeatRelayer;
 
     mapping(bytes32 => uint256) public lastNonce;
 
@@ -192,6 +214,54 @@ contract ActionGate {
         emit PinnedSkillRegistryUpdated(previous, address(pinnedSkillRegistry_));
     }
 
+    /// @notice Configura a imposição fail-closed de vivacidade por heartbeat Juno `x/clock` v2 e seu TTL.
+    function setHeartbeatConfig(bool enforced, uint64 ttlSeconds) external onlyDeployer {
+        heartbeatEnforced = enforced;
+        heartbeatTtlSeconds = ttlSeconds;
+        emit HeartbeatConfigUpdated(enforced, ttlSeconds);
+    }
+
+    /// @notice Configura o endereço do relayer autorizado a registrar heartbeats monotônicos da Juno.
+    function setHeartbeatRelayer(address relayer) external onlyDeployer {
+        if (relayer == address(0)) revert ZeroAddress();
+        address previous = heartbeatRelayer;
+        heartbeatRelayer = relayer;
+        emit HeartbeatRelayerUpdated(previous, relayer);
+    }
+
+    /// @notice Registra um novo heartbeat monotônico vindo do supervisor Juno `x/clock` v2.
+    function recordHeartbeat(uint64 junoHeight, uint64 junoTimestamp, bytes32 proofHash) external {
+        if (msg.sender != heartbeatRelayer) revert UnauthorizedHeartbeatRelayer();
+        if (junoHeight <= lastHeartbeatBlockHeight) {
+            revert NonMonotonicHeartbeatHeight(junoHeight, lastHeartbeatBlockHeight);
+        }
+        if (junoTimestamp == 0 || junoTimestamp < lastHeartbeatTimestamp) {
+            revert NonMonotonicHeartbeatTimestamp(junoTimestamp, lastHeartbeatTimestamp);
+        }
+        uint256 maxAllowed = block.timestamp + uint256(MAX_HEARTBEAT_FUTURE_SKEW_SECONDS);
+        if (uint256(junoTimestamp) > maxAllowed) {
+            revert HeartbeatTimestampTooFarInFuture(junoTimestamp, maxAllowed);
+        }
+        if (proofHash == bytes32(0)) revert InvalidHeartbeatProofHash();
+
+        lastHeartbeatBlockHeight = junoHeight;
+        lastHeartbeatTimestamp = junoTimestamp;
+        lastHeartbeatProofHash = proofHash;
+
+        emit HeartbeatRecorded(junoHeight, junoTimestamp, proofHash, msg.sender);
+    }
+
+    /// @notice Retorna true se o heartbeat estiver fresco (ou se a imposição estiver desativada).
+    function isHeartbeatFresh() public view returns (bool) {
+        if (!heartbeatEnforced) {
+            return true;
+        }
+        if (lastHeartbeatTimestamp == 0 || heartbeatTtlSeconds == 0) {
+            return false;
+        }
+        return block.timestamp <= uint256(lastHeartbeatTimestamp) + uint256(heartbeatTtlSeconds);
+    }
+
     /// @notice Calcula o digest canônico separado por domínio para assinatura de ação tipada (inclui `actionType`, `dappName` e `skillHash`).
     function computeTypedMessageHash(
         bytes32 proposalHash,
@@ -251,6 +321,11 @@ contract ActionGate {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external returns (GateResult memory result) {
+        // 0. Guarda fail-closed de vivacidade por heartbeat Juno x/clock v2 (antes do SafetyPlane)
+        if (!isHeartbeatFresh()) {
+            return _rejected(ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
         bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
 
         // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
@@ -339,6 +414,11 @@ contract ActionGate {
         external
         returns (TypedGateResult memory result)
     {
+        // 0. Guarda fail-closed de vivacidade por heartbeat Juno x/clock v2 (antes do SafetyPlane)
+        if (!isHeartbeatFresh()) {
+            return _rejectedTyped(ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
         bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
 
         // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())

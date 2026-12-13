@@ -549,4 +549,239 @@ contract ActionGateTest is Test {
         assertEq(logs[0].topics[2], proposalHash);
         assertEq(logs[0].topics[3], MODEL_ID);
     }
+
+    // -------------------------------------------------------------------------
+    // Supervisão de vivacidade Juno x/clock v2 (Heartbeat TTL fail-closed)
+    // -------------------------------------------------------------------------
+
+    /// 9. Quando heartbeatEnforced == true e nenhum heartbeat foi registrado, rejeita com REJECTED_INDETERMINATE.
+    function test_heartbeat_missing_rejects_indeterminate_without_chat_or_nonce_mutation() public {
+        vm.warp(1_730_000_000);
+        gate.setHeartbeatConfig(true, 60);
+
+        (bytes memory sig,) = _signAction(SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        vm.recordLogs();
+
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    /// 10. Quando heartbeatTtlSeconds == 0 com heartbeatEnforced == true, falha fechado mesmo com heartbeat registrado.
+    function test_heartbeat_zero_ttl_while_enforced_rejects_indeterminate() public {
+        vm.warp(1_730_000_000);
+        address relayer = address(0x1234);
+        gate.setHeartbeatRelayer(relayer);
+        vm.prank(relayer);
+        gate.recordHeartbeat(100, uint64(block.timestamp), keccak256("juno-block-100"));
+
+        gate.setHeartbeatConfig(true, 0);
+
+        (bytes memory sig,) = _signAction(SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(gate.lastNonce(signerKey), 0);
+    }
+
+    /// 11. Heartbeat expirado (block.timestamp == lastHeartbeatTimestamp + heartbeatTtlSeconds + 1) rejeita e novo heartbeat recupera.
+    function test_heartbeat_ttl_expiration_and_fresh_recovery() public {
+        uint64 t0 = 1_730_000_000;
+        uint64 ttl = 60;
+        vm.warp(t0);
+
+        address relayer = address(0x5678);
+        gate.setHeartbeatRelayer(relayer);
+        gate.setHeartbeatConfig(true, ttl);
+
+        bytes32 proof1 = keccak256("juno-proof-101");
+        vm.prank(relayer);
+        gate.recordHeartbeat(101, t0, proof1);
+        assertEq(gate.lastHeartbeatBlockHeight(), 101);
+        assertEq(gate.lastHeartbeatTimestamp(), t0);
+        assertEq(gate.lastHeartbeatProofHash(), proof1);
+
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        // No limite exato (t0 + ttl) ainda está fresco e aprova.
+        vm.warp(uint256(t0) + uint256(ttl));
+        (bytes memory sig1,) = _signAction(SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        ActionGate.GateResult memory okAtBoundary = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sig1,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(okAtBoundary.approved);
+        assertEq(okAtBoundary.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // Em t0 + ttl + 1 expira e falha fechado com REJECTED_INDETERMINATE sem chamar chat() nem mutar nonce.
+        vm.warp(uint256(t0) + uint256(ttl) + 1);
+        (bytes memory sig2,) = _signAction(SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
+        ActionGate.GateResult memory staleRes = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            2,
+            PROMPT,
+            sig2,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(staleRes.approved);
+        assertEq(staleRes.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // Após unjail e novo heartbeat monotônico, o ActionGate volta a aprovar sem redeploy.
+        bytes32 proof2 = keccak256("juno-proof-102");
+        vm.prank(relayer);
+        gate.recordHeartbeat(102, uint64(block.timestamp), proof2);
+
+        // Verifica que apenas a execução recuperada chama chat() (exatamente 1 vez a partir daqui).
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
+        ActionGate.GateResult memory recoveredRes = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            2,
+            PROMPT,
+            sig2,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(recoveredRes.approved);
+        assertEq(recoveredRes.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 2);
+    }
+
+    /// 11b. Heartbeat expirado (t0 + ttl + 1) garante zero chamadas a IChatModel.chat() e nonce intacto.
+    function test_heartbeat_expired_makes_zero_chat_calls() public {
+        uint64 t0 = 1_730_000_000;
+        uint64 ttl = 60;
+        vm.warp(t0);
+
+        address relayer = address(0x5678);
+        gate.setHeartbeatRelayer(relayer);
+        gate.setHeartbeatConfig(true, ttl);
+        vm.prank(relayer);
+        gate.recordHeartbeat(101, t0, keccak256("juno-proof-101"));
+
+        vm.warp(uint256(t0) + uint256(ttl) + 1);
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        (bytes memory sig,) = _signAction(SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(gate.lastNonce(signerKey), 0);
+    }
+
+    /// 12. Controle de acesso, monotonicidade estrita e limite de desvio futuro em recordHeartbeat.
+    function test_record_heartbeat_access_control_monotonicity_and_future_skew() public {
+        uint64 t0 = 1_730_000_000;
+        vm.warp(t0);
+        address relayer = address(0xABCD);
+        address intruder = address(0xBEEF);
+
+        // Somente deployer pode configurar relayer e política de heartbeat.
+        vm.prank(intruder);
+        vm.expectRevert(ActionGate.Unauthorized.selector);
+        gate.setHeartbeatRelayer(relayer);
+
+        vm.prank(intruder);
+        vm.expectRevert(ActionGate.Unauthorized.selector);
+        gate.setHeartbeatConfig(true, 60);
+
+        gate.setHeartbeatRelayer(relayer);
+
+        // Não-relayer reverte.
+        vm.prank(intruder);
+        vm.expectRevert(ActionGate.UnauthorizedHeartbeatRelayer.selector);
+        gate.recordHeartbeat(10, t0, keccak256("p10"));
+
+        // Proof hash zero reverte.
+        vm.prank(relayer);
+        vm.expectRevert(ActionGate.InvalidHeartbeatProofHash.selector);
+        gate.recordHeartbeat(10, t0, bytes32(0));
+
+        // Timestamp muito no futuro (> block.timestamp + MAX_HEARTBEAT_FUTURE_SKEW_SECONDS) reverte.
+        uint64 maxSkew = gate.MAX_HEARTBEAT_FUTURE_SKEW_SECONDS();
+        uint64 tooFarFuture = t0 + maxSkew + 1;
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ActionGate.HeartbeatTimestampTooFarInFuture.selector,
+                tooFarFuture,
+                uint256(t0) + uint256(maxSkew)
+            )
+        );
+        gate.recordHeartbeat(10, tooFarFuture, keccak256("p10-future"));
+
+        // Registro válido inicial.
+        vm.prank(relayer);
+        gate.recordHeartbeat(10, t0, keccak256("p10"));
+
+        // Altura igual ou menor reverte.
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(ActionGate.NonMonotonicHeartbeatHeight.selector, uint64(10), uint64(10))
+        );
+        gate.recordHeartbeat(10, t0, keccak256("p10-dup"));
+
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(ActionGate.NonMonotonicHeartbeatHeight.selector, uint64(9), uint64(10))
+        );
+        gate.recordHeartbeat(9, t0, keccak256("p9"));
+
+        // Timestamp regressivo reverte.
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ActionGate.NonMonotonicHeartbeatTimestamp.selector, uint64(t0 - 1), t0
+            )
+        );
+        gate.recordHeartbeat(11, t0 - 1, keccak256("p11-back"));
+    }
 }
