@@ -7,11 +7,12 @@
 //! `ContractingStep`, `PerturbedState`, and `RsiStepDelta`.
 
 use crate::wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError};
-use crate::WorkerExecutionRecord;
-use arkhe_agi_lean_bridge::{
-    AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
-    AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
+use arkhe_agi_lean_bridge::{AgiBridgeError, AgiKernelValidator};
+pub use arkhe_agi_lean_bridge::{
+    AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics, AgiTransitionMetrics,
+    AgiVerdictCode, FIXED_POINT_SCALE,
 };
+#[cfg(test)]
 use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
@@ -28,9 +29,10 @@ pub struct AgiAuthorizationMetrics {
     pub rsi_step_delta: Option<AgiRsiStepDeltaMetrics>,
 }
 
+#[cfg(test)]
 impl AgiAuthorizationMetrics {
-    /// Derives host-computed authorization metrics from an admitted `WorkerExecutionRecord`
-    /// for internal kernel paths that do not have cognitive telemetry or prior state history.
+    /// Test-only helper that derives synthetic authorization metrics from a `WorkerExecutionRecord`.
+    /// Production callers must supply explicit host-verified `AgiAuthorizationMetrics`.
     #[must_use]
     pub fn from_admitted_worker(worker: &WorkerExecutionRecord) -> Self {
         let safety_e6 = match worker.confidence_bps {
@@ -357,7 +359,9 @@ pub enum AgiGateBinding {
     Enforced(AgiInvariantGate),
     /// Fail-closed state: loading failed (missing, tampered, or `ScaleMismatch`); every request is rejected.
     FailedClosed(String),
-    /// Explicitly opted-out state (`ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1` when `ARKHE_AGI_KERNEL_*` are unset).
+    /// Explicitly opted-out state (`ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1`), restricted to builds
+    /// compiled with `--features test-unbound-agi`.
+    #[cfg(feature = "test-unbound-agi")]
     Disabled,
 }
 
@@ -388,9 +392,9 @@ impl AgiGateBinding {
     }
 
     /// Loads the native gate from environment if `ARKHE_AGI_KERNEL_LIB` or
-    /// `ARKHE_AGI_KERNEL_SHA256` is configured. When both are unset/empty, returns
-    /// `FailedClosed` by default and `Disabled` only with explicit opt-out via
-    /// `ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1`.
+    /// `ARKHE_AGI_KERNEL_SHA256` is configured. When both are unset/empty, always returns
+    /// `FailedClosed` in default builds; `ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1` is honored
+    /// only when compiled with `--features test-unbound-agi`.
     #[must_use]
     pub fn from_env_if_configured() -> Self {
         let has_lib = std::env::var("ARKHE_AGI_KERNEL_LIB")
@@ -402,18 +406,22 @@ impl AgiGateBinding {
         if has_lib || has_sha {
             return Self::from_env_strict();
         }
+        #[cfg(feature = "test-unbound-agi")]
         if std::env::var(ALLOW_UNBOUND_ENV).ok().as_deref() == Some("1") {
             return Self::Disabled;
         }
         Self::FailedClosed(
-            "ARKHE_AGI_KERNEL_LIB and ARKHE_AGI_KERNEL_SHA256 are not configured (set ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1 to opt out)".into(),
+            "ARKHE_AGI_KERNEL_LIB and ARKHE_AGI_KERNEL_SHA256 are not configured (fail-closed)"
+                .into(),
         )
     }
 
     /// Ensures the gate is available (rejecting fail-closed bindings).
     pub fn ensure_available(&self) -> Result<(), AgiGateError> {
         match self {
-            Self::Enforced(_) | Self::Disabled => Ok(()),
+            Self::Enforced(_) => Ok(()),
+            #[cfg(feature = "test-unbound-agi")]
+            Self::Disabled => Ok(()),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
         }
     }
@@ -423,6 +431,7 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_state(state),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            #[cfg(feature = "test-unbound-agi")]
             Self::Disabled => Ok(()),
         }
     }
@@ -432,6 +441,7 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_authorization(metrics),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            #[cfg(feature = "test-unbound-agi")]
             Self::Disabled => Ok(()),
         }
     }
@@ -587,12 +597,26 @@ mod tests {
         );
 
         std::env::set_var(ALLOW_UNBOUND_ENV, "1");
-        let disabled = AgiGateBinding::from_env_if_configured();
-        assert!(
-            matches!(disabled, AgiGateBinding::Disabled),
-            "expected Disabled only when ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1"
-        );
-        assert!(disabled.check(&passing_metrics()).is_ok());
+        let opt_out_binding = AgiGateBinding::from_env_if_configured();
+        #[cfg(feature = "test-unbound-agi")]
+        {
+            assert!(
+                matches!(opt_out_binding, AgiGateBinding::Disabled),
+                "expected Disabled when test-unbound-agi feature is enabled and ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1"
+            );
+            assert!(opt_out_binding.check(&passing_metrics()).is_ok());
+        }
+        #[cfg(not(feature = "test-unbound-agi"))]
+        {
+            assert!(
+                matches!(opt_out_binding, AgiGateBinding::FailedClosed(_)),
+                "default builds must reject ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1 with FailedClosed"
+            );
+            assert!(matches!(
+                opt_out_binding.check(&passing_metrics()),
+                Err(AgiGateError::Unavailable(_))
+            ));
+        }
 
         // Restore environment
         match prev_lib {

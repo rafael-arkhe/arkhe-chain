@@ -33,11 +33,30 @@ async fn only_authenticated_external_verdicts_reach_the_gate() {
     a.signature = hex::encode(root.sign(&a.signing_bytes()).to_bytes());
     std::fs::write(&file, serde_json::to_vec(&a).unwrap()).unwrap();
     let (request, _, _) = fixture::fixture(1000);
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     assert!(arkhe_runtime::preview::authority::admit(
         &policy,
         key.verifying_key().to_bytes(),
         &request.spec,
-        1000
+        1000,
+        &agi_metrics,
     )
     .await
     .is_ok());
@@ -45,7 +64,8 @@ async fn only_authenticated_external_verdicts_reach_the_gate() {
         &policy,
         key.verifying_key().to_bytes(),
         &request.spec,
-        1100
+        1100,
+        &agi_metrics,
     )
     .await
     .is_err());

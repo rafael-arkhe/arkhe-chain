@@ -124,6 +124,9 @@ impl ConstitutionalVerifier for TcbEpistemicVerifier {
     }
 }
 
+/// Janela temporal máxima padrão (em segundos) para frescor de intenções (`INV-ARKHE-10`).
+pub const DEFAULT_MAX_EPOCH_WINDOW: i64 = 300;
+
 /// Verificador de confinamento do kernel (`INV-ARKHE-07`..`10`).
 pub struct ConfinementVerifier {
     max_epoch_window: Option<i64>,
@@ -139,14 +142,11 @@ impl ConfinementVerifier {
         ArkheInvariant::InvArkhe10,
     ];
 
-    /// Constrói o verificador padrão de confinamento (validação de idempotência, WER admitido,
-    /// vínculo pacote-hash e frescor temporal sem falsos positivos em fixtures sem janela fixa).
+    /// Constrói o verificador padrão de confinamento em modo estritamente fail-closed,
+    /// com rastreamento de replay em memória (`INV-ARKHE-07`) e janela temporal delimitada
+    /// (`DEFAULT_MAX_EPOCH_WINDOW`, `INV-ARKHE-10`) ativados por padrão.
     pub fn new() -> Self {
-        Self {
-            max_epoch_window: None,
-            track_replays: false,
-            consumed_operations: Mutex::new(BTreeSet::new()),
-        }
+        Self::with_strict_journal_and_window(DEFAULT_MAX_EPOCH_WINDOW)
     }
 
     /// Constrói o verificador com rastreamento de replay em memória e janela máxima de época.

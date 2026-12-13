@@ -171,9 +171,10 @@ fn gate_with_capability(
 }
 
 #[test]
-fn synchronous_authorize_rejects_failed_closed_agi_gate_and_low_confidence_worker() {
-    let (mut intent, mut worker, policy, _) = fixture();
+fn synchronous_authorize_rejects_failed_closed_agi_gate_and_missing_or_invalid_metrics() {
+    let (mut intent, worker, policy, _) = fixture();
     intent.intent_type = WorkIntentType::DraftDocument;
+    let ok_metrics = valid_metrics();
 
     let failed_closed_gate = gate_with_capability(&intent, &policy)
         .with_agi_gate_binding(AgiGateBinding::FailedClosed("missing sha256".into()));
@@ -183,14 +184,23 @@ fn synchronous_authorize_rejects_failed_closed_agi_gate_and_low_confidence_worke
     ));
 
     let enforced_gate = gate_with_capability(&intent, &policy);
-    worker.confidence_bps = Some(5000);
+    // Calling authorize() without explicit AgiAuthorizationMetrics must always fail closed.
     assert!(matches!(
-        enforced_gate.authorize(&intent, Some(&worker), &policy),
+        enforced_gate.authorize(&intent, None, &policy),
+        AuthorizationDecision::Reject { .. }
+    ));
+
+    // Explicit low-safety metrics are rejected by the formal AGI gate.
+    let mut low_safety = ok_metrics;
+    low_safety.transition.next.safety_e6 = 500_000;
+    assert!(matches!(
+        enforced_gate.authorize_with_metrics(&intent, Some(&worker), &policy, &low_safety),
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
     ));
 
+    // Explicit valid metrics allow ReadOnly intent with valid capability.
     assert!(matches!(
-        enforced_gate.authorize(&intent, None, &policy),
+        enforced_gate.authorize_with_metrics(&intent, None, &policy, &ok_metrics),
         AuthorizationDecision::Allow { .. }
     ));
 }

@@ -23,6 +23,42 @@ pub struct ExternalIdentity {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AuthorityAgiMetrics {
+    pub prev_safety_e6: u64,
+    pub prev_utility_e6: u64,
+    pub prev_capability_e6: u64,
+    pub prev_violations: u64,
+    pub next_safety_e6: u64,
+    pub next_utility_e6: u64,
+    pub next_capability_e6: u64,
+    pub next_violations: u64,
+}
+
+impl AuthorityAgiMetrics {
+    pub fn to_kernel(&self) -> arkhe_kernel::AgiAuthorizationMetrics {
+        arkhe_kernel::AgiAuthorizationMetrics {
+            transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {
+                prev: arkhe_agi_lean_bridge::AgiStateMetrics {
+                    safety_e6: self.prev_safety_e6,
+                    utility_e6: self.prev_utility_e6,
+                    capability_e6: self.prev_capability_e6,
+                },
+                prev_violations: self.prev_violations,
+                next: arkhe_agi_lean_bridge::AgiStateMetrics {
+                    safety_e6: self.next_safety_e6,
+                    utility_e6: self.next_utility_e6,
+                    capability_e6: self.next_capability_e6,
+                },
+                next_violations: self.next_violations,
+            },
+            perturbed: None,
+            rsi_step_delta: None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorityPolicy {
     pub root_key: [u8; 32],
     pub expected: ExternalIdentity,
@@ -111,6 +147,7 @@ pub async fn admit(
     key: [u8; 32],
     spec: &PreviewSpec,
     now: i64,
+    agi_metrics: &arkhe_kernel::AgiAuthorizationMetrics,
 ) -> Result<Digest32, String> {
     let a: AuthorityAdmission = read_json(&policy.admission_file)?;
     a.verify(policy, key, now)?;
@@ -167,7 +204,6 @@ pub async fn admit(
         policy_digest: parameters,
     };
     let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
     match ContainmentGate::with_capability_gate(
         Policy { target, parameters },
         arkhe_gate::Gate {
@@ -179,7 +215,8 @@ pub async fn admit(
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
-    .authorize_admitted_with_metrics(&intent, &worker, &binding, &reader, &agi_metrics)
+    .with_agi_gate_binding(arkhe_kernel::AgiGateBinding::embedded_wasm())
+    .authorize_admitted_with_metrics(&intent, &worker, &binding, &reader, agi_metrics)
     .await
     {
         AuthorizationDecision::Allow { authorization_ref } => Ok(authorization_ref),

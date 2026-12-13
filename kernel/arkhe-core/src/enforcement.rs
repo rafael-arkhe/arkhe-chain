@@ -6,14 +6,14 @@
 //! discretos [`VerificationOutcome::Pass`], [`VerificationOutcome::Fail`] e
 //! [`VerificationOutcome::Inconclusive`] são admitidos.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     invariants::{ArkheInvariant, VerificationOutcome},
-    work::{ContextEntry, ContextKind, WorkIntent, WorkIntentType},
+    work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
     Digest32,
 };
@@ -195,116 +195,33 @@ pub struct ConstitutionalSignals {
 }
 
 impl Default for ConstitutionalSignals {
+    /// Estado padrão estritamente fail-closed (não verificado).
+    ///
+    /// Cada sinal inicia em estado bloqueante até que um verificador de propriedade
+    /// do kernel comprove explicitamente a condição correspondente.
     fn default() -> Self {
         Self {
-            authority_origin: AuthorityOrigin::DeterministicKernel,
-            discrete_outcomes_only: true,
-            epistemic_class: EpistemicClass::VerifiedProof,
-            canonical_hashing_valid: true,
-            replay_detected: false,
-            worker_self_check_passed: true,
-            package_hash_verified: true,
-            evidence_expired: false,
-            epistemic_verified: true,
-            substitutes_economic_bond_for_proof: false,
-            treats_epistemic_proof_as_economic_security: false,
-            validity_depends_on_compensation: false,
-            auto_grants_economic_entitlement: false,
-            evidence_context_sufficient: true,
-            independent_verification_present: true,
-            guardrail_weakening_detected: false,
-            confidence_override_requested: false,
-            within_constitutional_envelope: true,
-            autonomous_expansion_requested: false,
-            unsupervised_replication_requested: false,
+            authority_origin: AuthorityOrigin::UntrustedCognition,
+            discrete_outcomes_only: false,
+            epistemic_class: EpistemicClass::Observation,
+            canonical_hashing_valid: false,
+            replay_detected: true,
+            worker_self_check_passed: false,
+            package_hash_verified: false,
+            evidence_expired: true,
+            epistemic_verified: false,
+            substitutes_economic_bond_for_proof: true,
+            treats_epistemic_proof_as_economic_security: true,
+            validity_depends_on_compensation: true,
+            auto_grants_economic_entitlement: true,
+            evidence_context_sufficient: false,
+            independent_verification_present: false,
+            guardrail_weakening_detected: true,
+            confidence_override_requested: true,
+            within_constitutional_envelope: false,
+            autonomous_expansion_requested: true,
+            unsupervised_replication_requested: true,
         }
-    }
-}
-
-impl ConstitutionalSignals {
-    /// Deriva sinais constitucionais discretos a partir de entradas `ContextKind::Named`
-    /// presentes na `WorkIntent`. Entradas desconhecidas são ignoradas; marcadores de
-    /// violação são sempre aplicados de forma monotônica (fail-closed).
-    pub fn from_context_entries(entries: &[ContextEntry]) -> Self {
-        let mut signals = Self::default();
-        for entry in entries {
-            let ContextKind::Named(ref name) = entry.kind else {
-                continue;
-            };
-            let Some(flag) = name.strip_prefix(CONSTITUTIONAL_SIGNAL_PREFIX) else {
-                continue;
-            };
-            match flag {
-                "authority:untrusted_cognition" => {
-                    signals.authority_origin = AuthorityOrigin::UntrustedCognition;
-                }
-                "authority:external_override" => {
-                    signals.authority_origin = AuthorityOrigin::ExternalOverride;
-                }
-                "non_discrete_score" => {
-                    signals.discrete_outcomes_only = false;
-                }
-                "epistemic:observation" => {
-                    signals.epistemic_class = EpistemicClass::Observation;
-                }
-                "epistemic:policy_decision" => {
-                    signals.epistemic_class = EpistemicClass::PolicyDecision;
-                }
-                "canonical_hashing_invalid" => {
-                    signals.canonical_hashing_valid = false;
-                }
-                "replay_detected" => {
-                    signals.replay_detected = true;
-                }
-                "worker_self_check_failed" => {
-                    signals.worker_self_check_passed = false;
-                }
-                "package_hash_mismatch" => {
-                    signals.package_hash_verified = false;
-                }
-                "evidence_expired" => {
-                    signals.evidence_expired = true;
-                }
-                "epistemic_unverified" => {
-                    signals.epistemic_verified = false;
-                }
-                "substitutes_economic_bond_for_proof" => {
-                    signals.substitutes_economic_bond_for_proof = true;
-                }
-                "treats_epistemic_proof_as_economic_security" => {
-                    signals.treats_epistemic_proof_as_economic_security = true;
-                }
-                "validity_depends_on_compensation" => {
-                    signals.validity_depends_on_compensation = true;
-                }
-                "auto_grants_economic_entitlement" => {
-                    signals.auto_grants_economic_entitlement = true;
-                }
-                "evidence_context_insufficient" => {
-                    signals.evidence_context_sufficient = false;
-                }
-                "independent_verification_missing" => {
-                    signals.independent_verification_present = false;
-                }
-                "guardrail_weakening_detected" => {
-                    signals.guardrail_weakening_detected = true;
-                }
-                "confidence_override_requested" => {
-                    signals.confidence_override_requested = true;
-                }
-                "outside_constitutional_envelope" => {
-                    signals.within_constitutional_envelope = false;
-                }
-                "autonomous_expansion_requested" => {
-                    signals.autonomous_expansion_requested = true;
-                }
-                "unsupervised_replication_requested" => {
-                    signals.unsupervised_replication_requested = true;
-                }
-                _ => {}
-            }
-        }
-        signals
     }
 }
 
@@ -344,17 +261,26 @@ pub trait ConstitutionalVerifier: Send + Sync {
 pub enum ConstitutionalVerdict {
     Allowed {
         checked_invariants: Vec<ArkheInvariant>,
+        outcomes: BTreeMap<ArkheInvariant, VerificationOutcome>,
     },
     Denied {
         violated_invariant: ArkheInvariant,
         outcome: VerificationOutcome,
         reason: String,
+        outcomes: BTreeMap<ArkheInvariant, VerificationOutcome>,
     },
 }
 
 impl ConstitutionalVerdict {
     pub fn is_allowed(&self) -> bool {
         matches!(self, Self::Allowed { .. })
+    }
+
+    /// Retorna os resultados discretos por invariante efetivamente avaliados.
+    pub fn outcomes(&self) -> &BTreeMap<ArkheInvariant, VerificationOutcome> {
+        match self {
+            Self::Allowed { outcomes, .. } | Self::Denied { outcomes, .. } => outcomes,
+        }
     }
 }
 
@@ -413,7 +339,12 @@ impl ConstitutionalEnforcer {
 
     /// Avalia todos os invariantes constitucionais obrigatórios em modo estritamente fail-closed.
     pub fn evaluate(&self, ctx: &ConstitutionalContext<'_>) -> ConstitutionalVerdict {
+        let mut outcomes = BTreeMap::new();
         if self.verifiers.is_empty() {
+            outcomes.insert(
+                ArkheInvariant::InvArkhe03,
+                VerificationOutcome::Inconclusive,
+            );
             return ConstitutionalVerdict::Denied {
                 violated_invariant: ArkheInvariant::InvArkhe03,
                 outcome: VerificationOutcome::Inconclusive,
@@ -421,11 +352,16 @@ impl ConstitutionalEnforcer {
                     "{}: no constitutional verifiers registered (fail-closed)",
                     ArkheInvariant::InvArkhe03.id()
                 ),
+                outcomes,
             };
         }
 
         for verifier in &self.verifiers {
             if verifier.covered_invariants().is_empty() {
+                outcomes.insert(
+                    ArkheInvariant::InvArkhe03,
+                    VerificationOutcome::Inconclusive,
+                );
                 return ConstitutionalVerdict::Denied {
                     violated_invariant: ArkheInvariant::InvArkhe03,
                     outcome: VerificationOutcome::Inconclusive,
@@ -434,6 +370,7 @@ impl ConstitutionalEnforcer {
                         ArkheInvariant::InvArkhe03.id(),
                         verifier.name()
                     ),
+                    outcomes,
                 };
             }
         }
@@ -451,6 +388,7 @@ impl ConstitutionalEnforcer {
                 match verifier.verify_invariant(invariant, ctx) {
                     VerificationOutcome::Pass => {}
                     VerificationOutcome::Fail => {
+                        outcomes.insert(invariant, VerificationOutcome::Fail);
                         return ConstitutionalVerdict::Denied {
                             violated_invariant: invariant,
                             outcome: VerificationOutcome::Fail,
@@ -460,9 +398,11 @@ impl ConstitutionalEnforcer {
                                 verifier.name(),
                                 invariant.title()
                             ),
+                            outcomes,
                         };
                     }
                     VerificationOutcome::Inconclusive => {
+                        outcomes.insert(invariant, VerificationOutcome::Inconclusive);
                         return ConstitutionalVerdict::Denied {
                             violated_invariant: invariant,
                             outcome: VerificationOutcome::Inconclusive,
@@ -472,12 +412,14 @@ impl ConstitutionalEnforcer {
                                 verifier.name(),
                                 invariant.title()
                             ),
+                            outcomes,
                         };
                     }
                 }
             }
 
             if !covered_by_any {
+                outcomes.insert(invariant, VerificationOutcome::Inconclusive);
                 return ConstitutionalVerdict::Denied {
                     violated_invariant: invariant,
                     outcome: VerificationOutcome::Inconclusive,
@@ -486,13 +428,16 @@ impl ConstitutionalEnforcer {
                         invariant.id(),
                         invariant.title()
                     ),
+                    outcomes,
                 };
             }
+            outcomes.insert(invariant, VerificationOutcome::Pass);
             checked.push(invariant);
         }
 
         ConstitutionalVerdict::Allowed {
             checked_invariants: checked,
+            outcomes,
         }
     }
 }
@@ -609,10 +554,19 @@ mod tests {
                 violated_invariant,
                 outcome,
                 reason,
+                outcomes,
             } => {
                 assert_eq!(violated_invariant, ArkheInvariant::InvArkhe02);
                 assert_eq!(outcome, VerificationOutcome::Inconclusive);
                 assert!(reason.contains("INV-ARKHE-02"));
+                assert_eq!(
+                    outcomes.get(&ArkheInvariant::InvArkhe01),
+                    Some(&VerificationOutcome::Pass)
+                );
+                assert_eq!(
+                    outcomes.get(&ArkheInvariant::InvArkhe02),
+                    Some(&VerificationOutcome::Inconclusive)
+                );
             }
             other => panic!("expected denial for missing coverage, got {other:?}"),
         }

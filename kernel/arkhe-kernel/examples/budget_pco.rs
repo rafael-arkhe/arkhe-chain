@@ -139,7 +139,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         proof,
     };
     let gate = ContainmentGate::new(BudgetPolicy(spec));
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     let authorization = match gate
         .authorize_admitted_with_metrics(&intent, &worker, &binding, &store, &agi_metrics)
         .await

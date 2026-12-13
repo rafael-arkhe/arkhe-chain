@@ -324,13 +324,14 @@ fn admitted_fixture(
 fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
     let pol = policy();
     let intent = unprotected_intent(100);
+    let metrics = valid_agi_metrics();
 
     // 1. Empty capability gate fails closed.
     let empty_gate = ContainmentGate::new(AllowPolicy {
         routing_required: false,
     });
     assert!(matches!(
-        empty_gate.authorize(&intent, None, &pol),
+        empty_gate.authorize_with_metrics(&intent, None, &pol, &metrics),
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
     ));
 
@@ -345,7 +346,7 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
         EStopState::Nominal,
     );
     assert!(matches!(
-        expired_gate.authorize(&intent, None, &pol),
+        expired_gate.authorize_with_metrics(&intent, None, &pol, &metrics),
         AuthorizationDecision::Reject { reason } if reason.contains("Expired")
     ));
 
@@ -365,7 +366,7 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
         EStopState::Nominal,
     );
     assert!(matches!(
-        wrong_scope_gate.authorize(&intent, None, &pol),
+        wrong_scope_gate.authorize_with_metrics(&intent, None, &pol, &metrics),
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
     ));
 
@@ -381,7 +382,7 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
         EStopState::Nominal,
     );
     assert!(matches!(
-        valid_gate.authorize(&neg_intent, None, &pol),
+        valid_gate.authorize_with_metrics(&neg_intent, None, &pol, &metrics),
         AuthorizationDecision::Reject { reason } if reason.contains("invalid negative timestamp")
     ));
 
@@ -394,13 +395,19 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
         EStopState::Nominal,
     );
     assert!(matches!(
-        deny_gate.authorize(&intent, None, &pol),
+        deny_gate.authorize_with_metrics(&intent, None, &pol, &metrics),
         AuthorizationDecision::Reject { reason } if reason == "policy-denied"
     ));
 
-    // 6. Both policy and capability gate approve -> Allow.
+    // 6. Calling authorize() without explicit metrics fails closed even with valid capability.
     assert!(matches!(
         valid_gate.authorize(&intent, None, &pol),
+        AuthorizationDecision::Reject { .. }
+    ));
+
+    // 7. Policy, capability gate, and explicit AGI metrics approve -> Allow.
+    assert!(matches!(
+        valid_gate.authorize_with_metrics(&intent, None, &pol, &metrics),
         AuthorizationDecision::Allow { .. }
     ));
 }

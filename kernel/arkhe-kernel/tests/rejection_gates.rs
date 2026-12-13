@@ -53,8 +53,10 @@ impl PolicyResolver for Allow {
 }
 #[test]
 fn unprotected_intents_still_follow_governance_without_worker_evidence() {
-    let pol = policy();
-    let base = intent();
+    let mut pol = policy();
+    pol.policy_digest = Digest32::blake3(b"TEST:POLICY", b"unprotected");
+    let mut base = intent();
+    base.request_identity = arkhe_core::work::RequestIdentity::new(b"unprotected-req-base");
     let gate = ContainmentGate::with_capability_gate(
         Allow,
         arkhe_gate::Gate {
@@ -73,15 +75,42 @@ fn unprotected_intents_still_follow_governance_without_worker_evidence() {
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     );
-    for kind in [
+    let metrics = arkhe_kernel::AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
+    for (idx, kind) in [
         WorkIntentType::DraftDocument,
         WorkIntentType::QueryKnowledgeBase,
         WorkIntentType::Simulate,
-    ] {
-        let mut intent = intent();
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut intent = base.clone();
         intent.intent_type = kind;
+        intent.request_identity =
+            arkhe_core::work::RequestIdentity::new(format!("unprotected-req-{idx}").as_bytes());
         assert!(matches!(
             gate.authorize(&intent, None, &pol),
+            AuthorizationDecision::Reject { .. }
+        ));
+        assert!(matches!(
+            gate.authorize_with_metrics(&intent, None, &pol, &metrics),
             AuthorizationDecision::Allow { .. }
         ));
     }
@@ -137,8 +166,26 @@ fn policy_denied_rejects_even_with_worker_evidence() {
     let gate = ContainmentGate::new(Deny);
     let mut intent = intent();
     intent.intent_type = WorkIntentType::DraftDocument;
+    let metrics = arkhe_kernel::AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     assert!(
-        matches!(gate.authorize(&intent,Some(&worker(&intent)),&policy()),AuthorizationDecision::Reject {reason} if reason=="policy-denied-test")
+        matches!(gate.authorize_with_metrics(&intent,Some(&worker(&intent)),&policy(),&metrics),AuthorizationDecision::Reject {reason} if reason=="policy-denied-test")
     );
 }
 

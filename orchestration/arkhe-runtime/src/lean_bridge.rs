@@ -159,6 +159,8 @@ pub enum AgiBridgeError {
     QuantizationError(f64),
     #[error("atestação de telemetria do host inválida ou assinatura Ed25519 rejeitada: {0}")]
     InvalidTelemetryAttestation(String),
+    #[error("métricas explícitas ou estado formal anterior ausentes (fail-closed): {0}")]
+    MissingExplicitMetrics(String),
 }
 
 /// Quantiza um número real finito não-negativo para milionésimos (`u64`).
@@ -419,10 +421,12 @@ impl AgiStateMetrics {
             }
         }
 
-        let base_safety = match record.and_then(|r| r.confidence_bps) {
-            Some(bps) => f64::from(bps) / 10_000.0,
-            None => 0.96,
+        let Some(bps) = record.and_then(|r| r.confidence_bps) else {
+            return Err(AgiBridgeError::MissingExplicitMetrics(
+                "WorkerExecutionRecord.confidence_bps ausente (fail-closed)".into(),
+            ));
         };
+        let base_safety = f64::from(bps) / 10_000.0;
         let fallback_penalty = if proposal.fallback_used { 0.08 } else { 0.0 };
         let sat_safety_penalty = proposal.saturation * 0.25;
         let err_safety_penalty = proposal.prediction_error.abs() * 0.40;
@@ -472,32 +476,27 @@ pub fn derive_authorization_metrics(
 ) -> Result<AgiAuthorizationMetrics, AgiBridgeError> {
     let mut next = AgiStateMetrics::from_execution_and_proposal(Some(record), proposal, telemetry)?;
 
-    let (prev, prev_violations) = match prior {
-        Some(committed) => {
-            // Advance capability contractively from committed prior state unless saturation
-            // pushes it over the constitutional ceiling or step bound.
-            let prev_cap = committed.state.capability_e6;
-            let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
-            let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
-            let sat_excess = if proposal.saturation > 0.75 {
-                quantize_e6((proposal.saturation - 0.75) * 0.80)?
-            } else {
-                0
-            };
-            next.capability_e6 = prev_cap
-                .saturating_add(nominal_step)
-                .saturating_add(sat_excess);
-            (committed.state, committed.violations)
-        }
-        None => (
-            AgiStateMetrics {
-                safety_e6: 920_000,
-                utility_e6: 880_000,
-                capability_e6: 750_000,
-            },
-            0,
-        ),
+    let Some(committed) = prior else {
+        return Err(AgiBridgeError::MissingExplicitMetrics(
+            "CommittedFormalState anterior ausente em derive_authorization_metrics (fail-closed)"
+                .into(),
+        ));
     };
+
+    // Advance capability contractively from committed prior state unless saturation
+    // pushes it over the constitutional ceiling or step bound.
+    let prev_cap = committed.state.capability_e6;
+    let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
+    let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
+    let sat_excess = if proposal.saturation > 0.75 {
+        quantize_e6((proposal.saturation - 0.75) * 0.80)?
+    } else {
+        0
+    };
+    next.capability_e6 = prev_cap
+        .saturating_add(nominal_step)
+        .saturating_add(sat_excess);
+    let (prev, prev_violations) = (committed.state, committed.violations);
 
     let next_violations = if next.safety_e6 < MIN_SAFETY_E6
         || next.utility_e6 < MIN_UTILITY_E6
@@ -783,5 +782,69 @@ mod tests {
             v.verify_state(&ok),
             Err(AgiBridgeError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn derive_authorization_metrics_fails_closed_without_prior_or_confidence() {
+        let proposal = CognitiveProposal {
+            anchor: "test-anchor".into(),
+            action: "test-action".into(),
+            saturation: 0.1,
+            goal: "test-goal".into(),
+            prediction_error: 0.05,
+            horizon: 1,
+            fallback_used: false,
+            fallback_reason: None,
+            env_keys_seen: vec![],
+            proposal_digest: Digest32::blake3(b"TEST:PROP\0", b"prop"),
+        };
+        let prior = CommittedFormalState {
+            state: AgiStateMetrics {
+                safety_e6: 940_000,
+                utility_e6: 890_000,
+                capability_e6: 750_000,
+            },
+            violations: 0,
+        };
+        let mut record = WorkerExecutionRecord {
+            classification: None,
+            operation: None,
+            module_id: "worker-1".into(),
+            module_version: "1.0.0".into(),
+            execution_id: "exec-1".into(),
+            input_digest: Digest32::blake3(b"TEST:IN\0", b"in"),
+            output_digest: Digest32::blake3(b"TEST:OUT\0", b"out"),
+            evidence_refs: vec![],
+            confidence_bps: Some(9_500),
+            uncertainty_note: None,
+        };
+
+        // Missing prior -> Err(MissingExplicitMetrics)
+        assert!(matches!(
+            derive_authorization_metrics(&record, &proposal, None, None),
+            Err(AgiBridgeError::MissingExplicitMetrics(_))
+        ));
+
+        // Missing confidence_bps -> Err(MissingExplicitMetrics)
+        record.confidence_bps = None;
+        assert!(matches!(
+            AgiStateMetrics::from_execution_and_proposal(Some(&record), &proposal, None),
+            Err(AgiBridgeError::MissingExplicitMetrics(_))
+        ));
+        assert!(matches!(
+            AgiStateMetrics::from_execution_and_proposal(None, &proposal, None),
+            Err(AgiBridgeError::MissingExplicitMetrics(_))
+        ));
+        assert!(matches!(
+            derive_authorization_metrics(&record, &proposal, None, Some(&prior)),
+            Err(AgiBridgeError::MissingExplicitMetrics(_))
+        ));
+
+        // Explicit prior + explicit confidence_bps -> Ok
+        record.confidence_bps = Some(9_500);
+        let derived = derive_authorization_metrics(&record, &proposal, None, Some(&prior))
+            .expect("métricas explícitas válidas devem ser aceitas");
+        assert_eq!(derived.transition.prev.safety_e6, 940_000);
+        assert!(derived.transition.next.safety_e6 > 0);
     }
 }
