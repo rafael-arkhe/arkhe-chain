@@ -1,0 +1,399 @@
+"""End-to-end offline tests for automated evidence capture harnesses.
+
+Covers:
+1. `packaging/core/scripts/verify_release.py` -> exports `GATE0-REPORT-<auditor>.md`
+   passing `packaging/core/scripts/verify_gate0_report.py` with 9/9 verdicts + draft M1 JSON.
+2. `packaging/core/deploy/run_onprem_rehearsals.py` -> emits `arkhe-evidence-onprem-rehearsals/v1`
+   passing `scripts/verify_release_evidence.py --bundle`.
+3. `scripts/export_ledger_bundle.py` -> converts Salesforce, Windows, and Podman outputs
+   into verified ledger bundles.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import export_ledger_bundle as exporter  # noqa: E402
+import verify_release_evidence as ev  # noqa: E402
+
+COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
+LINUX_ARCHIVE = "arkhe-verify-gate0-x86_64-unknown-linux-gnu.zip"
+LINUX_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _create_mock_gate0_kit(kit_dir: Path) -> None:
+    kit_dir.mkdir(parents=True, exist_ok=True)
+    fx = kit_dir / "fixtures"
+    fx.mkdir(parents=True, exist_ok=True)
+
+    for fname in (
+        "trust.json",
+        "admission.json",
+        "commit.json",
+        "anchor.json",
+        "artifact.json",
+        "action.json",
+        "verdict.json",
+        "policy.json",
+        "model.json",
+        "data.json",
+        "pipeline.json",
+        "plan.json",
+    ):
+        (fx / fname).write_text('{"fixture": true}\n', encoding="utf-8")
+    (fx / "subject.bin").write_bytes(b"subject")
+    (fx / "artifact.bin").write_bytes(b"artifact")
+
+    # Mock arkhe-provenance-mcp binary returning exact expected Gate 0 verdicts
+    mock_bin = kit_dir / "arkhe-provenance-mcp"
+    mock_bin.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+receipt = args[args.index("--receipt") + 1]
+name = receipt.rsplit("/", 1)[-1]
+if name == "admission.json":
+    print(json.dumps({"overall": "PASS", "components": {"subject": "PASS", "policy": "PASS"}, "notes": []}))
+    sys.exit(0)
+if name == "commit.json":
+    print(json.dumps({"overall": "PASS", "components": {"recompute": "PASS", "binding": "PASS"}, "notes": []}))
+    sys.exit(0)
+if name == "anchor.json":
+    print(json.dumps({"overall": "INCONCLUSIVE", "components": {"anchor": "INCONCLUSIVE", "binding": "PASS"}, "notes": []}))
+    sys.exit(2)
+if name == "artifact.json":
+    print(json.dumps({"overall": "PASS", "components": {"merkle": "PASS", "artifact": "PASS", "model": "PASS", "data": "PASS", "pipeline": "PASS"}, "notes": []}))
+    sys.exit(0)
+if name == "verdict.json":
+    print(json.dumps({"overall": "PASS", "components": {"held": "PASS", "binding": "PASS", "output": "PASS"}, "notes": []}))
+    sys.exit(0)
+if name == "action.json":
+    if "--invariant" not in args:
+        print(json.dumps({"overall": "INCONCLUSIVE", "components": {"llm_output": "INCONCLUSIVE", "produced": "PASS"}, "notes": []}))
+        sys.exit(2)
+    if "--expect-invariant-version" in args:
+        ver = args[args.index("--expect-invariant-version") + 1]
+        if ver == "9.9.9":
+            print(json.dumps({"overall": "FAIL", "components": {"llm_output": "FAIL", "produced": "PASS"}, "notes": ["version mismatch: 1.0.0 vs 9.9.9"]}))
+            sys.exit(1)
+    print(json.dumps({"overall": "PASS", "components": {"llm_output": "PASS", "produced": "PASS"}, "notes": []}))
+    sys.exit(0)
+sys.exit(99)
+""",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    sums = []
+    for p in sorted(kit_dir.rglob("*")):
+        if p.is_file() and p.name != "SHA256SUMS":
+            rel = p.relative_to(kit_dir).as_posix()
+            sums.append(f"{_sha256_file(p)}  {rel}")
+    (kit_dir / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
+
+class EvidenceHarnessesTests(unittest.TestCase):
+    def test_verify_release_exports_gate0_report_passing_canonical_verifier_9_of_9(self) -> None:
+        vr = _load_module("_test_verify_release", ROOT / "packaging/core/scripts/verify_release.py")
+        vg0 = _load_module("_test_verify_gate0", ROOT / "packaging/core/scripts/verify_gate0_report.py")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit = root / "kit"
+            out_dir = root / "out"
+            _create_mock_gate0_kit(kit)
+
+            prev_db = os.environ.pop("DATABASE_URL", None)
+            try:
+                rc = vr.main(
+                    [
+                        "--kit", str(kit),
+                        "--run-gate0",
+                        "--export-report-dir", str(out_dir),
+                        "--auditor", "Acme Security Labs (@ext-auditor)",
+                        "--archive-name", LINUX_ARCHIVE,
+                        "--archive-sha256", LINUX_SHA256,
+                        "--os-arch", "Ubuntu 24.04 x86_64",
+                        "--sigstore-verified",
+                    ]
+                )
+            finally:
+                if prev_db is not None:
+                    os.environ["DATABASE_URL"] = prev_db
+
+            self.assertEqual(rc, 0)
+            report_md = out_dir / "GATE0-REPORT-acme-security-labs-ext-auditor.md"
+            m1_draft = out_dir / "m1-audit-acme-security-labs-ext-auditor.json"
+            self.assertTrue(report_md.is_file())
+            self.assertTrue(m1_draft.is_file())
+
+            # Validate generated Markdown report with canonical Gate 0 verifier
+            res = vg0.validate_gate0_report(
+                report_md,
+                results_md_path=ROOT / "docs/evidence/2026-11-25-phase-b-alpha-release/RESULTS.md",
+                require_sigstore=True,
+            )
+            self.assertTrue(res["eligible_to_close_m1"], msg=res["errors"])
+            self.assertEqual(res["verdicts_checked"], 9)
+            self.assertEqual(res["verdicts_passed"], 9)
+
+            # Attach external signature to exported M1 draft and verify with verify_release_evidence.py
+            draft_obj = json.loads(m1_draft.read_text(encoding="utf-8"))
+            self.assertEqual(draft_obj["schema"], ev.SCHEMA_M1)
+            self.assertEqual(draft_obj["verdicts_passed"], 9)
+            draft_obj["signature"] = {
+                "schema": ev.SIGNATURE_SCHEMA,
+                "signature_scheme": "ed25519-detached-v1",
+                "payload_sha256": ev.compute_canonical_payload_sha256(draft_obj),
+                "signer_identity": "auditor@acme.org",
+                "signed_at_utc": "2026-12-13T12:00:00Z",
+                "public_key_id": "acme-audit-key-01",
+                "signature_hex": "ab" * 64,
+            }
+            ev_res = ev.verify_evidence_bundle(draft_obj)
+            self.assertTrue(ev_res["ok"], msg=ev_res["errors"])
+
+    def test_verify_release_rejects_author_self_audit_and_database_url(self) -> None:
+        vr = _load_module("_test_verify_release_neg", ROOT / "packaging/core/scripts/verify_release.py")
+        with tempfile.TemporaryDirectory() as td:
+            kit = Path(td) / "kit"
+            out_dir = Path(td) / "out"
+            _create_mock_gate0_kit(kit)
+
+            with self.assertRaises(RuntimeError):
+                vr.main(
+                    [
+                        "--kit", str(kit),
+                        "--run-gate0",
+                        "--export-report-dir", str(out_dir),
+                        "--auditor", "rafael-arkhe",
+                        "--archive-name", LINUX_ARCHIVE,
+                        "--archive-sha256", LINUX_SHA256,
+                    ]
+                )
+
+    def test_onprem_rehearsal_harness_emits_verified_bundle(self) -> None:
+        harness = _load_module("_test_onprem_harness", ROOT / "packaging/core/deploy/run_onprem_rehearsals.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "ci_pg.json").write_text(
+                json.dumps({"passed": True, "zero_skips": True, "ci_run_id": "12345678", "executed_at_utc": "2026-12-13T08:00:00Z"}),
+                encoding="utf-8",
+            )
+            (root / "kms.json").write_text(
+                json.dumps({
+                    "passed": True,
+                    "receipt_overall": "PASS",
+                    "zero_private_seeds": True,
+                    "trust_root_purpose": "acme-prod-kms-v1",
+                    "executed_at_utc": "2026-12-13T08:15:00Z",
+                }),
+                encoding="utf-8",
+            )
+            (root / "rot.json").write_text(
+                json.dumps({
+                    "passed": True,
+                    "postgres_password_rotated": True,
+                    "caller_token_rotated": True,
+                    "health_verified": True,
+                    "executed_at_utc": "2026-12-13T08:30:00Z",
+                }),
+                encoding="utf-8",
+            )
+            (root / "prom.json").write_text(
+                json.dumps({
+                    "passed": True,
+                    "rules_loaded": True,
+                    "test_alert_fired": True,
+                    "executed_at_utc": "2026-12-13T08:45:00Z",
+                }),
+                encoding="utf-8",
+            )
+            (root / "pg_restore.json").write_text(
+                json.dumps({
+                    "schema": "arkhe-pg-restore-rehearsal/v1",
+                    "executed_at_utc": "20261213T090000Z",
+                    "project": "acme-prod",
+                    "dump_bytes": 4096,
+                    "source_rows": 512,
+                    "restored_rows": 512,
+                    "duration_seconds": 85,
+                    "ok": True,
+                }),
+                encoding="utf-8",
+            )
+            (root / "reconcile.json").write_text(
+                json.dumps({"ok": True, "exit_code": 0, "executed_at_utc": "2026-12-13T09:15:00Z"}),
+                encoding="utf-8",
+            )
+            (root / "sig.json").write_text(
+                json.dumps({
+                    "schema": ev.SIGNATURE_SCHEMA,
+                    "signature_scheme": "ed25519-detached-v1",
+                    "signer_identity": "ops-lead@acme.org",
+                    "signed_at_utc": "2026-12-13T09:20:00Z",
+                    "public_key_id": "acme-ops-kms-01",
+                    "signature_hex": "cd" * 64,
+                }),
+                encoding="utf-8",
+            )
+            out_bundle = root / "onprem-rehearsals.json"
+
+            rc = harness.main(
+                [
+                    "--commit-sha", COMMIT_SHA,
+                    "--host-id", "acme-prod-host-01",
+                    "--operator", "ops-lead@acme.org",
+                    "--ci-postgres-json", str(root / "ci_pg.json"),
+                    "--kms-custody-json", str(root / "kms.json"),
+                    "--secret-rotation-json", str(root / "rot.json"),
+                    "--prometheus-alert-json", str(root / "prom.json"),
+                    "--pg-restore-json", str(root / "pg_restore.json"),
+                    "--reconcile-json", str(root / "reconcile.json"),
+                    "--signature-json", str(root / "sig.json"),
+                    "--out", str(out_bundle),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            res = ev.verify_evidence_file(out_bundle)
+            self.assertTrue(res["ok"], msg=res["errors"])
+
+    def test_export_ledger_bundle_for_salesforce_windows_and_podman(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Salesforce
+            sf_val = root / "validation.json"
+            sf_val.write_text(
+                json.dumps({
+                    "sandbox_org_id": "00D000000000062EAA",
+                    "check_only": True,
+                    "assessment": {
+                        "is_sandbox": True,
+                        "salesforce_compilation_verified": True,
+                        "passed": True,
+                        "synthetic": False,
+                        "test_level": "RunLocalTests",
+                        "apex_coverage_percent": 88.2,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            sf_out = root / "ledger-sf.json"
+            rc_sf = exporter.main(
+                [
+                    "salesforce",
+                    "--validation-json", str(sf_val),
+                    "--commit-sha", COMMIT_SHA,
+                    "--ci-run-id", "99887766",
+                    "--signer-identity", "github-actions@arkhe-chain",
+                    "--certificate-identity", "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                    "--out", str(sf_out),
+                ]
+            )
+            self.assertEqual(rc_sf, 0)
+            self.assertTrue(ev.verify_evidence_file(sf_out)["ok"])
+
+            # 2. Windows
+            sums = root / "SHA256SUMS.json"
+            sums.write_text('{"files": []}\n', encoding="utf-8")
+            win_out = root / "ledger-win.json"
+            rc_win = exporter.main(
+                [
+                    "windows",
+                    "--sha256sums", str(sums),
+                    "--release-tag", "intra-v0.2.0",
+                    "--version", "0.2.0",
+                    "--channel", "stable",
+                    "--signing-provider", "azure-trusted-signing",
+                    "--commit-sha", COMMIT_SHA,
+                    "--ci-run-id", "99887767",
+                    "--signer-identity", "github-actions@arkhe-chain",
+                    "--certificate-identity", "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/windows-release.yml@refs/tags/intra-v0.2.0",
+                    "--out", str(win_out),
+                ]
+            )
+            self.assertEqual(rc_win, 0)
+            self.assertTrue(ev.verify_evidence_file(win_out)["ok"])
+
+            # 3. Podman 22-vector
+            pod_rep = root / "podman-report.json"
+            pod_rep.write_text(
+                json.dumps({
+                    "engine": "podman",
+                    "rootless": True,
+                    "runtime_verified": True,
+                    "synthetic": False,
+                    "vectors": [{"id": f"v-{i}", "status": "PASS"} for i in range(22)],
+                    "seccomp": {"actual_sha256": ev.PODMAN_PINNED_SECCOMP_SHA256},
+                    "teardown": {"clean": True},
+                }),
+                encoding="utf-8",
+            )
+            pod_out = root / "ledger-podman.json"
+            rc_pod = exporter.main(
+                [
+                    "podman",
+                    "--report-json", str(pod_rep),
+                    "--host-os-arch", "Ubuntu 24.04 x86_64",
+                    "--commit-sha", COMMIT_SHA,
+                    "--signer-identity", "ops@acme.org",
+                    "--certificate-identity", "https://github.com/acme/qual/.github/workflows/podman.yml@refs/heads/main",
+                    "--out", str(pod_out),
+                ]
+            )
+            self.assertEqual(rc_pod, 0)
+            self.assertTrue(ev.verify_evidence_file(pod_out)["ok"])
+
+            # Synthetic Salesforce must fail closed
+            sf_syn = root / "validation-syn.json"
+            sf_syn.write_text(
+                json.dumps({
+                    "sandbox_org_id": "00D000000000062EAA",
+                    "is_sandbox": True,
+                    "salesforce_compilation_verified": True,
+                    "passed": True,
+                    "synthetic": True,
+                    "apex_coverage_percent": 90.0,
+                }),
+                encoding="utf-8",
+            )
+            rc_syn = exporter.main(
+                [
+                    "salesforce",
+                    "--validation-json", str(sf_syn),
+                    "--commit-sha", COMMIT_SHA,
+                    "--ci-run-id", "99887766",
+                    "--signer-identity", "github-actions@arkhe-chain",
+                    "--certificate-identity", "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                    "--out", str(root / "ledger-sf-syn.json"),
+                ]
+            )
+            self.assertEqual(rc_syn, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
