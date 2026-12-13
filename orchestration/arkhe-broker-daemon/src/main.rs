@@ -9,12 +9,13 @@ use arkhe_barrier::{container::OsPreemptionDriver, MediatedGrant};
 use arkhe_broker_daemon::{
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, BrokerEffectExecutor, ProcessOutcome},
-    kill_switch::{serve_unix_socket, KillSwitchController},
+    kill_switch::{serve_unix_socket_with_shutdown, KillSwitchController},
     queue::{LeasedBrokerJob, PgBrokerDispatchStore},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
 };
 use arkhe_core::Digest32;
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
+use arkhe_supervisor::{BackoffPolicy, WorkerSupervisor};
 use async_trait::async_trait;
 use clap::Parser;
 use ed25519_dalek::SigningKey;
@@ -140,13 +141,21 @@ async fn run() -> Result<(), String> {
         InitialKillSwitchMode::Halted,
     )?);
     let driver = Arc::new(OsPreemptionDriver);
-    let _ks_task = serve_unix_socket(
+    let drain_timeout_secs = std::env::var("ARKHE_SHUTDOWN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(15);
+    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(drain_timeout_secs));
+
+    let ks_task = serve_unix_socket_with_shutdown(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
         driver.clone(),
+        supervisor.shutdown_token(),
     )
     .await?;
+    supervisor.track("ks_task", ks_task);
 
     // 4. Recover in-flight checkpoints from arkhe-state and start async reconciler.
     let reconciler = Arc::new(ReconcilerWorker::new(
@@ -156,19 +165,24 @@ async fn run() -> Result<(), String> {
         config.state_path.clone(),
         config.max_reconcile_attempts,
     ));
-    let recovered = reconciler.recover_on_startup().await?;
+    let recovered = match reconciler.recover_on_startup().await {
+        Ok(recovered) => recovered,
+        Err(err) => {
+            let _ = supervisor.drain().await;
+            return Err(err);
+        }
+    };
     println!(
         "{{\"event\":\"broker_daemon_started\",\"uid\":{uid},\"recovered_uncertain\":{}}}",
         recovered.len()
     );
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let _reconcile_task = reconciler.clone().spawn_loop(
-        Duration::from_millis(config.reconcile_interval_ms),
-        shutdown_rx,
-    );
+    let reconcile_interval = Duration::from_millis(config.reconcile_interval_ms);
+    reconciler
+        .clone()
+        .spawn_supervised(&mut supervisor, reconcile_interval);
 
-    // 5. Run broker dispatch loop.
+    // 5. Run broker dispatch loop under WorkerSupervisor.
     let daemon = BrokerDaemon::new(
         config,
         store,
@@ -179,33 +193,67 @@ async fn run() -> Result<(), String> {
     );
 
     if args.once {
-        let outcome = daemon.process_one(unix_now()).await?;
+        let result = daemon.process_one(unix_now()).await;
+        let report = supervisor.drain().await;
+        if !report.is_clean() {
+            tracing::warn!(
+                panicked = ?report.panicked,
+                timed_out = ?report.timed_out,
+                "broker daemon oneshot drain completed with warnings"
+            );
+        }
+        let outcome = result?;
         println!("{{\"event\":\"oneshot_complete\",\"outcome\":\"{outcome:?}\"}}");
-        let _ = shutdown_tx.send(true);
         return Ok(());
     }
 
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                let _ = shutdown_tx.send(true);
-                break;
-            }
-            res = daemon.process_one(unix_now()) => {
-                match res {
-                    Ok(ProcessOutcome::Idle) => {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    Ok(outcome) => {
-                        println!("{{\"event\":\"job_processed\",\"outcome\":\"{outcome:?}\"}}");
-                    }
-                    Err(err) => {
-                        eprintln!("arkhe-broker-daemon dispatch error: {err}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+    let backoff = BackoffPolicy::new(Duration::from_millis(500), Duration::from_secs(30));
+    supervisor.spawn("dispatch_loop", move |shutdown| async move {
+        let mut backoff_state = backoff.state();
+        while !shutdown.is_cancelled() {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    break;
+                }
+                res = daemon.process_one(unix_now()) => {
+                    match res {
+                        Ok(ProcessOutcome::Idle) => {
+                            backoff_state.reset();
+                            if backoff.sleep_or_shutdown(Duration::from_millis(250), &shutdown).await {
+                                break;
+                            }
+                        }
+                        Ok(outcome) => {
+                            backoff_state.reset();
+                            println!("{{\"event\":\"job_processed\",\"outcome\":\"{outcome:?}\"}}");
+                        }
+                        Err(err) => {
+                            let delay = backoff_state.next_delay();
+                            tracing::warn!(
+                                worker = "dispatch_loop",
+                                attempt = backoff_state.attempts(),
+                                backoff_ms = delay.as_millis() as u64,
+                                error = %err,
+                                "arkhe-broker-daemon dispatch error; backing off"
+                            );
+                            if backoff.sleep_or_shutdown(delay, &shutdown).await {
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
+    });
+
+    let report = supervisor.wait_for_shutdown_and_drain().await;
+    if !report.is_clean() {
+        tracing::warn!(
+            completed = ?report.completed,
+            panicked = ?report.panicked,
+            timed_out = ?report.timed_out,
+            "arkhe-broker-daemon drain finished with warnings"
+        );
     }
     Ok(())
 }

@@ -35,8 +35,43 @@ fn metrics() -> &'static PrometheusHandle {
             "arkhe_gate_decisions_total",
             "Citation support gate outcomes, independent of HTTP journal success"
         );
+        metrics::describe_gauge!(
+            "arkhe_ask_outbox_pending_rows",
+            "Number of unpublished rows pending in ask_verified_outbox"
+        );
+        metrics::describe_gauge!(
+            "arkhe_ask_kafka_offset_lag",
+            "Lag in offsets between Kafka partition latest offset and durable cursor"
+        );
+        metrics::describe_counter!(
+            "arkhe_ask_worker_retries_total",
+            "Total retry attempts by arkhe-ask background workers"
+        );
         handle
     })
+}
+
+/// Record the current count of unpublished rows in `ask_verified_outbox`.
+pub fn set_outbox_pending_rows(pending: u64) {
+    metrics::gauge!("arkhe_ask_outbox_pending_rows").set(pending as f64);
+    arkhe_supervisor::record_worker_lag("proof_outbox", "outbox_pending_rows", pending);
+}
+
+/// Record the current Kafka partition offset lag for the proof outbox consumer.
+pub fn set_kafka_offset_lag(lag: u64) {
+    metrics::gauge!("arkhe_ask_kafka_offset_lag").set(lag as f64);
+    arkhe_supervisor::record_worker_lag("proof_outbox", "kafka_offset_lag", lag);
+}
+
+/// Increment low-cardinality worker retry counter (`phase` must be a static label).
+pub fn record_worker_retry(phase: &'static str) {
+    metrics::counter!(
+        "arkhe_ask_worker_retries_total",
+        "worker" => "proof_outbox",
+        "phase" => phase
+    )
+    .increment(1);
+    arkhe_supervisor::record_worker_retry("proof_outbox", phase);
 }
 pub fn instrument(app: Router) -> Router {
     let handle = metrics().clone();
@@ -153,17 +188,7 @@ pub async fn init() -> Result<Option<SdkTracerProvider>, String> {
     }
 }
 pub async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("SIGTERM handler");
-        tokio::select! {_=tokio::signal::ctrl_c()=>{},_=terminate.recv()=>{}}
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    arkhe_supervisor::shutdown_signal().await;
 }
 
 /// Whitelisted W3C metadata only; it is persisted independently of proof commitments.
