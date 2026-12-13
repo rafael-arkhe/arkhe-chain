@@ -3,13 +3,18 @@
 
 use arkhe_core::{hash_blake3, to_canonical_cbor};
 use arkhe_openclaw::bft::{
-    BFT_APPROVAL_RECEIPT_DOMAIN, BFT_VOTE_DOMAIN, EQUIVOCATION_PROOF_DOMAIN,
-    QUORUM_CERTIFICATE_DOMAIN, VALIDATOR_SET_DOMAIN,
+    BFT_VOTE_DOMAIN, EQUIVOCATION_PROOF_DOMAIN, QUORUM_CERTIFICATE_DOMAIN, VALIDATOR_SET_DOMAIN,
+};
+use arkhe_openclaw::gate::{
+    HUMAN_QUORUM_ATTESTATION_DOMAIN, HUMAN_QUORUM_DOMAIN, HUMAN_QUORUM_REGISTRY_DOMAIN,
+    SIGNED_GOVERNANCE_ENVELOPE_DOMAIN, SIGNED_GOVERNANCE_ENVELOPE_RECEIPT_DOMAIN,
+    SIGNED_GOVERNANCE_ENVELOPE_VERSION,
 };
 use arkhe_openclaw::gate::{
     HUMAN_QUORUM_ATTESTATION_DOMAIN, HUMAN_QUORUM_DOMAIN, HUMAN_QUORUM_REGISTRY_DOMAIN,
 };
 use arkhe_openclaw::proposal::{ProposalScope, SelfImprovementProposal, PROPOSAL_HASH_DOMAIN};
+use arkhe_openclaw::reputation::{JAILED_SET_ROOT_DOMAIN, REPUTATION_STATE_ROOT_DOMAIN};
 
 #[test]
 fn test_openclaw_domain_separator_constants_are_canonical() {
@@ -29,7 +34,7 @@ fn test_openclaw_domain_separator_constants_are_canonical() {
     );
     assert_eq!(
         BFT_APPROVAL_RECEIPT_DOMAIN,
-        "ARKHE:OPENCLAW:BFT_APPROVAL_RECEIPT:v1"
+        "ARKHE:OPENCLAW:BFT_APPROVAL_RECEIPT:v2"
     );
     assert_eq!(
         HUMAN_QUORUM_REGISTRY_DOMAIN,

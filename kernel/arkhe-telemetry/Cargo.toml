@@ -7,13 +7,12 @@ description = "Shared OpenTelemetry OTLP trace export, structured JSON logging, 
 
 [features]
 default = []
+http = ["axum"]
 axum = [
     "dep:axum",
-    "dep:axum-prometheus",
-    "dep:metrics",
+    "dep:arkhe-observability",
     "dep:metrics-exporter-prometheus",
 ]
-http = ["axum"]
 
 [dependencies]
 opentelemetry = "0.33"
@@ -25,9 +24,8 @@ tracing = "0.1"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 
+arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false, features = ["axum"], optional = true }
 axum = { version = "0.8", optional = true }
-axum-prometheus = { version = "0.10.1", optional = true }
-metrics = { version = "0.24", optional = true }
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, optional = true }
 
 [dev-dependencies]
