@@ -47,6 +47,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+# Optional: kms-aws (AWS KMS SigV4 signing adapter)
+hex = { workspace = true, optional = true }
+hmac = { version = "0.12", optional = true }
+
 # Optional: x509 (native ICP-Brasil X.509 & CRL/OCSP validation)
 const-oid = { version = "0.9", optional = true }
 der = { version = "0.7", features = ["alloc", "derive", "oid", "pem"], optional = true }
@@ -62,17 +66,13 @@ x509-cert = { version = "0.2", features = ["std", "pem"], optional = true }
 x509-ocsp = { version = "0.2", optional = true }
 
 # Optional: psp-http (rustls mTLS HTTP client for BCB Pix API v2.10.0)
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 rustls-pki-types = { version = "1", optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider"], optional = true }
 
 # Optional: hsm-pkcs11 (PKCS#11 HSM signing adapter)
 cryptoki = { version = "0.10", optional = true }
-
-# Optional: kms-aws (AWS KMS SigV4 signing adapter)
-hex = { workspace = true, optional = true }
-hmac = { version = "0.12", optional = true }
 
 [dev-dependencies]
 rand_core = { version = "0.6", features = ["getrandom"] }

@@ -246,8 +246,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
     client_roots
         .add(CertificateDer::from(ca_der.clone()))
         .unwrap();
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
             .build()
@@ -501,8 +500,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
     client_roots
         .add(CertificateDer::from(ca_der.clone()))
         .unwrap();
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
             .build()
