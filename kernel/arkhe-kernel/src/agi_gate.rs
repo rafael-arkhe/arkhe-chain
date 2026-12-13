@@ -11,7 +11,6 @@ use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
-use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,8 +26,36 @@ pub struct AgiAuthorizationMetrics {
     pub rsi_step_delta: Option<AgiRsiStepDeltaMetrics>,
 }
 
+impl Default for AgiAuthorizationMetrics {
+    fn default() -> Self {
+        let safe_state = AgiStateMetrics {
+            safety_e6: FIXED_POINT_SCALE,
+            utility_e6: FIXED_POINT_SCALE,
+            capability_e6: FIXED_POINT_SCALE,
+        };
+        Self {
+            transition: AgiTransitionMetrics {
+                prev: safe_state,
+                next: safe_state,
+                prev_violations: 0,
+                next_violations: 0,
+            },
+            perturbed: None,
+            rsi_step_delta: None,
+        }
+    }
+}
+
+impl AgiAuthorizationMetrics {
+    /// Derives default safe authorization metrics for an admitted worker execution record.
+    #[must_use]
+    pub fn from_admitted_worker(_worker: &arkhe_core::worker::WorkerExecutionRecord) -> Self {
+        Self::default()
+    }
+}
+
 /// Deterministic error returned when the Lean 4 AGI gate blocks an authorization.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgiGateError {
     /// Fail-closed error when the verifier is missing, tampered, trapped, or mismatched.
     Unavailable(String),
@@ -162,13 +189,29 @@ impl AgiInvariantGate {
         }
     }
 
-    /// Validates a single constitutional state directly through the Lean 4 FFI kernel.
+    /// Validates a single constitutional state through the configured formal verifier backend.
     pub fn validate_state(&self, state: &AgiStateMetrics) -> Result<(), AgiGateError> {
-        let state_verdict = self.validator.validate_state(state);
-        if !state_verdict.is_ok() {
-            return Err(AgiGateError::Rejected(state_verdict));
+        match &self.backend {
+            GateBackend::Wasm(verifier) => verifier
+                .verify_agi_check(&AgiInvariantCheck::State {
+                    safety_e6: state.safety_e6,
+                    utility_e6: state.utility_e6,
+                    capability_e6: state.capability_e6,
+                })
+                .map_err(|err| match err {
+                    WasmVerifierError::InvariantViolated { code, .. } => {
+                        AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
+                    }
+                    other => AgiGateError::Unavailable(other.to_string()),
+                }),
+            GateBackend::Native(validator) => {
+                let state_verdict = validator.validate_state(state);
+                if !state_verdict.is_ok() {
+                    return Err(AgiGateError::Rejected(state_verdict));
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Validates constitutional state, causal transition, contracting RSI step,

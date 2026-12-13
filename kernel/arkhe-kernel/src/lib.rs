@@ -407,30 +407,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
     }
 
-    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate,
-    /// checking `policy.policy_id` scope first before falling back on `NoCapability` to
-    /// `intent.target` / `"*"` via [`Self::check_work_capability`]. An expired capability
-    /// in any checked scope always fails closed as `Expired`.
-    pub fn check_work_capability_for_policy(
-        &self,
-        intent: &WorkIntent,
-        policy: &PolicyBinding,
-        now: u64,
-    ) -> GateDecision {
-        let action = intent_action_name(&intent.intent_type);
-        match self.capability_gate.decide(
-            intent.requested_by.as_str(),
-            action,
-            policy.policy_id.as_str(),
-            now,
-        ) {
-            GateDecision::Deny {
-                reason: DenyReason::NoCapability,
-            } => self.check_work_capability(intent, now),
-            other => other,
-        }
-    }
-
     /// Read-only observation of the external safety plane E-stop state.
     pub fn safety_state(&self) -> EStopState {
         self.safety_state
@@ -640,7 +616,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             worker,
             policy,
             evidence,
-            &agi_gate::AgiAuthorizationMetrics::default(),
+            metrics,
             None,
         )
         .await
@@ -761,7 +737,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             worker,
             policy,
             evidence,
-            &agi_gate::AgiAuthorizationMetrics::default(),
+            metrics,
             Some(now),
         )
         .await
@@ -773,7 +749,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker: &WorkerExecutionRecord,
         policy: &PolicyBinding,
         evidence: &E,
-        _metrics: &agi_gate::AgiAuthorizationMetrics,
+        metrics: &agi_gate::AgiAuthorizationMetrics,
         now: Option<i64>,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {

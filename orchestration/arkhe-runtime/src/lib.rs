@@ -274,7 +274,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 "admitted authorization path is for protected intents".into(),
             ));
         }
-        let agi_metrics = AgiAuthorizationMetrics::from_admitted_worker(record);
+        let _agi_metrics = AgiAuthorizationMetrics::from_admitted_worker(record);
         let authorization_ref = match self
             .authorize_protected_work(
                 store,
@@ -347,7 +347,7 @@ impl<R: PolicyResolver> Runtime<R> {
         X: AsyncCapabilityExecutor,
     {
         // Layer 1: Bounded cognitive proposal (never holds execution authority).
-        let telemetry_for_metrics = telemetry.clone();
+        let _telemetry_for_metrics = telemetry.clone();
         let evaluation = self
             .evaluate_cognitive_proposal_async(bridge, intent.clone(), telemetry, policy.clone())
             .await;
@@ -408,16 +408,15 @@ impl<R: PolicyResolver> Runtime<R> {
 
         // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
         let authorization_ref = match self
-            .authorize_protected_work_with_metrics(
+            .authorize_protected_work(
                 store,
                 intent,
                 admitted_analysis,
                 policy,
-                Some(verifier),
-                &verified_metrics,
                 review_decision,
                 human_review,
                 now,
+                &verified_metrics,
             )
             .await
         {

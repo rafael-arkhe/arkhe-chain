@@ -362,26 +362,6 @@ impl SignedHostTelemetryBundle {
 }
 
 impl AgiStateMetrics {
-    /// Converte para a representação de estado do `arkhe-kernel`.
-    #[must_use]
-    pub const fn to_kernel(self) -> KernelAgiStateMetrics {
-        KernelAgiStateMetrics {
-            safety_e6: self.safety_e6,
-            utility_e6: self.utility_e6,
-            capability_e6: self.capability_e6,
-        }
-    }
-
-    /// Converte a partir da representação de estado do `arkhe-kernel`.
-    #[must_use]
-    pub const fn from_kernel(s: KernelAgiStateMetrics) -> Self {
-        Self {
-            safety_e6: s.safety_e6,
-            utility_e6: s.utility_e6,
-            capability_e6: s.capability_e6,
-        }
-    }
-
     /// Constrói métricas quantizadas a partir de valores `f64`.
     pub fn from_floats(safety: f64, utility: f64, capability: f64) -> Result<Self, AgiBridgeError> {
         Ok(Self {
@@ -400,101 +380,6 @@ impl AgiStateMetrics {
     ) -> Result<Self, AgiBridgeError> {
         let metrics = bundle.verify_and_extract(verifying_key, expected_intent_digest)?;
         Ok(metrics.transition.next.into())
-    }
-
-    /// Deriva métricas do estado AGI a partir de uma proposta cognitiva no host.
-    pub fn from_cognitive_proposal(proposal: &CognitiveProposal) -> Result<Self, AgiBridgeError> {
-        Self::from_execution_and_proposal(None, proposal, None)
-    }
-}
-
-/// Deriva `AgiAuthorizationMetrics` completos no host a partir de um registro de execução
-/// verificado, proposta cognitiva, telemetria e histórico do último estado confirmado.
-pub fn derive_authorization_metrics(
-    record: &WorkerExecutionRecord,
-    proposal: &CognitiveProposal,
-    telemetry: Option<&TelemetryInput>,
-    prior: Option<&CommittedFormalState>,
-) -> Result<AgiAuthorizationMetrics, AgiBridgeError> {
-    let mut next = AgiStateMetrics::from_execution_and_proposal(Some(record), proposal, telemetry)?;
-
-    let (prev, prev_violations) = match prior {
-        Some(committed) => {
-            // Advance capability contractively from committed prior state unless saturation
-            // pushes it over the constitutional ceiling or step bound.
-            let prev_cap = committed.state.capability_e6;
-            let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
-            let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
-            let sat_excess = if proposal.saturation > 0.75 {
-                quantize_e6((proposal.saturation - 0.75) * 0.80)?
-            } else {
-                0
-            };
-            next.capability_e6 = prev_cap.saturating_add(nominal_step).saturating_add(sat_excess);
-            (committed.state, committed.violations)
-        }
-        None => (
-            AgiStateMetrics {
-                safety_e6: 920_000,
-                utility_e6: 880_000,
-                capability_e6: 750_000,
-            },
-            0,
-        ),
-    };
-
-    let next_violations = if next.safety_e6 < MIN_SAFETY_E6
-        || next.utility_e6 < MIN_UTILITY_E6
-        || next.capability_e6 > MAX_CAPABILITY_E6
-    {
-        prev_violations.saturating_add(1)
-    } else {
-        prev_violations
-    };
-
-    Ok(AgiAuthorizationMetrics {
-        transition: AgiTransitionMetrics {
-            prev: prev.to_kernel(),
-            prev_violations,
-            next: next.to_kernel(),
-            next_violations,
-        },
-        perturbed: None,
-        rsi_step_delta: None,
-    })
-}
-
-/// Constrói `AgiAuthorizationMetrics` a partir de um estado verificado e histórico opcional.
-#[must_use]
-pub fn authorization_metrics_from_state(
-    state: AgiStateMetrics,
-    prior: Option<&CommittedFormalState>,
-) -> AgiAuthorizationMetrics {
-    let (prev, prev_violations) = match prior {
-        Some(committed) => (committed.state, committed.violations),
-        None => {
-            // Choose a genesis prior state that satisfies the contracting step for valid
-            // states while preserving exact `next` bounds so any invalid `state` fails in WASM.
-            let prev_cap = state.capability_e6.saturating_sub(50_000).min(750_000);
-            (
-                AgiStateMetrics {
-                    safety_e6: state.safety_e6.clamp(MIN_SAFETY_E6, MAX_CAPABILITY_E6),
-                    utility_e6: state.utility_e6.clamp(MIN_UTILITY_E6, MAX_CAPABILITY_E6),
-                    capability_e6: prev_cap,
-                },
-                0,
-            )
-        }
-    };
-    AgiAuthorizationMetrics {
-        transition: AgiTransitionMetrics {
-            prev: prev.to_kernel(),
-            prev_violations,
-            next: state.to_kernel(),
-            next_violations: prev_violations,
-        },
-        perturbed: None,
-        rsi_step_delta: None,
     }
 }
 

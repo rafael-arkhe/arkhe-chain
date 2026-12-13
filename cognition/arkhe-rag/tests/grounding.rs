@@ -2,9 +2,10 @@ use arkhe_cognition_sdk::Digest32;
 use arkhe_rag::retrieval::{Bm25Index, Document, Hit, HybridRetriever};
 use arkhe_rag::{
     authorized_retrieval, bind_citations, build_response, ground_included, ground_retrieved,
-    Citation, RetrievalChunk,
+    Citation, RetrievalChunk, SignedSnapshotCheckpoint, SnapshotTrust,
 };
 use arkhe_verify_core::mmr::build_root_and_proof;
+use ed25519_dalek::SigningKey;
 
 fn chunk(tenant: &str, reader: &str, content: &str, source: &str) -> RetrievalChunk {
     RetrievalChunk {
@@ -135,6 +136,31 @@ fn hybrid_hit_grounds_and_an_indexed_non_hit_does_not() {
     );
 }
 
+fn sign_snapshot(
+    tenant: &str,
+    leaf_count: usize,
+    root: [u8; 32],
+    seed: u8,
+) -> (SignedSnapshotCheckpoint, SnapshotTrust) {
+    let sk = SigningKey::from_bytes(&[seed; 32]);
+    let checkpoint = SignedSnapshotCheckpoint::sign(
+        tenant,
+        leaf_count,
+        root,
+        1_750_000_000,
+        Some("snapshot-key-1".into()),
+        &sk,
+    )
+    .unwrap();
+    let trust = SnapshotTrust {
+        public_key: sk.verifying_key().to_bytes(),
+        tenant_id: tenant.into(),
+        earliest_issued_at: 1_749_999_000,
+        latest_issued_at: 1_750_001_000,
+    };
+    (checkpoint, trust)
+}
+
 #[test]
 fn included_hit_grounds_and_a_different_root_does_not() {
     let documents = vec![
@@ -164,6 +190,7 @@ fn included_hit_grounds_and_a_different_root_does_not() {
     ];
     let (root, proof) = build_root_and_proof(&leaves, 0).unwrap();
     assert!(!proof.is_empty());
+    let (checkpoint, trust) = sign_snapshot("local", leaves.len(), root, 0x42);
     let (included, _) = ground_included(
         b"q",
         b"a",
@@ -174,11 +201,13 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         0,
         &proof,
-        &root,
+        &checkpoint,
+        &trust,
     )
     .unwrap();
     assert!(included.grounded);
     let (other_root, other_proof) = build_root_and_proof(&leaves, 1).unwrap();
+    let (other_checkpoint, other_trust) = sign_snapshot("local", leaves.len(), other_root, 0x42);
     let (not_this_leaf, _) = ground_included(
         b"q",
         b"a",
@@ -189,7 +218,8 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         1,
         &other_proof,
-        &other_root,
+        &other_checkpoint,
+        &other_trust,
     )
     .unwrap();
     assert!(!not_this_leaf.grounded);
@@ -205,7 +235,8 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         0,
         &flipped,
-        &root,
+        &checkpoint,
+        &trust,
     )
     .unwrap();
     assert!(!rejected.grounded);
@@ -250,7 +281,7 @@ fn empty_hit_and_blank_identity_fail_closed() {
 }
 
 #[test]
-fn zero_mmr_root_is_not_a_checkpoint() {
+fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
     let documents = vec![Document {
         id: "pay".into(),
         text: "pagamento exige aprovacao humana".into(),
@@ -262,6 +293,11 @@ fn zero_mmr_root_is_not_a_checkpoint() {
     }];
     let (root, proof) = build_root_and_proof(&[documents[0].text.as_bytes().to_vec()], 0).unwrap();
     assert_ne!(root, [0u8; 32]);
+    let (checkpoint, trust) = sign_snapshot("local", 1, root, 0x55);
+
+    // Zero root rejected.
+    let mut zero_root = checkpoint.clone();
+    zero_root.root = [0u8; 32];
     assert_eq!(
         ground_included(
             b"q",
@@ -273,7 +309,49 @@ fn zero_mmr_root_is_not_a_checkpoint() {
             "alice",
             0,
             &proof,
-            &[0u8; 32],
+            &zero_root,
+            &trust,
+        )
+        .unwrap_err(),
+        "unauthenticated MMR root"
+    );
+
+    // Forged signature (unsigned/tampered) rejected.
+    let mut forged = checkpoint.clone();
+    forged.signature_hex = "00".repeat(64);
+    assert_eq!(
+        ground_included(
+            b"q",
+            b"a",
+            vec![cite_document(&documents[0])],
+            &index,
+            &hits,
+            "local",
+            "alice",
+            0,
+            &proof,
+            &forged,
+            &trust,
+        )
+        .unwrap_err(),
+        "unauthenticated MMR root"
+    );
+
+    // Untrusted signer key rejected.
+    let (_, rogue_trust) = sign_snapshot("local", 1, root, 0x99);
+    assert_eq!(
+        ground_included(
+            b"q",
+            b"a",
+            vec![cite_document(&documents[0])],
+            &index,
+            &hits,
+            "local",
+            "alice",
+            0,
+            &proof,
+            &checkpoint,
+            &rogue_trust,
         )
         .unwrap_err(),
         "unauthenticated MMR root"

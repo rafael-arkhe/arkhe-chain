@@ -96,6 +96,13 @@ pub enum CitationError {
         claim: String,
         score: f64,
     },
+    SemanticContradiction {
+        claim: String,
+        chunk: String,
+        verdict: NliLabel,
+        entailment_score: f64,
+        contradiction_score: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,7 +470,7 @@ fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
     } else {
         h_words.difference(&p_words).count() as f32 / h_words.len() as f32
     };
-    let neg_mismatch = if has_negation_mismatch(hypothesis, premise) {
+    let neg_mismatch = if (count_negations(hypothesis) % 2) != (count_negations(premise) % 2) {
         1.0
     } else {
         0.0

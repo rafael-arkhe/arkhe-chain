@@ -26,12 +26,12 @@ struct Spy {
 }
 #[async_trait]
 impl ProofJournal for Spy {
-    async fn record(&self, _: &CitationProof) -> Result<(), String> {
+    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail {
             Err("unavailable".into())
         } else {
-            Ok(())
+            Ok(VerifiedEvent::deterministic(proof.clone()).event_id)
         }
     }
 }
@@ -446,7 +446,8 @@ async fn custody_seals_with_kms_and_rfc3161_cms_fails_closed_and_rejects_unsigne
     });
 
     let policy_digest = Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"citation-required-v1");
-    let kms_backend = Arc::new(HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap());
+    let kms_backend =
+        Arc::new(HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap());
     let signer = Arc::new(KmsHsmSigner::new("ask-kms-key-1", kms_pk, kms_backend).unwrap());
     let tsa = Arc::new(
         Rfc3161TsaProvider::new("arkhe-ask-tsa@1", format!("http://{addr}/tsa"), None).unwrap(),
@@ -491,7 +492,10 @@ async fn custody_seals_with_kms_and_rfc3161_cms_fails_closed_and_rejects_unsigne
     {
         let bodies = seen_tsa_bodies.lock().unwrap();
         assert_eq!(bodies.len(), 1);
-        assert!(bodies[0].len() < 128, "TSA request should only carry DER TimeStampReq");
+        assert!(
+            bodies[0].len() < 128,
+            "TSA request should only carry DER TimeStampReq"
+        );
         assert!(!bodies[0].windows(8).any(|w| w == b"tenant-a"));
     }
 
@@ -532,4 +536,3 @@ async fn custody_seals_with_kms_and_rfc3161_cms_fails_closed_and_rejects_unsigne
     // Fail closed when KMS / TSA are unreachable.
     assert!(cfg.seal_event(&ev, &[], issued_at).is_err());
 }
-

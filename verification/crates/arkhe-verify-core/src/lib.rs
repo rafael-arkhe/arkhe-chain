@@ -22,8 +22,6 @@ pub mod error;
 pub mod eth_sig_pilot;
 pub mod federation;
 #[cfg(feature = "full")]
-pub mod federation;
-#[cfg(feature = "full")]
 pub mod gguf;
 #[cfg(feature = "full")]
 pub mod gov;
@@ -37,6 +35,8 @@ pub mod license;
 pub mod memo_reconciliation;
 #[cfg(feature = "full")]
 pub mod mmr;
+#[cfg(feature = "full")]
+pub mod ots;
 #[cfg(feature = "full")]
 pub mod output_proof;
 #[cfg(feature = "full")]

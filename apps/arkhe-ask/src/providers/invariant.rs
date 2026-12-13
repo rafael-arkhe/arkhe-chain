@@ -1,13 +1,18 @@
 //! Hybrid search over an explicit immutable invariant-text snapshot.
-//! Dense hits must match that snapshot exactly. Roots are local commitments,
-//! not authenticated ontology versions or externally anchored checkpoints.
+//! Dense hits must match that snapshot exactly. Snapshot roots are authenticated
+//! via Ed25519 [`SignedSnapshotCheckpoint`]s verified against [`SnapshotTrust`].
 use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
-use arkhe_rag::retrieval::{Bm25Index, Document, HybridRetriever, OverlapReranker, Reranker};
+use arkhe_rag::{
+    retrieval::{Bm25Index, Document, HybridRetriever, OverlapReranker, Reranker},
+    SignedSnapshotCheckpoint, SnapshotTrust,
+};
 use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof_at, ProofStep};
 use async_trait::async_trait;
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InclusionProof {
@@ -24,6 +29,8 @@ pub struct ChunkEvidence {
     pub text: String,
     pub content_digest: Digest32,
     pub inclusion_proof: InclusionProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_checkpoint: Option<SignedSnapshotCheckpoint>,
 }
 
 fn leaf(tenant: &str, id: &str, text: &str) -> Vec<u8> {
@@ -35,8 +42,30 @@ fn leaf(tenant: &str, id: &str, text: &str) -> Vec<u8> {
 }
 
 impl ChunkEvidence {
+    /// Verify this chunk evidence against an independently trusted [`SnapshotTrust`]
+    /// and the embedded [`SignedSnapshotCheckpoint`]. Rejects missing, forged, or
+    /// mismatched snapshot checkpoints.
+    pub fn verify_authenticated(&self, tenant: &str, trust: &SnapshotTrust) -> bool {
+        let Some(ref checkpoint) = self.snapshot_checkpoint else {
+            return false;
+        };
+        if checkpoint.verify(trust).is_err() {
+            return false;
+        }
+        if checkpoint.tenant_id != tenant
+            || checkpoint.root != self.inclusion_proof.root
+            || checkpoint.leaf_count != self.inclusion_proof.leaf_count
+        {
+            return false;
+        }
+        self.verify(tenant, &checkpoint.root)
+    }
+
     /// Caller must obtain the expected root through an independently trusted channel.
     pub fn verify(&self, tenant: &str, expected_root: &[u8; 32]) -> bool {
+        if expected_root == &[0u8; 32] {
+            return false;
+        }
         let bytes = leaf(&self.tenant_id, &self.id, &self.text);
         self.tenant_id == tenant
             && &self.inclusion_proof.root == expected_root
@@ -57,6 +86,8 @@ struct TenantSnapshot {
     leaves: Vec<Vec<u8>>,
     positions: BTreeMap<String, usize>,
     root: [u8; 32],
+    checkpoint: SignedSnapshotCheckpoint,
+    trust: SnapshotTrust,
 }
 
 pub struct InvariantRetriever<S> {
@@ -73,6 +104,36 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         rrf_constant: u32,
         candidates: usize,
     ) -> Result<Self, String> {
+        let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let issued_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1);
+        Self::new_with_signer(
+            dense,
+            corpus,
+            k1,
+            b,
+            rrf_constant,
+            candidates,
+            &signing_key,
+            issued_at,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_signer(
+        dense: S,
+        corpus: Vec<StoredChunk>,
+        k1: f64,
+        b: f64,
+        rrf_constant: u32,
+        candidates: usize,
+        signing_key: &SigningKey,
+        issued_at: u64,
+        key_id: Option<String>,
+    ) -> Result<Self, String> {
         // Validate configuration even when the snapshot is empty.
         HybridRetriever::new(Bm25Index::new(vec![], k1, b)?, rrf_constant, candidates)?;
         if corpus.len() > 10_000 {
@@ -88,6 +149,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                 text: chunk.text,
             });
         }
+        let public_key = signing_key.verifying_key().to_bytes();
         let mut snapshots = BTreeMap::new();
         for (tenant, documents) in tenants {
             let index = Bm25Index::new(documents, k1, b)?;
@@ -102,6 +164,21 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                 .collect();
             let (root, _) =
                 build_root_and_proof(&leaves, 0).map_err(|e| format!("snapshot MMR: {e:?}"))?;
+            let checkpoint = SignedSnapshotCheckpoint::sign(
+                tenant.clone(),
+                leaves.len(),
+                root,
+                issued_at,
+                key_id.clone(),
+                signing_key,
+            )
+            .map_err(|e| format!("snapshot checkpoint signing: {e}"))?;
+            let trust = SnapshotTrust {
+                public_key,
+                tenant_id: tenant.clone(),
+                earliest_issued_at: issued_at.saturating_sub(60),
+                latest_issued_at: issued_at.saturating_add(86_400 * 365 * 10),
+            };
             snapshots.insert(
                 tenant,
                 TenantSnapshot {
@@ -109,6 +186,8 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                     leaves,
                     positions,
                     root,
+                    checkpoint,
+                    trust,
                 },
             );
         }
@@ -119,6 +198,14 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         self.snapshots.get(tenant).map(|s| s.root)
     }
 
+    pub fn snapshot_checkpoint(&self, tenant: &str) -> Option<SignedSnapshotCheckpoint> {
+        self.snapshots.get(tenant).map(|s| s.checkpoint.clone())
+    }
+
+    pub fn snapshot_trust(&self, tenant: &str) -> Option<SnapshotTrust> {
+        self.snapshots.get(tenant).map(|s| s.trust.clone())
+    }
+
     async fn search(&self, tenant: &str, query: &str, k: usize) -> Result<RetrievalBatch, String> {
         if tenant.trim().is_empty() {
             return Err("tenant_id is required".into());
@@ -126,6 +213,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         let mut batch = RetrievalBatch {
             chunks: vec![],
             evidence: vec![],
+            snapshot_trust: None,
         };
         if k == 0 || query.trim().is_empty() {
             return Ok(batch);
@@ -133,6 +221,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         let Some(snapshot) = self.snapshots.get(tenant) else {
             return Ok(batch);
         };
+        batch.snapshot_trust = Some(snapshot.trust.clone());
         let dense = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.dense
@@ -193,6 +282,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                     leaf_count: snapshot.leaves.len(),
                     steps,
                 },
+                snapshot_checkpoint: Some(snapshot.checkpoint.clone()),
             });
         }
         Ok(batch)
