@@ -60,10 +60,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
+      - name: Setup Rust CI (1.96.0 + wasm32 + wasm-pack + rust-cache, sccache disabled)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
+          toolchain: "1.96.0"
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+          tools: wasm-pack
+          enable-sccache: "false"
 
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
@@ -101,10 +104,6 @@ jobs:
             verification/crates/arkhe-verify-wasm/pkg
             apps/arkhe-intra/public/verifier
           key: wasm-verifier-${{ runner.os }}-${{ hashFiles('verification/crates/arkhe-verify-wasm/**', 'verification/crates/arkhe-verify-core/**', 'Cargo.lock', 'rust-toolchain.toml') }}
-
-      - name: Install wasm-pack on cache miss
-        if: steps.cache-wasm.outputs.cache-hit != 'true'
-        uses: taiki-e/install-action@wasm-pack
 
       - name: Install Node dependencies and ensure WASM verifier
         run: |

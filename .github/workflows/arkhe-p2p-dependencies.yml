@@ -24,15 +24,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Install workspace Rust toolchain
-        run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@v2
+      - name: Setup Rust CI (1.100.1 + rust-cache + cargo-deny@0.20.2)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
+          toolchain: "1.100.1"
           workspaces: integration/arkhe-p2p
-      - name: Install pinned dependency policy tool
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny@0.20.2
+          tools: cargo-deny@0.20.2
+          enable-sccache: "false"
       - name: Check advisories, licenses, bans and sources
         # Maintenance advisories remain visible warnings; vulnerabilities,
         # unsoundness, license and source violations still fail the job.

@@ -47,9 +47,11 @@ jobs:
         with: { python-version: '3.12' }
       - run: pip install -r ops/multicloud/evidence/requirements.txt
       - run: python -m unittest discover -s ops/multicloud/tests -v
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
-        with: { components: rustfmt }
-      - uses: Swatinem/rust-cache@v2
+      - name: Setup Rust CI (1.96.0 + rustfmt + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: "1.96.0"
+          components: rustfmt
       - run: cargo test --locked -p arkhe-governance -p arkhe-wormgraph --all-targets
       - run: cargo test --locked -p arkhe-governance --doc
       - name: Fencing and recoverable export against isolated PostgreSQL
