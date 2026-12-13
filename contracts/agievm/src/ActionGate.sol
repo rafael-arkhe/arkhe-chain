@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IChatModel} from "./IChatModel.sol";
 import {IERC1271} from "./IERC1271.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
@@ -21,6 +22,8 @@ contract ActionGate {
     error Unauthorized();
     error InvalidScheme();
     error ReceiptAnchorAlreadySet();
+    error InvalidTrustConfig();
+    error InvalidTrustAttestation();
 
     enum ActionType {
         CHAT,
@@ -59,6 +62,12 @@ contract ActionGate {
         bytes32 skillHash;
     }
 
+    struct TrustAttestation {
+        uint256 trustScore;
+        uint64 lastVerifiedAt;
+        bool attested;
+    }
+
     event ReceiptAnchorBound(address indexed receiptAnchor);
     event PinnedSkillRegistryUpdated(
         address indexed previousRegistry, address indexed newRegistry
@@ -92,6 +101,12 @@ contract ActionGate {
     event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
     event P256StylusVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event Rip7212EnabledUpdated(bool enabled);
+    event TrustDecayConfigUpdated(uint256 lambdaWad, uint256 minEffectiveTrust, bool enabled);
+    event AgentTrustAttested(bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt);
+
+    uint256 public constant TRUST_DECAY_SCALE = 1e18;
+    uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
+    uint256 internal constant MAX_DECAY_X = 42 * 1e18;
 
     bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
@@ -120,6 +135,11 @@ contract ActionGate {
     bool public rip7212Enabled;
 
     mapping(bytes32 => uint256) public lastNonce;
+
+    uint256 public trustDecayLambdaWad;
+    uint256 public minEffectiveTrust;
+    bool public trustEnforcementEnabled;
+    mapping(bytes32 => TrustAttestation) public agentTrust;
 
     constructor(
         ISafetyPlane safetyPlane_,
@@ -190,6 +210,123 @@ contract ActionGate {
         address previous = address(pinnedSkillRegistry);
         pinnedSkillRegistry = pinnedSkillRegistry_;
         emit PinnedSkillRegistryUpdated(previous, address(pinnedSkillRegistry_));
+    }
+
+    /// @notice Configura os parâmetros de decaimento monotônico de confiança em ponto fixo (escala 1e18).
+    /// @dev O decaimento de confiança somente endurece a execução e nunca relaxa o `SafetyPlane`.
+    function setTrustDecayConfig(
+        uint256 lambdaWad_,
+        uint256 minEffectiveTrust_,
+        bool enabled_
+    ) external onlyDeployer {
+        if (enabled_ && lambdaWad_ == 0) {
+            revert InvalidTrustConfig();
+        }
+        trustDecayLambdaWad = lambdaWad_;
+        minEffectiveTrust = minEffectiveTrust_;
+        trustEnforcementEnabled = enabled_;
+        emit TrustDecayConfigUpdated(lambdaWad_, minEffectiveTrust_, enabled_);
+    }
+
+    /// @notice Registra metadados atestados de confiança (`trustScore`, `lastVerifiedAt`) para um signatário.
+    function setAgentTrustAttestation(
+        bytes32 signerKey,
+        uint256 trustScore,
+        uint64 lastVerifiedAt
+    ) external onlyDeployer {
+        if (signerKey == bytes32(0) || lastVerifiedAt == 0 || lastVerifiedAt > block.timestamp) {
+            revert InvalidTrustAttestation();
+        }
+        agentTrust[signerKey] = TrustAttestation({
+            trustScore: trustScore,
+            lastVerifiedAt: lastVerifiedAt,
+            attested: true
+        });
+        emit AgentTrustAttested(signerKey, trustScore, lastVerifiedAt);
+    }
+
+    /// @notice Calcula `exp(-x)` em aritmética determinística de ponto fixo (escala 1e18).
+    /// @dev Usa redução de intervalo `x = k * ln(2) + r` e série de Taylor positiva de `exp(r)`,
+    ///      garantindo monotonicidade não crescente em todo o domínio sem overflow ou underflow.
+    function expNegWad(uint256 x) public pure returns (uint256) {
+        if (x == 0) {
+            return TRUST_DECAY_SCALE;
+        }
+        if (x >= MAX_DECAY_X) {
+            return 0;
+        }
+        uint256 k = x / LN2_WAD;
+        uint256 r = x % LN2_WAD;
+
+        uint256 sum = TRUST_DECAY_SCALE;
+        uint256 term = TRUST_DECAY_SCALE;
+        for (uint256 i = 1; i <= 15; i++) {
+            term = (term * r) / (i * TRUST_DECAY_SCALE);
+            if (term == 0) {
+                break;
+            }
+            sum += term;
+        }
+
+        uint256 expNegR = (TRUST_DECAY_SCALE * TRUST_DECAY_SCALE) / sum;
+        return expNegR >> k;
+    }
+
+    /// @notice Calcula `effective_trust = trust_score * exp(-lambda * days)` em ponto fixo determinístico.
+    /// @dev Sempre satisfaz `effective_trust <= trust_score`, retorna exatamente `trust_score` para `elapsedDays == 0`,
+    ///      e decresce monotonicamente conforme `elapsedDays` cresce para `lambdaWad > 0`.
+    function computeEffectiveTrust(uint256 trustScore, uint256 lambdaWad, uint256 elapsedDays)
+        public
+        pure
+        returns (uint256)
+    {
+        if (trustScore == 0) {
+            return 0;
+        }
+        if (elapsedDays == 0 || lambdaWad == 0) {
+            return trustScore;
+        }
+        if (lambdaWad > MAX_DECAY_X / elapsedDays) {
+            return 0;
+        }
+        uint256 x = lambdaWad * elapsedDays;
+        uint256 factor = expNegWad(x);
+        return Math.mulDiv(trustScore, factor, TRUST_DECAY_SCALE);
+    }
+
+    /// @notice Retorna a confiança efetiva atual de um agente atestado no instante `block.timestamp`.
+    function getEffectiveTrust(bytes32 signerKey) external view returns (uint256) {
+        TrustAttestation storage att = agentTrust[signerKey];
+        if (!att.attested || att.lastVerifiedAt == 0 || att.lastVerifiedAt > block.timestamp) {
+            return 0;
+        }
+        uint256 elapsedDays = (block.timestamp - att.lastVerifiedAt) / 1 days;
+        return computeEffectiveTrust(att.trustScore, trustDecayLambdaWad, elapsedDays);
+    }
+
+    /// @notice Calcula o digest canônico separado por domínio para assinatura com metadados de confiança explícitos.
+    function computeMessageHashWithTrust(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        uint256 trustScore,
+        uint64 lastVerifiedAt
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                block.chainid,
+                address(this),
+                gateVersion,
+                policyId,
+                proposalHash,
+                modelId,
+                nonce,
+                keccak256(prompt),
+                trustScore,
+                lastVerifiedAt
+            )
+        );
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de ação tipada (inclui `actionType`, `dappName` e `skillHash`).
@@ -269,6 +406,14 @@ contract ActionGate {
                 _verifySignature(messageHash, signature, pubkey, signatureScheme);
             if (!validSig) {
                 return _rejected(verifyReason);
+            }
+        }
+
+        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
             }
         }
 
@@ -368,6 +513,14 @@ contract ActionGate {
             }
         }
 
+        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejectedTyped(trustReason);
+            }
+        }
+
         // 3. Verificação monotônica de nonce por signatário + esquema
         if (req.nonce <= lastNonce[signerKey]) {
             return _rejectedTyped(ReasonCodes.REJECTED_REPLAY_NONCE);
@@ -457,6 +610,142 @@ contract ActionGate {
             reply: answer.reply,
             skillHash: req.skillHash
         });
+    }
+
+    /// @notice Executa uma ação com metadados explícitos de confiança atestada (`trustScore`, `lastVerifiedAt`).
+    /// @dev Preserva rigorosamente a ordem M1: `SafetyPlane.evaluateAction` -> assinatura -> decaimento de confiança
+    ///      -> nonce monotônico -> `ModelRegistry.resolve` -> `IChatModel.chat`.
+    function executeActionWithTrust(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme,
+        uint256 trustScore,
+        uint64 lastVerifiedAt
+    ) external returns (GateResult memory result) {
+        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
+
+        // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador, decaimento ou chat())
+        {
+            (bool allowed, bytes32 safetyReason) =
+                safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
+            if (!allowed) {
+                return _rejected(safetyReason);
+            }
+        }
+
+        // 2. Verificação de assinatura sobre digest que vincula trustScore e lastVerifiedAt
+        {
+            bytes32 messageHash = computeMessageHashWithTrust(
+                proposalHash, modelId, nonce, prompt, trustScore, lastVerifiedAt
+            );
+            (bool validSig, bytes32 verifyReason) =
+                _verifySignature(messageHash, signature, pubkey, signatureScheme);
+            if (!validSig) {
+                return _rejected(verifyReason);
+            }
+        }
+
+        // 3. Verificação fail-closed do decaimento monotônico de confiança
+        {
+            (bool trustOk, bytes32 trustReason) = _evaluateTrustScore(trustScore, lastVerifiedAt);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
+        // 4. Verificação monotônica de nonce por signatário + esquema
+        if (nonce <= lastNonce[signerKey]) {
+            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
+        }
+
+        // 5. Resolução do modelo via ModelRegistry
+        address modelAddr = modelRegistry.resolve(modelId);
+        if (modelAddr == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+
+        // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
+        lastNonce[signerKey] = nonce;
+        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(prompt);
+
+        bytes32 replyHash = keccak256(answer.reply);
+        bytes32 receiptHash = keccak256(
+            abi.encode(
+                proposalHash,
+                modelId,
+                nonce,
+                answer.seed,
+                replyHash,
+                gateVersion,
+                policyId,
+                signatureScheme
+            )
+        );
+
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ReceiptAnchored(
+            receiptHash,
+            proposalHash,
+            modelId,
+            answer.seed,
+            replyHash,
+            gateVersion,
+            policyId,
+            signatureScheme
+        );
+
+        if (address(receiptAnchor) != address(0)) {
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, modelId, answer.seed);
+            assert(
+                anchoredSeq > 0 && newMmrRoot != bytes32(0)
+                    && (anchoredSeq == 1 || parentHash != bytes32(0))
+            );
+        }
+
+        return GateResult({
+            approved: true,
+            reasonCode: ReasonCodes.APPROVED,
+            receiptHash: receiptHash,
+            chatSeed: answer.seed,
+            replyHash: replyHash,
+            reply: answer.reply
+        });
+    }
+
+    function _verifyAttestedTrust(bytes32 signerKey)
+        internal
+        view
+        returns (bool ok, bytes32 reasonCode)
+    {
+        if (!trustEnforcementEnabled) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        TrustAttestation storage att = agentTrust[signerKey];
+        if (!att.attested) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        return _evaluateTrustScore(att.trustScore, att.lastVerifiedAt);
+    }
+
+    function _evaluateTrustScore(uint256 trustScore, uint64 lastVerifiedAt)
+        internal
+        view
+        returns (bool ok, bytes32 reasonCode)
+    {
+        if (lastVerifiedAt == 0 || lastVerifiedAt > block.timestamp || trustDecayLambdaWad == 0) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        uint256 elapsedDays = (block.timestamp - lastVerifiedAt) / 1 days;
+        uint256 effectiveTrust = computeEffectiveTrust(trustScore, trustDecayLambdaWad, elapsedDays);
+        if (effectiveTrust < minEffectiveTrust) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        return (true, ReasonCodes.APPROVED);
     }
 
     /// @dev Verifica em modo fail-closed revogação e pin de skill para ações `ActionType.TOOL_CALL`.
