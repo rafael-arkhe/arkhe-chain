@@ -1,16 +1,16 @@
-# Security Model
+# Modelo de Segurança
 
-## Safety
-- no protected transition without verified evidence;
-- cognition has no signing keys;
-- cognition has no direct WormGraph writer;
-- orchestration schedules but cannot authorize;
-- emergency stop is fail-closed.
+## Segurança (Safety)
+- nenhuma transição protegida sem evidência verificada;
+- a cognição não possui chaves de assinatura;
+- a cognição não possui gravador direto no WormGraph;
+- a orquestração agenda, mas não pode autorizar;
+- a parada de emergência é fail-closed.
 
-## Liveness
-Fail-closed is not liveness.
-Recovery requires operator paths, backend redundancy and documented key rotation.
+## Vivacidade (Liveness)
+Fail-closed não é vivacidade.
+A recuperação exige caminhos de operador, redundância de backend e rotação de chaves documentada.
 
-## Important non-claim
-This reference environment does not prove that the Cognition Layer is AGI,
-nor that Dream-RSI, causal world modeling or metacognitive calibration work.
+## Não-alegação importante
+Este ambiente de referência não prova que a Camada de Cognição seja AGI,
+nem que Dream-RSI, modelagem causal de mundo ou calibração metacognitiva funcionem.

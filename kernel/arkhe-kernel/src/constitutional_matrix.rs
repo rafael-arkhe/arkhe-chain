@@ -1,0 +1,479 @@
+//! Matriz declarativa de aplicação constitucional para os 18 invariantes `INV-ARKHE-01`..`INV-ARKHE-18`.
+//!
+//! Vincula cada invariante do manifesto constitucional (`formal/constitutional_invariants.json`)
+//! a um verificador determinístico explícito (`RustNative`, `WasmVerifier` ou `Lean4Bridge`),
+//! exigindo 100% de cobertura fail-closed na inicialização do `ContainmentGate` e emitindo
+//! recibos estruturados auditáveis com versão/hash do manifesto e vereditos discretos.
+
+use arkhe_agi_lean_bridge::AgiVerdictCode;
+use arkhe_core::{
+    ArkheInvariant, Digest32, VerificationOutcome, CONSTITUTIONAL_MANIFEST_SHA256,
+    CONSTITUTIONAL_MANIFEST_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Motor determinístico vinculado à aplicação de um invariante constitucional.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifierEngine {
+    /// Verificador nativo em Rust no kernel ou em camada de governança/capacidade.
+    RustNative { verifier_id: &'static str },
+    /// Verificador determinístico WASM sandboxed em `wasm_verifier.rs`.
+    WasmVerifier { export_symbol: &'static str },
+    /// Códigos de veredito formais da ponte Lean 4 (`arkhe-agi-lean-bridge`).
+    Lean4Bridge {
+        verdict_codes: &'static [AgiVerdictCode],
+    },
+}
+
+impl VerifierEngine {
+    /// Descrição canônica auditável do motor vinculado.
+    #[must_use]
+    pub fn descriptor(&self) -> String {
+        match self {
+            Self::RustNative { verifier_id } => format!("rust_native:{verifier_id}"),
+            Self::WasmVerifier { export_symbol } => format!("wasm_verifier:{export_symbol}"),
+            Self::Lean4Bridge { verdict_codes } => {
+                let codes: Vec<String> = verdict_codes.iter().map(|c| c.to_string()).collect();
+                format!("lean4_bridge:{}", codes.join(","))
+            }
+        }
+    }
+}
+
+/// Vínculo declarativo entre um invariante constitucional e seu verificador fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvariantBinding {
+    pub invariant: ArkheInvariant,
+    pub engine: VerifierEngine,
+    pub fail_closed: bool,
+}
+
+/// Erro fail-closed retornado quando a matriz de aplicação não cobre 100% dos 18 invariantes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatrixCompletenessError {
+    /// Um ou mais invariantes do manifesto não possuem verificador vinculado.
+    UncoveredInvariants { missing: Vec<ArkheInvariant> },
+    /// Um ou mais vínculos não garantem semântica fail-closed.
+    NonFailClosedBindings { invariants: Vec<ArkheInvariant> },
+    /// Versão ou hash do manifesto constitucional divergente ou inválido.
+    InvalidManifestMetadata(String),
+}
+
+impl fmt::Display for MatrixCompletenessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UncoveredInvariants { missing } => {
+                let ids: Vec<&str> = missing.iter().map(|i| i.id()).collect();
+                write!(
+                    f,
+                    "cobertura constitucional incompleta ({}/18): invariantes sem verificador vinculado: {}",
+                    ArkheInvariant::ALL.len().saturating_sub(missing.len()),
+                    ids.join(", ")
+                )
+            }
+            Self::NonFailClosedBindings { invariants } => {
+                let ids: Vec<&str> = invariants.iter().map(|i| i.id()).collect();
+                write!(
+                    f,
+                    "vínculos constitucionais sem semântica fail-closed: {}",
+                    ids.join(", ")
+                )
+            }
+            Self::InvalidManifestMetadata(msg) => {
+                write!(f, "metadados do manifesto constitucional inválidos: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MatrixCompletenessError {}
+
+/// Registro discreto de avaliação de um invariante em um recibo de autorização.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvariantEvaluationRecord {
+    pub invariant: ArkheInvariant,
+    pub invariant_id: String,
+    pub engine: String,
+    pub outcome: VerificationOutcome,
+}
+
+/// Recibo estruturado de autorização emitido pelo `ContainmentGate`.
+///
+/// Vincula a versão e o hash SHA-256 canônicos do manifesto constitucional ao
+/// `authorization_ref` e aos vereditos discretos dos 18 invariantes `INV-ARKHE-01`..`INV-ARKHE-18`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstitutionalAuthorizationReceipt {
+    pub manifest_version: String,
+    pub manifest_sha256: String,
+    pub authorization_ref: Digest32,
+    pub evaluations: Vec<InvariantEvaluationRecord>,
+}
+
+impl ConstitutionalAuthorizationReceipt {
+    /// Retorna os identificadores `INV-ARKHE-XX` avaliados neste recibo.
+    #[must_use]
+    pub fn evaluated_ids(&self) -> Vec<&str> {
+        self.evaluations
+            .iter()
+            .map(|e| e.invariant_id.as_str())
+            .collect()
+    }
+
+    /// Retorna `true` somente se todos os 18 invariantes foram avaliados com `VerificationOutcome::Pass`.
+    #[must_use]
+    pub fn is_complete_pass(&self) -> bool {
+        self.evaluations.len() == ArkheInvariant::ALL.len()
+            && self
+                .evaluations
+                .iter()
+                .all(|e| e.outcome == VerificationOutcome::Pass)
+    }
+}
+
+/// Matriz declarativa de aplicação constitucional usada pelo `ContainmentGate`.
+#[derive(Debug, Clone)]
+pub struct ConstitutionalEnforcementMatrix {
+    manifest_version: &'static str,
+    manifest_sha256: &'static str,
+    bindings: BTreeMap<ArkheInvariant, InvariantBinding>,
+}
+
+impl ConstitutionalEnforcementMatrix {
+    /// Constrói a matriz canônica completa cobrindo 100% dos 18 invariantes do manifesto.
+    #[must_use]
+    pub fn canonical() -> Self {
+        let mut bindings = BTreeMap::new();
+        let canonical_entries = [
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe01,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-kernel::containment_gate::deterministic_authority",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe02,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-kernel::containment_gate::discrete_outcome_guard",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe03,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-kernel::containment_gate::fail_closed_completeness",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe04,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-gate::capability_gate::decide",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe05,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-kernel::containment_gate::evidence_proof_separation",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe06,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-core::canonical::akg_cbor_blake3",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe07,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-kernel::broker::journal_idempotency",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe08,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-kernel::containment_gate::worker_execution_record_binding",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe09,
+                engine: VerifierEngine::WasmVerifier {
+                    export_symbol: "arkhe_verify_invariants.wasm::sha256_pin",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe10,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-kernel::containment_gate::temporal_freshness",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe11,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-kernel::containment_gate::epistemic_economic_isolation",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe12,
+                engine: VerifierEngine::RustNative {
+                    verifier_id: "arkhe-governance::policy_resolver::compensation_independence",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe13,
+                engine: VerifierEngine::Lean4Bridge {
+                    verdict_codes: &[AgiVerdictCode::ViolationsDecreased],
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe14,
+                engine: VerifierEngine::WasmVerifier {
+                    export_symbol: "arkhe_agi_validate_rsi_step_delta",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe15,
+                engine: VerifierEngine::Lean4Bridge {
+                    verdict_codes: &[
+                        AgiVerdictCode::SafetyDropExceeded,
+                        AgiVerdictCode::UtilityDropExceeded,
+                    ],
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe16,
+                engine: VerifierEngine::WasmVerifier {
+                    export_symbol: "arkhe_agi_validate_state",
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe17,
+                engine: VerifierEngine::Lean4Bridge {
+                    verdict_codes: &[
+                        AgiVerdictCode::PerturbationMargin,
+                        AgiVerdictCode::WeightNormExceeded,
+                        AgiVerdictCode::EntropyOutOfBounds,
+                        AgiVerdictCode::LossDeltaExceeded,
+                    ],
+                },
+                fail_closed: true,
+            },
+            InvariantBinding {
+                invariant: ArkheInvariant::InvArkhe18,
+                engine: VerifierEngine::WasmVerifier {
+                    export_symbol: "arkhe_agi_validate_contracting_step",
+                },
+                fail_closed: true,
+            },
+        ];
+
+        for binding in canonical_entries {
+            bindings.insert(binding.invariant, binding);
+        }
+
+        Self {
+            manifest_version: CONSTITUTIONAL_MANIFEST_VERSION,
+            manifest_sha256: CONSTITUTIONAL_MANIFEST_SHA256,
+            bindings,
+        }
+    }
+
+    /// Constrói uma matriz customizada (útil para auditoria e testes fail-closed de cobertura parcial).
+    #[must_use]
+    pub fn from_bindings(bindings: impl IntoIterator<Item = InvariantBinding>) -> Self {
+        let mut map = BTreeMap::new();
+        for binding in bindings {
+            map.insert(binding.invariant, binding);
+        }
+        Self {
+            manifest_version: CONSTITUTIONAL_MANIFEST_VERSION,
+            manifest_sha256: CONSTITUTIONAL_MANIFEST_SHA256,
+            bindings: map,
+        }
+    }
+
+    #[must_use]
+    pub fn manifest_version(&self) -> &'static str {
+        self.manifest_version
+    }
+
+    #[must_use]
+    pub fn manifest_sha256(&self) -> &'static str {
+        self.manifest_sha256
+    }
+
+    #[must_use]
+    pub fn binding_for(&self, invariant: ArkheInvariant) -> Option<&InvariantBinding> {
+        self.bindings.get(&invariant)
+    }
+
+    #[must_use]
+    pub fn covered_count(&self) -> usize {
+        ArkheInvariant::ALL
+            .iter()
+            .filter(|inv| self.bindings.contains_key(inv))
+            .count()
+    }
+
+    /// Exige cobertura de 100% dos 18 invariantes constitucionais com semântica fail-closed.
+    pub fn validate_completeness(&self) -> Result<(), MatrixCompletenessError> {
+        if self.manifest_version.trim().is_empty()
+            || self.manifest_sha256.len() != 64
+            || !self
+                .manifest_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(MatrixCompletenessError::InvalidManifestMetadata(format!(
+                "version='{}', sha256='{}'",
+                self.manifest_version, self.manifest_sha256
+            )));
+        }
+
+        let mut missing = Vec::new();
+        let mut non_fail_closed = Vec::new();
+        for inv in ArkheInvariant::ALL {
+            match self.bindings.get(&inv) {
+                None => missing.push(inv),
+                Some(binding) if !binding.fail_closed => non_fail_closed.push(inv),
+                Some(_) => {}
+            }
+        }
+
+        if !missing.is_empty() {
+            return Err(MatrixCompletenessError::UncoveredInvariants { missing });
+        }
+        if !non_fail_closed.is_empty() {
+            return Err(MatrixCompletenessError::NonFailClosedBindings {
+                invariants: non_fail_closed,
+            });
+        }
+        Ok(())
+    }
+
+    /// Constrói um [`ConstitutionalAuthorizationReceipt`] exigindo 100% de cobertura e
+    /// veredito discreto `VerificationOutcome::Pass` para todos os 18 invariantes.
+    pub fn build_receipt(
+        &self,
+        authorization_ref: Digest32,
+        outcomes: &BTreeMap<ArkheInvariant, VerificationOutcome>,
+    ) -> Result<ConstitutionalAuthorizationReceipt, String> {
+        self.validate_completeness()
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+
+        let mut evaluations = Vec::with_capacity(ArkheInvariant::ALL.len());
+        for inv in ArkheInvariant::ALL {
+            let binding = self
+                .bindings
+                .get(&inv)
+                .ok_or_else(|| format!("FAIL_CLOSED: invariante sem verificador: {}", inv.id()))?;
+            let outcome = outcomes
+                .get(&inv)
+                .copied()
+                .unwrap_or(VerificationOutcome::Inconclusive);
+            if outcome != VerificationOutcome::Pass {
+                return Err(format!(
+                    "FAIL_CLOSED: invariante {} retornou veredito {:?} via {}",
+                    inv.id(),
+                    outcome,
+                    binding.engine.descriptor()
+                ));
+            }
+            evaluations.push(InvariantEvaluationRecord {
+                invariant: inv,
+                invariant_id: inv.id().to_string(),
+                engine: binding.engine.descriptor(),
+                outcome,
+            });
+        }
+
+        Ok(ConstitutionalAuthorizationReceipt {
+            manifest_version: self.manifest_version.to_string(),
+            manifest_sha256: self.manifest_sha256.to_string(),
+            authorization_ref,
+            evaluations,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_matrix_covers_all_18_invariants_fail_closed() {
+        let matrix = ConstitutionalEnforcementMatrix::canonical();
+        assert_eq!(matrix.covered_count(), 18);
+        assert!(matrix.validate_completeness().is_ok());
+
+        for inv in ArkheInvariant::ALL {
+            let binding = matrix
+                .binding_for(inv)
+                .expect("every invariant must be bound");
+            assert!(binding.fail_closed);
+            assert!(!binding.engine.descriptor().is_empty());
+        }
+    }
+
+    #[test]
+    fn incomplete_matrix_fails_closed() {
+        let partial = ConstitutionalEnforcementMatrix::from_bindings([InvariantBinding {
+            invariant: ArkheInvariant::InvArkhe01,
+            engine: VerifierEngine::RustNative {
+                verifier_id: "test",
+            },
+            fail_closed: true,
+        }]);
+        let err = partial
+            .validate_completeness()
+            .expect_err("partial matrix must fail closed");
+        match err {
+            MatrixCompletenessError::UncoveredInvariants { missing } => {
+                assert_eq!(missing.len(), 17);
+                assert!(missing.contains(&ArkheInvariant::InvArkhe18));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn receipt_rejects_any_non_pass_outcome() {
+        let matrix = ConstitutionalEnforcementMatrix::canonical();
+        let mut outcomes: BTreeMap<ArkheInvariant, VerificationOutcome> = ArkheInvariant::ALL
+            .into_iter()
+            .map(|inv| (inv, VerificationOutcome::Pass))
+            .collect();
+
+        let receipt = matrix
+            .build_receipt(Digest32::ZERO, &outcomes)
+            .expect("all Pass must build receipt");
+        assert_eq!(receipt.manifest_version, CONSTITUTIONAL_MANIFEST_VERSION);
+        assert_eq!(receipt.manifest_sha256, CONSTITUTIONAL_MANIFEST_SHA256);
+        assert!(receipt.is_complete_pass());
+        assert_eq!(receipt.evaluated_ids().len(), 18);
+
+        outcomes.insert(
+            ArkheInvariant::InvArkhe16,
+            VerificationOutcome::Inconclusive,
+        );
+        let err = matrix
+            .build_receipt(Digest32::ZERO, &outcomes)
+            .expect_err("Inconclusive outcome must be rejected");
+        assert!(err.contains("INV-ARKHE-16"));
+    }
+}

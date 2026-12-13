@@ -185,7 +185,6 @@ mod halo2_kzg {
                 let c = meta.query_advice(c, Rotation::cur());
                 vec![s * (a.clone() * b.clone() + a + b - c)]
             });
-
             BindingConfig {
                 a,
                 b,
@@ -763,6 +762,8 @@ mod tests {
         let in_d = arkhe_core::hash_blake3(b"in");
         let out_d = arkhe_core::hash_blake3(b"out");
 
+        // Mesmo um payload prefixado com o hash público de (model || in || out)
+        // deve ser rejeitado fail-closed por padrão até que um backend auditado seja injetado.
         let mut forged = Vec::new();
         forged.extend_from_slice(model_commit.as_bytes());
         forged.extend_from_slice(in_d.as_bytes());
@@ -770,16 +771,27 @@ mod tests {
         let mut proof_bytes = arkhe_core::hash_blake3(&forged).as_bytes().to_vec();
         proof_bytes.extend_from_slice(b":halo2_snark");
 
-        let proof = ZkmlProof {
+        let halo2_proof = ZkmlProof {
             proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: model_commit,
+            proof_bytes: proof_bytes.clone(),
+        };
+        assert_eq!(
+            verifier.verify(&halo2_proof, &in_d, &out_d),
+            Err(ZkmlError::UnimplementedProofSystem {
+                proof_system: HALO2_PROOF_SYSTEM.into(),
+            })
+        );
+
+        let risc0_proof = ZkmlProof {
+            proof_system: RISC0_PROOF_SYSTEM.into(),
             model_commitment: model_commit,
             proof_bytes,
         };
-
         assert_eq!(
-            verifier.verify(&proof, &in_d, &out_d),
+            verifier.verify(&risc0_proof, &in_d, &out_d),
             Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: HALO2_PROOF_SYSTEM.into(),
+                proof_system: RISC0_PROOF_SYSTEM.into(),
             })
         );
     }
@@ -839,68 +851,89 @@ mod tests {
             })
         );
     }
-
     #[cfg(feature = "zkml-halo2")]
     #[test]
     fn halo2_backend_verifies_real_kzg_and_rejects_forgeries() {
-        let vk = Halo2KzgZkmlProver::verifying_key_digest();
         let model = arkhe_core::hash_blake3(b"llama3-weights");
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
 
+        let vk = Halo2KzgZkmlProver::verifying_key_digest();
         let proof = Halo2KzgZkmlProver::prove(&model, &in_d, &out_d)
             .expect("prova SNARK Halo2-KZG BN256 real deve ser gerada");
 
-        // Verificador padrão sem lista de permissões falha de forma fechada.
-        assert!(matches!(
-            ZkmlVerifier::new().verify(&proof, &in_d, &out_d),
-            Err(ZkmlError::UnimplementedProofSystem { .. })
-        ));
+        // ZkmlVerifier::new() permanece estritamente fail-closed (FailClosedZkmlBackend)
+        let default_verifier = ZkmlVerifier::new();
+        assert_eq!(
+            default_verifier.verify(&proof, &in_d, &out_d),
+            Err(ZkmlError::UnimplementedProofSystem {
+                proof_system: HALO2_PROOF_SYSTEM.to_string(),
+            })
+        );
 
-        // Lista de permissões com VK confiável aceita prova KZG real.
-        let pinned = ZkmlVerifier::halo2_kzg(vec![vk]);
-        assert!(pinned.verify(&proof, &in_d, &out_d).is_ok());
-
-        // Digest de saída divergente falha na verificação de emparelhamento KZG.
-        let wrong_out = arkhe_core::hash_blake3(b"forged-completion");
-        assert!(matches!(
-            pinned.verify(&proof, &in_d, &wrong_out),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // Prova adulterada falha na verificação de emparelhamento KZG.
-        let mut tampered = proof.clone();
-        let last = tampered.proof_bytes.len() - 1;
-        tampered.proof_bytes[last] ^= 0xFF;
-        assert!(matches!(
-            pinned.verify(&tampered, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // Transcrição BLAKE3 forjada legada (`ARKHE-HALO2-v1`) é rejeitada.
-        let mut legacy_forged = b"ARKHE-HALO2-v1".to_vec();
-        legacy_forged.extend_from_slice(vk.as_bytes());
-        legacy_forged.extend_from_slice(&[0xAA; 64]);
-        let forged_proof = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
-            model_commitment: model,
-            proof_bytes: legacy_forged,
-        };
-        assert!(matches!(
-            pinned.verify(&forged_proof, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // Lista de permissões vazia ou VK não autorizada falha de forma fechada.
+        // Lista de permissões vazia deve sempre falhar de forma fechada
         let empty_allowlist = ZkmlVerifier::halo2_kzg(vec![]);
         assert!(matches!(
             empty_allowlist.verify(&proof, &in_d, &out_d),
             Err(ZkmlError::VerificationFailed { .. })
         ));
 
-        let untrusted_vk = ZkmlVerifier::halo2_kzg(vec![arkhe_core::hash_blake3(b"other-vk")]);
+        // VK não confiável deve ser rejeitada
+        let untrusted_vk = arkhe_core::hash_blake3(b"untrusted-vk");
+        let untrusted_verifier = ZkmlVerifier::halo2_kzg(vec![untrusted_vk]);
         assert!(matches!(
-            untrusted_vk.verify(&proof, &in_d, &out_d),
+            untrusted_verifier.verify(&proof, &in_d, &out_d),
+            Err(ZkmlError::VerificationFailed { .. })
+        ));
+
+        // VK confiável deve aceitar a prova BN256 KZG real
+        let pinned = ZkmlVerifier::halo2_kzg(vec![vk]);
+        assert!(pinned.verify(&proof, &in_d, &out_d).is_ok());
+
+        // Digest de saída divergente deve falhar na verificação de emparelhamento
+        let wrong_out = arkhe_core::hash_blake3(b"forged-completion");
+        assert!(matches!(
+            pinned.verify(&proof, &in_d, &wrong_out),
+            Err(ZkmlError::VerificationFailed { .. })
+        ));
+
+        // Digest de entrada divergente deve falhar na verificação de emparelhamento
+        let wrong_in = arkhe_core::hash_blake3(b"forged-prompt");
+        assert!(matches!(
+            pinned.verify(&proof, &wrong_in, &out_d),
+            Err(ZkmlError::VerificationFailed { .. })
+        ));
+
+        // Digest de modelo divergente deve falhar na verificação de emparelhamento
+        let mut wrong_model_proof = proof.clone();
+        wrong_model_proof.model_commitment = arkhe_core::hash_blake3(b"other-weights");
+        assert!(matches!(
+            pinned.verify(&wrong_model_proof, &in_d, &out_d),
+            Err(ZkmlError::VerificationFailed { .. })
+        ));
+
+        // Adulteração de byte no corpo SNARK deve falhar
+        let mut tampered = proof.clone();
+        let last_idx = tampered.proof_bytes.len() - 1;
+        tampered.proof_bytes[last_idx] ^= 0xFF;
+        assert!(matches!(
+            pinned.verify(&tampered, &in_d, &out_d),
+            Err(ZkmlError::VerificationFailed { .. })
+        ));
+
+        // Payload forjado no antigo formato BLAKE3 deve ser rejeitado
+        let mut blake3_forged = Vec::new();
+        blake3_forged.extend_from_slice(b"ARKHE-HALO2-v1");
+        blake3_forged.extend_from_slice(vk.as_bytes());
+        blake3_forged.extend_from_slice(arkhe_core::hash_blake3(b"tag").as_bytes());
+        blake3_forged.extend_from_slice(&[0xABu8; 48]);
+        let forged_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.to_string(),
+            model_commitment: model,
+            proof_bytes: blake3_forged,
+        };
+        assert!(matches!(
+            pinned.verify(&forged_proof, &in_d, &out_d),
             Err(ZkmlError::VerificationFailed { .. })
         ));
     }
