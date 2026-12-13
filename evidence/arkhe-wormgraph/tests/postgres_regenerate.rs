@@ -2,12 +2,12 @@ use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope},
     Digest32,
 };
-use arkhe_sql::mmr::profile::PROFILE_DIGEST_HEX;
 use arkhe_wormgraph::{
     anchor::{CheckpointTrust, SignedCheckpoint, SignedCheckpointAnchor, WitnessQuorumTrust},
     postgres::PgWormGraph,
     regenerate::{
         rebuild, regenerate_anchored, RegenerationLimits, RegenerationStatus, DEFAULT_STREAM_ID,
+        PROFILE_DIGEST_HEX,
     },
 };
 use ed25519_dalek::{Signer, SigningKey};

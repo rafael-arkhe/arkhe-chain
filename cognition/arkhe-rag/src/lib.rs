@@ -323,15 +323,28 @@ pub fn ground_included_with_checkpoint(
     proof: &[arkhe_verify_core::mmr::ProofStep],
     root: &[u8; 32],
     checkpoint: Option<&SignedSnapshotCheckpoint>,
-    trust: &SnapshotCheckpointTrust,
+    pinned_keys: &[PinnedSnapshotKey],
 ) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
     let checkpoint =
         checkpoint.ok_or("unauthenticated MMR root: missing signed snapshot checkpoint")?;
+    if &checkpoint.root != root {
+        return Err("unauthenticated MMR root: root mismatch");
+    }
     checkpoint
-        .verify(tenant, root, Some(hits.len()), trust)
+        .verify(tenant, hits.len(), pinned_keys)
         .map_err(|_| "unauthenticated MMR root: invalid signed snapshot checkpoint")?;
     ground_included(
-        query, answer, citations, index, hits, tenant, subject, leaf_index, proof, root,
+        query,
+        answer,
+        citations,
+        index,
+        hits,
+        tenant,
+        subject,
+        leaf_index,
+        proof,
+        checkpoint,
+        pinned_keys,
     )
 }
 /// A candidate must be authorized before its bytes are used to assemble a prompt.

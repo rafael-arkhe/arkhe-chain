@@ -8,7 +8,6 @@
 use const_oid::ObjectIdentifier;
 use der::{referenced::OwnedToRef, Decode, Encode};
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
-use num_bigint::BigUint;
 use p256::ecdsa::{
     signature::{hazmat::PrehashVerifier as _, Verifier as _},
     Signature as P256Signature, VerifyingKey as P256VerifyingKey,
@@ -17,7 +16,6 @@ use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
 use rsa::{pkcs1::DecodeRsaPublicKey, traits::PublicKeyParts as _, Pkcs1v15Sign, Pss, RsaPublicKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use spki::SubjectPublicKeyInfoRef;
-use subtle::ConstantTimeEq;
 use x509_cert::{
     crl::CertificateList,
     ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages},
@@ -84,6 +82,13 @@ pub const OID_KP_TIMESTAMPING: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
 /// OID 1.3.6.1.4.1.99999.1 (Arkhe default TSA policy OID)
 const OID_ARKHE_TSA_POLICY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1");
+/// OID 2.5.29.31 (id-ce-cRLDistributionPoints)
+const OID_CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
+/// OID 1.3.6.1.5.5.7.1.1 (id-pe-authorityInfoAccess)
+const OID_AUTHORITY_INFO_ACCESS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.1");
+/// OID 1.3.6.1.5.5.7.48.1 (id-ad-ocsp)
+const OID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1");
 
 /// Verified metadata extracted from an RFC 3161 CMS `TimeStampToken`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -677,6 +682,7 @@ fn verify_sig_with_spki(
     }
 }
 
+#[allow(dead_code)]
 fn check_tsa_eku(leaf: &Certificate) -> Result<(), String> {
     let Some(exts) = &leaf.tbs_certificate.extensions else {
         return Err("TSA leaf certificate missing ExtendedKeyUsage extension".into());
@@ -703,6 +709,7 @@ fn check_tsa_eku(leaf: &Certificate) -> Result<(), String> {
     Err("TSA leaf certificate missing ExtendedKeyUsage (id-kp-timeStamping)".into())
 }
 
+#[allow(dead_code)]
 fn cert_matches_sid(cert: &Certificate, sid: Tlv<'_>) -> Result<bool, String> {
     match sid.tag {
         // IssuerAndSerialNumber ::= SEQUENCE { issuer Name, serialNumber CertificateSerialNumber }
@@ -744,6 +751,7 @@ fn cert_matches_sid(cert: &Certificate, sid: Tlv<'_>) -> Result<bool, String> {
     }
 }
 
+#[allow(dead_code)]
 fn build_ordered_chain_for_signer(
     certs: &[Certificate],
     sid: Tlv<'_>,
@@ -780,6 +788,7 @@ fn build_ordered_chain_for_signer(
     Ok(ordered)
 }
 
+#[allow(dead_code)]
 fn verify_embedded_crls(
     crls: &[CertificateList],
     ordered_chain: &[Certificate],
@@ -826,6 +835,8 @@ fn verify_embedded_crls(
             .ok_or_else(|| "malformed CRL signature bitstring".to_string())?;
         verify_sig_with_spki(
             crl.signature_algorithm.oid,
+            crl.signature_algorithm.parameters.as_ref().map(|p| p.value()),
+            None,
             issuer_cert
                 .tbs_certificate
                 .subject_public_key_info
@@ -1131,7 +1142,7 @@ fn verify_tsa_leaf_eku(leaf: &Certificate) -> Result<(), String> {
             let eku = ExtendedKeyUsage::from_der(ext.extn_value.as_bytes()).map_err(|_| {
                 "malformed ExtendedKeyUsage extension on TSA leaf certificate".to_string()
             })?;
-            if eku.0.iter().any(|oid| *oid == OID_KP_TIMESTAMPING) {
+            if eku.0.contains(&OID_KP_TIMESTAMPING) {
                 return Ok(());
             }
             return Err(
@@ -1320,7 +1331,14 @@ pub fn verify_rfc3161_cms_token_with_crls(
         }
         cursor = crls_tlv.rest;
     }
-    all_crls_der.extend(extra_crls_der.iter().cloned());
+    for extra_crl in extra_crls_der {
+        if crls.len() >= MAX_CMS_CRLS {
+            return Err("CMS SignedData CRL set exceeds bounds".into());
+        }
+        let crl = CertificateList::from_der(extra_crl)
+            .map_err(|_| "malformed extra X.509 CRL DER".to_string())?;
+        crls.push(crl);
+    }
     if certs.is_empty() {
         return Err("RFC 3161 CMS SignedData missing TSA X.509 certificates".into());
     }
@@ -1470,7 +1488,8 @@ pub fn embed_crls_in_cms_token(token_der: &[u8], crls_der: &[Vec<u8>]) -> Result
         cursor = existing_crls.rest;
     }
     for crl in crls_der {
-        let _ = parse_crl_der(crl)?;
+        let _ = CertificateList::from_der(crl)
+            .map_err(|_| "malformed X.509 CRL DER".to_string())?;
         crls_inner.extend_from_slice(crl);
     }
     let signer_infos = expect_tag(cursor, 0x31, "SignedData.signerInfos")?;
@@ -1736,7 +1755,7 @@ pub fn build_p256_tsa_leaf_cert_der(
             parameters: Some(curve_any),
         },
         subject_public_key: BitString::from_bytes(
-            subject_verifying_key.to_encoded_point(false).as_bytes(),
+            subject_verifying_key.to_sec1_point(false).as_bytes(),
         )
         .map_err(|_| "failed to encode P-256 SPKI".to_string())?,
     };
@@ -1843,7 +1862,7 @@ pub fn build_p256_tsa_chain_with_cdp_from_seeds(
         true,
     )
     .map_err(|e| e.to_string())?;
-    let leaf_der = build_p256_tsa_leaf_cert_der(
+    let leaf_der = build_p256_tsa_leaf_cert_der_with_cdp(
         2,
         "Arkhe TSA Signer",
         "Arkhe TSA Root CA",
@@ -1852,12 +1871,13 @@ pub fn build_p256_tsa_chain_with_cdp_from_seeds(
         leaf_key.verifying_key(),
         &root_key,
         true,
+        crl_dp_url,
     )?;
     Ok((root_der, leaf_der))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_p256_tsa_leaf_cert_der(
+fn build_p256_tsa_leaf_cert_der_with_cdp(
     serial: u8,
     subject_cn: &str,
     issuer_cn: &str,
@@ -1893,7 +1913,7 @@ fn build_p256_tsa_leaf_cert_der(
     };
 
     let curve_any = Any::encode_from(&OID_SECP256R1).map_err(|e| e.to_string())?;
-    let pub_bytes = subject_verifying_key.to_encoded_point(false);
+    let pub_bytes = subject_verifying_key.to_sec1_point(false);
     let spki = SubjectPublicKeyInfoOwned {
         algorithm: AlgorithmIdentifierOwned {
             oid: OID_EC_PUBLIC_KEY,
@@ -1933,7 +1953,7 @@ fn build_p256_tsa_leaf_cert_der(
         },
     ];
     if include_tsa_eku {
-        let eku_oid_der = OID_KP_TIME_STAMPING.to_der().map_err(|e| e.to_string())?;
+        let eku_oid_der = OID_KP_TIMESTAMPING.to_der().map_err(|e| e.to_string())?;
         let eku_der = encode_tlv(0x30, &eku_oid_der);
         extensions.push(Extension {
             extn_id: OID_EXT_KEY_USAGE,
@@ -2259,7 +2279,7 @@ mod tests {
                 parameters: Some(curve_any),
             },
             subject_public_key: BitString::from_bytes(
-                subject_vk.to_encoded_point(false).as_bytes(),
+                subject_vk.to_sec1_point(false).as_bytes(),
             )
             .unwrap(),
         };

@@ -603,13 +603,13 @@ impl<
     > AsyncCapabilityExecutor for BrokerRoutedCapabilityExecutor<C, Q>
 {
     async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-        if !is_external_effect_intent(&intent.intent_type) {
+        if arkhe_kernel::classify(&intent.intent_type) != arkhe_kernel::Classification::Protected {
             return self.local_executor.execute(intent).await;
         }
 
         let intent_digest = intent.digest();
         let operation_id = intent.operation_id();
-        let action = intent_action_name(&intent.intent_type).to_owned();
+        let action = arkhe_kernel::intent_action_name(&intent.intent_type).to_owned();
         let scope = self.policy.policy_id.clone();
         let required_channels = vec!["Network".to_owned()];
         let payload = json!({

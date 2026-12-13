@@ -1,14 +1,11 @@
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
-use arkhe_kernel::{
-    AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker, kill_switch_model::EStopState,
-};
+use arkhe_kernel::{kill_switch_model::EStopState, ContainmentGate};
 use arkhe_runtime::{
-    Runtime,
-    ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
+    ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
-        self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
-        load_trust_store_from_json,
+        self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
+        PgBrokerDispatchEnqueue,
     },
     exec_dispatch::{
         ExecAdapterCapabilityExecutor, FencedBrokerDispatchExecutor, RoutedCapabilityExecutor,
@@ -16,14 +13,15 @@ use arkhe_runtime::{
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
-    server::{LiveDispatchPipeline, LiveState, build_router},
+    server::{build_router, LiveDispatchPipeline, LiveState},
     telemetry::init_json_logging,
+    Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
 use arkhe_wormgraph::{
     absence::audit_and_record, postgres::PgWormGraph, retention::RetentionPolicy,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{env, sync::Arc};
 
 /// `audit-expectation <spec.json> [from_window]`: one audit pass. Prints the
@@ -62,18 +60,6 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
         })
     );
     Ok(())
-}
-
-fn env_flag_true(name: &str) -> bool {
-    env::var(name)
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
 }
 
 #[tokio::main]
@@ -121,6 +107,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (policy_resolver, policy) =
         load_runtime_policy_from_env().map_err(std::io::Error::other)?;
     let capability_gate = load_capability_gate_from_env().map_err(std::io::Error::other)?;
+    let containment_gate = ContainmentGate::with_capability_gate(
+        policy_resolver,
+        capability_gate,
+        EStopState::Nominal,
+    );
+    if !containment_gate.capability_gate_enforced() {
+        return Err(
+            "FAIL_CLOSED: ContainmentGate deve ter imposição de capacidades (arkhe-gate) ativa"
+                .into(),
+        );
+    }
     let tenant_id = env::var("ARKHE_TENANT_ID")?;
     let db_url = env::var("DATABASE_URL")?;
     let store = Arc::new(
@@ -171,10 +168,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(std::io::Error::other)?,
     );
-    let dispatch_executor = Arc::new(
-        ExecAdapterCapabilityExecutor::from_env_with_store(store.clone())
-            .map_err(std::io::Error::other)?,
+    let local_executor = ExecAdapterCapabilityExecutor::default_with_store(store.clone());
+    let broker_executor = FencedBrokerDispatchExecutor::new(
+        dispatch_queue,
+        tenant_id.clone(),
+        policy.clone(),
+        vec!["network".into()],
     );
+    let dispatch_executor = Arc::new(RoutedCapabilityExecutor::new(
+        local_executor,
+        broker_executor,
+    ));
     let dispatch_pipeline = Arc::new(LiveDispatchPipeline {
         journal: dispatch_journal,
         executor: dispatch_executor,
@@ -198,16 +202,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
-    let capability_checker = Arc::new(UnixSocketCapabilityChecker::from_env());
     let state = Arc::new(LiveState {
         runtime: Runtime {
-            gate: ContainmentGate::with_capability_gate(
-                policy_resolver,
-                capability_gate,
-                EStopState::Nominal,
-            )
-            .with_agi_gate_binding(AgiGateBinding::from_env_strict())
-            .with_capability_checker(capability_checker),
+            gate: containment_gate,
         },
         store,
         policy,
@@ -223,8 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let app = build_router(state).merge(control_plane_routes);
 
-    let ap2_required = is_ap2_required_from_env();
-    let app = match build_required_ap2_role_router_from_env(&api_token_for_mount, ap2_required)
+    let app = match build_ap2_role_router_from_env(&api_token_for_mount)
         .map_err(std::io::Error::other)?
     {
         Some((role_url, ap2_router)) => {

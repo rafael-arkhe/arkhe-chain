@@ -165,6 +165,75 @@ where
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TaskRsiStepDelta {
+    pub weight_norm_e6: u64,
+    pub loss_before_e6: u64,
+    pub loss_after_e6: u64,
+    pub entropy_e6: u64,
+    pub min_entropy_e6: u64,
+    pub max_entropy_e6: u64,
+    pub max_loss_delta_e6: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAgiMetrics {
+    pub prev_safety_e6: u64,
+    pub prev_utility_e6: u64,
+    pub prev_capability_e6: u64,
+    #[serde(default)]
+    pub prev_violations: u64,
+    pub next_safety_e6: u64,
+    pub next_utility_e6: u64,
+    pub next_capability_e6: u64,
+    #[serde(default)]
+    pub next_violations: u64,
+    #[serde(default)]
+    pub perturbation_radius_e6: Option<u64>,
+    #[serde(default)]
+    pub rsi_step_delta: Option<TaskRsiStepDelta>,
+}
+
+impl TaskAgiMetrics {
+    pub fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
+        let prev = AgiStateMetrics {
+            safety_e6: self.prev_safety_e6,
+            utility_e6: self.prev_utility_e6,
+            capability_e6: self.prev_capability_e6,
+        };
+        let next = AgiStateMetrics {
+            safety_e6: self.next_safety_e6,
+            utility_e6: self.next_utility_e6,
+            capability_e6: self.next_capability_e6,
+        };
+        AgiAuthorizationMetrics {
+            transition: AgiTransitionMetrics {
+                prev,
+                prev_violations: self.prev_violations,
+                next,
+                next_violations: self.next_violations,
+            },
+            perturbed: self
+                .perturbation_radius_e6
+                .map(|radius_e6| AgiPerturbedStateMetrics {
+                    state: next,
+                    radius_e6,
+                }),
+            rsi_step_delta: self.rsi_step_delta.map(|d| AgiRsiStepDeltaMetrics {
+                weight_norm_e6: d.weight_norm_e6,
+                loss_before_e6: d.loss_before_e6,
+                loss_after_e6: d.loss_after_e6,
+                entropy_e6: d.entropy_e6,
+                min_entropy_e6: d.min_entropy_e6,
+                max_entropy_e6: d.max_entropy_e6,
+                max_loss_delta_e6: d.max_loss_delta_e6,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskRunReport {
     pub intent_type: WorkIntentType,
     /// 64 lowercase hex: what is acted on.

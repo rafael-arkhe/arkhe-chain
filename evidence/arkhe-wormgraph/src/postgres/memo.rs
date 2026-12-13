@@ -1,14 +1,18 @@
 //! Durable, tenant-scoped storage of memo observation packages. Consistency is
 //! verified locally; these records do not establish payment authority or truth.
 use super::PgWormGraph;
-use crate::regenerate::{rebuild, OrderedRecordSource};
+use crate::regenerate::{
+    advance_peaks, rebuild, OrderedRecordSource, PROFILE_DIGEST_HEX as CHECKPOINT_PROFILE_HEX,
+};
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     Digest32,
 };
 use arkhe_verify_core::{
     memo_reconciliation::{self, MemoBundle},
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep},
+    mmr::{
+        bag_peaks_v1, build_root_and_proof, profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep,
+    },
     reconciliation::{Decision, Trust},
 };
 use serde::{Deserialize, Serialize};
@@ -145,27 +149,100 @@ impl PgWormGraph {
             causal_parents: vec![],
         };
         self.insert_envelope(&mut tx, &envelope).await?;
-        let raw_hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT record_hash FROM wormgraph_records WHERE tenant_id=$1 ORDER BY append_sequence LIMIT 1000001")
-            .bind(&self.tenant).fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
-        if raw_hashes.len() > 1_000_000 {
-            return Err("graph checkpoint limit exceeded".into());
-        }
-        let hashes: Vec<Digest32> = raw_hashes
-            .into_iter()
-            .map(|v| {
-                v.try_into()
-                    .map(Digest32)
-                    .map_err(|_| "invalid stored hash".to_string())
-            })
-            .collect::<Result<_, _>>()?;
-        let snapshot = rebuild(&hashes).map_err(|e| format!("checkpoint rebuild failed: {e:?}"))?;
-        let profile = hex::decode(PROFILE_DIGEST_HEX).map_err(|e| e.to_string())?;
+        let prev_checkpoint_row = sqlx::query(
+            "SELECT leaf_count, mmr_size, mmr_root, peaks, profile_digest, covered_up_to_hash \
+             FROM mmr_checkpoints \
+             WHERE tenant_id=$1 AND stream_id=$2 \
+             ORDER BY leaf_count DESC \
+             LIMIT 1",
+        )
+        .bind(&self.tenant)
+        .bind(&self.stream_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let (snapshot, covered) = if let Some(prev_row) = prev_checkpoint_row {
+            let prev = super::checkpoint_from_row(&prev_row, &self.tenant, &self.stream_id)?;
+            if prev.leaf_count >= 1_000_000 {
+                return Err("graph checkpoint limit exceeded".into());
+            }
+            let covered_seq: i64 = sqlx::query_scalar(
+                "SELECT append_sequence FROM wormgraph_records \
+                 WHERE tenant_id=$1 AND record_hash=$2",
+            )
+            .bind(&self.tenant)
+            .bind(prev.covered_up_to.0.as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("checkpoint covered record missing from wormgraph_records")?;
+            let remaining_limit = (1_000_001u64 - prev.leaf_count) as i64;
+            let raw_delta: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT record_hash FROM wormgraph_records \
+                 WHERE tenant_id=$1 AND append_sequence > $2 \
+                 ORDER BY append_sequence ASC \
+                 LIMIT $3",
+            )
+            .bind(&self.tenant)
+            .bind(covered_seq)
+            .bind(remaining_limit)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if prev.leaf_count + raw_delta.len() as u64 > 1_000_000 {
+                return Err("graph checkpoint limit exceeded".into());
+            }
+            let delta_hashes: Vec<Digest32> = raw_delta
+                .into_iter()
+                .map(|v| {
+                    v.try_into()
+                        .map(Digest32)
+                        .map_err(|_| "invalid stored hash".to_string())
+                })
+                .collect::<Result<_, _>>()?;
+            let snapshot = advance_peaks(prev.leaf_count, &prev.peaks, &delta_hashes)
+                .map_err(|e| format!("checkpoint advance failed: {e:?}"))?;
+            let covered = delta_hashes
+                .last()
+                .copied()
+                .unwrap_or(prev.covered_up_to)
+                .0
+                .to_vec();
+            (snapshot, covered)
+        } else {
+            let raw_hashes: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT record_hash FROM wormgraph_records \
+                 WHERE tenant_id=$1 \
+                 ORDER BY append_sequence ASC \
+                 LIMIT 1000001",
+            )
+            .bind(&self.tenant)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if raw_hashes.len() > 1_000_000 {
+                return Err("graph checkpoint limit exceeded".into());
+            }
+            let hashes: Vec<Digest32> = raw_hashes
+                .into_iter()
+                .map(|v| {
+                    v.try_into()
+                        .map(Digest32)
+                        .map_err(|_| "invalid stored hash".to_string())
+                })
+                .collect::<Result<_, _>>()?;
+            let snapshot = advance_peaks(0, &[], &hashes)
+                .map_err(|e| format!("checkpoint rebuild failed: {e:?}"))?;
+            let covered = hashes
+                .last()
+                .ok_or("missing checkpoint coverage")?
+                .0
+                .to_vec();
+            (snapshot, covered)
+        };
+        let profile = hex::decode(CHECKPOINT_PROFILE_HEX).map_err(|e| e.to_string())?;
         let peaks: Vec<Vec<u8>> = snapshot.peaks.iter().map(|p| p.0.to_vec()).collect();
-        let covered = hashes
-            .last()
-            .ok_or("missing checkpoint coverage")?
-            .0
-            .to_vec();
         sqlx::query("INSERT INTO mmr_checkpoints(tenant_id,stream_id,leaf_count,mmr_size,mmr_root,peaks,profile_digest,covered_up_to_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(tenant_id,stream_id,leaf_count) DO NOTHING")
             .bind(&self.tenant).bind(&self.stream_id).bind(snapshot.leaf_count as i64).bind(snapshot.mmr_size as i64)
             .bind(snapshot.root.0.to_vec()).bind(&peaks).bind(&profile).bind(&covered)
@@ -283,7 +360,10 @@ impl PgWormGraph {
             leaf_index: index as u64,
             steps,
         };
-        if root != checkpoint.root.0 {
+        let peak_arrays: Vec<[u8; 32]> = checkpoint.peaks.iter().map(|p| p.0).collect();
+        let expected_v1_root =
+            bag_peaks_v1(count as usize, &peak_arrays).map_err(|e| e.to_string())?;
+        if root != expected_v1_root {
             return Err("graph proof root mismatch".into());
         }
         verify_export(&export, &export.graph)?;

@@ -69,8 +69,6 @@ pub struct LiveState {
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
-    pub latest_formal_state: Mutex<Option<crate::lean_bridge::CommittedFormalState>>,
-    pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
 }
 
 type ApiError = HttpApiError;
@@ -756,14 +754,14 @@ async fn federated_work(
     }
     .map_err(|err| {
         let status = match err {
-            FederationError::ProtocolVersionMismatch { .. }
-            | FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,
-            FederationError::FormalVerdictRejected { .. }
-            | FederationError::ContainmentRejected(_) => StatusCode::FORBIDDEN,
-            FederationError::ServiceUnavailable { .. }
-            | FederationError::EvidenceCommitFailed(_)
-            | FederationError::ExecutionFailed(_)
-            | FederationError::ReceiptVerificationFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
+            crate::federation::FederationError::ProtocolVersionMismatch { .. }
+            | crate::federation::FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,
+            crate::federation::FederationError::FormalVerdictRejected { .. }
+            | crate::federation::FederationError::ContainmentRejected(_) => StatusCode::FORBIDDEN,
+            crate::federation::FederationError::ServiceUnavailable { .. }
+            | crate::federation::FederationError::EvidenceCommitFailed(_)
+            | crate::federation::FederationError::ExecutionFailed(_)
+            | crate::federation::FederationError::ReceiptVerificationFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
         };
         HttpApiError::new(
             status,
