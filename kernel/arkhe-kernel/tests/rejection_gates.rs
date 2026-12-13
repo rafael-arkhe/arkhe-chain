@@ -142,7 +142,7 @@ fn every_protected_intent_requires_admitted_evidence_before_policy() {
         assert!(matches!(
             gate.authorize(&intent, Some(&worker(&intent)), &policy()),
             AuthorizationDecision::Reject { reason }
-                if reason == "integration requires admitted evidence lookup"
+                if reason.contains("admitted evidence")
         ));
     }
 }

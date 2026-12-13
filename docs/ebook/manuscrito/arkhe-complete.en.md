@@ -1468,7 +1468,7 @@ or an incompatible source snapshot.
 Use a small object to examine the teaching canonicalizer:
 
 ```python
-canonical({'b': 1, 'a': 2}) == b'{"a":2,"b":1}'
+canonical({"b": 1, "a": 2}) == b'{"a":2,"b":1}'
 ```
 
 Key sorting and compact separators produce the same bytes when transport key
@@ -3206,7 +3206,7 @@ recorded source column, and unknown lineage is rejected.
 ```python
 def memory_read(value, lineage, allowed_columns):
     if lineage is None or not set(lineage).issubset(set(allowed_columns)):
-        raise ValueError('memory lineage denied')
+        raise ValueError("memory lineage denied")
     return value
 ```
 

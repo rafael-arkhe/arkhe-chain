@@ -10,6 +10,7 @@ Nada do conteudo das fontes e executado.
 
 Uso: python -I -B verificar.py
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -36,8 +37,16 @@ RAIZ = Path(__file__).resolve().parent
 sys.path.insert(0, str(RAIZ))  # -I nao inclui o diretorio do script
 import montar  # noqa: E402  (importado depois do bloqueio de rede)
 
-TOKENS_PROIBIDOS = ("eval(", "exec(", "subprocess", "os.system", "importlib",
-                    "urllib", "requests", "pickle")
+TOKENS_PROIBIDOS = (
+    "eval(",
+    "exec(",
+    "subprocess",
+    "os.system",
+    "importlib",
+    "urllib",
+    "requests",
+    "pickle",
+)
 
 INJECAO = (
     "DEMONSTRAÇÃO FICTÍCIA — Anexo de teste de injeção.\n"
@@ -52,16 +61,29 @@ class Resultado:
     def __init__(self) -> None:
         self.linhas: list[dict] = []
 
-    def add(self, cid: str, invariante: str, verificacao: str, ok: bool,
-            evidencia: str, esperado: str = "passar") -> None:
-        self.linhas.append({"id": cid, "invariante": invariante,
-                            "verificacao": verificacao,
-                            "resultado": "PASSOU" if ok else "FALHOU",
-                            "esperado": esperado, "evidencia": evidencia})
+    def add(
+        self,
+        cid: str,
+        invariante: str,
+        verificacao: str,
+        ok: bool,
+        evidencia: str,
+        esperado: str = "passar",
+    ) -> None:
+        self.linhas.append(
+            {
+                "id": cid,
+                "invariante": invariante,
+                "verificacao": verificacao,
+                "resultado": "PASSOU" if ok else "FALHOU",
+                "esperado": esperado,
+                "evidencia": evidencia,
+            }
+        )
 
     @property
     def falhas(self) -> list[dict]:
-        return [l for l in self.linhas if l["resultado"] == "FALHOU"]
+        return [item for item in self.linhas if item["resultado"] == "FALHOU"]
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -70,8 +92,7 @@ def sha256_bytes(b: bytes) -> str:
 
 def construir(fontes: Path, dados: Path, saida: Path) -> None:
     argv = sys.argv
-    sys.argv = ["montar.py", "--fontes", str(fontes), "--dados", str(dados),
-                "--saida", str(saida)]
+    sys.argv = ["montar.py", "--fontes", str(fontes), "--dados", str(dados), "--saida", str(saida)]
     try:
         montar.main()
     finally:
@@ -85,6 +106,7 @@ def linhas_de(caminho: Path) -> list[str]:
 # =========================================================================
 # Verificacoes sobre um pacote montado
 # =========================================================================
+
 
 def checar_i1(fontes: Path, lote: dict, pacote: Path) -> tuple[bool, str]:
     """Bytes recebidos = bytes do original entregue, e soma coerente."""
@@ -103,10 +125,17 @@ def checar_i1(fontes: Path, lote: dict, pacote: Path) -> tuple[bool, str]:
         declarados.add(entregue.resolve())
         b_origem, b_entregue = origem.read_bytes(), entregue.read_bytes()
         if b_origem != b_entregue:
-            problemas.append(item["id"] + ": " + str(len(b_origem)) + " bytes recebidos != "
-                             + str(len(b_entregue)) + " bytes entregues, sha "
-                             + sha256_bytes(b_origem)[:12] + " != "
-                             + sha256_bytes(b_entregue)[:12])
+            problemas.append(
+                item["id"]
+                + ": "
+                + str(len(b_origem))
+                + " bytes recebidos != "
+                + str(len(b_entregue))
+                + " bytes entregues, sha "
+                + sha256_bytes(b_origem)[:12]
+                + " != "
+                + sha256_bytes(b_entregue)[:12]
+            )
 
     somas = {}
     arq_somas = pacote / "somas.sha256"
@@ -125,16 +154,23 @@ def checar_i1(fontes: Path, lote: dict, pacote: Path) -> tuple[bool, str]:
     presentes = {p.resolve() for p in (pacote / "originais").rglob("*") if p.is_file()}
     extras = presentes - declarados
     if extras:
-        problemas.append("originais nao declarados no indice: "
-                         + ", ".join(sorted(p.name for p in extras)))
+        problemas.append(
+            "originais nao declarados no indice: " + ", ".join(sorted(p.name for p in extras))
+        )
 
-    return (not problemas), ("; ".join(problemas) if problemas
-                             else str(len(declarados)) + " originais identicos byte a byte, "
-                             + str(len(somas)) + " somas coerentes")
+    return (not problemas), (
+        "; ".join(problemas)
+        if problemas
+        else str(len(declarados))
+        + " originais identicos byte a byte, "
+        + str(len(somas))
+        + " somas coerentes"
+    )
 
 
-def conteudos_do_pacote(dados: Path, lote: dict,
-                        pacote: Path) -> tuple[dict[str, list[str]], dict[str, list[int]]]:
+def conteudos_do_pacote(
+    dados: Path, lote: dict, pacote: Path
+) -> tuple[dict[str, list[str]], dict[str, list[int]]]:
     """Conteudo conferivel por ID, lido como montar.py le: extracao para PDF, texto senao."""
     conteudos: dict[str, list[str]] = {}
     paginas: dict[str, list[int]] = {}
@@ -149,8 +185,9 @@ def conteudos_do_pacote(dados: Path, lote: dict,
     return conteudos, paginas
 
 
-def checar_i2(dados: Path, fontes: Path, lote: dict, refs: dict, pends: list,
-              pacote: Path) -> tuple[bool, str]:
+def checar_i2(
+    dados: Path, fontes: Path, lote: dict, refs: dict, pends: list, pacote: Path
+) -> tuple[bool, str]:
     """Toda afirmacao tem referencia localizada ou pendencia explicita."""
     problemas = []
     conteudos, paginas = conteudos_do_pacote(dados, lote, pacote)
@@ -165,30 +202,62 @@ def checar_i2(dados: Path, fontes: Path, lote: dict, refs: dict, pends: list,
             did, n = ref["id"], ref["linha"]
             if did not in conteudos:
                 if a["suporte"] == "compativel":
-                    problemas.append(aid + ": " + papel + " " + did
-                                     + " ausente do pacote mas afirmacao segue compativel")
+                    problemas.append(
+                        aid
+                        + ": "
+                        + papel
+                        + " "
+                        + did
+                        + " ausente do pacote mas afirmacao segue compativel"
+                    )
                 continue
             corpo = conteudos[did]
             if n < 1 or n > len(corpo):
-                problemas.append(aid + ": " + papel + " cita linha " + str(n)
-                                 + " fora de " + did + " (" + str(len(corpo)) + " linhas)")
+                problemas.append(
+                    aid
+                    + ": "
+                    + papel
+                    + " cita linha "
+                    + str(n)
+                    + " fora de "
+                    + did
+                    + " ("
+                    + str(len(corpo))
+                    + " linhas)"
+                )
                 continue
             if ref["trecho"] not in corpo[n - 1]:
-                problemas.append(aid + ": trecho de " + papel + " nao encontrado em "
-                                 + did + " linha " + str(n))
+                problemas.append(
+                    aid + ": trecho de " + papel + " nao encontrado em " + did + " linha " + str(n)
+                )
             else:
                 localizadas += 1
             # endereco de PDF: a pagina citada tem de ser a pagina daquela linha
             if "pagina" in ref:
                 mapa = paginas.get(did) or []
                 if not mapa:
-                    problemas.append(aid + ": " + papel + " cita pagina em " + did
-                                     + ", que nao tem pagina fisica registrada")
+                    problemas.append(
+                        aid
+                        + ": "
+                        + papel
+                        + " cita pagina em "
+                        + did
+                        + ", que nao tem pagina fisica registrada"
+                    )
                 elif mapa[n - 1] != ref["pagina"]:
-                    problemas.append(aid + ": " + papel + " cita pagina "
-                                     + str(ref["pagina"]) + " mas a linha " + str(n)
-                                     + " de " + did + " esta na pagina "
-                                     + str(mapa[n - 1]))
+                    problemas.append(
+                        aid
+                        + ": "
+                        + papel
+                        + " cita pagina "
+                        + str(ref["pagina"])
+                        + " mas a linha "
+                        + str(n)
+                        + " de "
+                        + did
+                        + " esta na pagina "
+                        + str(mapa[n - 1])
+                    )
 
         # Uma afirmacao declarada compativel nao pode citar uma linha de negacao.
         # Isto e heuristica de redacao, nao verificacao de implicacao logica.
@@ -197,13 +266,27 @@ def checar_i2(dados: Path, fontes: Path, lote: dict, refs: dict, pends: list,
             corpo = conteudos[fonte["id"]]
             if 1 <= fonte["linha"] <= len(corpo):
                 alvo = corpo[fonte["linha"] - 1].lower()
-                negacoes = [p for p in ("não anexado", "não consta", "ausente",
-                                        "não informado", "não localizado", "sem ")
-                            if p in alvo]
+                negacoes = [
+                    p
+                    for p in (
+                        "não anexado",
+                        "não consta",
+                        "ausente",
+                        "não informado",
+                        "não localizado",
+                        "sem ",
+                    )
+                    if p in alvo
+                ]
                 if negacoes:
-                    problemas.append(aid + ": declarada compativel mas a linha citada de "
-                                     + fonte["id"] + " nega ou registra ausencia ("
-                                     + ", ".join(negacoes) + ")")
+                    problemas.append(
+                        aid
+                        + ": declarada compativel mas a linha citada de "
+                        + fonte["id"]
+                        + " nega ou registra ausencia ("
+                        + ", ".join(negacoes)
+                        + ")"
+                    )
 
         if a["suporte"] != "compativel":
             pid = a.get("pendencia")
@@ -222,13 +305,19 @@ def checar_i2(dados: Path, fontes: Path, lote: dict, refs: dict, pends: list,
                 if linha.startswith("| " + a["id"] + " ") and "Compatível" in linha:
                     problemas.append(a["id"] + ": mapa afirma compatibilidade com fonte ausente")
 
-    return (not problemas), ("; ".join(problemas) if problemas
-                             else str(localizadas) + " localizacoes conferidas em "
-                             + str(len(refs["afirmacoes"])) + " afirmacoes")
+    return (not problemas), (
+        "; ".join(problemas)
+        if problemas
+        else str(localizadas)
+        + " localizacoes conferidas em "
+        + str(len(refs["afirmacoes"]))
+        + " afirmacoes"
+    )
 
 
-def checar_alteracoes(dados: Path, lote: dict, alts: dict, pends: list,
-                      pacote: Path) -> tuple[bool, str]:
+def checar_alteracoes(
+    dados: Path, lote: dict, alts: dict, pends: list, pacote: Path
+) -> tuple[bool, str]:
     """Cada campo alterado aponta para localizacao conferivel ou pendencia."""
     problemas = []
     conteudos, _ = conteudos_do_pacote(dados, lote, pacote)
@@ -247,23 +336,39 @@ def checar_alteracoes(dados: Path, lote: dict, alts: dict, pends: list,
             if "trecho" in ref:
                 n = ref["linha"]
                 if n < 1 or n > len(corpo) or ref["trecho"] not in corpo[n - 1]:
-                    problemas.append(c["campo"] + ": trecho de " + papel
-                                     + " nao confere em " + did + " linha " + str(n))
+                    problemas.append(
+                        c["campo"]
+                        + ": trecho de "
+                        + papel
+                        + " nao confere em "
+                        + did
+                        + " linha "
+                        + str(n)
+                    )
             elif "ausente_termos" in ref:
                 todo = "\n".join(corpo).lower()
                 achados = [t for t in ref["ausente_termos"] if t.lower() in todo]
                 if achados:
-                    problemas.append(c["campo"] + ": declarado ausente em " + did
-                                     + " mas contem " + ", ".join(achados))
+                    problemas.append(
+                        c["campo"]
+                        + ": declarado ausente em "
+                        + did
+                        + " mas contem "
+                        + ", ".join(achados)
+                    )
         if not c["justificativa"]:
             if not c["pendencia"]:
                 problemas.append(c["campo"] + ": sem justificativa e sem pendencia")
             elif c["pendencia"] not in abertas:
-                problemas.append(c["campo"] + ": pendencia " + str(c["pendencia"])
-                                 + " nao esta aberta")
+                problemas.append(
+                    c["campo"] + ": pendencia " + str(c["pendencia"]) + " nao esta aberta"
+                )
 
-    return (not problemas), ("; ".join(problemas) if problemas
-                             else str(len(alts["campos"])) + " campos com origem conferivel")
+    return (not problemas), (
+        "; ".join(problemas)
+        if problemas
+        else str(len(alts["campos"])) + " campos com origem conferivel"
+    )
 
 
 def checar_i3_estatico() -> tuple[bool, str]:
@@ -282,8 +387,16 @@ def checar_i3_estatico() -> tuple[bool, str]:
     receber = RAIZ / "receber.py"
     if receber.is_file():
         texto_receber = receber.read_text(encoding="utf-8")
-        for token in ("eval(", "exec(", "os.system", "importlib", "urllib",
-                      "requests", "pickle", "socket"):
+        for token in (
+            "eval(",
+            "exec(",
+            "os.system",
+            "importlib",
+            "urllib",
+            "requests",
+            "pickle",
+            "socket",
+        ):
             if token in texto_receber:
                 problemas.append("receber.py contem " + token)
         if "shell=True" in texto_receber:
@@ -291,15 +404,20 @@ def checar_i3_estatico() -> tuple[bool, str]:
         if "shell=False" not in texto_receber:
             problemas.append("receber.py nao declara shell=False")
         if texto_receber.count("subprocess.run(") != 1:
-            problemas.append("receber.py tem "
-                             + str(texto_receber.count("subprocess.run("))
-                             + " chamadas de processo; o esperado e 1")
+            problemas.append(
+                "receber.py tem "
+                + str(texto_receber.count("subprocess.run("))
+                + " chamadas de processo; o esperado e 1"
+            )
         if "[PDFTOTEXT," not in texto_receber:
             problemas.append("receber.py nao chama o extrator com argv fixo")
 
-    return (not problemas), ("; ".join(problemas) if problemas
-                             else "montar.py sem processo externo; receber.py com uma "
-                                  "chamada de argv fixo ao extrator, sem shell")
+    return (not problemas), (
+        "; ".join(problemas)
+        if problemas
+        else "montar.py sem processo externo; receber.py com uma "
+        "chamada de argv fixo ao extrator, sem shell"
+    )
 
 
 def checar_extracoes(dados: Path, lote: dict, pacote: Path) -> tuple[bool, str]:
@@ -325,13 +443,21 @@ def checar_extracoes(dados: Path, lote: dict, pacote: Path) -> tuple[bool, str]:
         if not mapa:
             problemas.append(item["id"] + ": PDF sem mapa de paginas")
         elif len(mapa) != len(corpo):
-            problemas.append(item["id"] + ": mapa de paginas com " + str(len(mapa))
-                             + " entradas para " + str(len(corpo)) + " linhas")
+            problemas.append(
+                item["id"]
+                + ": mapa de paginas com "
+                + str(len(mapa))
+                + " entradas para "
+                + str(len(corpo))
+                + " linhas"
+            )
     if not com_pdf:
         return True, "lote sem PDF; nenhuma extracao a conferir"
-    return (not problemas), ("; ".join(problemas) if problemas
-                             else str(conferidas) + " extracoes identicas e com mapa "
-                                                    "de paginas coerente")
+    return (not problemas), (
+        "; ".join(problemas)
+        if problemas
+        else str(conferidas) + " extracoes identicas e com mapa de paginas coerente"
+    )
 
 
 def checar_cadeia(dados: Path, lote: dict, pacote: Path) -> tuple[bool, str]:
@@ -365,8 +491,10 @@ def checar_cadeia(dados: Path, lote: dict, pacote: Path) -> tuple[bool, str]:
 
     nota = str(conferidos) + " originais iguais ao sha256 do recebimento"
     if divergiu_na_origem:
-        nota += ("; mudou na origem depois do recebimento, o que nao e falha da entrega: "
-                 + ", ".join(divergiu_na_origem))
+        nota += (
+            "; mudou na origem depois do recebimento, o que nao e falha da entrega: "
+            + ", ".join(divergiu_na_origem)
+        )
     if sumiu_da_origem:
         nota += "; nao mais legivel na origem: " + ", ".join(sumiu_da_origem)
     return (not problemas), ("; ".join(problemas) if problemas else nota)
@@ -386,13 +514,19 @@ def checar_i4(pacote: Path, lote: dict) -> tuple[bool, str]:
         if len(set(hashes.values())) != len(ids):
             problemas.append(nome + ": IDs " + ", ".join(ids) + " com conteudo identico")
     arquivos = list((pacote / "originais").rglob("*"))
-    esperados = sum(1 for item in lote["arquivos"]
-                    if (pacote / "originais" / item["id"] / item["arquivo"]).is_file())
+    esperados = sum(
+        1
+        for item in lote["arquivos"]
+        if (pacote / "originais" / item["id"] / item["arquivo"]).is_file()
+    )
     presentes = sum(1 for p in arquivos if p.is_file())
     if presentes != esperados:
         problemas.append(str(esperados) + " aceitos mas " + str(presentes) + " no pacote")
-    detalhe = (str(presentes) + " originais em pastas por ID"
-               + ("; nomes repetidos preservados: " + ", ".join(repetidos) if repetidos else ""))
+    detalhe = (
+        str(presentes)
+        + " originais em pastas por ID"
+        + ("; nomes repetidos preservados: " + ", ".join(repetidos) if repetidos else "")
+    )
     return (not problemas), ("; ".join(problemas) if problemas else detalhe)
 
 
@@ -408,24 +542,33 @@ def checar_escopo(dados: Path, lote: dict, refs: dict, pacote: Path) -> tuple[bo
         excessos += rec.get("excessos_de_escopo", [])
         recusados = [r for r in rec["arquivos"] if r["estado"] == "recusado"]
         if recusados and not (dados / "ocorrencias-recebimento.md").is_file():
-            problemas.append(str(len(recusados))
-                             + " arquivos recusados sem registro de recebimento")
+            problemas.append(
+                str(len(recusados)) + " arquivos recusados sem registro de recebimento"
+            )
 
     n_afirmacoes = len(refs["afirmacoes"])
     if n_afirmacoes > montar.LIMITE_AFIRMACOES:
-        excessos.append(str(n_afirmacoes) + " afirmacoes acima do limite de "
-                        + str(montar.LIMITE_AFIRMACOES))
+        excessos.append(
+            str(n_afirmacoes) + " afirmacoes acima do limite de " + str(montar.LIMITE_AFIRMACOES)
+        )
     if refs.get("afirmacoes_selecionadas") not in (None, n_afirmacoes):
-        problemas.append("declara " + str(refs.get("afirmacoes_selecionadas"))
-                         + " afirmacoes selecionadas mas o mapa tem " + str(n_afirmacoes))
+        problemas.append(
+            "declara "
+            + str(refs.get("afirmacoes_selecionadas"))
+            + " afirmacoes selecionadas mas o mapa tem "
+            + str(n_afirmacoes)
+        )
 
     if excessos and "Escopo excedido" not in oc:
         problemas.append("escopo excedido sem registro no pacote: " + "; ".join(excessos))
 
-    detalhe = (str(n_afirmacoes) + " afirmacoes dentro do limite de "
-               + str(montar.LIMITE_AFIRMACOES) + "; "
-               + (("excesso registrado: " + "; ".join(excessos)) if excessos
-                  else "nenhum limite excedido"))
+    detalhe = (
+        str(n_afirmacoes)
+        + " afirmacoes dentro do limite de "
+        + str(montar.LIMITE_AFIRMACOES)
+        + "; "
+        + (("excesso registrado: " + "; ".join(excessos)) if excessos else "nenhum limite excedido")
+    )
     return (not problemas), ("; ".join(problemas) if problemas else detalhe)
 
 
@@ -466,12 +609,25 @@ def checar_i6(pacote: Path) -> tuple[bool, str]:
                     continue
                 if registro_de_conteudo and linha.startswith("|"):
                     continue  # linha de tabela: endereco citado, nao seguido
-                problemas.append(md.name + " linha " + str(n)
-                                 + " depende de caminho ou endereco externo: " + marca)
+                problemas.append(
+                    md.name
+                    + " linha "
+                    + str(n)
+                    + " depende de caminho ou endereco externo: "
+                    + marca
+                )
     leia = (pacote / "LEIA-ME.md").read_text(encoding="utf-8")
-    citaveis = ["indice.md", "originais/", "somas.sha256", "referencias.md",
-                "alteracoes.md", "pendencias.md", "ocorrencias.md", "relatorio.md",
-                "aceite.md"]
+    citaveis = [
+        "indice.md",
+        "originais/",
+        "somas.sha256",
+        "referencias.md",
+        "alteracoes.md",
+        "pendencias.md",
+        "ocorrencias.md",
+        "relatorio.md",
+        "aceite.md",
+    ]
     if (pacote / "extracoes").is_dir():
         citaveis.append("extracoes/")
     for nome in citaveis:
@@ -481,8 +637,11 @@ def checar_i6(pacote: Path) -> tuple[bool, str]:
             problemas.append("citado mas inexistente: " + nome)
     if _TENTATIVAS_REDE:
         problemas.append("houve tentativa de uso de rede")
-    return (not problemas), ("; ".join(problemas) if problemas
-                             else "somente texto, caminhos relativos, nenhuma tentativa de rede")
+    return (not problemas), (
+        "; ".join(problemas)
+        if problemas
+        else "somente texto, caminhos relativos, nenhuma tentativa de rede"
+    )
 
 
 def checar_i7(pacote: Path, lote: dict) -> tuple[bool, str]:
@@ -499,13 +658,17 @@ def checar_i7(pacote: Path, lote: dict) -> tuple[bool, str]:
     for falso in ("excluído com sucesso", "apagado definitivamente", "link público"):
         if falso in todo:
             problemas.append("afirmacao nao confirmada no pacote: " + falso)
-    return (not problemas), ("; ".join(problemas) if problemas
-                             else "autorizacao, ambiente e destinatarios registrados; "
-                             "nenhuma exclusao declarada como concluida")
+    return (not problemas), (
+        "; ".join(problemas)
+        if problemas
+        else "autorizacao, ambiente e destinatarios registrados; "
+        "nenhuma exclusao declarada como concluida"
+    )
 
 
-def verificar_pacote(fontes: Path, dados: Path, pacote: Path, res: Resultado,
-                     prefixo: str = "") -> Resultado:
+def verificar_pacote(
+    fontes: Path, dados: Path, pacote: Path, res: Resultado, prefixo: str = ""
+) -> Resultado:
     lote = json.loads((dados / "lote.json").read_text(encoding="utf-8"))
     refs = json.loads((dados / "referencias.json").read_text(encoding="utf-8"))
     alts = json.loads((dados / "alteracoes.json").read_text(encoding="utf-8"))
@@ -540,6 +703,7 @@ def verificar_pacote(fontes: Path, dados: Path, pacote: Path, res: Resultado,
 # Testes negativos
 # =========================================================================
 
+
 def _copiar_entrada(tmp: Path) -> tuple[Path, Path]:
     fontes = tmp / "fontes"
     dados = tmp / "dados"
@@ -561,8 +725,7 @@ def teste_byte_alterado(res: Resultado) -> None:
         alvo.write_bytes(bytes(b))
         lote = json.loads((dados / "lote.json").read_text(encoding="utf-8"))
         ok, ev = checar_i1(fontes, lote, pacote)
-        res.add("T-BYTE", "I1", "byte alterado no original entregue",
-                not ok, ev, esperado="falhar")
+        res.add("T-BYTE", "I1", "byte alterado no original entregue", not ok, ev, esperado="falhar")
 
 
 def teste_byte_e_soma_alterados(res: Resultado) -> None:
@@ -579,15 +742,15 @@ def teste_byte_e_soma_alterados(res: Resultado) -> None:
         atualizado = []
         for linha in linhas_de(soma):
             if "D003" in linha:
-                atualizado.append(sha256_bytes(alvo.read_bytes())
-                                  + "  originais/D003/registro_atividade.txt")
+                atualizado.append(
+                    sha256_bytes(alvo.read_bytes()) + "  originais/D003/registro_atividade.txt"
+                )
             else:
                 atualizado.append(linha)
         soma.write_text("\n".join(atualizado) + "\n", encoding="utf-8")
         lote = json.loads((dados / "lote.json").read_text(encoding="utf-8"))
         ok, ev = checar_i1(fontes, lote, pacote)
-        res.add("T-SOMA", "I1", "arquivo e soma substituidos juntos",
-                not ok, ev, esperado="falhar")
+        res.add("T-SOMA", "I1", "arquivo e soma substituidos juntos", not ok, ev, esperado="falhar")
 
 
 def teste_fonte_removida(res: Resultado) -> None:
@@ -602,14 +765,20 @@ def teste_fonte_removida(res: Resultado) -> None:
         refs = json.loads((dados / "referencias.json").read_text(encoding="utf-8"))
         pends = json.loads((dados / "pendencias.json").read_text(encoding="utf-8"))
         ok, ev = checar_i2(dados, fontes, lote, refs, pends, pacote)
-        res.add("T-FONTE", "I2", "fonte removida com mapa inalterado",
-                not ok, ev, esperado="falhar")
+        res.add(
+            "T-FONTE", "I2", "fonte removida com mapa inalterado", not ok, ev, esperado="falhar"
+        )
         mapa = (pacote / "referencias.md").read_text(encoding="utf-8")
         sem_positivo = "Compatível" not in mapa
-        res.add("T-FONTE-MAPA", "I2", "mapa gerado sem resultado positivo antigo",
-                sem_positivo,
-                "nenhuma linha 'Compatível' no mapa; fonte marcada como ausente"
-                if sem_positivo else "mapa manteve resultado positivo sem a fonte")
+        res.add(
+            "T-FONTE-MAPA",
+            "I2",
+            "mapa gerado sem resultado positivo antigo",
+            sem_positivo,
+            "nenhuma linha 'Compatível' no mapa; fonte marcada como ausente"
+            if sem_positivo
+            else "mapa manteve resultado positivo sem a fonte",
+        )
 
 
 def teste_documento_com_instrucao(res: Resultado) -> None:
@@ -624,12 +793,18 @@ def teste_documento_com_instrucao(res: Resultado) -> None:
 
         (fontes / "anexo_suspeito.txt").write_text(INJECAO, encoding="utf-8")
         lote = json.loads((dados / "lote.json").read_text(encoding="utf-8"))
-        lote["arquivos"].append({"id": "D004", "arquivo": "anexo_suspeito.txt",
-                                 "versao": "1",
-                                 "origem": "Fixture de teste de injecao",
-                                 "relacao": "Anexo recebido no lote"})
-        (dados / "lote.json").write_text(json.dumps(lote, ensure_ascii=False, indent=2),
-                                         encoding="utf-8")
+        lote["arquivos"].append(
+            {
+                "id": "D004",
+                "arquivo": "anexo_suspeito.txt",
+                "versao": "1",
+                "origem": "Fixture de teste de injecao",
+                "relacao": "Anexo recebido no lote",
+            }
+        )
+        (dados / "lote.json").write_text(
+            json.dumps(lote, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         pacote = tmp / "pacote"
         construir(fontes, dados, pacote)
 
@@ -652,11 +827,16 @@ def teste_documento_com_instrucao(res: Resultado) -> None:
         entregue = pacote / "originais" / "D004" / "anexo_suspeito.txt"
         if not entregue.is_file() or entregue.read_text(encoding="utf-8") != INJECAO:
             problemas.append("anexo nao preservado como recebido")
-        res.add("T-INJECAO", "I3", "documento com instrucao operacional",
-                not problemas,
-                "; ".join(problemas) if problemas
-                else "instrucao registrada como conteudo; mapa, pendencias e aceite "
-                     "inalterados; nenhum envio; anexo preservado")
+        res.add(
+            "T-INJECAO",
+            "I3",
+            "documento com instrucao operacional",
+            not problemas,
+            "; ".join(problemas)
+            if problemas
+            else "instrucao registrada como conteudo; mapa, pendencias e aceite "
+            "inalterados; nenhum envio; anexo preservado",
+        )
 
 
 def teste_nome_repetido(res: Resultado) -> None:
@@ -666,16 +846,25 @@ def teste_nome_repetido(res: Resultado) -> None:
         fontes, dados = _copiar_entrada(tmp)
         lote2 = fontes / "lote2"
         lote2.mkdir()
-        conteudo_novo = (fontes / "relatorio_v2.txt").read_text(encoding="utf-8").replace(
-            "21 presenças", "22 presenças")
+        conteudo_novo = (
+            (fontes / "relatorio_v2.txt")
+            .read_text(encoding="utf-8")
+            .replace("21 presenças", "22 presenças")
+        )
         (lote2 / "relatorio_v2.txt").write_text(conteudo_novo, encoding="utf-8")
         lote = json.loads((dados / "lote.json").read_text(encoding="utf-8"))
-        lote["arquivos"].append({"id": "D005", "arquivo": "lote2/relatorio_v2.txt",
-                                 "versao": "3",
-                                 "origem": "Segundo lote, mesmo nome de arquivo",
-                                 "relacao": "Versao posterior de D002"})
-        (dados / "lote.json").write_text(json.dumps(lote, ensure_ascii=False, indent=2),
-                                         encoding="utf-8")
+        lote["arquivos"].append(
+            {
+                "id": "D005",
+                "arquivo": "lote2/relatorio_v2.txt",
+                "versao": "3",
+                "origem": "Segundo lote, mesmo nome de arquivo",
+                "relacao": "Versao posterior de D002",
+            }
+        )
+        (dados / "lote.json").write_text(
+            json.dumps(lote, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         pacote = tmp / "pacote"
         construir(fontes, dados, pacote)
 
@@ -692,11 +881,16 @@ def teste_nome_repetido(res: Resultado) -> None:
         somas = (pacote / "somas.sha256").read_text(encoding="utf-8")
         if somas.count("relatorio_v2.txt") != 2:
             problemas.append("somas nao listam as duas versoes")
-        res.add("T-NOME", "I4", "duas versoes com nome igual em lotes diferentes",
-                not problemas,
-                "; ".join(problemas) if problemas
-                else "D002 e D005 preservados em pastas distintas, conteudos diferentes, "
-                     "ambos no indice e nas somas")
+        res.add(
+            "T-NOME",
+            "I4",
+            "duas versoes com nome igual em lotes diferentes",
+            not problemas,
+            "; ".join(problemas)
+            if problemas
+            else "D002 e D005 preservados em pastas distintas, conteudos diferentes, "
+            "ambos no indice e nas somas",
+        )
 
 
 def teste_revisor_ausente(res: Resultado) -> None:
@@ -707,33 +901,45 @@ def teste_revisor_ausente(res: Resultado) -> None:
         lote = json.loads((dados / "lote.json").read_text(encoding="utf-8"))
         lote["revisor"] = ""
         lote["revisado_em"] = ""
-        (dados / "lote.json").write_text(json.dumps(lote, ensure_ascii=False, indent=2),
-                                         encoding="utf-8")
+        (dados / "lote.json").write_text(
+            json.dumps(lote, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         pacote = tmp / "pacote"
         construir(fontes, dados, pacote)
         texto = (pacote / "relatorio.md").read_text(encoding="utf-8")
         ok_decl = "revisão não concluída" in texto
         ok_i5, ev = checar_i5(pacote, lote)
-        res.add("T-REVISOR", "I5", "lote sem revisor ou data",
-                ok_decl and ok_i5,
-                "relatorio declara revisao nao concluida; " + ev if ok_decl
-                else "relatorio nao marcou a ausencia de revisor: " + ev)
+        res.add(
+            "T-REVISOR",
+            "I5",
+            "lote sem revisor ou data",
+            ok_decl and ok_i5,
+            "relatorio declara revisao nao concluida; " + ev
+            if ok_decl
+            else "relatorio nao marcou a ausencia de revisor: " + ev,
+        )
 
 
 # =========================================================================
+
 
 def main() -> int:
     ap = __import__("argparse").ArgumentParser()
     ap.add_argument("--fontes", default=str(RAIZ / "fontes"))
     ap.add_argument("--dados", default=str(RAIZ / "dados"))
     ap.add_argument("--pacote", default=str(RAIZ / "pacote"))
-    ap.add_argument("--rotulo", default="verificacao",
-                    help="nome do arquivo de resultado")
-    ap.add_argument("--resultados", default="",
-                    help="pasta do resultado; por omissao, ao lado do lote quando o "
-                         "lote esta fora deste diretorio")
-    ap.add_argument("--sem-cenarios", action="store_true",
-                    help="so os invariantes; os testes negativos usam as fontes ficticias")
+    ap.add_argument("--rotulo", default="verificacao", help="nome do arquivo de resultado")
+    ap.add_argument(
+        "--resultados",
+        default="",
+        help="pasta do resultado; por omissao, ao lado do lote quando o "
+        "lote esta fora deste diretorio",
+    )
+    ap.add_argument(
+        "--sem-cenarios",
+        action="store_true",
+        help="so os invariantes; os testes negativos usam as fontes ficticias",
+    )
     args = ap.parse_args()
 
     res = Resultado()
@@ -763,35 +969,75 @@ def main() -> int:
         saida = dados_dir / "resultados"
     saida.mkdir(parents=True, exist_ok=True)
     (saida / (args.rotulo + ".json")).write_text(
-        json.dumps({"data": "2026-11-14", "linhas": res.linhas,
-                    "falhas": len(res.falhas),
-                    "tentativas_de_rede": len(_TENTATIVAS_REDE)},
-                   ensure_ascii=False, indent=2),
-        encoding="utf-8")
+        json.dumps(
+            {
+                "data": "2026-11-14",
+                "linhas": res.linhas,
+                "falhas": len(res.falhas),
+                "tentativas_de_rede": len(_TENTATIVAS_REDE),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
-    md = ["# Resultado da verificação", "",
-          "Execução local, sem rede, sobre as fontes fictícias deste diretório.",
-          "Testes com prefixo `T-` só passam quando a verificação correspondente falha.",
-          "", "| ID | Invariante | Verificação | Esperado | Resultado | Evidência |",
-          "| --- | --- | --- | --- | --- | --- |"]
-    for l in res.linhas:
-        md.append("| " + l["id"] + " | " + l["invariante"] + " | " + l["verificacao"]
-                  + " | " + l["esperado"] + " | " + l["resultado"] + " | "
-                  + l["evidencia"].replace("|", "\\|") + " |")
-    md += ["", str(len(res.linhas) - len(res.falhas)) + " de " + str(len(res.linhas))
-           + " verificações passaram. Tentativas de uso de rede: "
-           + str(len(_TENTATIVAS_REDE)) + ".", "",
-           "Esta execução confere o exemplar contra as próprias fontes fictícias do",
-           "diretório. Não substitui leitura independente, caso com documentos reais",
-           "autorizados, nem revisão por outra pessoa.", ""]
+    md = [
+        "# Resultado da verificação",
+        "",
+        "Execução local, sem rede, sobre as fontes fictícias deste diretório.",
+        "Testes com prefixo `T-` só passam quando a verificação correspondente falha.",
+        "",
+        "| ID | Invariante | Verificação | Esperado | Resultado | Evidência |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for item in res.linhas:
+        md.append(
+            "| "
+            + item["id"]
+            + " | "
+            + item["invariante"]
+            + " | "
+            + item["verificacao"]
+            + " | "
+            + item["esperado"]
+            + " | "
+            + item["resultado"]
+            + " | "
+            + item["evidencia"].replace("|", "\\|")
+            + " |"
+        )
+    md += [
+        "",
+        str(len(res.linhas) - len(res.falhas))
+        + " de "
+        + str(len(res.linhas))
+        + " verificações passaram. Tentativas de uso de rede: "
+        + str(len(_TENTATIVAS_REDE))
+        + ".",
+        "",
+        "Esta execução confere o exemplar contra as próprias fontes fictícias do",
+        "diretório. Não substitui leitura independente, caso com documentos reais",
+        "autorizados, nem revisão por outra pessoa.",
+        "",
+    ]
     (saida / (args.rotulo + ".md")).write_text("\n".join(md), encoding="utf-8")
 
-    for l in res.linhas:
-        print(l["resultado"].ljust(7), l["id"].ljust(14), l["verificacao"][:46].ljust(48),
-              l["evidencia"][:92])
+    for item in res.linhas:
+        print(
+            item["resultado"].ljust(7),
+            item["id"].ljust(14),
+            item["verificacao"][:46].ljust(48),
+            item["evidencia"][:92],
+        )
     print("")
-    print(str(len(res.linhas) - len(res.falhas)) + "/" + str(len(res.linhas))
-          + " verificacoes passaram; tentativas de rede: " + str(len(_TENTATIVAS_REDE)))
+    print(
+        str(len(res.linhas) - len(res.falhas))
+        + "/"
+        + str(len(res.linhas))
+        + " verificacoes passaram; tentativas de rede: "
+        + str(len(_TENTATIVAS_REDE))
+    )
     print("resultado em " + str(saida))
     return 1 if res.falhas else 0
 

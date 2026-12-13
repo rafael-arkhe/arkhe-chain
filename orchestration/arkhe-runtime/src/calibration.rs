@@ -19,17 +19,15 @@ use arkhe_l10n::Locale;
 use arkhe_metacognition::{
     assess_with_snapshot,
     self_model::{
-        advance_calibration_accumulator, calibration_worker_record, outcome_payload_digest,
-        prediction_payload_digest, CalibrationReport, CohortAccumulator, HistoryStatus,
-        ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
+        calibrate_history, outcome_payload_digest, prediction_payload_digest, CalibrationReport,
+        HistoryStatus, ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
     },
     CalibrationSnapshotContext, SelfAssessment,
 };
 use arkhe_wormgraph::postgres::{
-    calibration::{CalibrationPairRow, CalibrationSnapshotRow, SequencedCalibrationPair},
+    calibration::{CalibrationPairRow, CalibrationSnapshotRow},
     PgWormGraph,
 };
-use async_trait::async_trait;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -1283,6 +1281,8 @@ async fn reconcile_cohort_store(
         sample_count: report.count(),
         minimum_samples: report.minimum_samples(),
         status: status_str.into(),
+        last_pair_sequence: 0,
+        accumulator_state: None,
     };
     let committed = store
         .commit_calibration_snapshot(

@@ -232,7 +232,33 @@ fn synthetic_matching_request() -> Vec<u8> {
 
 async fn authorize(c: &Candidate, store: &TestAdmission, allow: bool) -> AuthorizationDecision {
     let pol = policy();
-    let metrics = agi_test_gate::valid_agi_metrics();
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+    let att = arkhe_kernel::SignedHostTelemetryBundle::sign(
+        arkhe_kernel::HostTelemetryPayload {
+            intent_digest: c.intent.digest(),
+            prev_safety_e6: 920_000,
+            prev_utility_e6: 880_000,
+            prev_capability_e6: 750_000,
+            prev_violations: 0,
+            next_safety_e6: 950_000,
+            next_utility_e6: 900_000,
+            next_capability_e6: 800_000,
+            next_violations: 0,
+            perturbation_radius_e6: Some(10_000),
+            rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
+                weight_norm_e6: 1_000_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 100_000,
+            }),
+            issued_at: c.intent.claimed_created_at,
+        },
+        &sk,
+    )
+    .unwrap();
     ContainmentGate::with_capability_gate(
         TestPolicy(allow),
         arkhe_gate::Gate {
@@ -245,7 +271,8 @@ async fn authorize(c: &Candidate, store: &TestAdmission, allow: bool) -> Authori
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
-    .authorize_admitted_with_metrics(&c.intent, &c.worker, &pol, store, &metrics)
+    .with_telemetry_verifying_key(sk.verifying_key())
+    .authorize_admitted_with_host_telemetry(&c.intent, &c.worker, &pol, store, &att)
     .await
 }
 
@@ -276,7 +303,7 @@ async fn matching_digest_control_passes_only_with_explicit_test_governance() {
         AuthorizationDecision::Reject { reason } if reason == "test governance denied"));
     assert!(matches!(ContainmentGate::new(TestPolicy(true)).authorize(
         &candidate.intent, Some(&candidate.worker), &policy()),
-        AuthorizationDecision::Reject { reason } if reason == "integration requires admitted evidence lookup"));
+        AuthorizationDecision::Reject { reason } if reason.contains("admitted evidence")));
 }
 
 #[tokio::test]

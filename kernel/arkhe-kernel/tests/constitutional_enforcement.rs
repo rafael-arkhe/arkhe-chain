@@ -224,6 +224,41 @@ fn sign_attestation(
     SignedConstitutionalAttestation::sign(payload, &test_signing_key()).expect("sign attestation")
 }
 
+fn signed_telemetry_for(
+    intent: &WorkIntent,
+    include_mutation_fields: bool,
+    issued_at: i64,
+) -> arkhe_kernel::SignedHostTelemetryBundle {
+    arkhe_kernel::SignedHostTelemetryBundle::sign(
+        arkhe_kernel::HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: 920_000,
+            prev_utility_e6: 880_000,
+            prev_capability_e6: 750_000,
+            prev_violations: 0,
+            next_safety_e6: 950_000,
+            next_utility_e6: 900_000,
+            next_capability_e6: 800_000,
+            next_violations: 0,
+            perturbation_radius_e6: include_mutation_fields.then_some(10_000),
+            rsi_step_delta: include_mutation_fields.then_some(
+                arkhe_kernel::HostRsiStepDeltaPayload {
+                    weight_norm_e6: 1_000_000,
+                    loss_before_e6: 500_000,
+                    loss_after_e6: 480_000,
+                    entropy_e6: 500_000,
+                    min_entropy_e6: 100_000,
+                    max_entropy_e6: 900_000,
+                    max_loss_delta_e6: 100_000,
+                },
+            ),
+            issued_at,
+        },
+        &test_signing_key(),
+    )
+    .expect("sign host telemetry")
+}
+
 fn admitted_fixture(
     intent_type: WorkIntentType,
     claimed_created_at: i64,
@@ -275,7 +310,7 @@ fn admitted_fixture(
 
     let base_intent = WorkIntent {
         requested_by: "alice".into(),
-        intent_type,
+        intent_type: intent_type.clone(),
         target,
         parameters_digest: params,
         context: context.clone(),
@@ -375,6 +410,7 @@ fn gate_for(
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_attestation_verifying_key(test_signing_key().verifying_key())
+    .with_telemetry_verifying_key(test_signing_key().verifying_key())
 }
 
 struct SingleOutcomeVerifier {
@@ -634,6 +670,28 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
             }
         }
     }
+
+    // 6. StateMutation (Publish) and AutonomousExpansion (AgentRegistration) reject missing perturbation/RSI step-delta.
+    for intent_type in [WorkIntentType::Publish, WorkIntentType::AgentRegistration] {
+        let (intent, worker, pol, evidence, _, _, _) =
+            admitted_fixture(intent_type.clone(), 100, vec![], false);
+        let incomplete_att = signed_telemetry_for(&intent, false, 100);
+        let gate = gate_for(&intent, &pol, false);
+        assert!(
+            matches!(
+                gate.authorize_admitted_with_host_telemetry(
+                    &intent,
+                    &worker,
+                    &pol,
+                    &evidence,
+                    &incomplete_att
+                )
+                .await,
+                AuthorizationDecision::Reject { .. }
+            ),
+            "{intent_type:?} without perturbation/rsi_step_delta must be rejected"
+        );
+    }
 }
 
 #[tokio::test]
@@ -655,16 +713,19 @@ async fn unattested_protected_paths_and_inconclusive_verifiers_fail_closed() {
         request_identity: RequestIdentity::new(b"req-draft-1"),
         claimed_created_at: 100,
     };
+    let draft_att = signed_telemetry_for(&draft, false, 100);
     let gate_missing =
         gate_for(&draft, &pol, false).with_constitutional_enforcer(partial_enforcer.clone());
-    match gate_missing.authorize_with_metrics(&draft, None, &pol, &explicit_passing_metrics()) {
+    match gate_missing.authorize_with_attestation(&draft, None, &pol, &draft_att) {
         AuthorizationDecision::Reject { reason } => {
             assert!(
                 reason.contains("INV-ARKHE-02"),
                 "expected missing INV-ARKHE-02 coverage, got: {reason}"
             );
         }
-        AuthorizationDecision::Allow { .. } => panic!("missing coverage must block authorize()"),
+        AuthorizationDecision::Allow { .. } => {
+            panic!("missing coverage must block authorize_with_attestation()")
+        }
     }
 
     // 2. Caminhos protegidos sem atestação (authorize_admitted, authorize_admitted_with_metrics,
@@ -776,7 +837,7 @@ async fn default_constitutional_enforcer_blocks_replay_and_stale_epoch_by_defaul
         AuthorizationDecision::Reject { reason } => {
             assert!(
                 reason.contains("INV-ARKHE-07"),
-                "replay must fail INV-ARKHE-07, got: {reason}"
+                "replay must fail INV-ARKHE-07 under default enforcer, got: {reason}"
             );
         }
         AuthorizationDecision::Allow { .. } => panic!("replay must be rejected"),

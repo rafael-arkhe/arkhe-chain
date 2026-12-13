@@ -4,10 +4,10 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import subprocess
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 
 def git(repo, *arguments):
@@ -46,12 +46,14 @@ def main():
         and git(repo, "rev-parse", "HEAD^{tree}") == tree
         and not git(repo, "status", "--porcelain", "--untracked-files=normal")
     )
-    manifest.update({
-        "finished_utc": datetime.now(timezone.utc).isoformat(),
-        "test_exit_code": result.returncode,
-        "checkout_unchanged": unchanged,
-        "log_sha256": hashlib.sha256(log_path.read_bytes()).hexdigest(),
-    })
+    manifest.update(
+        {
+            "finished_utc": datetime.now(timezone.utc).isoformat(),
+            "test_exit_code": result.returncode,
+            "checkout_unchanged": unchanged,
+            "log_sha256": hashlib.sha256(log_path.read_bytes()).hexdigest(),
+        }
+    )
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(manifest, indent=2))
     return result.returncode if unchanged else 1

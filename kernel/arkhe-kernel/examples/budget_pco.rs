@@ -1,5 +1,4 @@
 //! Offline proof-carrying budget proposal. Authorizes no real payment.
-use arkhe_verify_core::budget_pco;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     output_proof::{BudgetInput, BudgetProof, BudgetSpec},
@@ -9,6 +8,7 @@ use arkhe_core::{
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
+use arkhe_verify_core::budget_pco;
 use async_trait::async_trait;
 
 struct BudgetPolicy(BudgetSpec);
@@ -138,27 +138,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
         proof,
     };
-    let gate = ContainmentGate::new(BudgetPolicy(spec));
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
-        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
-            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
-                safety_e6: 950_000,
-                utility_e6: 900_000,
-                capability_e6: 700_000,
-            },
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(
+        arkhe_kernel::HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: 950_000,
+            prev_utility_e6: 900_000,
+            prev_capability_e6: 700_000,
             prev_violations: 0,
-            next: arkhe_kernel::agi_gate::AgiStateMetrics {
-                safety_e6: 960_000,
-                utility_e6: 910_000,
-                capability_e6: 750_000,
-            },
+            next_safety_e6: 960_000,
+            next_utility_e6: 910_000,
+            next_capability_e6: 750_000,
             next_violations: 0,
+            perturbation_radius_e6: Some(10_000),
+            rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
+                weight_norm_e6: 1_000_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 100_000,
+            }),
+            issued_at: intent.claimed_created_at,
         },
-        perturbed: None,
-        rsi_step_delta: None,
-    };
+        &sk,
+    )?;
+    let gate =
+        ContainmentGate::new(BudgetPolicy(spec)).with_telemetry_verifying_key(sk.verifying_key());
     let authorization = match gate
-        .authorize_admitted_with_metrics(&intent, &worker, &binding, &store, &agi_metrics)
+        .authorize_admitted_with_host_telemetry(&intent, &worker, &binding, &store, &attestation)
         .await
     {
         AuthorizationDecision::Allow { authorization_ref } => authorization_ref,

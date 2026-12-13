@@ -6,4 +6,7 @@ pub mod service;
 pub use http::{build_router, ErrorResponse, HealthResponse, HttpGatewayState};
 pub use keystore::{GatewayKeyProvider, IsolatedGatewayKeystore};
 pub use replay_store::{PersistentReplayStore, ReplayError};
-pub use service::{GatewayError, IngestRsiRequest, IngestRsiResponse, L4GatewayService};
+pub use service::{
+    GatewayError, IngestRsiRequest, IngestRsiResponse, L4GatewayService, WeightArtifactManifest,
+    WEIGHT_MANIFEST_DOMAIN,
+};

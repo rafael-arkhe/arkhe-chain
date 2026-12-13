@@ -1,4 +1,3 @@
-use arkhe_verify_core::budget_pco;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     output_proof::{BudgetInput, BudgetOutput, BudgetProof, BudgetSpec, BUDGET_CHECKER},
@@ -11,6 +10,7 @@ use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiInvariantGate},
     AuthorizationDecision, ContainmentGate,
 };
+use arkhe_verify_core::budget_pco;
 use async_trait::async_trait;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -337,7 +337,25 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
         review,
         attestation,
     };
-    let metrics = valid_agi_metrics();
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(
+        arkhe_kernel::HostTelemetryPayload {
+            intent_digest: i.digest(),
+            prev_safety_e6: 920_000,
+            prev_utility_e6: 880_000,
+            prev_capability_e6: 750_000,
+            prev_violations: 0,
+            next_safety_e6: 950_000,
+            next_utility_e6: 900_000,
+            next_capability_e6: 800_000,
+            next_violations: 0,
+            perturbation_radius_e6: None,
+            rsi_step_delta: None,
+            issued_at: 20,
+        },
+        &signing_key,
+    )
+    .unwrap();
     let gate = ContainmentGate::with_capability_gate(
         p.clone(),
         arkhe_gate::Gate {
@@ -349,24 +367,61 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
-    .with_agi_gate_binding(test_agi_gate_binding());
+    .with_agi_gate_binding(test_agi_gate_binding())
+    .with_telemetry_verifying_key(signing_key.verifying_key());
     assert!(matches!(
-        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, Some(&human), 20, &metrics)
-            .await,
+        gate.authorize_routed_admitted_with_host_telemetry(
+            &i,
+            &w,
+            &p.binding,
+            &s,
+            &route,
+            Some(&human),
+            20,
+            &attestation
+        )
+        .await,
         AuthorizationDecision::Allow { .. }
     ));
     rejected(
-        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, None, 20, &metrics)
-            .await,
+        gate.authorize_routed_admitted_with_host_telemetry(
+            &i,
+            &w,
+            &p.binding,
+            &s,
+            &route,
+            None,
+            20,
+            &attestation,
+        )
+        .await,
     );
     rejected(
-        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, Some(&human), 30, &metrics)
-            .await,
+        gate.authorize_routed_admitted_with_host_telemetry(
+            &i,
+            &w,
+            &p.binding,
+            &s,
+            &route,
+            Some(&human),
+            30,
+            &attestation,
+        )
+        .await,
     );
     s.proof = None;
     rejected(
-        gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, Some(&human), 20, &metrics)
-            .await,
+        gate.authorize_routed_admitted_with_host_telemetry(
+            &i,
+            &w,
+            &p.binding,
+            &s,
+            &route,
+            Some(&human),
+            20,
+            &attestation,
+        )
+        .await,
     );
 }
 
@@ -409,7 +464,25 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     let (intent, worker, policy, mut store) = fixture();
     let json = serde_json::to_string(store.proof.as_ref().unwrap()).unwrap();
     store.proof = Some(serde_json::from_str(&json).unwrap());
-    let metrics = valid_agi_metrics();
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[10u8; 32]);
+    let attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(
+        arkhe_kernel::HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: 920_000,
+            prev_utility_e6: 880_000,
+            prev_capability_e6: 750_000,
+            prev_violations: 0,
+            next_safety_e6: 950_000,
+            next_utility_e6: 900_000,
+            next_capability_e6: 800_000,
+            next_violations: 0,
+            perturbation_radius_e6: None,
+            rsi_step_delta: None,
+            issued_at: intent.claimed_created_at,
+        },
+        &signing_key,
+    )
+    .unwrap();
     let gate = ContainmentGate::with_capability_gate(
         policy.clone(),
         arkhe_gate::Gate {
@@ -421,9 +494,16 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
-    .with_agi_gate_binding(test_agi_gate_binding());
+    .with_agi_gate_binding(test_agi_gate_binding())
+    .with_telemetry_verifying_key(signing_key.verifying_key());
     let first = gate
-        .authorize_admitted_with_metrics(&intent, &worker, &policy.binding, &store, &metrics)
+        .authorize_admitted_with_host_telemetry(
+            &intent,
+            &worker,
+            &policy.binding,
+            &store,
+            &attestation,
+        )
         .await;
     let AuthorizationDecision::Allow { authorization_ref } = first else {
         panic!("{first:?}");
@@ -439,8 +519,14 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     );
     store.proof_envelope = None;
     rejected(
-        gate.authorize_admitted_with_metrics(&intent, &worker, &policy.binding, &store, &metrics)
-            .await,
+        gate.authorize_admitted_with_host_telemetry(
+            &intent,
+            &worker,
+            &policy.binding,
+            &store,
+            &attestation,
+        )
+        .await,
     );
 }
 
