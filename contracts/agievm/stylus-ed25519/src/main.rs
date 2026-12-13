@@ -6,5 +6,5 @@ pub extern "C" fn main() {}
 
 #[cfg(feature = "export-abi")]
 fn main() {
-    arkhe_stylus_ed25519::print_from_args();
+    agievm_stylus_ed25519::print_from_args();
 }

@@ -1690,16 +1690,8 @@ async fn cognition_handoff(
                 HttpApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     locale,
-                    "COGNITION_BRIDGE_UNAVAILABLE",
-                    "http.error.COGNITION_BRIDGE_UNAVAILABLE",
-                ));
-            };
-            s.runtime
-                .evaluate_cognitive_proposal_async(
-                    bridge,
-                    work.intent.clone(),
-                    telemetry,
-                    s.policy.clone(),
+                    "EVIDENCE_COMMIT_FAILED",
+                    "http.error.EVIDENCE_COMMIT_FAILED",
                 )
             })?;
         causal_envelopes.push(envelope_hash.to_hex());
@@ -2089,6 +2081,12 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                 "invariant.no-direct-identifier".into(),
             )],
         },
+        capability_gate: arkhe_kernel::CapabilityGate {
+            capabilities: Vec::new(),
+        },
+        capability_checker: Some(Arc::new(
+            arkhe_kernel::UnixSocketCapabilityChecker::from_env(),
+        )),
     }));
     let health_store = state.store.clone();
     let health_registry =

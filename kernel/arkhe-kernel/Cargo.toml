@@ -33,6 +33,7 @@ std = []
 baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite"]
+ethercat-dispatch = ["dep:arkhe-ethercat-bus"]
 test-unbound-agi = []
 
 [dev-dependencies]

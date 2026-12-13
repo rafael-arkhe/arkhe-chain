@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title SafetyPlaneStub
 /// @notice Stub explícito do plano de segurança do AGIEVM Stage 0.
 /// @dev Aprova ações por padrão; expõe controles restritos ao deployer para simular vetos em testes.
-contract SafetyPlaneStub {
+contract SafetyPlaneStub is ISafetyPlane {
     error Unauthorized();
 
     event VetoAllUpdated(bool vetoed);
@@ -48,15 +49,26 @@ contract SafetyPlaneStub {
         emit ModelVetoUpdated(modelId, veto);
     }
 
-    /// @notice Avalia se a ação é permitida pelo plano de segurança (stub Stage 0).
+    /// @inheritdoc ISafetyPlane
     function isActionAllowed(bytes32 proposalHash, bytes32 modelId)
-        external
+        public
         view
+        override
         returns (bool allowed, bytes32 reasonCode)
     {
         if (vetoAll || vetoedProposal[proposalHash] || vetoedModel[modelId]) {
             return (false, ReasonCodes.REJECTED_SAFETY_PLANE);
         }
         return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32)
+        external
+        view
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        return isActionAllowed(proposalHash, modelId);
     }
 }

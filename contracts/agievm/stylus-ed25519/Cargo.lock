@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "agievm-stylus-ed25519"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "stylus-sdk",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -134,15 +143,6 @@ dependencies = [
  "anstyle",
  "once_cell_polyfill",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "arkhe-stylus-ed25519"
-version = "0.1.0"
-dependencies = [
- "ed25519-dalek",
- "hex",
- "stylus-sdk",
 ]
 
 [[package]]
