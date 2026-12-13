@@ -7,7 +7,6 @@ or treat its broadcast as consciousness.
 
 from __future__ import annotations
 
-
 LIMITS = (
     "plans are proposals, not authorization",
     "ethics weights are frozen",

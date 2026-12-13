@@ -89,37 +89,37 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <!-- Forensic Confusion Matrix & Metrics -->
       <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 text-xs font-mono">
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">&tau; CALIBRADO</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">&tau; CALIBRADO</span>
           <span class="text-base font-bold text-purple-400">{{ (cal().threshold * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">Limiar de Decisão</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">FPR EMPÍRICO</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">FPR EMPÍRICO</span>
           <span class="text-base font-bold text-emerald-400">{{ (cal().fpr * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">&le; {{ (cal().alpha * 100).toFixed(0) }}% limitado</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">REVOCAÇÃO (TPR)</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">REVOCAÇÃO (TPR)</span>
           <span class="text-base font-bold text-sky-400">{{ (cal().recall * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">{{ cal().tp }} / {{ cal().n_positives }} detectados</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">PRECISÃO</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">PRECISÃO</span>
           <span class="text-base font-bold text-amber-400">{{ (cal().precision * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">Preditivo Positivo</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">ESCORE F1</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">ESCORE F1</span>
           <span class="text-base font-bold text-white">{{ (cal().f1 * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">Média Harmônica</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-400 block text-[10px]">PARES DE BENCHMARK</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">PARES DE BENCHMARK</span>
           <span class="text-base font-bold text-slate-200">{{ cal().n_positives + cal().n_negatives }}</span>
           <span class="text-[10px] text-slate-400">{{ cal().n_positives }} Pos &bull; {{ cal().n_negatives }} Neg</span>
         </div>
@@ -166,7 +166,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           }
         </div>
 
-        <div class="flex justify-between items-center text-[10px] font-mono text-slate-400">
+        <div class="flex justify-between items-center text-[10px] font-mono text-[color:var(--arkhe-dark-text-muted)]">
           <span>0,0% (Obras Nulas Não Relacionadas)</span>
           <span class="text-purple-400 font-bold">&larr; Faixa Sem Infração | Domínio de Infração &rarr;</span>
           <span>100,0% (Motivo Idêntico)</span>

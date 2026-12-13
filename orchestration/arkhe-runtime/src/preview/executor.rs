@@ -40,6 +40,8 @@ pub const VECTORS: [&str; 23] = [
 pub struct ExecutorConfig {
     #[serde(default)]
     pub authority: Option<super::authority::AuthorityPolicy>,
+    #[serde(default)]
+    pub agi_metrics: Option<super::authority::AuthorityAgiMetrics>,
     pub podman: PathBuf,
     pub connection: String,
     pub artifact_store: PathBuf,
@@ -269,7 +271,12 @@ pub async fn prepare(
         .authority
         .as_ref()
         .ok_or("external qualification authority not admitted")?;
-    super::authority::admit(authority, config.qualification_key, spec, now).await?;
+    let agi_metrics = config
+        .agi_metrics
+        .as_ref()
+        .ok_or("missing explicit AgiAuthorizationMetrics for external authority admission")?
+        .to_kernel();
+    super::authority::admit(authority, config.qualification_key, spec, now, &agi_metrics).await?;
     let engine = engine_identity(&config).await?;
     let binary = Digest32::blake3(
         b"",
@@ -438,11 +445,18 @@ pub async fn revalidate(
     if authority.root_key == trust.supervisor_key || authority.root_key == trust.reviewer_key {
         return Err("external root overlaps preview signers".into());
     }
+    let agi_metrics = prepared
+        .config
+        .agi_metrics
+        .as_ref()
+        .ok_or("missing explicit AgiAuthorizationMetrics for external authority revalidation")?
+        .to_kernel();
     super::authority::admit(
         authority,
         prepared.config.qualification_key,
         &prepared.spec,
         now,
+        &agi_metrics,
     )
     .await?;
     if engine_identity(&prepared.config).await? != prepared.engine {

@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use arkhe_core::Digest32;
 use arkhe_inference_router::{
@@ -9,6 +10,7 @@ use arkhe_p2p_health::{
     recommended_heartbeat_interval, AsyncHealthCheck, ComponentStatus, HeartbeatLease,
     P2pHealthBootstrap, SyncHealthCheck,
 };
+use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,43 +20,6 @@ use crate::storage::ChunkStorage;
 
 /// Limite máximo de bytes por requisição JSON-line recebida via TCP.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
-
-/// Capacidade padrão do canal limitado `mpsc` do ator de commit.
-const DEFAULT_COMMIT_CHANNEL_CAPACITY: usize = 256;
-
-fn default_max_concurrent_verifications() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get().saturating_mul(2))
-        .unwrap_or(8)
-        .clamp(4, 64)
-}
-
-/// Configuração de concorrência e limites de canal do `OmniNodeServer`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OmniNodeConfig {
-    /// Número máximo de verificações TEE/ZKML/AFiR simultâneas permitidas pelo semáforo.
-    pub max_concurrent_verifications: usize,
-    /// Capacidade máxima do canal limitado `mpsc` enviado ao ator de commit.
-    pub commit_channel_capacity: usize,
-}
-
-impl Default for OmniNodeConfig {
-    fn default() -> Self {
-        Self {
-            max_concurrent_verifications: default_max_concurrent_verifications(),
-            commit_channel_capacity: DEFAULT_COMMIT_CHANNEL_CAPACITY,
-        }
-    }
-}
-
-impl OmniNodeConfig {
-    fn normalized(self) -> Self {
-        Self {
-            max_concurrent_verifications: self.max_concurrent_verifications.max(1),
-            commit_channel_capacity: self.commit_channel_capacity.max(1),
-        }
-    }
-}
 
 /// Requisições suportadas pelo servidor TCP assíncrono do `omninode`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,101 +63,6 @@ pub enum OmniNodeResponse {
     },
 }
 
-enum CommitActorCommand {
-    PreviewNextRoot {
-        input_digest: Digest32,
-        output_digest: Digest32,
-        reply: oneshot::Sender<(Digest32, usize)>,
-    },
-    Commit {
-        session_id: String,
-        input_digest: Digest32,
-        output_digest: Digest32,
-        expected_chain_len: usize,
-        artifact: Box<VerifiedProofArtifact>,
-        reply: oneshot::Sender<Result<RoutedInferenceEnvelope, RoutingError>>,
-    },
-}
-
-struct CommitActorHandle {
-    cmd_tx: mpsc::Sender<CommitActorCommand>,
-    shutdown_tx: watch::Sender<bool>,
-    task_handle: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl CommitActorHandle {
-    async fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
-        let handle = self.task_handle.lock().await.take();
-        if let Some(handle) = handle {
-            let _ = handle.await;
-        }
-    }
-}
-
-impl Drop for CommitActorHandle {
-    fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-    }
-}
-
-async fn run_commit_actor(
-    mut router: SemanticInferenceRouter,
-    mut cmd_rx: mpsc::Receiver<CommitActorCommand>,
-    snapshot_tx: watch::Sender<(Digest32, usize)>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let _ = snapshot_tx.send((router.current_inference_root(), router.chain_len()));
-
-    loop {
-        tokio::select! {
-            biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(CommitActorCommand::PreviewNextRoot {
-                        input_digest,
-                        output_digest,
-                        reply,
-                    }) => {
-                        let root = router.preview_next_root(input_digest, output_digest);
-                        let len = router.chain_len();
-                        let _ = reply.send((root, len));
-                    }
-                    Some(CommitActorCommand::Commit {
-                        session_id,
-                        input_digest,
-                        output_digest,
-                        expected_chain_len,
-                        artifact,
-                        reply,
-                    }) => {
-                        let result = router.commit_verified_artifact(
-                            &session_id,
-                            input_digest,
-                            output_digest,
-                            expected_chain_len,
-                            *artifact,
-                        );
-                        if result.is_ok() {
-                            let _ = snapshot_tx.send((
-                                router.current_inference_root(),
-                                router.chain_len(),
-                            ));
-                        }
-                        let _ = reply.send(result);
-                    }
-                    None => break,
-                }
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct OmniNodeServer {
     pub node_id: String,
@@ -208,31 +78,6 @@ impl OmniNodeServer {
     }
 
     pub fn with_router(storage: ChunkStorage, port: u16, router: SemanticInferenceRouter) -> Self {
-        Self::with_router_and_config(storage, port, router, OmniNodeConfig::default())
-    }
-
-    /// Inicializa o servidor com limites configuráveis de semáforo de verificação e canal de commit.
-    pub fn with_router_and_config(
-        storage: ChunkStorage,
-        port: u16,
-        router: SemanticInferenceRouter,
-        config: OmniNodeConfig,
-    ) -> Self {
-        let config = config.normalized();
-        let verification_ctx = router.verification_context();
-        let initial_snapshot = (router.current_inference_root(), router.chain_len());
-        let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
-        let (cmd_tx, cmd_rx) = mpsc::channel(config.commit_channel_capacity);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let task_handle = tokio::spawn(run_commit_actor(router, cmd_rx, snapshot_tx, shutdown_rx));
-
-        let actor = Arc::new(CommitActorHandle {
-            cmd_tx,
-            shutdown_tx,
-            task_handle: Mutex::new(Some(task_handle)),
-        });
-
         Self {
             node_id: format!("omninode-{port}"),
             storage,
@@ -241,32 +86,25 @@ impl OmniNodeServer {
         }
     }
 
-    /// Retorna a configuração efetiva de concorrência do servidor.
-    pub fn config(&self) -> OmniNodeConfig {
-        self.config
-    }
-
-    /// Retorna o número atual de permissões disponíveis no semáforo de verificação.
-    pub fn available_verification_permits(&self) -> usize {
-        self.verification_semaphore.available_permits()
-    }
-
     pub async fn router_snapshot(&self) -> (Digest32, usize) {
         let router = self.router.read().unwrap_or_else(|e| e.into_inner());
         (router.current_inference_root(), router.chain_len())
     }
 
     fn record_omninode_metrics(op: &'static str, ok: bool, elapsed: std::time::Duration) {
-        let status = if ok { "ok" } else { "error" };
-        let _ = arkhe_observability::prometheus_handle();
-        metrics::histogram!(
-            "omninode_request_duration_seconds",
-            "service" => "omninode",
-            "op" => op,
-            "status" => status,
-        )
-        .record(elapsed.as_secs_f64());
-        arkhe_observability::record_rpc_request("omninode", op, status, elapsed);
+        let status = arkhe_telemetry::rpc_status(ok);
+        arkhe_telemetry::record_rpc_duration(op, status, elapsed);
+        arkhe_telemetry::meter("omninode")
+            .u64_counter("omninode.requests")
+            .with_description("Total OmniNode TCP RPC requests handled")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("rpc.method", op),
+                    KeyValue::new("rpc.status", status),
+                ],
+            );
     }
 
     /// Verifica se o roteador de inferência semântica responde sem bloqueio indefinido.
@@ -306,14 +144,23 @@ impl OmniNodeServer {
     }
 
     pub async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
+        let start = Instant::now();
+        let op = match &request {
+            OmniNodeRequest::PreviewNextRoot { .. } => "preview_next_root",
+            OmniNodeRequest::RouteInference { .. } => "route_inference",
+            OmniNodeRequest::ChainStatus => "chain_status",
+        };
+        let response = self.handle_request_inner(request).await;
+        Self::record_omninode_metrics(
+            op,
+            !matches!(response, OmniNodeResponse::Error { .. }),
+            start.elapsed(),
+        );
+        response
+    }
+
+    async fn handle_request_inner(&self, request: OmniNodeRequest) -> OmniNodeResponse {
         match request {
-            OmniNodeRequest::ChainStatus => {
-                let (inference_root, chain_len) = *self.snapshot_rx.borrow();
-                OmniNodeResponse::ChainStatus {
-                    inference_root,
-                    chain_len,
-                }
-            }
             OmniNodeRequest::PreviewNextRoot {
                 input_digest,
                 output_digest,
@@ -360,7 +207,7 @@ impl OmniNodeServer {
                 };
 
                 let result = {
-                    let mut router = self.router.write().unwrap_or_else(|e| e.into_inner());
+                    let router = self.router.write().unwrap_or_else(|e| e.into_inner());
                     router.commit_verified(
                         expected_chain_len,
                         input_digest,

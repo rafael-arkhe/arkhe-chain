@@ -1,5 +1,5 @@
 import { notFound } from 'next/navigation';
-import { PageTitle } from '@arkhe/design-system';
+import { PageTitle } from '@arkhe/ui';
 import { PixVerifier } from '@intra/components/pix-verifier';
 
 export const dynamic = 'force-dynamic';

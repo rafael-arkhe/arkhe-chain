@@ -3,53 +3,20 @@ import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, Search, X } from 'lucide-react';
 import { api, signLocally, signHexLocally } from '@/lib/client';
-import type { User } from '@/lib/types';
+import {
+  developmentStateLabels as labels,
+  type DevelopmentOverview as Overview,
+  type DevelopmentPreview as Preview,
+  type DevelopmentRun as Run,
+  type User,
+} from '@/lib/types';
 import { PageTitle, Notice, LoadingCards, Digest } from '@/components/ui';
 
-type Module = { id: string; path: string; boundary: string; criterion: string; test: string };
-type Run = {
-  id: string;
-  moduleId: string;
-  objective: string;
-  state: string;
-  createdAt: string;
-  failure?: string;
-  log?: string;
-  proposalDigest?: string;
-  evidenceDigest?: string;
-  proposal?: { summary: string; files: { path: string; content: string }[] };
-  baseline?: Record<string, string>;
-};
-type Overview = {
-  modules: Module[];
-  runs: Run[];
-  busy: boolean;
-  policy: { sandboxConfigured: boolean };
-};
-type Preview = {
-  configured: boolean;
-  requestAvailable?: boolean;
-  operationId?: string;
-  state: string;
-  attempts?: number;
-  fence?: number;
-  result?: { reason?: string };
-};
 type NativeChallenge = {
   signing_payload_hex: string;
   operation_id: string;
   expires_at: number;
   spec: { image: string; artifact_digest: number[]; module: string };
-};
-
-const labels: Record<string, string> = {
-  generating: 'Gerando proposta',
-  testing: 'Testando em sandbox',
-  passed: 'Aguardando governança',
-  failed: 'Falhou',
-  approved: 'Exportação aprovada',
-  rejected: 'Rejeitada',
-  interrupted: 'Interrompida',
 };
 
 const boundaryLabel: Record<string, string> = {

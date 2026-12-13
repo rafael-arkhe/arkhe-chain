@@ -5,7 +5,9 @@ use arkhe_core::{
     CanonicalEncode, Digest32,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
-use arkhe_kernel::ContainmentGate;
+use arkhe_kernel::{
+    capability_for_intent, kill_switch_model::EStopState, CapabilityGate, ContainmentGate,
+};
 use arkhe_ritual::{
     arkhe::{ArkheGate, EffectBinding},
     crypto::*,
@@ -156,8 +158,13 @@ async fn actual_containment_gate_evaluates_policy_and_effect_mapping() {
         payload_digest: request.payload_digest,
         effect_index: 0,
     };
-    let allow = ContainmentGate::new(Resolver(true));
-    let deny = ContainmentGate::new(Resolver(false));
+    let cap_gate = CapabilityGate {
+        capabilities: vec![capability_for_intent(&intent, &policy, u64::MAX)],
+    };
+    let allow =
+        ContainmentGate::with_capability_gate(Resolver(true), cap_gate.clone(), EStopState::Nominal);
+    let deny =
+        ContainmentGate::with_capability_gate(Resolver(false), cap_gate, EStopState::Nominal);
     let adapter = ArkheGate {
         gate: &allow,
         intent: &intent,

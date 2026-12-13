@@ -8,11 +8,6 @@ async fn main() {
     let telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
         .await
         .expect("falha ao inicializar telemetria do OmniNode");
-    let _ = arkhe_observability::prometheus_handle();
-    metrics::describe_histogram!(
-        "omninode_request_duration_seconds",
-        "Latência das requisições TCP do OmniNode em segundos."
-    );
     tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
 
     let port: u16 = std::env::var("OMNINODE_PORT")
@@ -23,19 +18,6 @@ async fn main() {
         .unwrap_or_else(|_| "127.0.0.1:9002".into())
         .parse()
         .expect("OMNINODE_HEALTH_ADDR deve ser um SocketAddr válido");
-    let metrics_addr: SocketAddr = std::env::var("OMNINODE_METRICS_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:9101".into())
-        .parse()
-        .expect("OMNINODE_METRICS_ADDR deve ser um SocketAddr válido");
-
-    if let Err(err) = arkhe_observability::spawn_metrics_http_server(metrics_addr, "omninode").await
-    {
-        tracing::error!(
-            service = "omninode",
-            error = %err,
-            "Erro ao iniciar endpoint /metrics do OmniNode"
-        );
-    }
 
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, port);
@@ -60,7 +42,7 @@ async fn main() {
                 error = %err,
                 "Erro ao iniciar servidor de saúde em loopback do OmniNode"
             );
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -75,7 +57,7 @@ async fn main() {
                 error = %err,
                 "Erro ao vincular listener TCP do OmniNode"
             );
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -89,7 +71,7 @@ async fn main() {
                 error = %err,
                 "Erro ao obter endereço local vinculado do OmniNode"
             );
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -102,22 +84,24 @@ async fn main() {
         "Servidor OmniNode escutando e pronto para sondas ativas"
     );
 
-    if let Err(err) = server
+    let exit_code = if let Err(err) = server
         .serve_with_heartbeat(listener, Some(health.heartbeat()))
         .await
     {
-        health.clear_listener_addr();
-        health.mark_unhealthy();
         tracing::error!(
             service = "omninode",
             error = %err,
             "Erro ao executar servidor OmniNode"
         );
-        telemetry.shutdown().await;
-        std::process::exit(1);
-    }
+        1
+    } else {
+        0
+    };
 
     health.clear_listener_addr();
     health.mark_unhealthy();
     telemetry.shutdown().await;
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
 }

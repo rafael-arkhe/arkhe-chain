@@ -62,7 +62,6 @@ import json
 import os
 import re
 import string
-import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -77,8 +76,9 @@ BOOTSTRAP = 2000
 # ----------------------------------------------------------------------------
 # Backend: OpenAI-compatible chat endpoint (vLLM / TGI / OpenAI).
 # ----------------------------------------------------------------------------
-def generate_batch(prompts, model, endpoint, temperature, seed,
-                   max_tokens=64, concurrency=8, api_key=None):
+def generate_batch(
+    prompts, model, endpoint, temperature, seed, max_tokens=64, concurrency=8, api_key=None
+):
     """Generate one completion per prompt. Order of the output matches input."""
     import requests
 
@@ -100,8 +100,9 @@ def generate_batch(prompts, model, endpoint, temperature, seed,
         last = None
         for attempt in range(3):
             try:
-                r = session.post(f"{endpoint}/chat/completions", json=body,
-                                 headers=headers, timeout=120)
+                r = session.post(
+                    f"{endpoint}/chat/completions", json=body, headers=headers, timeout=120
+                )
                 r.raise_for_status()
                 return r.json()["choices"][0]["message"]["content"].strip()
             except Exception as exc:  # noqa: BLE001 - surfaced after retries
@@ -124,7 +125,7 @@ def normalize(s):
 
 def is_correct(pred, gold_aliases, judge):
     """judge='exact'    -> normalized equality against any gold alias (primary)
-       judge='contains' -> normalized containment (generous; sensitivity only)"""
+    judge='contains' -> normalized containment (generous; sensitivity only)"""
     p = normalize(pred)
     golds = {normalize(a) for a in gold_aliases}
     golds.discard("")
@@ -175,8 +176,7 @@ def summarize(s_hh, s_ch, wrong_by_judge, alpha, rng):
             "J": J,
             "J_CI95_prompt_resample": [lo, hi],
             "qstar": {
-                str(d): {str(k): (d / (k * J) if J > 0 else float("inf"))
-                         for k in KS}
+                str(d): {str(k): (d / (k * J) if J > 0 else float("inf")) for k in KS}
                 for d in DELTAS
             },
         }
@@ -190,15 +190,16 @@ def main():
     ap.add_argument("--cheat-model")
     ap.add_argument("--n", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=1234)
-    ap.add_argument("--temps", default="0.0,0.7",
-                    help="comma-separated sampling temperatures to sweep")
+    ap.add_argument(
+        "--temps", default="0.0,0.7", help="comma-separated sampling temperatures to sweep"
+    )
     ap.add_argument("--concurrency", type=int, default=8)
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--sim-model", default="all-MiniLM-L6-v2")
-    ap.add_argument("--cache", default="J_generations.json",
-                    help="where generations are written")
-    ap.add_argument("--reuse", default=None,
-                    help="recompute the grid from a cache file; no model access")
+    ap.add_argument("--cache", default="J_generations.json", help="where generations are written")
+    ap.add_argument(
+        "--reuse", default=None, help="recompute the grid from a cache file; no model access"
+    )
     ap.add_argument("--out", default="J_result.json")
     args = ap.parse_args()
 
@@ -209,24 +210,24 @@ def main():
     if args.reuse:
         with open(args.reuse, encoding="utf-8") as fh:
             cache = json.load(fh)
-        print(f"[*] reusing generations from {args.reuse} "
-              f"(n={len(cache['golds'])}, temps={list(cache['by_temp'])})")
+        print(
+            f"[*] reusing generations from {args.reuse} "
+            f"(n={len(cache['golds'])}, temps={list(cache['by_temp'])})"
+        )
     else:
-        missing = [n for n in ("endpoint", "ref_model", "cheat_model")
-                   if not getattr(args, n)]
+        missing = [n for n in ("endpoint", "ref_model", "cheat_model") if not getattr(args, n)]
         if missing:
-            ap.error("--endpoint, --ref-model and --cheat-model are required "
-                     "unless --reuse is given")
+            ap.error(
+                "--endpoint, --ref-model and --cheat-model are required unless --reuse is given"
+            )
 
         from datasets import load_dataset
 
         ds = load_dataset("trivia_qa", "rc.nocontext", split="validation")
         idx = rng.choice(len(ds), size=min(args.n, len(ds)), replace=False)
         rows = ds.select(idx.tolist())
-        prompts = [f"Answer with the fact only, no sentence.\nQ: {q}\nA:"
-                   for q in rows["question"]]
-        golds = [a["aliases"] + a.get("normalized_aliases", [])
-                 for a in rows["answer"]]
+        prompts = [f"Answer with the fact only, no sentence.\nQ: {q}\nA:" for q in rows["question"]]
+        golds = [a["aliases"] + a.get("normalized_aliases", []) for a in rows["answer"]]
 
         cache = {
             "golds": golds,
@@ -236,21 +237,26 @@ def main():
             "by_temp": {},
         }
         for t in temps:
-            print(f"[*] generating at temperature {t} "
-                  f"(3 x {len(prompts)} completions)")
+            print(f"[*] generating at temperature {t} (3 x {len(prompts)} completions)")
             cache["by_temp"][str(t)] = {
                 # Two independent honest samples calibrate theta; one cheap
                 # sample is the thing being measured. Distinct seeds matter:
                 # identical seeds would make ref_a and ref_b the same draw.
-                "ref_a": generate_batch(prompts, args.ref_model, args.endpoint,
-                                        t, 1, args.max_tokens,
-                                        args.concurrency),
-                "ref_b": generate_batch(prompts, args.ref_model, args.endpoint,
-                                        t, 2, args.max_tokens,
-                                        args.concurrency),
-                "cheat": generate_batch(prompts, args.cheat_model,
-                                        args.endpoint, t, 3, args.max_tokens,
-                                        args.concurrency),
+                "ref_a": generate_batch(
+                    prompts, args.ref_model, args.endpoint, t, 1, args.max_tokens, args.concurrency
+                ),
+                "ref_b": generate_batch(
+                    prompts, args.ref_model, args.endpoint, t, 2, args.max_tokens, args.concurrency
+                ),
+                "cheat": generate_batch(
+                    prompts,
+                    args.cheat_model,
+                    args.endpoint,
+                    t,
+                    3,
+                    args.max_tokens,
+                    args.concurrency,
+                ),
             }
         with open(args.cache, "w", encoding="utf-8") as fh:
             json.dump(cache, fh, indent=2)
@@ -260,6 +266,7 @@ def main():
 
     # ---------------- scoring grid (no model access past this point) --------
     from sentence_transformers import SentenceTransformer
+
     emb = SentenceTransformer(args.sim_model)
 
     result = {
@@ -283,8 +290,7 @@ def main():
         degenerate = bool(np.std(s_hh) < 1e-6 or identical > 0.99)
 
         wrong_by_judge = {
-            j: np.array([not is_correct(cheat[i], golds[i], j)
-                         for i in range(len(cheat))])
+            j: np.array([not is_correct(cheat[i], golds[i], j) for i in range(len(cheat))])
             for j in JUDGES
         }
 
@@ -293,14 +299,11 @@ def main():
             "S_HH_std": float(np.std(s_hh)),
             "honest_pair_identical_frac": identical,
             "degenerate_theta": degenerate,
-            "cheat_accuracy": {
-                j: float(np.mean(~wrong_by_judge[j])) for j in JUDGES
-            },
+            "cheat_accuracy": {j: float(np.mean(~wrong_by_judge[j])) for j in JUDGES},
             "by_alpha": {},
         }
         for alpha in ALPHAS:
-            block["by_alpha"][str(alpha)] = summarize(
-                s_hh, s_ch, wrong_by_judge, alpha, rng)
+            block["by_alpha"][str(alpha)] = summarize(s_hh, s_ch, wrong_by_judge, alpha, rng)
         result["by_temp"][t_key] = block
 
     with open(args.out, "w", encoding="utf-8") as fh:
@@ -309,28 +312,37 @@ def main():
     # ---------------- report ------------------------------------------------
     for t_key, block in result["by_temp"].items():
         print(f"\n=== temperature {t_key} ===")
-        print(f"S_HH mean={block['S_HH_mean']:.4f} "
-              f"std={block['S_HH_std']:.4f}  "
-              f"honest pair identical: {block['honest_pair_identical_frac']:.3f}")
+        print(
+            f"S_HH mean={block['S_HH_mean']:.4f} "
+            f"std={block['S_HH_std']:.4f}  "
+            f"honest pair identical: {block['honest_pair_identical_frac']:.3f}"
+        )
         if block["degenerate_theta"]:
-            print("  !! DEGENERATE: the two honest samples barely differ, so "
-                  "theta pins to ~1.0 and f is not meaningful at this "
-                  "temperature. Treat this column as a determinism check, not "
-                  "as a measurement of J.")
-        print(f"cheat accuracy: exact={block['cheat_accuracy']['exact']:.3f} "
-              f"contains={block['cheat_accuracy']['contains']:.3f}")
+            print(
+                "  !! DEGENERATE: the two honest samples barely differ, so "
+                "theta pins to ~1.0 and f is not meaningful at this "
+                "temperature. Treat this column as a determinism check, not "
+                "as a measurement of J."
+            )
+        print(
+            f"cheat accuracy: exact={block['cheat_accuracy']['exact']:.3f} "
+            f"contains={block['cheat_accuracy']['contains']:.3f}"
+        )
         for alpha in ALPHAS:
             c = block["by_alpha"][str(alpha)]
-            print(f"\n  alpha={alpha:<6} theta={c['theta']:.4f}  "
-                  f"f={c['f']:.3f}  divergent={c['n_divergent']}")
+            print(
+                f"\n  alpha={alpha:<6} theta={c['theta']:.4f}  "
+                f"f={c['f']:.3f}  divergent={c['n_divergent']}"
+            )
             for j in JUDGES:
                 d = c[j]
                 tag = "PRIMARY  " if j == "exact" else "sensitiv."
                 lo, hi = d["J_CI95_prompt_resample"]
-                print(f"    {tag} {j:<9} p_tail={d['p_tail']:.3f}  "
-                      f"J={d['J']:.3f}  CI95[{lo:.3f}, {hi:.3f}]")
-            print("    break-even real-audit rate q* = delta / (k * J), "
-                  "exact judge:")
+                print(
+                    f"    {tag} {j:<9} p_tail={d['p_tail']:.3f}  "
+                    f"J={d['J']:.3f}  CI95[{lo:.3f}, {hi:.3f}]"
+                )
+            print("    break-even real-audit rate q* = delta / (k * J), exact judge:")
             for d_val in DELTAS:
                 cells = []
                 for k in KS:
@@ -338,10 +350,12 @@ def main():
                     cells.append(f"k={k}:{'INF' if q > 1 else f'{q:.4f}'}")
                 print(f"      delta={d_val}: " + "  ".join(cells))
 
-    print(f"\nDeterrence holds iff q_real * k * J >= delta.")
+    print("\nDeterrence holds iff q_real * k * J >= delta.")
     print("q* above 1 is infeasible: no audit rate deters at that k.")
-    print("The exact judge gives the LOWER bound on q* and the contains judge "
-          "the UPPER bound; the honest claim is the bracket, not one number.")
+    print(
+        "The exact judge gives the LOWER bound on q* and the contains judge "
+        "the UPPER bound; the honest claim is the bracket, not one number."
+    )
     print(f"Wrote {args.out}")
 
 

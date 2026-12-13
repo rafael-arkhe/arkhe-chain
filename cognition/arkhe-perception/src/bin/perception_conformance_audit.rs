@@ -8,12 +8,15 @@ use std::path::PathBuf;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out_dir = PathBuf::from("audits/humanoid");
     let mut options = AuditOptions::from_env();
+    let mut require_all_pass = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--output-dir" => {
-                let val = args.next().ok_or("argumento ausente após --output-dir")?;
+            "--out-dir" | "--output-dir" => {
+                let val = args
+                    .next()
+                    .ok_or("argumento ausente após --out-dir/--output-dir")?;
                 out_dir = PathBuf::from(val);
             }
             "--commit-sha" => {
@@ -24,10 +27,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .to_ascii_lowercase();
                 options.commit_sha = Some(sha);
             }
-            "--timestamp" => {
+            "--generated-at-utc" | "--timestamp" => {
                 let ts = args
                     .next()
-                    .ok_or("argumento ausente após --timestamp")?
+                    .ok_or("argumento ausente após --generated-at-utc/--timestamp")?
                     .trim()
                     .to_string();
                 options.generated_at_utc = Some(ts);
@@ -39,6 +42,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .trim()
                     .to_string();
                 options.branch = Some(branch);
+            }
+            "--require-all-pass" => {
+                require_all_pass = true;
             }
             "--hil-orin" => {
                 options.hil_orin = true;
@@ -83,20 +89,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     println!(
-        "Auditoria de percepção concluída: {} ({}/{} PASS, {} NOT_VERIFIED, backend={}, hw_accel={}, commit={}) em {}",
+        "Auditoria de percepção concluída: {} ({}/{} PASS, {} NOT_VERIFIED, {} FAIL, backend={}, hw_accel={}, commit={}) em {}",
         report.overall_status,
         report.passed_invariants,
         report.total_invariants,
         not_verified_count,
+        failed_invariants.len(),
         report.vision_backend,
         report.hardware_accelerated,
         report.target.commit_sha,
         out_dir.display()
     );
+
     if !failed_invariants.is_empty() {
         return Err(format!(
-            "uma ou mais invariantes estruturais falharam na auditoria: {}",
+            "uma ou mais invariantes PC-1..PC-6 falharam na auditoria: {}",
             failed_invariants.join(", ")
+        )
+        .into());
+    }
+    if require_all_pass && report.overall_status != "PASS" {
+        return Err(format!(
+            "auditoria exigiu PASS em todas as invariantes, mas retornou {}",
+            report.overall_status
         )
         .into());
     }

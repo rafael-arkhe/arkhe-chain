@@ -1,4 +1,5 @@
 """In-memory FIFO queue."""
+
 from collections import deque
 
 

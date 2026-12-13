@@ -36,6 +36,8 @@
         "broker_daemon_dispatches",
         "broker_execution_events",
         "broker_reconciliation_escalations",
+        "broker_daemon_closed_mandates",
+        "broker_daemon_authenticated_nonces",
         "broker_dispatch",
         "broker_closed_consumption",
         "broker_authenticated_consumption",
@@ -80,14 +82,16 @@
         "20261213000027_wormgraph_tenant_sequence_idx.sql": "036d29dbdc360d2db202d79f1ccb8d16e07b1a41c8a5fdf2fed8bf61cb88eeb1",
         "20261213000028_broker_dispatches_arkhe_broker_grants.sql": "395a8cce8080cbf55f419a2bb53a9ebab2ce3495350af7dee805783180c3bc1e",
         "20261213000029_calibration_pairs_sequence.sql": "99f709363f773f92a7b54f8722f2090b63efc593193bccfd05ae9120a6d3a90d",
-        "20261213000030_incremental_calibration_accumulator.sql": "3baea3f464308aec9dc26734550ffc74d23cd5fc2036a36ef825b07db5c45ed7"
+        "20261213000030_incremental_calibration_accumulator.sql": "3baea3f464308aec9dc26734550ffc74d23cd5fc2036a36ef825b07db5c45ed7",
+        "20261213000031_broker_daemon_consumption.sql": "8ad36ec2648e51d3c8250955fa9df11f32a83ca330e1523fbced71141dbe6dbf"
       }
     },
     "arkhe-ask": {
       "directory": "apps/arkhe-ask/migrations",
       "rls_roles": [
         "arkhe_ask_app",
-        "arkhe_ask_relay"
+        "arkhe_ask_relay",
+        "arkhe_ask_custody_worker"
       ],
       "rls_tables": [
         "chunks",
@@ -102,8 +106,8 @@
         "20261201000004_outbox_trace_context.sql": "c74553acd67ad06165207dbab67559de5e7c506dcff810b85a3ac85fda8d14a7",
         "20261201000005_proof_anchor_custody.sql": "56d258039fcf96ac0d24a8fd741d2480c23c698127f39a070df696d87cb2228a",
         "20261201000006_custody_batches_and_receipts.sql": "4d46ca49c587cc1dfdb6f1e8b506db28b8ef02e92a2dc290a9e06060d35bab4d",
-        "20261201000007_rls_and_roles.sql": "977f38543386612df76e01561e3376d9bef1ce77a2f3b76ad213d6e6d972f564",
-        "20261201000008_async_outbox_leases_and_kafka_partitions.sql": "7ba63d01e2dfbed79fe8ba639a51dfaddc575e739024fb10af71d4774f825379",
+        "20261201000007_rls_and_roles.sql": "393ec29dfe8b39169739effa9fa8ad7d0f7990312cb7282075c52302aa1a1564",
+        "20261201000008_async_outbox_leases_and_kafka_partitions.sql": "7fad45ed3093910387796dd2d94955c46529b86a55dbc430ca9c9283b57a11d2",
         "20261201000009_outbox_leases_and_kafka_quarantine.sql": "57d8ecbdaf62702d2babfef0c5bd39e97ce9bdc290111b57f0275e239d279592"
       }
     },

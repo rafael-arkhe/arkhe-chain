@@ -8,4 +8,4 @@ export {
   Notice,
   PageTitle,
   PublicMain,
-} from '@arkhe/design-system';
+} from '@arkhe/ui';

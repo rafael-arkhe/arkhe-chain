@@ -32,6 +32,7 @@ services:
       OTEL_SERVICE_NAME: arkhe-runtime
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://otel-collector:4318/v1/metrics
     ports: ["127.0.0.1:8788:8080"]
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/readyz"]
@@ -85,7 +86,9 @@ services:
     environment:
       RUST_LOG: info
       OTEL_SERVICE_NAME: arkhe-provenance-mcp
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://otel-collector:4318/v1/metrics
     ports: ["127.0.0.1:8787:8787"]
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8787/readyz"]
@@ -100,7 +103,7 @@ services:
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
     volumes:
-      - ./ops/otel/collector-config.yaml:/etc/otelcol/config.yaml:ro
+      - ./ops/prometheus/otel-collector.yaml:/etc/otelcol/config.yaml:ro
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
     ports:
       - "127.0.0.1:4317:4317"
@@ -132,7 +135,7 @@ services:
     ports: ["127.0.0.1:9090:9090"]
     volumes:
       - "./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
-      - "./ops/prometheus/rules:/etc/prometheus/rules:ro"
+      - "./ops/prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro"
     depends_on:
       otel-collector:
         condition: service_started

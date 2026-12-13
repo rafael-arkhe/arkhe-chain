@@ -1,7 +1,6 @@
 import pytest
 from arkhe_runtime.teleology import (
     ConstraintEngine,
-    PrincipleConstraint,
     TrajectoryEvaluator,
     VerificationOutcome,
 )

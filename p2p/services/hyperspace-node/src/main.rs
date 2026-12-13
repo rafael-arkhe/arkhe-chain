@@ -7,11 +7,6 @@ async fn main() {
     let telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
         .await
         .expect("falha ao inicializar telemetria do Hyperspace Node");
-    let _ = arkhe_observability::prometheus_handle();
-    metrics::describe_histogram!(
-        "hyperspace_message_duration_seconds",
-        "Latência de processamento de mensagens P2P do Hyperspace Node em segundos."
-    );
     tracing::info!(
         service = "hyperspace-node",
         "Iniciando serviço Arkhe Hyperspace Node"
@@ -26,20 +21,6 @@ async fn main() {
         .unwrap_or_else(|_| "127.0.0.1:9101".into())
         .parse()
         .expect("HYPERSPACE_HEALTH_ADDR deve ser um SocketAddr válido");
-    let metrics_addr: SocketAddr = std::env::var("HYPERSPACE_METRICS_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:9102".into())
-        .parse()
-        .expect("HYPERSPACE_METRICS_ADDR deve ser um SocketAddr válido");
-
-    if let Err(err) =
-        arkhe_observability::spawn_metrics_http_server(metrics_addr, "hyperspace-node").await
-    {
-        tracing::error!(
-            service = "hyperspace-node",
-            error = %err,
-            "Erro ao iniciar endpoint /metrics do Hyperspace Node"
-        );
-    }
 
     let engine = MysticetiConsensusEngine::new(node_id.clone());
 
@@ -95,19 +76,21 @@ async fn main() {
         "Motor de consenso Mysticeti DAG escutando e pronto para sondas ativas"
     );
 
-    if let Err(err) = accept_handle.await {
+    let exit_code = if let Err(err) = accept_handle.await {
         tracing::error!(
             service = "hyperspace-node",
             error = %err,
             "Tarefa do loop de aceite do Hyperspace Node encerrada com erro"
         );
-        health.clear_listener_addr();
-        health.mark_unhealthy();
-        telemetry.shutdown().await;
-        std::process::exit(1);
-    }
+        1
+    } else {
+        0
+    };
 
     health.clear_listener_addr();
     health.mark_unhealthy();
     telemetry.shutdown().await;
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
 }

@@ -126,6 +126,8 @@ impl ConstitutionalVerifier for TcbEpistemicVerifier {
 
 /// Janela temporal padrão (em segundos) aplicada pelo [`ConfinementVerifier`] para `INV-ARKHE-10`.
 pub const DEFAULT_MAX_EPOCH_WINDOW_SECS: i64 = 300;
+/// Alias de compatibilidade para [`DEFAULT_MAX_EPOCH_WINDOW_SECS`].
+pub const DEFAULT_MAX_EPOCH_WINDOW: i64 = DEFAULT_MAX_EPOCH_WINDOW_SECS;
 
 /// Verificador de confinamento do kernel (`INV-ARKHE-07`..`10`).
 pub struct ConfinementVerifier {
