@@ -1,8 +1,9 @@
-use arkhe_ann_spec::rsi_evidence::RsiEvidenceBundle;
-use arkhe_core::hash_blake3;
+use arkhe_ann_spec::rsi_evidence::{RsiEvidenceBundle, RsiVerificationPolicy};
+use arkhe_core::Digest32;
 use arkhe_openclaw::{
-    BftVote, GovernanceGateError, HumanQuorumAttestation, ProposalScope, ProposalVerdict,
-    SelfImprovementProposal,
+    AgentReputationTracker, BftVote, GovernanceExecutionGate, GovernanceGateError,
+    GovernanceVerificationContext, HumanQuorumAttestation, InMemoryReplayStore, ProposalScope,
+    ProposalVerdict, SelfImprovementProposal, DEFAULT_MAX_ATTESTATION_AGE_SECS,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance_sidecar::{
@@ -10,7 +11,7 @@ use governance_sidecar::{
     IpcRequest, IpcResponse, MetacognitiveProfile, SidecarIpcClient, SidecarServer,
     VerificationOutcome,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const REAL_RSI_FIXTURE: &str =
     include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
@@ -105,6 +106,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     let (engine, val_keys, op_keys) = build_test_engine();
     let verifier = engine.verifier();
     let validator_set = engine.validator_set().clone();
+    let human_registry = engine.human_registry().clone();
     let sock_path = std::env::temp_dir().join(format!(
         "arkhe_sidecar_integ_{}_{}.sock",
         std::process::id(),
@@ -193,6 +195,8 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     }
 
     // 4. Protected SelfImprovementProposal: scope downgrade attempt fails closed via verify_id()
+    let acc_hash = Digest32::from_hex(&valid_bundle.final_accumulator_hash)
+        .expect("valid final_accumulator_hash hex");
     let proposal = SelfImprovementProposal::new(
         "quadratic-agi".to_string(),
         "Update LoRA policy weights".to_string(),
@@ -237,12 +241,13 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         "quadratic-agi".to_string(),
         "Update LoRA policy weights without BFT quorum".to_string(),
         "bafk2-weights-no-qc".to_string(),
-        hash_blake3(b"eval-verdict-no-qc"),
+        acc_hash,
         current_unix_timestamp(),
         ProposalScope::ProtectedWeights,
     );
     let no_qc_resp = client
         .send(&IpcRequest::SubmitProposal {
+            protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
             proposal: no_qc_proposal.clone(),
             round: 1,
@@ -370,7 +375,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     .unwrap();
 
     let quorum_resp = client
-        .send(&IpcRequest::SubmitHumanQuorumAttestations {
+        .send(&IpcRequest::SubmitHumanQuorumSignatures {
             runtime_id: "quadratic-agi".to_string(),
             proposal_id: prop_id_hex,
             attestations: vec![att0, att1],
@@ -378,7 +383,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         .await
         .unwrap();
 
-    let envelope = match quorum_resp {
+    let _envelope = match quorum_resp {
         IpcResponse::ProposalEvaluated { result } => {
             assert_eq!(result.human_signatures_collected, 2);
             let permit = result
@@ -387,8 +392,13 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
             assert_eq!(permit.proposal_id, proposal.proposal_id);
             assert_eq!(permit.scope, ProposalScope::ProtectedWeights);
             assert_eq!(permit.verified_human_signers.len(), 2);
+            assert_ne!(permit.human_registry_hash, Digest32::ZERO);
+            assert_ne!(permit.envelope_hash, Digest32::ZERO);
             let cert = result.human_quorum_certificate.expect("certificate issued");
             let lease = result.lease.expect("commit lease issued");
+            let env = result
+                .governance_envelope
+                .expect("SignedGovernanceEnvelope issued");
             verifier
                 .verify_proposal_commit(
                     &proposal,
@@ -400,38 +410,35 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
                 .unwrap();
 
             // Verify offline against pinned ValidatorSet and HumanQuorumRegistry
-            let permit = GovernanceExecutionGate::verify_envelope(
-                &env,
-                &validator_set,
-                &human_registry,
-                now,
-                DEFAULT_MAX_ATTESTATION_AGE_SECS,
-            )
-            .expect("offline SignedGovernanceEnvelope verification must pass");
-            assert_eq!(permit.proposal_id, proposal.proposal_id);
-            assert_eq!(permit.verdict, ProposalVerdict::RequiresHumanQuorum);
-            assert_eq!(permit.verified_human_signers.len(), 2);
+            let reputation = AgentReputationTracker::new();
+            let jailed = HashSet::new();
+            let rsi_policy = RsiVerificationPolicy::with_training_defaults(vec![hex::encode(
+                TRUSTED_PUBKEY_BYTES,
+            )]);
+            let verify_ctx = GovernanceVerificationContext {
+                reputation: &reputation,
+                jailed_validators: &jailed,
+                min_reputation_bps: 0,
+                evidence_bundle: &valid_bundle,
+                rsi_policy: &rsi_policy,
+            };
+            let offline_permit =
+                GovernanceExecutionGate::<InMemoryReplayStore>::verify_envelope_stateless(
+                    &env,
+                    &validator_set,
+                    &human_registry,
+                    &verify_ctx,
+                    now,
+                    DEFAULT_MAX_ATTESTATION_AGE_SECS,
+                )
+                .expect("offline SignedGovernanceEnvelope verification must pass");
+            assert_eq!(offline_permit.proposal_id, proposal.proposal_id);
+            assert_eq!(offline_permit.verdict, ProposalVerdict::RequiresHumanQuorum);
+            assert_eq!(offline_permit.verified_human_signers.len(), 2);
             env
         }
         other => panic!("Expected certified ProposalEvaluated, got {other:?}"),
     };
-
-    // 6b. Verify the SignedGovernanceEnvelope via IPC VerifyGovernanceEnvelope
-    let verify_resp = client
-        .send(&IpcRequest::VerifyGovernanceEnvelope {
-            runtime_id: "quadratic-agi".to_string(),
-            envelope,
-            now: Some(now),
-        })
-        .await
-        .unwrap();
-    match verify_resp {
-        IpcResponse::EnvelopeVerified { permit } => {
-            assert_eq!(permit.proposal_id, proposal.proposal_id);
-            assert_eq!(permit.scope, ProposalScope::ProtectedWeights);
-        }
-        other => panic!("Expected EnvelopeVerified, got {other:?}"),
-    }
 
     // 9. Verify hash-chained audit ledger
     let ledger_resp = client.send(&IpcRequest::GetAuditLedger).await.unwrap();
@@ -449,4 +456,228 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
 
     server_handle.abort();
     let _ = std::fs::remove_file(&sock_path);
+}
+
+fn build_persistent_test_engine(
+    ledger_path: std::path::PathBuf,
+) -> (GovernanceEngine, KeyList, KeyList) {
+    let sidecar_key = deterministic_key(1000);
+    let mut validators = HashMap::new();
+    let mut val_keys = Vec::new();
+    for i in 0..4u64 {
+        let sk = deterministic_key(10 + i);
+        let id = format!("val_{i}");
+        validators.insert(id.clone(), sk.verifying_key());
+        val_keys.push((id, sk));
+    }
+
+    let mut human_ops: HashMap<String, VerifyingKey> = HashMap::new();
+    let mut op_keys = Vec::new();
+    for i in 0..3u64 {
+        let sk = deterministic_key(200 + i);
+        let id = format!("human_op_{i}");
+        human_ops.insert(id.clone(), sk.verifying_key());
+        op_keys.push((id, sk));
+    }
+
+    let engine = GovernanceEngine::new(GovernanceConfig {
+        sidecar_signing_key: sidecar_key,
+        validators,
+        byzantine_nodes: 1,
+        human_operators: human_ops,
+        human_quorum_threshold: 2,
+        lease_ttl_secs: 120,
+        ledger_path: Some(ledger_path),
+        trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
+    })
+    .unwrap();
+
+    (engine, val_keys, op_keys)
+}
+
+#[test]
+fn test_audit_ledger_replay_store_blocks_replay_in_process_and_across_restart() {
+    let ledger_path = std::env::temp_dir().join(format!(
+        "arkhe_sidecar_replay_ledger_{}_{}.jsonl",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+    let _ = std::fs::remove_file(&ledger_path);
+
+    let valid_bundle = make_valid_evidence_bundle();
+    let acc_hash = Digest32::from_hex(&valid_bundle.final_accumulator_hash)
+        .expect("valid final_accumulator_hash hex");
+    let now = current_unix_timestamp();
+
+    // 1. Proposta Standard autorizada e bloqueada em replay no mesmo processo
+    let (mut engine, val_keys, op_keys) = build_persistent_test_engine(ledger_path.clone());
+    let validator_set = engine.validator_set().clone();
+
+    let std_proposal = SelfImprovementProposal::new(
+        "quadratic-agi".to_string(),
+        "Ajuste padrão de hiperparâmetros".to_string(),
+        "bafk2-standard-replay-v1".to_string(),
+        acc_hash,
+        now,
+        ProposalScope::Standard,
+    );
+    let std_votes: Vec<BftVote> = val_keys[0..3]
+        .iter()
+        .map(|(vid, sk)| {
+            BftVote::new_signed(
+                &validator_set,
+                vid.clone(),
+                std_proposal.proposal_id,
+                true,
+                1,
+                sk,
+            )
+            .unwrap()
+        })
+        .collect();
+
+    let first_std = engine
+        .submit_proposal(
+            "quadratic-agi",
+            std_proposal.clone(),
+            1,
+            Some(&valid_bundle),
+            std_votes.clone(),
+        )
+        .expect("primeira submissão de proposta Standard deve ser autorizada");
+    let std_permit = first_std
+        .execution_permit
+        .expect("permissão deve ser emitida na primeira autorização");
+    assert_ne!(std_permit.human_registry_hash, Digest32::ZERO);
+    assert_ne!(std_permit.envelope_hash, Digest32::ZERO);
+
+    let in_proc_replay = engine.submit_proposal(
+        "quadratic-agi",
+        std_proposal.clone(),
+        1,
+        Some(&valid_bundle),
+        std_votes.clone(),
+    );
+    assert!(
+        matches!(
+            in_proc_replay,
+            Err(GovernanceError::Gate(
+                GovernanceGateError::ProposalAlreadyConsumed { .. }
+            ))
+        ),
+        "replay em memória de proposta Standard deve ser bloqueado, obtido: {in_proc_replay:?}"
+    );
+
+    // 2. Proposta ProtectedWeights autorizada com quórum humano
+    let prot_proposal = SelfImprovementProposal::new(
+        "quadratic-agi".to_string(),
+        "Atualização de pesos protegidos com persistência".to_string(),
+        "bafk2-protected-replay-v1".to_string(),
+        acc_hash,
+        now,
+        ProposalScope::ProtectedWeights,
+    );
+    let prot_votes: Vec<BftVote> = val_keys[0..3]
+        .iter()
+        .map(|(vid, sk)| {
+            BftVote::new_signed(
+                &validator_set,
+                vid.clone(),
+                prot_proposal.proposal_id,
+                true,
+                1,
+                sk,
+            )
+            .unwrap()
+        })
+        .collect();
+
+    let prot_pending = engine
+        .submit_proposal(
+            "quadratic-agi",
+            prot_proposal.clone(),
+            1,
+            Some(&valid_bundle),
+            prot_votes.clone(),
+        )
+        .expect("submissão inicial de proposta protegida deve aguardar quórum humano");
+    assert_eq!(prot_pending.verdict, ProposalVerdict::RequiresHumanQuorum);
+    assert!(prot_pending.execution_permit.is_none());
+
+    let att0 = HumanQuorumAttestation::new_signed(
+        validator_set.chain_id(),
+        validator_set.epoch(),
+        op_keys[0].0.clone(),
+        &prot_proposal,
+        true,
+        now,
+        &op_keys[0].1,
+    )
+    .unwrap();
+    let att1 = HumanQuorumAttestation::new_signed(
+        validator_set.chain_id(),
+        validator_set.epoch(),
+        op_keys[1].0.clone(),
+        &prot_proposal,
+        true,
+        now,
+        &op_keys[1].1,
+    )
+    .unwrap();
+
+    let prot_authorized = engine
+        .submit_human_quorum_signatures(
+            "quadratic-agi",
+            &prot_pending.proposal_id,
+            vec![att0.clone(), att1.clone()],
+        )
+        .expect("quórum humano 2-de-3 deve autorizar proposta protegida");
+    assert!(prot_authorized.execution_permit.is_some());
+
+    // 3. Simula reinicialização do GovernanceEngine a partir do AuditLedger persistido
+    drop(engine);
+    let (mut restarted_engine, _, _) = build_persistent_test_engine(ledger_path.clone());
+
+    let restart_std_replay = restarted_engine.submit_proposal(
+        "quadratic-agi",
+        std_proposal,
+        1,
+        Some(&valid_bundle),
+        std_votes,
+    );
+    assert!(
+        matches!(
+            restart_std_replay,
+            Err(GovernanceError::Gate(
+                GovernanceGateError::ProposalAlreadyConsumed { .. }
+            ))
+        ),
+        "replay de proposta Standard após reinício deve ser bloqueado pelo AuditLedgerReplayStore, obtido: {restart_std_replay:?}"
+    );
+
+    let restart_prot_pending = restarted_engine
+        .submit_proposal(
+            "quadratic-agi",
+            prot_proposal,
+            1,
+            Some(&valid_bundle),
+            prot_votes,
+        )
+        .expect("re-submissão sem quórum humano ainda aguarda atestações");
+    let restart_prot_replay = restarted_engine.submit_human_quorum_signatures(
+        "quadratic-agi",
+        &restart_prot_pending.proposal_id,
+        vec![att0, att1],
+    );
+    assert!(
+        matches!(
+            restart_prot_replay,
+            Err(GovernanceError::Gate(
+                GovernanceGateError::ProposalAlreadyConsumed { .. }
+            ))
+        ),
+        "replay de proposta protegida após reinício deve ser bloqueado pelo AuditLedgerReplayStore, obtido: {restart_prot_replay:?}"
+    );
+
+    let _ = std::fs::remove_file(&ledger_path);
 }

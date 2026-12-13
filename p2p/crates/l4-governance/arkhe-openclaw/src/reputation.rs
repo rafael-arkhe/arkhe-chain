@@ -26,6 +26,30 @@ struct AgentReputationRaw {
     reputation_bps: u32,
 }
 
+/// Calcula deterministicamente a reputação em basis points (`[0, MAX_REPUTATION_BPS]`)
+/// a partir dos contadores canônicos de inferências e cortes por equivocação.
+pub fn compute_reputation_bps(
+    successful_inferences: u64,
+    disputed_inferences: u64,
+    equivocation_slashes: u64,
+) -> u32 {
+    let successes = u128::from(successful_inferences);
+    let weighted_disputes = u128::from(disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
+    let total = successes.saturating_add(weighted_disputes);
+    let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
+    let base_bps = scaled
+        .checked_div(total)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(MAX_REPUTATION_BPS)
+        .min(MAX_REPUTATION_BPS);
+    let shift = u32::try_from(equivocation_slashes).unwrap_or(u32::MAX);
+    if shift >= 32 {
+        0
+    } else {
+        base_bps >> shift
+    }
+}
+
 impl<'de> Deserialize<'de> for AgentReputation {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -36,6 +60,17 @@ impl<'de> Deserialize<'de> for AgentReputation {
             return Err(serde::de::Error::custom(format!(
                 "reputation_bps ({}) excede o limite máximo permitido ({})",
                 raw.reputation_bps, MAX_REPUTATION_BPS
+            )));
+        }
+        let expected_bps = compute_reputation_bps(
+            raw.successful_inferences,
+            raw.disputed_inferences,
+            raw.equivocation_slashes,
+        );
+        if raw.reputation_bps != expected_bps {
+            return Err(serde::de::Error::custom(format!(
+                "reputation_bps ({}) diverge do valor determinístico esperado ({})",
+                raw.reputation_bps, expected_bps
             )));
         }
         Ok(Self {
@@ -110,17 +145,11 @@ impl AgentReputation {
     }
 
     fn update_score(&mut self) {
-        let successes = u128::from(self.successful_inferences);
-        let weighted_disputes = u128::from(self.disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
-        let total = successes.saturating_add(weighted_disputes);
-        let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
-        let base_bps = scaled
-            .checked_div(total)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(MAX_REPUTATION_BPS)
-            .min(MAX_REPUTATION_BPS);
-        let shift = u32::try_from(self.equivocation_slashes).unwrap_or(u32::MAX);
-        self.reputation_bps = if shift >= 32 { 0 } else { base_bps >> shift };
+        self.reputation_bps = compute_reputation_bps(
+            self.successful_inferences,
+            self.disputed_inferences,
+            self.equivocation_slashes,
+        );
     }
 }
 
@@ -266,6 +295,40 @@ mod tests {
             "Corte de equivocação deve reduzir reputação em pelo menos 50% (antes={}, depois={})",
             before,
             rep.reputation_bps()
+        );
+    }
+
+    #[test]
+    fn test_reputation_deserialization_rejects_mismatched_reputation_bps_cbor_and_json() {
+        #[derive(Serialize)]
+        struct ForgedReputation {
+            agent_id: String,
+            successful_inferences: u64,
+            disputed_inferences: u64,
+            equivocation_slashes: u64,
+            reputation_bps: u32,
+        }
+
+        // Contadores indicam 1 disputa e 1 corte de equivocação (esperado != 10_000)
+        let forged = ForgedReputation {
+            agent_id: "agent-forged-score".into(),
+            successful_inferences: 10,
+            disputed_inferences: 1,
+            equivocation_slashes: 1,
+            reputation_bps: MAX_REPUTATION_BPS,
+        };
+        assert_ne!(compute_reputation_bps(10, 1, 1), MAX_REPUTATION_BPS);
+
+        let cbor = arkhe_core::to_canonical_cbor(&forged).unwrap();
+        assert!(
+            arkhe_core::from_canonical_cbor::<AgentReputation>(&cbor).is_err(),
+            "Desserialização CBOR com reputation_bps forjado deve falhar"
+        );
+
+        let json = serde_json::to_string(&forged).unwrap();
+        assert!(
+            serde_json::from_str::<AgentReputation>(&json).is_err(),
+            "Desserialização JSON com reputation_bps forjado deve falhar"
         );
     }
 }

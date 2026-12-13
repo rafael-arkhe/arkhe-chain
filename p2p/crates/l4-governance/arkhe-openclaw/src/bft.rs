@@ -1,11 +1,12 @@
-use crate::proposal::SelfImprovementProposal;
+use crate::gate::GovernanceExecutionPermit;
+use crate::proposal::{ProposalScope, ProposalVerdict, SelfImprovementProposal};
 use crate::reputation::{AgentReputationTracker, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS};
 use arkhe_ann_spec::{
     compute_bundle_header_digest, verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle,
     RsiEvidenceError, RsiVerificationPolicy, WindingAccumulatorState,
 };
 use arkhe_core::Digest32;
-use arkhe_crypto::{CryptoError, DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
+use arkhe_crypto::{DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,7 +15,7 @@ pub const VALIDATOR_SET_DOMAIN: &str = "ARKHE:OPENCLAW:VALIDATOR_SET:v1";
 pub const BFT_VOTE_DOMAIN: &str = "ARKHE:OPENCLAW:BFT_VOTE:v2";
 pub const QUORUM_CERTIFICATE_DOMAIN: &str = "ARKHE:OPENCLAW:QUORUM_CERTIFICATE:v1";
 pub const EQUIVOCATION_PROOF_DOMAIN: &str = "ARKHE:OPENCLAW:EQUIVOCATION_PROOF:v1";
-pub const BFT_APPROVAL_RECEIPT_DOMAIN: &str = "ARKHE:OPENCLAW:BFT_APPROVAL_RECEIPT:v1";
+pub const BFT_APPROVAL_RECEIPT_DOMAIN: &str = "ARKHE:OPENCLAW:BFT_APPROVAL_RECEIPT:v2";
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum BftError {
@@ -121,6 +122,22 @@ pub enum BftError {
     ProposalNotAdmitted(Digest32),
     #[error("A proposta {proposal_id} na rodada {round} não atingiu FinalizedCommit")]
     ProposalNotCommitted { proposal_id: Digest32, round: u64 },
+    #[error("Escopo divergente: esperado {expected:?}, obtido {actual:?}")]
+    ScopeMismatch {
+        expected: ProposalScope,
+        actual: ProposalScope,
+    },
+    #[error(
+        "Violação da Invariante I-07: a proposta {proposal_id} com escopo protegido {scope:?} exige um GovernanceExecutionPermit de quórum humano verificado"
+    )]
+    HumanQuorumPermitRequired {
+        proposal_id: Digest32,
+        scope: ProposalScope,
+    },
+    #[error("Permissão de execução de governança inválida para emissão de recibo: {0}")]
+    InvalidExecutionPermit(String),
+    #[error("Assinatura híbrida do recibo de aprovação BFT inválida: {0}")]
+    InvalidHybridReceiptSignature(String),
 }
 
 #[derive(Serialize)]
@@ -340,7 +357,8 @@ impl ValidatorSet {
         &self.validators
     }
 
-    /// Conta quantos validadores deste conjunto não estão bloqueados e atingem `min_reputation_bps`.
+    /// Conta quantos validadores deste conjunto não estão bloqueados, não sofreram corte
+    /// por equivocação e atingem `min_reputation_bps`.
     pub fn eligible_validator_count(
         &self,
         reputation: &AgentReputationTracker,
@@ -351,6 +369,9 @@ impl ValidatorSet {
             .keys()
             .filter(|voter_id| {
                 !jailed_validators.contains(*voter_id)
+                    && reputation
+                        .get(voter_id)
+                        .is_none_or(|rep| rep.equivocation_slashes() == 0)
                     && reputation.reputation_bps_or_default(voter_id) >= min_reputation_bps
             })
             .count()
@@ -491,35 +512,61 @@ impl BftVote {
 
 #[derive(Serialize)]
 struct ApprovalReceiptPayload<'a> {
+    chain_id: &'a str,
+    epoch: u64,
+    validator_set_hash: &'a Digest32,
     proposal_id: &'a Digest32,
     round: u64,
+    scope: ProposalScope,
     envelope_digest: &'a Digest32,
     final_accumulator_hash: &'a Digest32,
+    envelope_hash: Option<&'a Digest32>,
+    human_registry_hash: Option<&'a Digest32>,
 }
 
-/// Post-quantum + Ed25519 hybrid approval receipt emitted upon BFT supermajority commit
-/// of a verified RSI self-improvement proposal.
+/// Recibo híbrido pós-quântico ML-DSA-65 + Ed25519 emitido após commit BFT de supermaioria
+/// de uma proposta RSI verificada, vinculado à cadeia, época, conjunto de validadores,
+/// escopo e (para escopos protegidos I-07) ao envelope e registro de quórum humano.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BftApprovalReceipt {
+    pub chain_id: String,
+    pub epoch: u64,
+    pub validator_set_hash: Digest32,
     pub proposal_id: Digest32,
     pub round: u64,
+    pub scope: ProposalScope,
     pub envelope_digest: Digest32,
     pub final_accumulator_hash: Digest32,
+    pub envelope_hash: Option<Digest32>,
+    pub human_registry_hash: Option<Digest32>,
     pub hybrid_signature: DistributedHybridSignature,
 }
 
 impl BftApprovalReceipt {
+    #[allow(clippy::too_many_arguments)]
     fn compute_signing_digest(
+        chain_id: &str,
+        epoch: u64,
+        validator_set_hash: &Digest32,
         proposal_id: &Digest32,
         round: u64,
+        scope: ProposalScope,
         envelope_digest: &Digest32,
         final_accumulator_hash: &Digest32,
+        envelope_hash: Option<&Digest32>,
+        human_registry_hash: Option<&Digest32>,
     ) -> Result<Digest32, BftError> {
         let payload = ApprovalReceiptPayload {
+            chain_id,
+            epoch,
+            validator_set_hash,
             proposal_id,
             round,
+            scope,
             envelope_digest,
             final_accumulator_hash,
+            envelope_hash,
+            human_registry_hash,
         };
         let encoded = arkhe_core::to_canonical_cbor(&payload)
             .map_err(|e| BftError::SerializationError(e.to_string()))?;
@@ -531,26 +578,81 @@ impl BftApprovalReceipt {
 
     pub fn signing_digest(&self) -> Result<Digest32, BftError> {
         Self::compute_signing_digest(
+            &self.chain_id,
+            self.epoch,
+            &self.validator_set_hash,
             &self.proposal_id,
             self.round,
+            self.scope,
             &self.envelope_digest,
             &self.final_accumulator_hash,
+            self.envelope_hash.as_ref(),
+            self.human_registry_hash.as_ref(),
         )
     }
 
+    /// Verifica o recibo contra `validator_set`, `expected_scope` e as chaves confiáveis
+    /// ML-DSA-65 e Ed25519, garantindo vínculo de cadeia, época, conjunto de validadores,
+    /// escopo e presença de vínculos de quórum humano para escopos protegidos (I-07).
     pub fn verify_against(
         &self,
+        validator_set: &ValidatorSet,
+        expected_scope: ProposalScope,
         trusted_pqc_keys: &[MlDsa65PublicKey],
         trusted_ed25519_keys: &[[u8; 32]],
-    ) -> Result<(), CryptoError> {
-        let Ok(digest) = self.signing_digest() else {
-            return Err(CryptoError::InvalidPqcSignature);
-        };
-        self.hybrid_signature.verify_against(
-            digest.as_bytes(),
-            trusted_pqc_keys,
-            trusted_ed25519_keys,
-        )
+    ) -> Result<(), BftError> {
+        validator_set.validate()?;
+
+        if self.chain_id != validator_set.chain_id() {
+            return Err(BftError::ChainIdMismatch {
+                expected: validator_set.chain_id().to_string(),
+                actual: self.chain_id.clone(),
+            });
+        }
+        if self.epoch != validator_set.epoch() {
+            return Err(BftError::EpochMismatch {
+                expected: validator_set.epoch(),
+                actual: self.epoch,
+            });
+        }
+        if self.validator_set_hash != validator_set.validator_set_hash() {
+            return Err(BftError::ValidatorSetMismatch {
+                expected: validator_set.validator_set_hash(),
+                actual: self.validator_set_hash,
+            });
+        }
+        if self.scope != expected_scope {
+            return Err(BftError::ScopeMismatch {
+                expected: expected_scope,
+                actual: self.scope,
+            });
+        }
+
+        if self.scope.requires_human_quorum() {
+            let has_valid_envelope = self.envelope_hash.is_some_and(|h| h != Digest32::ZERO);
+            let has_valid_registry = self
+                .human_registry_hash
+                .is_some_and(|h| h != Digest32::ZERO);
+            if !has_valid_envelope || !has_valid_registry {
+                return Err(BftError::HumanQuorumPermitRequired {
+                    proposal_id: self.proposal_id,
+                    scope: self.scope,
+                });
+            }
+        } else {
+            if self.envelope_hash == Some(Digest32::ZERO)
+                || self.human_registry_hash == Some(Digest32::ZERO)
+            {
+                return Err(BftError::InvalidExecutionPermit(
+                    "envelope_hash ou human_registry_hash nulo em recibo de aprovação".into(),
+                ));
+            }
+        }
+
+        let digest = self.signing_digest()?;
+        self.hybrid_signature
+            .verify_against(digest.as_bytes(), trusted_pqc_keys, trusted_ed25519_keys)
+            .map_err(|e| BftError::InvalidHybridReceiptSignature(e.to_string()))
     }
 }
 
@@ -714,22 +816,40 @@ impl QuorumCertificate {
         Ok(())
     }
 
-    /// Independently verifies this `QuorumCertificate` offline against `validator_set`
-    /// and enforces per-validator reputation eligibility and the `3f + 1` active safety bound.
+    /// Verifica offline este `QuorumCertificate` contra `validator_set`, aplicando
+    /// elegibilidade por reputação, lista de validadores bloqueados (`jailed_validators`),
+    /// exclusão de validadores com cortes de equivocação (`equivocation_slashes() > 0`)
+    /// e o limite ativo de segurança bizantina `3f + 1`.
     pub fn verify_with_reputation(
         &self,
         validator_set: &ValidatorSet,
         reputation: &AgentReputationTracker,
+        jailed_validators: &HashSet<String>,
         min_reputation_bps: u32,
     ) -> Result<(), BftError> {
         self.verify(validator_set)?;
 
-        let empty_jailed = HashSet::new();
-        let active_validators =
-            validator_set.eligible_validator_count(reputation, &empty_jailed, min_reputation_bps);
+        let active_validators = validator_set.eligible_validator_count(
+            reputation,
+            jailed_validators,
+            min_reputation_bps,
+        );
         validator_set.check_active_byzantine_safety(active_validators)?;
 
         for vote in &self.votes {
+            if jailed_validators.contains(&vote.voter_id) {
+                return Err(BftError::ValidatorJailed {
+                    voter_id: vote.voter_id.clone(),
+                });
+            }
+            if reputation
+                .get(&vote.voter_id)
+                .is_some_and(|rep| rep.equivocation_slashes() > 0)
+            {
+                return Err(BftError::ValidatorJailed {
+                    voter_id: vote.voter_id.clone(),
+                });
+            }
             let reputation_bps = reputation.reputation_bps_or_default(&vote.voter_id);
             if reputation_bps < min_reputation_bps {
                 return Err(BftError::InsufficientReputation {
@@ -912,6 +1032,7 @@ type RoundKey = (Digest32, u64);
 struct AdmittedProposalRecord {
     envelope_digest: Digest32,
     final_accumulator_hash: Digest32,
+    scope: ProposalScope,
 }
 
 pub struct BftConsensusSimulator {
@@ -1009,6 +1130,7 @@ impl BftConsensusSimulator {
             AdmittedProposalRecord {
                 envelope_digest,
                 final_accumulator_hash,
+                scope: proposal.scope,
             },
         );
         Ok(acc)
@@ -1021,10 +1143,15 @@ impl BftConsensusSimulator {
 
     /// Emite um recibo híbrido pós-quântico ML-DSA-65 + Ed25519 [`BftApprovalReceipt`] para uma
     /// proposta RSI admitida que atingiu [`BftRoundState::FinalizedCommit`].
+    ///
+    /// Para escopos protegidos (`ProtectedWeights` e `ConstitutionalAmendment`), falha fechado
+    /// se não for fornecido um [`GovernanceExecutionPermit`] verificado correspondente à proposta,
+    /// cadeia, época, conjunto de validadores e escopo (Invariante I-07).
     pub fn issue_approval_receipt(
         &self,
         proposal_id: &Digest32,
         round: u64,
+        execution_permit: Option<&GovernanceExecutionPermit>,
         pqc_key: &MlDsa65KeyPair,
         ed_key: &SigningKey,
     ) -> Result<BftApprovalReceipt, BftError> {
@@ -1039,18 +1166,98 @@ impl BftConsensusSimulator {
             });
         }
 
+        if admitted.scope.requires_human_quorum() && execution_permit.is_none() {
+            return Err(BftError::HumanQuorumPermitRequired {
+                proposal_id: *proposal_id,
+                scope: admitted.scope,
+            });
+        }
+
+        if let Some(permit) = execution_permit {
+            if permit.proposal_id != *proposal_id {
+                return Err(BftError::InvalidExecutionPermit(
+                    "proposal_id da permissão diverge da proposta solicitada".into(),
+                ));
+            }
+            if permit.eval_verdict_hash != admitted.final_accumulator_hash {
+                return Err(BftError::InvalidExecutionPermit(
+                    "eval_verdict_hash da permissão diverge do acumulador RSI admitido".into(),
+                ));
+            }
+            if permit.chain_id != self.validator_set.chain_id() {
+                return Err(BftError::ChainIdMismatch {
+                    expected: self.validator_set.chain_id().to_string(),
+                    actual: permit.chain_id.clone(),
+                });
+            }
+            if permit.epoch != self.validator_set.epoch() {
+                return Err(BftError::EpochMismatch {
+                    expected: self.validator_set.epoch(),
+                    actual: permit.epoch,
+                });
+            }
+            if permit.validator_set_hash != self.validator_set.validator_set_hash() {
+                return Err(BftError::ValidatorSetMismatch {
+                    expected: self.validator_set.validator_set_hash(),
+                    actual: permit.validator_set_hash,
+                });
+            }
+            if permit.scope != admitted.scope {
+                return Err(BftError::ScopeMismatch {
+                    expected: admitted.scope,
+                    actual: permit.scope,
+                });
+            }
+            if permit.envelope_hash == Digest32::ZERO {
+                return Err(BftError::InvalidExecutionPermit(
+                    "envelope_hash da permissão não pode ser nulo".into(),
+                ));
+            }
+            if permit.human_registry_hash == Digest32::ZERO {
+                return Err(BftError::InvalidExecutionPermit(
+                    "human_registry_hash da permissão não pode ser nulo".into(),
+                ));
+            }
+            if admitted.scope.requires_human_quorum()
+                && (permit.verdict != ProposalVerdict::RequiresHumanQuorum
+                    || permit.verified_human_signers.is_empty())
+            {
+                return Err(BftError::InvalidExecutionPermit(
+                    "permissão para escopo protegido exige quórum humano verificado".into(),
+                ));
+            }
+        }
+
+        let chain_id = self.validator_set.chain_id().to_string();
+        let epoch = self.validator_set.epoch();
+        let validator_set_hash = self.validator_set.validator_set_hash();
+        let envelope_hash = execution_permit.map(|p| p.envelope_hash);
+        let human_registry_hash = execution_permit.map(|p| p.human_registry_hash);
+
         let digest = BftApprovalReceipt::compute_signing_digest(
+            &chain_id,
+            epoch,
+            &validator_set_hash,
             proposal_id,
             round,
+            admitted.scope,
             &admitted.envelope_digest,
             &admitted.final_accumulator_hash,
+            envelope_hash.as_ref(),
+            human_registry_hash.as_ref(),
         )?;
         let hybrid_signature = DistributedHybridSignature::sign(pqc_key, ed_key, digest.as_bytes());
         Ok(BftApprovalReceipt {
+            chain_id,
+            epoch,
+            validator_set_hash,
             proposal_id: *proposal_id,
             round,
+            scope: admitted.scope,
             envelope_digest: admitted.envelope_digest,
             final_accumulator_hash: admitted.final_accumulator_hash,
+            envelope_hash,
+            human_registry_hash,
             hybrid_signature,
         })
     }
@@ -1073,6 +1280,10 @@ impl BftConsensusSimulator {
 
     fn is_voter_eligible(&self, voter_id: &str) -> bool {
         !self.jailed_validators.contains(voter_id)
+            && self
+                .reputation
+                .get(voter_id)
+                .is_none_or(|rep| rep.equivocation_slashes() == 0)
             && self.reputation.reputation_bps_or_default(voter_id) >= self.min_reputation_bps
     }
 
@@ -1236,6 +1447,7 @@ impl BftConsensusSimulator {
                     cert.verify_with_reputation(
                         &self.validator_set,
                         &self.reputation,
+                        &self.jailed_validators,
                         self.min_reputation_bps,
                     )?;
                     self.certificates.insert(round_key, cert);
@@ -1297,7 +1509,7 @@ impl BftConsensusSimulator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::reputation::MAX_REPUTATION_BPS;
 
@@ -1853,7 +2065,9 @@ mod tests {
         proof_back.verify(&vset).unwrap();
     }
 
-    fn make_signed_test_rsi_bundle(privkey_bytes: &[u8; 32]) -> (RsiEvidenceBundle, Digest32) {
+    pub(crate) fn make_signed_test_rsi_bundle(
+        privkey_bytes: &[u8; 32],
+    ) -> (RsiEvidenceBundle, Digest32) {
         use arkhe_ann_spec::{
             compute_nostr_state_digest, compute_policy_digest, ConvergenceBounds, RsiNostrContent,
             RsiNostrEvent, RsiStepDeltaPayload, RsiStepDeltaRecord, FIXED_POINT_SCALE,
@@ -2054,7 +2268,7 @@ mod tests {
 
         // Receipt issuance must fail closed before quorum commit.
         assert_eq!(
-            sim.issue_approval_receipt(&valid_prop.proposal_id, 1, &pqc_key, &ed_key),
+            sim.issue_approval_receipt(&valid_prop.proposal_id, 1, None, &pqc_key, &ed_key),
             Err(BftError::ProposalNotCommitted {
                 proposal_id: valid_prop.proposal_id,
                 round: 1,
@@ -2078,28 +2292,278 @@ mod tests {
             BftRoundState::FinalizedCommit
         );
 
-        let receipt = sim
-            .issue_approval_receipt(&valid_prop.proposal_id, 1, &pqc_key, &ed_key)
+        // ProtectedWeights proposal must fail closed without a verified GovernanceExecutionPermit.
+        assert_eq!(
+            sim.issue_approval_receipt(&valid_prop.proposal_id, 1, None, &pqc_key, &ed_key),
+            Err(BftError::HumanQuorumPermitRequired {
+                proposal_id: valid_prop.proposal_id,
+                scope: ProposalScope::ProtectedWeights,
+            })
+        );
+
+        // Produce a verified GovernanceExecutionPermit via GovernanceExecutionGate.
+        let mut human_signers = HashMap::new();
+        let mut human_keys = Vec::new();
+        for i in 0..3u64 {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&(i + 300).to_le_bytes());
+            let sk = SigningKey::from_bytes(&seed);
+            let id = format!("human_{i}");
+            human_signers.insert(id.clone(), sk.verifying_key());
+            human_keys.push((id, sk));
+        }
+        let mut gate = crate::gate::GovernanceExecutionGate::new(human_signers, 2).unwrap();
+        let qc = sim
+            .quorum_certificate(&valid_prop.proposal_id, 1)
+            .unwrap()
+            .clone();
+        let now = 1_770_000_100;
+        let att0 = crate::gate::HumanQuorumAttestation::new_signed(
+            vset.chain_id(),
+            vset.epoch(),
+            human_keys[0].0.clone(),
+            &valid_prop,
+            true,
+            now - 10,
+            &human_keys[0].1,
+        )
+        .unwrap();
+        let att1 = crate::gate::HumanQuorumAttestation::new_signed(
+            vset.chain_id(),
+            vset.epoch(),
+            human_keys[1].0.clone(),
+            &valid_prop,
+            true,
+            now - 5,
+            &human_keys[1].1,
+        )
+        .unwrap();
+        let policy_for_gate = RsiVerificationPolicy::with_training_defaults(vec![valid_bundle
+            .nostr_event
+            .pubkey
+            .clone()]);
+        let ctx = crate::gate::GovernanceVerificationContext {
+            reputation: sim.reputation_tracker(),
+            jailed_validators: sim.jailed_validators(),
+            min_reputation_bps: sim.min_reputation_bps(),
+            evidence_bundle: &valid_bundle,
+            rsi_policy: &policy_for_gate,
+        };
+        let permit = gate
+            .authorize_execution(&valid_prop, &qc, &vset, &[att0, att1], &ctx, now)
             .unwrap();
+
+        let receipt = sim
+            .issue_approval_receipt(&valid_prop.proposal_id, 1, Some(&permit), &pqc_key, &ed_key)
+            .unwrap();
+        assert_eq!(receipt.chain_id, vset.chain_id());
+        assert_eq!(receipt.epoch, vset.epoch());
+        assert_eq!(receipt.validator_set_hash, vset.validator_set_hash());
         assert_eq!(receipt.proposal_id, valid_prop.proposal_id);
+        assert_eq!(receipt.scope, ProposalScope::ProtectedWeights);
         assert_eq!(receipt.final_accumulator_hash, acc_hash);
+        assert_eq!(receipt.envelope_hash, Some(permit.envelope_hash));
+        assert_eq!(
+            receipt.human_registry_hash,
+            Some(permit.human_registry_hash)
+        );
         receipt
             .verify_against(
+                &vset,
+                ProposalScope::ProtectedWeights,
                 std::slice::from_ref(&pqc_key.public),
                 &[ed_key.verifying_key().to_bytes()],
             )
             .unwrap();
 
-        // Untrusted key or tampered receipt must fail verification.
+        // Wrong scope, wrong chain/epoch/validator_set, or untrusted key must fail verification.
+        assert!(matches!(
+            receipt.verify_against(
+                &vset,
+                ProposalScope::Standard,
+                std::slice::from_ref(&pqc_key.public),
+                &[ed_key.verifying_key().to_bytes()],
+            ),
+            Err(BftError::ScopeMismatch { .. })
+        ));
+        let (other_vset, _) = make_validator_swarm("other-chain", 1, 4, 1);
+        assert!(matches!(
+            receipt.verify_against(
+                &other_vset,
+                ProposalScope::ProtectedWeights,
+                std::slice::from_ref(&pqc_key.public),
+                &[ed_key.verifying_key().to_bytes()],
+            ),
+            Err(BftError::ChainIdMismatch { .. })
+        ));
+        let (next_epoch_vset, _) = make_validator_swarm("arkhe-mainnet", 2, 4, 1);
+        assert!(matches!(
+            receipt.verify_against(
+                &next_epoch_vset,
+                ProposalScope::ProtectedWeights,
+                std::slice::from_ref(&pqc_key.public),
+                &[ed_key.verifying_key().to_bytes()],
+            ),
+            Err(BftError::EpochMismatch { .. })
+        ));
+
         let other_pqc = MlDsa65KeyPair::generate();
         assert!(receipt
-            .verify_against(&[other_pqc.public], &[ed_key.verifying_key().to_bytes()])
+            .verify_against(
+                &vset,
+                ProposalScope::ProtectedWeights,
+                &[other_pqc.public],
+                &[ed_key.verifying_key().to_bytes()],
+            )
             .is_err());
 
         let mut tampered_receipt = receipt;
         tampered_receipt.round = 2;
         assert!(tampered_receipt
-            .verify_against(&[pqc_key.public], &[ed_key.verifying_key().to_bytes()])
+            .verify_against(
+                &vset,
+                ProposalScope::ProtectedWeights,
+                &[pqc_key.public],
+                &[ed_key.verifying_key().to_bytes()],
+            )
             .is_err());
+    }
+
+    #[test]
+    fn test_issue_approval_receipt_rejects_constitutional_amendment_without_permit_and_allows_standard(
+    ) {
+        let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
+        let trusted_privkey = [0x33u8; 32];
+        let (valid_bundle, acc_hash) = make_signed_test_rsi_bundle(&trusted_privkey);
+        let policy = RsiVerificationPolicy::with_training_defaults(vec![valid_bundle
+            .nostr_event
+            .pubkey
+            .clone()]);
+        let mut sim = BftConsensusSimulator::new_with_rsi_governance(vset.clone(), policy).unwrap();
+        let pqc_key = MlDsa65KeyPair::generate();
+        let ed_key = SigningKey::from_bytes(&[0x88u8; 32]);
+
+        // ConstitutionalAmendment requires verified permit
+        let const_prop = SelfImprovementProposal::new(
+            "agent-const".into(),
+            "constitutional change".into(),
+            "bafk2-const".into(),
+            acc_hash,
+            1_770_000_010,
+            ProposalScope::ConstitutionalAmendment,
+        );
+        sim.admit_proposal(&const_prop, &valid_bundle).unwrap();
+        for (voter_id, signing_key) in &keys[0..3] {
+            let vote = BftVote::new_signed(
+                &vset,
+                voter_id.clone(),
+                const_prop.proposal_id,
+                true,
+                1,
+                signing_key,
+            )
+            .unwrap();
+            sim.cast_vote(vote).unwrap();
+        }
+        assert_eq!(
+            sim.issue_approval_receipt(&const_prop.proposal_id, 1, None, &pqc_key, &ed_key),
+            Err(BftError::HumanQuorumPermitRequired {
+                proposal_id: const_prop.proposal_id,
+                scope: ProposalScope::ConstitutionalAmendment,
+            })
+        );
+
+        // Standard proposal can issue receipt without human quorum permit
+        let std_prop = SelfImprovementProposal::new(
+            "agent-std".into(),
+            "standard tuning".into(),
+            "bafk2-std".into(),
+            acc_hash,
+            1_770_000_011,
+            ProposalScope::Standard,
+        );
+        sim.admit_proposal(&std_prop, &valid_bundle).unwrap();
+        for (voter_id, signing_key) in &keys[0..3] {
+            let vote = BftVote::new_signed(
+                &vset,
+                voter_id.clone(),
+                std_prop.proposal_id,
+                true,
+                1,
+                signing_key,
+            )
+            .unwrap();
+            sim.cast_vote(vote).unwrap();
+        }
+        let receipt = sim
+            .issue_approval_receipt(&std_prop.proposal_id, 1, None, &pqc_key, &ed_key)
+            .unwrap();
+        assert_eq!(receipt.scope, ProposalScope::Standard);
+        assert!(receipt.envelope_hash.is_none());
+        assert!(receipt.human_registry_hash.is_none());
+        receipt
+            .verify_against(
+                &vset,
+                ProposalScope::Standard,
+                &[pqc_key.public],
+                &[ed_key.verifying_key().to_bytes()],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_verify_with_reputation_rejects_jailed_and_slashed_voters_even_with_low_min_bps() {
+        // 5 validadores com f = 1 (3f+1 = 4) para que remover 1 validador ainda mantenha 4 ativos
+        let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 5, 1);
+        let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
+        let prop = arkhe_core::hash_blake3(b"proposal_jailed_check");
+
+        // 4 de 5 votam approve -> quórum atingido e certificado selado
+        for (voter_id, signing_key) in &keys[0..4] {
+            let vote =
+                BftVote::new_signed(&vset, voter_id.clone(), prop, true, 1, signing_key).unwrap();
+            sim.cast_vote(vote).unwrap();
+        }
+        let cert = sim.quorum_certificate(&prop, 1).unwrap().clone();
+
+        // 1. Validador em jailed_validators deve ser rejeitado mesmo com min_reputation_bps = 0
+        let rep_clean = AgentReputationTracker::new();
+        let mut jailed = HashSet::new();
+        jailed.insert(keys[0].0.clone());
+        assert_eq!(
+            cert.verify_with_reputation(&vset, &rep_clean, &jailed, 0),
+            Err(BftError::ValidatorJailed {
+                voter_id: keys[0].0.clone(),
+            })
+        );
+        assert_eq!(
+            cert.verify_with_reputation(&vset, &rep_clean, &jailed, 4_999),
+            Err(BftError::ValidatorJailed {
+                voter_id: keys[0].0.clone(),
+            })
+        );
+
+        // 2. Validador com equivocation_slashes() > 0 deve ser rejeitado mesmo com jailed vazio
+        // e min_reputation_bps = 0 ou 4_999
+        let mut rep_slashed = AgentReputationTracker::new();
+        let slashed = rep_slashed.get_or_register(&keys[1].0);
+        slashed.record_successes(100_000);
+        slashed.slash_equivocation();
+        assert!(slashed.equivocation_slashes() > 0);
+        assert!(slashed.reputation_bps() >= 4_999);
+
+        let empty_jailed = HashSet::new();
+        assert_eq!(
+            cert.verify_with_reputation(&vset, &rep_slashed, &empty_jailed, 0),
+            Err(BftError::ValidatorJailed {
+                voter_id: keys[1].0.clone(),
+            })
+        );
+        assert_eq!(
+            cert.verify_with_reputation(&vset, &rep_slashed, &empty_jailed, 4_999),
+            Err(BftError::ValidatorJailed {
+                voter_id: keys[1].0.clone(),
+            })
+        );
     }
 }

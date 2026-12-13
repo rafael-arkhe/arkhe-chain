@@ -107,18 +107,24 @@ pub async fn dispatch_request(
     let mut guard = engine.lock().await;
     match request {
         IpcRequest::Health => {
-            if let Err(err) = guard.ledger().verify_chain() {
-                return IpcResponse::Error {
-                    message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
-                };
-            }
+            let (ledger_len, ledger_head_hash) = {
+                let ledger = guard.ledger();
+                if let Err(err) = ledger.verify_chain() {
+                    return IpcResponse::Error {
+                        message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
+                    };
+                }
+                (ledger.len(), ledger.head_hash().to_hex())
+            };
             IpcResponse::Health {
                 sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
                 validator_count: guard.validator_count(),
                 human_operator_count: guard.human_operator_count(),
                 human_quorum_threshold: guard.human_quorum_threshold(),
-                ledger_len: guard.ledger().len(),
-                ledger_head_hash: guard.ledger().head_hash().to_hex(),
+                ledger_len,
+                ledger_head_hash,
+                ready: true,
+                components: BTreeMap::new(),
             }
         }
         IpcRequest::EvaluateGate {
@@ -182,11 +188,12 @@ pub async fn dispatch_request(
             },
         },
         IpcRequest::GetAuditLedger => {
-            let chain_valid = guard.ledger().verify_chain().is_ok();
+            let ledger = guard.ledger();
+            let chain_valid = ledger.verify_chain().is_ok();
             IpcResponse::AuditLedger {
                 chain_valid,
-                head_hash: guard.ledger().head_hash().to_hex(),
-                entries: guard.ledger().entries().to_vec(),
+                head_hash: ledger.head_hash().to_hex(),
+                entries: ledger.entries().to_vec(),
             }
         }
     }
