@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "integration/arkhe-federation-proto",
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
   "kernel/arkhe-agi-lean-bridge",
@@ -39,6 +40,7 @@ members = [
 
   # Orchestration & Runtime
   "orchestration/arkhe-runtime",
+  "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
 
@@ -62,10 +64,10 @@ members = [
   "integration/arkhe-bugbounty",
   "integration/arkhe-exec-adapter",
   "integration/arkhe-ethercat-bus",
-  "integration/arkhe-federation-proto",
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
   "formal/arkhe-tla-trace",
+  "p2p/services/hyperspace-node",
 ]
 
 [workspace.package]

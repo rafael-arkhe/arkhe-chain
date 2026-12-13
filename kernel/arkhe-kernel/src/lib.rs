@@ -1,937 +1,838 @@
 #![deny(unsafe_code)]
-#![cfg_attr(not(feature = "std"), no_std)]
 
-#[cfg(feature = "baremetal")]
-extern crate alloc;
+use arkhe_core::{
+    work::{WorkIntent, WorkIntentType},
+    worker::WorkerExecutionRecord,
+    Digest32,
+};
+pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
+use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+use crate::kill_switch_model::{
+    allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
+    SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
+};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-#[cfg(feature = "baremetal")]
-#[allow(unsafe_code)]
-pub mod baremetal;
+/// Variável de ambiente que define o caminho do socket Unix do `arkhe-safety-daemon`.
+pub const SAFETY_DAEMON_SOCKET_ENV: &str = "ARKHE_SAFETY_DAEMON_SOCKET";
 
-#[cfg(feature = "std")]
-mod hosted {
+/// Variável de ambiente opcional para configurar o timeout (em milissegundos) das chamadas IPC.
+pub const SAFETY_DAEMON_TIMEOUT_MS_ENV: &str = "ARKHE_SAFETY_DAEMON_TIMEOUT_MS";
 
-    use crate::{agi_gate, wasm_verifier};
+/// Timeout padrão (500 ms) para verificação de capacidade via IPC antes de falhar fechado.
+pub const DEFAULT_SAFETY_IPC_TIMEOUT_MS: u64 = 500;
 
-    use crate::kill_switch_model::{
-        allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
-        SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
-    };
-    use arkhe_core::{
-        work::{WorkIntent, WorkIntentType},
-        worker::WorkerExecutionRecord,
-        Digest32,
-    };
-    pub use arkhe_gate::{
-        Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate,
-    };
-    use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
-    use std::{
-        path::PathBuf,
-        sync::Arc,
-        time::{Duration, SystemTime, UNIX_EPOCH},
-    };
-
-    /// Variável de ambiente que define o caminho do socket Unix do `arkhe-safety-daemon`.
-    pub const SAFETY_DAEMON_SOCKET_ENV: &str = "ARKHE_SAFETY_DAEMON_SOCKET";
-
-    /// Variável de ambiente opcional para configurar o timeout (em milissegundos) das chamadas IPC.
-    pub const SAFETY_DAEMON_TIMEOUT_MS_ENV: &str = "ARKHE_SAFETY_DAEMON_TIMEOUT_MS";
-
-    /// Timeout padrão (500 ms) para verificação de capacidade via IPC antes de falhar fechado.
-    pub const DEFAULT_SAFETY_IPC_TIMEOUT_MS: u64 = 500;
-
-    /// Trait assíncrono de verificação de capacidade externa (ex.: `arkhe-safety-daemon` via IPC).
-    #[async_trait::async_trait]
-    pub trait CapabilityChecker: Send + Sync {
-        async fn check_capability(
-            &self,
-            principal: &str,
-            action: &str,
-            scope: &str,
-            now: u64,
-        ) -> GateDecision;
-    }
-
-    /// Cliente IPC sobre Unix domain socket (`SO_PEERCRED`) para consultar o `CapabilityGate`
-    /// do `arkhe-safety-daemon` fora do processo do runtime.
-    ///
-    /// Qualquer falha de configuração, transporte, serialização, timeout ou recusa de UID
-    /// resulta em `GateDecision::Deny` (fail-closed).
-    #[derive(Debug, Clone)]
-    pub struct UnixSocketCapabilityChecker {
-        socket_path: Option<PathBuf>,
-        timeout: Duration,
-    }
-
-    impl UnixSocketCapabilityChecker {
-        pub fn new(socket_path: PathBuf, timeout: Duration) -> Self {
-            Self {
-                socket_path: Some(socket_path),
-                timeout,
-            }
-        }
-
-        /// Constrói um cliente sem socket configurado que sempre falha fechado (`Deny`).
-        pub fn unconfigured() -> Self {
-            Self {
-                socket_path: None,
-                timeout: Duration::from_millis(DEFAULT_SAFETY_IPC_TIMEOUT_MS),
-            }
-        }
-
-        /// Constrói o cliente a partir de `ARKHE_SAFETY_DAEMON_SOCKET` e
-        /// `ARKHE_SAFETY_DAEMON_TIMEOUT_MS`. Quando a variável de socket não está
-        /// configurada ou é vazia, retorna um cliente fail-closed.
-        pub fn from_env() -> Self {
-            let timeout_ms = std::env::var(SAFETY_DAEMON_TIMEOUT_MS_ENV)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&ms| ms > 0)
-                .unwrap_or(DEFAULT_SAFETY_IPC_TIMEOUT_MS);
-            let socket_path = std::env::var(SAFETY_DAEMON_SOCKET_ENV)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from);
-            Self {
-                socket_path,
-                timeout: Duration::from_millis(timeout_ms),
-            }
-        }
-
-        pub fn socket_path(&self) -> Option<&PathBuf> {
-            self.socket_path.as_ref()
-        }
-
-        pub fn timeout(&self) -> Duration {
-            self.timeout
-        }
-    }
-
-    #[derive(serde::Serialize)]
-    struct IpcCheckCapabilityRequest<'a> {
-        command: &'static str,
-        principal: &'a str,
-        action: &'a str,
-        scope: &'a str,
+/// Trait assíncrono de verificação de capacidade externa (ex.: `arkhe-safety-daemon` via IPC).
+#[async_trait::async_trait]
+pub trait CapabilityChecker: Send + Sync {
+    async fn check_capability(
+        &self,
+        principal: &str,
+        action: &str,
+        scope: &str,
         now: u64,
+    ) -> GateDecision;
+}
+
+/// Cliente IPC sobre Unix domain socket (`SO_PEERCRED`) para consultar o `CapabilityGate`
+/// do `arkhe-safety-daemon` fora do processo do runtime.
+///
+/// Qualquer falha de configuração, transporte, serialização, timeout ou recusa de UID
+/// resulta em `GateDecision::Deny` (fail-closed).
+#[derive(Debug, Clone)]
+pub struct UnixSocketCapabilityChecker {
+    socket_path: Option<PathBuf>,
+    timeout: Duration,
+}
+
+impl UnixSocketCapabilityChecker {
+    pub fn new(socket_path: PathBuf, timeout: Duration) -> Self {
+        Self {
+            socket_path: Some(socket_path),
+            timeout,
+        }
     }
 
-    #[derive(serde::Deserialize)]
-    struct IpcCheckCapabilityResponse {
-        ok: bool,
-        #[serde(default)]
-        capability_decision: Option<IpcCapabilityDecision>,
+    /// Constrói um cliente sem socket configurado que sempre falha fechado (`Deny`).
+    pub fn unconfigured() -> Self {
+        Self {
+            socket_path: None,
+            timeout: Duration::from_millis(DEFAULT_SAFETY_IPC_TIMEOUT_MS),
+        }
     }
 
-    #[derive(serde::Deserialize)]
-    #[serde(tag = "decision", rename_all = "snake_case")]
-    enum IpcCapabilityDecision {
-        Allow { action: String },
-        Deny { reason: String },
+    /// Constrói o cliente a partir de `ARKHE_SAFETY_DAEMON_SOCKET` e
+    /// `ARKHE_SAFETY_DAEMON_TIMEOUT_MS`. Quando a variável de socket não está
+    /// configurada ou é vazia, retorna um cliente fail-closed.
+    pub fn from_env() -> Self {
+        let timeout_ms = std::env::var(SAFETY_DAEMON_TIMEOUT_MS_ENV)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_SAFETY_IPC_TIMEOUT_MS);
+        let socket_path = std::env::var(SAFETY_DAEMON_SOCKET_ENV)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self {
+            socket_path,
+            timeout: Duration::from_millis(timeout_ms),
+        }
     }
 
-    #[async_trait::async_trait]
-    impl CapabilityChecker for UnixSocketCapabilityChecker {
-        async fn check_capability(
-            &self,
-            principal: &str,
-            action: &str,
-            scope: &str,
-            now: u64,
-        ) -> GateDecision {
-            #[cfg(not(unix))]
-            {
-                let _ = (principal, action, scope, now);
+    pub fn socket_path(&self) -> Option<&PathBuf> {
+        self.socket_path.as_ref()
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+#[derive(serde::Serialize)]
+struct IpcCheckCapabilityRequest<'a> {
+    command: &'static str,
+    principal: &'a str,
+    action: &'a str,
+    scope: &'a str,
+    now: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct IpcCheckCapabilityResponse {
+    ok: bool,
+    #[serde(default)]
+    capability_decision: Option<IpcCapabilityDecision>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+enum IpcCapabilityDecision {
+    Allow { action: String },
+    Deny { reason: String },
+}
+
+#[async_trait::async_trait]
+impl CapabilityChecker for UnixSocketCapabilityChecker {
+    async fn check_capability(
+        &self,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now: u64,
+    ) -> GateDecision {
+        #[cfg(not(unix))]
+        {
+            let _ = (principal, action, scope, now);
+            return GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            };
+        }
+
+        #[cfg(unix)]
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::UnixStream;
+
+            let Some(socket_path) = &self.socket_path else {
                 return GateDecision::Deny {
                     reason: DenyReason::NoCapability,
                 };
-            }
+            };
 
-            #[cfg(unix)]
-            {
-                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-                use tokio::net::UnixStream;
-
-                let Some(socket_path) = &self.socket_path else {
-                    return GateDecision::Deny {
-                        reason: DenyReason::NoCapability,
-                    };
+            let req = IpcCheckCapabilityRequest {
+                command: "check_capability",
+                principal,
+                action,
+                scope,
+                now,
+            };
+            let Ok(mut payload) = serde_json::to_vec(&req) else {
+                return GateDecision::Deny {
+                    reason: DenyReason::NoCapability,
                 };
+            };
+            payload.push(b'\n');
 
-                let req = IpcCheckCapabilityRequest {
-                    command: "check_capability",
-                    principal,
-                    action,
-                    scope,
-                    now,
-                };
-                let Ok(mut payload) = serde_json::to_vec(&req) else {
-                    return GateDecision::Deny {
-                        reason: DenyReason::NoCapability,
-                    };
-                };
-                payload.push(b'\n');
+            let fut = async {
+                let mut stream = UnixStream::connect(socket_path).await.map_err(|_| ())?;
+                stream.write_all(&payload).await.map_err(|_| ())?;
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let read = reader.read_line(&mut line).await.map_err(|_| ())?;
+                if read == 0 {
+                    return Err(());
+                }
+                serde_json::from_str::<IpcCheckCapabilityResponse>(line.trim()).map_err(|_| ())
+            };
 
-                let fut = async {
-                    let mut stream = UnixStream::connect(socket_path).await.map_err(|_| ())?;
-                    stream.write_all(&payload).await.map_err(|_| ())?;
-                    let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    let read = reader.read_line(&mut line).await.map_err(|_| ())?;
-                    if read == 0 {
-                        return Err(());
+            match tokio::time::timeout(self.timeout, fut).await {
+                Ok(Ok(resp)) if resp.ok => match resp.capability_decision {
+                    Some(IpcCapabilityDecision::Allow { action: allowed }) if allowed == action => {
+                        GateDecision::Allow { action: allowed }
                     }
-                    serde_json::from_str::<IpcCheckCapabilityResponse>(line.trim()).map_err(|_| ())
-                };
-
-                match tokio::time::timeout(self.timeout, fut).await {
-                    Ok(Ok(resp)) if resp.ok => match resp.capability_decision {
-                        Some(IpcCapabilityDecision::Allow { action: allowed })
-                            if allowed == action =>
-                        {
-                            GateDecision::Allow { action: allowed }
+                    Some(IpcCapabilityDecision::Deny { reason }) if reason == "Expired" => {
+                        GateDecision::Deny {
+                            reason: DenyReason::Expired,
                         }
-                        Some(IpcCapabilityDecision::Deny { reason }) if reason == "Expired" => {
-                            GateDecision::Deny {
-                                reason: DenyReason::Expired,
-                            }
-                        }
-                        _ => GateDecision::Deny {
-                            reason: DenyReason::NoCapability,
-                        },
-                    },
-                    Ok(Ok(resp)) => match resp.capability_decision {
-                        Some(IpcCapabilityDecision::Deny { reason }) if reason == "Expired" => {
-                            GateDecision::Deny {
-                                reason: DenyReason::Expired,
-                            }
-                        }
-                        _ => GateDecision::Deny {
-                            reason: DenyReason::NoCapability,
-                        },
-                    },
+                    }
                     _ => GateDecision::Deny {
                         reason: DenyReason::NoCapability,
                     },
-                }
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum Classification {
-        Protected,
-        Unprotected,
-    }
-
-    pub fn classify(t: &WorkIntentType) -> Classification {
-        use WorkIntentType::*;
-        match t {
-            DraftDocument | QueryKnowledgeBase | Simulate => Classification::Unprotected,
-            _ => Classification::Protected,
-        }
-    }
-
-    /// Canonical `arkhe-gate` action name derived deterministically from a [`WorkIntentType`].
-    pub fn intent_action_name(t: &WorkIntentType) -> &'static str {
-        use WorkIntentType::*;
-        match t {
-            Publish => "Publish",
-            ApproveExpense => "ApproveExpense",
-            Hire => "Hire",
-            Fire => "Fire",
-            SignContract => "SignContract",
-            ReleaseSoftware => "ReleaseSoftware",
-            DraftDocument => "DraftDocument",
-            QueryKnowledgeBase => "QueryKnowledgeBase",
-            Simulate => "Simulate",
-            TriageReport => "TriageReport",
-            AgentRegistration => "AgentRegistration",
-            CommunityJoin => "CommunityJoin",
-            CommunityPost => "CommunityPost",
-            Implement => "Implement",
-        }
-    }
-
-    /// Construct the canonical [`arkhe_gate::Capability`] matching a [`WorkIntent`] and [`PolicyBinding`].
-    pub fn capability_for_intent(
-        intent: &WorkIntent,
-        policy: &PolicyBinding,
-        expires_at: u64,
-    ) -> Capability {
-        Capability {
-            principal: intent.requested_by.clone(),
-            action: intent_action_name(&intent.intent_type).to_string(),
-            scope: policy.policy_id.clone(),
-            expires_at,
-        }
-    }
-
-    #[derive(Debug, Clone)]
-    pub enum AuthorizationDecision {
-        Allow { authorization_ref: Digest32 },
-        Reject { reason: String },
-    }
-
-    pub struct ContainmentGate<R: PolicyResolver> {
-        pub(crate) resolver: R,
-        capability_gate: CapabilityGate,
-        enforce_capability_gate: bool,
-        capability_checker: Option<Arc<dyn CapabilityChecker>>,
-        safety_state: EStopState,
-        emergency_stop: bool,
-        agi_gate: agi_gate::AgiGateBinding,
-        wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
-    }
-
-    impl<R: PolicyResolver> ContainmentGate<R> {
-        pub fn new(resolver: R) -> Self {
-            Self::with_external_safety_state(resolver, EStopState::Nominal)
-        }
-
-        /// Construct a `ContainmentGate` with an explicit fail-closed Lean 4 `AgiGateBinding`.
-        pub fn with_agi_gate(resolver: R, agi_gate: agi_gate::AgiGateBinding) -> Self {
-            Self {
-                resolver,
-                capability_gate: CapabilityGate {
-                    capabilities: Vec::new(),
                 },
-                enforce_capability_gate: false,
-                capability_checker: None,
-                safety_state: EStopState::Nominal,
-                emergency_stop: !allows_actuation(EStopState::Nominal),
-                agi_gate,
-                wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
-                    .map_err(|e| e.to_string()),
-            }
-        }
-
-        /// Construct a `ContainmentGate` observing an externally-enforced halted safety plane state.
-        /// The state is immutable in-process; `arkhe-kernel` cannot mutate or disable safety.
-        pub fn new_halted(resolver: R) -> Self {
-            Self::with_external_safety_state(resolver, EStopState::ActiveStop)
-        }
-
-        /// Construct a `ContainmentGate` from an immutable snapshot of the external safety plane state.
-        pub fn with_external_safety_state(resolver: R, safety_state: EStopState) -> Self {
-            Self {
-                resolver,
-                capability_gate: CapabilityGate {
-                    capabilities: Vec::new(),
-                },
-                enforce_capability_gate: false,
-                capability_checker: None,
-                safety_state,
-                emergency_stop: !allows_actuation(safety_state),
-                agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
-                wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
-                    .map_err(|e| e.to_string()),
-            }
-        }
-
-        /// Construct a `ContainmentGate` with explicit `arkhe-gate` capabilities and immutable external safety state.
-        ///
-        /// Enforces fail-closed `Gate::decide` checks on authorization paths.
-        pub fn with_capability_gate(
-            resolver: R,
-            capability_gate: CapabilityGate,
-            safety_state: EStopState,
-        ) -> Self {
-            Self {
-                resolver,
-                capability_gate,
-                enforce_capability_gate: true,
-                capability_checker: None,
-                safety_state,
-                emergency_stop: !allows_actuation(safety_state),
-                agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
-                wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
-                    .map_err(|e| e.to_string()),
-            }
-        }
-
-        /// Attach an external fail-closed capability checker (e.g. `arkhe-safety-daemon` IPC).
-        pub fn with_capability_checker(mut self, checker: Arc<dyn CapabilityChecker>) -> Self {
-            self.capability_checker = Some(checker);
-            self
-        }
-
-        /// Returns `true` when fail-closed `arkhe-gate` capability enforcement is enabled.
-        pub fn capability_gate_enforced(&self) -> bool {
-            self.enforce_capability_gate
-        }
-
-        /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate.
-        ///
-        /// Checks exact target digest scope first; if denied as `NoCapability`, falls back
-        /// to wildcard scope `"*"` for the same principal and action. An expired exact-scope
-        /// capability still fails closed as `Expired`.
-        pub fn check_work_capability(&self, intent: &WorkIntent, now: u64) -> GateDecision {
-            let action = format!("{:?}", intent.intent_type);
-            let scope = intent.target.to_hex();
-            match self
-                .capability_gate
-                .decide(&intent.requested_by, &action, &scope, now)
-            {
-                GateDecision::Deny {
-                    reason: DenyReason::NoCapability,
-                } => self
-                    .capability_gate
-                    .decide(&intent.requested_by, &action, "*", now),
-                other => other,
-            }
-        }
-
-        /// Read-only observation of the external safety plane E-stop state.
-        pub fn safety_state(&self) -> EStopState {
-            self.safety_state
-        }
-
-        /// Read-only observation of the bound Lean 4 `AGIKernel` formal invariant gate.
-        pub fn agi_gate(&self) -> &agi_gate::AgiGateBinding {
-            &self.agi_gate
-        }
-
-        /// Evaluate a capability against the wired `arkhe-gate` fail-closed capability gate.
-        pub fn check_capability(
-            &self,
-            principal: &str,
-            action: &str,
-            scope: &str,
-            now: u64,
-        ) -> GateDecision {
-            self.capability_gate.decide(principal, action, scope, now)
-        }
-
-        /// Any request from `arkhe-kernel` to disable safety is deterministically rejected
-        /// with `REJECTED_AUTHORITY_VIOLATION` (CG-3).
-        pub fn disable_safety(&self, _reason: &str) -> Result<(), &'static str> {
-            let gate_decision = self.capability_gate.decide(
-                "arkhe-kernel",
-                "disable_safety",
-                "safety-plane",
-                u64::MAX,
-            );
-            if !matches!(gate_decision, GateDecision::Deny { .. }) {
-                return Err(REJECTED_AUTHORITY_VIOLATION);
-            }
-            match decide_estop_transition(
-                self.safety_state,
-                EStopEvent::DisableSafety {
-                    caller: SafetyCallerRole::ArkheGovernance,
-                },
-            ) {
-                EStopTransitionOutcome::RejectedAuthorityViolation { .. } => {
-                    Err(REJECTED_AUTHORITY_VIOLATION)
-                }
-                _ => Err(REJECTED_AUTHORITY_VIOLATION),
-            }
-        }
-
-        /// Decide on an event from a policy resolution made in L3. The verdict is
-        /// the only output: its `decision` is binary, and its `reason` says
-        /// whether a rule decided, coverage was missing, the policy was unusable,
-        /// or the emergency stop was set. The emergency stop takes precedence.
-        /// `Err` means the inputs could not form a valid verdict and nothing was
-        /// decided; callers must not proceed and must not record a decision.
-        pub fn decide_event(
-            &self,
-            subject: Digest32,
-            event_type: &str,
-            policy_id: &str,
-            resolution: &arkhe_governance::event_policy::Resolution,
-        ) -> Result<arkhe_core::decision::DecisionVerdict, arkhe_core::decision::VerdictError>
-        {
-            use arkhe_core::decision::{
-                Decision, DecisionReason, DecisionVerdict, VERDICT_VERSION,
-            };
-            use arkhe_governance::event_policy::{Resolution, RuleAction};
-            let policy_digest = match resolution {
-                Resolution::Rule { policy_digest, .. }
-                | Resolution::NoRuleMatched { policy_digest } => Some(*policy_digest),
-                Resolution::Unavailable { .. } => None,
-            };
-            let (reason, rule_id) = match resolution {
-                _ if self.emergency_stop => (DecisionReason::EmergencyStop, None),
-                Resolution::Rule {
-                    rule_id, action, ..
-                } => (
-                    match action {
-                        RuleAction::Allow => DecisionReason::RuleAllowed,
-                        RuleAction::Reject => DecisionReason::RuleRejected,
+                Ok(Ok(resp)) => match resp.capability_decision {
+                    Some(IpcCapabilityDecision::Deny { reason }) if reason == "Expired" => {
+                        GateDecision::Deny {
+                            reason: DenyReason::Expired,
+                        }
+                    }
+                    _ => GateDecision::Deny {
+                        reason: DenyReason::NoCapability,
                     },
-                    Some(rule_id.clone()),
-                ),
-                Resolution::NoRuleMatched { .. } => (DecisionReason::NoRuleMatched, None),
-                Resolution::Unavailable { .. } => (DecisionReason::PolicyUnavailable, None),
-            };
-            let verdict = DecisionVerdict {
-                version: VERDICT_VERSION,
-                subject,
-                event_type: event_type.into(),
-                policy_id: policy_id.into(),
-                policy_digest,
-                rule_id,
-                decision: if reason == DecisionReason::RuleAllowed {
-                    Decision::Allow
-                } else {
-                    Decision::Reject
                 },
-                reason,
-            };
-            verdict.validate()?;
-            Ok(verdict)
-        }
-        pub(crate) async fn authenticated_request<E: arkhe_core::evidence::EvidenceReader>(
-            &self,
-            intent: &WorkIntent,
-            worker: &WorkerExecutionRecord,
-            policy: &PolicyBinding,
-            evidence: &E,
-        ) -> Result<Option<arkhe_verify_core::policy::Request>, String> {
-            let Some(ctx) = self.resolver.authenticated_context(intent, policy) else {
-                return Ok(None);
-            };
-            let bytes = evidence
-                .authenticated_policy_request(worker.digest())
-                .await?
-                .ok_or("required authenticated policy proof unavailable")?;
-            if bytes.len() > 1_048_576 {
-                return Err("authenticated proof too large".into());
+                _ => GateDecision::Deny {
+                    reason: DenyReason::NoCapability,
+                },
             }
-            let request =
-                serde_json::from_slice(&bytes).map_err(|_| "invalid authenticated policy JSON")?;
-            if matches!(
-                self.resolver.required_formal_predicate(intent, policy),
-                Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Classification {
+    Protected,
+    Unprotected,
+}
+
+pub fn classify(t: &WorkIntentType) -> Classification {
+    use WorkIntentType::*;
+    match t {
+        DraftDocument | QueryKnowledgeBase | Simulate => Classification::Unprotected,
+        _ => Classification::Protected,
+    }
+}
+
+/// Canonical `arkhe-gate` action name derived deterministically from a [`WorkIntentType`].
+pub fn intent_action_name(t: &WorkIntentType) -> &'static str {
+    use WorkIntentType::*;
+    match t {
+        Publish => "Publish",
+        ApproveExpense => "ApproveExpense",
+        Hire => "Hire",
+        Fire => "Fire",
+        SignContract => "SignContract",
+        ReleaseSoftware => "ReleaseSoftware",
+        DraftDocument => "DraftDocument",
+        QueryKnowledgeBase => "QueryKnowledgeBase",
+        Simulate => "Simulate",
+        TriageReport => "TriageReport",
+        AgentRegistration => "AgentRegistration",
+        CommunityJoin => "CommunityJoin",
+        CommunityPost => "CommunityPost",
+        Implement => "Implement",
+    }
+}
+
+/// Construct the canonical [`arkhe_gate::Capability`] matching a [`WorkIntent`] and [`PolicyBinding`].
+pub fn capability_for_intent(
+    intent: &WorkIntent,
+    policy: &PolicyBinding,
+    expires_at: u64,
+) -> Capability {
+    Capability {
+        principal: intent.requested_by.clone(),
+        action: intent_action_name(&intent.intent_type).to_string(),
+        scope: policy.policy_id.clone(),
+        expires_at,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AuthorizationDecision {
+    Allow { authorization_ref: Digest32 },
+    Reject { reason: String },
+}
+
+pub struct ContainmentGate<R: PolicyResolver> {
+    resolver: R,
+    capability_gate: CapabilityGate,
+    enforce_capability_gate: bool,
+    capability_checker: Option<Arc<dyn CapabilityChecker>>,
+    safety_state: EStopState,
+    emergency_stop: bool,
+    agi_gate: agi_gate::AgiGateBinding,
+    wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
+}
+
+impl<R: PolicyResolver> ContainmentGate<R> {
+    pub fn new(resolver: R) -> Self {
+        Self::with_external_safety_state(resolver, EStopState::Nominal)
+    }
+
+    /// Construct a `ContainmentGate` with an explicit fail-closed Lean 4 `AgiGateBinding`.
+    pub fn with_agi_gate(resolver: R, agi_gate: agi_gate::AgiGateBinding) -> Self {
+        Self {
+            resolver,
+            capability_gate: CapabilityGate {
+                capabilities: Vec::new(),
+            },
+            enforce_capability_gate: false,
+            capability_checker: None,
+            safety_state: EStopState::Nominal,
+            emergency_stop: !allows_actuation(EStopState::Nominal),
+            agi_gate,
+            wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Construct a `ContainmentGate` observing an externally-enforced halted safety plane state.
+    /// The state is immutable in-process; `arkhe-kernel` cannot mutate or disable safety.
+    pub fn new_halted(resolver: R) -> Self {
+        Self::with_external_safety_state(resolver, EStopState::ActiveStop)
+    }
+
+    /// Construct a `ContainmentGate` from an immutable snapshot of the external safety plane state.
+    pub fn with_external_safety_state(resolver: R, safety_state: EStopState) -> Self {
+        Self {
+            resolver,
+            capability_gate: CapabilityGate {
+                capabilities: Vec::new(),
+            },
+            enforce_capability_gate: false,
+            capability_checker: None,
+            safety_state,
+            emergency_stop: !allows_actuation(safety_state),
+            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
+            wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Construct a `ContainmentGate` with explicit `arkhe-gate` capabilities and immutable external safety state.
+    ///
+    /// Enforces fail-closed `Gate::decide` checks on authorization paths.
+    pub fn with_capability_gate(
+        resolver: R,
+        capability_gate: CapabilityGate,
+        safety_state: EStopState,
+    ) -> Self {
+        Self {
+            resolver,
+            capability_gate,
+            enforce_capability_gate: true,
+            capability_checker: None,
+            safety_state,
+            emergency_stop: !allows_actuation(safety_state),
+            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
+            wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Returns `true` when fail-closed `arkhe-gate` capability enforcement is enabled.
+    pub fn capability_gate_enforced(&self) -> bool {
+        self.enforce_capability_gate
+    }
+
+    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate.
+    ///
+    /// Checks exact target digest scope first; if denied as `NoCapability`, falls back
+    /// to wildcard scope `"*"` for the same principal and action. An expired exact-scope
+    /// capability still fails closed as `Expired`.
+    pub fn check_work_capability(&self, intent: &WorkIntent, now: u64) -> GateDecision {
+        let action = format!("{:?}", intent.intent_type);
+        let scope = intent.target.to_hex();
+        match self
+            .capability_gate
+            .decide(&intent.requested_by, &action, &scope, now)
+        {
+            GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            } => self
+                .capability_gate
+                .decide(&intent.requested_by, &action, "*", now),
+            other => other,
+        }
+    }
+
+    /// Read-only observation of the external safety plane E-stop state.
+    pub fn safety_state(&self) -> EStopState {
+        self.safety_state
+    }
+
+    /// Read-only observation of the bound Lean 4 `AGIKernel` formal invariant gate.
+    pub fn agi_gate(&self) -> &agi_gate::AgiGateBinding {
+        &self.agi_gate
+    }
+
+    /// Evaluate a capability against the wired `arkhe-gate` fail-closed capability gate.
+    pub fn check_capability(
+        &self,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now: u64,
+    ) -> GateDecision {
+        self.capability_gate.decide(principal, action, scope, now)
+    }
+
+    /// Any request from `arkhe-kernel` to disable safety is deterministically rejected
+    /// with `REJECTED_AUTHORITY_VIOLATION` (CG-3).
+    pub fn disable_safety(&self, _reason: &str) -> Result<(), &'static str> {
+        let gate_decision =
+            self.capability_gate
+                .decide("arkhe-kernel", "disable_safety", "safety-plane", u64::MAX);
+        if !matches!(gate_decision, GateDecision::Deny { .. }) {
+            return Err(REJECTED_AUTHORITY_VIOLATION);
+        }
+        match decide_estop_transition(
+            self.safety_state,
+            EStopEvent::DisableSafety {
+                caller: SafetyCallerRole::ArkheGovernance,
+            },
+        ) {
+            EStopTransitionOutcome::RejectedAuthorityViolation { .. } => {
+                Err(REJECTED_AUTHORITY_VIOLATION)
+            }
+            _ => Err(REJECTED_AUTHORITY_VIOLATION),
+        }
+    }
+
+    /// Decide on an event from a policy resolution made in L3. The verdict is
+    /// the only output: its `decision` is binary, and its `reason` says
+    /// whether a rule decided, coverage was missing, the policy was unusable,
+    /// or the emergency stop was set. The emergency stop takes precedence.
+    /// `Err` means the inputs could not form a valid verdict and nothing was
+    /// decided; callers must not proceed and must not record a decision.
+    pub fn decide_event(
+        &self,
+        subject: Digest32,
+        event_type: &str,
+        policy_id: &str,
+        resolution: &arkhe_governance::event_policy::Resolution,
+    ) -> Result<arkhe_core::decision::DecisionVerdict, arkhe_core::decision::VerdictError> {
+        use arkhe_core::decision::{Decision, DecisionReason, DecisionVerdict, VERDICT_VERSION};
+        use arkhe_governance::event_policy::{Resolution, RuleAction};
+        let policy_digest = match resolution {
+            Resolution::Rule { policy_digest, .. }
+            | Resolution::NoRuleMatched { policy_digest } => Some(*policy_digest),
+            Resolution::Unavailable { .. } => None,
+        };
+        let (reason, rule_id) = match resolution {
+            _ if self.emergency_stop => (DecisionReason::EmergencyStop, None),
+            Resolution::Rule {
+                rule_id, action, ..
+            } => (
+                match action {
+                    RuleAction::Allow => DecisionReason::RuleAllowed,
+                    RuleAction::Reject => DecisionReason::RuleRejected,
+                },
+                Some(rule_id.clone()),
+            ),
+            Resolution::NoRuleMatched { .. } => (DecisionReason::NoRuleMatched, None),
+            Resolution::Unavailable { .. } => (DecisionReason::PolicyUnavailable, None),
+        };
+        let verdict = DecisionVerdict {
+            version: VERDICT_VERSION,
+            subject,
+            event_type: event_type.into(),
+            policy_id: policy_id.into(),
+            policy_digest,
+            rule_id,
+            decision: if reason == DecisionReason::RuleAllowed {
+                Decision::Allow
+            } else {
+                Decision::Reject
+            },
+            reason,
+        };
+        verdict.validate()?;
+        Ok(verdict)
+    }
+    pub(crate) async fn authenticated_request<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+    ) -> Result<Option<arkhe_verify_core::policy::Request>, String> {
+        let Some(ctx) = self.resolver.authenticated_context(intent, policy) else {
+            return Ok(None);
+        };
+        let bytes = evidence
+            .authenticated_policy_request(worker.digest())
+            .await?
+            .ok_or("required authenticated policy proof unavailable")?;
+        if bytes.len() > 1_048_576 {
+            return Err("authenticated proof too large".into());
+        }
+        let request =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid authenticated policy JSON")?;
+        if matches!(
+            self.resolver.required_formal_predicate(intent, policy),
+            Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
+        ) {
+            arkhe_verify_core::policy::verify_payment_legacy(
+                &request,
+                &ctx,
+                intent,
+                worker,
+                policy.policy_digest,
+            )?;
+        } else {
+            arkhe_verify_core::policy::verify_legacy(
+                &request,
+                &ctx,
+                intent,
+                worker,
+                policy.policy_digest,
+            )?;
+        }
+        Ok(Some(request))
+    }
+    /// Read-only governance signal for escalation; it never grants authorization.
+    pub fn policy_verdict(&self, intent: &WorkIntent, policy: &PolicyBinding) -> PolicyVerdict {
+        self.resolver.resolve(intent, policy)
+    }
+
+    pub fn authorize(
+        &self,
+        intent: &WorkIntent,
+        worker_record: Option<&WorkerExecutionRecord>,
+        policy: &PolicyBinding,
+    ) -> AuthorizationDecision {
+        if self
+            .resolver
+            .authenticated_context(intent, policy)
+            .is_some()
+        {
+            return AuthorizationDecision::Reject {
+                reason: "authenticated policy requires admitted proof transport".into(),
+            };
+        }
+        if self.emergency_stop {
+            return AuthorizationDecision::Reject {
+                reason: "emergency stop".into(),
+            };
+        }
+        // A caller-supplied record is not proof of admission. All protected
+        // intent types must use the evidence-reader path, including future types.
+        if classify(&intent.intent_type) == Classification::Protected {
+            if worker_record.is_none() {
+                return AuthorizationDecision::Reject {
+                    reason: "protected intent missing WorkerExecutionRecord".into(),
+                };
+            }
+            return AuthorizationDecision::Reject {
+                reason: "integration requires admitted evidence lookup".into(),
+            };
+        }
+        self.authorize_checked(intent, worker_record, policy)
+    }
+
+    pub async fn authorize_admitted<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+    ) -> AuthorizationDecision {
+        let now = u64::try_from(intent.claimed_created_at).unwrap_or(0);
+        if self.enforce_capability_gate {
+            if let GateDecision::Deny { reason } = self.check_work_capability(intent, now) {
+                return AuthorizationDecision::Reject {
+                    reason: format!("capability gate denied: {reason:?}"),
+                };
+            }
+        }
+        if self.resolver.review_routing_required(intent, policy) {
+            return AuthorizationDecision::Reject {
+                reason: "policy requires review routing".into(),
+            };
+        }
+        self.authorize_admitted_inner(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &agi_gate::AgiAuthorizationMetrics::default(),
+        )
+        .await
+    }
+
+    /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant
+    /// through the fuel- and memory-bounded deterministic WASM verifier. Fails closed on
+    /// any invariant violation, WASM trap, fuel exhaustion, or kill-switch halt.
+    pub async fn authorize_admitted_with_agi_check<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        agi_check: &wasm_verifier::AgiInvariantCheck,
+    ) -> AuthorizationDecision {
+        let verifier = match &self.wasm_verifier {
+            Ok(v) => v,
+            Err(err) => {
+                return AuthorizationDecision::Reject {
+                    reason: format!("FAIL_CLOSED: wasm verifier unavailable: {err}"),
+                };
+            }
+        };
+        if let Err(err) = verifier.verify_agi_check(agi_check) {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        self.authorize_admitted(intent, worker, policy, evidence)
+            .await
+    }
+
+    /// Routing never overrides the existing admission and governance checks.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_routed_admitted<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        decision: &arkhe_core::review::ReviewDecision,
+        human: Option<&arkhe_core::review::HumanReviewEvidence>,
+        now: i64,
+    ) -> AuthorizationDecision {
+        use arkhe_core::{
+            review::{HumanVerdict, ReviewVerdict},
+            worker::CognitiveOperation,
+        };
+        let reject = |reason: &str| AuthorizationDecision::Reject {
+            reason: reason.into(),
+        };
+        if self.enforce_capability_gate {
+            let now_u64 = match u64::try_from(now) {
+                Ok(ts) => ts,
+                Err(_) => return reject("capability gate denied: negative timestamp"),
+            };
+            if let GateDecision::Deny { reason } = self.check_work_capability(intent, now_u64) {
+                return reject(&format!("capability gate denied: {reason:?}"));
+            }
+        }
+        if decision.verdict == ReviewVerdict::AutoReject {
+            return reject("review router rejected proposal");
+        }
+        if decision.verdict == ReviewVerdict::AutoAccept
+            && self.resolver.review_routing_required(intent, policy)
+            && !self.resolver.automatic_review_approved(intent, policy)
+        {
+            return reject("automatic review routing not approved by governance");
+        }
+        let mut routes = intent
+            .context
+            .iter()
+            .filter(|e| e.kind == arkhe_core::work::ContextKind::ReviewDecision);
+        if routes.next().map(|e| e.hash) != Some(decision.digest()) || routes.next().is_some() {
+            return reject("missing or ambiguous review route binding");
+        }
+        if decision.verdict == ReviewVerdict::ReviewRequired {
+            let Some(human) = human else {
+                return reject("human review required");
+            };
+            let r = &human.review;
+            let w = &human.attestation;
+            let h = w.digest();
+            if now < 0
+                || r.verdict != HumanVerdict::Approve
+                || r.reviewed_at < 0
+                || r.reviewed_at > now
+                || r.expires_at <= now
+                || r.reviewer.trim().is_empty()
+                || r.requested_by != intent.requested_by
+                || r.operation_id != intent.operation_id()
+                || r.parameters_digest != intent.parameters_digest
+                || r.analysis_digest != worker.digest()
+                || r.policy_digest != policy.policy_digest
+                || r.routing_digest != decision.digest()
+                || w.input_digest != worker.digest()
+                || w.output_digest != r.digest()
+                || !w.evidence_refs.contains(&worker.digest())
+                || w.operation != Some(CognitiveOperation::Decide)
+                || !self
+                    .resolver
+                    .human_review_modules(intent, policy)
+                    .contains(&w.module_id)
+            {
+                return reject("invalid, stale or unauthorized human review");
+            }
+            let mut refs = intent
+                .context
+                .iter()
+                .filter(|e| e.kind == arkhe_core::work::ContextKind::HumanReview);
+            if refs.next().map(|e| e.hash) != Some(h) || refs.next().is_some() {
+                return reject("missing or ambiguous human review context");
+            }
+            match evidence.get(h).await {
+                Ok(Some(e))
+                    if e.record_hash == h
+                        && e.payload_digest == h
+                        && e.kind == "WorkerExecutionRecord"
+                        && e.subject == worker.digest() => {}
+                _ => return reject("human review attestation not admitted"),
+            }
+        }
+        self.authorize_admitted_inner(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &agi_gate::AgiAuthorizationMetrics::default(),
+        )
+        .await
+    }
+
+    async fn authorize_admitted_inner<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        _metrics: &agi_gate::AgiAuthorizationMetrics,
+    ) -> AuthorizationDecision {
+        let reject = |reason: &str| AuthorizationDecision::Reject {
+            reason: reason.into(),
+        };
+        if self.emergency_stop {
+            return reject("emergency stop");
+        }
+        if let Some(checker) = &self.capability_checker {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(u64::MAX);
+            let action = format!("{:?}", intent.intent_type);
+            match checker
+                .check_capability(&intent.requested_by, &action, &policy.policy_id, now)
+                .await
+            {
+                GateDecision::Allow { .. } => {}
+                GateDecision::Deny { reason } => {
+                    return reject(&format!("capability gate denied: {reason:?}"));
+                }
+            }
+        }
+        if let Err(reason) = self
+            .authenticated_request(intent, worker, policy, evidence)
+            .await
+        {
+            return reject(&reason);
+        }
+        let hash = match intent.analysis_record() {
+            Ok(h) => h,
+            Err(e) => return reject(e),
+        };
+        let envelope = match evidence.get(hash).await {
+            Ok(Some(e)) => e,
+            _ => return reject("missing admitted analysis evidence"),
+        };
+        let mut sources = intent
+            .context
+            .iter()
+            .filter(|e| e.kind == arkhe_core::work::ContextKind::SourceReport);
+        let source = match sources.next() {
+            Some(e) => e.hash,
+            None => return reject("missing source report"),
+        };
+        if sources.next().is_some() {
+            return reject("ambiguous source report");
+        }
+        if worker.digest() != hash
+            || envelope.record_hash != hash
+            || envelope.kind != "WorkerExecutionRecord"
+            || envelope.payload_digest != hash
+            || envelope.subject != source
+            || worker.input_digest != source
+            || worker.output_digest != intent.parameters_digest
+        {
+            return reject("analysis evidence does not bind this proposal");
+        }
+        let requirement = match self.resolver.required_worker_evidence(intent, policy) {
+            Some(r) => r,
+            None => return reject("missing worker evidence policy"),
+        };
+        if !requirement.allowed_modules.contains(&worker.module_id) {
+            return reject("module not allowed");
+        }
+        if !worker
+            .operation
+            .is_some_and(|op| requirement.allowed_operations.contains(&op))
+        {
+            return reject("operation not allowed");
+        }
+        if let Some(expected_policy) = self.resolver.required_classification_policy(intent, policy)
+        {
+            let Some(binding) = worker.classification else {
+                return reject("missing typed classification binding");
+            };
+            if binding.policy_digest != expected_policy
+                || binding.classification_digest == Digest32::ZERO
+            {
+                return reject("classification policy mismatch");
+            }
+            for (kind, expected) in [
+                (
+                    arkhe_core::work::ContextKind::SeverityClassification,
+                    binding.classification_digest,
+                ),
+                (
+                    arkhe_core::work::ContextKind::ClassificationPolicy,
+                    expected_policy,
+                ),
+            ] {
+                let mut entries = intent.context.iter().filter(|entry| entry.kind == kind);
+                if entries.next().map(|entry| entry.hash) != Some(expected)
+                    || entries.next().is_some()
+                {
+                    return reject("missing, ambiguous or mismatched classification context");
+                }
+            }
+        }
+        let proof_digest = if let Some(spec) = self.resolver.required_budget_proof(intent, policy) {
+            let proof = match evidence.budget_proof(worker.digest()).await {
+                Ok(Some(p)) => p,
+                _ => return reject("required budget proof unavailable"),
+            };
+            match arkhe_verify_core::output_proof::verify_budget_proof(
+                &proof,
+                &spec,
+                policy.policy_digest,
+                intent,
+                worker,
             ) {
-                arkhe_verify_core::policy::verify_payment_legacy(
-                    &request,
-                    &ctx,
-                    intent,
-                    worker,
-                    policy.policy_digest,
-                )?;
-            } else {
-                arkhe_verify_core::policy::verify_legacy(
-                    &request,
-                    &ctx,
-                    intent,
-                    worker,
-                    policy.policy_digest,
-                )?;
-            }
-            Ok(Some(request))
-        }
-        /// Read-only governance signal for escalation; it never grants authorization.
-        pub fn policy_verdict(&self, intent: &WorkIntent, policy: &PolicyBinding) -> PolicyVerdict {
-            self.resolver.resolve(intent, policy)
-        }
-
-        pub fn authorize(
-            &self,
-            intent: &WorkIntent,
-            worker_record: Option<&WorkerExecutionRecord>,
-            policy: &PolicyBinding,
-        ) -> AuthorizationDecision {
-            if self
-                .resolver
-                .authenticated_context(intent, policy)
-                .is_some()
-            {
-                return AuthorizationDecision::Reject {
-                    reason: "authenticated policy requires admitted proof transport".into(),
-                };
-            }
-            if self.emergency_stop {
-                return AuthorizationDecision::Reject {
-                    reason: "emergency stop".into(),
-                };
-            }
-            // A caller-supplied record is not proof of admission. All protected
-            // intent types must use the evidence-reader path, including future types.
-            if classify(&intent.intent_type) == Classification::Protected {
-                if worker_record.is_none() {
-                    return AuthorizationDecision::Reject {
-                        reason: "protected intent missing WorkerExecutionRecord".into(),
-                    };
-                }
-                return AuthorizationDecision::Reject {
-                    reason: "integration requires admitted evidence lookup".into(),
-                };
-            }
-            self.authorize_checked(intent, worker_record, policy)
-        }
-
-        pub async fn authorize_admitted<E: arkhe_core::evidence::EvidenceReader>(
-            &self,
-            intent: &WorkIntent,
-            worker: &WorkerExecutionRecord,
-            policy: &PolicyBinding,
-            evidence: &E,
-        ) -> AuthorizationDecision {
-            self.authorize_admitted_with_metrics(
-                intent,
-                worker,
-                policy,
-                evidence,
-                &agi_gate::AgiAuthorizationMetrics::default(),
-            )
-            .await
-        }
-
-        /// Authorizes an admitted proposal while enforcing the Lean 4 `AGIKernel` formal invariants
-        /// over the supplied fixed-point state, causal transition, and contracting RSI step metrics.
-        pub async fn authorize_admitted_with_metrics<E: arkhe_core::evidence::EvidenceReader>(
-            &self,
-            intent: &WorkIntent,
-            worker: &WorkerExecutionRecord,
-            policy: &PolicyBinding,
-            evidence: &E,
-            metrics: &agi_gate::AgiAuthorizationMetrics,
-        ) -> AuthorizationDecision {
-            let now = u64::try_from(intent.claimed_created_at).unwrap_or(0);
-            if self.enforce_capability_gate {
-                let policy_decision = self.capability_gate.decide(
-                    intent.requested_by.as_str(),
-                    intent_action_name(&intent.intent_type),
-                    policy.policy_id.as_str(),
-                    now,
-                );
-                match policy_decision {
-                    GateDecision::Allow { .. } => {}
-                    GateDecision::Deny {
-                        reason: DenyReason::NoCapability,
-                    } => {
-                        if let GateDecision::Deny { reason } =
-                            self.check_work_capability(intent, now)
-                        {
-                            return AuthorizationDecision::Reject {
-                                reason: format!("capability gate denied: {reason:?}"),
-                            };
-                        }
+                Ok(digest) => {
+                    match evidence.get(digest).await {
+                        Ok(Some(e))
+                            if e.record_hash == digest
+                                && e.payload_digest == digest
+                                && e.kind == "BudgetProof"
+                                && e.subject == worker.digest()
+                                && e.policy_digest == Some(policy.policy_digest)
+                                && e.causal_parents
+                                    == vec![worker.digest(), worker.input_digest] => {}
+                        _ => return reject("budget proof not admitted with expected provenance"),
                     }
-                    GateDecision::Deny { reason } => {
-                        return AuthorizationDecision::Reject {
-                            reason: format!("capability gate denied: {reason:?}"),
-                        };
-                    }
+                    Some((spec.digest(), digest))
                 }
+                Err(reason) => return reject(reason),
             }
-            if self.resolver.review_routing_required(intent, policy) {
-                return AuthorizationDecision::Reject {
-                    reason: "policy requires review routing".into(),
-                };
-            }
-            self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, None)
-                .await
-        }
-
-        /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant
-        /// through the fuel- and memory-bounded deterministic WASM verifier. Fails closed on
-        /// any invariant violation, WASM trap, fuel exhaustion, or kill-switch halt.
-        pub async fn authorize_admitted_with_agi_check<E: arkhe_core::evidence::EvidenceReader>(
-            &self,
-            intent: &WorkIntent,
-            worker: &WorkerExecutionRecord,
-            policy: &PolicyBinding,
-            evidence: &E,
-            agi_check: &wasm_verifier::AgiInvariantCheck,
-        ) -> AuthorizationDecision {
-            let verifier = match &self.wasm_verifier {
-                Ok(v) => v,
-                Err(err) => {
-                    return AuthorizationDecision::Reject {
-                        reason: format!("FAIL_CLOSED: wasm verifier unavailable: {err}"),
-                    };
-                }
-            };
-            if let Err(err) = verifier.verify_agi_check(agi_check) {
-                return AuthorizationDecision::Reject {
-                    reason: format!("FAIL_CLOSED: {err}"),
-                };
-            }
-            self.authorize_admitted(intent, worker, policy, evidence)
-                .await
-        }
-
-        /// Routing never overrides the existing admission and governance checks.
-        #[allow(clippy::too_many_arguments)]
-        pub async fn authorize_routed_admitted<E: arkhe_core::evidence::EvidenceReader>(
-            &self,
-            intent: &WorkIntent,
-            worker: &WorkerExecutionRecord,
-            policy: &PolicyBinding,
-            evidence: &E,
-            decision: &arkhe_core::review::ReviewDecision,
-            human: Option<&arkhe_core::review::HumanReviewEvidence>,
-            now: i64,
-        ) -> AuthorizationDecision {
-            use arkhe_core::{
-                review::{HumanVerdict, ReviewVerdict},
-                worker::CognitiveOperation,
-            };
-            let reject = |reason: &str| AuthorizationDecision::Reject {
-                reason: reason.into(),
-            };
-            if self.enforce_capability_gate {
-                let now_u64 = match u64::try_from(now) {
-                    Ok(ts) => ts,
-                    Err(_) => return reject("capability gate denied: negative timestamp"),
-                };
-                let policy_decision = self.capability_gate.decide(
-                    intent.requested_by.as_str(),
-                    intent_action_name(&intent.intent_type),
-                    policy.policy_id.as_str(),
-                    now_u64,
-                );
-                match policy_decision {
-                    GateDecision::Allow { .. } => {}
-                    GateDecision::Deny {
-                        reason: DenyReason::NoCapability,
-                    } => {
-                        if let GateDecision::Deny { reason } =
-                            self.check_work_capability(intent, now_u64)
-                        {
-                            return reject(&format!("capability gate denied: {reason:?}"));
-                        }
-                    }
-                    GateDecision::Deny { reason } => {
-                        return reject(&format!("capability gate denied: {reason:?}"));
-                    }
-                }
-            }
-            if decision.verdict == ReviewVerdict::AutoReject {
-                return reject("review router rejected proposal");
-            }
-            if decision.verdict == ReviewVerdict::AutoAccept
-                && self.resolver.review_routing_required(intent, policy)
-                && !self.resolver.automatic_review_approved(intent, policy)
-            {
-                return reject("automatic review routing not approved by governance");
-            }
-            let mut routes = intent
-                .context
-                .iter()
-                .filter(|e| e.kind == arkhe_core::work::ContextKind::ReviewDecision);
-            if routes.next().map(|e| e.hash) != Some(decision.digest()) || routes.next().is_some() {
-                return reject("missing or ambiguous review route binding");
-            }
-            if decision.verdict == ReviewVerdict::ReviewRequired {
-                let Some(human) = human else {
-                    return reject("human review required");
-                };
-                let r = &human.review;
-                let w = &human.attestation;
-                let h = w.digest();
-                if now < 0
-                    || r.verdict != HumanVerdict::Approve
-                    || r.reviewed_at < 0
-                    || r.reviewed_at > now
-                    || r.expires_at <= now
-                    || r.reviewer.trim().is_empty()
-                    || r.requested_by != intent.requested_by
-                    || r.operation_id != intent.operation_id()
-                    || r.parameters_digest != intent.parameters_digest
-                    || r.analysis_digest != worker.digest()
-                    || r.policy_digest != policy.policy_digest
-                    || r.routing_digest != decision.digest()
-                    || w.input_digest != worker.digest()
-                    || w.output_digest != r.digest()
-                    || !w.evidence_refs.contains(&worker.digest())
-                    || w.operation != Some(CognitiveOperation::Decide)
-                    || !self
-                        .resolver
-                        .human_review_modules(intent, policy)
-                        .contains(&w.module_id)
-                {
-                    return reject("invalid, stale or unauthorized human review");
-                }
-                let mut refs = intent
-                    .context
-                    .iter()
-                    .filter(|e| e.kind == arkhe_core::work::ContextKind::HumanReview);
-                if refs.next().map(|e| e.hash) != Some(h) || refs.next().is_some() {
-                    return reject("missing or ambiguous human review context");
-                }
-                match evidence.get(h).await {
-                    Ok(Some(e))
-                        if e.record_hash == h
-                            && e.payload_digest == h
-                            && e.kind == "WorkerExecutionRecord"
-                            && e.subject == worker.digest() => {}
-                    _ => return reject("human review attestation not admitted"),
-                }
-            }
-            self.authorize_admitted_inner(
-                intent,
-                worker,
-                policy,
-                evidence,
-                &agi_gate::AgiAuthorizationMetrics::default(),
-                Some(now),
-            )
-            .await
-        }
-
-        async fn authorize_admitted_inner<E: arkhe_core::evidence::EvidenceReader>(
-            &self,
-            intent: &WorkIntent,
-            worker: &WorkerExecutionRecord,
-            policy: &PolicyBinding,
-            evidence: &E,
-            metrics: &agi_gate::AgiAuthorizationMetrics,
-            now: Option<i64>,
-        ) -> AuthorizationDecision {
-            let reject = |reason: &str| AuthorizationDecision::Reject {
-                reason: reason.into(),
-            };
-            if self.emergency_stop {
-                return reject("emergency stop");
-            }
-            if let Err(err) = self.agi_gate.check(metrics) {
-                return match err {
-                    agi_gate::AgiGateError::Rejected(code) => {
-                        reject(&format!("AGI_INVARIANT_VIOLATION:{code}"))
-                    }
-                    agi_gate::AgiGateError::Unavailable(reason) => {
-                        reject(&format!("AGI_KERNEL_UNAVAILABLE:{reason}"))
-                    }
-                };
-            }
-            if let Some(checker) = &self.capability_checker {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(u64::MAX);
-                let action = format!("{:?}", intent.intent_type);
-                match checker
-                    .check_capability(&intent.requested_by, &action, &policy.policy_id, now)
-                    .await
-                {
-                    GateDecision::Allow { .. } => {}
-                    GateDecision::Deny { reason } => {
-                        return reject(&format!("capability gate denied: {reason:?}"));
-                    }
-                }
-            }
-            if let Err(reason) = self
-                .authenticated_request(intent, worker, policy, evidence)
-                .await
-            {
-                return reject(&reason);
-            }
-            let hash = match intent.analysis_record() {
-                Ok(h) => h,
-                Err(e) => return reject(e),
-            };
-            let envelope = match evidence.get(hash).await {
-                Ok(Some(e)) => e,
-                _ => return reject("missing admitted analysis evidence"),
-            };
-            let mut sources = intent
-                .context
-                .iter()
-                .filter(|e| e.kind == arkhe_core::work::ContextKind::SourceReport);
-            let source = match sources.next() {
-                Some(e) => e.hash,
-                None => return reject("missing source report"),
-            };
-            if sources.next().is_some() {
-                return reject("ambiguous source report");
-            }
-            if worker.digest() != hash
-                || envelope.record_hash != hash
-                || envelope.kind != "WorkerExecutionRecord"
-                || envelope.payload_digest != hash
-                || envelope.subject != source
-                || worker.input_digest != source
-                || worker.output_digest != intent.parameters_digest
-            {
-                return reject("analysis evidence does not bind this proposal");
-            }
-            let requirement = match self.resolver.required_worker_evidence(intent, policy) {
-                Some(r) => r,
-                None => return reject("missing worker evidence policy"),
-            };
-            if !requirement.allowed_modules.contains(&worker.module_id) {
-                return reject("module not allowed");
-            }
-            if !worker
-                .operation
-                .is_some_and(|op| requirement.allowed_operations.contains(&op))
-            {
-                return reject("operation not allowed");
-            }
-            if let Some(expected_policy) =
-                self.resolver.required_classification_policy(intent, policy)
-            {
-                let Some(binding) = worker.classification else {
-                    return reject("missing typed classification binding");
-                };
-                if binding.policy_digest != expected_policy
-                    || binding.classification_digest == Digest32::ZERO
-                {
-                    return reject("classification policy mismatch");
-                }
-                for (kind, expected) in [
-                    (
-                        arkhe_core::work::ContextKind::SeverityClassification,
-                        binding.classification_digest,
-                    ),
-                    (
-                        arkhe_core::work::ContextKind::ClassificationPolicy,
-                        expected_policy,
-                    ),
-                ] {
-                    let mut entries = intent.context.iter().filter(|entry| entry.kind == kind);
-                    if entries.next().map(|entry| entry.hash) != Some(expected)
-                        || entries.next().is_some()
-                    {
-                        return reject("missing, ambiguous or mismatched classification context");
-                    }
-                }
-            }
-            let proof_digest = if let Some(spec) =
-                self.resolver.required_budget_proof(intent, policy)
-            {
-                let proof = match evidence.budget_proof(worker.digest()).await {
-                    Ok(Some(p)) => p,
-                    _ => return reject("required budget proof unavailable"),
-                };
-                match arkhe_verify_core::output_proof::verify_budget_proof(
-                    &proof,
-                    &spec,
-                    policy.policy_digest,
-                    intent,
-                    worker,
-                ) {
-                    Ok(digest) => {
-                        match evidence.get(digest).await {
-                            Ok(Some(e))
-                                if e.record_hash == digest
-                                    && e.payload_digest == digest
-                                    && e.kind == "BudgetProof"
-                                    && e.subject == worker.digest()
-                                    && e.policy_digest == Some(policy.policy_digest)
-                                    && e.causal_parents
-                                        == vec![worker.digest(), worker.input_digest] => {}
-                            _ => {
-                                return reject("budget proof not admitted with expected provenance")
-                            }
-                        }
-                        Some((spec.digest(), digest))
-                    }
-                    Err(reason) => return reject(reason),
-                }
-            } else {
-                None
-            };
-            let formal_digest = if let Some(spec) =
-                self.resolver.required_formal_predicate(intent, policy)
-            {
+        } else {
+            None
+        };
+        let formal_digest =
+            if let Some(spec) = self.resolver.required_formal_predicate(intent, policy) {
                 use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
                 let proof = match evidence.formal_proof(worker.digest()).await {
                     Ok(Some(p)) => p,
@@ -977,130 +878,124 @@ mod hosted {
             } else {
                 None
             };
-            self.authorize_checked_with_proof(
-                intent,
-                Some(worker),
-                policy,
-                proof_digest,
-                formal_digest,
-                now,
-            )
+        self.authorize_checked_with_proof(
+            intent,
+            Some(worker),
+            policy,
+            proof_digest,
+            formal_digest,
+            None,
+        )
+    }
+
+    fn authorize_checked(
+        &self,
+        intent: &WorkIntent,
+        worker_record: Option<&WorkerExecutionRecord>,
+        policy: &PolicyBinding,
+    ) -> AuthorizationDecision {
+        self.authorize_checked_with_proof(intent, worker_record, policy, None, None, None)
+    }
+
+    fn authorize_checked_with_proof(
+        &self,
+        intent: &WorkIntent,
+        worker_record: Option<&WorkerExecutionRecord>,
+        policy: &PolicyBinding,
+        checked_proof: Option<(Digest32, Digest32)>,
+        checked_formal: Option<(Digest32, Digest32)>,
+        now: Option<i64>,
+    ) -> AuthorizationDecision {
+        let required_formal = self
+            .resolver
+            .required_formal_predicate(intent, policy)
+            .map(|spec| spec.digest());
+        if required_formal != checked_formal.map(|(spec, _)| spec) {
+            return AuthorizationDecision::Reject {
+                reason: "required formal proof not checked or specification changed".into(),
+            };
+        }
+        let required_spec = self
+            .resolver
+            .required_budget_proof(intent, policy)
+            .map(|spec| spec.digest());
+        if required_spec != checked_proof.map(|(spec, _)| spec) {
+            return AuthorizationDecision::Reject {
+                reason: "required budget proof not checked or specification changed".into(),
+            };
+        }
+        let proof_digest = checked_proof.map(|(_, proof)| proof);
+        if self.emergency_stop {
+            return AuthorizationDecision::Reject {
+                reason: "emergency stop".into(),
+            };
         }
 
-        fn authorize_checked(
-            &self,
-            intent: &WorkIntent,
-            worker_record: Option<&WorkerExecutionRecord>,
-            policy: &PolicyBinding,
-        ) -> AuthorizationDecision {
-            self.authorize_checked_with_proof(intent, worker_record, policy, None, None, None)
+        if classify(&intent.intent_type) == Classification::Protected && worker_record.is_none() {
+            return AuthorizationDecision::Reject {
+                reason: "protected intent missing WorkerExecutionRecord".into(),
+            };
         }
 
-        fn authorize_checked_with_proof(
-            &self,
-            intent: &WorkIntent,
-            worker_record: Option<&WorkerExecutionRecord>,
-            policy: &PolicyBinding,
-            checked_proof: Option<(Digest32, Digest32)>,
-            checked_formal: Option<(Digest32, Digest32)>,
-            now: Option<i64>,
-        ) -> AuthorizationDecision {
-            let required_formal = self
-                .resolver
-                .required_formal_predicate(intent, policy)
-                .map(|spec| spec.digest());
-            if required_formal != checked_formal.map(|(spec, _)| spec) {
-                return AuthorizationDecision::Reject {
-                    reason: "required formal proof not checked or specification changed".into(),
-                };
-            }
-            let required_spec = self
-                .resolver
-                .required_budget_proof(intent, policy)
-                .map(|spec| spec.digest());
-            if required_spec != checked_proof.map(|(spec, _)| spec) {
-                return AuthorizationDecision::Reject {
-                    reason: "required budget proof not checked or specification changed".into(),
-                };
-            }
-            let proof_digest = checked_proof.map(|(_, proof)| proof);
-            if self.emergency_stop {
-                return AuthorizationDecision::Reject {
-                    reason: "emergency stop".into(),
-                };
-            }
-
-            if classify(&intent.intent_type) == Classification::Protected && worker_record.is_none()
-            {
-                return AuthorizationDecision::Reject {
-                    reason: "protected intent missing WorkerExecutionRecord".into(),
-                };
-            }
-
-            match self.resolver.resolve(intent, policy) {
-                PolicyVerdict::Allow => {
-                    let effective_now = now.unwrap_or(intent.claimed_created_at);
-                    let now_u64 = match u64::try_from(effective_now) {
-                        Ok(ts) => ts,
-                        Err(_) => {
-                            return AuthorizationDecision::Reject {
-                                reason: "capability gate denied: invalid negative timestamp".into(),
-                            };
-                        }
-                    };
-                    match self.capability_gate.decide(
-                        intent.requested_by.as_str(),
-                        intent_action_name(&intent.intent_type),
-                        policy.policy_id.as_str(),
-                        now_u64,
-                    ) {
-                        GateDecision::Allow { .. } => {}
-                        GateDecision::Deny { reason } => {
-                            return AuthorizationDecision::Reject {
-                                reason: format!("capability gate denied: {reason:?}"),
-                            };
-                        }
+        match self.resolver.resolve(intent, policy) {
+            PolicyVerdict::Allow => {
+                let effective_now = now.unwrap_or(intent.claimed_created_at);
+                let now_u64 = match u64::try_from(effective_now) {
+                    Ok(ts) => ts,
+                    Err(_) => {
+                        return AuthorizationDecision::Reject {
+                            reason: "capability gate denied: invalid negative timestamp".into(),
+                        };
                     }
-                    let mut bytes = intent.digest().0.to_vec();
-                    bytes.extend_from_slice(&policy.policy_digest.0);
-                    if let Some(w) = worker_record {
-                        bytes.extend_from_slice(&w.digest().0);
-                    }
-                    if let Some(proof) = proof_digest {
-                        bytes.extend_from_slice(&proof.0);
-                    }
-                    if let Some((_, proof)) = checked_formal {
-                        bytes.extend_from_slice(&proof.0);
-                    }
-                    AuthorizationDecision::Allow {
-                        authorization_ref: Digest32::blake3(
-                            if checked_formal.is_some() {
-                                b"AKG:AUTHZ:FORMAL:v1\0"
-                            } else if proof_digest.is_some() {
-                                b"AKG:AUTHZ:PCO:v1\0"
-                            } else {
-                                b"AKG:AUTHZ:v0-REF\0"
-                            },
-                            &bytes,
-                        ),
+                };
+                match self.capability_gate.decide(
+                    intent.requested_by.as_str(),
+                    intent_action_name(&intent.intent_type),
+                    policy.policy_id.as_str(),
+                    now_u64,
+                ) {
+                    GateDecision::Allow { .. } => {}
+                    GateDecision::Deny { reason } => {
+                        return AuthorizationDecision::Reject {
+                            reason: format!("capability gate denied: {reason:?}"),
+                        };
                     }
                 }
-                PolicyVerdict::Deny(r) | PolicyVerdict::Inconclusive(r) => {
-                    AuthorizationDecision::Reject { reason: r }
+                let mut bytes = intent.digest().0.to_vec();
+                bytes.extend_from_slice(&policy.policy_digest.0);
+                if let Some(w) = worker_record {
+                    bytes.extend_from_slice(&w.digest().0);
                 }
+                if let Some(proof) = proof_digest {
+                    bytes.extend_from_slice(&proof.0);
+                }
+                if let Some((_, proof)) = checked_formal {
+                    bytes.extend_from_slice(&proof.0);
+                }
+                AuthorizationDecision::Allow {
+                    authorization_ref: Digest32::blake3(
+                        if checked_formal.is_some() {
+                            b"AKG:AUTHZ:FORMAL:v1\0"
+                        } else if proof_digest.is_some() {
+                            b"AKG:AUTHZ:PCO:v1\0"
+                        } else {
+                            b"AKG:AUTHZ:v0-REF\0"
+                        },
+                        &bytes,
+                    ),
+                }
+            }
+            PolicyVerdict::Deny(r) | PolicyVerdict::Inconclusive(r) => {
+                AuthorizationDecision::Reject { reason: r }
             }
         }
     }
 }
-#[cfg(feature = "std")]
-pub use hosted::*;
 #[cfg(feature = "sqlite-activation")]
 pub mod activation_sqlite;
 #[cfg(feature = "std")]
 pub mod active_policy;
-#[cfg(feature = "std")]
 pub mod agi_gate;
-#[cfg(feature = "std")]
 pub mod authenticated_transport;
 #[cfg(feature = "sqlite-broker")]
 pub mod authorized_action_executor;
@@ -1114,5 +1009,4 @@ pub mod governed_execution;
 pub mod kill_switch_model;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
-#[cfg(feature = "std")]
 pub mod wasm_verifier;

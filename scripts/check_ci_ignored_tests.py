@@ -14,11 +14,13 @@ extra dependencies.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 import re
 import shlex
 import sys
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,11 +46,58 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "providers",
         "full_pipeline_real_llm_rejects_hallucination",
     ): "Requires external Azure OpenAI credentials",
+    (
+        "arkhe-kernel",
+        "authenticated_dispatch",
+        "process_crash_child",
+    ): "Subprocess fault-injection helper invoked by abrupt_process_exit_preserves_uncertainty",
 }
 
 IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*$")
 FN_DECL_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 CARGO_TEST_RE = re.compile(r"\bcargo\s+test\b[^\n]*")
+PACKAGE_NAME_RE = re.compile(
+    r"^\s*\[package\]\s*$(?:.*?\n)*?\s*name\s*=\s*\"([^\"]+)\"",
+    re.MULTILINE,
+)
+
+
+def _read_package_name(cargo_toml: Path) -> str | None:
+    """Extract [package].name from a crate Cargo.toml using tomllib."""
+    text = cargo_toml.read_text(encoding="utf-8")
+    try:
+        data = tomllib.loads(text)
+        pkg = data.get("package")
+        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+            return pkg["name"]
+        return None
+    except tomllib.TOMLDecodeError:
+        match = PACKAGE_NAME_RE.search(text)
+        return match.group(1) if match else None
+
+
+def discover_workspace_crates(repo_root: Path = ROOT) -> list[tuple[str, Path]]:
+    """Parse [workspace].members from Cargo.toml and resolve (package_name, rel_path)."""
+    root_manifest = repo_root / "Cargo.toml"
+    data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+    members = data.get("workspace", {}).get("members", [])
+
+    crates: list[tuple[str, Path]] = []
+    seen_paths: set[Path] = set()
+    for member in members:
+        rel_path = Path(member)
+        if rel_path in seen_paths:
+            continue
+        seen_paths.add(rel_path)
+        manifest = repo_root / rel_path / "Cargo.toml"
+        if not manifest.is_file():
+            continue
+        package_name = _read_package_name(manifest)
+        if package_name is None:
+            continue
+        crates.append((package_name, rel_path))
+
+    return sorted(crates, key=lambda item: (item[0], item[1].as_posix()))
 
 
 @dataclass(frozen=True)
@@ -73,15 +122,26 @@ class CiInvocation:
     raw_command: str
 
 
+def _normalize_crates(
+    repo_root: Path,
+    crates: Mapping[str, Path] | Iterable[tuple[str, Path]] | None,
+) -> list[tuple[str, Path]]:
+    if crates is None:
+        return discover_workspace_crates(repo_root)
+    if isinstance(crates, Mapping):
+        return sorted(crates.items(), key=lambda item: (item[0], item[1].as_posix()))
+    return sorted(crates, key=lambda item: (item[0], item[1].as_posix()))
+
+
 def discover_ignored_tests(
     repo_root: Path = ROOT,
-    crates: dict[str, Path] | None = None,
+    crates: Mapping[str, Path] | Iterable[tuple[str, Path]] | None = None,
 ) -> list[IgnoredTest]:
-    """Find all #[ignore] test functions across the scoped crates."""
-    crates_map = SCANNED_CRATES if crates is None else crates
+    """Find all #[ignore] test functions across the workspace crates."""
+    crates_list = _normalize_crates(repo_root, crates)
     discovered: list[IgnoredTest] = []
 
-    for package, rel_crate_dir in sorted(crates_map.items()):
+    for package, rel_crate_dir in crates_list:
         crate_dir = repo_root / rel_crate_dir
         if not crate_dir.is_dir():
             continue
