@@ -28,12 +28,19 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         string modelVersion,
         address indexed modelAddress
     );
+    event ModelVersionPinned(
+        bytes32 indexed modelId,
+        string modelName,
+        string modelVersion,
+        address indexed modelAddress
+    );
 
     struct VersionRecord {
         string modelName;
         string modelVersion;
         bool registered;
         bool promoted;
+        bool pinned;
     }
 
     address public immutable admin;
@@ -41,6 +48,8 @@ contract ModelVersionRegistry is IModelVersionRegistry {
 
     mapping(bytes32 => VersionRecord) private _records;
     mapping(bytes32 => string) private _activeVersionByNameHash;
+    mapping(bytes32 => string) private _pinnedVersionByNameHash;
+    mapping(bytes32 => string[]) private _versionHistoryByNameHash;
 
     constructor(ModelRegistry registry_) {
         if (address(registry_) == address(0)) revert ZeroAddress();
@@ -91,13 +100,34 @@ contract ModelVersionRegistry is IModelVersionRegistry {
             modelName: modelName,
             modelVersion: modelVersion,
             registered: true,
-            promoted: false
+            promoted: false,
+            pinned: false
         });
+        _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
         registry.registerModel(modelId, modelAddress);
 
         // ModelRegistry é imutável e sem callbacks externos; evento emitido após confirmação append-only.
         // forge-lint: disable-next-line(reentrancy-events)
         emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
+    }
+
+    /// @notice Fixa (`pin`) uma versão exata já registrada como referência estável imutável para `modelName`.
+    /// @dev Nunca sobrescreve nem remove endereços históricos no `ModelRegistry` append-only.
+    function pin(string calldata modelName, string calldata modelVersion) external onlyAdmin {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+
+        bytes32 modelId = computeModelId(modelName, modelVersion);
+        VersionRecord storage record = _records[modelId];
+        address modelAddr = registry.resolve(modelId);
+        if (!record.registered || modelAddr == address(0)) {
+            revert ModelVersionNotRegistered(modelName, modelVersion);
+        }
+
+        record.pinned = true;
+        _pinnedVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
+
+        emit ModelVersionPinned(modelId, modelName, modelVersion, modelAddr);
     }
 
     /// @notice Promove uma versão exata já registrada como versão ativa recomendada para `modelName`.
@@ -121,6 +151,59 @@ contract ModelVersionRegistry is IModelVersionRegistry {
     /// @notice Retorna a última versão exata promovida para `modelName`.
     function activeVersionOf(string calldata modelName) external view returns (string memory) {
         return _activeVersionByNameHash[keccak256(bytes(modelName))];
+    }
+
+    /// @notice Retorna a versão exata fixada (`pinned`) para `modelName`.
+    function pinnedVersionOf(string calldata modelName) external view returns (string memory) {
+        return _pinnedVersionByNameHash[keccak256(bytes(modelName))];
+    }
+
+    /// @notice Informa se a combinação exata (`modelName`, `modelVersion`) foi fixada via `pin`.
+    function isPinned(string calldata modelName, string calldata modelVersion)
+        external
+        view
+        returns (bool)
+    {
+        if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
+            return false;
+        }
+        return _records[computeModelId(modelName, modelVersion)].pinned;
+    }
+
+    /// @notice Resolve o endereço e a versão exata atualmente fixada via `pin` para `modelName`.
+    function resolvePinned(string calldata modelName)
+        external
+        view
+        returns (address modelAddress, string memory exactVersion, bool promoted)
+    {
+        string memory pinnedVersion = _pinnedVersionByNameHash[keccak256(bytes(modelName))];
+        if (bytes(pinnedVersion).length == 0) {
+            return (address(0), "", false);
+        }
+        bytes32 modelId = keccak256(abi.encode(modelName, pinnedVersion));
+        VersionRecord storage record = _records[modelId];
+        if (!record.registered) {
+            return (address(0), "", false);
+        }
+        modelAddress = registry.resolve(modelId);
+        if (modelAddress == address(0)) {
+            return (address(0), "", false);
+        }
+        return (modelAddress, record.modelVersion, record.promoted);
+    }
+
+    /// @notice Retorna a quantidade de versões históricas registradas (append-only) para `modelName`.
+    function versionHistoryCount(string calldata modelName) external view returns (uint256) {
+        return _versionHistoryByNameHash[keccak256(bytes(modelName))].length;
+    }
+
+    /// @notice Retorna a versão histórica na posição `index` do histórico append-only de `modelName`.
+    function versionHistoryAt(string calldata modelName, uint256 index)
+        external
+        view
+        returns (string memory)
+    {
+        return _versionHistoryByNameHash[keccak256(bytes(modelName))][index];
     }
 
     /// @inheritdoc IModelVersionRegistry
