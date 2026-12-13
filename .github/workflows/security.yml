@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --release -p arkhe-verify-cli
-          bash os/scripts/generate-sbom.sh \
+          bash scripts/generate-sbom.sh \
             --out-dir dist/sbom \
             --artifact target/release/arkhe-verify \
             --manifest-path Cargo.toml \

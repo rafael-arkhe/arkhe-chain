@@ -11,7 +11,6 @@ unmaintained = "all"
 yanked = "deny"
 ignore = [
     # Pre-existing transitive advisories tracked separately; new advisories fail CI.
-    { id = "RUSTSEC-2026-0387", reason = "transitive crypto-bigint 0.5.5 timing advisory; no 0.5.x patch available" },
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend only; default backend unaffected" },
     { id = "RUSTSEC-2025-0020", reason = "pyo3 0.23.5 in arkhe-ann-py; 0.24+ upgrade tracked separately" },
     { id = "RUSTSEC-2026-0177", reason = "pyo3 0.23.5 in arkhe-ann-py; 0.24+ upgrade tracked separately" },
