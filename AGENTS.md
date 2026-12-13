@@ -44,9 +44,15 @@ cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
 
 ### Python
 
-Workflow de CI: job `kernel-and-contracts` em `.github/workflows/ci.yml`.
+Workflows de CI: job `kernel-and-contracts` em `.github/workflows/ci.yml` e job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`). Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
 
 ```bash
+pip install ruff==0.17.6
+ruff check <caminho.py>
+ruff format --check <caminho.py>
+python3 ../arkhe/tools/scripts/ruff_diff_check.py --base origin/main --head HEAD
+pre-commit validate-config
+pre-commit run ruff-check --files <caminho.py>
 python3 -m unittest discover -s scripts/tests -v
 python3 scripts/check_architecture.py
 python3 scripts/check_pt_br_locale.py
