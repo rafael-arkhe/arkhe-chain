@@ -7,17 +7,29 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
   selector: 'app-header',
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [MatIconModule, AccessibleSelect],
+  styles: `
+    .melodic-sticky-header {
+      position: static;
+    }
+
+    @media (min-height: 500px) and (min-width: 640px) {
+      .melodic-sticky-header {
+        position: sticky;
+        top: 0;
+      }
+    }
+  `,
   template: `
-    <header class="melodic-sticky-header border-b border-slate-800 bg-slate-950/80 backdrop-blur-md sticky top-0 z-40">
-      <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 flex flex-wrap items-center justify-between gap-2 py-2">
+    <header class="melodic-sticky-header border-b border-slate-800 bg-slate-950/80 backdrop-blur-md z-40">
+      <div class="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 min-h-16 py-2 flex flex-wrap items-center justify-between gap-2">
         <!-- Logo and Title -->
         <div class="flex items-center space-x-3 min-w-0 max-w-full">
           <div class="h-10 w-10 shrink-0 rounded-xl bg-gradient-to-br from-amber-500 via-orange-600 to-rose-600 flex items-center justify-center shadow-lg shadow-amber-500/20 text-white">
             <mat-icon class="text-2xl" svgIcon="graphic_eq"></mat-icon>
           </div>
           <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="font-bold text-lg tracking-tight text-white flex items-center gap-1.5 font-mono">
+            <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              <span class="font-bold text-base sm:text-lg tracking-tight text-white flex items-center gap-1.5 font-mono">
                 ARKHE<span class="text-amber-400 font-sans font-light">::MELODIC</span>
               </span>
               <span class="text-[10px] uppercase font-mono font-bold tracking-wider px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/20">

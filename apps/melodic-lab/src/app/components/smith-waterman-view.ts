@@ -115,10 +115,10 @@ interface GridCoords {
           >
             <thead>
               <tr role="row">
-                <th scope="col" class="p-1.5 text-[color:var(--arkhe-dark-text-muted)] bg-slate-950 sticky left-0 z-10 border-b border-r border-slate-800">i &#92; j</th>
-                <th scope="col" class="p-1.5 text-[color:var(--arkhe-dark-text-muted)] bg-slate-950 border-b border-slate-800">0</th>
+                <th scope="col" class="min-w-6 min-h-6 p-1.5 text-[color:var(--arkhe-dark-text-muted)] bg-slate-950 sticky left-0 z-10 border-b border-r border-slate-800">i &#92; j</th>
+                <th scope="col" class="min-w-6 min-h-6 p-1.5 text-[color:var(--arkhe-dark-text-muted)] bg-slate-950 border-b border-slate-800">0</th>
                 @for (valB of pipeline.similarityResult().intervalsB; track $index) {
-                  <th scope="col" class="p-1.5 text-rose-300 bg-slate-900/60 border-b border-slate-800 text-center font-bold" title="Intervalo B {{ $index }}">
+                  <th scope="col" class="min-w-6 min-h-6 p-1.5 text-rose-300 bg-slate-900/60 border-b border-slate-800 text-center font-bold" title="Intervalo B {{ $index }}">
                     {{ valB > 0 ? '+' : '' }}{{ valB }}
                   </th>
                 }
