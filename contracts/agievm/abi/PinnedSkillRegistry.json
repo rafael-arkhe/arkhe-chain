@@ -4,12 +4,12 @@
       "inputs": [
         {
           "internalType": "address",
-          "name": "junoSkillRegistry_",
+          "name": "_relayer",
           "type": "address"
         },
         {
           "internalType": "address",
-          "name": "relayer_",
+          "name": "_governance",
           "type": "address"
         }
       ],
@@ -19,31 +19,16 @@
     {
       "inputs": [
         {
-          "internalType": "string",
-          "name": "dappName",
-          "type": "string"
-        },
-        {
           "internalType": "bytes32",
-          "name": "skillHash",
+          "name": "",
           "type": "bytes32"
         }
       ],
-      "name": "getRevocation",
+      "name": "emergencyRevokeDeadline",
       "outputs": [
         {
-          "internalType": "bool",
-          "name": "revoked",
-          "type": "bool"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "reasonHash",
-          "type": "bytes32"
-        },
-        {
           "internalType": "uint256",
-          "name": "revokedAt",
+          "name": "",
           "type": "uint256"
         }
       ],
@@ -59,48 +44,18 @@
         },
         {
           "internalType": "bytes32",
-          "name": "skillHash",
+          "name": "reasonHash",
           "type": "bytes32"
         }
       ],
-      "name": "isPinned",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "",
-          "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "string",
-          "name": "dappName",
-          "type": "string"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillHash",
-          "type": "bytes32"
-        }
-      ],
-      "name": "isRevoked",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "",
-          "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
+      "name": "emergencyRevokeSkill",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
       "inputs": [],
-      "name": "junoSkillRegistry",
+      "name": "governance",
       "outputs": [
         {
           "internalType": "address",
@@ -142,31 +97,37 @@
           "type": "bytes32"
         }
       ],
-      "name": "pinnedHashes",
+      "name": "records",
       "outputs": [
         {
           "internalType": "bytes32",
-          "name": "",
+          "name": "skillHash",
           "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "name": "pinnedVersions",
-      "outputs": [
+        },
         {
           "internalType": "uint256",
-          "name": "",
+          "name": "version",
           "type": "uint256"
+        },
+        {
+          "internalType": "enum PinnedSkillRegistry.SkillState",
+          "name": "state",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "revokedAt",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bool",
+          "name": "emergency",
+          "type": "bool"
         }
       ],
       "stateMutability": "view",
@@ -188,48 +149,9 @@
     {
       "inputs": [
         {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "name": "revocations",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "revoked",
-          "type": "bool"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "reasonHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint256",
-          "name": "revokedAt",
-          "type": "uint256"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
           "internalType": "string",
           "name": "dappName",
           "type": "string"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillHash",
-          "type": "bytes32"
         },
         {
           "internalType": "bytes32",
@@ -248,11 +170,22 @@
           "internalType": "string",
           "name": "dappName",
           "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillHash",
+          "type": "bytes32"
         }
       ],
-      "name": "unpinSkill",
-      "outputs": [],
-      "stateMutability": "nonpayable",
+      "name": "verifySkill",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
       "type": "function"
     },
     {
@@ -266,12 +199,6 @@
         },
         {
           "indexed": false,
-          "internalType": "string",
-          "name": "dappName",
-          "type": "string"
-        },
-        {
-          "indexed": true,
           "internalType": "bytes32",
           "name": "skillHash",
           "type": "bytes32"
@@ -298,12 +225,6 @@
         {
           "indexed": false,
           "internalType": "bytes32",
-          "name": "skillHash",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
           "name": "reasonHash",
           "type": "bytes32"
         },
@@ -312,34 +233,15 @@
           "internalType": "uint256",
           "name": "revokedAt",
           "type": "uint256"
-        }
-      ],
-      "name": "SkillRevoked",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "dappKey",
-          "type": "bytes32"
         },
         {
           "indexed": false,
-          "internalType": "string",
-          "name": "dappName",
-          "type": "string"
-        },
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "previousSkillHash",
-          "type": "bytes32"
+          "internalType": "bool",
+          "name": "emergency",
+          "type": "bool"
         }
       ],
-      "name": "SkillUnpinned",
+      "name": "SkillRevoked",
       "type": "event"
     },
     {
@@ -349,7 +251,7 @@
     },
     {
       "inputs": [],
-      "name": "SkillAlreadyRevoked",
+      "name": "UnauthorizedGovernance",
       "type": "error"
     },
     {
@@ -368,7 +270,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "03426d0dba6740c30e221b8da47d9d753e056b8042e1ebd5c2230bc8c5b6eab0",
+  "abi_sha256": "c3caf2074bde60d82420e5159ef2883ed2ad080d16246c9f17b0ed36a6175fcd",
   "contract": "PinnedSkillRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

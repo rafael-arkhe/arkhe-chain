@@ -10,20 +10,15 @@
       "file": "AgiN1GateFacade.json",
       "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
     },
-    "AgiN1GateFacade": {
-      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
-      "file": "AgiN1GateFacade.json",
-      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
-    },
     "IChatModel": {
       "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
       "file": "IChatModel.json",
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
     "PinnedSkillRegistry": {
-      "abi_sha256": "03426d0dba6740c30e221b8da47d9d753e056b8042e1ebd5c2230bc8c5b6eab0",
+      "abi_sha256": "c3caf2074bde60d82420e5159ef2883ed2ad080d16246c9f17b0ed36a6175fcd",
       "file": "PinnedSkillRegistry.json",
-      "file_sha256": "85d21c22ac4f4438f49581f7d6ef37c9b5bf42443e66e71c2d00b0f9dc5e2971"
+      "file_sha256": "420d5774bb70cf202d58e7de8742ee9973b2d676be7850c07b7e6be407d6b2ef"
     },
     "SafetyPlane": {
       "abi_sha256": "c7453b1f5c8b4b9ae533d451764c015210eedf4f1a3c6e5301fc77569e2d36e0",
