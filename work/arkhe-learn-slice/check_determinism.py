@@ -15,6 +15,7 @@ antes de travar e as vezes estourava o relogio, migrando entre as colunas
 Para carregar a maquina de proposito e tornar o teste mais severo, rode algo
 pesado em paralelo enquanto isto executa: o resultado nao deve mudar.
 """
+
 from __future__ import annotations
 
 import os
@@ -38,7 +39,10 @@ COUNTS = re.compile(
 def one_run(i):
     proc = subprocess.run(
         [sys.executable, "-I", os.path.join(HERE, "run_slice.py")],
-        capture_output=True, text=True, cwd=HERE, timeout=1200,
+        capture_output=True,
+        text=True,
+        cwd=HERE,
+        timeout=1200,
     )
     if proc.returncode != 0:
         print(f"  run {i}: FALHOU\n{proc.stderr[-800:]}")
@@ -59,9 +63,11 @@ def main():
             sys.exit("nao consegui extrair o fingerprint")
         fps.append(fp)
         counts.append(c)
-        print(f"  run {i}: {fp[:32]}...  "
-              f"valor={c[0]} orcam={c[1]} surv={c[2]} fraca={c[3]} "
-              f"equiv={c[4]} infra={c[5]}")
+        print(
+            f"  run {i}: {fp[:32]}...  "
+            f"valor={c[0]} orcam={c[1]} surv={c[2]} fraca={c[3]} "
+            f"equiv={c[4]} infra={c[5]}"
+        )
 
     print()
     same_fp = len(set(fps)) == 1

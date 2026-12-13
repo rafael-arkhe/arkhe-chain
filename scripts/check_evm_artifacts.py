@@ -38,9 +38,7 @@ def find_evm_artifact_violations(root: Path) -> list[str]:
     if foundry_toml.is_file():
         text = foundry_toml.read_text(encoding="utf-8")
         if 'solc_version = "0.8.30"' not in text:
-            violations.append(
-                'foundry.toml canônico deve fixar solc_version = "0.8.30"'
-            )
+            violations.append('foundry.toml canônico deve fixar solc_version = "0.8.30"')
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
@@ -48,12 +46,12 @@ def find_evm_artifact_violations(root: Path) -> list[str]:
         rel_dir = current.relative_to(root)
 
         # Bloqueia cache de compilação Solidity (ex.: Foundry `solidity-files-cache.json`).
-        if "solidity-files-cache.json" in filenames or "solidity-files-cache.json.abi.lock" in filenames:
+        if (
+            "solidity-files-cache.json" in filenames
+            or "solidity-files-cache.json.abi.lock" in filenames
+        ):
             parent_dir = current.parent
-            has_sol = any(
-                p.is_file() and "out" not in p.parts
-                for p in parent_dir.rglob("*.sol")
-            )
+            has_sol = any(p.is_file() and "out" not in p.parts for p in parent_dir.rglob("*.sol"))
             if not has_sol:
                 violations.append(
                     f"cache EVM órfão sem arquivos .sol correspondentes: {rel_dir.as_posix()}"
@@ -69,9 +67,7 @@ def find_evm_artifact_violations(root: Path) -> list[str]:
             if has_json:
                 project_root = current.parent.parent
                 sol_sources = [
-                    p
-                    for p in project_root.rglob("*.sol")
-                    if p.is_file() and "out" not in p.parts
+                    p for p in project_root.rglob("*.sol") if p.is_file() and "out" not in p.parts
                 ]
                 if not sol_sources:
                     violations.append(

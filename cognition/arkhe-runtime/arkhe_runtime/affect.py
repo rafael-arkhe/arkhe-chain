@@ -23,11 +23,15 @@ class AffectiveController:
         ethics_penalty: float,
         goal_progress: float,
     ) -> dict:
-        stress = {"CRITICAL_STRESS": 1.0, "NOMINAL_ACTIVE": 0.15, "NOMINAL_IDLE": 0.0}.get(anchor, 0.3)
+        stress = {"CRITICAL_STRESS": 1.0, "NOMINAL_ACTIVE": 0.15, "NOMINAL_IDLE": 0.0}.get(
+            anchor, 0.3
+        )
         raw = (0.6 * goal_progress) - (0.8 * stress) - ethics_penalty
         raw += 0.15 * (0.25 - prediction_error)
         self.valence = float(np.clip(0.75 * self.valence + 0.25 * np.tanh(raw), -1.0, 1.0))
-        self.arousal = float(np.clip(0.6 * self.arousal + 0.4 * (0.7 * stress + 0.3 * prediction_error), 0.0, 1.0))
+        self.arousal = float(
+            np.clip(0.6 * self.arousal + 0.4 * (0.7 * stress + 0.3 * prediction_error), 0.0, 1.0)
+        )
         self.curiosity = float(np.clip(prediction_error, 0.0, 1.0))
         if self.arousal > 0.45:
             attention = np.array([0.4, 0.4, 0.1, 0.1])

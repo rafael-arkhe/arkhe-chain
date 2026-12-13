@@ -113,14 +113,16 @@ kernel = VerifierKernel()
 for binding in load_bindings_from_dir("bindings"):
     kernel.load_binding(binding)
 
-decision = kernel.verify(VerificationRequest(
-    artifact_id="agent-knowledge-42",
-    claimed_state=EpistemicState.VERIFIED_FACT,
-    evidence=[
-        EvidenceRecord("r1", 0.88, True, "v-01", "2026-09-06T12:00:00Z", "agent-A", "hash1"),
-        EvidenceRecord("r2", 0.85, True, "v-02", "2026-09-06T12:00:45Z", "agent-B", "hash2"),
-    ],
-))
+decision = kernel.verify(
+    VerificationRequest(
+        artifact_id="agent-knowledge-42",
+        claimed_state=EpistemicState.VERIFIED_FACT,
+        evidence=[
+            EvidenceRecord("r1", 0.88, True, "v-01", "2026-09-06T12:00:00Z", "agent-A", "hash1"),
+            EvidenceRecord("r2", 0.85, True, "v-02", "2026-09-06T12:00:45Z", "agent-B", "hash2"),
+        ],
+    )
+)
 
 print(decision.final_epistemic_state, decision.status)
 ```

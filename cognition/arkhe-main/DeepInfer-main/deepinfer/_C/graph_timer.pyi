@@ -1,9 +1,13 @@
 """
 CUDA graph timer
 """
+
 from __future__ import annotations
+
 import typing
-__all__: list[str] = ['EventHandle', 'EventRecordNodeHandle', 'GraphHandle']
+
+__all__: list[str] = ["EventHandle", "EventRecordNodeHandle", "GraphHandle"]
+
 class EventHandle:
     def __eq__(self, arg0: EventHandle) -> bool:
         """
@@ -33,6 +37,7 @@ class EventHandle:
         """
         Block until the event completes.
         """
+
 class EventRecordNodeHandle:
     def get_event(self) -> EventHandle:
         """
@@ -42,6 +47,7 @@ class EventRecordNodeHandle:
         """
         Swap the event this record node records into.
         """
+
 class GraphHandle:
     def __eq__(self, arg0: GraphHandle) -> bool:
         """

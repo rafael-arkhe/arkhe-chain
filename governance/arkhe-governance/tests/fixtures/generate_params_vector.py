@@ -1,4 +1,5 @@
 """Independent stdlib CBOR oracle for exact resolver parameter bits."""
+
 import json
 import struct
 from pathlib import Path
@@ -38,9 +39,19 @@ projection = {
     "max_em_iterations": 50,
     "em_tolerance_bits": bits(1e-4),
 }
-zero_projection = dict(projection, duplicate_threshold_bits=bits(-0.0), refinement_threshold_bits=bits(-0.0))
+zero_projection = dict(
+    projection, duplicate_threshold_bits=bits(-0.0), refinement_threshold_bits=bits(-0.0)
+)
 Path(__file__).with_name("resolver_params_vector.json").write_text(
-    json.dumps({"projection": projection, "canonical_cbor_hex": cbor(projection).hex(),
-                "zero_projection": zero_projection, "zero_canonical_cbor_hex": cbor(zero_projection).hex()}, indent=2) + "\n",
+    json.dumps(
+        {
+            "projection": projection,
+            "canonical_cbor_hex": cbor(projection).hex(),
+            "zero_projection": zero_projection,
+            "zero_canonical_cbor_hex": cbor(zero_projection).hex(),
+        },
+        indent=2,
+    )
+    + "\n",
     encoding="utf-8",
 )
