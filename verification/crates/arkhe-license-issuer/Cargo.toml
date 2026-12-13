@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+arkhe-telemetry = { workspace = true, features = ["http"] }
 arkhe-verify-core = { path = "../arkhe-verify-core" }
 axum.workspace = true
 chrono.workspace = true
@@ -21,3 +22,4 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net"] }
+tracing.workspace = true

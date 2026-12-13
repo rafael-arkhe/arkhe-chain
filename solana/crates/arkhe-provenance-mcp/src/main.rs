@@ -10,12 +10,9 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,arkhe_provenance_mcp=info".into()),
-        )
-        .init();
+    let telemetry = arkhe_provenance_mcp::telemetry::init()
+        .await
+        .map_err(anyhow::Error::msg)?;
 
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL is required")?;
     let preflight_url =
@@ -58,9 +55,11 @@ async fn main() -> anyhow::Result<()> {
         config,
     );
 
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .nest_service("/mcp", service);
+    let app = arkhe_provenance_mcp::telemetry::instrument(
+        Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .nest_service("/mcp", service),
+    );
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -68,10 +67,11 @@ async fn main() -> anyhow::Result<()> {
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            arkhe_provenance_mcp::telemetry::shutdown_signal().await;
             cancellation.cancel();
         })
         .await?;
 
+    arkhe_provenance_mcp::telemetry::shutdown(telemetry).await;
     Ok(())
 }

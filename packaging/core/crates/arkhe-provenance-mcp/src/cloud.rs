@@ -14,7 +14,6 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -153,40 +152,13 @@ impl MetricsRegistry {
     }
 }
 
-/// Extract an incoming W3C `traceparent` header or generate a valid new one.
+/// Extract an incoming W3C `traceparent` header or generate a valid new one via OpenTelemetry `TraceContextPropagator`.
 pub fn resolve_traceparent(headers: &HeaderMap) -> String {
-    if let Some(val) = headers
-        .get("traceparent")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-    {
-        let parts: Vec<&str> = val.split('-').collect();
-        if parts.len() == 4
-            && parts[0] == "00"
-            && parts[1].len() == 32
-            && parts[2].len() == 16
-            && parts[3].len() == 2
-            && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
-            && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return val.to_string();
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let hash = Sha256::digest(nanos.to_le_bytes());
-    let trace_id = hex::encode(&hash[..16]);
-    let span_id = hex::encode(&hash[16..24]);
-    format!("00-{trace_id}-{span_id}-01")
+    arkhe_platform::telemetry::http::resolve_traceparent(headers)
 }
 
 /// `GET /readyz`: verifies PostgreSQL connectivity when configured.
-pub async fn readyz(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> axum::response::Response {
+pub async fn readyz(State(state): State<AppState>, headers: HeaderMap) -> axum::response::Response {
     let locale = crate::http_error::resolve_locale(&headers);
     if let Some(pool) = &state.pool {
         if sqlx::query("SELECT 1").execute(pool).await.is_err() {
@@ -213,7 +185,11 @@ pub async fn readyz(
 
 /// `GET /metrics`: Prometheus text exposition format.
 pub async fn metrics_http(State(state): State<AppState>) -> axum::response::Response {
-    let body = state.cloud.metrics.render_prometheus();
+    let mut body = state.cloud.metrics.render_prometheus();
+    let http_metrics = arkhe_platform::telemetry::http::render_http_metrics();
+    if !http_metrics.is_empty() {
+        body.push_str(&http_metrics);
+    }
     (
         StatusCode::OK,
         [(

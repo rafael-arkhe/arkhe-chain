@@ -158,17 +158,18 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(verdict.exit_code());
         }
         Command::Serve { bind } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| "info,arkhe_provenance_mcp=info".into()),
-                )
-                .init();
+            let telemetry = arkhe_platform::telemetry::init(
+                "arkhe-provenance-mcp",
+                "info,arkhe_provenance_mcp=info",
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
             let pool = connect_if_configured().await?;
             let platform = match std::env::var("ARKHE_SEATS") {
                 Ok(path) if !path.is_empty() => {
-                    let meter = std::env::var("ARKHE_METER_DIR")
-                        .map_err(|_| anyhow::anyhow!("ARKHE_METER_DIR is required when ARKHE_SEATS is set"))?;
+                    let meter = std::env::var("ARKHE_METER_DIR").map_err(|_| {
+                        anyhow::anyhow!("ARKHE_METER_DIR is required when ARKHE_SEATS is set")
+                    })?;
                     Some(arkhe_platform::Platform {
                         seats: arkhe_platform::load_seats(std::path::Path::new(&path))?,
                         meter_dir: std::path::PathBuf::from(meter),
@@ -177,9 +178,9 @@ async fn main() -> anyhow::Result<()> {
                 _ => None,
             };
             let caller_auth = match std::env::var("ARKHE_CALLER_AUTH_KEY") {
-                Ok(path) if !path.is_empty() => {
-                    Some(arkhe_platform::load_caller_auth_key(std::path::Path::new(&path))?)
-                }
+                Ok(path) if !path.is_empty() => Some(arkhe_platform::load_caller_auth_key(
+                    std::path::Path::new(&path),
+                )?),
                 _ => None,
             };
             let tenant_rosters = match std::env::var("ARKHE_TENANT_ROSTERS") {
@@ -189,15 +190,15 @@ async fn main() -> anyhow::Result<()> {
                 _ => None,
             };
             let oidc = match std::env::var("ARKHE_OIDC_CONFIG") {
-                Ok(path) if !path.is_empty() => {
-                    Some(arkhe_platform::OidcConfig::load(std::path::Path::new(&path))?)
-                }
+                Ok(path) if !path.is_empty() => Some(arkhe_platform::OidcConfig::load(
+                    std::path::Path::new(&path),
+                )?),
                 _ => None,
             };
             let kms_keyring = match std::env::var("ARKHE_KMS_KEYRING") {
-                Ok(path) if !path.is_empty() => {
-                    Some(arkhe_platform::KmsKeyRing::load(std::path::Path::new(&path))?)
-                }
+                Ok(path) if !path.is_empty() => Some(arkhe_platform::KmsKeyRing::load(
+                    std::path::Path::new(&path),
+                )?),
                 _ => None,
             };
             let rate_limiter = match (
@@ -207,9 +208,9 @@ async fn main() -> anyhow::Result<()> {
                 (Some(cap), Some(rps)) if !cap.is_empty() && !rps.is_empty() => {
                     let cap: u64 = cap.parse()?;
                     let rps: u64 = rps.parse()?;
-                    Some(std::sync::Arc::new(
-                        arkhe_platform::TenantRateLimiter::new(cap, rps)?,
-                    ))
+                    Some(std::sync::Arc::new(arkhe_platform::TenantRateLimiter::new(
+                        cap, rps,
+                    )?))
                 }
                 _ => None,
             };
@@ -249,8 +250,9 @@ async fn main() -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!("invalid payment link for tier '{tier}': {e}"))?;
             }
             if let Some(portal_url) = &customer_portal_url {
-                arkhe_platform::validate_stripe_hosted_url(portal_url)
-                    .map_err(|e| anyhow::anyhow!("invalid ARKHE_STRIPE_CUSTOMER_PORTAL_URL: {e}"))?;
+                arkhe_platform::validate_stripe_hosted_url(portal_url).map_err(|e| {
+                    anyhow::anyhow!("invalid ARKHE_STRIPE_CUSTOMER_PORTAL_URL: {e}")
+                })?;
             }
 
             let stripe_billing = match std::env::var("ARKHE_STRIPE_WEBHOOK_SECRET") {
@@ -305,14 +307,13 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
-            let stripe_client: Option<
-                std::sync::Arc<dyn arkhe_provenance_mcp::StripeApiClient>,
-            > = match &stripe_checkout {
-                Some(cfg) => Some(std::sync::Arc::new(
-                    arkhe_provenance_mcp::HttpStripeClient::from_config(cfg)?,
-                )),
-                None => None,
-            };
+            let stripe_client: Option<std::sync::Arc<dyn arkhe_provenance_mcp::StripeApiClient>> =
+                match &stripe_checkout {
+                    Some(cfg) => Some(std::sync::Arc::new(
+                        arkhe_provenance_mcp::HttpStripeClient::from_config(cfg)?,
+                    )),
+                    None => None,
+                };
             let billing_ledger = if stripe_billing.is_some()
                 || stripe_checkout.is_some()
                 || std::env::var("ARKHE_BILLING_LEDGER").is_ok_and(|v| v == "1" || v == "true")
@@ -327,7 +328,11 @@ async fn main() -> anyhow::Result<()> {
                 None
             };
             let postgres = if pool.is_some() { "ready" } else { "absent" };
-            let seats = if platform.is_some() { "enforced" } else { "absent" };
+            let seats = if platform.is_some() {
+                "enforced"
+            } else {
+                "absent"
+            };
             let auth = if oidc.is_some() {
                 "oidc-jwt"
             } else if kms_keyring.is_some() {
@@ -337,7 +342,11 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 "absent"
             };
-            let rosters = if tenant_rosters.is_some() { "enforced" } else { "absent" };
+            let rosters = if tenant_rosters.is_some() {
+                "enforced"
+            } else {
+                "absent"
+            };
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
             axum::serve(
@@ -363,7 +372,9 @@ async fn main() -> anyhow::Result<()> {
                     },
                 }),
             )
+            .with_graceful_shutdown(arkhe_platform::telemetry::shutdown_signal())
             .await?;
+            arkhe_platform::telemetry::shutdown(telemetry).await;
         }
         Command::Mcp => serve_stdio()?,
     }

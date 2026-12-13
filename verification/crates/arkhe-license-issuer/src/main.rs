@@ -190,7 +190,7 @@ async fn activate(
         // Includes activation-limit refusals; the provider's text is not echoed.
         403 | 409 | 422 => return refuse(StatusCode::FORBIDDEN, "license cannot be activated"),
         s => {
-            eprintln!("creem activate returned {s}");
+            tracing::warn!(status = s, "creem activate returned unexpected status");
             return refuse(StatusCode::BAD_GATEWAY, "checkout provider error");
         }
     }
@@ -209,10 +209,12 @@ async fn activate(
 }
 
 pub fn router(cfg: Arc<Config>) -> Router {
-    Router::new()
-        .route("/v1/activate", post(activate))
-        .layer(axum::extract::DefaultBodyLimit::max(4096))
-        .with_state((cfg, reqwest::Client::new()))
+    arkhe_telemetry::http::instrument(
+        Router::new()
+            .route("/v1/activate", post(activate))
+            .layer(axum::extract::DefaultBodyLimit::max(4096))
+            .with_state((cfg, reqwest::Client::new())),
+    )
 }
 
 #[tokio::main]
@@ -254,15 +256,23 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string(&token)?);
         }
         Command::Serve => {
+            let telemetry =
+                arkhe_telemetry::init("arkhe-license-issuer", "info,arkhe_license_issuer=info")
+                    .await
+                    .map_err(anyhow::Error::msg)?;
             let cfg = Arc::new(Config::from_env()?);
             let listen =
                 std::env::var("ARKHE_ISSUER_LISTEN").unwrap_or_else(|_| "127.0.0.1:8790".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
-            eprintln!(
-                "arkhe-license-issuer listening on {listen} -> {}",
-                cfg.creem_base
+            tracing::info!(
+                listen = %listen,
+                creem_base = %cfg.creem_base,
+                "arkhe-license-issuer listening"
             );
-            axum::serve(listener, router(cfg)).await?;
+            axum::serve(listener, router(cfg))
+                .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
+                .await?;
+            arkhe_telemetry::shutdown(telemetry).await;
         }
     }
     Ok(())

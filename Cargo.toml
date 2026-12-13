@@ -1,17 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-  "work/arkhe-twin",
-  "integration/arkhe-crm-bridge",
-  "integration/arkhe-depin",
-  "integration/arkhe-p2p",
-  "integration/arkhe-network",
-  "integration/auth-md",
-  "integration/orkut",
-  "integration/arkhe-ollama",
-  "integration/arkhe-bugbounty",
-  "integration/arkhe-exec-adapter",
-  "integration/arkhe-ethercat-bus",
   "integration/arkhe-federation-proto",
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
@@ -50,6 +39,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
+  "orchestration/arkhe-telemetry",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
@@ -57,7 +47,6 @@ members = [
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
-  "verification/crates/arkhe-mmr",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
@@ -78,6 +67,16 @@ members = [
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
   "formal/arkhe-tla-trace",
+
+  # P2P Services
+  "p2p/services/l4-governance-gateway",
+  "p2p/services/governance-sidecar",
+  "p2p/services/omninode",
+  "p2p/services/hyperspace-node",
+]
+exclude = [
+  "packaging/core",
+  "solana/crates/arkhe-provenance-mcp",
 ]
 
 [workspace.package]
@@ -87,6 +86,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
 arkhe-mmr = { path = "evidence/arkhe-mmr" }
 arkhe-crypto = { path = "p2p/crates/common/arkhe-crypto" }
 arkhe-test-utils = { path = "p2p/crates/common/arkhe-test-utils" }
@@ -130,6 +130,14 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "net", "signal", "io-util"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-opentelemetry = "0.34"
+opentelemetry = "0.33"
+opentelemetry_sdk = "0.33"
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+metrics = "0.24"
+axum-prometheus = "0.10.1"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"

@@ -368,7 +368,12 @@ async fn load_tenant_account(
     if let Some(pool) = &state.pool {
         return pg_get_billing_account(pool, tenant_id)
             .await
-            .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, format!("billing store error: {err}")));
+            .map_err(|err| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("billing store error: {err}"),
+                )
+            });
     }
     Ok(state
         .cloud
@@ -389,7 +394,12 @@ async fn persist_tenant_account(
     if let Some(pool) = &state.pool {
         return pg_upsert_billing_account(pool, account)
             .await
-            .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, format!("billing store error: {err}")));
+            .map_err(|err| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("billing store error: {err}"),
+                )
+            });
     }
     Ok(account.clone())
 }
@@ -475,7 +485,9 @@ pub async fn create_checkout_session_http(
     let Some(price_id) = checkout_cfg.price_id_for_tier(&req.plan_tier) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("plan_tier '{}' has no configured price", req.plan_tier)})),
+            Json(
+                json!({"error": format!("plan_tier '{}' has no configured price", req.plan_tier)}),
+            ),
         )
             .into_response();
     };

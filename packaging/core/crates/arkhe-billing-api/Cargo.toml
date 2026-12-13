@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-arkhe-platform = { path = "../arkhe-platform" }
+arkhe-platform = { path = "../arkhe-platform", features = ["http"] }
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
