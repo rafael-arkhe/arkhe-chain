@@ -8,18 +8,20 @@ use crate::quorum::{
     GovernanceEngine, ProposalEvaluationResult, WeightGateEvaluationResult,
     WeightGateStateSnapshot, DEFAULT_WEIGHT_GATE_ID,
 };
+use crate::receipt::EvaluationReceipt;
 use arkhe_ann_spec::RsiEvidenceBundle;
+use arkhe_crypto::RsiAdmissionCertificate;
 use arkhe_metacognition::{
     GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal, WeightPayload,
 };
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
-    SignedGovernanceEnvelope,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
@@ -66,6 +68,8 @@ pub enum IpcRequest {
         protocol_version: u16,
         runtime_id: String,
         proposal: SelfImprovementProposal,
+        #[serde(default)]
+        admission_certificates: Vec<RsiAdmissionCertificate>,
         round: u64,
         #[serde(default)]
         evidence_bundle: Option<RsiEvidenceBundle>,
@@ -195,6 +199,9 @@ pub async fn dispatch_request(
         IpcRequest::RecordRollback { .. } => "record_rollback",
         IpcRequest::SubmitProposal { .. } => "submit_proposal",
         IpcRequest::SubmitHumanQuorumSignatures { .. } => "submit_human_quorum_signatures",
+        IpcRequest::InitWeightGate { .. } => "init_weight_gate",
+        IpcRequest::EvaluateWeightProposal { .. } => "evaluate_weight_proposal",
+        IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
         IpcRequest::GetAuditLedger => "get_audit_ledger",
     };
     let response = dispatch_request_inner(engine, request).await;
@@ -231,6 +238,11 @@ async fn dispatch_request_inner(
                 }
                 (ledger.len(), ledger.head_hash().to_hex())
             };
+            let mut components = BTreeMap::new();
+            components.insert(
+                "audit_ledger".to_string(),
+                arkhe_health::ComponentStatus::Ready,
+            );
             IpcResponse::Health {
                 sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
                 validator_count: guard.validator_count(),
@@ -239,7 +251,7 @@ async fn dispatch_request_inner(
                 ledger_len,
                 ledger_head_hash,
                 ready: true,
-                components: BTreeMap::new(),
+                components,
             }
         }
         IpcRequest::EvaluateGate {
@@ -290,12 +302,14 @@ async fn dispatch_request_inner(
             protocol_version: _,
             runtime_id,
             proposal,
+            admission_certificates,
             round,
             evidence_bundle,
             bft_votes,
         } => match guard.submit_proposal(
             &runtime_id,
             proposal,
+            admission_certificates,
             round,
             evidence_bundle.as_ref(),
             bft_votes,
@@ -602,7 +616,9 @@ mod tests {
                 human_quorum_threshold: 1,
                 lease_ttl_secs: 60,
                 ledger_path: None,
-                trusted_telemetry_pubkeys: Vec::new(),
+                replay_journal_path: None,
+                trusted_telemetry_pubkeys: vec![[0xAAu8; 32]],
+                gateway_policy: arkhe_crypto::GatewayTrustPolicy::default(),
             })
             .expect("governance engine"),
         ));

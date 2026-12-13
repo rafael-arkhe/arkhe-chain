@@ -134,6 +134,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(std::io::Error::other)?,
     );
+    let telemetry_verifying_key = match env::var("ARKHE_TELEMETRY_VERIFYING_KEY_HEX") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let bytes = hex::decode(raw.trim()).map_err(std::io::Error::other)?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "ARKHE_TELEMETRY_VERIFYING_KEY_HEX must be 32 bytes")?;
+            Some(
+                ed25519_dalek::VerifyingKey::from_bytes(&arr)
+                    .map_err(|e| format!("invalid ARKHE_TELEMETRY_VERIFYING_KEY_HEX: {e}"))?,
+            )
+        }
+        _ => None,
+    };
     let control_plane_routes = control_plane::router(Arc::new(ControlPlaneEndpoint {
         admission: ControlPlaneAdmission {
             tenant_id: tenant_id.clone(),
@@ -141,6 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             min_policy_version,
             evidence: store.clone(),
             queue: dispatch_queue.clone(),
+            telemetry_verifying_key,
         },
         token: token.clone(),
         actor: actor.clone(),
@@ -169,34 +183,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let cognition_bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let formal_verifier = ConstitutionalLeanVerifier::from_env();
-    let telemetry_verifying_key = match env::var("ARKHE_TELEMETRY_VERIFYING_KEY_HEX") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            let bytes = hex::decode(raw.trim()).map_err(std::io::Error::other)?;
-            let arr: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| "ARKHE_TELEMETRY_VERIFYING_KEY_HEX must be 32 bytes")?;
-            Some(
-                ed25519_dalek::VerifyingKey::from_bytes(&arr)
-                    .map_err(|e| format!("invalid ARKHE_TELEMETRY_VERIFYING_KEY_HEX: {e}"))?,
-            )
-        }
-        _ => None,
-    };
 
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
     let capability_checker = Arc::new(UnixSocketCapabilityChecker::from_env());
+    let mut gate = ContainmentGate::with_capability_gate(
+        policy_resolver,
+        capability_gate,
+        EStopState::Nominal,
+    )
+    .with_agi_gate_binding(AgiGateBinding::from_env_strict())
+    .with_capability_checker(capability_checker);
+    if let Some(vk) = telemetry_verifying_key {
+        gate = gate.with_telemetry_verifying_key(vk);
+    }
     let state = Arc::new(LiveState {
-        runtime: Runtime {
-            gate: ContainmentGate::with_capability_gate(
-                policy_resolver,
-                capability_gate,
-                EStopState::Nominal,
-            )
-            .with_agi_gate_binding(AgiGateBinding::from_env_strict())
-            .with_capability_checker(capability_checker),
-        },
+        runtime: Runtime { gate },
         store,
         policy,
         token,
@@ -296,8 +299,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
-        .await?;
+        .await;
+    shutdown_mounted_gateways(
+        #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+        mirror_worker,
+        #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+        mounted_gov_state,
+        #[cfg(feature = "sqlite-activation")]
+        mounted_swap_state,
+        std::time::Duration::from_secs(5),
+    )
+    .await;
     telemetry.shutdown().await;
+    serve_res?;
     Ok(())
 }
 
