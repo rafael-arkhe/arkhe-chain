@@ -18,3 +18,16 @@ test('Arkhe Enterprise uses a single @arkhe/design-system light-mode topbar with
   assert.equal(ctx.includes('className="ent-header"'), false, 'Nested .ent-header must be removed');
   assert.equal(existsSync(join(root, 'app/cockpit')), false, 'Production app must not ship /cockpit');
 });
+
+test('Arkhe Enterprise ships App Router error, not-found, and loading boundaries wired to @arkhe/design-system', () => {
+  const errorFile = readFileSync(join(root, 'app/error.tsx'), 'utf8');
+  const notFoundFile = readFileSync(join(root, 'app/not-found.tsx'), 'utf8');
+  const loadingFile = readFileSync(join(root, 'app/loading.tsx'), 'utf8');
+
+  assert.match(errorFile, /'use client'/);
+  assert.match(errorFile, /ArkheErrorView/);
+  assert.match(errorFile, /onRetry=\{reset\}/);
+  assert.match(notFoundFile, /ArkheNotFoundView/);
+  assert.match(notFoundFile, /homeHref="\/"/);
+  assert.match(loadingFile, /ArkheLoadingSkeleton/);
+});

@@ -183,6 +183,7 @@ pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>)
         .route("/health", get(health_handler::<K>))
         .route("/v1/trust-root", get(trust_root_handler::<K>))
         .route("/v2/rsi/ingest", post(ingest_handler::<K>))
+        .route("/v3/rsi/ingest", post(ingest_handler::<K>))
         .route(
             "/metrics",
             get(move || {

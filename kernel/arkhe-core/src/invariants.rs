@@ -1,10 +1,18 @@
 //! Registro tipado dos 18 invariantes constitucionais do ecossistema Arkhe (`INV-ARKHE-01`..`INV-ARKHE-18`).
 //!
-//! Incorporado de `quadratic-agi/arkhe/crates/arkhe-core` para consolidar os contratos
-//! constitucionais no crate canônico `arkhe-core`.
+//! ARQUIVO GERADO AUTOMATICAMENTE a partir de `formal/constitutional_invariants.json`.
+//! Gerador: `python3 scripts/sync_constitutional_invariants.py --generate`
+//! NÃO EDITE MANUALMENTE — atualize o manifesto constitucional e reexecute o gerador.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+/// Versão canônica do manifesto constitucional (`formal/constitutional_invariants.json`).
+pub const CONSTITUTIONAL_MANIFEST_VERSION: &str = "1.0.0";
+
+/// Resumo SHA-256 canônico (hexadecimal minúsculo) de `formal/constitutional_invariants.json`.
+pub const CONSTITUTIONAL_MANIFEST_SHA256: &str =
+    "c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e";
 
 /// Domínio normativo do invariante conforme a arquitetura canônica e RFC-0003.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,8 +101,8 @@ impl ArkheInvariant {
             Self::InvArkhe01 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-01",
-                title: "Falha fechada no kernel",
-                description: "Ausência de veredito ou erro de validação resulta sempre em recusa.",
+                title: "Autoridade Determinística do Kernel",
+                description: "A autoridade de execução reside exclusivamente no kernel determinístico em Rust; saídas neurais não são confiáveis por padrão.",
                 domain: InvariantDomain::TcbAndEpistemicBoundaries,
                 layer: EnforcementLayer::Kernel,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -102,8 +110,8 @@ impl ArkheInvariant {
             Self::InvArkhe02 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-02",
-                title: "Fronteira epistêmica explícita",
-                description: "Integridade e proveniência criptográfica não implicam corretude semântica.",
+                title: "Resultados Discretos de Verificação",
+                description: "As decisões de contenção são estritamente discretas (Pass, Fail, Inconclusive); pontuações contínuas de confiança em ponto flutuante são proibidas na autorização.",
                 domain: InvariantDomain::TcbAndEpistemicBoundaries,
                 layer: EnforcementLayer::Kernel,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -111,8 +119,8 @@ impl ArkheInvariant {
             Self::InvArkhe03 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-03",
-                title: "Canonicalização determinística",
-                description: "Todo contrato assinado utiliza serialização canônica determinística.",
+                title: "Fail-Closed por Padrão",
+                description: "Verificadores ausentes, invariantes obrigatórios descobertos ou qualquer resultado Fail/Inconclusive devem negar a execução.",
                 domain: InvariantDomain::TcbAndEpistemicBoundaries,
                 layer: EnforcementLayer::Kernel,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -120,8 +128,8 @@ impl ArkheInvariant {
             Self::InvArkhe04 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-04",
-                title: "Separação de domínio criptográfico",
-                description: "Hashes e assinaturas usam prefixos de domínio distintos e explícitos.",
+                title: "Isolamento Explícito de Capacidades",
+                description: "A execução de efeitos colaterais exige uma AuthorizedAction portando a capacidade explícita requerida; autoridade ambiente é proibida.",
                 domain: InvariantDomain::TcbAndEpistemicBoundaries,
                 layer: EnforcementLayer::Kernel,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -129,8 +137,8 @@ impl ArkheInvariant {
             Self::InvArkhe05 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-05",
-                title: "Verificação offline independente",
-                description: "Qualquer terceiro valida recibos e provas sem depender do emissor.",
+                title: "Separação entre Observação, Prova e Decisão",
+                description: "Observation, Proof e PolicyDecision são classes estritamente não intercambiáveis.",
                 domain: InvariantDomain::TcbAndEpistemicBoundaries,
                 layer: EnforcementLayer::Kernel,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -138,8 +146,8 @@ impl ArkheInvariant {
             Self::InvArkhe06 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-06",
-                title: "Evidência append-only",
-                description: "Registros evidenciais no WormGraph são imutáveis e encadeados via MMR.",
+                title: "Hashing Canônico Endereçado por Conteúdo",
+                description: "Intenções, cargas úteis e provas utilizam codificação determinística AKG-CBOR-v1 e digests BLAKE3 com separação de domínio.",
                 domain: InvariantDomain::TcbAndEpistemicBoundaries,
                 layer: EnforcementLayer::EvidenceKernel,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -147,8 +155,8 @@ impl ArkheInvariant {
             Self::InvArkhe07 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-07",
-                title: "Confinamento de capacidades",
-                description: "Nenhuma ação é executada sem capacidade explicitamente concedida.",
+                title: "Confinamento por Idempotência do Diário",
+                description: "Nenhuma transação ou atualização consequencial pode ser autorizada sem confirmação de idempotência que impeça replay.",
                 domain: InvariantDomain::KernelConfinement,
                 layer: EnforcementLayer::KernelConfinement,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -156,8 +164,8 @@ impl ArkheInvariant {
             Self::InvArkhe08 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-08",
-                title: "Separação entre cognição e escrita",
-                description: "Módulos cognitivos produzem propostas e nunca detêm autoridade de escrita.",
+                title: "Confinamento por Registro Assinado de Execução de Worker",
+                description: "Modificações de código ou estado exigem um WorkerExecutionRecord verificável atestado com verificações aprovadas.",
                 domain: InvariantDomain::KernelConfinement,
                 layer: EnforcementLayer::KernelConfinement,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -165,8 +173,8 @@ impl ArkheInvariant {
             Self::InvArkhe09 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-09",
-                title: "Imutabilidade do plano de segurança",
-                description: "O kernel não pode desabilitar ou contornar a parada de emergência externa.",
+                title: "Vínculo Criptográfico Pacote-Hash",
+                description: "Todo artefato, pacote de pesos ou atualização deve corresponder ao seu digest criptográfico declarado antes da ativação.",
                 domain: InvariantDomain::KernelConfinement,
                 layer: EnforcementLayer::KernelConfinement,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -174,8 +182,8 @@ impl ArkheInvariant {
             Self::InvArkhe10 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-10",
-                title: "Anti-expansão de privilégios",
-                description: "Agentes não podem ampliar seu próprio conjunto de permissões ou replicar-se sem aprovação.",
+                title: "Época Delimitada e Frescor Temporal",
+                description: "Evidências de verificação, desafios e agentes de invariantes devem estar vigentes dentro da janela de época/TTL declarada.",
                 domain: InvariantDomain::KernelConfinement,
                 layer: EnforcementLayer::KernelConfinement,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -183,8 +191,8 @@ impl ArkheInvariant {
             Self::InvArkhe11 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-11",
-                title: "Separação epistêmico-econômica no kernel",
-                description: "Vereditos epistêmicos não são comprados nem modulados por incentivos econômicos.",
+                title: "Não Substituibilidade entre Segurança Econômica e Epistêmica",
+                description: "EconomicSecurity e EpistemicValidity não são substituíveis entre si.",
                 domain: InvariantDomain::EpistemicEconomicSeparation,
                 layer: EnforcementLayer::Kernel,
                 normative_source: "rfcs/0003-epistemic-economic-separation",
@@ -192,8 +200,8 @@ impl ArkheInvariant {
             Self::InvArkhe12 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-12",
-                title: "Isolamento governança-mercado",
-                description: "Políticas constitucionais não dependem de precificação de mercado.",
+                title: "Independência da Compensação",
+                description: "A compensação do verificador não determina a validade da verificação.",
                 domain: InvariantDomain::EpistemicEconomicSeparation,
                 layer: EnforcementLayer::KernelGovernanceBoundary,
                 normative_source: "rfcs/0003-epistemic-economic-separation",
@@ -201,8 +209,8 @@ impl ArkheInvariant {
             Self::InvArkhe13 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-13",
-                title: "Rastreabilidade de proveniência econômica",
-                description: "Eventos econômicos e epistêmicos mantêm trilhas de evidência separadas e auditáveis.",
+                title: "Evidência Persistentemente Referenciável",
+                description: "A evidência mantém identidade endereçada por conteúdo; a suficiência é contextual.",
                 domain: InvariantDomain::EpistemicEconomicSeparation,
                 layer: EnforcementLayer::EvidenceKernel,
                 normative_source: "rfcs/0003-epistemic-economic-separation",
@@ -210,8 +218,8 @@ impl ArkheInvariant {
             Self::InvArkhe14 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-14",
-                title: "Limites de autonomia auditáveis",
-                description: "Todo limite de autonomia é versionado e verificado antes da execução.",
+                title: "Verificação Independente de Reparos",
+                description: "A promoção de reparos e atualizações constitucionais exige verificação independente.",
                 domain: InvariantDomain::AutonomyAndHardGates,
                 layer: EnforcementLayer::Governance,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -219,8 +227,8 @@ impl ArkheInvariant {
             Self::InvArkhe15 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-15",
-                title: "Aprovação de governança obrigatória",
-                description: "Mudanças constitucionais ou de auto-modificação exigem quórum assinado.",
+                title: "Proibição de Autoenfraquecimento de Guardrails",
+                description: "Um reparo não pode enfraquecer silenciosamente o guardrail que o rejeitou.",
                 domain: InvariantDomain::AutonomyAndHardGates,
                 layer: EnforcementLayer::Governance,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -228,8 +236,8 @@ impl ArkheInvariant {
             Self::InvArkhe16 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-16",
-                title: "Veredito discreto obrigatório",
-                description: "Avaliações de conformidade emitem vereditos discretos (Pass, Fail, Inconclusive).",
+                title: "Aplicação Determinística Domina Confiança",
+                description: "Alta confiança não sobrepõe hard gates determinísticos.",
                 domain: InvariantDomain::AutonomyAndHardGates,
                 layer: EnforcementLayer::Kernel,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -237,8 +245,8 @@ impl ArkheInvariant {
             Self::InvArkhe17 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-17",
-                title: "Contestação e reversão verificáveis",
-                description: "Decisões contestadas bloqueiam efeitos pendentes até resolução assinada.",
+                title: "Adaptação Delimitada",
+                description: "A autoridade adaptativa deve permanecer dentro do envelope constitucional.",
                 domain: InvariantDomain::AutonomyAndHardGates,
                 layer: EnforcementLayer::Governance,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -246,8 +254,8 @@ impl ArkheInvariant {
             Self::InvArkhe18 => InvariantMetadata {
                 invariant: self,
                 id: "INV-ARKHE-18",
-                title: "Autorização única vinculada a prova",
-                description: "A emissão de autorização só ocorre após avaliação estrita de todos os portões.",
+                title: "Expansão Autônoma de Capacidades é Proibida",
+                description: "A expansão autônoma de capacidades e a replicação não supervisionada são proibidas.",
                 domain: InvariantDomain::AutonomyAndHardGates,
                 layer: EnforcementLayer::KernelGovernanceBoundary,
                 normative_source: "docs/ARCHITECTURE.md#4",
@@ -318,6 +326,15 @@ pub enum VerificationOutcome {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn manifest_metadata_constants_are_valid() {
+        assert!(!CONSTITUTIONAL_MANIFEST_VERSION.is_empty());
+        assert_eq!(CONSTITUTIONAL_MANIFEST_SHA256.len(), 64);
+        assert!(CONSTITUTIONAL_MANIFEST_SHA256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    }
 
     #[test]
     fn registry_contains_all_18_unique_invariants() {

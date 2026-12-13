@@ -4,7 +4,32 @@
 
 use arkhe_platform::{LedgerMeterEvent, SettledInvoice, TenantBillingAccount};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Row, Transaction};
+
+/// Aggregated metered usage bucket for a UTC day (`YYYY-MM-DD`) or month (`YYYY-MM`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageBucket {
+    pub bucket: String,
+    pub units: u64,
+}
+
+/// Invoice row projected from `stripe_invoices` under PostgreSQL RLS.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InvoiceRecord {
+    pub stripe_invoice_id: String,
+    pub tenant_id: String,
+    pub stripe_customer_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stripe_payment_intent_id: Option<String>,
+    pub status: String,
+    pub collects_payment: bool,
+    pub currency: String,
+    pub total_minor: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
 
 /// Begin a tenant-scoped transaction and bind `app.tenant_id` for PostgreSQL RLS.
 async fn begin_tenant_tx<'a>(
@@ -260,4 +285,113 @@ pub async fn count_meter_events_for_tenant(
     tx.commit().await?;
     let total: i64 = row.get("total");
     Ok(u64::try_from(total).unwrap_or(0))
+}
+
+/// Aggregate metered units for `tenant_id` in `[from, to)` grouped by UTC day or month
+/// under PostgreSQL `FORCE ROW LEVEL SECURITY`.
+pub async fn query_meter_usage_buckets(
+    pool: &PgPool,
+    tenant_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    monthly: bool,
+) -> Result<Vec<UsageBucket>, sqlx::Error> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let query_str = if monthly {
+        "SELECT to_char(date_trunc('month', recorded_at AT TIME ZONE 'UTC'), 'YYYY-MM') AS bucket,
+                COALESCE(SUM(units), 0)::bigint AS total
+         FROM billing_meter_events
+         WHERE tenant_id = $1 AND recorded_at >= $2 AND recorded_at < $3
+         GROUP BY 1
+         ORDER BY 1 ASC"
+    } else {
+        "SELECT to_char(date_trunc('day', recorded_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS bucket,
+                COALESCE(SUM(units), 0)::bigint AS total
+         FROM billing_meter_events
+         WHERE tenant_id = $1 AND recorded_at >= $2 AND recorded_at < $3
+         GROUP BY 1
+         ORDER BY 1 ASC"
+    };
+    let rows = sqlx::query(query_str)
+        .bind(tenant_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let total: i64 = r.get("total");
+            UsageBucket {
+                bucket: r.get("bucket"),
+                units: u64::try_from(total).unwrap_or(0),
+            }
+        })
+        .collect())
+}
+
+/// List `stripe_invoices` for `tenant_id` under PostgreSQL `FORCE ROW LEVEL SECURITY`,
+/// ordered by `COALESCE(settled_at, updated_at) DESC, stripe_invoice_id DESC` with keyset pagination.
+pub async fn list_tenant_invoices(
+    pool: &PgPool,
+    tenant_id: &str,
+    limit: i64,
+    cursor: Option<(DateTime<Utc>, &str)>,
+) -> Result<(Vec<InvoiceRecord>, bool), sqlx::Error> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let fetch_limit = limit.saturating_add(1);
+    let rows = if let Some((cursor_ts, cursor_id)) = cursor {
+        sqlx::query(
+            "SELECT stripe_invoice_id, tenant_id, stripe_customer_id, stripe_payment_intent_id,
+                    status, collects_payment, currency, total_minor, settled_at, updated_at
+             FROM stripe_invoices
+             WHERE tenant_id = $1
+               AND (COALESCE(settled_at, updated_at), stripe_invoice_id) < ($2, $3)
+             ORDER BY COALESCE(settled_at, updated_at) DESC, stripe_invoice_id DESC
+             LIMIT $4",
+        )
+        .bind(tenant_id)
+        .bind(cursor_ts)
+        .bind(cursor_id)
+        .bind(fetch_limit)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        sqlx::query(
+            "SELECT stripe_invoice_id, tenant_id, stripe_customer_id, stripe_payment_intent_id,
+                    status, collects_payment, currency, total_minor, settled_at, updated_at
+             FROM stripe_invoices
+             WHERE tenant_id = $1
+             ORDER BY COALESCE(settled_at, updated_at) DESC, stripe_invoice_id DESC
+             LIMIT $2",
+        )
+        .bind(tenant_id)
+        .bind(fetch_limit)
+        .fetch_all(&mut *tx)
+        .await?
+    };
+    tx.commit().await?;
+
+    let mut records: Vec<InvoiceRecord> = rows
+        .into_iter()
+        .map(|r| InvoiceRecord {
+            stripe_invoice_id: r.get("stripe_invoice_id"),
+            tenant_id: r.get("tenant_id"),
+            stripe_customer_id: r.get("stripe_customer_id"),
+            stripe_payment_intent_id: r.get("stripe_payment_intent_id"),
+            status: r.get("status"),
+            collects_payment: r.get("collects_payment"),
+            currency: r.get("currency"),
+            total_minor: r.get("total_minor"),
+            settled_at: r.get("settled_at"),
+            updated_at: r.get("updated_at"),
+        })
+        .collect();
+    let max_len = usize::try_from(limit).unwrap_or(20);
+    let has_more = records.len() > max_len;
+    if has_more {
+        records.truncate(max_len);
+    }
+    Ok((records, has_more))
 }

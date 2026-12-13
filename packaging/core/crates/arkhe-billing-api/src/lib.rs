@@ -32,12 +32,13 @@ use arkhe_platform::{
     TenantRateLimiter, WebhookApplyOutcome,
 };
 use axum::body::Bytes;
-use axum::extract::{MatchedPath, Request, State};
+use axum::extract::{MatchedPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -390,6 +391,8 @@ pub fn router(state: BillingAppState) -> Router {
         .route("/metrics", get(metrics_http))
         .route("/v1/billing/plans", get(list_plans_http))
         .route("/v1/billing/account", get(get_account_http))
+        .route("/v1/billing/usage", get(get_usage_http))
+        .route("/v1/billing/invoices", get(list_invoices_http))
         .route(
             "/v1/billing/checkout-sessions",
             post(create_checkout_session_http),
@@ -709,6 +712,361 @@ async fn get_account_http(
             "tenant_id": caller.tenant_id,
             "account": account,
             "metered_units": metered_units,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UsageQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub granularity: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct InvoicesQuery {
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+fn current_utc_month_window(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let start = Utc
+        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+        .single()
+        .expect("valid start of month");
+    let (next_year, next_month) = if now.month() == 12 {
+        (now.year() + 1, 1)
+    } else {
+        (now.year(), now.month() + 1)
+    };
+    let end = Utc
+        .with_ymd_and_hms(next_year, next_month, 1, 0, 0, 0)
+        .single()
+        .expect("valid start of next month");
+    (start, end)
+}
+
+fn parse_window_bound(raw: &str, is_end: bool) -> Result<DateTime<Utc>, &'static str> {
+    let trimmed = raw.trim();
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let base = date
+            .and_hms_opt(0, 0, 0)
+            .ok_or("invalid date bound")?
+            .and_utc();
+        return Ok(if is_end {
+            base + ChronoDuration::days(1)
+        } else {
+            base
+        });
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| "timestamp must be YYYY-MM-DD or RFC3339")
+}
+
+fn encode_invoice_cursor(ts: DateTime<Utc>, invoice_id: &str) -> String {
+    format!(
+        "{}|{invoice_id}",
+        ts.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+    )
+}
+
+fn parse_invoice_cursor(raw: &str) -> Result<(DateTime<Utc>, String), &'static str> {
+    let (ts_part, id_part) = raw
+        .split_once('|')
+        .ok_or("invalid cursor format; expected '<rfc3339>|<invoice_id>'")?;
+    if id_part.trim().is_empty() || id_part.len() > 128 {
+        return Err("invalid invoice id in cursor");
+    }
+    let ts = DateTime::parse_from_rfc3339(ts_part)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| "invalid timestamp in cursor")?;
+    Ok((ts, id_part.to_string()))
+}
+
+/// `GET /v1/billing/usage`: return cycle-windowed metered usage, quota utilization,
+/// and estimated cost for the authenticated tenant.
+async fn get_usage_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+    Query(query): Query<UsageQuery>,
+) -> axum::response::Response {
+    let caller = match authenticate_caller(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+    };
+    if let Some(resp) = check_rate_limit(&state, &caller.tenant_id) {
+        return resp;
+    }
+    if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
+        if hdr_tenant != caller.tenant_id {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "cross-tenant billing usage access is forbidden"})),
+            )
+                .into_response();
+        }
+    }
+
+    let granularity = match query.granularity.as_deref().unwrap_or("day") {
+        "day" => "day",
+        "month" => "month",
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "granularity must be 'day' or 'month'"})),
+            )
+                .into_response();
+        }
+    };
+    let monthly = granularity == "month";
+
+    let (default_from, default_to) = current_utc_month_window(Utc::now());
+    let from = match query.from.as_deref() {
+        Some(raw) => match parse_window_bound(raw, false) {
+            Ok(dt) => dt,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("invalid 'from' parameter: {msg}")})),
+                )
+                    .into_response();
+            }
+        },
+        None => default_from,
+    };
+    let to = match query.to.as_deref() {
+        Some(raw) => match parse_window_bound(raw, true) {
+            Ok(dt) => dt,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("invalid 'to' parameter: {msg}")})),
+                )
+                    .into_response();
+            }
+        },
+        None => default_to,
+    };
+    if from >= to {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "'from' must be strictly earlier than 'to'"})),
+        )
+            .into_response();
+    }
+
+    let account = if let Some(pool) = &state.pool {
+        match db::get_tenant_account(pool, &caller.tenant_id).await {
+            Ok(Some(acc)) => Some(acc),
+            Ok(None) => state.ledger.get_account(&caller.tenant_id),
+            Err(err) => {
+                tracing::error!(tenant_id = %caller.tenant_id, error = %err, "postgres account lookup failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "failed to load tenant billing account"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        state.ledger.get_account(&caller.tenant_id)
+    };
+
+    let buckets = if let Some(pool) = &state.pool {
+        match db::query_meter_usage_buckets(pool, &caller.tenant_id, from, to, monthly).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::error!(tenant_id = %caller.tenant_id, error = %err, "postgres usage lookup failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "failed to query tenant metered usage"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        state
+            .ledger
+            .meter_usage_buckets_for_tenant(&caller.tenant_id, from, to, monthly)
+            .into_iter()
+            .map(|(bucket, units)| db::UsageBucket { bucket, units })
+            .collect()
+    };
+
+    let total_units: u64 = buckets.iter().map(|b| b.units).sum();
+    let plan = account
+        .as_ref()
+        .and_then(|acc| state.plans.iter().find(|p| p.plan_tier == acc.plan_tier));
+
+    let included_units = plan.map(|p| p.included_units).unwrap_or(0);
+    let overage_units = total_units.saturating_sub(included_units);
+    let quota_utilization_pct = if included_units > 0 {
+        ((total_units as f64 / included_units as f64) * 10_000.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let monthly_base_minor = plan.map(|p| p.monthly_base_minor).unwrap_or(0);
+    let unit_price_minor = plan
+        .map(|p| p.unit_price_minor)
+        .unwrap_or(state.stripe_config.unit_price_minor);
+    let overage_cost_minor = i64::try_from(overage_units)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(unit_price_minor);
+    let estimated_cost_minor = if plan.is_some() {
+        monthly_base_minor.saturating_add(overage_cost_minor)
+    } else {
+        i64::try_from(total_units)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(unit_price_minor)
+    };
+    let currency = plan
+        .map(|p| p.currency.clone())
+        .unwrap_or_else(|| state.stripe_config.currency.clone());
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema": "arkhe-billing-usage/v1",
+            "tenant_id": caller.tenant_id,
+            "plan_tier": account.as_ref().map(|a| a.plan_tier.as_str()),
+            "plan_name": plan.map(|p| p.name.as_str()),
+            "status": account.as_ref().map(|a| a.status.as_str()).unwrap_or("unconfigured"),
+            "granularity": granularity,
+            "from": from.to_rfc3339(),
+            "to": to.to_rfc3339(),
+            "currency": currency,
+            "total_units": total_units,
+            "included_units": included_units,
+            "overage_units": overage_units,
+            "quota_utilization_pct": quota_utilization_pct,
+            "monthly_base_minor": monthly_base_minor,
+            "unit_price_minor": unit_price_minor,
+            "overage_cost_minor": overage_cost_minor,
+            "estimated_cost_minor": estimated_cost_minor,
+            "buckets": buckets,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /v1/billing/invoices`: return paginated settled and open invoices for the
+/// authenticated tenant under PostgreSQL `FORCE ROW LEVEL SECURITY`.
+async fn list_invoices_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+    Query(query): Query<InvoicesQuery>,
+) -> axum::response::Response {
+    let caller = match authenticate_caller(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+    };
+    if let Some(resp) = check_rate_limit(&state, &caller.tenant_id) {
+        return resp;
+    }
+    if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
+        if hdr_tenant != caller.tenant_id {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "cross-tenant billing invoice access is forbidden"})),
+            )
+                .into_response();
+        }
+    }
+
+    let limit = query.limit.unwrap_or(20);
+    if limit == 0 || limit > 100 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "limit must be between 1 and 100"})),
+        )
+            .into_response();
+    }
+
+    let cursor = match query.cursor.as_deref() {
+        Some(raw) => match parse_invoice_cursor(raw) {
+            Ok(parsed) => Some(parsed),
+            Err(msg) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+            }
+        },
+        None => None,
+    };
+
+    let (invoices, has_more) = if let Some(pool) = &state.pool {
+        let cursor_ref = cursor.as_ref().map(|(ts, id)| (*ts, id.as_str()));
+        match db::list_tenant_invoices(pool, &caller.tenant_id, i64::from(limit), cursor_ref).await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::error!(tenant_id = %caller.tenant_id, error = %err, "postgres invoice lookup failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "failed to query tenant invoices"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        let mut items: Vec<db::InvoiceRecord> = state
+            .ledger
+            .list_invoices_for_tenant(&caller.tenant_id)
+            .into_iter()
+            .map(|inv| {
+                let updated_at = inv.settled_at.unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+                db::InvoiceRecord {
+                    stripe_invoice_id: inv.stripe_invoice_id,
+                    tenant_id: inv.tenant_id,
+                    stripe_customer_id: inv.stripe_customer_id,
+                    stripe_payment_intent_id: inv.stripe_payment_intent_id,
+                    status: inv.status,
+                    collects_payment: inv.collects_payment,
+                    currency: inv.currency,
+                    total_minor: inv.total_minor,
+                    settled_at: inv.settled_at,
+                    updated_at,
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            let a_key = (a.settled_at.unwrap_or(a.updated_at), &a.stripe_invoice_id);
+            let b_key = (b.settled_at.unwrap_or(b.updated_at), &b.stripe_invoice_id);
+            b_key.cmp(&a_key)
+        });
+        if let Some((cursor_ts, cursor_id)) = &cursor {
+            items.retain(|item| {
+                let ts = item.settled_at.unwrap_or(item.updated_at);
+                (ts, item.stripe_invoice_id.as_str()) < (*cursor_ts, cursor_id.as_str())
+            });
+        }
+        let max_len = limit as usize;
+        let more = items.len() > max_len;
+        if more {
+            items.truncate(max_len);
+        }
+        (items, more)
+    };
+
+    let next_cursor = if has_more {
+        invoices.last().map(|inv| {
+            encode_invoice_cursor(
+                inv.settled_at.unwrap_or(inv.updated_at),
+                &inv.stripe_invoice_id,
+            )
+        })
+    } else {
+        None
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema": "arkhe-billing-invoices/v1",
+            "tenant_id": caller.tenant_id,
+            "invoices": invoices,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
         })),
     )
         .into_response()
@@ -1333,7 +1691,7 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
-            payment_links: Default::default(),
+            payment_links: BTreeMap::new(),
             customer_portal_url: None,
         };
         BillingAppState {
@@ -1674,7 +2032,7 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
-            payment_links: Default::default(),
+            payment_links: BTreeMap::new(),
             customer_portal_url: None,
         };
         let metrics = Arc::new(BillingMetrics::default());
@@ -1794,7 +2152,7 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
-            payment_links: Default::default(),
+            payment_links: BTreeMap::new(),
             customer_portal_url: None,
         };
         let ev = LedgerMeterEvent::new_now(
@@ -1991,7 +2349,7 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
-            payment_links: Default::default(),
+            payment_links: BTreeMap::new(),
             customer_portal_url: None,
         };
         let metrics = Arc::new(BillingMetrics::default());
@@ -2020,5 +2378,253 @@ mod tests {
         let report2 = worker.flush_once().await;
         assert_eq!(report2.flushed, 0);
         assert_eq!(mock_stripe.meter_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn usage_and_invoices_endpoints_enforce_cycle_window_pagination_and_tenant_isolation() {
+        let idp_seed = [0x51u8; 32];
+        let kms_seed = [0x52u8; 32];
+        let mock_stripe = Arc::new(MockStripeClient::default());
+        let state = test_state(idp_seed, kms_seed, mock_stripe);
+
+        // Seed acme Pro account, meter events across two cycles, and two settled invoices.
+        state
+            .ledger
+            .upsert_account(arkhe_platform::TenantBillingAccount {
+                tenant_id: "acme".into(),
+                stripe_customer_id: "cus_acme_usage".into(),
+                stripe_subscription_id: Some("sub_acme_usage".into()),
+                plan_tier: "pro".into(),
+                status: "active".into(),
+                updated_at: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+            })
+            .unwrap();
+
+        let dec_02 = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+        let dec_05 = Utc.with_ymd_and_hms(2026, 12, 5, 14, 30, 0).unwrap();
+        let nov_18 = Utc.with_ymd_and_hms(2026, 11, 18, 9, 0, 0).unwrap();
+
+        for (idx, ts) in [dec_02, dec_02, dec_05, nov_18].into_iter().enumerate() {
+            state
+                .ledger
+                .record_event(LedgerMeterEvent {
+                    tenant_id: "acme".into(),
+                    seat: "acme-prod".into(),
+                    idempotency_key: format!("idem-u-{idx}"),
+                    receipt_id: format!("{:064x}", idx + 1),
+                    overall: "PASS".into(),
+                    units: 1,
+                    recorded_at: ts,
+                    stripe_usage_record_id: None,
+                })
+                .unwrap();
+        }
+        // Record an event for beta so we can verify cross-tenant isolation.
+        state
+            .ledger
+            .record_event(LedgerMeterEvent {
+                tenant_id: "beta".into(),
+                seat: "beta-prod".into(),
+                idempotency_key: "idem-beta-1".into(),
+                receipt_id: "cc".repeat(32),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at: dec_02,
+                stripe_usage_record_id: None,
+            })
+            .unwrap();
+
+        // Settle two invoices for acme via webhook ledger API (total_minor = 4 units * 25 = 100).
+        let inv_nov_ts = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+        let inv_dec_ts = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        for (ev_id, inv_id, paid_at) in [
+            ("evt_inv_1", "in_acme_nov", inv_nov_ts),
+            ("evt_inv_2", "in_acme_dec", inv_dec_ts),
+        ] {
+            state
+                .ledger
+                .apply_webhook(
+                    &arkhe_platform::StripeWebhookEvent {
+                        id: ev_id.into(),
+                        event_type: "invoice.paid".into(),
+                        data: arkhe_platform::StripeWebhookInvoiceData {
+                            stripe_invoice_id: inv_id.into(),
+                            stripe_customer_id: "cus_acme_usage".into(),
+                            stripe_payment_intent_id: Some(format!("pi_{inv_id}")),
+                            tenant_id: "acme".into(),
+                            currency: "USD".into(),
+                            amount_paid_minor: 100,
+                            paid_at: Some(paid_at),
+                            ..Default::default()
+                        },
+                    },
+                    &state.stripe_config,
+                )
+                .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+
+        let now = now_unix();
+        let make_jwt = |tenant: &str| {
+            format!(
+                "Bearer {}",
+                sign_oidc_jwt(
+                    "idp-1",
+                    &OidcClaims {
+                        iss: "https://idp.arkhe.cloud".into(),
+                        aud: "arkhe-billing-api".into(),
+                        sub: format!("user-{tenant}"),
+                        jti: format!("jti-{tenant}-usage"),
+                        iat: now - 10,
+                        nbf: Some(now - 10),
+                        exp: now + 600,
+                        tenant: tenant.into(),
+                        seat: format!("{tenant}-prod"),
+                        roles: vec!["billing_admin".into()],
+                    },
+                    idp_seed
+                )
+                .unwrap()
+            )
+        };
+        let jwt_acme = make_jwt("acme");
+        let jwt_beta = make_jwt("beta");
+
+        let parse_json = |raw: &str| -> Value {
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or(raw);
+            serde_json::from_str(body).unwrap()
+        };
+
+        // 1. Cycle-windowed daily usage for December 2026 returns 3 units (2 on Dec 2, 1 on Dec 5).
+        let (st, raw) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/usage?from=2026-12-01&to=2026-12-31&granularity=day",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200, "{raw}");
+        let body = parse_json(&raw);
+        assert_eq!(body["schema"], "arkhe-billing-usage/v1");
+        assert_eq!(body["tenant_id"], "acme");
+        assert_eq!(body["plan_tier"], "pro");
+        assert_eq!(body["total_units"], 3);
+        assert_eq!(body["included_units"], 100_000);
+        assert_eq!(body["monthly_base_minor"], 29_900);
+        assert_eq!(body["estimated_cost_minor"], 29_900);
+        assert_eq!(body["buckets"].as_array().unwrap().len(), 2);
+        assert_eq!(body["buckets"][0]["bucket"], "2026-12-02");
+        assert_eq!(body["buckets"][0]["units"], 2);
+        assert_eq!(body["buckets"][1]["bucket"], "2026-12-05");
+        assert_eq!(body["buckets"][1]["units"], 1);
+
+        // 2. Monthly granularity across Nov-Dec returns 2 monthly buckets.
+        let (st_m, raw_m) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/usage?from=2026-11-01&to=2026-12-31&granularity=month",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(st_m, 200, "{raw_m}");
+        let body_m = parse_json(&raw_m);
+        assert_eq!(body_m["total_units"], 4);
+        assert_eq!(body_m["buckets"][0]["bucket"], "2026-11");
+        assert_eq!(body_m["buckets"][0]["units"], 1);
+        assert_eq!(body_m["buckets"][1]["bucket"], "2026-12");
+        assert_eq!(body_m["buckets"][1]["units"], 3);
+
+        // 3. Invalid granularity or inverted range returns 400.
+        let (st_bad_g, _) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/usage?granularity=hour",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(st_bad_g, 400);
+
+        let (st_bad_range, _) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/usage?from=2026-12-20&to=2026-12-10",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(st_bad_range, 400);
+
+        // 4. Cross-tenant X-Arkhe-Tenant header is rejected with 403 on both endpoints.
+        let (st_spoof_u, _) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/usage",
+            &[("Authorization", &jwt_beta), ("X-Arkhe-Tenant", "acme")],
+            b"",
+        )
+        .await;
+        assert_eq!(st_spoof_u, 403);
+
+        let (st_spoof_i, _) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/invoices",
+            &[("Authorization", &jwt_beta), ("X-Arkhe-Tenant", "acme")],
+            b"",
+        )
+        .await;
+        assert_eq!(st_spoof_i, 403);
+
+        // 5. Paginated invoices for acme return newest first, and beta sees empty list.
+        let (st_inv1, raw_inv1) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/invoices?limit=1",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(st_inv1, 200, "{raw_inv1}");
+        let inv1 = parse_json(&raw_inv1);
+        assert_eq!(inv1["schema"], "arkhe-billing-invoices/v1");
+        assert_eq!(inv1["invoices"].as_array().unwrap().len(), 1);
+        assert_eq!(inv1["invoices"][0]["stripe_invoice_id"], "in_acme_dec");
+        assert_eq!(inv1["has_more"], true);
+        let cursor = inv1["next_cursor"].as_str().unwrap();
+
+        let (st_inv2, raw_inv2) = raw_http(
+            addr,
+            "GET",
+            &format!("/v1/billing/invoices?limit=1&cursor={cursor}"),
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(st_inv2, 200, "{raw_inv2}");
+        let inv2 = parse_json(&raw_inv2);
+        assert_eq!(inv2["invoices"].as_array().unwrap().len(), 1);
+        assert_eq!(inv2["invoices"][0]["stripe_invoice_id"], "in_acme_nov");
+        assert_eq!(inv2["has_more"], false);
+        assert!(inv2["next_cursor"].is_null());
+
+        let (st_inv_beta, raw_inv_beta) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/invoices",
+            &[("Authorization", &jwt_beta)],
+            b"",
+        )
+        .await;
+        assert_eq!(st_inv_beta, 200, "{raw_inv_beta}");
+        let inv_beta = parse_json(&raw_inv_beta);
+        assert_eq!(inv_beta["invoices"].as_array().unwrap().len(), 0);
     }
 }
