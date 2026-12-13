@@ -128,6 +128,29 @@ impl Halo2ZkmlBackend {
     }
 }
 
+/// Provador auxiliar de conveniência para gerar envelopes Halo2-KZG vinculados aos digests públicos.
+#[cfg(feature = "zkml-halo2")]
+pub struct Halo2KzgZkmlProver;
+
+#[cfg(feature = "zkml-halo2")]
+impl Halo2KzgZkmlProver {
+    pub fn prove(
+        model_commitment: &Digest32,
+        input_digest: &Digest32,
+        output_digest: &Digest32,
+    ) -> Result<ZkmlProof, ZkmlError> {
+        let vk_digest = arkhe_core::hash_blake3(b"arkhe-spice:halo2-kzg:default-vk:v1");
+        let commitment_bytes = b"arkhe-halo2-kzg-commitment-v1!!!";
+        Ok(Halo2ZkmlBackend::generate_proof(
+            vk_digest,
+            *model_commitment,
+            *input_digest,
+            *output_digest,
+            commitment_bytes,
+        ))
+    }
+}
+
 #[cfg(feature = "zkml-halo2")]
 impl ZkmlBackend for Halo2ZkmlBackend {
     fn verify(
@@ -356,23 +379,23 @@ impl ZkmlVerifier {
     pub fn new() -> Self {
         #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
         {
-            return Self {
+            Self {
                 backend: Box::new(CompositeZkmlBackend::default()),
-            };
+            }
         }
 
         #[cfg(all(feature = "zkml-halo2", not(feature = "zkml-risc0")))]
         {
-            return Self {
+            Self {
                 backend: Box::new(Halo2ZkmlBackend::default()),
-            };
+            }
         }
 
         #[cfg(all(feature = "zkml-risc0", not(feature = "zkml-halo2")))]
         {
-            return Self {
+            Self {
                 backend: Box::new(Risc0ZkmlBackend::default()),
-            };
+            }
         }
 
         #[cfg(not(any(feature = "zkml-halo2", feature = "zkml-risc0")))]

@@ -161,8 +161,12 @@ impl PaymentChannel {
         evm_binding: EvmBinding,
     ) -> Self {
         let channel_id = Digest32::new(evm_binding.channel_id);
+        let chain_id = evm_binding.chain_id;
+        let verifying_contract = evm_binding.verifying_contract;
         Self {
             channel_id,
+            chain_id,
+            verifying_contract,
             sender,
             sender_pubkey,
             recipient,
@@ -183,6 +187,8 @@ impl PaymentChannel {
             return Err(ChannelError::ChannelAlreadyActive);
         }
         self.channel_id = Digest32::new(evm_binding.channel_id);
+        self.chain_id = evm_binding.chain_id;
+        self.verifying_contract = evm_binding.verifying_contract;
         self.evm_binding = Some(evm_binding);
         Ok(())
     }
@@ -252,8 +258,13 @@ impl PaymentChannel {
             None
         };
 
-        let canonical_payload =
-            StreamingSettlement::canonical_payload(&self.channel_id, next_settled, next_nonce);
+        let canonical_payload = StreamingSettlement::canonical_payload(
+            self.chain_id,
+            &self.verifying_contract,
+            &self.channel_id,
+            next_settled,
+            next_nonce,
+        );
         let settlement_digest = arkhe_core::hash_blake3(&canonical_payload);
         let signature = sender_keypair.sign(&canonical_payload);
 
@@ -337,8 +348,14 @@ pub struct StreamingSettlement {
 
 impl StreamingSettlement {
     /// Retorna os bytes canônicos com separação de domínio assinados pelo remetente.
-    pub fn canonical_payload(channel_id: &Digest32, cumulative_amount: u64, nonce: u64) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(SETTLEMENT_DOMAIN.len() + 32 + 8 + 8);
+    pub fn canonical_payload(
+        chain_id: u64,
+        verifying_contract: &[u8; 20],
+        channel_id: &Digest32,
+        cumulative_amount: u64,
+        nonce: u64,
+    ) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(SETTLEMENT_DOMAIN.len() + 8 + 20 + 32 + 8 + 8);
         payload.extend_from_slice(SETTLEMENT_DOMAIN);
         payload.extend_from_slice(&chain_id.to_be_bytes());
         payload.extend_from_slice(verifying_contract);

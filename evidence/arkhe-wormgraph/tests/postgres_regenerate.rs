@@ -4,7 +4,7 @@ use arkhe_core::{
 };
 use arkhe_sql::mmr::profile::PROFILE_DIGEST_HEX;
 use arkhe_wormgraph::{
-    anchor::{CheckpointTrust, SignedCheckpoint, SignedCheckpointAnchor},
+    anchor::{CheckpointTrust, SignedCheckpoint, SignedCheckpointAnchor, WitnessQuorumTrust},
     postgres::PgWormGraph,
     regenerate::{
         rebuild, regenerate_anchored, RegenerationLimits, RegenerationStatus, DEFAULT_STREAM_ID,
@@ -95,8 +95,14 @@ async fn postgres_source_and_anchored_checkpoint_round_trip() {
     assert_eq!(loaded.peaks, snapshot.peaks);
 
     let key = SigningKey::from_bytes(&[11u8; 32]);
+    let witness_key_1 = SigningKey::from_bytes(&[19u8; 32]);
+    let witness_key_2 = SigningKey::from_bytes(&[20u8; 32]);
     let mut signed = SignedCheckpoint::from_binding(&loaded, [12u8; 32], 1_500, String::new());
     signed.signature_hex = hex::encode(key.sign(&signed.signing_bytes()).to_bytes());
+    signed.witness_signatures = vec![
+        signed.sign_witness(&witness_key_1),
+        signed.sign_witness(&witness_key_2),
+    ];
     let anchor = SignedCheckpointAnchor::new(
         CheckpointTrust {
             log_id: [12u8; 32],
@@ -108,9 +114,14 @@ async fn postgres_source_and_anchored_checkpoint_round_trip() {
             earliest_issued_at: 1_000,
             latest_issued_at: 2_000,
             rotated_keys: vec![],
-            witness_quorum: None,
+            witness_quorum: Some(WitnessQuorumTrust {
+                witness_public_keys: vec![
+                    witness_key_1.verifying_key().to_bytes(),
+                    witness_key_2.verifying_key().to_bytes(),
+                ],
+                threshold: 2,
+            }),
             timestamp_trust: None,
-            rotated_keys: vec![],
             timestamp_authority: None,
         },
         signed,

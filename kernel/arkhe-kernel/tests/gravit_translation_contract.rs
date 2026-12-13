@@ -232,7 +232,11 @@ async fn authorize(c: &Candidate, store: &TestAdmission, allow: bool) -> Authori
     ContainmentGate::with_capability_gate(
         TestPolicy(allow),
         arkhe_gate::Gate {
-            capabilities: vec![arkhe_kernel::capability_for_intent(&c.intent, &pol, u64::MAX)],
+            capabilities: vec![arkhe_kernel::capability_for_intent(
+                &c.intent,
+                &pol,
+                u64::MAX,
+            )],
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
