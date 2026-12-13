@@ -32,6 +32,7 @@ function invitation(token) {
   check(typeof token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(token), 400, 'Convite inválido ou indisponível.');
   const row = db().prepare('SELECT * FROM credential_invitations WHERE token_hash=?').get(sha256(token));
   check(row && !row.consumed_at, 400, 'Convite inválido ou indisponível.');
+  check(!row.revoked_at, 410, 'Este convite foi revogado pela governança.');
   check(row.expires_at > Date.now(), 410, 'Este convite expirou. Solicite outro à governança.');
   return row;
 }
@@ -86,11 +87,32 @@ export function requestCredential(input) {
 function publicRequest(row) {
   return { id: row.id, email: row.email, name: row.name, role: row.role, publicKey: row.public_key, fingerprint: keyFingerprint(row.public_key), createdAt: row.created_at, status: row.status, reviewedBy: row.reviewed_by, reviewedAt: row.reviewed_at };
 }
+export function revokeInvitation(user, id) {
+  owner(user);
+  return transaction(() => {
+    const row = db().prepare('SELECT * FROM credential_invitations WHERE id=?').get(id);
+    check(row, 404, 'Convite não encontrado.');
+    check(!row.consumed_at, 409, 'Este convite já foi utilizado.');
+    check(!row.revoked_at, 409, 'Este convite já foi revogado.');
+    check(row.expires_at > Date.now(), 409, 'Este convite já expirou.');
+    const revokedAt = new Date().toISOString();
+    db().prepare('UPDATE credential_invitations SET expires_at=0, revoked_at=? WHERE id=?').run(revokedAt, id);
+    appendEvent(user.id, 'credential-invitation-revoked', resource(id), { email: row.email, role: row.role, revokedAt });
+    return { id: row.id, email: row.email, role: row.role, status: 'revoked', revokedAt };
+  });
+}
 export function credentialOverview(user) {
   owner(user);
+  const now = Date.now();
+  const invitations = db().prepare(
+    'SELECT id,email,role,created_at AS createdAt,expires_at AS expiresAt,consumed_at AS consumedAt,revoked_at AS revokedAt FROM credential_invitations ORDER BY created_at DESC LIMIT 100'
+  ).all().map(row => ({
+    ...row,
+    status: row.consumedAt ? 'consumed' : row.revokedAt ? 'revoked' : row.expiresAt > now ? 'pending' : 'expired',
+  }));
   return {
     requests: db().prepare('SELECT * FROM credential_requests ORDER BY created_at DESC LIMIT 200').all().map(publicRequest),
-    invitations: db().prepare('SELECT id,email,role,created_at AS createdAt,expires_at AS expiresAt,consumed_at AS consumedAt FROM credential_invitations ORDER BY created_at DESC LIMIT 100').all(),
+    invitations,
   };
 }
 function pending(id, verifyPossession = true) {

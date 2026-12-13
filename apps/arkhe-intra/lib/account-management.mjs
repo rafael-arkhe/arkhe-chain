@@ -3,6 +3,7 @@ import {accounts,publicUser} from './auth.mjs';
 import {stateHash} from './account-state.mjs';
 import {db,transaction,appendEvent} from './store.mjs';
 import {verifySignature} from './crypto.mjs';
+import {keyFingerprint} from './credentials.mjs';
 const check=(condition,status,message)=>{if(!condition)throw Object.assign(new Error(message),{status});};
 const owner=user=>check(user?.role==='owner',403,'Esta ação exige governança.');
 function target(id) {const user=accounts().find(user=>user.id===id);check(user,404,'Conta não encontrada.');check(user.role!=='owner',403,'Raízes de governança exigem recuperação operacional independente.');return user;}
@@ -12,7 +13,7 @@ function normalizeKey(value) {
 }
 export function accountOverview(user) {
  owner(user);
- return {accounts:accounts().map(account=>({...publicUser(account),revision:account.revision,status:account.revoked?'revoked':'active'})),recoveryRequests:db().prepare("SELECT id,target_id AS targetId,revision,public_key AS publicKey,status FROM account_recovery_requests WHERE status='pending'").all()};
+ return {accounts:accounts().map(account=>({...publicUser(account),fingerprint:keyFingerprint(account.publicKey),revision:account.revision,status:account.revoked?'revoked':'active'})),recoveryRequests:db().prepare("SELECT id,target_id AS targetId,revision,public_key AS publicKey,status FROM account_recovery_requests WHERE status='pending'").all()};
 }
 function grant(token) {
  check(typeof token==='string'&&/^[A-Za-z0-9_-]{43}$/.test(token),400,'Recuperação inválida ou expirada.');
