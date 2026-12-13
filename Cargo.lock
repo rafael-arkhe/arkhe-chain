@@ -249,6 +249,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-rag",
  "arkhe-runtime",
+ "arkhe-supervisor",
  "arkhe-verify-core",
  "arkhe-wormgraph",
  "async-trait",
@@ -313,6 +314,7 @@ dependencies = [
  "arkhe-kernel",
  "arkhe-sql",
  "arkhe-state",
+ "arkhe-supervisor",
  "async-trait",
  "blake3",
  "clap",
@@ -323,6 +325,8 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -529,8 +533,11 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-p2p-core",
  "chrono",
+ "hex",
+ "k256 0.13.4",
  "serde",
  "serde_json",
+ "sha3",
  "thiserror 2.0.21",
 ]
 
@@ -588,6 +595,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -799,9 +808,12 @@ dependencies = [
  "arkhe-wormgraph",
  "async-trait",
  "axum 0.8.9",
+ "axum-prometheus",
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
+ "metrics",
+ "metrics-exporter-prometheus",
  "rcgen 0.14.12",
  "reqwest 0.12.28",
  "rustls",
@@ -814,6 +826,8 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower 0.5.3",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -832,6 +846,8 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -883,6 +899,15 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-supervisor"
+version = "0.1.0"
+dependencies = [
+ "metrics",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4107,6 +4132,8 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
