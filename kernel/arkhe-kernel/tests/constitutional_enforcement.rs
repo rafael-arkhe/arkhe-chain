@@ -207,7 +207,7 @@ fn admitted_fixture(
         });
     }
 
-    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
     (
         intent,
         worker,

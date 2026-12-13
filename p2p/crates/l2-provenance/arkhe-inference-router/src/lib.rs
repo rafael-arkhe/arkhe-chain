@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_afir::verifier::{
@@ -156,13 +156,20 @@ impl VerifiedInference {
     }
 }
 
-pub struct SemanticInferenceRouter {
+struct RouterState {
     chain: InferenceChain,
     tee_verifier: Arc<dyn TeeVerifierBackend>,
     zkml_verifier: Arc<ZkmlVerifier>,
     trusted_afir_keys: Arc<[MlDsa65PublicKey]>,
     replay_guard: Option<AfirReplayGuard>,
+}
+
+pub struct SemanticInferenceRouter {
+    tee_verifier: Arc<dyn TeeVerifierBackend>,
+    zkml_verifier: Arc<ZkmlVerifier>,
+    trusted_afir_keys: Arc<[MlDsa65PublicKey]>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    state: RwLock<RouterState>,
 }
 
 fn verify_afir_stateless(
@@ -214,6 +221,25 @@ fn system_unix_secs() -> u64 {
 }
 
 impl SemanticInferenceRouter {
+    fn new_state() -> RwLock<RouterState> {
+        RwLock::new(RouterState {
+            chain: InferenceChain::new(),
+            replay_guard: None,
+        })
+    }
+
+    fn read_state(&self) -> RwLockReadGuard<'_, RouterState> {
+        self.state
+            .read()
+            .expect("trava de leitura do estado do roteador envenenada")
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, RouterState> {
+        self.state
+            .write()
+            .expect("trava de escrita do estado do roteador envenenada")
+    }
+
     pub fn new() -> Self {
         Self {
             chain: InferenceChain::new(),
@@ -222,6 +248,7 @@ impl SemanticInferenceRouter {
             trusted_afir_keys: Arc::from([]),
             replay_guard: None,
             clock: Arc::new(system_unix_secs),
+            state: Self::new_state(),
         }
     }
 
@@ -239,8 +266,10 @@ impl SemanticInferenceRouter {
             trusted_afir_keys: Vec::new(),
             replay_guard: None,
             clock: Arc::new(system_unix_secs),
+            state: Self::new_state(),
         }
     }
+
     pub fn with_verifiers(tee_verifier: TeeQuoteVerifier, zkml_verifier: ZkmlVerifier) -> Self {
         Self {
             chain: InferenceChain::new(),
@@ -249,6 +278,7 @@ impl SemanticInferenceRouter {
             trusted_afir_keys: Arc::from([]),
             replay_guard: None,
             clock: Arc::new(system_unix_secs),
+            state: Self::new_state(),
         }
     }
 
@@ -263,6 +293,7 @@ impl SemanticInferenceRouter {
             trusted_afir_keys: Arc::from([]),
             replay_guard: None,
             clock: Arc::new(system_unix_secs),
+            state: Self::new_state(),
         }
     }
 
@@ -273,7 +304,10 @@ impl SemanticInferenceRouter {
 
     /// Habilita proteção contra replay e validação de janela temporal para recibos AFiR.
     pub fn with_replay_policy(mut self, policy: ReplayPolicy) -> Self {
-        self.replay_guard = Some(AfirReplayGuard::new(policy));
+        self.state
+            .get_mut()
+            .expect("trava do estado do roteador envenenada")
+            .replay_guard = Some(AfirReplayGuard::new(policy));
         self
     }
 
@@ -283,7 +317,10 @@ impl SemanticInferenceRouter {
         policy: ReplayPolicy,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Self {
-        self.replay_guard = Some(AfirReplayGuard::new(policy));
+        self.state
+            .get_mut()
+            .expect("trava do estado do roteador envenenada")
+            .replay_guard = Some(AfirReplayGuard::new(policy));
         self.clock = Arc::new(clock);
         self
     }
@@ -301,7 +338,23 @@ impl SemanticInferenceRouter {
     /// Computes the candidate `inference_root` for the next step without mutating
     /// the underlying [`InferenceChain`].
     pub fn preview_next_root(&self, input_digest: Digest32, output_digest: Digest32) -> Digest32 {
-        self.chain.preview_append_root(input_digest, output_digest)
+        self.read_state()
+            .chain
+            .preview_append_root(input_digest, output_digest)
+    }
+
+    /// Calcula atomicamente a raiz candidata `inference_root` e o tamanho atual da cadeia
+    /// sob a mesma trava compartilhada de leitura.
+    pub fn preview_next_root_with_len(
+        &self,
+        input_digest: Digest32,
+        output_digest: Digest32,
+    ) -> (Digest32, usize) {
+        let state = self.read_state();
+        (
+            state.chain.preview_append_root(input_digest, output_digest),
+            state.chain.len(),
+        )
     }
 
     /// Captura um snapshot leve contendo `expected_chain_len`, `candidate_root` e alças `Arc`
@@ -385,20 +438,55 @@ impl SemanticInferenceRouter {
         Ok(())
     }
 
+    fn commit_verified_step(
+        &self,
+        expected_chain_len: usize,
+        candidate_root: Digest32,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        is_root_bound: bool,
+        verified_artifact: &VerifiedProofArtifact,
+    ) -> Result<Digest32, RoutingError> {
+        let mut state = self.write_state();
+
+        if is_root_bound && state.chain.len() != expected_chain_len {
+            return Err(RoutingError::StaleChainHead {
+                expected_len: expected_chain_len,
+                actual_len: state.chain.len(),
+            });
+        }
+
+        if let VerifiedProofArtifact::Afir(receipt) = verified_artifact {
+            if let Some(ref mut guard) = state.replay_guard {
+                let now_secs = (self.clock)();
+                guard.check_and_record(receipt, now_secs)?;
+            }
+        }
+
+        let committed_root = state.chain.append_step(input_digest, output_digest);
+        if is_root_bound {
+            debug_assert_eq!(committed_root, candidate_root);
+        }
+        Ok(committed_root)
+    }
+
     /// Verify `proof` against the candidate `inference_root` and, only if verification
     /// succeeds, append the step to `InferenceChain` and emit a [`RoutedInferenceEnvelope`].
     pub fn route_inference(
-        &mut self,
+        &self,
         session_id: &str,
         input_digest: Digest32,
         output_digest: Digest32,
         proof: AttestationProof,
     ) -> Result<RoutedInferenceEnvelope, RoutingError> {
-        let candidate_root = self.chain.preview_append_root(input_digest, output_digest);
+        // Fase 1: captura instantânea sob trava curta de leitura
+        let (expected_chain_len, candidate_root) =
+            self.snapshot_candidate_root(input_digest, output_digest);
 
-        let (route, verified_artifact) = match proof {
+        // Fase 2: verificação sem manter nenhuma trava
+        let (route, verified_artifact, is_root_bound) = match proof {
             AttestationProof::Afir(receipt) => {
-                self.verify_afir_bindings(
+                self.verify_afir_stateless(
                     &receipt,
                     session_id,
                     &input_digest,
@@ -408,6 +496,7 @@ impl SemanticInferenceRouter {
                 (
                     ProvenanceRoute::AfirDefault,
                     VerifiedProofArtifact::Afir(receipt),
+                    true,
                 )
             }
             AttestationProof::Tee(quote) => {
@@ -415,6 +504,7 @@ impl SemanticInferenceRouter {
                 (
                     ProvenanceRoute::TeeAccelerated,
                     VerifiedProofArtifact::Tee(Box::new(verified)),
+                    true,
                 )
             }
             AttestationProof::Zkml(zkml_proof) => {
@@ -423,6 +513,7 @@ impl SemanticInferenceRouter {
                 (
                     ProvenanceRoute::ZkmlCertified,
                     VerifiedProofArtifact::Zkml(zkml_proof),
+                    false,
                 )
             }
             AttestationProof::DualTeeZkml {
@@ -440,12 +531,20 @@ impl SemanticInferenceRouter {
                         tee: Box::new(verified_tee),
                         zkml: zkml_proof,
                     },
+                    true,
                 )
             }
         };
 
-        let committed_root = self.chain.append_step(input_digest, output_digest);
-        debug_assert_eq!(committed_root, candidate_root);
+        // Fase 3: validação otimista e efetivação sob trava curta de escrita
+        let committed_root = self.commit_verified_step(
+            expected_chain_len,
+            candidate_root,
+            input_digest,
+            output_digest,
+            is_root_bound,
+            &verified_artifact,
+        )?;
 
         Ok(RoutedInferenceEnvelope {
             route,
@@ -456,10 +555,10 @@ impl SemanticInferenceRouter {
     }
 
     /// Async variant of [`Self::route_inference`] for callers running inside a Tokio runtime.
-    /// Offloads heavy ZKML SNARK verification via `tokio::task::spawn_blocking` so it never
-    /// blocks consensus or P2P I/O tasks.
+    /// Offloads heavy ZKML SNARK verification via `tokio::task::spawn_blocking` and executes
+    /// verification lock-free in three phases (snapshot -> verify -> optimistic commit).
     pub async fn route_inference_async(
-        &mut self,
+        &self,
         session_id: &str,
         input_digest: Digest32,
         output_digest: Digest32,
@@ -479,7 +578,7 @@ impl SemanticInferenceRouter {
     /// Mandatory critical-inference entrypoint: rejects any single-layer proof and requires
     /// [`AttestationProof::DualTeeZkml`] (both Intel TDX attestation AND real ZKML SNARK).
     pub async fn route_critical_inference_async(
-        &mut self,
+        &self,
         session_id: &str,
         input_digest: Digest32,
         output_digest: Digest32,
@@ -495,11 +594,17 @@ impl SemanticInferenceRouter {
     }
 
     pub fn current_inference_root(&self) -> Digest32 {
-        self.chain.compute_root()
+        self.read_state().chain.compute_root()
     }
 
     pub fn chain_len(&self) -> usize {
-        self.chain.len()
+        self.read_state().chain.len()
+    }
+
+    /// Captura atomicamente `(inference_root, chain_len)` sob a mesma trava compartilhada de leitura.
+    pub fn chain_snapshot(&self) -> (Digest32, usize) {
+        let state = self.read_state();
+        (state.chain.compute_root(), state.chain.len())
     }
 }
 
@@ -679,7 +784,7 @@ mod tests {
     #[test]
     fn routes_verified_afir_receipt_and_attaches_artifact() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router = SemanticInferenceRouter::new()
+        let router = SemanticInferenceRouter::new()
             .with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
@@ -707,7 +812,7 @@ mod tests {
     fn rejects_untrusted_afir_receipt_without_mutating_chain() {
         let trusted_signer = AfirSigner::new(MlDsa65KeyPair::generate());
         let untrusted_signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router = SemanticInferenceRouter::new()
+        let router = SemanticInferenceRouter::new()
             .with_trusted_afir_keys(vec![trusted_signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
@@ -727,7 +832,7 @@ mod tests {
     #[test]
     fn rejects_tampered_afir_receipt_without_mutating_chain() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router = SemanticInferenceRouter::new()
+        let router = SemanticInferenceRouter::new()
             .with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
@@ -746,7 +851,7 @@ mod tests {
     #[test]
     fn rejects_afir_binding_mismatches_without_mutating_chain() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router = SemanticInferenceRouter::new()
+        let router = SemanticInferenceRouter::new()
             .with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"in");
         let out_d = arkhe_core::hash_blake3(b"out");
@@ -798,7 +903,7 @@ mod tests {
 
     #[test]
     fn rejects_forged_tee_quotes_and_unsupported_vendors_without_mutating_chain() {
-        let mut router = SemanticInferenceRouter::new();
+        let router = SemanticInferenceRouter::new();
         let in_d = arkhe_core::hash_blake3(b"in");
         let out_d = arkhe_core::hash_blake3(b"out");
         let candidate_root = router.preview_next_root(in_d, out_d);
@@ -833,7 +938,7 @@ mod tests {
 
     #[test]
     fn rejects_unimplemented_zkml_proofs_without_mutating_chain() {
-        let mut router = SemanticInferenceRouter::new();
+        let router = SemanticInferenceRouter::new();
         let in_d = arkhe_core::hash_blake3(b"in");
         let out_d = arkhe_core::hash_blake3(b"out");
         let model_commit = arkhe_core::hash_blake3(b"model");
@@ -875,7 +980,7 @@ mod tests {
             }
         }
 
-        let mut router = SemanticInferenceRouter::with_verifiers(
+        let router = SemanticInferenceRouter::with_verifiers(
             TeeQuoteVerifier::strict_default(),
             ZkmlVerifier::with_backend(AcceptingBackend),
         );
@@ -992,7 +1097,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_router_fails_closed_on_zkml_and_dual_routes() {
-        let mut default_router = SemanticInferenceRouter::new();
+        let default_router = SemanticInferenceRouter::new();
         let in_d = arkhe_core::hash_blake3(b"default-prompt");
         let out_d = arkhe_core::hash_blake3(b"default-completion");
         let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
@@ -1013,7 +1118,7 @@ mod tests {
         ));
         assert_eq!(default_router.chain_len(), 0);
 
-        let mut dual_default_zkml =
+        let dual_default_zkml =
             SemanticInferenceRouter::with_backends(TestVerifiedTdxBackend, ZkmlVerifier::new());
         let candidate_root = dual_default_zkml.preview_next_root(in_d, out_d);
         let valid_tee = TeeQuote {
@@ -1044,7 +1149,7 @@ mod tests {
 
     #[tokio::test]
     async fn dual_tee_zkml_with_injected_backend_enforces_both_layers() {
-        let mut router = SemanticInferenceRouter::with_backends(
+        let router = SemanticInferenceRouter::with_backends(
             TestVerifiedTdxBackend,
             ZkmlVerifier::with_backend(TestVerifiedZkmlBackend),
         );
@@ -1166,7 +1271,7 @@ mod tests {
     #[tokio::test]
     async fn dual_tee_zkml_rejects_forged_risc0_seals_without_mutating_chain() {
         let image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
-        let mut router =
+        let router =
             SemanticInferenceRouter::with_risc0_stark(TestVerifiedTdxBackend, vec![image_id]);
         let in_d = arkhe_core::hash_blake3(b"critical-prompt");
         let out_d = arkhe_core::hash_blake3(b"critical-completion");
@@ -1723,5 +1828,408 @@ mod tests {
             2,
             "TEE and ZKML verifications must overlap concurrently"
         );
+    }
+
+    struct DelayedZkmlBackend {
+        delay: std::time::Duration,
+    }
+
+    impl ZkmlBackend for DelayedZkmlBackend {
+        fn verify(
+            &self,
+            _proof: &ZkmlProof,
+            _input_digest: &Digest32,
+            _output_digest: &Digest32,
+        ) -> Result<(), ZkmlError> {
+            std::thread::sleep(self.delay);
+            Ok(())
+        }
+    }
+
+    struct DelayedTdxBackend {
+        delay: std::time::Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl TeeVerifierBackend for DelayedTdxBackend {
+        fn verify_quote(
+            &self,
+            quote: &TeeQuote,
+            expected_inference_root: &Digest32,
+        ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+            TestVerifiedTdxBackend.verify_quote(quote, expected_inference_root)
+        }
+
+        async fn verify_quote_async(
+            &self,
+            quote: &TeeQuote,
+            expected_inference_root: &Digest32,
+        ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+            tokio::time::sleep(self.delay).await;
+            TestVerifiedTdxBackend.verify_quote(quote, expected_inference_root)
+        }
+    }
+
+    struct BarrierTdxBackend {
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl TeeVerifierBackend for BarrierTdxBackend {
+        fn verify_quote(
+            &self,
+            quote: &TeeQuote,
+            expected_inference_root: &Digest32,
+        ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+            TestVerifiedTdxBackend.verify_quote(quote, expected_inference_root)
+        }
+
+        async fn verify_quote_async(
+            &self,
+            quote: &TeeQuote,
+            expected_inference_root: &Digest32,
+        ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+            self.barrier.wait().await;
+            TestVerifiedTdxBackend.verify_quote(quote, expected_inference_root)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_zkml_verifications_run_concurrently_and_commit_all_steps() {
+        let delay = std::time::Duration::from_millis(60);
+        let n = 6usize;
+        let router = Arc::new(SemanticInferenceRouter::with_verifiers(
+            TeeQuoteVerifier::strict_default(),
+            ZkmlVerifier::with_backend(DelayedZkmlBackend { delay }),
+        ));
+
+        let start = std::time::Instant::now();
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let router = Arc::clone(&router);
+            handles.push(tokio::spawn(async move {
+                let in_d = arkhe_core::hash_blake3(format!("par-in-{i}").as_bytes());
+                let out_d = arkhe_core::hash_blake3(format!("par-out-{i}").as_bytes());
+                let proof = ZkmlProof {
+                    proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+                    model_commitment: arkhe_core::hash_blake3(b"par-model"),
+                    proof_bytes: vec![0x01, 0x02, 0x03],
+                };
+                router
+                    .route_inference_async(
+                        &format!("sess-par-{i}"),
+                        in_d,
+                        out_d,
+                        AttestationProof::Zkml(proof),
+                    )
+                    .await
+            }));
+        }
+
+        for h in handles {
+            let env = h.await.expect("join").expect("zkml route must succeed");
+            assert_eq!(env.route, ProvenanceRoute::ZkmlCertified);
+        }
+        let elapsed = start.elapsed();
+
+        assert_eq!(router.chain_len(), n);
+        // 6 requisições paralelas de 60ms devem concluir bem abaixo de 6 * 60ms = 360ms.
+        assert!(
+            elapsed < std::time::Duration::from_millis(240),
+            "esperava execução paralela (~1x), mas levou {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dual_tee_zkml_overlaps_tee_and_zkml_verification_concurrently() {
+        let delay = std::time::Duration::from_millis(80);
+        let router = SemanticInferenceRouter::with_backends(
+            DelayedTdxBackend { delay },
+            ZkmlVerifier::with_backend(DelayedZkmlBackend { delay }),
+        );
+        let in_d = arkhe_core::hash_blake3(b"dual-overlap-in");
+        let out_d = arkhe_core::hash_blake3(b"dual-overlap-out");
+        let candidate_root = router.preview_next_root(in_d, out_d);
+
+        let tee_quote = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: candidate_root,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+        let zkml_proof = ZkmlProof {
+            proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+            model_commitment: arkhe_core::hash_blake3(b"dual-model"),
+            proof_bytes: vec![0xde, 0xad, 0xbe, 0xef],
+        };
+
+        let start = std::time::Instant::now();
+        let env = router
+            .route_critical_inference_async(
+                "sess-dual-overlap",
+                in_d,
+                out_d,
+                AttestationProof::DualTeeZkml {
+                    tee_quote,
+                    zkml_proof,
+                },
+            )
+            .await
+            .expect("DualTeeZkml deve ser aceita");
+        let elapsed = start.elapsed();
+
+        assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
+        assert_eq!(env.inference_root, candidate_root);
+        assert_eq!(router.chain_len(), 1);
+        // TEE (80ms) + ZKML (80ms) sobrepostos devem concluir abaixo do tempo sequencial (160ms).
+        assert!(
+            elapsed < std::time::Duration::from_millis(145),
+            "esperava sobreposição TEE+ZKML via try_join!, mas levou {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_root_bound_tee_race_commits_one_and_returns_stale_chain_head() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let router = Arc::new(SemanticInferenceRouter::with_backends(
+            BarrierTdxBackend { barrier },
+            ZkmlVerifier::new(),
+        ));
+
+        let in_a = arkhe_core::hash_blake3(b"race-in-a");
+        let out_a = arkhe_core::hash_blake3(b"race-out-a");
+        let root_a = router.preview_next_root(in_a, out_a);
+
+        let in_b = arkhe_core::hash_blake3(b"race-in-b");
+        let out_b = arkhe_core::hash_blake3(b"race-out-b");
+        let root_b = router.preview_next_root(in_b, out_b);
+
+        let quote_a = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: root_a,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+        let quote_b = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: root_b,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+
+        let r1 = Arc::clone(&router);
+        let r2 = Arc::clone(&router);
+        let (res_a, res_b) = tokio::join!(
+            r1.route_inference_async("sess-race-a", in_a, out_a, AttestationProof::Tee(quote_a)),
+            r2.route_inference_async("sess-race-b", in_b, out_b, AttestationProof::Tee(quote_b)),
+        );
+
+        let (ok_env, err) = match (res_a, res_b) {
+            (Ok(env), Err(e)) | (Err(e), Ok(env)) => (env, e),
+            other => panic!("esperava exatamente 1 sucesso e 1 StaleChainHead, recebeu {other:?}"),
+        };
+
+        assert!(matches!(
+            err,
+            RoutingError::StaleChainHead {
+                expected_len: 0,
+                actual_len: 1,
+            }
+        ));
+        assert_eq!(router.chain_len(), 1);
+        assert_eq!(router.current_inference_root(), ok_env.inference_root);
+    }
+
+    #[tokio::test]
+    async fn stale_afir_head_fails_closed_without_mutating_chain_or_recording_nonce() {
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_TS);
+
+        let in_1 = arkhe_core::hash_blake3(b"afir-first-in");
+        let out_1 = arkhe_core::hash_blake3(b"afir-first-out");
+        let root_1 = router.preview_next_root(in_1, out_1);
+        let receipt_1 = signer
+            .issue_receipt(
+                "sess-afir-race",
+                1,
+                TEST_TS,
+                [0xA1; 16],
+                "bafk2-llama3",
+                in_1,
+                out_1,
+                root_1,
+            )
+            .expect("valid receipt 1");
+
+        // Recibo concorrente preparado contra o mesmo chain_len == 0 com nonce [0xB2; 16].
+        let in_2 = arkhe_core::hash_blake3(b"afir-second-in");
+        let out_2 = arkhe_core::hash_blake3(b"afir-second-out");
+        let stale_root_2 = router.preview_next_root(in_2, out_2);
+        let stale_nonce = [0xB2; 16];
+        let stale_receipt_2 = signer
+            .issue_receipt(
+                "sess-afir-race",
+                2,
+                TEST_TS,
+                stale_nonce,
+                "bafk2-llama3",
+                in_2,
+                out_2,
+                stale_root_2,
+            )
+            .expect("valid stale receipt 2");
+
+        // Primeiro recibo efetiva e avança a cadeia para len == 1.
+        router
+            .route_inference_async(
+                "sess-afir-race",
+                in_1,
+                out_1,
+                AttestationProof::Afir(receipt_1),
+            )
+            .await
+            .expect("primeiro recibo deve ser efetivado");
+        assert_eq!(router.chain_len(), 1);
+
+        // Fase 3 do segundo recibo (que capturou expected_chain_len == 0) falha com StaleChainHead
+        // sem mutar a cadeia e sem registrar `stale_nonce` na guarda de replay.
+        let stale_err = router
+            .commit_verified_step(
+                0,
+                stale_root_2,
+                in_2,
+                out_2,
+                true,
+                &VerifiedProofArtifact::Afir(stale_receipt_2),
+            )
+            .expect_err("commit com cabeça desatualizada deve falhar");
+        assert!(matches!(
+            stale_err,
+            RoutingError::StaleChainHead {
+                expected_len: 0,
+                actual_len: 1,
+            }
+        ));
+        assert_eq!(router.chain_len(), 1);
+
+        // Reemitir o recibo contra a nova raiz (len == 1) com o MESMO `stale_nonce` deve ser aceito,
+        // comprovando que a guarda de replay não registrou o nonce do commit rejeitado.
+        let fresh_root_2 = router.preview_next_root(in_2, out_2);
+        let fresh_receipt_2 = signer
+            .issue_receipt(
+                "sess-afir-race",
+                2,
+                TEST_TS,
+                stale_nonce,
+                "bafk2-llama3",
+                in_2,
+                out_2,
+                fresh_root_2,
+            )
+            .expect("valid fresh receipt 2");
+        let env2 = router
+            .route_inference_async(
+                "sess-afir-race",
+                in_2,
+                out_2,
+                AttestationProof::Afir(fresh_receipt_2),
+            )
+            .await
+            .expect(
+                "recibo reemitido com o mesmo nonce deve passar pois o anterior foi descartado",
+            );
+        assert_eq!(env2.inference_root, fresh_root_2);
+        assert_eq!(router.chain_len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn zkml_commits_directly_to_advanced_chain_head() {
+        struct GatedZkmlBackend {
+            started: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+        }
+
+        impl ZkmlBackend for GatedZkmlBackend {
+            fn verify(
+                &self,
+                _proof: &ZkmlProof,
+                _input_digest: &Digest32,
+                _output_digest: &Digest32,
+            ) -> Result<(), ZkmlError> {
+                self.started.wait();
+                self.release.wait();
+                Ok(())
+            }
+        }
+
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let router = Arc::new(
+            SemanticInferenceRouter::with_verifiers(
+                TeeQuoteVerifier::strict_default(),
+                ZkmlVerifier::with_backend(GatedZkmlBackend {
+                    started: Arc::clone(&started),
+                    release: Arc::clone(&release),
+                }),
+            )
+            .with_trusted_afir_keys(vec![signer.public_key().clone()]),
+        );
+
+        let zk_in = arkhe_core::hash_blake3(b"zk-in");
+        let zk_out = arkhe_core::hash_blake3(b"zk-out");
+        let zk_proof = ZkmlProof {
+            proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+            model_commitment: arkhe_core::hash_blake3(b"zk-model"),
+            proof_bytes: vec![0xca, 0xfe],
+        };
+
+        let zk_router = Arc::clone(&router);
+        let zk_task = tokio::spawn(async move {
+            zk_router
+                .route_inference_async(
+                    "sess-zk-adv",
+                    zk_in,
+                    zk_out,
+                    AttestationProof::Zkml(zk_proof),
+                )
+                .await
+        });
+
+        // Aguarda a verificação ZKML iniciar (após Fase 1 com chain_len == 0).
+        tokio::task::spawn_blocking(move || started.wait())
+            .await
+            .expect("started barrier");
+
+        // Enquanto ZKML verifica, um passo AFiR avança a cadeia para chain_len == 1.
+        let afir_in = arkhe_core::hash_blake3(b"afir-mid-in");
+        let afir_out = arkhe_core::hash_blake3(b"afir-mid-out");
+        let afir_receipt =
+            make_valid_afir_receipt(&router, &signer, "sess-afir-mid", afir_in, afir_out);
+        router
+            .route_inference_async(
+                "sess-afir-mid",
+                afir_in,
+                afir_out,
+                AttestationProof::Afir(afir_receipt),
+            )
+            .await
+            .expect("AFiR deve efetivar enquanto ZKML verifica");
+        assert_eq!(router.chain_len(), 1);
+
+        // Libera ZKML; como não depende de candidate_root, efetiva diretamente na cabeça atual (len == 2).
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release barrier");
+
+        let zk_env = zk_task
+            .await
+            .expect("zk join")
+            .expect("ZKML deve efetivar diretamente na cabeça atual");
+        assert_eq!(zk_env.route, ProvenanceRoute::ZkmlCertified);
+        assert_eq!(router.chain_len(), 2);
+        assert_eq!(zk_env.inference_root, router.current_inference_root());
     }
 }
