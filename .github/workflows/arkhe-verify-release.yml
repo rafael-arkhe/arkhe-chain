@@ -62,6 +62,7 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy -p arkhe-flow --features external-signer --all-targets --locked -- -D warnings
           python -B audit_receipt.py fixtures/gate0
+          python -B deploy/cloud/validate_cloud_manifests.py
       - name: Build deterministic release binaries
         working-directory: packaging/core
         env:

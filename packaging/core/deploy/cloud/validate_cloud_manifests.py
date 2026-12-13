@@ -13,6 +13,7 @@ REQUIRED_MANIFESTS = [
     "hpa-pdb.yaml",
     "ingress-tls-waf.yaml",
     "networkpolicy.yaml",
+    "nats-jetstream.yaml",
     "postgres-ha.yaml",
     "monitoring.yaml",
 ]
@@ -72,6 +73,8 @@ def main() -> int:
         "ARKHE_OIDC_CONFIG",
         "ARKHE_KMS_KEYRING",
         "ARKHE_RATE_LIMIT_CAPACITY",
+        "ARKHE_BROKER_URL",
+        "ARKHE_BROKER_OUTAGE_POLICY",
         "ARKHE_STRIPE_SECRET_KEY",
         "ARKHE_STRIPE_ACCOUNT_ID",
         "ARKHE_STRIPE_WEBHOOK_SECRET",
@@ -85,9 +88,14 @@ def main() -> int:
             errors.append(f"deployment.yaml missing required setting: {token}")
 
     netpol = (CLOUD_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
-    for token in ["app: arkhe-verify-api", "port: 5432", "port: 443"]:
+    for token in ["app: arkhe-verify-api", "port: 5432", "port: 4222", "app: arkhe-nats", "port: 443"]:
         if token not in netpol:
             errors.append(f"networkpolicy.yaml missing required setting: {token}")
+
+    nats = (CLOUD_DIR / "nats-jetstream.yaml").read_text(encoding="utf-8")
+    for token in ["--jetstream", "port: 4222", "name: arkhe-nats", "readOnlyRootFilesystem: true"]:
+        if token not in nats:
+            errors.append(f"nats-jetstream.yaml missing required setting: {token}")
 
     ingress = (CLOUD_DIR / "ingress-tls-waf.yaml").read_text(encoding="utf-8")
     for token in [

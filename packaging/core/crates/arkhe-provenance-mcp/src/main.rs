@@ -228,6 +228,105 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let mut bg_handles = Vec::new();
+            let (broker, entitlement_cache, meter_publisher) = match std::env::var("ARKHE_BROKER_URL") {
+                Ok(url) if !url.trim().is_empty() => {
+                    let broker: std::sync::Arc<dyn arkhe_platform::BillingEventBroker> =
+                        std::sync::Arc::new(
+                            arkhe_platform::NatsJetStreamBroker::connect(url.trim()).await?,
+                        );
+                    let cache = std::sync::Arc::new(arkhe_platform::EntitlementCache::new());
+                    let roster_tenants: Vec<String> = tenant_rosters
+                        .as_ref()
+                        .map(|r| r.tenants.keys().cloned().collect())
+                        .unwrap_or_default();
+                    if let (Some(pg), false) = (&pool, roster_tenants.is_empty()) {
+                        let hydrated = arkhe_provenance_mcp::cloud::hydrate_entitlement_cache_from_db(
+                            pg,
+                            &cache,
+                            &roster_tenants,
+                        )
+                        .await;
+                        tracing::info!(hydrated, "hydrated local entitlement cache from PostgreSQL");
+                    }
+
+                    let pod_name = std::env::var("HOSTNAME")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("arkhe-verify-{}", std::process::id()));
+                    let consumer_name = format!(
+                        "entitlements-{}",
+                        pod_name
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '-'
+                            })
+                            .collect::<String>()
+                    );
+                    bg_handles.push(arkhe_provenance_mcp::cloud::spawn_entitlement_subscriber(
+                        std::sync::Arc::clone(&broker),
+                        std::sync::Arc::clone(&cache),
+                        consumer_name,
+                        shutdown_rx.clone(),
+                    ));
+
+                    if let Some(pg) = &pool {
+                        let reconcile_secs: u64 = std::env::var("ARKHE_ENTITLEMENT_RECONCILE_SECS")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(60)
+                            .max(5);
+                        bg_handles.push(arkhe_provenance_mcp::cloud::spawn_entitlement_reconciler(
+                            pg.clone(),
+                            std::sync::Arc::clone(&cache),
+                            roster_tenants,
+                            std::time::Duration::from_secs(reconcile_secs),
+                            shutdown_rx.clone(),
+                        ));
+                    }
+
+                    let outage_policy = match std::env::var("ARKHE_BROKER_OUTAGE_POLICY")
+                        .unwrap_or_else(|_| "fail_closed".into())
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "bounded_spill" => {
+                            let path = PathBuf::from(
+                                std::env::var("ARKHE_BROKER_SPILL_PATH")
+                                    .unwrap_or_else(|_| "/tmp/arkhe-meter-spill.jsonl".into()),
+                            );
+                            let max_events: usize = std::env::var("ARKHE_BROKER_SPILL_MAX_EVENTS")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(1000)
+                                .max(1);
+                            arkhe_platform::BrokerOutagePolicy::BoundedSpill { path, max_events }
+                        }
+                        _ => arkhe_platform::BrokerOutagePolicy::FailClosed,
+                    };
+                    let is_spill = matches!(
+                        outage_policy,
+                        arkhe_platform::BrokerOutagePolicy::BoundedSpill { .. }
+                    );
+                    let publisher = std::sync::Arc::new(arkhe_platform::MeterPublisher::new(
+                        std::sync::Arc::clone(&broker),
+                        outage_policy,
+                    ));
+                    if is_spill {
+                        bg_handles.push(arkhe_provenance_mcp::cloud::spawn_spill_drainer(
+                            std::sync::Arc::clone(&publisher),
+                            std::time::Duration::from_secs(10),
+                            shutdown_rx.clone(),
+                        ));
+                    }
+                    (Some(broker), Some(cache), Some(publisher))
+                }
+                _ => (None, None, None),
+            };
             let mut payment_links = std::collections::BTreeMap::new();
             if let Ok(raw_links) = std::env::var("ARKHE_STRIPE_PAYMENT_LINKS") {
                 if !raw_links.trim().is_empty() {
@@ -252,8 +351,6 @@ async fn main() -> anyhow::Result<()> {
             let customer_portal_url = std::env::var("ARKHE_STRIPE_CUSTOMER_PORTAL_URL")
                 .ok()
                 .filter(|v| !v.is_empty());
-
-            // Fail fast on invalid Stripe Payment Link or Customer Portal URLs even before binding.
             for (tier, url) in &payment_links {
                 if !arkhe_platform::ALLOWED_PLAN_TIERS.contains(&tier.as_str()) {
                     anyhow::bail!(
@@ -268,7 +365,6 @@ async fn main() -> anyhow::Result<()> {
                     anyhow::anyhow!("invalid ARKHE_STRIPE_CUSTOMER_PORTAL_URL: {e}")
                 })?;
             }
-
             let stripe_billing = match std::env::var("ARKHE_STRIPE_WEBHOOK_SECRET") {
                 Ok(secret) if !secret.is_empty() => {
                     let cfg = arkhe_platform::StripeBillingConfig {
@@ -339,6 +435,7 @@ async fn main() -> anyhow::Result<()> {
                 };
             let billing_ledger = if stripe_billing.is_some()
                 || stripe_checkout.is_some()
+                || broker.is_some()
                 || std::env::var("ARKHE_BILLING_LEDGER").is_ok_and(|v| v == "1" || v == "true")
             {
                 Some(std::sync::Arc::new(arkhe_platform::BillingLedger::new()))
@@ -371,8 +468,7 @@ async fn main() -> anyhow::Result<()> {
                 "absent"
             };
             let metrics = std::sync::Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
-            let (worker_shutdown_tx, worker_shutdown_rx) = tokio::sync::watch::channel(false);
-            let worker_handle = match (&stripe_billing, &stripe_client, &billing_ledger) {
+            let meter_worker = match (&stripe_billing, &stripe_client, &billing_ledger) {
                 (Some(cfg), Some(client), Some(ledger)) => {
                     let sync_secs: u64 = std::env::var("ARKHE_BILLING_SYNC_INTERVAL_SECS")
                         .ok()
@@ -390,13 +486,28 @@ async fn main() -> anyhow::Result<()> {
                         sync_interval_secs = sync_secs,
                         "starting background billing meter sync worker"
                     );
-                    Some(worker.spawn_background_loop(
+                    bg_handles.push(worker.clone().spawn_background_loop(
                         std::time::Duration::from_secs(sync_secs),
-                        worker_shutdown_rx,
-                    ))
+                        shutdown_rx.clone(),
+                    ));
+                    Some(worker)
                 }
                 _ => None,
             };
+            if let (Some(broker_arc), Some(ledger)) = (&broker, &billing_ledger) {
+                let consumer = arkhe_provenance_mcp::MeterEventConsumer::new(
+                    std::sync::Arc::clone(broker_arc),
+                    pool.clone(),
+                    std::sync::Arc::clone(ledger),
+                    meter_worker,
+                    std::sync::Arc::clone(&metrics),
+                );
+                tracing::info!(
+                    consumer_group = %consumer.consumer_group,
+                    "starting durable billing meter event consumer"
+                );
+                bg_handles.push(consumer.spawn_background_loop(shutdown_rx.clone()));
+            }
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
             axum::serve(
