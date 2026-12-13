@@ -32,6 +32,121 @@
       "type": "constructor"
     },
     {
+      "inputs": [],
+      "name": "TRUST_DECAY_SCALE",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "agentTrust",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "trustScore",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint64",
+          "name": "lastVerifiedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bool",
+          "name": "attested",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "trustScore",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint256",
+          "name": "lambdaWad",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint256",
+          "name": "elapsedDays",
+          "type": "uint256"
+        }
+      ],
+      "name": "computeEffectiveTrust",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "nonce",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bytes",
+          "name": "prompt",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeMessageHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -55,6 +170,50 @@
         }
       ],
       "name": "computeMessageHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "nonce",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bytes",
+          "name": "prompt",
+          "type": "bytes"
+        },
+        {
+          "internalType": "uint256",
+          "name": "trustScore",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint64",
+          "name": "lastVerifiedAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "computeMessageHashWithTrust",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -211,6 +370,97 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "nonce",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bytes",
+          "name": "prompt",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "skillHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "executeAction",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "reasonCode",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "receiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "chatSeed",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "replyHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "reply",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct ActionGate.GateResult",
+          "name": "result",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "components": [
             {
               "internalType": "bytes32",
@@ -317,6 +567,25 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "x",
+          "type": "uint256"
+        }
+      ],
+      "name": "expNegWad",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "gateVersion",
       "outputs": [
@@ -324,6 +593,38 @@
           "internalType": "bytes32",
           "name": "",
           "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "governance",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        }
+      ],
+      "name": "getEffectiveTrust",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
         }
       ],
       "stateMutability": "view",
@@ -338,6 +639,19 @@
         }
       ],
       "name": "lastNonce",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "minEffectiveTrust",
       "outputs": [
         {
           "internalType": "uint256",
@@ -402,10 +716,59 @@
     },
     {
       "inputs": [],
+      "name": "policyRegistry",
+      "outputs": [
+        {
+          "internalType": "contract AegisPolicyRegistry",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "receiptAnchor",
       "outputs": [
         {
           "internalType": "contract WormGraphReceiptAnchor",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "junoHeight",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "junoTimestamp",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "proofHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "recordHeartbeat",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "resolvePolicyRegistry",
+      "outputs": [
+        {
+          "internalType": "contract AegisPolicyRegistry",
           "name": "",
           "type": "address"
         }
@@ -442,6 +805,42 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "trustScore",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint64",
+          "name": "lastVerifiedAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "setAgentTrustAttestation",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "newGovernance",
+          "type": "address"
+        }
+      ],
+      "name": "setGovernance",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "address",
           "name": "verifier",
           "type": "address"
@@ -461,6 +860,19 @@
         }
       ],
       "name": "setPinnedSkillRegistry",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "contract AegisPolicyRegistry",
+          "name": "policyRegistry_",
+          "type": "address"
+        }
+      ],
+      "name": "setPolicyRegistry",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -494,6 +906,29 @@
     {
       "inputs": [
         {
+          "internalType": "uint256",
+          "name": "lambdaWad_",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint256",
+          "name": "minEffectiveTrust_",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bool",
+          "name": "enabled_",
+          "type": "bool"
+        }
+      ],
+      "name": "setTrustDecayConfig",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "signatureScheme",
           "type": "bytes32"
@@ -517,6 +952,32 @@
           "internalType": "contract ISignatureVerifier",
           "name": "",
           "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "trustDecayLambdaWad",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "trustEnforcementEnabled",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
         }
       ],
       "stateMutability": "view",
@@ -618,6 +1079,119 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "enforced",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "ttlSeconds",
+          "type": "uint64"
+        }
+      ],
+      "name": "HeartbeatConfigUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "uint64",
+          "name": "junoHeight",
+          "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "junoTimestamp",
+          "type": "uint64"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proofHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "relayer",
+          "type": "address"
+        }
+      ],
+      "name": "HeartbeatRecorded",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousRelayer",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newRelayer",
+          "type": "address"
+        }
+      ],
+      "name": "HeartbeatRelayerUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "trustScore",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "lastVerifiedAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "AgentTrustAttested",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousGovernance",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newGovernance",
+          "type": "address"
+        }
+      ],
+      "name": "GovernanceUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": true,
           "internalType": "address",
           "name": "previousVerifier",
@@ -650,6 +1224,25 @@
         }
       ],
       "name": "PinnedSkillRegistryUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousRegistry",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newRegistry",
+          "type": "address"
+        }
+      ],
+      "name": "PolicyRegistryUpdated",
       "type": "event"
     },
     {
@@ -737,6 +1330,31 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "lambdaWad",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "minEffectiveTrust",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "enabled",
+          "type": "bool"
+        }
+      ],
+      "name": "TrustDecayConfigUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": true,
           "internalType": "bytes32",
           "name": "signatureScheme",
@@ -753,8 +1371,71 @@
       "type": "event"
     },
     {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "providedTimestamp",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint256",
+          "name": "maxAllowedTimestamp",
+          "type": "uint256"
+        }
+      ],
+      "name": "HeartbeatTimestampTooFarInFuture",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidHeartbeatProofHash",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "InvalidScheme",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "providedHeight",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "lastHeight",
+          "type": "uint64"
+        }
+      ],
+      "name": "NonMonotonicHeartbeatHeight",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "providedTimestamp",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "lastTimestamp",
+          "type": "uint64"
+        }
+      ],
+      "name": "NonMonotonicHeartbeatTimestamp",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidTrustAttestation",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidTrustConfig",
       "type": "error"
     },
     {
@@ -769,11 +1450,16 @@
     },
     {
       "inputs": [],
+      "name": "UnauthorizedHeartbeatRelayer",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "ZeroAddress",
       "type": "error"
     }
   ],
-  "abi_sha256": "aa69a6d0009e98276267e43d664f1c7241dba96d83ef459a08f1159163a54f3f",
+  "abi_sha256": "b173ee9270cd7acc250546f3cb147a4c2bfa8554e4cb702474db11ce05a3eab2",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

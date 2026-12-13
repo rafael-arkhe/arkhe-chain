@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IModelVersionPromotionTarget} from "@agievm/IModelVersionPromotionTarget.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {IModelVersionRegistry} from "@agi-n1/AgiN1Types.sol";
 
@@ -10,15 +11,17 @@ import {IModelVersionRegistry} from "@agi-n1/AgiN1Types.sol";
 ///         `proofSchemeId` imutável de cada versão.
 /// @dev Rejeita aliases mutáveis (como "latest", "prod", "stable", "default") e garante
 ///      resolução determinística exclusivamente por versão exata registrada.
-contract ModelVersionRegistry is IModelVersionRegistry {
+contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTarget {
     error Unauthorized();
     error ZeroAddress();
+    error BridgeReceiverAlreadySet();
     error EmptyModelName();
     error InvalidModelVersion(string version);
     error ModelVersionNotRegistered(string modelName, string modelVersion);
     error ModelVersionNotPinned(string modelName, string modelVersion);
-    error InvalidProofSchemeId();
+    error MetacognitiveGateAlreadySet();
 
+    event MetacognitiveGateBound(address indexed gate);
     event ModelVersionRegistered(
         bytes32 indexed modelId,
         string modelName,
@@ -51,6 +54,7 @@ contract ModelVersionRegistry is IModelVersionRegistry {
 
     address public immutable admin;
     ModelRegistry public immutable registry;
+    address public metacognitiveGate;
     bool public requirePinBeforePromote;
 
     mapping(bytes32 => VersionRecord) private _records;
@@ -67,6 +71,21 @@ contract ModelVersionRegistry is IModelVersionRegistry {
     modifier onlyAdmin() {
         if (msg.sender != admin) revert Unauthorized();
         _;
+    }
+
+    modifier onlyMetacognitiveGate() {
+        if (metacognitiveGate == address(0) || msg.sender != metacognitiveGate) {
+            revert Unauthorized();
+        }
+        _;
+    }
+
+    /// @notice Vincula permanentemente o `MetacognitiveGate` autorizado para promoções atômicas.
+    function setMetacognitiveGate(address gate_) external onlyAdmin {
+        if (gate_ == address(0)) revert ZeroAddress();
+        if (metacognitiveGate != address(0)) revert MetacognitiveGateAlreadySet();
+        metacognitiveGate = gate_;
+        emit MetacognitiveGateBound(gate_);
     }
 
     /// @notice Calcula o `modelId` canônico a partir de `modelName` e `modelVersion` exatos.
@@ -213,8 +232,65 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         }
     }
 
+    /// @notice Registra os metadados de versão exata (já anexada ao `ModelRegistry` pelo receptor de ponte)
+    ///         e promove atomicamente a versão sob governança da ponte `uni-7`.
+    function recordAndPromoteFromBridge(
+        string calldata modelName,
+        string calldata modelVersion,
+        address modelAddress,
+        bool pinVersion
+    ) external override onlyBridgeReceiver returns (bytes32 modelId) {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+        if (modelAddress == address(0)) revert ZeroAddress();
+
+        modelId = computeModelId(modelName, modelVersion);
+        address resolvedAddr = registry.resolve(modelId);
+        if (resolvedAddr != modelAddress) {
+            revert ModelAddressMismatch(modelId, modelAddress, resolvedAddr);
+        }
+
+        bytes32 nameHash = keccak256(bytes(modelName));
+        VersionRecord storage record = _records[modelId];
+        if (!record.registered) {
+            _records[modelId] = VersionRecord({
+                modelName: modelName,
+                modelVersion: modelVersion,
+                registered: true,
+                pinned: false,
+                promoted: false
+            });
+            _versionHistoryByNameHash[nameHash].push(modelVersion);
+            emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
+        }
+
+        if (pinVersion) {
+            string memory previousPinned = _pinnedVersionByNameHash[nameHash];
+            if (bytes(previousPinned).length > 0) {
+                bytes32 prevId = keccak256(abi.encode(modelName, previousPinned));
+                _records[prevId].pinned = false;
+            }
+            record.pinned = true;
+            _pinnedVersionByNameHash[nameHash] = modelVersion;
+            emit ModelVersionPinned(modelId, modelName, modelVersion, modelAddress);
+        }
+
+        if (requirePinBeforePromote && !record.pinned) {
+            revert ModelVersionNotPinned(modelName, modelVersion);
+        }
+
+        record.promoted = true;
+        _activeVersionByNameHash[nameHash] = modelVersion;
+
+        emit ModelVersionPromoted(modelId, modelName, modelVersion, modelAddress);
+    }
+
     /// @notice Promove uma versão exata já registrada como versão ativa recomendada para `modelName`.
-    function promote(string calldata modelName, string calldata modelVersion) external onlyAdmin {
+    /// @dev Restrito exclusivamente ao `MetacognitiveGate` após verificação de mandato dual-DAO.
+    function promote(string calldata modelName, string calldata modelVersion)
+        external
+        onlyMetacognitiveGate
+    {
         if (bytes(modelName).length == 0) revert EmptyModelName();
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
 
@@ -232,6 +308,41 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
 
         emit ModelVersionPromoted(modelId, modelName, modelVersion, modelAddr);
+    }
+
+    /// @notice Registra os metadados de versão exata (espelhando o `ModelRegistry` já atualizado) e
+    ///         promove atomicamente na mesma transação do `MetacognitiveGate`.
+    function registerAndPromote(
+        string calldata modelName,
+        string calldata modelVersion,
+        address modelAddress
+    ) external onlyMetacognitiveGate returns (bytes32 modelId) {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+        if (modelAddress == address(0)) revert ZeroAddress();
+
+        modelId = computeModelId(modelName, modelVersion);
+        address resolvedAddr = registry.resolve(modelId);
+        if (resolvedAddr != modelAddress) {
+            revert ModelVersionNotRegistered(modelName, modelVersion);
+        }
+
+        VersionRecord storage record = _records[modelId];
+        if (!record.registered) {
+            record.modelName = modelName;
+            record.modelVersion = modelVersion;
+            record.registered = true;
+            _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
+            emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
+        }
+        if (requirePinBeforePromote && !record.pinned) {
+            revert ModelVersionNotPinned(modelName, modelVersion);
+        }
+
+        record.promoted = true;
+        _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
+
+        emit ModelVersionPromoted(modelId, modelName, modelVersion, modelAddress);
     }
 
     /// @notice Retorna a última versão exata promovida para `modelName`.
@@ -254,6 +365,42 @@ contract ModelVersionRegistry is IModelVersionRegistry {
             return false;
         }
         return _records[computeModelId(modelName, modelVersion)].pinned;
+    }
+
+    /// @notice Resolve o endereço e a versão exata atualmente fixada via `pin` para `modelName`.
+    function resolvePinned(string calldata modelName)
+        external
+        view
+        returns (address modelAddress, string memory exactVersion, bool promoted)
+    {
+        string memory pinnedVersion = _pinnedVersionByNameHash[keccak256(bytes(modelName))];
+        if (bytes(pinnedVersion).length == 0) {
+            return (address(0), "", false);
+        }
+        bytes32 modelId = keccak256(abi.encode(modelName, pinnedVersion));
+        VersionRecord storage record = _records[modelId];
+        if (!record.registered) {
+            return (address(0), "", false);
+        }
+        modelAddress = registry.resolve(modelId);
+        if (modelAddress == address(0)) {
+            return (address(0), "", false);
+        }
+        return (modelAddress, record.modelVersion, record.promoted);
+    }
+
+    /// @notice Retorna a quantidade de versões históricas registradas (append-only) para `modelName`.
+    function versionHistoryCount(string calldata modelName) external view returns (uint256) {
+        return _versionHistoryByNameHash[keccak256(bytes(modelName))].length;
+    }
+
+    /// @notice Retorna a versão histórica na posição `index` do histórico append-only de `modelName`.
+    function versionHistoryAt(string calldata modelName, uint256 index)
+        external
+        view
+        returns (string memory)
+    {
+        return _versionHistoryByNameHash[keccak256(bytes(modelName))][index];
     }
 
     /// @notice Resolve metadados completos de governança (`pin`, `promote` e `modelId`).
@@ -302,7 +449,7 @@ contract ModelVersionRegistry is IModelVersionRegistry {
 
         string memory pinnedVersion = _pinnedVersionByNameHash[keccak256(bytes(modelName))];
         if (
-            bytes(pinnedVersion).length > 0
+            requirePinBeforePromote && bytes(pinnedVersion).length > 0
                 && keccak256(bytes(pinnedVersion)) != keccak256(bytes(modelVersion))
         ) {
             return (address(0), "", false);

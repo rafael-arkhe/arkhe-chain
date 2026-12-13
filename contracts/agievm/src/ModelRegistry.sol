@@ -23,6 +23,7 @@ contract ModelRegistry {
     error GateAdapterAlreadySet();
     error GateAlreadySet();
     error StylusGateAlreadySet();
+    error Uni7BridgeAlreadyBound();
     error ModelAlreadyRegistered(bytes32 modelId);
     error InvalidProofSchemeId();
     error ProofSchemeAlreadyRegistered(bytes32 schemeId);
@@ -31,6 +32,9 @@ contract ModelRegistry {
 
     event StylusGateBound(address indexed stylusGate);
     event MetacognitiveGateBound(address indexed gate);
+    event Uni7BridgeReceiverBound(
+        address indexed previousGate, address indexed bridgeReceiver
+    );
     event ModelRegistered(bytes32 indexed modelId, address indexed model);
     event ModelProofSchemeBound(bytes32 indexed modelId, bytes32 indexed proofSchemeId);
     event ProofSchemeRegistered(bytes32 indexed schemeId, bool requiresDualFactor);
@@ -51,6 +55,7 @@ contract ModelRegistry {
 
     address public immutable deployer;
     address public gateAdapter;
+    bool public uni7BridgeBound;
     bytes32 public activeModelId;
 
     mapping(bytes32 => address) private _models;
@@ -188,6 +193,28 @@ contract ModelRegistry {
 
         gateAdapter = gate;
         emit StylusGateBound(gate);
+    }
+
+    /// @notice Vincula permanentemente o receptor de ponte EVM `uni-7` (operação única).
+    /// @dev Caso exista um `MetacognitiveGate` legado previamente vinculado, aposenta-o atomicamente
+    ///      para garantir que nunca existam dois portões ativos duplicando governança de modelos.
+    function bindUni7BridgeReceiver(address bridgeReceiver) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (bridgeReceiver == address(0)) revert ZeroGateAdapter();
+        if (uni7BridgeBound) revert Uni7BridgeAlreadyBound();
+
+        address previousGate = gateAdapter;
+        gateAdapter = bridgeReceiver;
+        uni7BridgeBound = true;
+
+        if (previousGate != address(0) && previousGate.code.length > 0) {
+            // Tenta aposentar o MetacognitiveGate legado caso implemente `retire(address)`.
+            (bool ok,) =
+                previousGate.call(abi.encodeWithSignature("retire(address)", bridgeReceiver));
+            ok;
+        }
+
+        emit Uni7BridgeReceiverBound(previousGate, bridgeReceiver);
     }
 
     /// @notice Registra um modelo inicial no bootstrap (Stage 0), antes da vinculação do gateAdapter.
