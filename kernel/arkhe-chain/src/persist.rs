@@ -13,6 +13,7 @@ const MAGIC_V7: &[u8; 8] = b"AKGCHNS7";
 const MAGIC_V8: &[u8; 8] = b"AKGCHNS8";
 const MAGIC_V9: &[u8; 8] = b"AKGCHNS9";
 const MAGIC_V10: &[u8; 8] = b"AKGCHN10";
+const MAGIC_V11: &[u8; 8] = b"AKGCHN11";
 const MAX_SNAPSHOT: usize = 64 * 1024 * 1024;
 const MAX_MEMPOOL: usize = 1000;
 
@@ -30,6 +31,7 @@ pub(crate) struct Snapshot {
     pub(crate) forks: Vec<Vec<u8>>,
     pub(crate) precommits: Vec<DecodedPrecommit>,
     pub(crate) ethereum_links: BTreeMap<u64, EthereumExecutionId>,
+    pub(crate) ethereum_attestations: BTreeMap<u64, [u8; 32]>,
     pub(crate) sync: Option<DecodedSync>,
     pub(crate) committed: u64,
     pub(crate) genesis: Option<[u8; 32]>,
@@ -62,6 +64,7 @@ pub(crate) fn encode_snapshot(
     forks: &[Vec<u8>],
     precommits: &BTreeMap<(u64, String), crate::StoredPrecommit>,
     ethereum_links: &BTreeMap<u64, EthereumExecutionId>,
+    ethereum_attestations: &BTreeMap<u64, [u8; 32]>,
     sync: Option<&SyncView<'_>>,
     committed: u64,
     genesis: [u8; 32],
@@ -82,11 +85,16 @@ pub(crate) fn encode_snapshot(
         return Err(ChainError::Snapshot);
     }
     let mut out = Vec::new();
-    let magic = match (sync.is_some(), committed > 0) {
-        (false, false) => MAGIC_V7,
-        (true, false) => MAGIC_V8,
-        (false, true) => MAGIC_V9,
-        (true, true) => MAGIC_V10,
+    let has_attestations = !ethereum_attestations.is_empty();
+    let magic = if has_attestations {
+        MAGIC_V11
+    } else {
+        match (sync.is_some(), committed > 0) {
+            (false, false) => MAGIC_V7,
+            (true, false) => MAGIC_V8,
+            (false, true) => MAGIC_V9,
+            (true, true) => MAGIC_V10,
+        }
     };
     out.extend_from_slice(magic);
     push_u64(&mut out, state.height);
@@ -130,6 +138,17 @@ pub(crate) fn encode_snapshot(
     }
     write_precommits(&mut out, precommits)?;
     write_ethereum_links(&mut out, ethereum_links)?;
+    if has_attestations {
+        let mut flags = 0u8;
+        if sync.is_some() {
+            flags |= 1;
+        }
+        if committed > 0 {
+            flags |= 2;
+        }
+        out.push(flags);
+        write_ethereum_attestations(&mut out, ethereum_attestations, ethereum_links)?;
+    }
     if let Some(sync) = sync {
         write_sync(&mut out, sync)?;
     }
@@ -149,21 +168,24 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
     }
     let mut rd = Rd { buf: bytes, i: 0 };
     let magic = rd.take(8)?;
-    let (citations, rounds, sync_trailer, commit_trailer) = if magic == MAGIC_V10 {
-        (true, true, true, true)
-    } else if magic == MAGIC_V9 {
-        (true, true, false, true)
-    } else if magic == MAGIC_V8 {
-        (true, true, true, false)
-    } else if magic == MAGIC_V7 {
-        (true, true, false, false)
-    } else if magic == MAGIC_V6 {
-        (true, false, false, false)
-    } else if magic == MAGIC_V5 {
-        (false, false, false, false)
-    } else {
-        return Err(ChainError::Snapshot);
-    };
+    let (citations, rounds, mut sync_trailer, mut commit_trailer, attestation_trailer) =
+        if magic == MAGIC_V11 {
+            (true, true, false, false, true)
+        } else if magic == MAGIC_V10 {
+            (true, true, true, true, false)
+        } else if magic == MAGIC_V9 {
+            (true, true, false, true, false)
+        } else if magic == MAGIC_V8 {
+            (true, true, true, false, false)
+        } else if magic == MAGIC_V7 {
+            (true, true, false, false, false)
+        } else if magic == MAGIC_V6 {
+            (true, false, false, false, false)
+        } else if magic == MAGIC_V5 {
+            (false, false, false, false, false)
+        } else {
+            return Err(ChainError::Snapshot);
+        };
     let height = rd.u64()?;
     let tip = rd.arr32()?;
     let mmr_count = rd.u64()?;
@@ -228,6 +250,17 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
     } else {
         BTreeMap::new()
     };
+    let ethereum_attestations = if attestation_trailer {
+        let flags = rd.take(1)?[0];
+        if flags & !0b11 != 0 {
+            return Err(ChainError::Snapshot);
+        }
+        sync_trailer = (flags & 1) != 0;
+        commit_trailer = (flags & 2) != 0;
+        read_ethereum_attestations(&mut rd, &ethereum_links)?
+    } else {
+        BTreeMap::new()
+    };
     let sync = if sync_trailer {
         Some(read_sync(&mut rd)?)
     } else {
@@ -263,6 +296,7 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
         forks,
         precommits,
         ethereum_links,
+        ethereum_attestations,
         sync,
         committed,
         genesis,
@@ -375,6 +409,52 @@ fn read_ethereum_links(rd: &mut Rd<'_>) -> Result<BTreeMap<u64, EthereumExecutio
         links.insert(height, EthereumExecutionId { number, hash });
     }
     Ok(links)
+}
+
+fn write_ethereum_attestations(
+    out: &mut Vec<u8>,
+    attestations: &BTreeMap<u64, [u8; 32]>,
+    links: &BTreeMap<u64, EthereumExecutionId>,
+) -> Result<(), ChainError> {
+    let n = u32::try_from(attestations.len()).map_err(|_| ChainError::Snapshot)?;
+    if attestations.len() > 100_000 {
+        return Err(ChainError::Snapshot);
+    }
+    push_u32(out, n);
+    for (height, digest) in attestations {
+        if *height == 0 || *digest == [0u8; 32] || !links.contains_key(height) {
+            return Err(ChainError::Snapshot);
+        }
+        push_u64(out, *height);
+        out.extend_from_slice(digest);
+    }
+    Ok(())
+}
+
+fn read_ethereum_attestations(
+    rd: &mut Rd<'_>,
+    links: &BTreeMap<u64, EthereumExecutionId>,
+) -> Result<BTreeMap<u64, [u8; 32]>, ChainError> {
+    let n = rd.u32()? as usize;
+    if n > 100_000 {
+        return Err(ChainError::Snapshot);
+    }
+    let mut attestations = BTreeMap::new();
+    for _ in 0..n {
+        let height = rd.u64()?;
+        let digest = rd.arr32()?;
+        if height == 0
+            || digest == [0u8; 32]
+            || !links.contains_key(&height)
+            || attestations
+                .last_key_value()
+                .is_some_and(|(stored, _)| height <= *stored)
+        {
+            return Err(ChainError::Snapshot);
+        }
+        attestations.insert(height, digest);
+    }
+    Ok(attestations)
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> {

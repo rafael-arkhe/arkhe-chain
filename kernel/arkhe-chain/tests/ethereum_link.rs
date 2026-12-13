@@ -282,7 +282,7 @@ fn a_matching_execution_client_confirms_without_settling_or_writing() {
 fn an_http_execution_client_confirms_without_settling() {
     let hash = [0xab; 32];
     let endpoint = serve_execution(21, hash);
-    let rpc = HttpExecutionRpc { endpoint };
+    let rpc = HttpExecutionRpc::new(endpoint);
     assert_eq!(rpc.head_number().unwrap(), 21);
     assert_eq!(rpc.execution_hash(21).unwrap(), hash);
     let node = common::node();
@@ -354,16 +354,12 @@ fn serve_json(status: &str, body: &str) -> String {
 
 #[test]
 fn an_http_execution_client_reads_only_a_block_hash() {
-    let rpc = HttpExecutionRpc {
-        endpoint: "https://127.0.0.1:1".into(),
-    };
+    let rpc = HttpExecutionRpc::new("https://127.0.0.1:1");
     assert_eq!(
         rpc.execution_hash(1).unwrap_err(),
         ChainError::RpcUnavailable
     );
-    let rpc = HttpExecutionRpc {
-        endpoint: "http://127.0.0.1:1".into(),
-    };
+    let rpc = HttpExecutionRpc::new("http://127.0.0.1:1");
     assert_eq!(
         rpc.execution_hash(1).unwrap_err(),
         ChainError::RpcUnavailable
@@ -371,7 +367,7 @@ fn an_http_execution_client_reads_only_a_block_hash() {
 
     let endpoint = serve_json("500 Internal Server Error", "nope");
     assert_eq!(
-        HttpExecutionRpc { endpoint }.execution_hash(1).unwrap_err(),
+        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap_err(),
         ChainError::RpcUnavailable
     );
     let endpoint = serve_json(
@@ -379,12 +375,12 @@ fn an_http_execution_client_reads_only_a_block_hash() {
         r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"missing"}}"#,
     );
     assert_eq!(
-        HttpExecutionRpc { endpoint }.execution_hash(1).unwrap_err(),
+        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap_err(),
         ChainError::RpcUnavailable
     );
     let endpoint = serve_json("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":null}"#);
     assert_eq!(
-        HttpExecutionRpc { endpoint }.execution_hash(1).unwrap_err(),
+        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap_err(),
         ChainError::RpcUnavailable
     );
 
@@ -394,7 +390,7 @@ fn an_http_execution_client_reads_only_a_block_hash() {
         &format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"hash":"0x{hex}"}}}}"#),
     );
     assert_eq!(
-        HttpExecutionRpc { endpoint }.execution_hash(1).unwrap(),
+        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap(),
         [0xab; 32]
     );
     let endpoint = serve_json(
@@ -402,14 +398,14 @@ fn an_http_execution_client_reads_only_a_block_hash() {
         r#"{"jsonrpc":"2.0","id":1,"result":{"hash":"0x0000000000000000000000000000000000000000000000000000000000000000"}}"#,
     );
     assert_eq!(
-        HttpExecutionRpc { endpoint }.execution_hash(1).unwrap(),
+        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap(),
         [0u8; 32]
     );
     let endpoint = serve_json("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":"0x10"}"#);
-    assert_eq!(HttpExecutionRpc { endpoint }.head_number().unwrap(), 16);
+    assert_eq!(HttpExecutionRpc::new(endpoint).head_number().unwrap(), 16);
     let endpoint = serve_json("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":null}"#);
     assert_eq!(
-        HttpExecutionRpc { endpoint }.head_number().unwrap_err(),
+        HttpExecutionRpc::new(endpoint).head_number().unwrap_err(),
         ChainError::RpcUnavailable
     );
 
@@ -420,7 +416,7 @@ fn an_http_execution_client_reads_only_a_block_hash() {
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{chunk}"
     ));
     assert_eq!(
-        HttpExecutionRpc { endpoint }.execution_hash(1).unwrap(),
+        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap(),
         [0xcd; 32]
     );
     let endpoint = serve_raw(
@@ -428,7 +424,7 @@ fn an_http_execution_client_reads_only_a_block_hash() {
             .to_string(),
     );
     assert_eq!(
-        HttpExecutionRpc { endpoint }.execution_hash(1).unwrap_err(),
+        HttpExecutionRpc::new(endpoint).execution_hash(1).unwrap_err(),
         ChainError::RpcUnavailable
     );
 }
