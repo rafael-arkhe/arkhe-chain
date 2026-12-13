@@ -37,6 +37,81 @@ def _apply_cpu_limit() -> None:
         pass
 
 
+def _handle_propose_rsi_jax(telemetry: dict, external_goal: str | None) -> dict:
+    import arkhe_chain_bridge
+    from arkhe_chain_bridge import world_model_simulate
+    from arkhe_chain_handoff import build_worker_execution_record
+
+    if hasattr(arkhe_chain_bridge, "propose_from_telemetry"):
+        result = arkhe_chain_bridge.propose_from_telemetry(
+            telemetry,
+            external_goal=external_goal,
+        )
+        result["env_keys_seen"] = sorted(os.environ.keys())
+        return result
+
+    cpu_usage = float(telemetry.get("cpu_usage", 0.0))
+    network_latency = float(telemetry.get("network_latency", 0.0))
+    active_connections = float(telemetry.get("active_connections", 0.0))
+    memory_usage = float(telemetry.get("memory_usage", 0.0))
+    scenario_id = telemetry.get("scenario_id")
+    scenario_metadata = telemetry.get("scenario_metadata")
+    if not isinstance(scenario_metadata, dict):
+        scenario_metadata = {}
+
+    scenario_bytes = json.dumps(
+        {
+            "cpu_usage": cpu_usage,
+            "network_latency": network_latency,
+            "active_connections": active_connections,
+            "memory_usage": memory_usage,
+            "external_goal": external_goal,
+            "scenario_id": scenario_id,
+            "scenario_metadata": scenario_metadata,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    forecast, world_record = world_model_simulate(scenario_bytes)
+    worker_record = build_worker_execution_record(
+        baseline_ref=forecast.scenario_digest,
+        candidate_ref=forecast.forecast_digest,
+        evaluation_ref=forecast.forecast_digest,
+        rollback_ref=forecast.scenario_digest,
+    )
+
+    if cpu_usage > 85.0 or network_latency > 400.0:
+        anchor = "CRITICAL_STRESS"
+        action = "SHED_LIGHT_LOAD"
+        saturation = 1.0
+        horizon = 1
+    elif cpu_usage < 15.0 and network_latency < 50.0:
+        anchor = "NOMINAL_IDLE"
+        action = "MAINTAIN_STEADY_STATE"
+        saturation = max(0.0, min(1.0, cpu_usage / 100.0))
+        horizon = 3
+    else:
+        anchor = "NOMINAL_ACTIVE"
+        action = "RSI_WORLD_MODEL_PROPOSE"
+        saturation = max(0.0, min(1.0, (cpu_usage + memory_usage) / 200.0))
+        horizon = 2
+
+    return {
+        "anchor": anchor,
+        "action": action,
+        "saturation": saturation,
+        "goal": external_goal or "VIABILITY",
+        "prediction_error": round(forecast.uncertainty_bps / 10_000.0, 6),
+        "horizon": horizon,
+        "backend": "rsi_jax",
+        "scenario_id": scenario_id,
+        "world_model_record": world_record,
+        "worker_record": worker_record,
+        "env_keys_seen": sorted(os.environ.keys()),
+    }
+
+
 def _handle_propose(payload: dict) -> dict:
     telemetry = payload.get("telemetry")
     if not isinstance(telemetry, dict):
@@ -44,6 +119,13 @@ def _handle_propose(payload: dict) -> dict:
     external_goal = payload.get("external_goal")
     if external_goal is not None and not isinstance(external_goal, str):
         raise ValueError("external_goal must be a string or null")
+
+    backend = str(
+        payload.get("backend")
+        or os.environ.get("ARKHE_COGNITION_BACKEND", "agentic_cycle")
+    ).strip().lower()
+    if backend == "rsi_jax":
+        return _handle_propose_rsi_jax(telemetry, external_goal)
 
     cycle = AgenticCognitiveCycle()
     decision = cycle.decide(

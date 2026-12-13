@@ -12,7 +12,6 @@ use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
-use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;

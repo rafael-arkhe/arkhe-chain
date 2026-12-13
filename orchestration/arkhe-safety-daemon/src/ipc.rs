@@ -632,7 +632,7 @@ impl SafetyPlaneEngine {
                     }
                 }
             }
-            SafetyIpcCommand::Status | SafetyIpcCommand::Health => SafetyIpcResponse {
+            SafetyIpcCommand::Status => SafetyIpcResponse {
                 ok: inner.watchdog_level == WatchdogLevel::Healthy
                     && inner.safety_state == EStopState::Nominal,
                 code: "OK".into(),
