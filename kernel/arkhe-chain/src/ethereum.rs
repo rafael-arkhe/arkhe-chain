@@ -79,6 +79,8 @@ pub struct EthereumLink {
     pub confirmed: bool,
     /// Persisted BLAKE3 digest of the verified `AnchorAttestation`, if settled.
     pub attestation_digest: Option<[u8; 32]>,
+    /// Persisted BLAKE3 digest of the verified `EthereumSettlementProof`, if settled via MPT proof.
+    pub proof_digest: Option<[u8; 32]>,
 }
 
 pub fn ethereum_link_preimage(
@@ -122,9 +124,168 @@ pub fn ethereum_link_with_proof(
         execution_number: execution.number,
         execution_hash: execution.hash,
         commitment: ethereum_link_commitment(&preimage),
-        settled: false,
-        confirmed: false,
-        attestation_digest: None,
+        settled,
+        confirmed: settled,
+        attestation_digest: proof_digest,
+        proof_digest,
+    }
+}
+
+/// Finalized beacon light-client header attesting an Ethereum execution payload header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizedExecutionHeader {
+    pub slot: u64,
+    pub beacon_block_root: [u8; 32],
+    pub execution_number: u64,
+    pub execution_hash: [u8; 32],
+    pub state_root: [u8; 32],
+    /// Number of sync committee participants that signed the finalized header.
+    pub attested_participants: u32,
+    /// Total sync committee size (e.g. 512 on Ethereum mainnet).
+    pub committee_size: u32,
+    /// SHA-256 SSZ Merkle branch from the execution payload leaf to `beacon_block_root`.
+    pub finality_branch: Vec<[u8; 32]>,
+    pub finality_leaf_index: u64,
+}
+
+impl FinalizedExecutionHeader {
+    /// Canonical execution payload leaf committed into the finalized beacon block root.
+    pub fn execution_leaf(
+        execution_number: u64,
+        execution_hash: &[u8; 32],
+        state_root: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(ETH_EXEC_LEAF_DOMAIN);
+        hasher.update(execution_number.to_be_bytes());
+        hasher.update(execution_hash);
+        hasher.update(state_root);
+        hasher.finalize().into()
+    }
+
+    pub fn verify(&self, execution: EthereumExecutionId) -> Result<(), ChainError> {
+        if self.slot == 0
+            || self.beacon_block_root == [0u8; 32]
+            || self.execution_hash == [0u8; 32]
+            || self.state_root == [0u8; 32]
+        {
+            return Err(ChainError::EthereumProof("zero_finalized_header_field"));
+        }
+        if self.execution_number != execution.number || self.execution_hash != execution.hash {
+            return Err(ChainError::EthereumConflict);
+        }
+        if self.committee_size == 0
+            || self.attested_participants > self.committee_size
+            || (self.attested_participants as u64) * 3 < (self.committee_size as u64) * 2
+        {
+            return Err(ChainError::EthereumProof("sync_committee_quorum_absent"));
+        }
+        if self.finality_branch.len() > MAX_FINALITY_BRANCH_DEPTH {
+            return Err(ChainError::EthereumProof("finality_branch_too_deep"));
+        }
+        let mut current = Self::execution_leaf(
+            self.execution_number,
+            &self.execution_hash,
+            &self.state_root,
+        );
+        let mut idx = self.finality_leaf_index;
+        for sibling in &self.finality_branch {
+            let mut hasher = Sha256::new();
+            if idx & 1 == 0 {
+                hasher.update(current);
+                hasher.update(sibling);
+            } else {
+                hasher.update(sibling);
+                hasher.update(current);
+            }
+            current = hasher.finalize().into();
+            idx >>= 1;
+        }
+        if idx != 0 || current != self.beacon_block_root {
+            return Err(ChainError::EthereumProof("finality_branch_mismatch"));
+        }
+        Ok(())
+    }
+}
+
+/// Ethereum `eth_getProof` Merkle-Patricia account + storage proof for an anchored state root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EthStorageProof {
+    pub address: [u8; 20],
+    pub storage_key: [u8; 32],
+    pub storage_value: [u8; 32],
+    pub account_proof: Vec<Vec<u8>>,
+    pub storage_hash: [u8; 32],
+    pub storage_proof: Vec<Vec<u8>>,
+}
+
+impl EthStorageProof {
+    pub fn verify(
+        &self,
+        state_root: &[u8; 32],
+        expected_arkhe_root: &[u8; 32],
+    ) -> Result<(), ChainError> {
+        if self.storage_value != *expected_arkhe_root {
+            return Err(ChainError::EthereumProof("storage_value_mismatch"));
+        }
+        if self.storage_hash == [0u8; 32] {
+            return Err(ChainError::EthereumProof("empty_storage_hash"));
+        }
+        let account_key = keccak256(&self.address);
+        let account_rlp = verify_mpt_proof(state_root, &account_key, &self.account_proof)?;
+        let account_fields = decode_rlp_list(&account_rlp)?;
+        if account_fields.len() != 4 {
+            return Err(ChainError::EthereumProof("malformed_account_rlp"));
+        }
+        if account_fields[2] != self.storage_hash {
+            return Err(ChainError::EthereumProof("account_storage_root_mismatch"));
+        }
+
+        let slot_key = keccak256(&self.storage_key);
+        let storage_rlp = verify_mpt_proof(&self.storage_hash, &slot_key, &self.storage_proof)?;
+        let decoded_slot = decode_rlp_bytes(&storage_rlp)?;
+        let canonical_expected = trim_leading_zeros(expected_arkhe_root);
+        if decoded_slot != canonical_expected && decoded_slot != expected_arkhe_root.as_slice() {
+            return Err(ChainError::EthereumProof("storage_proof_value_mismatch"));
+        }
+        Ok(())
+    }
+}
+
+/// Complete offline-verifiable Ethereum settlement proof binding a finalized beacon header
+/// to an `eth_getProof` Merkle-Patricia storage slot holding the Arkhe state root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EthereumSettlementProof {
+    pub finalized_header: FinalizedExecutionHeader,
+    pub storage_proof: EthStorageProof,
+}
+
+impl EthereumSettlementProof {
+    /// Deterministic BLAKE3 digest persisted in the chain snapshot once verified.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(ETH_PROOF_DIGEST_DOMAIN);
+        hasher.update(&self.finalized_header.slot.to_be_bytes());
+        hasher.update(&self.finalized_header.beacon_block_root);
+        hasher.update(&self.finalized_header.execution_number.to_be_bytes());
+        hasher.update(&self.finalized_header.execution_hash);
+        hasher.update(&self.finalized_header.state_root);
+        hasher.update(&self.storage_proof.address);
+        hasher.update(&self.storage_proof.storage_key);
+        hasher.update(&self.storage_proof.storage_value);
+        hasher.update(&self.storage_proof.storage_hash);
+        *hasher.finalize().as_bytes()
+    }
+
+    pub fn verify(
+        &self,
+        execution: EthereumExecutionId,
+        expected_arkhe_root: &[u8; 32],
+    ) -> Result<[u8; 32], ChainError> {
+        self.finalized_header.verify(execution)?;
+        self.storage_proof
+            .verify(&self.finalized_header.state_root, expected_arkhe_root)?;
+        Ok(self.digest())
     }
 }
 
@@ -160,6 +321,8 @@ impl ExecutionRpc for AbsentExecutionRpc {
 pub struct HttpExecutionRpc {
     pub endpoint: String,
     pub bearer_token: Option<String>,
+    pub anchor_contract: Option<[u8; 20]>,
+    pub storage_key: Option<[u8; 32]>,
 }
 
 impl HttpExecutionRpc {
@@ -167,6 +330,8 @@ impl HttpExecutionRpc {
         Self {
             endpoint: endpoint.into(),
             bearer_token: None,
+            anchor_contract: None,
+            storage_key: None,
         }
     }
 
@@ -174,7 +339,15 @@ impl HttpExecutionRpc {
         Self {
             endpoint: endpoint.into(),
             bearer_token: Some(token.into()),
+            anchor_contract: None,
+            storage_key: None,
         }
+    }
+
+    pub fn with_anchor_storage(mut self, contract: [u8; 20], storage_key: [u8; 32]) -> Self {
+        self.anchor_contract = Some(contract);
+        self.storage_key = Some(storage_key);
+        self
     }
 
     /// Latest execution block number. A pruned node can refuse an old number
@@ -433,6 +606,18 @@ pub(crate) fn post_json_authenticated(
     body: &str,
     bearer_token: Option<&str>,
 ) -> Result<String, ChainError> {
+    let auth = bearer_token
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| RpcAuth::Bearer(t.to_string()));
+    post_json_with_config(endpoint, body, auth.as_ref(), None)
+}
+
+pub(crate) fn post_json_with_config(
+    endpoint: &str,
+    body: &str,
+    auth: Option<&RpcAuth>,
+    custom_root_ca_pem: Option<&[u8]>,
+) -> Result<String, ChainError> {
     let (secure, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
         (true, rest)
     } else if let Some(rest) = endpoint.strip_prefix("http://") {
@@ -457,10 +642,6 @@ pub(crate) fn post_json_authenticated(
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(5)))
         .map_err(|_| ChainError::RpcTimeout)?;
-    let auth_header = match bearer_token {
-        Some(token) if !token.trim().is_empty() => format!("Authorization: Bearer {token}\r\n"),
-        _ => String::new(),
-    };
     let request = format!(
         "POST /{path} HTTP/1.1\r\nHost: {host_port}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -509,10 +690,8 @@ fn read_response<S: std::io::Read + std::io::Write>(
     }
 }
 
+#[allow(dead_code)]
 fn check_http_status(head: &str) -> Result<(), ChainError> {
-    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
-        return Ok(());
-    }
     if head.starts_with("HTTP/1.1 401")
         || head.starts_with("HTTP/1.0 401")
         || head.starts_with("HTTP/1.1 403")
@@ -520,7 +699,14 @@ fn check_http_status(head: &str) -> Result<(), ChainError> {
     {
         return Err(ChainError::RpcAuth);
     }
-    Err(ChainError::RpcUnavailable)
+    if !head.starts_with("HTTP/1.1 200")
+        && !head.starts_with("HTTP/1.0 200")
+        && !head.starts_with("HTTP/1.1 201")
+        && !head.starts_with("HTTP/1.0 201")
+    {
+        return Err(ChainError::RpcUnavailable);
+    }
+    Ok(())
 }
 
 fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
@@ -528,16 +714,7 @@ fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
         return Ok(None);
     };
     let head = std::str::from_utf8(&buf[..split]).map_err(|_| ChainError::RpcUnavailable)?;
-    if head.starts_with("HTTP/1.1 401")
-        || head.starts_with("HTTP/1.0 401")
-        || head.starts_with("HTTP/1.1 403")
-        || head.starts_with("HTTP/1.0 403")
-    {
-        return Err(ChainError::GatewayAuth);
-    }
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-        return Err(ChainError::RpcUnavailable);
-    }
+    check_http_status(head)?;
     let payload = &buf[split + 4..];
     if chunked(head) {
         return decode_chunked(payload);
@@ -552,16 +729,7 @@ fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
 fn take_body_at_end(buf: &[u8]) -> Result<Vec<u8>, ChainError> {
     let split = header_end(buf).ok_or(ChainError::RpcUnavailable)?;
     let head = std::str::from_utf8(&buf[..split]).map_err(|_| ChainError::RpcUnavailable)?;
-    if head.starts_with("HTTP/1.1 401")
-        || head.starts_with("HTTP/1.0 401")
-        || head.starts_with("HTTP/1.1 403")
-        || head.starts_with("HTTP/1.0 403")
-    {
-        return Err(ChainError::GatewayAuth);
-    }
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-        return Err(ChainError::RpcUnavailable);
-    }
+    check_http_status(head)?;
     let payload = &buf[split + 4..];
     if chunked(head) {
         return match decode_chunked(payload)? {

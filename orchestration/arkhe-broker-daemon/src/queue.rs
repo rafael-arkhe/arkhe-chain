@@ -116,7 +116,7 @@ pub trait BrokerDispatchStore: Send + Sync {
     ) -> Result<Option<JobSnapshot>, String>;
 }
 
-/// PostgreSQL implementation backed by `broker_admissions`, `broker_dispatches`,
+/// PostgreSQL implementation backed by `broker_admissions`, `broker_daemon_dispatches`,
 /// `broker_execution_events`, and `broker_reconciliation_escalations` /
 /// `manual_reconciliation_requests` under `arkhe_broker_execute` + FORCE RLS.
 pub struct PgBrokerDispatchStore {
@@ -212,7 +212,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
         // Expired RUNNING leases may have dispatched an external effect:
         // transition them to UNCERTAIN (never auto-reclaim!).
         let expired = sqlx::query(
-            "UPDATE broker_dispatches
+            "UPDATE broker_daemon_dispatches
              SET state = CASE WHEN state = 'RUNNING' THEN 'UNCERTAIN' ELSE 'DEAD' END,
                  owner_token = NULL,
                  lease_until = NULL,
@@ -245,7 +245,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
         // Claim the next eligible job with FOR UPDATE SKIP LOCKED.
         let candidate = sqlx::query(
             "SELECT requested_by, operation_id
-             FROM broker_dispatches
+             FROM broker_daemon_dispatches
              WHERE attempts < 3
                AND available_at <= clock_timestamp()
                AND (state IN ('READY', 'RETRY') OR (state = 'LEASED' AND lease_until <= clock_timestamp()))
@@ -266,7 +266,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
         let owner_token = Uuid::new_v4();
 
         let leased = sqlx::query(
-            "UPDATE broker_dispatches
+            "UPDATE broker_daemon_dispatches
              SET state = 'LEASED',
                  attempts = attempts + 1,
                  fence = fence + 1,
@@ -338,7 +338,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
     async fn mark_running(&self, job: &LeasedBrokerJob) -> Result<bool, String> {
         let mut tx = self.begin().await?;
         let n = sqlx::query(
-            "UPDATE broker_dispatches
+            "UPDATE broker_daemon_dispatches
              SET state = 'RUNNING', updated_at = clock_timestamp()
              WHERE requested_by = $1 AND operation_id = $2
                AND owner_token = $3 AND fence = $4
@@ -396,7 +396,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
         };
         let mut tx = self.begin().await?;
         let n = sqlx::query(
-            "UPDATE broker_dispatches
+            "UPDATE broker_daemon_dispatches
              SET state = $5,
                  owner_token = NULL,
                  lease_until = NULL,
@@ -444,7 +444,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
     ) -> Result<bool, String> {
         let mut tx = self.begin().await?;
         let n = sqlx::query(
-            "UPDATE broker_dispatches
+            "UPDATE broker_daemon_dispatches
              SET state = 'UNCERTAIN',
                  owner_token = NULL,
                  lease_until = NULL,
@@ -480,7 +480,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
         let mut tx = self.begin().await?;
         let rows = sqlx::query(
             "SELECT d.requested_by, d.operation_id, d.fence, a.action, a.scope, a.payload
-             FROM broker_dispatches d
+             FROM broker_daemon_dispatches d
              JOIN broker_admissions a
                ON a.tenant_id = d.tenant_id
               AND a.requested_by = d.requested_by
@@ -519,7 +519,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
     ) -> Result<bool, String> {
         let mut tx = self.begin().await?;
         let n = sqlx::query(
-            "UPDATE broker_dispatches
+            "UPDATE broker_daemon_dispatches
              SET state = 'SUCCEEDED',
                  fence = fence + 1,
                  receipt = $4,
@@ -555,7 +555,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
     async fn reconcile_failed(&self, job: &UncertainJob, reason: &str) -> Result<bool, String> {
         let mut tx = self.begin().await?;
         let n = sqlx::query(
-            "UPDATE broker_dispatches
+            "UPDATE broker_daemon_dispatches
              SET state = 'FAILED',
                  fence = fence + 1,
                  result = $4,
@@ -671,7 +671,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
         let mut tx = self.begin().await?;
         let row = sqlx::query(
             "SELECT state, fence, attempts, receipt, result
-             FROM broker_dispatches
+             FROM broker_daemon_dispatches
              WHERE requested_by = $1 AND operation_id = $2",
         )
         .bind(requested_by)

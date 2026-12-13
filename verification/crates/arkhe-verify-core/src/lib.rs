@@ -9,6 +9,8 @@ pub mod aid;
 #[cfg(feature = "full")]
 pub mod anchor_attestation;
 #[cfg(feature = "full")]
+pub mod attestation;
+#[cfg(feature = "full")]
 pub mod c2pa;
 #[cfg(feature = "full")]
 pub mod cbor;
@@ -20,9 +22,6 @@ pub mod entitlement;
 pub mod error;
 #[cfg(feature = "full")]
 pub mod eth_sig_pilot;
-pub mod federation;
-#[cfg(feature = "full")]
-pub mod federation;
 #[cfg(feature = "full")]
 pub mod gguf;
 #[cfg(feature = "full")]
@@ -34,9 +33,13 @@ pub mod hash;
 #[cfg(feature = "full")]
 pub mod license;
 #[cfg(feature = "full")]
+pub mod license_pco;
+#[cfg(feature = "full")]
 pub mod memo_reconciliation;
 #[cfg(feature = "full")]
 pub mod mmr;
+#[cfg(feature = "full")]
+pub mod ots;
 #[cfg(feature = "full")]
 pub mod output_proof;
 #[cfg(feature = "full")]
@@ -59,6 +62,8 @@ pub mod release_keyset;
 pub mod rfc3161;
 #[cfg(feature = "full")]
 pub mod rfc9421;
+#[cfg(feature = "full")]
+pub mod snapshot_checkpoint;
 #[cfg(feature = "full")]
 pub mod solana_swap;
 #[cfg(feature = "full")]

@@ -12,17 +12,18 @@
 use crate::{
     config::BrokerDaemonConfig,
     kill_switch::KillSwitchController,
+    kms::{BrokerReceiptSigner, InMemoryBrokerSigner},
     queue::{BrokerDispatchStore, BrokerJobOutcome, LeasedBrokerJob},
 };
 use arkhe_barrier::{
-    admit_mediated,
+    admit_mediated, parse_sealed_digest_hex,
     preempt::{preempt_target, PreemptionDriver, PreemptionPhase, PreemptionTarget},
-    Channel, HoldReason, MediatedGrant, Release,
+    verify_sealed_qualification_digest, Channel, HoldReason, MediatedGrant, Release,
 };
 use arkhe_gate::{Decision, DenyReason};
 use arkhe_state::{atomic::Step, persist_checkpoint, CheckpointStatus, FencedCheckpoint};
 use async_trait::async_trait;
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -49,6 +50,17 @@ impl SignedBrokerReceipt {
         completed_at_unix: i64,
         signing_key: &SigningKey,
     ) -> Self {
+        let signer = InMemoryBrokerSigner::new(signing_key.clone());
+        Self::sign_with_signer(job, provider_receipt, completed_at_unix, &signer)
+            .expect("in-memory Ed25519 signing is infallible")
+    }
+
+    pub fn sign_with_signer(
+        job: &LeasedBrokerJob,
+        provider_receipt: &[u8],
+        completed_at_unix: i64,
+        signer: &dyn BrokerReceiptSigner,
+    ) -> Result<Self, String> {
         let mut receipt = Self {
             operation_id: job.operation_id.to_hex(),
             requested_by: job.requested_by.clone(),
@@ -57,13 +69,13 @@ impl SignedBrokerReceipt {
             scope: job.scope.clone(),
             provider_receipt_hex: hex::encode(provider_receipt),
             completed_at_unix,
-            broker_public_key_hex: hex::encode(signing_key.verifying_key().to_bytes()),
+            broker_public_key_hex: hex::encode(signer.public_key()),
             signature_hex: String::new(),
         };
         let bytes = receipt.signing_bytes();
-        let sig = signing_key.sign(&bytes);
-        receipt.signature_hex = hex::encode(sig.to_bytes());
-        receipt
+        let sig = signer.sign(&bytes)?;
+        receipt.signature_hex = hex::encode(sig);
+        Ok(receipt)
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
@@ -118,7 +130,7 @@ pub struct BrokerDaemon<S: BrokerDispatchStore, X: BrokerEffectExecutor> {
     pub kill_switch: Arc<KillSwitchController>,
     pub executor: Arc<X>,
     pub preemption_driver: Arc<dyn PreemptionDriver>,
-    signing_key: SigningKey,
+    receipt_signer: Arc<dyn BrokerReceiptSigner>,
 }
 
 impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
@@ -130,13 +142,31 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
         preemption_driver: Arc<dyn PreemptionDriver>,
         signing_key: SigningKey,
     ) -> Self {
+        Self::new_with_signer(
+            config,
+            store,
+            kill_switch,
+            executor,
+            preemption_driver,
+            Arc::new(InMemoryBrokerSigner::new(signing_key)),
+        )
+    }
+
+    pub fn new_with_signer(
+        config: BrokerDaemonConfig,
+        store: Arc<S>,
+        kill_switch: Arc<KillSwitchController>,
+        executor: Arc<X>,
+        preemption_driver: Arc<dyn PreemptionDriver>,
+        receipt_signer: Arc<dyn BrokerReceiptSigner>,
+    ) -> Self {
         Self {
             config,
             store,
             kill_switch,
             executor,
             preemption_driver,
-            signing_key,
+            receipt_signer,
         }
     }
 
@@ -170,14 +200,47 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             });
         }
 
-        // 4. Mediated OS barrier check (`arkhe-barrier::admit_mediated`) for all
-        // required channels (defaulting to Network if unspecified so no effect
-        // bypasses the barrier).
+        // 4. Mediated OS barrier check (`arkhe-barrier::admit_mediated`) and
+        // sealed `BarrierQualification` digest verification for all required
+        // channels (defaulting to Network if unspecified so no effect bypasses
+        // the barrier).
         let channels: Vec<Channel> = if job.required_channels.is_empty() {
             vec![Channel::Network]
         } else {
             job.required_channels.clone()
         };
+        if let Some(expected_hex) = self.config.sealed_qualification_digest_hex.as_deref() {
+            let expected = match parse_sealed_digest_hex(expected_hex) {
+                Ok(d) => d,
+                Err(msg) => {
+                    let _ = self
+                        .store
+                        .finish(&job, BrokerJobOutcome::Failed { reason: msg })
+                        .await?;
+                    return Ok(ProcessOutcome::HeldByBarrier {
+                        operation_id: op_hex,
+                        channel: channels[0],
+                        reason: HoldReason::QualificationInvalid,
+                    });
+                }
+            };
+            if let Err(reason) =
+                verify_sealed_qualification_digest(self.config.qualification.as_ref(), &expected)
+            {
+                let msg = format!(
+                    "arkhe-barrier held effect: sealed qualification digest mismatch ({reason:?})"
+                );
+                let _ = self
+                    .store
+                    .finish(&job, BrokerJobOutcome::Failed { reason: msg })
+                    .await?;
+                return Ok(ProcessOutcome::HeldByBarrier {
+                    operation_id: op_hex,
+                    channel: channels[0],
+                    reason,
+                });
+            }
+        }
         let mut grants = Vec::with_capacity(channels.len());
         for channel in channels {
             match admit_mediated(
@@ -379,8 +442,12 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                     });
                 }
 
-                let signed =
-                    SignedBrokerReceipt::sign(&job, &provider_receipt, now, &self.signing_key);
+                let signed = SignedBrokerReceipt::sign_with_signer(
+                    &job,
+                    &provider_receipt,
+                    now,
+                    self.receipt_signer.as_ref(),
+                )?;
                 let receipt_bytes = serde_json::to_vec(&signed).map_err(|e| e.to_string())?;
                 let cp = FencedCheckpoint::new(
                     &op_hex,

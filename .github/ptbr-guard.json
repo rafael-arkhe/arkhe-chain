@@ -1,10 +1,13 @@
 {
   "schemaVersion": "1.0.0",
   "glossaryFiles": [
-    "i18n/glossary/ptbr-glossary.json"
+    "i18n/glossary/ptbr-glossary.json",
+    "os/docs/i18n/ptbr-glossary.json",
+    "os/i18n/glossary/ptbr-glossary.json"
   ],
   "htmlLangIgnoreGlobs": [
-    "i18n/templates/**/*.tpl.html"
+    "i18n/templates/**/*.tpl.html",
+    "os/i18n/templates/**/*.tpl.html"
   ],
   "htmlLangAllowedPlaceholders": [
     "{{locale}}"
@@ -18,6 +21,7 @@
     "cognition/arkhe-main/DeepInfer-main/**",
     "examples/sde-publication/golden-set/models/**",
     "integration/arkhe-ollama/README.md",
+    "os/docs/en/**",
     "packaging/skills/claims-ledger-workspace/**",
     "specs/akg/README.md",
     "specs/mmr/README.md",

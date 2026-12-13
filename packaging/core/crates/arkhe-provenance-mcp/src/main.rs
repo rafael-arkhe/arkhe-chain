@@ -201,6 +201,20 @@ async fn main() -> anyhow::Result<()> {
                 )?),
                 _ => None,
             };
+            let caller_token_signing_seed =
+                match std::env::var("ARKHE_CALLER_TOKEN_SIGNING_SEED_FILE") {
+                    Ok(path) if !path.is_empty() => {
+                        Some(arkhe_provenance_mcp::OperatorSigningSeed::load_file(
+                            std::path::Path::new(&path),
+                        )?)
+                    }
+                    _ => match std::env::var("ARKHE_CALLER_TOKEN_SIGNING_SEED_HEX") {
+                        Ok(raw) if !raw.is_empty() => {
+                            Some(arkhe_provenance_mcp::OperatorSigningSeed::from_hex(&raw)?)
+                        }
+                        _ => None,
+                    },
+                };
             let rate_limiter = match (
                 std::env::var("ARKHE_RATE_LIMIT_CAPACITY").ok(),
                 std::env::var("ARKHE_RATE_LIMIT_RPS").ok(),
@@ -282,12 +296,24 @@ async fn main() -> anyhow::Result<()> {
                 Ok(secret_key) if !secret_key.is_empty() => {
                     let allowed_redirect_origins: Vec<String> =
                         std::env::var("ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS")
+                            .or_else(|_| std::env::var("ARKHE_BILLING_ALLOWED_ORIGINS"))
                             .unwrap_or_default()
                             .split(',')
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string)
                             .collect();
+                    let require_price = |env_name: &str| -> anyhow::Result<String> {
+                        std::env::var(env_name)
+                            .ok()
+                            .map(|v| v.trim().to_string())
+                            .filter(|v| !v.is_empty())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "{env_name} is required when ARKHE_STRIPE_SECRET_KEY is configured"
+                                )
+                            })
+                    };
                     let cfg = arkhe_platform::StripeCheckoutConfig {
                         api_base_url: std::env::var("ARKHE_STRIPE_API_BASE_URL")
                             .ok()
@@ -295,12 +321,9 @@ async fn main() -> anyhow::Result<()> {
                             .unwrap_or_else(|| arkhe_platform::DEFAULT_STRIPE_API_BASE_URL.into()),
                         secret_key,
                         allowed_redirect_origins,
-                        starter_price_id: std::env::var("ARKHE_STRIPE_PRICE_STARTER")
-                            .unwrap_or_else(|_| "price_starter".into()),
-                        pro_price_id: std::env::var("ARKHE_STRIPE_PRICE_PRO")
-                            .unwrap_or_else(|_| "price_pro".into()),
-                        enterprise_price_id: std::env::var("ARKHE_STRIPE_PRICE_ENTERPRISE")
-                            .unwrap_or_else(|_| "price_enterprise".into()),
+                        starter_price_id: require_price("ARKHE_STRIPE_PRICE_STARTER")?,
+                        pro_price_id: require_price("ARKHE_STRIPE_PRICE_PRO")?,
+                        enterprise_price_id: require_price("ARKHE_STRIPE_PRICE_ENTERPRISE")?,
                     };
                     cfg.validate()?;
                     Some(cfg)
@@ -347,6 +370,33 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 "absent"
             };
+            let metrics = std::sync::Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
+            let (worker_shutdown_tx, worker_shutdown_rx) = tokio::sync::watch::channel(false);
+            let worker_handle = match (&stripe_billing, &stripe_client, &billing_ledger) {
+                (Some(cfg), Some(client), Some(ledger)) => {
+                    let sync_secs: u64 = std::env::var("ARKHE_BILLING_SYNC_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&s| s > 0)
+                        .unwrap_or(15);
+                    let worker = arkhe_provenance_mcp::MeterSyncWorker::new(
+                        pool.clone(),
+                        std::sync::Arc::clone(ledger),
+                        cfg.clone(),
+                        std::sync::Arc::clone(client),
+                        std::sync::Arc::clone(&metrics),
+                    );
+                    tracing::info!(
+                        sync_interval_secs = sync_secs,
+                        "starting background billing meter sync worker"
+                    );
+                    Some(worker.spawn_background_loop(
+                        std::time::Duration::from_secs(sync_secs),
+                        worker_shutdown_rx,
+                    ))
+                }
+                _ => None,
+            };
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
             let app = arkhe_provenance_mcp::telemetry::instrument_http(router_with(AppState {
@@ -358,16 +408,22 @@ async fn main() -> anyhow::Result<()> {
                 cloud: arkhe_provenance_mcp::CloudState {
                     oidc,
                     kms_keyring,
+                    caller_token_signing_seed,
                     revocations,
                     rate_limiter,
                     stripe_billing,
                     stripe_checkout,
                     stripe_client,
                     billing_ledger,
+                    api_keys: std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new()),
                     metrics: std::sync::Arc::new(arkhe_provenance_mcp::MetricsRegistry::default()),
                 },
             }));
             axum::serve(listener, app).await?;
+            let _ = worker_shutdown_tx.send(true);
+            if let Some(handle) = worker_handle {
+                let _ = handle.await;
+            }
             if let Some(guard) = telemetry {
                 let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
             }

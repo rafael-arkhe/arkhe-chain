@@ -45,4 +45,4 @@ Workflow: [`.github/workflows/pages.yml`](../.github/workflows/pages.yml).
 
 ## Texto e alegações
 
-O texto do site está em `en-US` e acompanha o README da crate / registro de gates. Ele **não** reivindica homologação; A3/A4 permanecem PENDENTES.
+O texto do site está em `pt-BR` (via `@arkhe/i18n-pt-br`) e acompanha o README da crate / registro de gates. Ele **não** reivindica homologação; A3/A4 permanecem PENDENTES.
