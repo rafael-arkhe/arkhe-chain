@@ -6,7 +6,6 @@ on:
     paths:
       - 'verification/**'
       - 'integration/auth-md/**'
-      - 'arkhe-verify-self-demo/**'
       - '.github/workflows/build-verify-wasm.yml'
     tags:
       - 'v*'
@@ -16,7 +15,6 @@ on:
     paths:
       - 'verification/**'
       - 'integration/auth-md/**'
-      - 'arkhe-verify-self-demo/**'
       - '.github/workflows/build-verify-wasm.yml'
   workflow_dispatch:
 
@@ -96,8 +94,6 @@ jobs:
             exit 1
           fi
           sha256sum verification/artifacts/arkhe-verify.wasm > verification/artifacts/wasm.sha256
-      - name: Build pinned native admission loader
-        run: cargo build --locked -p arkhe-verify-self-demo
       - name: Upload unprivileged build outputs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
