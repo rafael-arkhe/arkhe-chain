@@ -7,13 +7,37 @@ pub enum ContractError {
     #[error("{0}")]
     Std(#[from] StdError),
 
-    /// Rejeita qualquer remetente fora da allowlist `fee_pay_allowed_senders`.
-    #[error("REJECTED_UNAUTHORIZED_RELAYER: remetente '{sender}' não está autorizado em fee_pay_allowed_senders")]
+    /// Rejeita qualquer remetente fora da allowlist `allowed_relayers`.
+    #[error("REJECTED_UNAUTHORIZED_RELAYER: remetente '{sender}' não está autorizado em allowed_relayers")]
     UnauthorizedRelayer { sender: String },
 
+    /// Rejeita qualquer emissor fora da allowlist `emitter_addresses`.
+    #[error("REJECTED_UNKNOWN_EMITTER: emissor '{emitter_address}' não está autorizado em emitter_addresses")]
+    UnknownEmitter { emitter_address: String },
+
+    /// Rejeita recibos cuja assinatura secp256k1 seja inválida, malformada ou high-s (fail-closed).
+    #[error("REJECTED_INVALID_SIGNATURE: assinatura secp256k1 do emissor '{emitter_address}' é inválida ({reason})")]
+    InvalidSignature {
+        emitter_address: String,
+        reason: String,
+    },
+
     /// Rejeita instanciação sem ao menos um relayer autorizado (fail-closed).
-    #[error("REJECTED_EMPTY_ALLOWLIST: fee_pay_allowed_senders deve conter ao menos um endereço de relayer")]
+    #[error(
+        "REJECTED_EMPTY_ALLOWLIST: allowed_relayers deve conter ao menos um endereço de relayer"
+    )]
     EmptyAllowlist {},
+
+    /// Rejeita instanciação sem ao menos um emissor autorizado (fail-closed).
+    #[error("REJECTED_EMPTY_EMITTER_ALLOWLIST: emitter_addresses deve conter ao menos uma chave pública secp256k1")]
+    EmptyEmitterAllowlist {},
+
+    /// Rejeita chave pública secp256k1 malformada em `emitter_addresses` durante a instanciação.
+    #[error("REJECTED_INVALID_EMITTER_PUBKEY: chave pública secp256k1 '{emitter_address}' inválida ({reason})")]
+    InvalidEmitterPubkey {
+        emitter_address: String,
+        reason: String,
+    },
 
     /// Rejeita campos obrigatórios vazios ou compostos apenas por espaços.
     #[error("REJECTED_INVALID_INPUT: campo '{field}' não pode ser vazio")]
@@ -26,11 +50,4 @@ pub enum ContractError {
     /// Rejeita anexação de fundos nativos em chamadas de ancoragem patrocinadas.
     #[error("REJECTED_UNEXPECTED_FUNDS: anchor_receipt não aceita fundos anexados")]
     UnexpectedFunds {},
-
-    /// Rejeita recibos cuja assinatura secp256k1 do emissor (`ActionGate`) seja inválida ou malformada (fail-closed).
-    #[error("REJECTED_INVALID_ISSUER_SIGNATURE: assinatura secp256k1 do emissor '{issuer_address}' é inválida ({reason})")]
-    InvalidIssuerSignature {
-        issuer_address: String,
-        reason: String,
-    },
 }
