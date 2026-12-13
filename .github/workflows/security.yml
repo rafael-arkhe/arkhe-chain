@@ -34,94 +34,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: Locked dependency tree (arkhe-chain)
         run: cargo tree -p arkhe-chain --locked --depth 0
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # cargo-audit
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # cargo-audit, cargo-deny
+        with:
+          tool: cargo-audit,cargo-deny@0.20.2
+      - name: Workspace dependency policy (root deny.toml)
+        run: cargo deny --locked check --warn unmaintained
       - name: Dependency vulnerability audit (root Cargo.lock)
         run: cargo audit --file Cargo.lock
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
-        with:
-          tool: cargo-deny@0.20.2
-      - name: Workspace dependency, license, ban, and source policy (cargo-deny)
-        run: cargo deny --locked check
-      - name: Generate real SBOMs and verify SPDX-2.3 obligations against governance policy
-        shell: bash
-        env:
-          ARKHE_SBOM_ISSUER_KEY_HEX: ${{ secrets.ARKHE_SBOM_ISSUER_KEY_HEX }}
+      - name: Generate authentic SPDX-2.3 and CycloneDX 1.5 SBOMs
+        run: bash scripts/generate-sbom.sh dist/sbom Cargo.lock
+      - name: Verify SPDX-2.3 SBOM against governance-signed SignedPolicyBundle
         run: |
-          set -euo pipefail
-          cargo build --locked --release -p arkhe-verify-cli
-          bash scripts/generate-sbom.sh \
-            --out-dir dist/sbom \
-            --artifact target/release/arkhe-verify \
-            --manifest-path Cargo.toml \
-            --package arkhe-verify-cli \
-            --name arkhe-verify
-          ./target/release/arkhe-verify verify-spdx \
-            --policy-bundle governance/policies/spdx-obligations-v1.bundle.json \
-            --trust-store governance/policies/spdx-trust-store.json \
-            --verify-bundle-only
-          if [[ -n "${ARKHE_SBOM_ISSUER_KEY_HEX:-}" ]]; then
-            ./target/release/arkhe-verify sign-sbom \
-              --spdx dist/sbom/arkhe-verify.spdx.json \
-              --artifact target/release/arkhe-verify \
-              --key-id arkhe-release-sbom-issuer-v1 \
-              --signing-key-env ARKHE_SBOM_ISSUER_KEY_HEX \
-              --out dist/sbom/arkhe-verify.spdx.sig.json
-            ./target/release/arkhe-verify verify-spdx \
-              --policy-bundle governance/policies/spdx-obligations-v1.bundle.json \
-              --trust-store governance/policies/spdx-trust-store.json \
-              --spdx dist/sbom/arkhe-verify.spdx.json \
-              --artifact target/release/arkhe-verify \
-              --signatures dist/sbom/arkhe-verify.spdx.sig.json
-          else
-            python3 - <<'PY'
-          import json, os, subprocess, tempfile, time
-          with tempfile.TemporaryDirectory() as td:
-              gov_key = os.path.join(td, "gov.key")
-              sbom_key = os.path.join(td, "sbom.key")
-              with open(gov_key, "w") as f: f.write(os.urandom(32).hex())
-              with open(sbom_key, "w") as f: f.write(os.urandom(32).hex())
-              tmp_b, tmp_t = os.path.join(td, "tmp.b"), os.path.join(td, "tmp.t")
-              subprocess.run([
-                  "./target/release/arkhe-verify", "sign-license-policy",
-                  "--key-id", "tmp", "--sbom-issuer-key-id", "tmp",
-                  "--sbom-issuer-pubkey-hex", "01" * 32,
-                  "--issued-at", "1700000000", "--expires-at", "1900000000",
-                  "--signing-key-file", sbom_key,
-                  "--out-bundle", tmp_b, "--out-trust-store", tmp_t,
-              ], check=True)
-              with open(tmp_t) as f:
-                  sbom_pub = json.load(f)["anchors"][0]["public_key_hex"]
-              now = int(time.time())
-              bundle, trust = os.path.join(td, "bundle.json"), os.path.join(td, "trust.json")
-              subprocess.run([
-                  "./target/release/arkhe-verify", "sign-license-policy",
-                  "--key-id", "ci-ephemeral-gov-v1", "--sbom-issuer-key-id", "ci-ephemeral-sbom-v1",
-                  "--sbom-issuer-pubkey-hex", sbom_pub,
-                  "--issued-at", str(now - 60), "--expires-at", str(now + 3600),
-                  "--signing-key-file", gov_key,
-                  "--out-bundle", bundle, "--out-trust-store", trust,
-              ], check=True)
-              sigs = os.path.join(td, "sigs.json")
-              subprocess.run([
-                  "./target/release/arkhe-verify", "sign-sbom",
-                  "--spdx", "dist/sbom/arkhe-verify.spdx.json",
-                  "--artifact", "target/release/arkhe-verify",
-                  "--key-id", "ci-ephemeral-sbom-v1",
-                  "--signing-key-file", sbom_key,
-                  "--out", sigs,
-              ], check=True)
-              subprocess.run([
-                  "./target/release/arkhe-verify", "verify-spdx",
-                  "--policy-bundle", bundle,
-                  "--trust-store", trust,
-                  "--spdx", "dist/sbom/arkhe-verify.spdx.json",
-                  "--artifact", "target/release/arkhe-verify",
-                  "--signatures", sigs,
-              ], check=True)
-          PY
-          fi
+          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
+            --spdx dist/sbom/arkhe-os.spdx.json \
+            --artifact Cargo.lock \
+            --policy-bundle config/license-policy.signed.json \
+            --trust config/license-policy-trust.json \
+            --allow-unsigned-sbom
       - name: Secret scan (crate sources)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

@@ -43,9 +43,11 @@ mod validity_bridge;
 
 pub use anchor::{
     btc_op_return, build_btc_merkle_branch, check_btc_op_return, compute_btc_merkle_root,
-    double_sha256, AbsentBitcoinTransport, AnchorGatewayClient, AnchorPlan, AnchorProof,
-    AnchorPublisher, BitcoinAnchorTransport, HttpAnchorGatewayClient, HttpBitcoinRpc,
-    BTC_OP_RETURN_LEN, MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH,
+    double_sha256, validate_bitcoin_custody_env, AbsentBitcoinTransport, AnchorGatewayClient,
+    AnchorPlan, AnchorProof, AnchorPublisher, BitcoinAnchorTransport, BitcoinBroadcastPolicy,
+    HttpAnchorGatewayClient, HttpBitcoinRpc, HttpPsbtHsmSigner, PsbtSigner, BTC_OP_RETURN_LEN,
+    FORBIDDEN_BITCOIN_PRIVKEY_ENV_VARS, MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH,
+    MAX_MERKLE_BRANCH_DEPTH,
 };
 pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use arkhe_verify_core::anchor_attestation::{

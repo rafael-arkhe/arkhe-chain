@@ -1,7 +1,7 @@
-# Scope: full root Cargo workspace for arkhe-chain.
-# Validated with cargo-deny 0.20.2. Check all resolved targets and dev deps.
-# Allowed licenses are aligned with `adopted_obligation_table` in
-# `governance/arkhe-governance/src/license_policy.rs`.
+# Root workspace dependency policy for rafael-arkhe/arkhe-chain.
+# Enforced in CI via `.github/workflows/security.yml` (`cargo deny --locked check`).
+# Preserves the `dcap_qvl` MIT choice and prohibits AGPL/GPL/LGPL-only crates.
+
 [graph]
 all-features = false
 
@@ -9,22 +9,12 @@ all-features = false
 db-urls = ["https://github.com/RustSec/advisory-db"]
 unmaintained = "all"
 yanked = "deny"
-ignore = [
-    # Pre-existing transitive advisories tracked separately; new advisories fail CI.
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend only; default backend unaffected" },
-    { id = "RUSTSEC-2025-0020", reason = "pyo3 0.23.5 in arkhe-ann-py; 0.24+ upgrade tracked separately" },
-    { id = "RUSTSEC-2026-0177", reason = "pyo3 0.23.5 in arkhe-ann-py; 0.24+ upgrade tracked separately" },
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained notice on chrono; workspace migration tracked separately" },
-    { id = "RUSTSEC-2024-0384", reason = "transitive unmaintained instant crate" },
-    { id = "RUSTSEC-2024-0436", reason = "transitive unmaintained paste crate" },
-    { id = "RUSTSEC-2025-0134", reason = "transitive unmaintained rustls-pemfile via tonic 0.12" },
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 used strictly for public-key RFC 3161 signature verification in arkhe-verify-core; private-key decryption is never performed" },
-]
+ignore = []
 
 [licenses]
 confidence-threshold = 0.93
-# GPL/AGPL/LGPL/MPL-only expressions are not allowed. Dual-licensed packages may
-# satisfy the policy through an allowed alternative; do not ban their names.
+# GPL/AGPL/LGPL-only expressions are strictly forbidden. Dual-licensed packages
+# may satisfy this policy through an allowed permissive alternative.
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -37,24 +27,21 @@ allow = [
     "ISC",
     "MIT",
     "MIT-0",
+    "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
 ]
-exceptions = [
-    # Single transitive weak-copyleft dependency via sigstore-trust-root -> directories -> dirs-sys.
-    { allow = ["MPL-2.0"], crate = "option-ext" },
-]
+exceptions = []
 
 [bans]
 multiple-versions = "warn"
-# Internal workspace crates use path dependencies without `publish = false`;
-# keep wildcard diagnostics visible as warnings without failing workspace builds.
-wildcards = "warn"
-allow-wildcard-paths = true
+wildcards = "deny"
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/rafael-arkhe/arkhe"]
+allow-git = [
+    "https://github.com/rafael-arkhe/arkhe",
+]

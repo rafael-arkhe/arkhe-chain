@@ -698,7 +698,11 @@ impl HttpBitcoinRpc {
             &body,
             self.auth.as_ref(),
             self.custom_root_ca_pem.as_deref(),
-        )?;
+        )
+        .map_err(|err| match err {
+            ChainError::GatewayAuth => ChainError::RpcAuth,
+            other => other,
+        })?;
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| ChainError::RpcUnavailable)?;
         if value.get("error").is_some_and(|err| !err.is_null()) {

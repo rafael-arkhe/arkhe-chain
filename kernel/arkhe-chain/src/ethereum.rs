@@ -442,7 +442,14 @@ impl HttpExecutionRpc {
     fn rpc(&self, method: &str, params: &str) -> Result<serde_json::Value, ChainError> {
         let body =
             format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":{params}}}");
-        let raw = post_json_authenticated(&self.endpoint, &body, self.bearer_token.as_deref())?;
+        let raw = post_json_authenticated(&self.endpoint, &body, self.bearer_token.as_deref())
+            .map_err(|err| {
+                if err == ChainError::RpcAuth && self.anchor_contract.is_none() {
+                    ChainError::GatewayAuth
+                } else {
+                    err
+                }
+            })?;
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| ChainError::RpcUnavailable)?;
         if value.get("error").is_some_and(|e| !e.is_null()) {
