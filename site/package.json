@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@arkhe/i18n-pt-br": "file:../packages/i18n-pt-br",
+    "@arkhe/tokens": "file:../packages/tokens",
     "@tailwindcss/vite": "^4.3.5",
     "clsx": "^2.1.1",
     "motion": "^14.14.0",

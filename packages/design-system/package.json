@@ -47,6 +47,9 @@
     "tailwind-preset.mjs",
     "README.md"
   ],
+  "dependencies": {
+    "@arkhe/tokens": "workspace:*"
+  },
   "peerDependencies": {
     "lucide-react": ">=0.400.0",
     "react": ">=18.0.0 <20.0.0"

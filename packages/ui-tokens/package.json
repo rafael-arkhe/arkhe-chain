@@ -1,7 +1,8 @@
 {
   "name": "@arkhe/ui-tokens",
   "version": "0.1.0",
-  "description": "Tokens compartilhados de espaçamento, tipografia, bordas, superfícies claras e paletas com escopo por superfície para o ecossistema Arkhe.",
+  "deprecated": "Substituído por @arkhe/tokens. Este pacote apenas reexporta @arkhe/tokens para compatibilidade legada.",
+  "description": "[DEPRECIADO] Reexporta @arkhe/tokens para compatibilidade legada no ecossistema Arkhe.",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {
@@ -24,6 +25,9 @@
     "dist",
     "README.md"
   ],
+  "dependencies": {
+    "@arkhe/tokens": "workspace:*"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
