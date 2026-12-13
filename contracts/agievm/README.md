@@ -65,6 +65,17 @@ Os hashes abaixo são calculados sobre o JSON canônico minificado do campo `abi
 | `ModelRegistry` | `0x4b7dedf1fea69575f6acca003d3f67beb9b95dabcabd592e74ce97e283cdf8f4` | `9c7c72b5bbe24c1a962d408305bf683a878b634d4c8f1111e3f34abf59f373a0` |
 | `ActionGate` | `0xa55eb475f010d51ea19107f10282464c236a60d6e5c61b18081e2486457b99a7` | `de0c338a93109390b29455687ea90c33c373878ed56fcc48fb93e47f5f171ccf` |
 
+## Escopo Stage 3 — Roteador Modular, Registro Aegis e `SafetyPlane`
+
+Além dos contratos do Stage 0 (M0 + M1), esta subárvore entrega os componentes de conformidade do **Stage 3**:
+
+- `src/ISafetyPlane.sol`: interface canônica compartilhada entre `SafetyPlaneStub` (Stage 0) e `SafetyPlane` (Stage 3), preservando a ordem M1 (`ISafetyPlane -> ActionGate -> IChatModel.chat()`).
+- `src/IERC1271.sol` e `src/EIP1271Verifier.sol`: verificação EIP-1271 com `staticcall` limitado por teto de gás e janela fixa de 32 bytes, aceitando exclusivamente `0x1626ba7e` e rejeitando mutações de estado, reversões e retornos inválidos com `REJECTED_INVALID_SIGNATURE`.
+- `src/P256Verifier.sol`: verificação secp256r1 (P-256) com normalização obrigatória de `low-s`, chamada ao precompilado RIP-7212 em `0x0100` (`(hash, r, s, x, y)`) e fallback em Solidity puro quando `0x0100` retorna bytes vazios.
+- `src/SignatureVerifierRouter.sol`: roteador determinístico por tag de esquema atrás de `ISignatureVerifier`, despachando `ECDSA_SECP256K1`, `EIP1271` e `P256_SECP256R1` e rejeitando esquemas não suportados com `REJECTED_UNSUPPORTED_SIGNATURE_SCHEME`.
+- `src/AegisPolicyRegistry.sol`: registro imutável e versionado de políticas (`policyId`, `modelId`, `riskLevel`, `actionScope`, `expiresAt`), afirmações tipadas (`TypedClaim`) e arestas tipadas (`EdgeKind`) conforme o whitepaper Cathedral-Arkhe, com eventos somente-acréscimo.
+- `src/SafetyPlane.sol`: plano de segurança de produção (`IS_STAGE0_STUB = false`) que avalia disjuntor de guardiões, vetos, versão ativa de política Aegis, lista de permissão de modelos e orçamento de ações por janela antes de `ActionGate` validar assinaturas ou invocar `IChatModel.chat()`.
+
 ## Próximos Marcos (Fora do Escopo deste PR)
 
 - **M2** (`test_gate_path.py` e `verify_receipt.py`) e **M4** (teste fork em bloco fixado contra o ChatEVM na Arbitrum Sepolia) serão entregues em PRs subsequentes.
