@@ -67,3 +67,82 @@ spec:
             pager: oncall-security
           annotations:
             summary: "Spike in rejected revoked caller tokens"
+    - name: arkhe-cloud.http-slo
+      rules:
+        - alert: ArkheCloudAvailabilityFastBurn
+          expr: |
+            (
+              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api",status=~"5.."}[5m]))
+              /
+              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api"}[5m]))
+            ) > (14.4 * 0.001)
+            and
+            (
+              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api",status=~"5.."}[1h]))
+              /
+              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api"}[1h]))
+            ) > (14.4 * 0.001)
+          for: 2m
+          labels:
+            severity: critical
+            pager: oncall-sre
+            slo: availability
+          annotations:
+            summary: "Fast availability error-budget burn (14.4x) on {{ $labels.job }}"
+        - alert: ArkheCloudAvailabilitySlowBurn
+          expr: |
+            (
+              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api",status=~"5.."}[30m]))
+              /
+              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api"}[30m]))
+            ) > (6 * 0.001)
+            and
+            (
+              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api",status=~"5.."}[6h]))
+              /
+              sum by (job) (rate(http_requests_total{job=~"arkhe-verify-api|arkhe-billing-api"}[6h]))
+            ) > (6 * 0.001)
+          for: 15m
+          labels:
+            severity: warning
+            pager: oncall-sre
+            slo: availability
+          annotations:
+            summary: "Sustained availability error-budget burn (6x) on {{ $labels.job }}"
+        - alert: ArkheCloudLatencyFastBurn
+          expr: |
+            (
+              1 - (
+                sum by (job) (rate(http_request_duration_seconds_bucket{job=~"arkhe-verify-api|arkhe-billing-api",le="0.25"}[5m]))
+                /
+                sum by (job) (rate(http_request_duration_seconds_bucket{job=~"arkhe-verify-api|arkhe-billing-api",le="+Inf"}[5m]))
+              )
+            ) > (14.4 * 0.01)
+            and
+            (
+              1 - (
+                sum by (job) (rate(http_request_duration_seconds_bucket{job=~"arkhe-verify-api|arkhe-billing-api",le="0.25"}[1h]))
+                /
+                sum by (job) (rate(http_request_duration_seconds_bucket{job=~"arkhe-verify-api|arkhe-billing-api",le="+Inf"}[1h]))
+              )
+            ) > (14.4 * 0.01)
+          for: 2m
+          labels:
+            severity: critical
+            pager: oncall-sre
+            slo: latency
+          annotations:
+            summary: "Fast latency error-budget burn (>250ms, 14.4x) on {{ $labels.job }}"
+        - alert: ArkheCloudLatencyP99High
+          expr: |
+            histogram_quantile(
+              0.99,
+              sum by (job, le) (rate(http_request_duration_seconds_bucket{job=~"arkhe-verify-api|arkhe-billing-api"}[5m]))
+            ) > 0.25
+          for: 5m
+          labels:
+            severity: warning
+            pager: oncall-sre
+            slo: latency
+          annotations:
+            summary: "HTTP p99 latency exceeds 250ms SLO on {{ $labels.job }}"

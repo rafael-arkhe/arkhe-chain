@@ -68,8 +68,8 @@ where
         };
     }
 
-    let mut seen_parts: HashSet<(u64, String)> = HashSet::new();
-    let mut by_height: HashMap<u64, HashMap<[u8; 32], u64>> = HashMap::new();
+    let mut seen_parts: HashSet<(u64, u32, String)> = HashSet::new();
+    let mut by_height_round: HashMap<(u64, u32), HashMap<[u8; 32], u64>> = HashMap::new();
     let mut max_height = 0u64;
     let mut any_precommit = false;
 
@@ -99,18 +99,21 @@ where
                 reason: format!("non-validator part: {}", vote.part),
             };
         }
-        let key = (vote.height, vote.part.clone());
+        let key = (vote.height, vote.round, vote.part.clone());
         if !seen_parts.insert(key) {
             return CommitVerdict::InvalidVote {
-                reason: format!("duplicate part at height {}: {}", vote.height, vote.part),
+                reason: format!(
+                    "duplicate part at height {} round {}: {}",
+                    vote.height, vote.round, vote.part
+                ),
             };
         }
+        max_height = max_height.max(vote.height);
         let Some(block_id) = vote.block_id else {
             continue;
         };
-        max_height = max_height.max(vote.height);
-        *by_height
-            .entry(vote.height)
+        *by_height_round
+            .entry((vote.height, vote.round))
             .or_default()
             .entry(block_id)
             .or_insert(0) += power;
@@ -124,30 +127,57 @@ where
         };
     }
 
-    let height = by_height.keys().copied().max().unwrap_or(max_height);
-    let Some(blocks) = by_height.get(&height) else {
+    let height = by_height_round
+        .keys()
+        .map(|(h, _)| *h)
+        .max()
+        .unwrap_or(max_height);
+    let mut rounds: Vec<u32> = by_height_round
+        .keys()
+        .filter_map(|(h, r)| if *h == height { Some(*r) } else { None })
+        .collect();
+    if rounds.is_empty() {
         return CommitVerdict::QuorumAbsent {
             height,
             max_power: 0,
             needed: needed_power(total_network),
         };
-    };
+    }
+    rounds.sort_unstable_by(|a, b| b.cmp(a));
 
-    let mut quorum_hits: Vec<([u8; 32], u64)> = blocks
-        .iter()
-        .filter(|(_, stake)| strictly_more_than_two_thirds(**stake, total_network))
-        .map(|(id, stake)| (*id, *stake))
-        .collect();
+    let mut highest_commit: Option<([u8; 32], u64)> = None;
+    let mut max_power = 0u64;
 
-    if quorum_hits.len() > 1 {
-        quorum_hits.sort_by_key(|(id, _)| *id);
-        return CommitVerdict::Equivocation {
-            height,
-            conflicting: quorum_hits.iter().map(|(id, _)| *id).collect(),
+    for round in rounds {
+        let Some(blocks) = by_height_round.get(&(height, round)) else {
+            continue;
         };
+        let mut quorum_hits: Vec<([u8; 32], u64)> = blocks
+            .iter()
+            .filter(|(_, stake)| strictly_more_than_two_thirds(**stake, total_network))
+            .map(|(id, stake)| (*id, *stake))
+            .collect();
+
+        if quorum_hits.len() > 1 {
+            quorum_hits.sort_by_key(|(id, _)| *id);
+            return CommitVerdict::Equivocation {
+                height,
+                conflicting: quorum_hits.iter().map(|(id, _)| *id).collect(),
+            };
+        }
+
+        if highest_commit.is_none() {
+            if let Some(hit) = quorum_hits.pop() {
+                highest_commit = Some(hit);
+            }
+        }
+
+        if let Some(round_max) = blocks.values().copied().max() {
+            max_power = max_power.max(round_max);
+        }
     }
 
-    if let Some((block_id, voting_power)) = quorum_hits.pop() {
+    if let Some((block_id, voting_power)) = highest_commit {
         return CommitVerdict::Commit {
             height,
             block_id,
@@ -155,7 +185,6 @@ where
         };
     }
 
-    let max_power = blocks.values().copied().max().unwrap_or(0);
     CommitVerdict::QuorumAbsent {
         height,
         max_power,

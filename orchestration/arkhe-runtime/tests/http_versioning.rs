@@ -120,3 +120,68 @@ async fn calibration_routes_enforce_method_and_authentication_contract() {
         assert_eq!(accepted.status(), StatusCode::OK, "{path}");
     }
 }
+
+#[tokio::test]
+async fn versioned_routes_expose_metrics_with_bounded_cardinality() {
+    let app = versioned_routes(
+        get(guarded),
+        post(guarded),
+        get(guarded),
+        get(guarded),
+        get(guarded),
+    );
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/health")
+                .header("authorization", "Bearer synthetic-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/unknown/secret-runtime-path-999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("http_requests_total"), "{body}");
+    assert!(body.contains("axum_http_requests_total"), "{body}");
+    assert!(
+        body.contains("http_request_duration_seconds_bucket"),
+        "{body}"
+    );
+    assert!(
+        body.contains("axum_http_requests_duration_seconds_bucket"),
+        "{body}"
+    );
+    assert!(body.contains("endpoint=\"/v1/health\""), "{body}");
+    assert!(body.contains("endpoint=\"unmatched\""), "{body}");
+    assert!(!body.contains("secret-runtime-path-999"), "{body}");
+}

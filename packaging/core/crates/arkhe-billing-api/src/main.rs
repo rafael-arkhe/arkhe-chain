@@ -33,6 +33,10 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Serve { bind } => {
             tracing_subscriber::fmt()
+                .json()
+                .flatten_event(true)
+                .with_current_span(true)
+                .with_span_list(false)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| "info,arkhe_billing_api=info".into()),
@@ -41,7 +45,10 @@ async fn main() -> anyhow::Result<()> {
 
             let pool = match std::env::var("DATABASE_URL") {
                 Ok(url) if !url.trim().is_empty() => {
-                    let pool = PgPoolOptions::new().max_connections(10).connect(&url).await?;
+                    let pool = PgPoolOptions::new()
+                        .max_connections(10)
+                        .connect(&url)
+                        .await?;
                     Some(pool)
                 }
                 _ => None,
@@ -79,8 +86,7 @@ async fn main() -> anyhow::Result<()> {
                     .unwrap_or_else(|_| "arkhe_verify_units".into()),
                 webhook_secret: std::env::var("ARKHE_STRIPE_WEBHOOK_SECRET")
                     .map_err(|_| anyhow::anyhow!("ARKHE_STRIPE_WEBHOOK_SECRET is required"))?,
-                currency: std::env::var("ARKHE_BILLING_CURRENCY")
-                    .unwrap_or_else(|_| "USD".into()),
+                currency: std::env::var("ARKHE_BILLING_CURRENCY").unwrap_or_else(|_| "USD".into()),
                 unit_price_minor: std::env::var("ARKHE_BILLING_UNIT_PRICE_MINOR")
                     .ok()
                     .and_then(|v| v.parse().ok())
@@ -139,8 +145,8 @@ async fn main() -> anyhow::Result<()> {
                 stripe_client.clone(),
                 metrics.clone(),
             );
-            let worker_handle =
-                worker.spawn_background_loop(Duration::from_secs(sync_interval_secs.max(1)), shutdown_rx);
+            let worker_handle = worker
+                .spawn_background_loop(Duration::from_secs(sync_interval_secs.max(1)), shutdown_rx);
 
             let state = BillingAppState {
                 pool,

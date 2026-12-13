@@ -80,9 +80,9 @@ pub use operator::{
     OperatorHandle, OperatorRequest, PeerFile,
 };
 pub use p2p::{
-    attest_configured, import_synced, spawn_server, spawn_server_on, submit_precommit, submit_tx,
-    sync_canonical, sync_configured, ConfiguredPeer, SyncServer, PRECOMMIT_PROTOCOL, SYNC_PROTOCOL,
-    TX_PROTOCOL,
+    attest_configured, import_synced, spawn_server, spawn_server_on, spawn_server_with_limits,
+    submit_precommit, submit_tx, sync_canonical, sync_configured, ConfiguredPeer, SyncServer,
+    PRECOMMIT_PROTOCOL, SYNC_PROTOCOL, TX_PROTOCOL,
 };
 pub use proof_verification::{
     check_shape, Groth16Verifier, RejectingVerifier, UndeployedVerifier, PHASE0_SELECTOR, SEAL_LEN,
@@ -104,11 +104,19 @@ pub use validity_bridge::{AbsentRpc, RpcOutcome, SettleRequest, SettlementRpc, V
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use libp2p::identity::ed25519;
 
 const MAX_TX_PER_BLOCK: usize = 250;
 const MEMPOOL_CAPACITY: usize = 1000;
+const DEFAULT_ROUND_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy)]
+struct RoundState {
+    current_round: u64,
+    round_started_at: Instant,
+}
 
 struct Inner {
     mempool: VecDeque<Transaction>,
@@ -124,6 +132,8 @@ struct Inner {
     forks: Vec<[u8; 32]>,
     fork_blocks: Vec<Vec<u8>>,
     precommits: BTreeMap<(u64, String), StoredPrecommit>,
+    round_tracker: BTreeMap<u64, RoundState>,
+    round_timeout: Duration,
     ethereum_links: BTreeMap<u64, persist::StoredEthereumLink>,
     committed: u64,
     genesis_hash: [u8; 32],
@@ -258,6 +268,8 @@ impl ArkheNode {
                 forks: Vec::new(),
                 fork_blocks: Vec::new(),
                 precommits: BTreeMap::new(),
+                round_tracker: BTreeMap::new(),
+                round_timeout: DEFAULT_ROUND_TIMEOUT,
                 ethereum_links: BTreeMap::new(),
                 committed: 0,
                 genesis_hash,
@@ -802,9 +814,78 @@ impl ArkheNode {
         Ok(votes)
     }
 
-    /// Sign round 0 for the next uncommitted height, when that block exists.
-    /// The signature uses this node's proposer key. A missing block leaves the
-    /// committed height unchanged. This does not dial and does not change the tip.
+    /// Configure the bounded timeout before advancing to a higher consensus round
+    /// when a height has not yet reached a commit quorum.
+    pub fn set_round_timeout(&self, timeout: Duration) -> Result<(), ChainError> {
+        let mut inner = self.lock()?;
+        inner.round_timeout = timeout.max(Duration::from_millis(1));
+        Ok(())
+    }
+
+    /// Return the current tracked consensus round for `height`.
+    pub fn current_round(&self, height: u64) -> Result<u64, ChainError> {
+        let inner = self.lock()?;
+        Ok(inner
+            .round_tracker
+            .get(&height)
+            .map(|state| state.current_round)
+            .unwrap_or(0))
+    }
+
+    /// Deterministically determine the next consensus round to attest at `height`.
+    /// Catches up to any higher observed peer round, and advances by one round
+    /// once the bounded round timeout elapses after this validator has already
+    /// signed the current round without reaching finality.
+    pub(crate) fn next_attest_round(&self, height: u64) -> Result<u64, ChainError> {
+        let mut inner = self.lock()?;
+        let canonical = inner
+            .by_height
+            .get(&height)
+            .copied()
+            .ok_or(ChainError::UnknownBlock)?;
+        let max_observed = inner
+            .precommits
+            .iter()
+            .filter_map(|((stored_height, _), stored)| {
+                if *stored_height == height && stored.block_hash == canonical {
+                    Some(stored.round)
+                } else {
+                    None
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let own_round = inner
+            .precommits
+            .get(&(height, self.node_id.clone()))
+            .map(|stored| stored.round);
+        let committed = inner.committed;
+        let timeout = inner.round_timeout;
+        let now = Instant::now();
+        let state = inner.round_tracker.entry(height).or_insert(RoundState {
+            current_round: max_observed,
+            round_started_at: now,
+        });
+        if max_observed > state.current_round {
+            state.current_round = max_observed.min(u64::from(u32::MAX));
+            state.round_started_at = now;
+        } else if height > committed
+            && own_round == Some(state.current_round)
+            && now.duration_since(state.round_started_at) >= timeout
+        {
+            state.current_round = state
+                .current_round
+                .saturating_add(1)
+                .min(u64::from(u32::MAX));
+            state.round_started_at = now;
+        }
+        Ok(state.current_round)
+    }
+
+    /// Sign the active consensus round for the next uncommitted height, when that
+    /// block exists. The signature uses this node's proposer key. A missing block
+    /// leaves the committed height unchanged. This does not dial and does not
+    /// change the tip.
     pub fn attest_own_next(&self) -> Result<u64, ChainError> {
         let height = self.committed_height()?.saturating_add(1);
         let hash = match self.block_hash_at(height) {
@@ -812,10 +893,11 @@ impl ArkheNode {
             Err(ChainError::UnknownBlock) => return self.committed_height(),
             Err(error) => return Err(error),
         };
+        let round = self.next_attest_round(height)?;
         let mut vote = Precommit {
             validator_id: self.node_id.clone(),
             height,
-            round: 0,
+            round,
             parts: 1,
             part_hash: hash,
             chain_id: CHAIN_ID.to_string(),
@@ -845,12 +927,13 @@ impl ArkheNode {
         Ok(self.lock()?.committed)
     }
 
-    /// Accept the next uncommitted height when the highest round on its
-    /// canonical hash exceeds two thirds of the configured validators. Each
-    /// validator has weight 1. Earlier rounds do not add. There is no
-    /// `CanonicalVote`. The tip hash does not change. A height above the next
-    /// uncommitted one is [`ChainError::CommitGap`]. A later missing quorum
-    /// does not erase a height already stored.
+    /// Accept the next uncommitted height when a single round on its canonical
+    /// hash exceeds two thirds of the configured validators. Live v4 precommits
+    /// are verified and tallied through [`commit_verdict_from_precommits`]. Each
+    /// validator has weight 1 and earlier rounds do not add. The tip hash does
+    /// not change. A height above the next uncommitted one is
+    /// [`ChainError::CommitGap`]. A later missing quorum does not erase a height
+    /// already stored.
     pub fn bft_commit(&self, height: u64) -> Result<(), ChainError> {
         let path = self.store_path()?;
         let mut inner = self.lock()?;
@@ -859,24 +942,62 @@ impl ArkheNode {
             .get(&height)
             .copied()
             .ok_or(ChainError::UnknownBlock)?;
-        let rounds: Vec<u64> = inner
-            .precommits
-            .iter()
-            .filter_map(|((stored_height, _), stored)| {
-                if *stored_height == height && stored.block_hash == canonical {
-                    Some(stored.round)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let Some(top) = rounds.iter().copied().max() else {
-            return Err(ChainError::QuorumAbsent);
-        };
-        let votes = rounds.iter().filter(|round| **round == top).count();
-        let validators = self.validators.len();
-        if validators == 0 || votes.saturating_mul(3) <= validators.saturating_mul(2) {
-            return Err(ChainError::QuorumAbsent);
+        let mut v4_precommits = Vec::new();
+        let mut has_legacy_preimage = false;
+        let mut legacy_rounds = Vec::new();
+        for ((stored_height, validator_id), stored) in &inner.precommits {
+            if *stored_height != height || stored.block_hash != canonical {
+                continue;
+            }
+            legacy_rounds.push(stored.round);
+            if stored.preimage == 4 {
+                v4_precommits.push(Precommit {
+                    validator_id: validator_id.clone(),
+                    height,
+                    round: stored.round,
+                    block_hash: stored.block_hash,
+                    parts: 1,
+                    part_hash: stored.block_hash,
+                    chain_id: CHAIN_ID.to_string(),
+                    signature: stored.signature,
+                });
+            } else {
+                has_legacy_preimage = true;
+            }
+        }
+        if has_legacy_preimage {
+            let Some(top) = legacy_rounds.iter().copied().max() else {
+                return Err(ChainError::QuorumAbsent);
+            };
+            let votes = legacy_rounds.iter().filter(|round| **round == top).count();
+            let validators = self.validators.len();
+            if validators == 0 || votes.saturating_mul(3) <= validators.saturating_mul(2) {
+                return Err(ChainError::QuorumAbsent);
+            }
+        } else {
+            let validator_power = self.validators.keys().map(|id| (id.clone(), 1)).collect();
+            let validator_keys: std::collections::HashMap<_, _> = self
+                .validators
+                .iter()
+                .map(|(id, key)| (id.clone(), key.clone()))
+                .collect();
+            match commit_verdict_from_precommits(
+                height,
+                canonical,
+                &v4_precommits,
+                &validator_power,
+                &validator_keys,
+            ) {
+                CommitVerdict::Commit {
+                    height: committed_height,
+                    block_id,
+                    ..
+                } if committed_height == height && block_id == canonical => {}
+                CommitVerdict::Commit { .. } => return Err(ChainError::QuorumAbsent),
+                CommitVerdict::QuorumAbsent { .. } => return Err(ChainError::QuorumAbsent),
+                CommitVerdict::Equivocation { .. } => return Err(ChainError::Equivocation),
+                CommitVerdict::InvalidVote { .. } => return Err(ChainError::BadProposerSignature),
+            }
         }
         if height <= inner.committed {
             return Ok(());
@@ -886,6 +1007,7 @@ impl ArkheNode {
         }
         let previous = inner.committed;
         inner.committed = height;
+        inner.round_tracker.remove(&height);
         if let Some(path) = path.as_deref() {
             let written = encode_from(&inner.state, &inner, &inner.mempool)
                 .and_then(|encoded| persist::write_atomic(path, &encoded));

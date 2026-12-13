@@ -3,12 +3,27 @@ use omninode_service::storage::ChunkStorage;
 
 #[tokio::main]
 async fn main() {
-    println!("Iniciando serviço Arkhe OmniNode...");
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,omninode_service=info".into()),
+        )
+        .init();
+
+    tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, 9001);
-    println!("Servidor OmniNode inicializado na porta 9001");
+    tracing::info!(
+        service = "omninode",
+        port = 9001,
+        "Servidor OmniNode inicializado"
+    );
     if let Err(err) = server.run().await {
-        eprintln!("Erro ao executar servidor OmniNode: {err}");
+        tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
         std::process::exit(1);
     }
 }

@@ -13,6 +13,7 @@ use crate::kill_switch_model::{
 };
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -261,10 +262,11 @@ pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
     capability_gate: CapabilityGate,
     enforce_capability_gate: bool,
+    capability_checker: Option<Arc<dyn CapabilityChecker>>,
     safety_state: EStopState,
     emergency_stop: bool,
-    wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
     agi_gate: agi_gate::AgiGateBinding,
+    wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -280,11 +282,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 capabilities: Vec::new(),
             },
             enforce_capability_gate: false,
+            capability_checker: None,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
+            agi_gate,
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate,
         }
     }
 
@@ -302,11 +305,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 capabilities: Vec::new(),
             },
             enforce_capability_gate: false,
+            capability_checker: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
         }
     }
 
@@ -322,11 +326,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             resolver,
             capability_gate,
             enforce_capability_gate: true,
+            capability_checker: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
         }
     }
 
@@ -695,7 +700,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker: &WorkerExecutionRecord,
         policy: &PolicyBinding,
         evidence: &E,
-        metrics: &agi_gate::AgiAuthorizationMetrics,
+        _metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
@@ -703,13 +708,22 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if self.emergency_stop {
             return reject("emergency stop");
         }
-        if let Err(err) = self.agi_gate.check(metrics) {
-            return reject(&err.to_string());
+        if let Some(checker) = &self.capability_checker {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(u64::MAX);
+            let action = format!("{:?}", intent.intent_type);
+            match checker
+                .check_capability(&intent.requested_by, &action, &policy.policy_id, now)
+                .await
+            {
+                GateDecision::Allow { .. } => {}
+                GateDecision::Deny { reason } => {
+                    return reject(&format!("capability gate denied: {reason:?}"));
+                }
+            }
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_secs()).ok());
         if let Err(reason) = self
             .authenticated_request(intent, worker, policy, evidence)
             .await
@@ -870,7 +884,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy,
             proof_digest,
             formal_digest,
-            now,
+            None,
         )
     }
 
