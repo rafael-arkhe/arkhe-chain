@@ -40,6 +40,7 @@ class LifelongProjector:
         reward_weight: float = 1.0,
         next_weight: float = 0.25,
         gate: MetacognitiveGate | None = None,
+        authority_client: object | None = None,
         enforce_gate: bool = True,
         seed: int = 42,
     ):
@@ -60,7 +61,10 @@ class LifelongProjector:
         self.b_r = 0.0
         self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
         self.b_x = np.zeros(4)
-        self.gate = gate or MetacognitiveGate(initial_weights=self._encoder_weights())
+        self.gate = gate or MetacognitiveGate(
+            initial_weights=self._encoder_weights(),
+            forgetting_probe=lambda _before, after: self.forgetting_of(after),
+        )
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
         self.fisher = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
         self._fisher_acc = {name: np.zeros_like(self.star[name]) for name in _ENCODER}

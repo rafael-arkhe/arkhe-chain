@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""Consolidador fail-closed de conformidade da arquitetura humanóide Arkhe.
+"""Consolidador fail-closed de conformidade assinada da arquitetura humanóide Arkhe.
 
-Valida o esquema `humanoid-conformance-report/v1` dos quatro relatórios de
-subsistema em `audits/humanoid/`:
-  - aae_conformance_report.json         (AAE-1..AAE-6)
-  - mgate_conformance_report.json       (MG-1..MG-7)
-  - perception_conformance_report.json  (PC-1..PC-6)
-  - containment_conformance_report.json (CG-1..CG-7)
+Valida envelopes criptograficamente assinados (`humanoid-conformance-attestation/v1`)
+com Ed25519 abrangendo os três repositórios canônicos:
+  - `rafael-arkhe/arkhe`         -> aae_conformance_report.attestation.json (AAE-1..AAE-6)
+  - `rafael-arkhe/arkhe-chain`   -> mgate_conformance_report.attestation.json (MG-1..MG-7)
+                                 -> perception_conformance_report.attestation.json (PC-1..PC-6)
+                                 -> containment_conformance_report.attestation.json (CG-1..CG-7)
+  - `rafael-arkhe/quadratic-agi` -> containment_secondary_conformance_report.attestation.json
+                                    (verificação secundária de ContainmentGate)
 
 Regras fail-closed:
-  1. Qualquer arquivo ausente, JSON corrompido, versão de esquema inválida ou
-     invariante faltante produz erro de validação e veredito `BLOCKED`.
-  2. Relatórios do mesmo repositório devem declarar o mesmo `commit_sha`
-     (40 caracteres hexadecimais); qualquer divergência produz `BLOCKED`.
-  3. O veredito só transita para `READY_FOR_HARDWARE` quando 26/26 invariantes
-     e 5/5 bloqueadores de release (`MG-6`, `PC-3`, `PC-6`, `CG-3`, `CG-7`)
-     registrarem `PASS` sem erros de validação.
+  1. Relatórios estáticos não assinados são SEMPRE rejeitados (`BLOCKED`, código de saída 1).
+  2. Toda atestação deve possuir assinatura Ed25519 válida contra uma chave pública
+     confiável de CI autorizada para o repositório e componente.
+  3. Toda atestação deve respeitar o TTL máximo (`--max-age-seconds`); atestações
+     expiradas ou com timestamp futuro inválido produzem `BLOCKED`.
+  4. Todos os `commit_sha` devem corresponder exatamente ao manifesto de release
+     (`--release-manifest`) nos três repositórios (`arkhe`, `arkhe-chain`, `quadratic-agi`).
+  5. Quando `--require-hil-runner` estiver ativo, `PerceptionCore` (`PC-5`) deve ter sido
+     executado em runner Jetson Orin HIL (`jetson-orin-hil`) com aceleração de hardware
+     TensorRT YOLOv8 + GPU stereo verificada.
+  6. O veredito só transita para `READY_FOR_HARDWARE` quando 26/26 invariantes, 5/5
+     bloqueadores de release (`MG-6`, `PC-3`, `PC-6`, `CG-3`, `CG-7`) e a verificação
+     secundária em `quadratic-agi` registrarem `PASS` sem erros de validação.
 """
 
 from __future__ import annotations
@@ -24,120 +32,205 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import re
+import subprocess
 import sys
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from conformance_attestation import (  # noqa: E402
+    DEFAULT_MAX_ATTESTATION_AGE_SECONDS,
+    HEX40_RE,
+    parse_utc_iso,
+    utc_now_iso,
+    verify_conformance_envelope,
+)
+
 COMPONENT_SCHEMA_VERSION = "humanoid-conformance-report/v1"
-CONSOLIDATED_SCHEMA_VERSION = "humanoid-consolidated-conformance-report/v1"
+CONSOLIDATED_SCHEMA_VERSION = "humanoid-consolidated-conformance-report/v2"
+RELEASE_MANIFEST_SCHEMA_VERSION = "humanoid-release-manifest/v1"
+TRUSTED_KEYS_SCHEMA_VERSION = "humanoid-trusted-keys/v1"
 SPEC_DOCUMENT_PATH = "docs/humanoid/architecture-spec-v1.md"
+PRIMARY_REPOSITORY = "rafael-arkhe/arkhe-chain"
 
 VALID_STATUSES = frozenset({"PASS", "FAIL", "NOT_VERIFIED"})
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-
 RELEASE_BLOCKERS: tuple[str, ...] = ("MG-6", "PC-3", "PC-6", "CG-3", "CG-7")
 
-COMPONENT_FILES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+REQUIRED_REPOSITORIES: tuple[str, ...] = (
+    "rafael-arkhe/arkhe",
+    "rafael-arkhe/arkhe-chain",
+    "rafael-arkhe/quadratic-agi",
+)
+
+# (arquivo_envelope, componente, repositorio_esperado, invariantes)
+COMPONENT_FILES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
-        "aae_conformance_report.json",
+        "aae_conformance_report.attestation.json",
         "AuthorizedActionExecutor",
+        "rafael-arkhe/arkhe",
         ("AAE-1", "AAE-2", "AAE-3", "AAE-4", "AAE-5", "AAE-6"),
     ),
     (
-        "mgate_conformance_report.json",
+        "mgate_conformance_report.attestation.json",
         "MetacognitiveGate",
+        "rafael-arkhe/arkhe-chain",
         ("MG-1", "MG-2", "MG-3", "MG-4", "MG-5", "MG-6", "MG-7"),
     ),
     (
-        "perception_conformance_report.json",
+        "perception_conformance_report.attestation.json",
         "PerceptionCore",
+        "rafael-arkhe/arkhe-chain",
         ("PC-1", "PC-2", "PC-3", "PC-4", "PC-5", "PC-6"),
     ),
     (
-        "containment_conformance_report.json",
+        "containment_conformance_report.attestation.json",
         "ContainmentGate",
+        "rafael-arkhe/arkhe-chain",
         ("CG-1", "CG-2", "CG-3", "CG-4", "CG-5", "CG-6", "CG-7"),
     ),
 )
 
+SECONDARY_ATTESTATIONS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "containment_secondary_conformance_report.attestation.json",
+        "ContainmentGateSecondary",
+        "rafael-arkhe/quadratic-agi",
+        ("CG-3", "CG-7"),
+    ),
+)
+
 ALL_EXPECTED_INVARIANTS: tuple[str, ...] = tuple(
-    inv_id for _, _, ids in COMPONENT_FILES for inv_id in ids
+    inv_id for _, _, _, ids in COMPONENT_FILES for inv_id in ids
 )
 
 
-def _validate_component_report(
-    file_path: Path,
-    expected_component: str,
-    expected_ids: tuple[str, ...],
-) -> tuple[dict[str, Any] | None, list[str]]:
-    errors: list[str] = []
-    if not file_path.exists():
-        return None, [f"Relatório obrigatório ausente: {file_path.name}"]
-
+def _load_trusted_keys(path: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    if not path.exists():
+        return {}, [f"Registro de chaves confiáveis ausente: {path}"]
     try:
-        raw = json.loads(file_path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        return None, [f"Relatório corrompido ou JSON inválido em {file_path.name}: {exc}"]
+        return {}, [f"Registro de chaves confiáveis corrompido ({path}): {exc}"]
 
     if not isinstance(raw, dict):
-        return None, [f"Raiz JSON deve ser objeto em {file_path.name}"]
+        return {}, [f"Registro de chaves confiáveis deve ser objeto JSON: {path}"]
+
+    errors: list[str] = []
+    if raw.get("schema_version") != TRUSTED_KEYS_SCHEMA_VERSION:
+        errors.append(
+            f"schema_version inválido em {path.name}: esperado '{TRUSTED_KEYS_SCHEMA_VERSION}', "
+            f"encontrado {raw.get('schema_version')!r}"
+        )
+
+    keys = raw.get("keys")
+    if not isinstance(keys, dict) or not keys:
+        errors.append(f"Registro de chaves confiáveis sem entradas válidas em 'keys': {path}")
+        return {}, errors
+
+    return keys, errors
+
+
+def _load_release_manifest(path: Path) -> tuple[dict[str, str], list[str]]:
+    if not path.exists():
+        return {}, [f"Manifesto de release obrigatório ausente: {path}"]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {}, [f"Manifesto de release corrompido ({path}): {exc}"]
+
+    if not isinstance(raw, dict):
+        return {}, [f"Manifesto de release deve ser objeto JSON: {path}"]
+
+    errors: list[str] = []
+    if raw.get("schema_version") != RELEASE_MANIFEST_SCHEMA_VERSION:
+        errors.append(
+            f"schema_version inválido em {path.name}: esperado '{RELEASE_MANIFEST_SCHEMA_VERSION}', "
+            f"encontrado {raw.get('schema_version')!r}"
+        )
+
+    repos_raw = raw.get("repositories")
+    if not isinstance(repos_raw, dict):
+        errors.append(f"Manifesto de release sem objeto 'repositories': {path}")
+        return {}, errors
+
+    expected_shas: dict[str, str] = {}
+    for repo in REQUIRED_REPOSITORIES:
+        sha = repos_raw.get(repo)
+        if not isinstance(sha, str) or not HEX40_RE.match(sha):
+            errors.append(
+                f"Manifesto de release sem SHA-1 válido de 40 caracteres para '{repo}': {sha!r}"
+            )
+        else:
+            expected_shas[repo] = sha
+
+    return expected_shas, errors
+
+
+def _validate_component_payload(
+    label: str,
+    raw: dict[str, Any],
+    expected_component: str,
+    expected_repository: str,
+    expected_ids: tuple[str, ...],
+) -> list[str]:
+    errors: list[str] = []
 
     if raw.get("schema_version") != COMPONENT_SCHEMA_VERSION:
         errors.append(
-            f"{file_path.name}: schema_version inválido "
+            f"{label}: schema_version inválido "
             f"(esperado '{COMPONENT_SCHEMA_VERSION}', encontrado {raw.get('schema_version')!r})"
         )
 
     if raw.get("report_type") != "component_conformance_audit":
-        errors.append(
-            f"{file_path.name}: report_type deve ser 'component_conformance_audit'"
-        )
+        errors.append(f"{label}: report_type deve ser 'component_conformance_audit'")
 
     target = raw.get("target")
     if not isinstance(target, dict):
-        errors.append(f"{file_path.name}: campo 'target' ausente ou inválido")
+        errors.append(f"{label}: campo 'target' ausente ou inválido")
     else:
         repo = target.get("repository")
         commit_sha = target.get("commit_sha")
-        if not isinstance(repo, str) or not repo.strip():
-            errors.append(f"{file_path.name}: target.repository ausente")
+        if repo != expected_repository:
+            errors.append(
+                f"{label}: target.repository esperado '{expected_repository}', encontrado {repo!r}"
+            )
         if not isinstance(commit_sha, str) or not HEX40_RE.match(commit_sha):
             errors.append(
-                f"{file_path.name}: target.commit_sha inválido ({commit_sha!r}); esperado SHA-1 hex de 40 caracteres"
+                f"{label}: target.commit_sha inválido ({commit_sha!r}); esperado SHA-1 hex de 40 caracteres"
             )
         comp = target.get("component")
         if comp != expected_component:
             errors.append(
-                f"{file_path.name}: target.component esperado '{expected_component}', encontrado {comp!r}"
+                f"{label}: target.component esperado '{expected_component}', encontrado {comp!r}"
             )
 
     invariants = raw.get("invariants")
     if not isinstance(invariants, list):
-        errors.append(f"{file_path.name}: campo 'invariants' deve ser uma lista")
-        return raw, errors
+        errors.append(f"{label}: campo 'invariants' deve ser uma lista")
+        return errors
 
     seen_ids: dict[str, dict[str, Any]] = {}
     for entry in invariants:
         if not isinstance(entry, dict):
-            errors.append(f"{file_path.name}: entrada de invariante não é objeto")
+            errors.append(f"{label}: entrada de invariante não é objeto")
             continue
         inv_id = entry.get("id")
         status = entry.get("status")
         if not isinstance(inv_id, str) or not inv_id:
-            errors.append(f"{file_path.name}: invariante sem campo 'id' válido")
+            errors.append(f"{label}: invariante sem campo 'id' válido")
             continue
         if inv_id in seen_ids:
-            errors.append(f"{file_path.name}: invariante duplicada '{inv_id}'")
+            errors.append(f"{label}: invariante duplicada '{inv_id}'")
             continue
         if status not in VALID_STATUSES:
-            errors.append(
-                f"{file_path.name}: status inválido para {inv_id}: {status!r}"
-            )
+            errors.append(f"{label}: status inválido para {inv_id}: {status!r}")
             continue
         if not isinstance(entry.get("title"), str) or not entry["title"].strip():
-            errors.append(f"{file_path.name}: {inv_id} sem campo 'title'")
+            errors.append(f"{label}: {inv_id} sem campo 'title'")
         if not isinstance(entry.get("requirement"), str) or not entry["requirement"].strip():
-            errors.append(f"{file_path.name}: {inv_id} sem campo 'requirement'")
+            errors.append(f"{label}: {inv_id} sem campo 'requirement'")
         seen_ids[inv_id] = entry
 
     expected_set = set(expected_ids)
@@ -145,35 +238,249 @@ def _validate_component_report(
     missing = sorted(expected_set - seen_set)
     unexpected = sorted(seen_set - expected_set)
     if missing:
-        errors.append(f"{file_path.name}: invariantes obrigatórias ausentes: {', '.join(missing)}")
+        errors.append(f"{label}: invariantes obrigatórias ausentes: {', '.join(missing)}")
     if unexpected:
-        errors.append(f"{file_path.name}: invariantes inesperadas: {', '.join(unexpected)}")
+        errors.append(f"{label}: invariantes inesperadas: {', '.join(unexpected)}")
 
-    return raw, errors
+    return errors
+
+
+def _validate_signed_attestation_file(
+    file_path: Path,
+    *,
+    expected_component: str,
+    expected_repository: str,
+    expected_ids: tuple[str, ...],
+    trusted_keys: dict[str, dict[str, Any]],
+    expected_repo_shas: dict[str, str],
+    max_age_seconds: int,
+    now_utc: datetime,
+    require_hil: bool = False,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:
+    if not file_path.exists():
+        # Detecta tentativa de fornecer arquivo legado sem assinatura
+        legacy_name = file_path.name.replace(".attestation.json", ".json")
+        legacy_path = file_path.parent / legacy_name
+        if legacy_path.exists():
+            return (
+                None,
+                None,
+                [
+                    f"Atestação assinada ausente ({file_path.name}); relatório estático não assinado "
+                    f"({legacy_name}) é rejeitado em modo fail-closed"
+                ],
+            )
+        return None, None, [f"Atestação assinada obrigatória ausente: {file_path.name}"]
+
+    try:
+        envelope = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, None, [f"Atestação corrompida ou JSON inválido em {file_path.name}: {exc}"]
+
+    if not isinstance(envelope, dict):
+        return None, None, [f"Raiz JSON deve ser objeto em {file_path.name}"]
+
+    errors = verify_conformance_envelope(
+        envelope,
+        trusted_keys,
+        expected_repository=expected_repository,
+        expected_component=expected_component,
+        max_age_seconds=max_age_seconds,
+        now_utc=now_utc,
+    )
+    errors = [f"{file_path.name}: {err}" for err in errors]
+
+    payload = envelope.get("payload")
+    if isinstance(payload, dict):
+        errors.extend(
+            _validate_component_payload(
+                file_path.name,
+                payload,
+                expected_component,
+                expected_repository,
+                expected_ids,
+            )
+        )
+    else:
+        payload = None
+
+    commit_sha = envelope.get("commit_sha")
+    manifest_sha = expected_repo_shas.get(expected_repository)
+    if manifest_sha and commit_sha != manifest_sha:
+        errors.append(
+            f"{file_path.name}: commit_sha ({commit_sha!r}) diverge do HEAD do manifesto de release "
+            f"para '{expected_repository}' ({manifest_sha!r}); possível replay de commit antigo"
+        )
+
+    if require_hil:
+        runner_env = envelope.get("runner_environment") or {}
+        hw_profile = runner_env.get("hardware_profile")
+        hil_verified = runner_env.get("hil_verified")
+        vision_backend = (
+            payload.get("vision_backend") if isinstance(payload, dict) else None
+        ) or runner_env.get("vision_backend")
+        hw_accel = payload.get("hardware_accelerated") if isinstance(payload, dict) else False
+        if hw_profile != "jetson-orin-hil" or hil_verified is not True or hw_accel is not True:
+            errors.append(
+                f"{file_path.name}: gate HIL exige execução verificada em 'jetson-orin-hil' "
+                f"com TensorRT/GPU ativo (encontrado hardware_profile={hw_profile!r}, "
+                f"hil_verified={hil_verified!r}, hardware_accelerated={hw_accel!r}, "
+                f"vision_backend={vision_backend!r})"
+            )
+
+    return envelope, payload, errors
+
+
+def _resolve_git_head_sha(repo_dir: Path | None = None) -> str:
+    cwd = repo_dir or Path(__file__).resolve().parents[1]
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"falha ao executar 'git rev-parse HEAD' em {cwd}: {exc}") from exc
+
+    sha = completed.stdout.strip().lower()
+    if not HEX40_RE.match(sha):
+        raise RuntimeError(
+            f"saída inválida de 'git rev-parse HEAD' em {cwd}: {sha!r} (esperado SHA-1 hex de 40 caracteres)"
+        )
+    return sha
+
+
+def _parse_expected_repo_shas(entries: list[str] | None) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw in entries or []:
+        if "=" not in raw:
+            raise ValueError(
+                f"formato inválido em --expected-repo-sha ({raw!r}); esperado <repo>=<sha>"
+            )
+        repo, sha = raw.split("=", 1)
+        repo = repo.strip()
+        sha = sha.strip().lower()
+        if not repo:
+            raise ValueError(
+                f"repositório ausente em --expected-repo-sha ({raw!r}); esperado <repo>=<sha>"
+            )
+        if not HEX40_RE.match(sha):
+            raise ValueError(
+                f"commit SHA inválido em --expected-repo-sha para '{repo}': {sha!r} "
+                f"(esperado SHA-1 hex de 40 caracteres)"
+            )
+        existing = parsed.get(repo)
+        if existing is not None and existing != sha:
+            raise ValueError(
+                f"--expected-repo-sha conflitante para '{repo}': {existing} != {sha}"
+            )
+        parsed[repo] = sha
+    return parsed
 
 
 def consolidate_reports(
     audits_dir: Path,
+    *,
+    trusted_keys_path: Path | None = None,
+    release_manifest_path: Path | None = None,
+    max_age_seconds: int = DEFAULT_MAX_ATTESTATION_AGE_SECONDS,
+    require_hil_runner: bool = False,
     generated_at_utc: str | None = None,
+    expected_repo_shas: dict[str, str] | None = None,
+    require_head_sha: bool = False,
+    head_sha: str | None = None,
+    primary_repository: str = PRIMARY_REPOSITORY,
 ) -> dict[str, Any]:
+    now_dt = parse_utc_iso(generated_at_utc) if generated_at_utc else datetime.now(timezone.utc)
+    timestamp = generated_at_utc or now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    keys_file = trusted_keys_path or (audits_dir / "trusted_keys.json")
+    manifest_file = release_manifest_path or (audits_dir / "release_manifest.json")
+
     validation_errors: list[str] = []
+    trusted_keys, key_errors = _load_trusted_keys(keys_file)
+    validation_errors.extend(key_errors)
+
+    manifest_shas, manifest_errors = _load_release_manifest(manifest_file)
+    validation_errors.extend(manifest_errors)
+
+    resolved_expected_shas: dict[str, str] = dict(manifest_shas)
+    for repo, sha in (expected_repo_shas or {}).items():
+        normalized = sha.strip().lower() if isinstance(sha, str) else ""
+        if not isinstance(repo, str) or not repo.strip() or not HEX40_RE.match(normalized):
+            validation_errors.append(
+                f"Commit esperado inválido para repositório {repo!r}: {sha!r} "
+                f"(esperado SHA-1 hex de 40 caracteres)"
+            )
+        else:
+            repo_name = repo.strip()
+            existing_manifest_sha = resolved_expected_shas.get(repo_name)
+            if existing_manifest_sha is not None and existing_manifest_sha != normalized:
+                validation_errors.append(
+                    f"Commit esperado conflitante para repositório '{repo_name}': "
+                    f"release_manifest={existing_manifest_sha} != --expected-repo-sha={normalized}"
+                )
+            resolved_expected_shas[repo_name] = normalized
+
+    if require_head_sha:
+        resolved_head: str | None = None
+        if head_sha is not None:
+            normalized_head = head_sha.strip().lower()
+            if HEX40_RE.match(normalized_head):
+                resolved_head = normalized_head
+            else:
+                validation_errors.append(
+                    f"HEAD SHA fornecido inválido para '{primary_repository}': {head_sha!r}"
+                )
+        else:
+            try:
+                resolved_head = _resolve_git_head_sha()
+            except RuntimeError as exc:
+                validation_errors.append(
+                    f"Erro de frescor HEAD para '{primary_repository}': {exc}"
+                )
+
+        if resolved_head is not None:
+            pinned = resolved_expected_shas.get(primary_repository)
+            if pinned is not None and pinned != resolved_head:
+                validation_errors.append(
+                    f"Erro de frescor HEAD para '{primary_repository}': "
+                    f"commit fixado ({pinned}) diverge de git HEAD ({resolved_head})"
+                )
+            resolved_expected_shas[primary_repository] = resolved_head
+
     audited_commits: dict[str, str] = {}
     component_summaries: list[dict[str, Any]] = []
     invariant_matrix: list[dict[str, Any]] = []
     invariants_by_id: dict[str, dict[str, Any]] = {}
+    secondary_summaries: list[dict[str, Any]] = []
 
-    for filename, expected_component, expected_ids in COMPONENT_FILES:
+    for filename, expected_component, expected_repo, expected_ids in COMPONENT_FILES:
         file_path = audits_dir / filename
-        report, errors = _validate_component_report(file_path, expected_component, expected_ids)
+        envelope, report, errors = _validate_signed_attestation_file(
+            file_path,
+            expected_component=expected_component,
+            expected_repository=expected_repo,
+            expected_ids=expected_ids,
+            trusted_keys=trusted_keys,
+            expected_repo_shas=resolved_expected_shas,
+            max_age_seconds=max_age_seconds,
+            now_utc=now_dt,
+            require_hil=require_hil_runner and expected_component == "PerceptionCore",
+        )
         validation_errors.extend(errors)
 
-        if report is None:
+        if report is None or envelope is None:
             component_summaries.append(
                 {
                     "file": filename,
                     "component": expected_component,
-                    "repository": None,
+                    "repository": expected_repo,
                     "commit_sha": None,
+                    "key_id": None,
+                    "signature_verified": False,
                     "overall_status": "FAIL",
                     "pass_count": 0,
                     "fail_count": len(expected_ids),
@@ -185,7 +492,7 @@ def consolidate_reports(
                 item = {
                     "id": inv_id,
                     "component": expected_component,
-                    "title": "Relatório ausente ou corrompido",
+                    "title": "Atestação ausente, não assinada ou corrompida",
                     "status": "FAIL",
                     "is_release_blocker": inv_id in RELEASE_BLOCKERS,
                     "wave": 1 if inv_id in RELEASE_BLOCKERS else 2,
@@ -195,18 +502,16 @@ def consolidate_reports(
                 invariants_by_id[inv_id] = item
             continue
 
-        target = report.get("target") or {}
-        repo = target.get("repository")
-        commit_sha = target.get("commit_sha")
-        if isinstance(repo, str) and isinstance(commit_sha, str) and HEX40_RE.match(commit_sha):
-            previous_sha = audited_commits.get(repo)
+        commit_sha = envelope.get("commit_sha")
+        if isinstance(commit_sha, str) and HEX40_RE.match(commit_sha):
+            previous_sha = audited_commits.get(expected_repo)
             if previous_sha is not None and previous_sha != commit_sha:
                 validation_errors.append(
-                    f"Commit divergente para repositório '{repo}': "
+                    f"Commit divergente para repositório '{expected_repo}': "
                     f"{previous_sha} != {commit_sha} (em {filename})"
                 )
             else:
-                audited_commits[repo] = commit_sha
+                audited_commits[expected_repo] = commit_sha
 
         by_id = {
             entry["id"]: entry
@@ -248,15 +553,97 @@ def consolidate_reports(
             {
                 "file": filename,
                 "component": expected_component,
-                "repository": repo,
+                "repository": expected_repo,
                 "commit_sha": commit_sha,
-                "overall_status": "PASS" if pass_count == len(expected_ids) and not errors else "FAIL",
+                "key_id": envelope.get("key_id"),
+                "generated_at_utc": envelope.get("generated_at_utc"),
+                "hardware_profile": (envelope.get("runner_environment") or {}).get(
+                    "hardware_profile"
+                ),
+                "signature_verified": not errors,
+                "overall_status": (
+                    "PASS" if pass_count == len(expected_ids) and not errors else "FAIL"
+                ),
                 "pass_count": pass_count,
                 "fail_count": fail_count,
                 "not_verified_count": nv_count,
                 "total_count": len(expected_ids),
             }
         )
+
+    # Verifica atestações secundárias (rafael-arkhe/quadratic-agi)
+    secondary_all_pass = True
+    for filename, expected_component, expected_repo, expected_ids in SECONDARY_ATTESTATIONS:
+        file_path = audits_dir / filename
+        envelope, report, errors = _validate_signed_attestation_file(
+            file_path,
+            expected_component=expected_component,
+            expected_repository=expected_repo,
+            expected_ids=expected_ids,
+            trusted_keys=trusted_keys,
+            expected_repo_shas=resolved_expected_shas,
+            max_age_seconds=max_age_seconds,
+            now_utc=now_dt,
+            require_hil=False,
+        )
+        validation_errors.extend(errors)
+
+        if report is None or envelope is None:
+            secondary_all_pass = False
+            secondary_summaries.append(
+                {
+                    "file": filename,
+                    "component": expected_component,
+                    "repository": expected_repo,
+                    "commit_sha": None,
+                    "signature_verified": False,
+                    "overall_status": "FAIL",
+                }
+            )
+            continue
+
+        commit_sha = envelope.get("commit_sha")
+        if isinstance(commit_sha, str) and HEX40_RE.match(commit_sha):
+            audited_commits[expected_repo] = commit_sha
+
+        by_id = {
+            entry["id"]: entry
+            for entry in report.get("invariants", [])
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+        }
+        sec_pass = sum(
+            1 for inv_id in expected_ids if (by_id.get(inv_id) or {}).get("status") == "PASS"
+        )
+        sec_ok = sec_pass == len(expected_ids) and not errors
+        if not sec_ok:
+            secondary_all_pass = False
+        secondary_summaries.append(
+            {
+                "file": filename,
+                "component": expected_component,
+                "repository": expected_repo,
+                "commit_sha": commit_sha,
+                "key_id": envelope.get("key_id"),
+                "generated_at_utc": envelope.get("generated_at_utc"),
+                "signature_verified": not errors,
+                "overall_status": "PASS" if sec_ok else "FAIL",
+                "pass_count": sec_pass,
+                "total_count": len(expected_ids),
+            }
+        )
+
+    for required_repo in REQUIRED_REPOSITORIES:
+        if required_repo not in audited_commits:
+            validation_errors.append(
+                f"Repositório obrigatório sem atestação verificada: '{required_repo}'"
+            )
+
+    for expected_repo, expected_sha in sorted(resolved_expected_shas.items()):
+        if expected_repo not in audited_commits and expected_repo not in REQUIRED_REPOSITORIES:
+            validation_errors.append(
+                f"Nenhum relatório válido encontrado para repositório esperado '{expected_repo}' "
+                f"(esperado commit {expected_sha})"
+            )
 
     total_invariants = len(ALL_EXPECTED_INVARIANTS)
     passed_invariants = sum(1 for item in invariant_matrix if item["status"] == "PASS")
@@ -281,18 +668,17 @@ def consolidate_reports(
         if item["wave"] == 2 and item["status"] != "PASS"
     ]
 
-    # Strictly fail-closed verdict transition
+    # Transição estritamente fail-closed para READY_FOR_HARDWARE
     if (
         not validation_errors
         and passed_invariants == total_invariants
         and not failing_blockers
-        and bool(audited_commits)
+        and secondary_all_pass
+        and all(repo in audited_commits for repo in REQUIRED_REPOSITORIES)
     ):
         verdict = "READY_FOR_HARDWARE"
     else:
         verdict = "BLOCKED"
-
-    timestamp = generated_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     return {
         "schema_version": CONSOLIDATED_SCHEMA_VERSION,
@@ -300,6 +686,12 @@ def consolidate_reports(
         "generated_at_utc": timestamp,
         "verdict": verdict,
         "fail_closed": True,
+        "attestation_policy": {
+            "signature_algorithm": "Ed25519",
+            "max_age_seconds": max_age_seconds,
+            "require_hil_runner": require_hil_runner,
+            "unsigned_reports_rejected": True,
+        },
         "summary": {
             "total_invariants": total_invariants,
             "passed_invariants": passed_invariants,
@@ -311,11 +703,13 @@ def consolidate_reports(
             "wave1_complete": len(failing_blockers) == 0 and not validation_errors,
             "wave2_remaining_count": len(wave2_remaining),
             "wave2_remaining": wave2_remaining,
+            "secondary_attestations_passed": secondary_all_pass,
             "validation_errors_count": len(validation_errors),
         },
         "audited_commits": dict(sorted(audited_commits.items())),
         "validation_errors": validation_errors,
         "components": component_summaries,
+        "secondary_attestations": secondary_summaries,
         "invariants": invariant_matrix,
     }
 
@@ -323,19 +717,21 @@ def consolidate_reports(
 def render_markdown(consolidated: dict[str, Any]) -> str:
     summary = consolidated["summary"]
     verdict = consolidated["verdict"]
+    policy = consolidated["attestation_policy"]
     lines: list[str] = [
-        "# Relatório Consolidado de Conformidade — Arquitetura Humanóide Arkhe",
+        "# Relatório Consolidado de Conformidade Assinada — Arquitetura Humanóide Arkhe",
         "",
         f"- **Veredito consolidado**: `{verdict}`",
         f"- **Especificação canônica**: `{consolidated['spec_document']}`",
         f"- **Esquema**: `{consolidated['schema_version']}`",
+        f"- **Política criptográfica**: `{policy['signature_algorithm']}` (TTL máx.: `{policy['max_age_seconds']}s`, HIL obrigatório: `{policy['require_hil_runner']}`)",
         f"- **Conformidade completa**: `{summary['passed_invariants']}/{summary['total_invariants']}` invariantes `PASS`",
         f"- **Bloqueadores de release (Onda 1)**: `{summary['release_blockers_passed']}/{summary['release_blockers_total']}` `PASS` "
         f"(`{', '.join(RELEASE_BLOCKERS)}`)",
         f"- **Invariantes restantes (Onda 2)**: `{summary['wave2_remaining_count']}`",
-        f"- **Erros de validação/esquema**: `{summary['validation_errors_count']}`",
+        f"- **Erros de validação/assinatura**: `{summary['validation_errors_count']}`",
         "",
-        "## Commits auditados",
+        "## Commits verificados nos 3 repositórios",
         "",
         "| Repositório | Commit SHA |",
         "|---|---|",
@@ -344,7 +740,7 @@ def render_markdown(consolidated: dict[str, Any]) -> str:
         for repo, sha in consolidated["audited_commits"].items():
             lines.append(f"| `{repo}` | `{sha}` |")
     else:
-        lines.append("| *(nenhum commit válido)* | `N/A` |")
+        lines.append("| *(nenhum commit verificado)* | `N/A` |")
 
     if consolidated["validation_errors"]:
         lines.extend(["", "## Erros de validação fail-closed", ""])
@@ -354,17 +750,33 @@ def render_markdown(consolidated: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Resumo por subsistema",
+            "## Resumo por subsistema assinado",
             "",
-            "| Subsistema | Relatório | PASS | FAIL | NOT_VERIFIED | Status |",
-            "|---|---|---:|---:|---:|---|",
+            "| Subsistema | Atestação | Perfil HW | Assinatura | PASS | FAIL | Status |",
+            "|---|---|---|---|---:|---:|---|",
         ]
     )
     for comp in consolidated["components"]:
+        hw = comp.get("hardware_profile") or "N/A"
+        sig_ok = "VÁLIDA" if comp.get("signature_verified") else "INVÁLIDA"
         lines.append(
-            f"| `{comp['component']}` | `{comp['file']}` | "
-            f"{comp['pass_count']} | {comp['fail_count']} | "
-            f"{comp['not_verified_count']} | `{comp['overall_status']}` |"
+            f"| `{comp['component']}` | `{comp['file']}` | `{hw}` | `{sig_ok}` | "
+            f"{comp['pass_count']} | {comp['fail_count']} | `{comp['overall_status']}` |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Atestações secundárias (`rafael-arkhe/quadratic-agi`)",
+            "",
+            "| Componente | Repositório | Assinatura | Status |",
+            "|---|---|---|---|",
+        ]
+    )
+    for sec in consolidated.get("secondary_attestations", []):
+        sig_ok = "VÁLIDA" if sec.get("signature_verified") else "INVÁLIDA"
+        lines.append(
+            f"| `{sec['component']}` | `{sec['repository']}` | `{sig_ok}` | `{sec['overall_status']}` |"
         )
 
     lines.extend(
@@ -394,13 +806,36 @@ def _strip_volatile_timestamp(payload: dict[str, Any]) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Consolidador fail-closed de conformidade da arquitetura humanóide Arkhe."
+        description="Consolidador fail-closed de conformidade assinada (Ed25519) da arquitetura humanóide Arkhe."
     )
     parser.add_argument(
         "--audits-dir",
         type=Path,
         default=Path("audits/humanoid"),
-        help="Diretório contendo os quatro relatórios de componente.",
+        help="Diretório contendo os envelopes assinados (*.attestation.json).",
+    )
+    parser.add_argument(
+        "--trusted-keys",
+        type=Path,
+        default=None,
+        help="Caminho para trusted_keys.json (padrão: <audits-dir>/trusted_keys.json).",
+    )
+    parser.add_argument(
+        "--release-manifest",
+        type=Path,
+        default=None,
+        help="Caminho para release_manifest.json com HEAD SHAs dos 3 repositórios.",
+    )
+    parser.add_argument(
+        "--max-age-seconds",
+        type=int,
+        default=DEFAULT_MAX_ATTESTATION_AGE_SECONDS,
+        help="Idade máxima (TTL) em segundos para cada atestação assinada.",
+    )
+    parser.add_argument(
+        "--require-hil-runner",
+        action="store_true",
+        help="Exige que PerceptionCore (PC-5) tenha sido executado em runner Jetson Orin HIL.",
     )
     parser.add_argument(
         "--write",
@@ -410,12 +845,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Valida que consolidated_conformance_report.{json,md} existentes correspondem aos relatórios de componente.",
+        help="Valida que consolidated_conformance_report.{json,md} existentes correspondem às atestações.",
     )
     parser.add_argument(
         "--require-ready-for-hardware",
         action="store_true",
         help="Falha (código 1) se o veredito consolidado não for READY_FOR_HARDWARE.",
+    )
+    parser.add_argument(
+        "--require-head-sha",
+        action="store_true",
+        help=(
+            "Valida que relatórios de rafael-arkhe/arkhe-chain correspondem ao commit "
+            "HEAD atual (git rev-parse HEAD)."
+        ),
+    )
+    parser.add_argument(
+        "--expected-repo-sha",
+        action="append",
+        default=[],
+        metavar="REPO=SHA",
+        help=(
+            "Fixa o commit SHA-1 esperado (40 hex) para um repositório específico no formato "
+            "<repo>=<sha> (pode ser repetido)."
+        ),
     )
     parser.add_argument(
         "--timestamp",
@@ -424,7 +877,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    consolidated = consolidate_reports(args.audits_dir, generated_at_utc=args.timestamp)
+    try:
+        expected_repo_shas = _parse_expected_repo_shas(args.expected_repo_sha)
+    except ValueError as exc:
+        print(f"ERRO: {exc}", file=sys.stderr)
+        return 1
+
+    consolidated = consolidate_reports(
+        args.audits_dir,
+        trusted_keys_path=args.trusted_keys,
+        release_manifest_path=args.release_manifest,
+        max_age_seconds=args.max_age_seconds,
+        require_hil_runner=args.require_hil_runner,
+        generated_at_utc=args.timestamp,
+        expected_repo_shas=expected_repo_shas,
+        require_head_sha=args.require_head_sha,
+    )
     markdown = render_markdown(consolidated)
 
     json_path = args.audits_dir / "consolidated_conformance_report.json"
@@ -457,19 +925,24 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 existing_json = json.loads(json_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
-                print(f"ERRO: consolidated_conformance_report.json inválido: {exc}", file=sys.stderr)
+                print(
+                    f"ERRO: consolidated_conformance_report.json inválido: {exc}",
+                    file=sys.stderr,
+                )
                 exit_code = 1
             else:
-                if _strip_volatile_timestamp(existing_json) != _strip_volatile_timestamp(consolidated):
+                if _strip_volatile_timestamp(existing_json) != _strip_volatile_timestamp(
+                    consolidated
+                ):
                     print(
-                        "ERRO: consolidated_conformance_report.json está desatualizado em relação aos relatórios de componente.",
+                        "ERRO: consolidated_conformance_report.json está desatualizado em relação às atestações.",
                         file=sys.stderr,
                     )
                     exit_code = 1
             existing_md = md_path.read_text(encoding="utf-8")
             if existing_md != markdown:
                 print(
-                    "ERRO: consolidated_conformance_report.md está desatualizado em relação aos relatórios de componente.",
+                    "ERRO: consolidated_conformance_report.md está desatualizado em relação às atestações.",
                     file=sys.stderr,
                 )
                 exit_code = 1
@@ -485,7 +958,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_ready_for_hardware and consolidated["verdict"] != "READY_FOR_HARDWARE":
         print(
             f"GATE DE RELEASE DE HARDWARE BLOQUEADO: veredito={consolidated['verdict']} "
-            f"(exige READY_FOR_HARDWARE com 26/26 PASS).",
+            f"(exige READY_FOR_HARDWARE com 26/26 PASS e atestações Ed25519 válidas nos 3 repositórios).",
             file=sys.stderr,
         )
         return 1

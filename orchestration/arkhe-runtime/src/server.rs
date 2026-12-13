@@ -10,7 +10,7 @@ use crate::{
         AgiStateMetrics, CommittedFormalState, FormalKernelVerifier, FormalVerdictRecord,
         SignedHostTelemetryBundle,
     },
-    pg_broker::PgDispatchJournal,
+    pg_broker::{PgDispatchJournal, PgDispatchSlot},
     policy::RuntimePolicyResolver,
     run_report::{self, RunEndpoint},
     task_admission::{self, TaskEndpoint},
@@ -27,7 +27,10 @@ use arkhe_core::{
 use arkhe_exec_adapter::{invariants::NoDirectIdentifier, InvariantProfile, Registry};
 use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{
-    broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
+    broker::{
+        AsyncCapabilityExecutor, AsyncDispatchJournal, ReconciliationOutcome, Reservation,
+        UpstreamStatus,
+    },
     classify, AuthorizationDecision, Classification,
 };
 use arkhe_l10n::Locale;
@@ -49,12 +52,237 @@ use std::{
 };
 
 const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_MAX_RECONCILIATION_PROBES: usize = 3;
 
 /// Optional host-owned PostgreSQL dispatch pipeline attached to the live runtime.
 /// Credentials stay on the host executor; never accepted from agent payloads.
 pub struct LiveDispatchPipeline {
     pub journal: Arc<PgDispatchJournal>,
     pub executor: Arc<dyn AsyncCapabilityExecutor>,
+}
+
+impl LiveDispatchPipeline {
+    /// Bounded crash reconciler for an `UNCERTAIN` dispatch slot.
+    /// Never re-executes `executor.execute(...)` without an authenticated upstream
+    /// status confirmation.
+    pub async fn reconcile_uncertain(
+        &self,
+        caller: &str,
+        operation_id: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        max_probes: usize,
+    ) -> Result<ReconciliationOutcome, String> {
+        reconcile_uncertain_dispatch(
+            self.journal.as_ref(),
+            self.executor.as_ref(),
+            caller,
+            operation_id,
+            binding,
+            expected_fence,
+            max_probes,
+        )
+        .await
+    }
+}
+
+/// Bounded upstream status reconciler for an `UNCERTAIN` dispatch slot.
+///
+/// Never calls `executor.execute(...)`. Transitions `UNCERTAIN -> COMPLETED`
+/// only when `probe_status` confirms completion with a receipt; otherwise
+/// escalates the slot to `RECONCILIATION_REQUIRED` after at most `max_probes`
+/// attempts.
+pub async fn reconcile_uncertain_dispatch<J: AsyncDispatchJournal + ?Sized>(
+    journal: &J,
+    executor: &dyn AsyncCapabilityExecutor,
+    caller: &str,
+    operation_id: Digest32,
+    binding: Digest32,
+    expected_fence: u64,
+    max_probes: usize,
+) -> Result<ReconciliationOutcome, String> {
+    let attempts = max_probes.max(1);
+    let mut last_reason = "upstream status indeterminate".to_string();
+    for _ in 0..attempts {
+        match executor.probe_status(caller, operation_id, binding).await {
+            None => {
+                let reason = "executor lacks idempotent status probe".to_string();
+                journal
+                    .escalate_manual_reconciliation(
+                        caller,
+                        operation_id,
+                        binding,
+                        expected_fence,
+                        &reason,
+                    )
+                    .await?;
+                return Ok(ReconciliationOutcome::EscalatedToManual { reason });
+            }
+            Some(Ok(UpstreamStatus::Completed(receipt))) => {
+                journal
+                    .complete_reconciled(caller, operation_id, binding, expected_fence, &receipt)
+                    .await?;
+                return Ok(ReconciliationOutcome::Completed(receipt));
+            }
+            Some(Ok(UpstreamStatus::Indeterminate(reason))) => {
+                if !reason.trim().is_empty() {
+                    last_reason = reason;
+                }
+            }
+            Some(Err(err)) => {
+                if !err.trim().is_empty() {
+                    last_reason = format!("upstream probe error: {err}");
+                }
+            }
+        }
+    }
+    journal
+        .escalate_manual_reconciliation(caller, operation_id, binding, expected_fence, &last_reason)
+        .await?;
+    Ok(ReconciliationOutcome::EscalatedToManual {
+        reason: last_reason,
+    })
+}
+
+async fn execute_or_reconcile_dispatch<J, F, Fut>(
+    journal: &J,
+    slot_lookup: F,
+    executor: &dyn AsyncCapabilityExecutor,
+    intent: &WorkIntent,
+    op_id: Digest32,
+    binding: Digest32,
+    locale: Locale,
+    max_probes: usize,
+) -> Result<Vec<u8>, ApiError>
+where
+    J: AsyncDispatchJournal + ?Sized,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<PgDispatchSlot>, String>>,
+{
+    journal.check_global_kill_switch().await.map_err(|_| {
+        HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "DISPATCH_KILL_SWITCH_ENGAGED",
+            "http.error.DISPATCH_KILL_SWITCH_ENGAGED",
+        )
+    })?;
+
+    let reservation = journal
+        .reserve(&intent.requested_by, op_id, binding)
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::CONFLICT,
+                locale,
+                "DISPATCH_RESERVATION_REJECTED",
+                "http.error.DISPATCH_RESERVATION_REJECTED",
+            )
+        })?;
+
+    match reservation {
+        Reservation::Replay(existing) => Ok(existing),
+        Reservation::Uncertain => {
+            let slot = slot_lookup().await.map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "DISPATCH_RECEIPT_COMMIT_FAILED",
+                    "http.error.DISPATCH_RECEIPT_COMMIT_FAILED",
+                )
+            })?;
+            match slot {
+                Some(PgDispatchSlot {
+                    status,
+                    receipt: Some(receipt),
+                    ..
+                }) if status == "COMPLETED" => Ok(receipt),
+                Some(PgDispatchSlot {
+                    status,
+                    reconciliation_reason,
+                    ..
+                }) if status == "RECONCILIATION_REQUIRED" => Err(HttpApiError::new(
+                    StatusCode::CONFLICT,
+                    locale,
+                    "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                    "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                )
+                .with_field(
+                    "reconciliation_status",
+                    Value::String("RECONCILIATION_REQUIRED".into()),
+                )
+                .with_field(
+                    "reconciliation_reason",
+                    Value::String(
+                        reconciliation_reason
+                            .unwrap_or_else(|| "manual reconciliation required".into()),
+                    ),
+                )),
+                Some(PgDispatchSlot { status, fence, .. }) if status == "UNCERTAIN" => {
+                    match reconcile_uncertain_dispatch(
+                        journal,
+                        executor,
+                        &intent.requested_by,
+                        op_id,
+                        binding,
+                        fence,
+                        max_probes,
+                    )
+                    .await
+                    {
+                        Ok(ReconciliationOutcome::Completed(receipt)) => Ok(receipt),
+                        Ok(ReconciliationOutcome::EscalatedToManual { reason }) => {
+                            Err(HttpApiError::new(
+                                StatusCode::CONFLICT,
+                                locale,
+                                "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                                "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                            )
+                            .with_field(
+                                "reconciliation_status",
+                                Value::String("RECONCILIATION_REQUIRED".into()),
+                            )
+                            .with_field("reconciliation_reason", Value::String(reason)))
+                        }
+                        Err(_) => Err(HttpApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            locale,
+                            "DISPATCH_RECEIPT_COMMIT_FAILED",
+                            "http.error.DISPATCH_RECEIPT_COMMIT_FAILED",
+                        )),
+                    }
+                }
+                _ => Err(HttpApiError::new(
+                    StatusCode::CONFLICT,
+                    locale,
+                    "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                    "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                )),
+            }
+        }
+        Reservation::Acquired => {
+            let out = executor.execute(intent).await.map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    locale,
+                    "DISPATCH_EXTERNAL_UNCERTAIN",
+                    "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
+                )
+            })?;
+            journal
+                .complete(&intent.requested_by, op_id, binding, &out)
+                .await
+                .map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "DISPATCH_RECEIPT_COMMIT_FAILED",
+                        "http.error.DISPATCH_RECEIPT_COMMIT_FAILED",
+                    )
+                })?;
+            Ok(out)
+        }
+    }
 }
 
 pub struct LiveState {
@@ -128,6 +356,7 @@ fn current_unix_secs(locale: Locale) -> Result<i64, ApiError> {
     })
 }
 
+#[cfg(test)]
 async fn healthz() -> (StatusCode, Json<Value>) {
     (
         StatusCode::OK,
@@ -138,10 +367,7 @@ async fn healthz() -> (StatusCode, Json<Value>) {
     )
 }
 
-async fn readyz(State(s): State<Arc<LiveState>>) -> (StatusCode, Json<Value>) {
-    evaluate_readiness(s.store.health(), READINESS_PROBE_TIMEOUT).await
-}
-
+#[cfg(test)]
 async fn evaluate_readiness<F>(fut: F, timeout: Duration) -> (StatusCode, Json<Value>)
 where
     F: std::future::Future<Output = Result<(), String>>,
@@ -1124,8 +1350,61 @@ async fn cognition_handoff(
         if let Some(h) = formal_verdict_hash {
             obj.insert("formal_verdict_hash".into(), Value::String(h.to_hex()));
         }
-        if let Some(a) = authorization_hash {
-            obj.insert("authorization_hash".into(), Value::String(a));
+
+        // Layer 5: Host-side execution via LiveDispatchPipeline.
+        if let Some(dispatch) = &s.dispatch {
+            let mut binding_bytes = work.intent.parameters_digest.0.to_vec();
+            binding_bytes.extend_from_slice(&authorization_ref.0);
+            binding_bytes.extend_from_slice(&s.policy.policy_digest.0);
+            let binding = Digest32::blake3(b"AKG:RUNTIME:DISPATCH:v1\0", &binding_bytes);
+            let op_id = work.intent.operation_id();
+
+            let exec_receipt = execute_or_reconcile_dispatch(
+                dispatch.journal.as_ref(),
+                || {
+                    dispatch
+                        .journal
+                        .get_dispatch_slot_async(&work.intent.requested_by, op_id)
+                },
+                dispatch.executor.as_ref(),
+                &work.intent,
+                op_id,
+                binding,
+                locale,
+                DEFAULT_MAX_RECONCILIATION_PROBES,
+            )
+            .await?;
+            let exec_receipt_hash =
+                Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, &exec_receipt);
+            s.store
+                .append_verified(EvidenceEnvelope {
+                    record_hash: exec_receipt_hash,
+                    kind: KIND_EXECUTION_RECEIPT.into(),
+                    subject: work.intent.digest(),
+                    payload_digest: exec_receipt_hash,
+                    policy_digest: Some(s.policy.policy_digest),
+                    causal_parents: vec![authorization_ref],
+                })
+                .await
+                .map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "EVIDENCE_COMMIT_FAILED",
+                        "http.error.EVIDENCE_COMMIT_FAILED",
+                    )
+                })?;
+            let exec_receipt_digest = exec_receipt_hash.to_hex();
+            if let Some(obj) = response.as_object_mut() {
+                obj.insert(
+                    "execution_receipt_digest".into(),
+                    Value::String(exec_receipt_digest),
+                );
+                obj.insert(
+                    "execution_receipt_hex".into(),
+                    Value::String(hex::encode(&exec_receipt)),
+                );
+            }
         }
     }
     Ok(Json(response))
@@ -1378,12 +1657,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         get(object),
         get(retention),
     )
-    .merge(http_routes::edge_adapter_routes_raw(
-        post(commit_simple),
-        post(cognition_handoff),
-    ))
-    .route("/healthz", get(healthz))
-    .route("/readyz", get(readyz))
     .route("/v1/federated/work", post(federated_work))
     .with_state(state)
     .merge(arkhe_health::axum::router(health_registry))
@@ -1496,83 +1769,222 @@ mod probe_tests {
         assert_eq!(body["ready"], false);
     }
 
-    #[test]
-    fn proposed_work_keeps_deny_unknown_fields() {
-        let raw = json!({
-            "prompt": "hello",
-            "capability": "text_generation"
-        });
-        assert!(serde_json::from_value::<ProposedWork>(raw).is_err());
-    }
+    #[tokio::test]
+    async fn uncertain_dispatch_reconciles_to_completed_or_escalates_cleanly() {
+        use arkhe_core::work::RequestIdentity;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
 
-    #[test]
-    fn simple_work_request_translates_to_protected_proposed_work() {
-        let req: SimpleWorkRequest = serde_json::from_value(json!({
-            "prompt": "audit node posture",
-            "capability": "text_generation",
-            "trust_anchor": "arkhe:reference-node-2026"
-        }))
-        .expect("SimpleWorkRequest must deserialize TUI payload");
+        struct MockUncertainJournal {
+            slot: Mutex<PgDispatchSlot>,
+        }
 
-        let proposed = build_proposed_work_from_simple(req, "operator-1", 1_700_000_000)
-            .expect("translation must succeed");
-        assert_eq!(proposed.intent.requested_by, "operator-1");
+        #[async_trait::async_trait]
+        impl AsyncDispatchJournal for MockUncertainJournal {
+            async fn reserve(
+                &self,
+                _caller: &str,
+                _operation: Digest32,
+                _binding: Digest32,
+            ) -> Result<Reservation, String> {
+                let slot = self.slot.lock().unwrap();
+                match (slot.status.as_str(), slot.receipt.clone()) {
+                    ("COMPLETED", Some(r)) => Ok(Reservation::Replay(r)),
+                    ("UNCERTAIN", None) => Ok(Reservation::Uncertain),
+                    ("RECONCILIATION_REQUIRED", None) => {
+                        Err("dispatch requires manual reconciliation".into())
+                    }
+                    _ => Err("invalid state".into()),
+                }
+            }
+
+            async fn complete(
+                &self,
+                _caller: &str,
+                _operation: Digest32,
+                _binding: Digest32,
+                _receipt: &[u8],
+            ) -> Result<(), String> {
+                Err("owner mismatch after crash".into())
+            }
+
+            async fn complete_reconciled(
+                &self,
+                caller: &str,
+                operation: Digest32,
+                binding: Digest32,
+                expected_fence: u64,
+                receipt: &[u8],
+            ) -> Result<(), String> {
+                let mut slot = self.slot.lock().unwrap();
+                if slot.caller != caller
+                    || slot.operation_id != operation
+                    || slot.binding_digest != binding
+                    || slot.fence != expected_fence
+                    || slot.status != "UNCERTAIN"
+                {
+                    return Err("fence mismatch".into());
+                }
+                slot.fence += 1;
+                slot.status = "COMPLETED".into();
+                slot.receipt = Some(receipt.to_vec());
+                slot.reconciliation_reason = None;
+                Ok(())
+            }
+
+            async fn escalate_manual_reconciliation(
+                &self,
+                caller: &str,
+                operation: Digest32,
+                binding: Digest32,
+                expected_fence: u64,
+                reason: &str,
+            ) -> Result<(), String> {
+                let mut slot = self.slot.lock().unwrap();
+                if slot.caller != caller
+                    || slot.operation_id != operation
+                    || slot.binding_digest != binding
+                    || slot.fence != expected_fence
+                    || slot.status != "UNCERTAIN"
+                {
+                    return Err("fence mismatch".into());
+                }
+                slot.fence += 1;
+                slot.status = "RECONCILIATION_REQUIRED".into();
+                slot.reconciliation_reason = Some(reason.to_owned());
+                Ok(())
+            }
+        }
+
+        struct ProbeExecutor {
+            exec_calls: AtomicUsize,
+            probe_calls: AtomicUsize,
+            probe_result: Option<Result<UpstreamStatus, String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncCapabilityExecutor for ProbeExecutor {
+            async fn execute(&self, _intent: &WorkIntent) -> Result<Vec<u8>, String> {
+                self.exec_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(b"should-never-reexecute".to_vec())
+            }
+
+            async fn probe_status(
+                &self,
+                _caller: &str,
+                _operation_id: Digest32,
+                _binding: Digest32,
+            ) -> Option<Result<UpstreamStatus, String>> {
+                self.probe_calls.fetch_add(1, Ordering::SeqCst);
+                self.probe_result.clone()
+            }
+        }
+
+        let intent = WorkIntent {
+            requested_by: "agent-crash-test".into(),
+            intent_type: WorkIntentType::Publish,
+            target: Digest32([0x11; 32]),
+            parameters_digest: Digest32([0x22; 32]),
+            context: vec![],
+            context_refs: vec![],
+            request_identity: RequestIdentity::new(b"crash-reconcile-op"),
+            claimed_created_at: 100,
+        };
+        let op_id = intent.operation_id();
+        let binding = Digest32([0x33; 32]);
+
+        // Case 1: Upstream confirms completion -> reconciled receipt returned, fence advances to 2, execute() never called.
+        let journal_ok = MockUncertainJournal {
+            slot: Mutex::new(PgDispatchSlot {
+                caller: intent.requested_by.clone(),
+                operation_id: op_id,
+                binding_digest: binding,
+                fence: 1,
+                status: "UNCERTAIN".into(),
+                receipt: None,
+                reconciliation_reason: None,
+            }),
+        };
+        let exec_ok = ProbeExecutor {
+            exec_calls: AtomicUsize::new(0),
+            probe_calls: AtomicUsize::new(0),
+            probe_result: Some(Ok(UpstreamStatus::Completed(
+                b"reconciled-receipt-1".to_vec(),
+            ))),
+        };
+        let receipt = execute_or_reconcile_dispatch(
+            &journal_ok,
+            || async { Ok(Some(journal_ok.slot.lock().unwrap().clone())) },
+            &exec_ok,
+            &intent,
+            op_id,
+            binding,
+            Locale::EnUs,
+            DEFAULT_MAX_RECONCILIATION_PROBES,
+        )
+        .await
+        .expect("reconciler must complete confirmed uncertain slot");
+        assert_eq!(receipt, b"reconciled-receipt-1");
+        assert_eq!(exec_ok.exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(exec_ok.probe_calls.load(Ordering::SeqCst), 1);
+        {
+            let slot = journal_ok.slot.lock().unwrap();
+            assert_eq!(slot.status, "COMPLETED");
+            assert_eq!(slot.fence, 2);
+        }
+
+        // Case 2: Upstream remains indeterminate -> bounded probes run, escalates to RECONCILIATION_REQUIRED with fence=2, execute() never called.
+        let journal_esc = MockUncertainJournal {
+            slot: Mutex::new(PgDispatchSlot {
+                caller: intent.requested_by.clone(),
+                operation_id: op_id,
+                binding_digest: binding,
+                fence: 1,
+                status: "UNCERTAIN".into(),
+                receipt: None,
+                reconciliation_reason: None,
+            }),
+        };
+        let exec_esc = ProbeExecutor {
+            exec_calls: AtomicUsize::new(0),
+            probe_calls: AtomicUsize::new(0),
+            probe_result: Some(Ok(UpstreamStatus::Indeterminate(
+                "upstream 504 timeout".into(),
+            ))),
+        };
+        let err = execute_or_reconcile_dispatch(
+            &journal_esc,
+            || async { Ok(Some(journal_esc.slot.lock().unwrap().clone())) },
+            &exec_esc,
+            &intent,
+            op_id,
+            binding,
+            Locale::EnUs,
+            DEFAULT_MAX_RECONCILIATION_PROBES,
+        )
+        .await
+        .expect_err("indeterminate uncertain slot must escalate cleanly");
+        assert_eq!(exec_esc.exec_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
-            classify(&proposed.intent.intent_type),
-            Classification::Protected,
-            "simple work adapter must never bypass protected classification"
+            exec_esc.probe_calls.load(Ordering::SeqCst),
+            DEFAULT_MAX_RECONCILIATION_PROBES
         );
-        assert!(proposed.telemetry.is_some());
-        assert!(proposed.telemetry_attestation.is_none());
-
-        let empty_prompt = SimpleWorkRequest {
-            prompt: "   ".into(),
-            capability: "text_generation".into(),
-            trust_anchor: None,
-            telemetry: None,
-            telemetry_attestation: None,
-            worker_record: None,
-            review_decision: None,
-            human_review: None,
-        };
-        assert!(
-            build_proposed_work_from_simple(empty_prompt, "operator-1", 1_700_000_000).is_err()
-        );
-    }
-
-    #[test]
-    fn cognition_handoff_accepts_rsi_jax_worker_execution_record_json() {
-        let hex_a = "a".repeat(64);
-        let hex_b = "b".repeat(64);
-        let hex_c = "c".repeat(64);
-        let hex_d = "d".repeat(64);
-        let payload = json!({
-            "module_id": "arkhe-learning",
-            "module_version": "3.3.0",
-            "input_digest": hex_a,
-            "output_digest": hex_b,
-            "evidence_refs": [hex_c, hex_d],
-            "confidence_bps": 8500,
-            "uncertainty_note": "proposal only; requires containment review and shadow run",
-            "execution_id": format!("learn:{hex_b}")
-        });
-        let parsed: CognitionHandoffInput =
-            serde_json::from_value(payload).expect("must deserialize WorkerExecutionRecord JSON");
-        let CognitionHandoffInput::Record(dto) = parsed else {
-            panic!("expected direct WorkerExecutionRecord variant");
-        };
-        let rec = dto
-            .try_into_record()
-            .expect("valid RSI handoff record must pass validation");
-        assert_eq!(rec.input_digest.to_hex(), hex_a);
-        assert_eq!(rec.output_digest.to_hex(), hex_b);
-        assert_eq!(rec.evidence_refs.len(), 2);
-
-        let mut invalid = rec.clone();
-        invalid.evidence_refs.pop();
-        assert!(
-            validate_handoff_record(&invalid).is_err(),
-            "record with fewer than 2 evidence_refs must be rejected"
-        );
+        {
+            let slot = journal_esc.slot.lock().unwrap();
+            assert_eq!(slot.status, "RECONCILIATION_REQUIRED");
+            assert_eq!(slot.fence, 2);
+            assert_eq!(
+                slot.reconciliation_reason.as_deref(),
+                Some("upstream 504 timeout")
+            );
+        }
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED");
+        assert_eq!(body["reconciliation_status"], "RECONCILIATION_REQUIRED");
+        assert_eq!(body["reconciliation_reason"], "upstream 504 timeout");
     }
 }

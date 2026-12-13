@@ -1,0 +1,223 @@
+//! Hardware-level integration wiring the external `#![no_std]` safety MCU
+//! (`arkhe-safety-mcu`) directly ahead of the 33-DOF redundant EtherCAT ring
+//! (`EtherCatMaster<T>`) and physical E-stop contactor circuit (`CG-2`, `CG-4`, `CG-5`).
+//!
+//! Enforces the canonical ordering `safety -> token -> execution`:
+//! 1. Hardware timer ISR drives `10 ms` (`ActiveStop`), `500 ms` (`GuidedFalling`),
+//!    and `2000 ms` (`DeEnergized`) watchdog escalation independently of the host SoC.
+//! 2. Physical E-stop EXTI trips immediately cut actuator release and open the safety
+//!    contactor coil even if a valid Ed25519 `Proceed` token is presented.
+//! 3. All 33 joint commands pass through MCU pre-PWM clamps before `RxPdo` frames are
+//!    transmitted over the redundant EtherCAT ring.
+
+use crate::actuators::{ActuatorMap, JointCommand, DOF_COUNT};
+use crate::barrier::SafeStopMode;
+use crate::master::{EtherCatMaster, MasterError};
+use crate::ring::{RedundantRingTransport, RingCycleReport};
+use arkhe_safety_core::{
+    ClampedJointCommand, HardwareEStopState, JointActuationCommand, SafetyLimits, WatchdogStage,
+};
+use arkhe_safety_mcu::{
+    CanFdIntentFrame, CycleOutcome, McuCommandError, SafetyMcuController,
+    SignedContainmentEventFrame,
+};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use thiserror::Error;
+
+/// Error returned by the [`SafetyMcuEtherCatBridge`].
+#[derive(Debug, Error)]
+pub enum SafetyMcuBusError {
+    #[error("safety MCU rejected command: {0:?}")]
+    McuRejected(McuCommandError),
+    #[error("EtherCAT master error: {0}")]
+    Master(#[from] MasterError),
+}
+
+/// Output of a single 1 kHz safety-MCU-gated EtherCAT PDO cycle.
+#[derive(Debug, Clone)]
+pub struct SafetyMcuCycleReport {
+    pub mcu_outcome: CycleOutcome,
+    pub clamped_commands: [ClampedJointCommand; DOF_COUNT],
+    pub ring_report: RingCycleReport,
+}
+
+/// Derives immutable per-joint [`SafetyLimits`] for all 33 DOFs from the canonical
+/// [`ActuatorMap::humanoid_33dof()`].
+pub fn safety_limits_from_actuator_map(map: &ActuatorMap) -> [SafetyLimits; DOF_COUNT] {
+    let mut limits = [SafetyLimits::default(); DOF_COUNT];
+    for (idx, spec) in map
+        .upper_body()
+        .iter()
+        .chain(map.lower_body().iter())
+        .enumerate()
+    {
+        limits[idx] = SafetyLimits::new(
+            f64::from(spec.limits.max_torque_nm),
+            f64::from(spec.limits.max_velocity_rad_s),
+            f64::from(spec.limits.min_position_rad),
+            f64::from(spec.limits.max_position_rad),
+        );
+    }
+    limits
+}
+
+/// Wires the external STM32H7 [`SafetyMcuController`] directly ahead of the 33-DOF
+/// redundant EtherCAT ring [`EtherCatMaster<T>`].
+pub struct SafetyMcuEtherCatBridge<T: RedundantRingTransport> {
+    mcu: SafetyMcuController,
+    master: EtherCatMaster<T>,
+    clamped_scratch: [ClampedJointCommand; DOF_COUNT],
+}
+
+impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
+    /// Construct a bridge with immutable 33-DOF per-joint limits derived from `EtherCatMaster`.
+    pub fn new(
+        master: EtherCatMaster<T>,
+        mcu_signing_key: SigningKey,
+        governance_verifying_key: VerifyingKey,
+    ) -> Self {
+        let limits = safety_limits_from_actuator_map(master.actuator_map());
+        let mcu = SafetyMcuController::new_stm32h7(limits, mcu_signing_key, governance_verifying_key);
+        Self {
+            mcu,
+            master,
+            clamped_scratch: [ClampedJointCommand::default(); DOF_COUNT],
+        }
+    }
+
+    pub fn mcu(&self) -> &SafetyMcuController {
+        &self.mcu
+    }
+
+    pub fn mcu_mut(&mut self) -> &mut SafetyMcuController {
+        &mut self.mcu
+    }
+
+    pub fn master(&self) -> &EtherCatMaster<T> {
+        &self.master
+    }
+
+    pub fn master_mut(&mut self) -> &mut EtherCatMaster<T> {
+        &mut self.master
+    }
+
+    /// Trip the physical hardware E-stop EXTI line (`CG-5`), immediately opening the
+    /// safety contactor and commanding Safe Torque Off across all 33 EtherCAT drives.
+    pub fn trip_hardware_estop(&mut self) {
+        self.mcu.on_hardware_estop_trip();
+        self.master.trigger_barrier_preemption(
+            "hardware-estop-exti",
+            SafeStopMode::SafeTorqueOff,
+            "physical hardware E-stop tripped on safety MCU",
+        );
+    }
+
+    /// Drain all currently buffered hardware-signed MCU containment event frames
+    /// for asynchronous host anchoring into `evidence/arkhe-wormgraph` (`CG-6`).
+    pub fn drain_audit_frames(&mut self) -> Vec<SignedContainmentEventFrame> {
+        let mut drained = Vec::new();
+        while let Some(frame) = self.mcu.drain_next_audit_frame() {
+            drained.push(frame);
+        }
+        drained
+    }
+
+    /// Execute one 1 kHz cycle:
+    /// 1. Advance MCU hardware timer interrupt by 1 ms.
+    /// 2. Run pre-PWM 33-DOF clamps, watchdog escalation, and hardware E-stop check on the MCU.
+    /// 3. Transmit clamped PDO frames over the redundant EtherCAT ring (or command STO
+    ///    if de-energized / E-stop tripped).
+    pub fn step_1khz_cycle(
+        &mut self,
+        intent_frame: Option<&CanFdIntentFrame>,
+        requested: &[JointCommand; DOF_COUNT],
+    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
+        // 1. Hardware timer tick (independent of host SoC).
+        let _ = self.mcu.on_timer_1khz_isr();
+
+        // 2. Convert 33-DOF requests to no_std MCU actuation structs.
+        let mut mcu_req = [JointActuationCommand::default(); DOF_COUNT];
+        for i in 0..DOF_COUNT {
+            mcu_req[i] = JointActuationCommand {
+                joint_index: i as u8,
+                torque_nm: f64::from(requested[i].target_torque_nm),
+                velocity_radps: f64::from(requested[i].target_velocity_rad_s),
+                position_rad: f64::from(requested[i].target_position_rad),
+            };
+        }
+
+        // 3. Execute MCU safety plane pre-PWM clamps + E-stop + watchdog.
+        let outcome = match self
+            .mcu
+            .execute_33dof_cycle(intent_frame, &mcu_req, &mut self.clamped_scratch)
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // Fail-closed: immediately command STO on the redundant EtherCAT ring.
+                if self.mcu.estop_state() == HardwareEStopState::Tripped
+                    || !self.mcu.is_contactor_energized()
+                {
+                    self.master.trigger_barrier_preemption(
+                        "mcu-safety-veto",
+                        SafeStopMode::SafeTorqueOff,
+                        "safety MCU vetoed actuation before PWM",
+                    );
+                }
+                return Err(SafetyMcuBusError::McuRejected(err));
+            }
+        };
+
+        // 4. Apply pre-PWM clamped commands to EtherCAT master or de-energize on contactor open.
+        if outcome.stage == WatchdogStage::DeEnergized || !outcome.contactor_energized {
+            self.master.trigger_barrier_preemption(
+                "mcu-watchdog-deenergized",
+                SafeStopMode::SafeTorqueOff,
+                "safety MCU watchdog de-energized safety contactor",
+            );
+        } else {
+            let mut clamped_ethercat = [JointCommand::default(); DOF_COUNT];
+            for i in 0..DOF_COUNT {
+                clamped_ethercat[i] = JointCommand {
+                    target_position_rad: self.clamped_scratch[i].position_rad as f32,
+                    target_velocity_rad_s: self.clamped_scratch[i].velocity_radps as f32,
+                    target_torque_nm: self.clamped_scratch[i].torque_nm as f32,
+                    mode: requested[i].mode,
+                };
+            }
+            self.master.set_commands(clamped_ethercat)?;
+        }
+
+        // 5. Exchange PDO frames across the redundant 33-DOF EtherCAT ring.
+        let ring_report = self.master.run_pdo_cycle()?;
+
+        Ok(SafetyMcuCycleReport {
+            mcu_outcome: outcome,
+            clamped_commands: self.clamped_scratch,
+            ring_report,
+        })
+    }
+
+    /// Simulate host SoC power loss / freeze for `elapsed_ms` 1 kHz hardware timer ticks
+    /// without any host CAN FD frames (`CG-4`, `CG-7`).
+    ///
+    /// Executes active-stop (`10 ms`) and guided-falling (`500 ms`) profiles over the
+    /// redundant EtherCAT ring and de-energizes the safety contactor at `2000 ms`.
+    pub fn simulate_host_power_loss_ms(
+        &mut self,
+        elapsed_ms: u64,
+        last_requested: &[JointCommand; DOF_COUNT],
+    ) -> Result<Vec<WatchdogStage>, SafetyMcuBusError> {
+        let mut observed_stages = Vec::new();
+        let mut last_stage = self.mcu.stage();
+        observed_stages.push(last_stage);
+
+        for _ in 0..elapsed_ms {
+            let report = self.step_1khz_cycle(None, last_requested)?;
+            if report.mcu_outcome.stage != last_stage {
+                last_stage = report.mcu_outcome.stage;
+                observed_stages.push(last_stage);
+            }
+        }
+        Ok(observed_stages)
+    }
+}

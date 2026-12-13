@@ -13,6 +13,7 @@ arkhe-state = { path = "../../state/arkhe-state" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel", features = ["sqlite-broker"] }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
+arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false, features = ["tokio-server"] }
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 arkhe-telemetry.workspace = true
 arkhe-supervisor = { path = "../arkhe-supervisor" }
@@ -21,6 +22,7 @@ blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+metrics.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
