@@ -2,17 +2,7 @@ use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{Addr, Binary};
 use cw_storage_plus::{Item, Map};
 
-/// Limite padrão de recibos por emissor em cada janela de rate limit.
-pub const DEFAULT_RATE_LIMIT_MAX_RECEIPTS: u64 = 100;
-
-/// Duração padrão da janela de rate limit em segundos (1 hora).
-pub const DEFAULT_RATE_LIMIT_WINDOW_SECS: u64 = 3_600;
-
-/// Hash zero de 32 bytes (`bytes32(0)`) usado como `parent_hash` e `mmr_root` iniciais.
-pub const ZERO_BYTES32_HEX: &str =
-    "0x0000000000000000000000000000000000000000000000000000000000000000";
-
-/// Configuração de governança, allowlists, rate limit e receptor Axelar GMP do contrato.
+/// Configuração de governança, allowlists e limites de taxa do contrato (esquema v1.3).
 #[cw_serde]
 pub struct Config {
     /// Endereço administrativo do contrato (governança).
@@ -22,39 +12,13 @@ pub struct Config {
     /// Allowlist de emissores `ActionGate` autorizados, normalizados como chave pública
     /// secp256k1 em hex minúsculo sem prefixo `0x` (33 bytes comprimida ou 65 bytes não comprimida).
     pub emitter_addresses: Vec<String>,
-    /// Máximo de recibos permitidos por emissor dentro de uma janela de rate limit.
-    pub rate_limit_max_receipts: u64,
-    /// Duração da janela de rate limit por emissor em segundos.
-    pub rate_limit_window_secs: u64,
-    /// Indica se o hook de recepção Axelar GMP está ativo (inativo por padrão até governança).
-    pub gmp_enabled: bool,
-    /// Endereço do contrato receptor Axelar GMP configurado via governança (quando definido).
-    pub gmp_receiver: Option<Addr>,
+    /// Limite máximo de ancoragens por emissor em um mesmo bloco.
+    pub max_anchors_per_block: u64,
+    /// Limite máximo de ancoragens por emissor em um mesmo dia UTC.
+    pub max_anchors_per_day: u64,
 }
 
-/// Estado monotônico da cadeia de recibos e da árvore MMR (alinhado ao `WormGraphReceiptAnchor.sol`).
-#[cw_serde]
-pub struct AnchorState {
-    /// Sequência monotônica atual (inicia em 0; primeiro recibo recebe sequência 1).
-    pub sequence: u64,
-    /// Hash do último recibo ancorado (`ZERO_BYTES32_HEX` antes do primeiro recibo).
-    pub latest_receipt_hash: String,
-    /// Raiz MMR determinística (Keccak-256) atual após o último recibo ancorado.
-    pub mmr_root: String,
-    /// Maior altura de pico presente no MMR.
-    pub max_peak_height: u8,
-}
-
-/// Controle de janela fixa de rate limit por emissor (`emitter_address`).
-#[cw_serde]
-pub struct IssuerRateLimit {
-    /// Timestamp UNIX (segundos) do início da janela corrente.
-    pub window_start: u64,
-    /// Quantidade de recibos ancorados pelo emissor na janela corrente.
-    pub count: u64,
-}
-
-/// Registro persistido de um recibo ancorado on-chain.
+/// Registro persistido de um recibo ancorado on-chain (esquema v1.3).
 #[cw_serde]
 pub struct AnchoredReceipt {
     /// Identificador da cadeia de origem do recibo (ex.: `"arkhe-mainnet"`).
@@ -89,8 +53,8 @@ pub const PEAKS: Map<u8, [u8; 32]> = Map::new("mmr_peaks");
 /// Mapa de recibos ancorados indexados por `receipt_hash`.
 pub const RECEIPTS: Map<&str, AnchoredReceipt> = Map::new("receipts");
 
-/// Índice secundário de `sequence` para `receipt_hash`.
-pub const RECEIPT_HASH_BY_SEQUENCE: Map<u64, String> = Map::new("receipt_hash_by_sequence");
+/// Contagem de ancoragens por emissor e altura de bloco: `(emitter_address, block_height) -> count`.
+pub const EMITTER_BLOCK_COUNTS: Map<(&str, u64), u64> = Map::new("emitter_block_counts");
 
-/// Estado de rate limit por emissor normalizado.
-pub const ISSUER_RATE_LIMITS: Map<&str, IssuerRateLimit> = Map::new("issuer_rate_limits");
+/// Contagem de ancoragens por emissor e dia UTC (`block_time / 86_400`): `(emitter_address, utc_day) -> count`.
+pub const EMITTER_DAY_COUNTS: Map<(&str, u64), u64> = Map::new("emitter_day_counts");

@@ -58,6 +58,7 @@ members = [
   "storage/sql/crates/arkhe-sql-migrate",
   # Verification
   "verification/crates/arkhe-spdx-eval",
+  "verification/crates/arkhe-spdx-prover",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
@@ -107,7 +108,7 @@ members = [
   "formal/arkhe-tla-trace",
 ]
 
-# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e CosmWasm (contracts/cosmwasm) permanecem excluídos do workspace raiz.
+# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o contrato CosmWasm ReceiptAnchor permanecem excluídos do workspace raiz.
 exclude = [
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",

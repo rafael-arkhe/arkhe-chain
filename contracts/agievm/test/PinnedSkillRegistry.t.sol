@@ -11,19 +11,16 @@ import {PinnedSkillRegistry} from "../src/PinnedSkillRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub} from "../src/SafetyPlaneStub.sol";
 
-/// @notice Mock que reverte em `isRevoked` e `isPinned` para validar modo fail-closed do `ActionGate`.
+/// @notice Mock que reverte em `verifySkill` para validar o comportamento fail-closed do `ActionGate`.
 contract RevertingPinnedSkillRegistry {
-    function isRevoked(string calldata, bytes32) external pure returns (bool) {
-        revert("PINNED_SKILL_REGISTRY_UNAVAILABLE");
-    }
-
-    function isPinned(string calldata, bytes32) external pure returns (bool) {
+    function verifySkill(bytes32, bytes32) external pure returns (bool, bytes32) {
         revert("PINNED_SKILL_REGISTRY_UNAVAILABLE");
     }
 }
 
 /// @title PinnedSkillRegistryTest
-/// @notice Testes unitários e de integração do `PinnedSkillRegistry` e verificação `_verifySkillPin` no `ActionGate`.
+/// @notice Testes unitários e de integração do `PinnedSkillRegistry` (`onlyGovernance`, `onlyRelayer` 48h timelock)
+///         e da integração fail-closed no `ActionGate`.
 contract PinnedSkillRegistryTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
 
@@ -31,18 +28,24 @@ contract PinnedSkillRegistryTest is Test {
     bytes32 private constant POLICY_ID = keccak256("policy-stage0-default");
     bytes32 private constant MODEL_ID = keccak256("chatevm-mock-v0");
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-juno-skill-001");
-    bytes private constant PROMPT = bytes("executar skill pinado via tool call");
-    bytes private constant DEFAULT_REPLY = bytes("tool-call-executado-ok");
+    bytes private constant PROMPT = bytes("executar skill pinado via ActionGate");
+    bytes private constant DEFAULT_REPLY = bytes("skill-executado-ok");
     bytes32 private constant FIXED_SEED = keccak256("seed-juno-deterministica");
 
     string private constant DAPP_NAME = "juno.swap.v1";
+    bytes32 private constant SKILL_ID = keccak256(bytes(DAPP_NAME));
+    bytes32 private constant UNPINNED_SKILL_ID = keccak256("juno.unpinned.v1");
+
     bytes32 private skillHashV1;
     bytes32 private skillHashV2;
-    bytes32 private unpinnedSkillHash;
+    bytes32 private wrongSkillHash;
+    bytes32 private emergencyReasonHash;
 
-    address private junoRegistry = address(0x1111);
+    address private governance = address(0x1111);
     address private relayer = address(0x2222);
+    address private newRelayer = address(0x3333);
     address private attacker = address(0xBAD1);
+    address private eoaNoCode = address(0x4444);
     address private signer;
 
     SafetyPlaneStub private safetyPlane;
@@ -52,28 +55,16 @@ contract PinnedSkillRegistryTest is Test {
     PinnedSkillRegistry private skillRegistry;
     ActionGate private gate;
 
-    event SkillPinned(
-        bytes32 indexed dappKey, string dappName, bytes32 indexed skillHash, uint256 version
+    event RelayerUpdated(address indexed previousRelayer, address indexed newRelayer);
+    event SkillPinned(bytes32 indexed skillId, bytes32 indexed skillHash, uint256 pinnedAt);
+    event SkillRevoked(bytes32 indexed skillId, bytes32 indexed skillHash, uint256 revokedAt);
+    event EmergencyRevokeScheduled(
+        bytes32 indexed skillId,
+        bytes32 indexed skillHash,
+        bytes32 reasonHash,
+        uint256 effectiveAt
     );
-    event SkillUnpinned(
-        bytes32 indexed dappKey, string dappName, bytes32 indexed previousSkillHash
-    );
-    event SkillRevoked(
-        bytes32 indexed dappKey, bytes32 skillHash, bytes32 reasonHash, uint256 revokedAt
-    );
-    event ActionReceiptAnchored(
-        bytes32 indexed receiptHash,
-        bytes32 indexed proposalHash,
-        bytes32 indexed modelId,
-        ActionGate.ActionType actionType,
-        string dappName,
-        bytes32 skillHash,
-        bytes32 chatSeed,
-        bytes32 replyHash,
-        bytes32 gateVersion,
-        bytes32 policyId,
-        bytes32 signatureScheme
-    );
+    event EmergencyRevokeCancelled(bytes32 indexed skillId, bytes32 indexed skillHash);
 
     function setUp() public {
         signer = vm.addr(SIGNER_PK);
@@ -81,7 +72,8 @@ contract PinnedSkillRegistryTest is Test {
             sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v1.md");
         skillHashV2 =
             sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v2.md");
-        unpinnedSkillHash = sha256("ipfs://unverified-malicious-skill.md");
+        wrongSkillHash = sha256("ipfs://tampered-malicious-skill.md");
+        emergencyReasonHash = keccak256("CVE-2026-JUNO-SKILL-COMPROMISED");
 
         safetyPlane = new SafetyPlaneStub();
         verifier = new ECDSAVerifier();
@@ -90,9 +82,48 @@ contract PinnedSkillRegistryTest is Test {
         mockModel.setFixedSeed(true, FIXED_SEED);
         modelRegistry.setModel(MODEL_ID, address(mockModel));
 
-        skillRegistry = new PinnedSkillRegistry(junoRegistry, relayer);
+        skillRegistry = new PinnedSkillRegistry(governance, relayer);
         gate = new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        gate.setGovernance(governance);
+        vm.prank(governance);
         gate.setPinnedSkillRegistry(skillRegistry);
+    }
+
+    function _signerKey() internal view returns (bytes32) {
+        return keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
+    }
+
+    function _signSkillAction(
+        ActionGate targetGate,
+        uint256 nonce,
+        bytes32 skillId,
+        bytes32 skillHash
+    ) internal view returns (bytes memory sig) {
+        bytes32 digest = targetGate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        sig = abi.encodePacked(r, s, v);
+    }
+
+    function _executeSkillAction(
+        ActionGate targetGate,
+        uint256 nonce,
+        bytes32 skillId,
+        bytes32 skillHash
+    ) internal returns (ActionGate.GateResult memory) {
+        bytes memory sig = _signSkillAction(targetGate, nonce, skillId, skillHash);
+        return targetGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            nonce,
+            PROMPT,
+            sig,
+            abi.encodePacked(signer),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            skillId,
+            skillHash
+        );
     }
 
     function _buildSignedTypedRequest(
@@ -120,397 +151,317 @@ contract PinnedSkillRegistryTest is Test {
         });
     }
 
-    /// 1. Construtor rejeita endereços zero para `junoSkillRegistry` ou `relayer`.
+    /// 1. Construtor rejeita endereços zero para `governance` e `relayer`.
     function test_constructor_reverts_on_zero_addresses() public {
         vm.expectRevert(PinnedSkillRegistry.ZeroAddress.selector);
         new PinnedSkillRegistry(address(0), relayer);
 
         vm.expectRevert(PinnedSkillRegistry.ZeroAddress.selector);
-        new PinnedSkillRegistry(junoRegistry, address(0));
+        new PinnedSkillRegistry(governance, address(0));
+
+        assertEq(skillRegistry.governance(), governance);
+        assertEq(skillRegistry.relayer(), relayer);
+        assertEq(skillRegistry.EMERGENCY_REVOKE_DELAY(), 48 hours);
     }
 
-    /// 2. `pinSkill` e `unpinSkill` são estritamente restritos a `onlyRelayer`.
-    function test_pin_and_unpin_restricted_to_only_relayer() public {
+    /// 2. `pinSkill`, `revokeSkill` e `setRelayer` revertem com `Unauthorized` para não-governança e funcionam para `governance`.
+    function test_pin_revoke_and_set_relayer_only_governance() public {
+        // Não-governança (incluindo relayer e atacante) não pode pinar.
         vm.prank(attacker);
-        vm.expectRevert(PinnedSkillRegistry.UnauthorizedRelayer.selector);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
+        vm.expectRevert(PinnedSkillRegistry.Unauthorized.selector);
+        skillRegistry.pinSkill(SKILL_ID, skillHashV1);
 
         vm.prank(relayer);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
-        assertTrue(skillRegistry.isPinned(DAPP_NAME, skillHashV1));
+        vm.expectRevert(PinnedSkillRegistry.Unauthorized.selector);
+        skillRegistry.pinSkill(SKILL_ID, skillHashV1);
 
+        // Governança consegue pinar.
+        vm.warp(1_700_000_000);
+        vm.prank(governance);
+        vm.expectEmit(true, true, false, true, address(skillRegistry));
+        emit SkillPinned(SKILL_ID, skillHashV1, 1_700_000_000);
+        skillRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        (bool allowed, bytes32 reason) = skillRegistry.verifySkill(SKILL_ID, skillHashV1);
+        assertTrue(allowed);
+        assertEq(reason, ReasonCodes.APPROVED);
+
+        // Não-governança (incluindo relayer e atacante) não pode chamar revokeSkill imediato.
         vm.prank(attacker);
-        vm.expectRevert(PinnedSkillRegistry.UnauthorizedRelayer.selector);
-        skillRegistry.unpinSkill(DAPP_NAME);
+        vm.expectRevert(PinnedSkillRegistry.Unauthorized.selector);
+        skillRegistry.revokeSkill(SKILL_ID);
 
-        // Pin permanece intacto após tentativa não autorizada.
-        assertTrue(skillRegistry.isPinned(DAPP_NAME, skillHashV1));
+        vm.prank(relayer);
+        vm.expectRevert(PinnedSkillRegistry.Unauthorized.selector);
+        skillRegistry.revokeSkill(SKILL_ID);
+
+        // Não-governança não pode trocar o relayer.
+        vm.prank(attacker);
+        vm.expectRevert(PinnedSkillRegistry.Unauthorized.selector);
+        skillRegistry.setRelayer(newRelayer);
+
+        // Governança atualiza o relayer.
+        vm.prank(governance);
+        vm.expectEmit(true, true, false, false, address(skillRegistry));
+        emit RelayerUpdated(relayer, newRelayer);
+        skillRegistry.setRelayer(newRelayer);
+        assertEq(skillRegistry.relayer(), newRelayer);
+
+        // Governança revoga imediatamente.
+        vm.warp(1_700_000_500);
+        vm.prank(governance);
+        vm.expectEmit(true, true, false, true, address(skillRegistry));
+        emit SkillRevoked(SKILL_ID, skillHashV1, 1_700_000_500);
+        skillRegistry.revokeSkill(SKILL_ID);
+
+        (bool allowedAfter, bytes32 reasonAfter) = skillRegistry.verifySkill(SKILL_ID, skillHashV1);
+        assertFalse(allowedAfter);
+        assertEq(reasonAfter, ReasonCodes.REJECTED_REVOKED_SKILL);
     }
 
-    /// 3. Ciclo de vida completo de pin, atualização de versão, unpin e proteção contra hash zero.
-    function test_pin_update_unpin_and_zero_guards() public {
-        bytes32 dappKey = keccak256(bytes(DAPP_NAME));
+    /// 3. `emergencyRevokeSkill` é restrito a `onlyRelayer`, mantém skill ativo em +48h-1 e revoga em +48h.
+    function test_emergency_revoke_timelock_48h_enforcement() public {
+        uint256 startTs = 1_700_000_000;
+        vm.warp(startTs);
 
-        // Hash zero nunca passa em `isPinned`, mesmo antes de qualquer pin.
-        assertFalse(skillRegistry.isPinned(DAPP_NAME, bytes32(0)));
-        assertFalse(skillRegistry.isPinned("", skillHashV1));
-        assertFalse(skillRegistry.isPinned(DAPP_NAME, skillHashV1));
+        vm.prank(governance);
+        skillRegistry.pinSkill(SKILL_ID, skillHashV1);
 
-        vm.startPrank(relayer);
+        // Não-relayer (incluindo atacante e governança) não pode acionar emergencyRevokeSkill.
+        vm.prank(attacker);
+        vm.expectRevert(PinnedSkillRegistry.Unauthorized.selector);
+        skillRegistry.emergencyRevokeSkill(SKILL_ID, emergencyReasonHash);
 
-        vm.expectRevert(PinnedSkillRegistry.EmptyDappName.selector);
-        skillRegistry.pinSkill("", skillHashV1, 1);
+        vm.prank(governance);
+        vm.expectRevert(PinnedSkillRegistry.Unauthorized.selector);
+        skillRegistry.emergencyRevokeSkill(SKILL_ID, emergencyReasonHash);
 
-        vm.expectRevert(PinnedSkillRegistry.ZeroSkillHash.selector);
-        skillRegistry.pinSkill(DAPP_NAME, bytes32(0), 1);
-
+        // Relayer agenda revogação emergencial com timelock de 48h (172800s).
+        uint256 expectedEffectiveAt = startTs + 48 hours;
+        vm.prank(relayer);
         vm.expectEmit(true, true, false, true, address(skillRegistry));
-        emit SkillPinned(dappKey, DAPP_NAME, skillHashV1, 1);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
+        emit EmergencyRevokeScheduled(SKILL_ID, skillHashV1, emergencyReasonHash, expectedEffectiveAt);
+        skillRegistry.emergencyRevokeSkill(SKILL_ID, emergencyReasonHash);
 
-        assertEq(skillRegistry.pinnedHashes(dappKey), skillHashV1);
-        assertEq(skillRegistry.pinnedVersions(dappKey), 1);
-        assertTrue(skillRegistry.isPinned(DAPP_NAME, skillHashV1));
-        assertFalse(skillRegistry.isPinned(DAPP_NAME, skillHashV2));
-        assertFalse(skillRegistry.isPinned(DAPP_NAME, bytes32(0)));
+        // Em block.timestamp + 48 hours - 1: skill continua ativo no registro e no ActionGate.
+        vm.warp(expectedEffectiveAt - 1);
+        (bool allowedBefore, bytes32 reasonBefore) = skillRegistry.verifySkill(SKILL_ID, skillHashV1);
+        assertTrue(allowedBefore);
+        assertEq(reasonBefore, ReasonCodes.APPROVED);
 
-        // Atualização para v2 substitui o pin anterior.
-        vm.expectEmit(true, true, false, true, address(skillRegistry));
-        emit SkillPinned(dappKey, DAPP_NAME, skillHashV2, 2);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV2, 2);
+        ActionGate.GateResult memory resBefore = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        assertTrue(resBefore.approved);
+        assertEq(resBefore.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(_signerKey()), 1);
 
-        assertFalse(skillRegistry.isPinned(DAPP_NAME, skillHashV1));
-        assertTrue(skillRegistry.isPinned(DAPP_NAME, skillHashV2));
-        assertEq(skillRegistry.pinnedVersions(dappKey), 2);
+        // Em block.timestamp + 48 hours: verifySkill e ActionGate retornam REJECTED_REVOKED_SKILL.
+        vm.warp(expectedEffectiveAt);
+        (bool allowedAtDeadline, bytes32 reasonAtDeadline) =
+            skillRegistry.verifySkill(SKILL_ID, skillHashV1);
+        assertFalse(allowedAtDeadline);
+        assertEq(reasonAtDeadline, ReasonCodes.REJECTED_REVOKED_SKILL);
 
-        // Despinar revoga o skill imediatamente.
-        vm.expectEmit(true, true, false, true, address(skillRegistry));
-        emit SkillUnpinned(dappKey, DAPP_NAME, skillHashV2);
-        skillRegistry.unpinSkill(DAPP_NAME);
-
-        assertEq(skillRegistry.pinnedHashes(dappKey), bytes32(0));
-        assertEq(skillRegistry.pinnedVersions(dappKey), 0);
-        assertFalse(skillRegistry.isPinned(DAPP_NAME, skillHashV2));
-        assertFalse(skillRegistry.isPinned(DAPP_NAME, bytes32(0)));
-
-        vm.expectRevert(PinnedSkillRegistry.EmptyDappName.selector);
-        skillRegistry.unpinSkill("");
-
-        vm.stopPrank();
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory resAtDeadline =
+            _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(resAtDeadline.approved);
+        assertEq(resAtDeadline.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
+        assertEq(gate.lastNonce(_signerKey()), 1);
     }
 
-    /// 4. `setPinnedSkillRegistry` é restrito ao deployer e rejeita endereço zero.
-    function test_set_pinned_skill_registry_guards() public {
+    /// 4. Governança pode cancelar `emergencyRevokeSkill` pendente antes das 48h, mantendo skill ativo após o prazo original.
+    function test_governance_can_cancel_pending_emergency_revoke_before_deadline() public {
+        uint256 startTs = 1_700_000_000;
+        vm.warp(startTs);
+
+        vm.prank(governance);
+        skillRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        vm.prank(relayer);
+        skillRegistry.emergencyRevokeSkill(SKILL_ID, emergencyReasonHash);
+
+        // Não-governança não pode cancelar.
+        vm.prank(relayer);
+        vm.expectRevert(PinnedSkillRegistry.Unauthorized.selector);
+        skillRegistry.cancelEmergencyRevoke(SKILL_ID);
+
+        // Governança cancela antes das 48h.
+        vm.warp(startTs + 24 hours);
+        vm.prank(governance);
+        vm.expectEmit(true, true, false, false, address(skillRegistry));
+        emit EmergencyRevokeCancelled(SKILL_ID, skillHashV1);
+        skillRegistry.cancelEmergencyRevoke(SKILL_ID);
+
+        // Mesmo após o prazo original de 48h, o skill permanece ativo.
+        vm.warp(startTs + 48 hours + 100);
+        (bool allowed, bytes32 reason) = skillRegistry.verifySkill(SKILL_ID, skillHashV1);
+        assertTrue(allowed);
+        assertEq(reason, ReasonCodes.APPROVED);
+
+        ActionGate.GateResult memory res = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        assertTrue(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.APPROVED);
+    }
+
+    /// 5. Cancelamento falha após o prazo de 48h; governança pode revogar imediatamente durante a janela.
+    function test_cancel_after_deadline_reverts_and_immediate_revoke_works_in_window() public {
+        uint256 startTs = 1_700_000_000;
+        vm.warp(startTs);
+
+        vm.prank(governance);
+        skillRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        vm.prank(relayer);
+        skillRegistry.emergencyRevokeSkill(SKILL_ID, emergencyReasonHash);
+
+        // Após atingir 48h, cancelEmergencyRevoke reverte.
+        vm.warp(startTs + 48 hours);
+        vm.prank(governance);
+        vm.expectRevert(PinnedSkillRegistry.EmergencyRevokeAlreadyEffective.selector);
+        skillRegistry.cancelEmergencyRevoke(SKILL_ID);
+
+        // Novo skill: governança pode revogar imediatamente durante a janela de 48h.
+        bytes32 skillId2 = keccak256("juno.lending.v1");
+        vm.prank(governance);
+        skillRegistry.pinSkill(skillId2, skillHashV2);
+
+        vm.prank(relayer);
+        skillRegistry.emergencyRevokeSkill(skillId2, emergencyReasonHash);
+
+        vm.warp(startTs + 48 hours + 1 hours);
+        vm.prank(governance);
+        skillRegistry.revokeSkill(skillId2);
+
+        (bool allowed, bytes32 reason) = skillRegistry.verifySkill(skillId2, skillHashV2);
+        assertFalse(allowed);
+        assertEq(reason, ReasonCodes.REJECTED_REVOKED_SKILL);
+    }
+
+    /// 6. `ActionGate` rejeita unpinned, revoked e hash-mismatch com códigos distintos sem incrementar `lastNonce` nem chamar `chat()`.
+    function test_action_gate_rejects_unpinned_revoked_and_hash_mismatch_without_nonce_or_chat()
+        public
+    {
+        assertTrue(ReasonCodes.REJECTED_UNPINNED_SKILL != ReasonCodes.REJECTED_REVOKED_SKILL);
+        assertTrue(ReasonCodes.REJECTED_UNPINNED_SKILL != ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+        assertTrue(ReasonCodes.REJECTED_REVOKED_SKILL != ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+
+        // A) Skill não pinado -> REJECTED_UNPINNED_SKILL
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        vm.recordLogs();
+        ActionGate.GateResult memory resUnpinned =
+            _executeSkillAction(gate, 1, UNPINNED_SKILL_ID, skillHashV1);
+        assertFalse(resUnpinned.approved);
+        assertEq(resUnpinned.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(resUnpinned.receiptHash, bytes32(0));
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(gate.lastNonce(_signerKey()), 0);
+
+        // B) Skill pinado com hash divergente -> REJECTED_SKILL_HASH_MISMATCH
+        vm.prank(governance);
+        skillRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        vm.recordLogs();
+        ActionGate.GateResult memory resMismatch =
+            _executeSkillAction(gate, 1, SKILL_ID, wrongSkillHash);
+        assertFalse(resMismatch.approved);
+        assertEq(resMismatch.reasonCode, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+        assertEq(resMismatch.receiptHash, bytes32(0));
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(gate.lastNonce(_signerKey()), 0);
+
+        // C) Skill revogado por governança -> REJECTED_REVOKED_SKILL
+        vm.prank(governance);
+        skillRegistry.revokeSkill(SKILL_ID);
+
+        vm.recordLogs();
+        ActionGate.GateResult memory resRevoked =
+            _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        assertFalse(resRevoked.approved);
+        assertEq(resRevoked.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
+        assertEq(resRevoked.receiptHash, bytes32(0));
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(gate.lastNonce(_signerKey()), 0);
+    }
+
+    /// 7. `ActionGate` falha fechado quando `pinnedSkillRegistry` não está configurado, é EOA sem código ou reverte.
+    function test_action_gate_fails_closed_on_unset_zero_code_or_reverting_registry() public {
+        ActionGate unsetGate =
+            new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+
+        // Registry não configurado (address(0)).
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory resUnset =
+            _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
+        assertFalse(resUnset.approved);
+        assertEq(resUnset.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(unsetGate.lastNonce(_signerKey()), 0);
+
+        // Registry apontando para EOA sem bytecode (zero code size).
+        unsetGate.setPinnedSkillRegistry(PinnedSkillRegistry(eoaNoCode));
+        ActionGate.GateResult memory resEoa =
+            _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
+        assertFalse(resEoa.approved);
+        assertEq(resEoa.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(unsetGate.lastNonce(_signerKey()), 0);
+
+        // Registry apontando para contrato que reverte em `verifySkill`.
+        RevertingPinnedSkillRegistry revertingRegistry = new RevertingPinnedSkillRegistry();
+        unsetGate.setPinnedSkillRegistry(PinnedSkillRegistry(address(revertingRegistry)));
+        ActionGate.GateResult memory resRev =
+            _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
+        assertFalse(resRev.approved);
+        assertEq(resRev.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(unsetGate.lastNonce(_signerKey()), 0);
+    }
+
+    /// 8. Isolamento de controle de acesso: `setPinnedSkillRegistry` exige `onlyGovernance` (não `onlyDeployer`).
+    function test_set_pinned_skill_registry_enforces_only_governance() public {
+        // Deployer (address(this)) perdeu acesso após `setGovernance(governance)`.
+        vm.expectRevert(ActionGate.Unauthorized.selector);
+        gate.setPinnedSkillRegistry(skillRegistry);
+
         vm.prank(attacker);
         vm.expectRevert(ActionGate.Unauthorized.selector);
         gate.setPinnedSkillRegistry(skillRegistry);
 
+        vm.prank(governance);
         vm.expectRevert(ActionGate.ZeroAddress.selector);
         gate.setPinnedSkillRegistry(PinnedSkillRegistry(address(0)));
+
+        vm.prank(governance);
+        gate.setPinnedSkillRegistry(skillRegistry);
+        assertEq(address(gate.pinnedSkillRegistry()), address(skillRegistry));
     }
 
-    /// 5. `TOOL_CALL` com `skill_hash` pinado aprova, chama `chat()` e inclui `skill_hash` no recibo emitido.
-    function test_tool_call_with_pinned_skill_succeeds_and_emits_skill_hash() public {
-        vm.prank(relayer);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
+    /// 9. `executeTypedAction` (`TOOL_CALL`) também delega para `verifySkill` e retorna códigos distintos.
+    function test_execute_typed_action_uses_verify_skill_fail_closed() public {
+        vm.prank(governance);
+        skillRegistry.pinSkill(SKILL_ID, skillHashV1);
 
-        ActionGate.TypedActionRequest memory req = _buildSignedTypedRequest(
+        // Hash correto aprova.
+        ActionGate.TypedActionRequest memory okReq = _buildSignedTypedRequest(
             gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1
         );
+        ActionGate.TypedGateResult memory okRes = gate.executeTypedAction(okReq);
+        assertTrue(okRes.approved);
+        assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
+        assertEq(okRes.skillHash, skillHashV1);
 
-        bytes32 expectedReplyHash = keccak256(DEFAULT_REPLY);
-        bytes32 expectedReceiptHash = keccak256(
-            abi.encode(
-                PROPOSAL_HASH,
-                MODEL_ID,
-                uint256(1),
-                FIXED_SEED,
-                expectedReplyHash,
-                GATE_VERSION,
-                POLICY_ID,
-                ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                ActionGate.ActionType.TOOL_CALL,
-                keccak256(bytes(DAPP_NAME)),
-                skillHashV1
-            )
+        // Hash incorreto retorna REJECTED_SKILL_HASH_MISMATCH sem incrementar nonce.
+        ActionGate.TypedActionRequest memory wrongReq = _buildSignedTypedRequest(
+            gate, 2, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, wrongSkillHash
         );
+        ActionGate.TypedGateResult memory wrongRes = gate.executeTypedAction(wrongReq);
+        assertFalse(wrongRes.approved);
+        assertEq(wrongRes.reasonCode, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+        assertEq(gate.lastNonce(_signerKey()), 1);
 
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
-        vm.expectEmit(true, true, true, true, address(gate));
-        emit ActionReceiptAnchored(
-            expectedReceiptHash,
-            PROPOSAL_HASH,
-            MODEL_ID,
-            ActionGate.ActionType.TOOL_CALL,
-            DAPP_NAME,
-            skillHashV1,
-            FIXED_SEED,
-            expectedReplyHash,
-            GATE_VERSION,
-            POLICY_ID,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
-
-        ActionGate.TypedGateResult memory res = gate.executeTypedAction(req);
-
-        assertTrue(res.approved);
-        assertEq(res.reasonCode, ReasonCodes.APPROVED);
-        assertEq(res.receiptHash, expectedReceiptHash);
-        assertEq(res.chatSeed, FIXED_SEED);
-        assertEq(res.replyHash, expectedReplyHash);
-        assertEq(res.skillHash, skillHashV1);
-        assertEq(keccak256(res.reply), expectedReplyHash);
-    }
-
-    /// 6. `TOOL_CALL` com `skill_hash == bytes32(0)` é rejeitado em modo fail-closed com `REJECTED_UNPINNED_SKILL`.
-    function test_tool_call_with_zero_skill_hash_rejected_fail_closed() public {
-        vm.prank(relayer);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
-
-        ActionGate.TypedActionRequest memory req = _buildSignedTypedRequest(
-            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, bytes32(0)
-        );
-
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        vm.recordLogs();
-
-        ActionGate.TypedGateResult memory res = gate.executeTypedAction(req);
-
-        assertFalse(res.approved);
-        assertEq(res.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
-        assertEq(res.receiptHash, bytes32(0));
-        assertEq(res.skillHash, bytes32(0));
-        assertEq(vm.getRecordedLogs().length, 0);
-
-        bytes32 signerKey =
-            keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
-        assertEq(gate.lastNonce(signerKey), 0);
-    }
-
-    /// 7. `TOOL_CALL` com `skill_hash` não pinado ou recém-despinado é rejeitado com `REJECTED_UNPINNED_SKILL`.
-    function test_tool_call_with_unpinned_or_revoked_skill_rejected_fail_closed() public {
-        vm.prank(relayer);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
-
-        // Hash diferente do pinado deve falhar fechado.
-        ActionGate.TypedActionRequest memory reqWrong = _buildSignedTypedRequest(
-            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, unpinnedSkillHash
-        );
-
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        vm.recordLogs();
-        ActionGate.TypedGateResult memory resWrong = gate.executeTypedAction(reqWrong);
-
-        assertFalse(resWrong.approved);
-        assertEq(resWrong.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
-        assertEq(resWrong.receiptHash, bytes32(0));
-        assertEq(vm.getRecordedLogs().length, 0);
-
-        // Após unpinSkill, o hash anteriormente pinado também deve ser rejeitado.
-        vm.prank(relayer);
-        skillRegistry.unpinSkill(DAPP_NAME);
-
-        ActionGate.TypedActionRequest memory reqRevoked = _buildSignedTypedRequest(
-            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1
-        );
-
-        vm.recordLogs();
-        ActionGate.TypedGateResult memory resRevoked = gate.executeTypedAction(reqRevoked);
-
-        assertFalse(resRevoked.approved);
-        assertEq(resRevoked.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
-        assertEq(resRevoked.receiptHash, bytes32(0));
-        assertEq(vm.getRecordedLogs().length, 0);
-    }
-
-    /// 8. `TOOL_CALL` falha fechado com `REJECTED_UNPINNED_SKILL` quando `pinnedSkillRegistry` não está configurado ou reverte.
-    function test_tool_call_fails_closed_when_registry_unset_or_reverting() public {
-        // Gate sem PinnedSkillRegistry configurado.
-        ActionGate unsetGate =
-            new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
-        ActionGate.TypedActionRequest memory reqUnset = _buildSignedTypedRequest(
-            unsetGate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1
-        );
-
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.TypedGateResult memory resUnset = unsetGate.executeTypedAction(reqUnset);
-        assertFalse(resUnset.approved);
-        assertEq(resUnset.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
-
-        // Gate apontando para registro que reverte.
-        RevertingPinnedSkillRegistry revertingRegistry = new RevertingPinnedSkillRegistry();
-        unsetGate.setPinnedSkillRegistry(PinnedSkillRegistry(address(revertingRegistry)));
-
-        ActionGate.TypedGateResult memory resReverting = unsetGate.executeTypedAction(reqUnset);
-        assertFalse(resReverting.approved);
-        assertEq(resReverting.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
-    }
-
-    /// 9. Ações não-`TOOL_CALL` (`ActionType.CHAT` e `executeAction` legado) não exigem pin de skill.
-    function test_non_tool_call_actions_do_not_require_skill_pin() public {
-        // Mesmo em um gate sem PinnedSkillRegistry configurado, ActionType.CHAT deve aprovar.
-        ActionGate unsetGate =
-            new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
-
+        // Ação CHAT não exige pin de skill.
         ActionGate.TypedActionRequest memory chatReq = _buildSignedTypedRequest(
-            unsetGate, 1, ActionGate.ActionType.CHAT, "", bytes32(0)
+            gate, 2, ActionGate.ActionType.CHAT, "", bytes32(0)
         );
-
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 2);
-        ActionGate.TypedGateResult memory chatRes = unsetGate.executeTypedAction(chatReq);
-
+        ActionGate.TypedGateResult memory chatRes = gate.executeTypedAction(chatReq);
         assertTrue(chatRes.approved);
         assertEq(chatRes.reasonCode, ReasonCodes.APPROVED);
-        assertEq(chatRes.skillHash, bytes32(0));
-        assertTrue(chatRes.receiptHash != bytes32(0));
-
-        // Caminho legado `executeAction` continua funcionando sem pin de skill.
-        bytes32 legacyDigest = unsetGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, legacyDigest);
-        ActionGate.GateResult memory legacyRes = unsetGate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            2,
-            PROMPT,
-            abi.encodePacked(r, s, v),
-            abi.encodePacked(signer),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
-
-        assertTrue(legacyRes.approved);
-        assertEq(legacyRes.reasonCode, ReasonCodes.APPROVED);
-    }
-
-    /// 10. `revokeSkill` é restrito a `onlyRelayer` e valida entradas vazias/nulas.
-    function test_revoke_skill_restricted_to_only_relayer_and_guards() public {
-        bytes32 reasonHash = keccak256("CVE-2026-JUNO-SKILL-COMPROMISED");
-
-        vm.prank(relayer);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
-
-        vm.prank(attacker);
-        vm.expectRevert(PinnedSkillRegistry.UnauthorizedRelayer.selector);
-        skillRegistry.revokeSkill(DAPP_NAME, skillHashV1, reasonHash);
-
-        // Pin continua intacto e skill não está revogado após chamada não autorizada.
-        assertTrue(skillRegistry.isPinned(DAPP_NAME, skillHashV1));
-        assertFalse(skillRegistry.isRevoked(DAPP_NAME, skillHashV1));
-
-        vm.startPrank(relayer);
-        vm.expectRevert(PinnedSkillRegistry.EmptyDappName.selector);
-        skillRegistry.revokeSkill("", skillHashV1, reasonHash);
-
-        vm.expectRevert(PinnedSkillRegistry.ZeroSkillHash.selector);
-        skillRegistry.revokeSkill(DAPP_NAME, bytes32(0), reasonHash);
-        vm.stopPrank();
-    }
-
-    /// 11. `revokeSkill` emite `SkillRevoked`, limpa pin ativo, expõe `reasonHash`/`revokedAt` e impede re-pin.
-    function test_revoke_skill_clears_pin_emits_event_and_prevents_repin() public {
-        bytes32 dappKey = keccak256(bytes(DAPP_NAME));
-        bytes32 reasonHash = keccak256("GOVERNANCE_REVOCATION_POLICY_001");
-        uint256 revokeTimestamp = 1_700_000_000;
-
-        vm.prank(relayer);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
-        assertTrue(skillRegistry.isPinned(DAPP_NAME, skillHashV1));
-        assertFalse(skillRegistry.isRevoked(DAPP_NAME, skillHashV1));
-
-        vm.warp(revokeTimestamp);
-
-        vm.prank(relayer);
-        vm.expectEmit(true, false, false, true, address(skillRegistry));
-        emit SkillRevoked(dappKey, skillHashV1, reasonHash, revokeTimestamp);
-        skillRegistry.revokeSkill(DAPP_NAME, skillHashV1, reasonHash);
-
-        // Pin ativo foi limpo e `isPinned` retorna `false`.
-        assertFalse(skillRegistry.isPinned(DAPP_NAME, skillHashV1));
-        assertEq(skillRegistry.pinnedHashes(dappKey), bytes32(0));
-        assertEq(skillRegistry.pinnedVersions(dappKey), 0);
-
-        // `isRevoked` e getters expõem `reasonHash` e `revokedAt`.
-        assertTrue(skillRegistry.isRevoked(DAPP_NAME, skillHashV1));
-        assertFalse(skillRegistry.isRevoked(DAPP_NAME, bytes32(0)));
-        assertFalse(skillRegistry.isRevoked("", skillHashV1));
-
-        (bool revoked, bytes32 storedReason, uint256 storedAt) =
-            skillRegistry.getRevocation(DAPP_NAME, skillHashV1);
-        assertTrue(revoked);
-        assertEq(storedReason, reasonHash);
-        assertEq(storedAt, revokeTimestamp);
-
-        (bool mapRevoked, bytes32 mapReason, uint256 mapAt) =
-            skillRegistry.revocations(dappKey, skillHashV1);
-        assertTrue(mapRevoked);
-        assertEq(mapReason, reasonHash);
-        assertEq(mapAt, revokeTimestamp);
-
-        // Re-pinar o hash revogado deve falhar com `SkillAlreadyRevoked`.
-        vm.prank(relayer);
-        vm.expectRevert(PinnedSkillRegistry.SkillAlreadyRevoked.selector);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 2);
-
-        // Pinar uma nova versão não revogada (v2) continua permitido.
-        vm.prank(relayer);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV2, 2);
-        assertTrue(skillRegistry.isPinned(DAPP_NAME, skillHashV2));
-        assertFalse(skillRegistry.isPinned(DAPP_NAME, skillHashV1));
-        assertTrue(skillRegistry.isRevoked(DAPP_NAME, skillHashV1));
-
-        // Revogar um hash diferente do pin ativo não limpa o pin ativo (v2).
-        bytes32 otherReason = keccak256("PREEMPTIVE_BLACKLIST");
-        vm.prank(relayer);
-        skillRegistry.revokeSkill(DAPP_NAME, unpinnedSkillHash, otherReason);
-        assertTrue(skillRegistry.isRevoked(DAPP_NAME, unpinnedSkillHash));
-        assertTrue(skillRegistry.isPinned(DAPP_NAME, skillHashV2));
-    }
-
-    /// 12. `ActionGate` rejeita `TOOL_CALL` com skill revogado usando `REJECTED_REVOKED_SKILL` (distinto de `REJECTED_UNPINNED_SKILL`).
-    function test_tool_call_with_revoked_skill_rejected_with_distinct_reason_code() public {
-        assertTrue(ReasonCodes.REJECTED_REVOKED_SKILL != ReasonCodes.REJECTED_UNPINNED_SKILL);
-
-        bytes32 reasonHash = keccak256("MALICIOUS_PAYLOAD_DETECTED");
-
-        // 1. Skill pinado e depois revogado → rejeitado com REJECTED_REVOKED_SKILL.
-        vm.startPrank(relayer);
-        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
-        skillRegistry.revokeSkill(DAPP_NAME, skillHashV1, reasonHash);
-        vm.stopPrank();
-
-        ActionGate.TypedActionRequest memory reqRevoked = _buildSignedTypedRequest(
-            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1
-        );
-
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        vm.recordLogs();
-        ActionGate.TypedGateResult memory resRevoked = gate.executeTypedAction(reqRevoked);
-
-        assertFalse(resRevoked.approved);
-        assertEq(resRevoked.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
-        assertEq(resRevoked.receiptHash, bytes32(0));
-        assertEq(resRevoked.skillHash, bytes32(0));
-        assertEq(vm.getRecordedLogs().length, 0);
-
-        bytes32 signerKey =
-            keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
-        assertEq(gate.lastNonce(signerKey), 0);
-
-        // 2. Skill nunca pinado: antes da revogação retorna REJECTED_UNPINNED_SKILL;
-        //    após revogação retorna REJECTED_REVOKED_SKILL (precedência de `isRevoked` sobre `isPinned`).
-        ActionGate.TypedActionRequest memory reqNeverPinned = _buildSignedTypedRequest(
-            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, unpinnedSkillHash
-        );
-
-        ActionGate.TypedGateResult memory resUnpinned = gate.executeTypedAction(reqNeverPinned);
-        assertFalse(resUnpinned.approved);
-        assertEq(resUnpinned.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
-
-        vm.prank(relayer);
-        skillRegistry.revokeSkill(DAPP_NAME, unpinnedSkillHash, reasonHash);
-
-        ActionGate.TypedGateResult memory resNowRevoked = gate.executeTypedAction(reqNeverPinned);
-        assertFalse(resNowRevoked.approved);
-        assertEq(resNowRevoked.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
-        assertEq(gate.lastNonce(signerKey), 0);
     }
 }
