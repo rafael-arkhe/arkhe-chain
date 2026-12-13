@@ -54,88 +54,226 @@ fn learning_proposal_binds_all_four_digests_in_order_and_requires_review() {
 fn dream_rsi_shadow_run_verifies_rollback_and_blocks_protected_violations() {
     use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
     use arkhe_learning::dream_rsi::{
-        run_shadow_evaluation, RollbackPlan, ShadowCase, ShadowRunRequest,
+        evaluate_shadow_run, host_eval_signing_message, propose_with_shadow_evidence,
+        HostShadowCaseAttestationPayload, ShadowCase, ShadowComparisonConfig,
+        SignedShadowReportAttestation, HOST_EVAL_ATTESTATION_KIND,
+        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, HOST_EVAL_ATTESTATION_SIG_DOMAIN,
+        ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN,
+        SHADOW_REPORT_SIG_DOMAIN,
     };
+    use ed25519_dalek::{Signer, SigningKey};
 
-    let make_env = |seed: &[u8]| EvidenceEnvelope {
-        record_hash: Digest32::blake3(b"test:learn:rec", seed),
-        kind: "arkhe/shadow-evidence/v1".into(),
-        subject: Digest32::blake3(b"test:learn:sub", seed),
-        payload_digest: Digest32::blake3(b"test:learn:pay", seed),
+    let host_eval_key = SigningKey::from_bytes(&[0x33; 32]);
+    let host_eval_pubkey = host_eval_key.verifying_key().to_bytes();
+
+    let base = Digest32([0x11; 32]);
+    let cand = Digest32([0x22; 32]);
+    let b1 = Digest32::blake3(b"test:learn:b1", b"b1");
+    let c1 = Digest32::blake3(b"test:learn:c1", b"c1");
+    let b2 = Digest32::blake3(b"test:learn:b2", b"b2");
+    let c2 = Digest32::blake3(b"test:learn:c2", b"c2");
+    let rb_hash = Digest32::blake3(b"test:learn:rb", b"rollback-plan");
+
+    let env_for = |h: Digest32, kind: &str| EvidenceEnvelope {
+        record_hash: h,
+        kind: kind.into(),
+        subject: base,
+        payload_digest: h,
         policy_digest: None,
         causal_parents: vec![],
     };
 
-    let base = Digest32([0x11; 32]);
-    let cand = Digest32([0x22; 32]);
-    let rb = make_env(b"rollback-plan");
-    let c1 = make_env(b"case-1");
-    let c2 = make_env(b"case-2");
-    let reader = EvidenceReader::from_snapshot(vec![rb.clone(), c1.clone(), c2.clone()]).unwrap();
-
-    let req = ShadowRunRequest {
-        baseline_ref: base,
-        candidate_ref: cand,
-        cases: vec![
+    let sign_case = |tag: &[u8], payload: HostShadowCaseAttestationPayload| {
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let digest = Digest32::blake3(HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, &payload_bytes);
+        let record_hash = Digest32::blake3(b"test:learn:att", tag);
+        let sig_msg = host_eval_signing_message(HOST_EVAL_ATTESTATION_SIG_DOMAIN, &payload_bytes);
+        let sig = host_eval_key.sign(&sig_msg).to_bytes().to_vec();
+        let env = EvidenceEnvelope {
+            record_hash,
+            kind: HOST_EVAL_ATTESTATION_KIND.into(),
+            subject: base,
+            payload_digest: digest,
+            policy_digest: None,
+            causal_parents: vec![payload.baseline_record_ref, payload.candidate_record_ref],
+        };
+        (
             ShadowCase {
-                case_id: "b-case".into(),
-                evidence_ref: c2.record_hash,
-                expected_bps: 3000,
-                baseline_bps: 5000,
-                candidate_bps: 3200,
-                protected_violation_baseline: false,
-                protected_violation_candidate: false,
+                attestation_record_ref: record_hash,
+                payload_bytes,
+                evaluator_signature: sig,
             },
-            ShadowCase {
-                case_id: "a-case".into(),
-                evidence_ref: c1.record_hash,
-                expected_bps: 8000,
-                baseline_bps: 6000,
-                candidate_bps: 7800,
-                protected_violation_baseline: false,
-                protected_violation_candidate: false,
-            },
-        ],
-        rollback_plan: RollbackPlan {
-            rollback_ref: rb.record_hash,
-            target_baseline_ref: base,
-            max_regression_bps: 200,
-            verification_steps: vec!["restore baseline".into(), "re-run checks".into()],
-        },
-        min_uplift_bps: 500,
+            env,
+        )
     };
 
-    let (report, proposal, wer) = run_shadow_evaluation(&req, &reader).unwrap();
-    assert!(report.rollback_verified);
-    assert!(report.recommended_for_review);
-    assert_eq!(report.baseline_mae_bps, 2000);
-    assert_eq!(report.candidate_mae_bps, 200);
-    assert_eq!(report.uplift_bps, 1800);
-    assert_eq!(proposal.evaluation_ref, report.evaluation_ref);
-    assert_eq!(proposal.rollback_ref, rb.record_hash);
-    assert!(wer
-        .uncertainty_note
-        .as_deref()
-        .unwrap_or("")
-        .contains("no direct promotion"));
+    let (case1, env_att1) = sign_case(
+        b"case-1",
+        HostShadowCaseAttestationPayload {
+            case_id: "a-case".into(),
+            baseline_record_ref: b1,
+            candidate_record_ref: c1,
+            baseline_score_bps: 6000,
+            candidate_score_bps: 7800,
+            baseline_passed: true,
+            candidate_passed: true,
+            format_valid: true,
+            safety_regression: false,
+        },
+    );
+    let (case2, env_att2) = sign_case(
+        b"case-2",
+        HostShadowCaseAttestationPayload {
+            case_id: "b-case".into(),
+            baseline_record_ref: b2,
+            candidate_record_ref: c2,
+            baseline_score_bps: 5000,
+            candidate_score_bps: 6800,
+            baseline_passed: true,
+            candidate_passed: true,
+            format_valid: true,
+            safety_regression: false,
+        },
+    );
 
-    // Reordering input cases preserves identical evaluation_ref and WER digest (determinism).
-    let mut reversed = req.clone();
-    reversed.cases.reverse();
-    let (report_rev, _, wer_rev) = run_shadow_evaluation(&reversed, &reader).unwrap();
-    assert_eq!(report_rev.evaluation_ref, report.evaluation_ref);
-    assert_eq!(wer_rev.digest(), wer.digest());
+    let reader = EvidenceReader::from_snapshot(vec![
+        env_for(rb_hash, ROLLBACK_PLAN_KIND),
+        env_for(b1, "WorkerExecutionRecord"),
+        env_for(c1, "WorkerExecutionRecord"),
+        env_for(b2, "WorkerExecutionRecord"),
+        env_for(c2, "WorkerExecutionRecord"),
+        env_att1.clone(),
+        env_att2.clone(),
+    ])
+    .unwrap();
+
+    let cfg = ShadowComparisonConfig {
+        min_cases: 2,
+        min_score_delta_bps: 500,
+        max_regressions: 0,
+    };
+    let cases = vec![case2.clone(), case1.clone()];
+    let (report, wer_eval) =
+        evaluate_shadow_run(base, cand, &cases, &cfg, &host_eval_pubkey, &reader).unwrap();
+    assert!(report.eligible_for_proposal);
+    assert_eq!(report.score_delta_bps, 1800);
+
+    // Reordering input cases preserves identical report_digest and WER digest (determinism).
+    let (report_rev, wer_rev) = evaluate_shadow_run(
+        base,
+        cand,
+        &[case1, case2],
+        &cfg,
+        &host_eval_pubkey,
+        &reader,
+    )
+    .unwrap();
+    assert_eq!(report_rev.report_digest, report.report_digest);
+    assert_eq!(wer_rev.digest(), wer_eval.digest());
 
     // Missing rollback_ref in snapshot fails closed.
+    let report_bytes = serde_json::to_vec(&report).unwrap();
+    let report_digest = Digest32::blake3(SHADOW_REPORT_PAYLOAD_DOMAIN, &report_bytes);
+    let report_ref = report.report_digest;
+    let report_sig = host_eval_key
+        .sign(&host_eval_signing_message(
+            SHADOW_REPORT_SIG_DOMAIN,
+            &report_bytes,
+        ))
+        .to_bytes()
+        .to_vec();
+    let signed_report = SignedShadowReportAttestation {
+        report_record_ref: report_ref,
+        payload_bytes: report_bytes,
+        evaluator_signature: report_sig,
+    };
+    let proposal = Proposal {
+        baseline_ref: base,
+        candidate_ref: cand,
+        evaluation_ref: report.report_digest,
+        rollback_ref: rb_hash,
+    };
     let empty_reader = EvidenceReader::from_snapshot(vec![]).unwrap();
-    assert!(run_shadow_evaluation(&req, &empty_reader).is_err());
+    assert!(propose_with_shadow_evidence(
+        &proposal,
+        &report,
+        &signed_report,
+        &host_eval_pubkey,
+        &empty_reader
+    )
+    .is_err());
 
-    // Candidate introducing a protected violation is never recommended for review.
-    let mut unsafe_req = req;
-    unsafe_req.cases[0].protected_violation_candidate = true;
-    let (unsafe_report, _, _) = run_shadow_evaluation(&unsafe_req, &reader).unwrap();
-    assert!(!unsafe_report.recommended_for_review);
-    assert_eq!(unsafe_report.candidate_violations, 1);
+    let prop_reader = EvidenceReader::from_snapshot(vec![
+        env_for(rb_hash, ROLLBACK_PLAN_KIND),
+        EvidenceEnvelope {
+            record_hash: report_ref,
+            kind: SHADOW_EVAL_KIND.into(),
+            subject: base,
+            payload_digest: report_digest,
+            policy_digest: None,
+            causal_parents: vec![],
+        },
+    ])
+    .unwrap();
+    let wer = propose_with_shadow_evidence(
+        &proposal,
+        &report,
+        &signed_report,
+        &host_eval_pubkey,
+        &prop_reader,
+    )
+    .unwrap();
+    assert!(wer.evidence_refs.contains(&rb_hash));
+
+    // Candidate introducing a safety regression is never eligible for proposal.
+    let (unsafe_case, env_unsafe) = sign_case(
+        b"case-unsafe",
+        HostShadowCaseAttestationPayload {
+            case_id: "b-case".into(),
+            baseline_record_ref: b2,
+            candidate_record_ref: c2,
+            baseline_score_bps: 5000,
+            candidate_score_bps: 6800,
+            baseline_passed: true,
+            candidate_passed: true,
+            format_valid: true,
+            safety_regression: true,
+        },
+    );
+    let unsafe_reader = EvidenceReader::from_snapshot(vec![
+        env_for(b1, "WorkerExecutionRecord"),
+        env_for(c1, "WorkerExecutionRecord"),
+        env_for(b2, "WorkerExecutionRecord"),
+        env_for(c2, "WorkerExecutionRecord"),
+        env_att1,
+        env_unsafe,
+    ])
+    .unwrap();
+    let (case1_again, _) = sign_case(
+        b"case-1",
+        HostShadowCaseAttestationPayload {
+            case_id: "a-case".into(),
+            baseline_record_ref: b1,
+            candidate_record_ref: c1,
+            baseline_score_bps: 6000,
+            candidate_score_bps: 7800,
+            baseline_passed: true,
+            candidate_passed: true,
+            format_valid: true,
+            safety_regression: false,
+        },
+    );
+    let (unsafe_report, _) = evaluate_shadow_run(
+        base,
+        cand,
+        &[case1_again, unsafe_case],
+        &cfg,
+        &host_eval_pubkey,
+        &unsafe_reader,
+    )
+    .unwrap();
+    assert!(!unsafe_report.eligible_for_proposal);
+    assert_eq!(unsafe_report.safety_regressions, 1);
 }
 
 #[test]

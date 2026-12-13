@@ -1,4 +1,7 @@
 #![cfg(feature = "sqlite-broker")]
+
+#[path = "support/agi_test_gate.rs"]
+mod agi_test_gate;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::*,
@@ -201,10 +204,12 @@ async fn v_agi_02_global_kill_switch_blocks_independent_broker_under_one_second(
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
         SqliteDispatchJournal::open(&path).unwrap(),
         CountingExecutor(calls.clone()),
-    );
+    )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
     let err = broker_b
         .execute(&intent, &worker, &policy, &store, &proof, &trust)
         .await
@@ -380,10 +385,12 @@ async fn conservative_open_halted_starts_stopped_until_os_operator_activates() {
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        ),
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
         journal,
         CountingExecutor(calls.clone()),
-    );
+    )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
     let err = broker
         .execute(&intent, &worker, &policy, &store, &proof, &trust)
         .await
