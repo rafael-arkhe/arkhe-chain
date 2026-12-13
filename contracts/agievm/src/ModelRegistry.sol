@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {ReasonCodes} from "./ReasonCodes.sol";
+
 /// @title ModelRegistry
 /// @notice Registro append-only e imutável (sem proxy) de modelId para endereço de contrato IChatModel,
 ///         com vínculo imutável de `proofSchemeId` por modelo e ciclo de vida de esquemas sob governança.
@@ -49,6 +51,15 @@ contract ModelRegistry {
         address indexed model
     );
     event GateAdapterBound(address indexed gateAdapter);
+    event ProofSchemePolicyUpdated(
+        bytes32 indexed proofSchemeId,
+        ProofSchemeStatus status,
+        uint64 sunsetTimestamp,
+        bool requiresTeeCoAttestation
+    );
+    event ProofSchemeDeprecated(bytes32 indexed proofSchemeId);
+    event ProofSchemeRevoked(bytes32 indexed proofSchemeId);
+    event ModelProofSchemeBound(bytes32 indexed modelId, bytes32 indexed proofSchemeId);
 
     bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 =
         keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
@@ -60,6 +71,8 @@ contract ModelRegistry {
 
     mapping(bytes32 => address) private _models;
     bytes32[] private _modelHistory;
+    mapping(bytes32 => ProofSchemePolicy) private _proofSchemePolicies;
+    mapping(bytes32 => bytes32) private _modelProofSchemes;
 
     mapping(bytes32 => bytes32) private _modelProofSchemes;
     mapping(bytes32 => ProofSchemeStatus) private _proofSchemeStatuses;
@@ -78,6 +91,124 @@ contract ModelRegistry {
     /// @dev Sempre permanece resolúvel para auditoria `replay()` mesmo após depreciação/revogação de esquema.
     function resolve(bytes32 modelId) external view returns (address model) {
         return _models[modelId];
+    }
+
+    /// @notice Retorna a política vigente de um esquema de prova.
+    function getProofSchemePolicy(bytes32 proofSchemeId)
+        external
+        view
+        returns (ProofSchemePolicy memory)
+    {
+        return _proofSchemePolicies[proofSchemeId];
+    }
+
+    /// @notice Retorna o `proofSchemeId` vinculado a `modelId` (ou `bytes32(0)` se não vinculado).
+    function modelProofScheme(bytes32 modelId) external view returns (bytes32) {
+        return _modelProofSchemes[modelId];
+    }
+
+    /// @notice Avalia em modo fail-closed se `proofSchemeId` está ativo, não expirado e se exige TEE.
+    /// @return active Verdadeiro somente se status == ACTIVE e `sunsetTimestamp` não tiver sido atingido.
+    /// @return reasonCode `APPROVED`, `REJECTED_UNSUPPORTED_PROOF_SCHEME` ou `REJECTED_DEPRECATED_PROOF_SCHEME`.
+    /// @return requiresTee Verdadeiro se co-atestação TEE WAVS/SGX for obrigatória para o esquema.
+    function evaluateProofScheme(bytes32 proofSchemeId)
+        public
+        view
+        returns (bool active, bytes32 reasonCode, bool requiresTee)
+    {
+        ProofSchemePolicy memory policy = _proofSchemePolicies[proofSchemeId];
+        if (policy.status == ProofSchemeStatus.UNSET) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, true);
+        }
+        if (
+            policy.status == ProofSchemeStatus.DEPRECATED
+                || policy.status == ProofSchemeStatus.REVOKED
+        ) {
+            return (
+                false,
+                ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME,
+                policy.requiresTeeCoAttestation
+            );
+        }
+        if (policy.sunsetTimestamp != 0 && block.timestamp >= policy.sunsetTimestamp) {
+            return (
+                false,
+                ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME,
+                policy.requiresTeeCoAttestation
+            );
+        }
+        return (true, ReasonCodes.APPROVED, policy.requiresTeeCoAttestation);
+    }
+
+    /// @notice Configura a política de um esquema de prova (status, `sunsetTimestamp`, `requiresTeeCoAttestation`).
+    /// @dev Impõe imutavelmente `requiresTeeCoAttestation == true` para qualquer esquema BN254.
+    function setProofSchemePolicy(
+        bytes32 proofSchemeId,
+        ProofSchemeStatus status,
+        uint64 sunsetTimestamp,
+        bool requiresTeeCoAttestation
+    ) external onlyPolicyGovernance {
+        if (proofSchemeId == bytes32(0) || status == ProofSchemeStatus.UNSET) {
+            revert InvalidProofScheme();
+        }
+        if (
+            proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16 && !requiresTeeCoAttestation
+        ) {
+            revert Bn254RequiresTeeCoAttestation();
+        }
+        _proofSchemePolicies[proofSchemeId] = ProofSchemePolicy({
+            status: status,
+            sunsetTimestamp: sunsetTimestamp,
+            requiresTeeCoAttestation: requiresTeeCoAttestation
+        });
+        emit ProofSchemePolicyUpdated(
+            proofSchemeId, status, sunsetTimestamp, requiresTeeCoAttestation
+        );
+    }
+
+    /// @notice Deprecia imediatamente um esquema de prova sem alterar os mapeamentos históricos `resolve(modelId)`.
+    function deprecateProofScheme(bytes32 proofSchemeId) external onlyPolicyGovernance {
+        ProofSchemePolicy storage policy = _proofSchemePolicies[proofSchemeId];
+        if (proofSchemeId == bytes32(0) || policy.status == ProofSchemeStatus.UNSET) {
+            revert InvalidProofScheme();
+        }
+        policy.status = ProofSchemeStatus.DEPRECATED;
+        emit ProofSchemeDeprecated(proofSchemeId);
+        emit ProofSchemePolicyUpdated(
+            proofSchemeId,
+            policy.status,
+            policy.sunsetTimestamp,
+            policy.requiresTeeCoAttestation
+        );
+    }
+
+    /// @notice Revoga emergencialmente um esquema de prova antes da janela planejada de sunset.
+    function revokeProofScheme(bytes32 proofSchemeId) external onlyPolicyGovernance {
+        ProofSchemePolicy storage policy = _proofSchemePolicies[proofSchemeId];
+        if (proofSchemeId == bytes32(0) || policy.status == ProofSchemeStatus.UNSET) {
+            revert InvalidProofScheme();
+        }
+        policy.status = ProofSchemeStatus.REVOKED;
+        emit ProofSchemeRevoked(proofSchemeId);
+        emit ProofSchemePolicyUpdated(
+            proofSchemeId,
+            policy.status,
+            policy.sunsetTimestamp,
+            policy.requiresTeeCoAttestation
+        );
+    }
+
+    /// @notice Vincula um `modelId` já registrado a um `proofSchemeId` ativo.
+    function bindModelProofScheme(bytes32 modelId, bytes32 proofSchemeId)
+        external
+        onlyPolicyGovernance
+    {
+        if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        if (proofSchemeId == bytes32(0)) revert InvalidProofScheme();
+        (bool active,,) = evaluateProofScheme(proofSchemeId);
+        if (!active) revert InvalidProofScheme();
+        _modelProofSchemes[modelId] = proofSchemeId;
+        emit ModelProofSchemeBound(modelId, proofSchemeId);
     }
 
     /// @notice Retorna o modelId ativo e seu contrato IChatModel correspondente.

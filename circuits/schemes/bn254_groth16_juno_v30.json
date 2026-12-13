@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "proof_scheme_id": "PROOF_SCHEME_BN254_GROTH16",
+  "curve": "alt_bn128",
+  "security_bits_estimate": 68,
+  "image_id": "0x7b9e4f1a2c8d3e6f5a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f",
+  "status": "ACTIVE",
+  "requires_tee_co_attestation": true,
+  "requires_tee_co_attestation_immutable": true,
+  "default_sunset_window_days": 90,
+  "target_runtime": {
+    "evm_precompiles": ["0x06", "0x07", "0x08"],
+    "cosmwasm_chain": "juno-mainnet-v30-v31",
+    "gas_envelope": 187000
+  },
+  "deprecation_reason_code": "REJECTED_DEPRECATED_PROOF_SCHEME"
+}
