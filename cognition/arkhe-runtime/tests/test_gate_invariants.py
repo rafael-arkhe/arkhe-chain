@@ -5,7 +5,6 @@ from __future__ import annotations
 import unittest
 
 import numpy as np
-
 from arkhe_runtime.gate import (
     GateDecision,
     GatePolicy,
@@ -38,16 +37,16 @@ def _make_valid_proposal(
         weights_before=weights_before,
         weights_after=weights_after,
         model_hash_before=(
-            compute_weights_hash(weights_before)
-            if model_hash_before is None
-            else model_hash_before
+            compute_weights_hash(weights_before) if model_hash_before is None else model_hash_before
         ),
         target_scope=target_scope,
     )
 
 
 def _is_sha256_hex(value: str) -> bool:
-    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    return (
+        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    )
 
 
 class GateInvariantsTests(unittest.TestCase):

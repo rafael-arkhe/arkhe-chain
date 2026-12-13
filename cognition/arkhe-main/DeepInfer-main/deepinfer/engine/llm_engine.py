@@ -778,9 +778,13 @@ class LLMEngine:
                 batch_confidence_error=output.batch_confidence_error,
                 moe_load_balance_ratio=output.moe_load_balance_ratio,
             )
-            log_stats_func = lambda: self.stats_logger.log_step(step_stats)
+
+            def log_stats_func():
+                return self.stats_logger.log_step(step_stats)
         else:
-            log_stats_func = lambda: None
+
+            def log_stats_func():
+                return None
 
         return request_outputs, log_stats_func
 

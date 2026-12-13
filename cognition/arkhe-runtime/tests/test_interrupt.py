@@ -1,8 +1,8 @@
 import sqlite3
 from dataclasses import FrozenInstanceError
 from types import MappingProxyType
+
 import pytest
-from arkhe_runtime.registry import Registry
 from arkhe_runtime.metacognition import (
     CheckpointHandle,
     InterruptAuthority,
@@ -12,6 +12,7 @@ from arkhe_runtime.metacognition import (
     VerificationOutcome,
 )
 from arkhe_runtime.metacognition.rollback import Checkpoint, RollbackManager
+from arkhe_runtime.registry import Registry
 
 
 def test_interrupt_authority():
@@ -88,6 +89,7 @@ def _make_in_memory_manager(*layer_names: str) -> tuple[RollbackManager, dict[st
     store: dict[str, dict] = {name: {} for name in layer_names}
     manager = RollbackManager()
     for name in layer_names:
+
         def _capture(_name: str = name):
             return dict(store[_name])
 
@@ -194,9 +196,7 @@ def test_checkpoint_immutability_and_digest_verification():
 
 def test_rollback_manager_defensive_copy_isolation_across_repeated_rollbacks():
     observed = []
-    manager = RollbackManager(
-        restore_hooks={"layer1": lambda state: observed.append(state)}
-    )
+    manager = RollbackManager(restore_hooks={"layer1": lambda state: observed.append(state)})
     saved = manager.save_checkpoint("cp1", {"layer1": {"x": 1, "nested": [1, 2]}})
 
     assert isinstance(manager.handles, MappingProxyType)
@@ -216,9 +216,7 @@ def test_rollback_manager_defensive_copy_isolation_across_repeated_rollbacks():
 
 def test_rollback_manager_rejects_duplicate_state_id():
     restored = {}
-    manager = RollbackManager(
-        restore_hooks={"layer1": lambda s: restored.update(s)}
-    )
+    manager = RollbackManager(restore_hooks={"layer1": lambda s: restored.update(s)})
     first = manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
 
     with pytest.raises(ValueError, match="already exists"):

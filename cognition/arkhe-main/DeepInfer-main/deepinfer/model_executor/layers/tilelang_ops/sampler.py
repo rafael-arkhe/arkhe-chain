@@ -879,7 +879,10 @@ def test_map_lookup_benchmark(
     positions = torch.randint(0, force_topk, (rows, 1), dtype=torch.int32, device=device)
     query = positions if mode == "by_index" else key.gather(-1, positions)
     lookup_key = None if mode == "by_index" else key
-    run = lambda: map_lookup(lookup_key, value, query, mode=mode)
+
+    def run():
+        return map_lookup(lookup_key, value, query, mode=mode)
+
     t_us = benchmark_timer(run)
     benchmark_record(
         kernel="sampler",
@@ -905,7 +908,10 @@ def test_remap_draft_topk_benchmark(
     target_ids = _random_topk_indices(total_q, force_topk, vocab_size)
     draft_token_pool = torch.randint(0, vocab_size, (total_q,), dtype=torch.int32, device=device)
     read_rows = torch.randint(0, total_q, (total_q,), dtype=torch.int32, device=device)
-    run = lambda: remap_draft_topk(draft_index, draft_logprobs, draft_token_pool, target_ids, read_rows, vocab_size)
+
+    def run():
+        return remap_draft_topk(draft_index, draft_logprobs, draft_token_pool, target_ids, read_rows, vocab_size)
+
     t_us = benchmark_timer(run)
     benchmark_record(
         kernel="sampler",

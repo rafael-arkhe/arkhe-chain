@@ -1,15 +1,15 @@
 from dataclasses import dataclass
-from typing import Any, Optional, Union
+from typing import Any
 
-from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
-from .rollback import Checkpoint, CheckpointHandle, RollbackManager
 from ..teleology.constraint_engine import VerificationOutcome
 from ..teleology.evaluator import TrajectoryEvaluator, Verdict
+from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
+from .rollback import Checkpoint, CheckpointHandle, RollbackManager
 
 _VALID_SUGGESTED_ACTIONS = frozenset({"continue", "rollback", "halt"})
 
 
-def _validate_interrupt_signal(signal: Any) -> Optional[str]:
+def _validate_interrupt_signal(signal: Any) -> str | None:
     """Validates an InterruptSignal fail-closed. Returns error description or None."""
     if not isinstance(signal, InterruptSignal):
         return f"InterruptAuthority returned invalid signal type: {type(signal).__name__}."
@@ -24,9 +24,7 @@ def _validate_interrupt_signal(signal: Any) -> Optional[str]:
         not isinstance(signal.suggested_action, str)
         or signal.suggested_action not in _VALID_SUGGESTED_ACTIONS
     ):
-        return (
-            f"InterruptSignal.suggested_action invalid: {signal.suggested_action!r}."
-        )
+        return f"InterruptSignal.suggested_action invalid: {signal.suggested_action!r}."
     if not signal.requires_interrupt and signal.suggested_action != "continue":
         return (
             "Inconsistent InterruptSignal: requires_interrupt=False with "
@@ -38,13 +36,14 @@ def _validate_interrupt_signal(signal: Any) -> Optional[str]:
 @dataclass
 class GateDecision:
     """Outcome emitted by the L4 MetacognitiveGate enforcement boundary."""
+
     allowed: bool
     action: str  # "continue", "rollback", or "halt"
     reason: str
-    interrupt_signal: Optional[InterruptSignal] = None
-    verdict: Optional[Verdict] = None
-    restored_checkpoint: Optional[Union[CheckpointHandle, Checkpoint]] = None
-    error: Optional[str] = None
+    interrupt_signal: InterruptSignal | None = None
+    verdict: Verdict | None = None
+    restored_checkpoint: CheckpointHandle | Checkpoint | None = None
+    error: str | None = None
 
 
 class MetacognitiveGate:
@@ -52,6 +51,7 @@ class MetacognitiveGate:
     Composable L4 fail-closed enforcement boundary coordinating
     InterruptAuthority, TrajectoryEvaluator, and RollbackManager.
     """
+
     def __init__(
         self,
         interrupt_authority: InterruptAuthority,
@@ -70,8 +70,8 @@ class MetacognitiveGate:
 
     def _try_rollback(
         self,
-        checkpoint_id: Optional[str],
-    ) -> tuple[Optional[Union[CheckpointHandle, Checkpoint]], Optional[str]]:
+        checkpoint_id: str | None,
+    ) -> tuple[CheckpointHandle | Checkpoint | None, str | None]:
         if self.rollback_manager is None:
             return None, "rollback_manager must not be None."
         try:
@@ -91,7 +91,7 @@ class MetacognitiveGate:
             return None, f"Rollback to checkpoint '{target_id}' failed: {exc}"
 
     @staticmethod
-    def _combine_errors(primary: str, rollback_err: Optional[str]) -> str:
+    def _combine_errors(primary: str, rollback_err: str | None) -> str:
         if rollback_err is None:
             return primary
         return f"{primary} ({rollback_err})"
@@ -101,7 +101,7 @@ class MetacognitiveGate:
         profile: MetacognitiveProfile,
         trajectory: Any = None,
         objective: Any = None,
-        checkpoint_id: Optional[str] = None,
+        checkpoint_id: str | None = None,
     ) -> GateDecision:
         """
         Enforces L4 metacognitive and teleological invariants.
@@ -233,8 +233,7 @@ class MetacognitiveGate:
                 action="halt",
                 reason=(
                     "Fail-closed halt: TrajectoryEvaluator returned invalid verdict "
-                    f"{verdict!r}."
-                    + (f" ({rollback_err})" if rollback_err is not None else "")
+                    f"{verdict!r}." + (f" ({rollback_err})" if rollback_err is not None else "")
                 ),
                 interrupt_signal=signal,
                 restored_checkpoint=restored,

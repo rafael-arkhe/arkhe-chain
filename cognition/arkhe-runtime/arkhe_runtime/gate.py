@@ -13,15 +13,14 @@ determinística, auditável e em modo fail-closed:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 import hashlib
 import json
 import math
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-
 
 DEFAULT_ALLOWED_SCOPES: tuple[str, ...] = (
     "lifelong_projector.encoder",
@@ -272,6 +271,7 @@ class LedgerEntry:
     status: str
     proof_hash: str
 
+
 REJECTED_AUTHORITY_VIOLATION = "REJECTED_AUTHORITY_VIOLATION"
 
 FORBIDDEN_AUTHORITY_TOKENS: tuple[str, ...] = (
@@ -344,7 +344,9 @@ class MetacognitiveGate:
             max_budget_ratio=max_budget_ratio,
             max_forgetting_tolerance=max_forgetting_tolerance,
             max_cumulative_delta_norm=max_cumulative_delta_norm,
-            allowed_scopes=DEFAULT_ALLOWED_SCOPES if allowed_scopes is None else tuple(allowed_scopes),
+            allowed_scopes=DEFAULT_ALLOWED_SCOPES
+            if allowed_scopes is None
+            else tuple(allowed_scopes),
             delta_tolerance=delta_tolerance,
         )
         if initial_weights is not None:
@@ -373,9 +375,7 @@ class MetacognitiveGate:
         object.__setattr__(self, name, value)
 
     def __delattr__(self, name: str) -> None:
-        raise AttributeError(
-            f"Atributo '{name}' de MetacognitiveGate não pode ser removido (MG-6)"
-        )
+        raise AttributeError(f"Atributo '{name}' de MetacognitiveGate não pode ser removido (MG-6)")
 
     @property
     def policy(self) -> GatePolicy:

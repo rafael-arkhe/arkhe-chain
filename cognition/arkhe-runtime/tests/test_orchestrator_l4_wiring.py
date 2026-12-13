@@ -7,7 +7,6 @@ import threading
 import urllib.request
 
 import numpy as np
-
 from arkhe_runtime.bridge_worker import handle_request
 from arkhe_runtime.broker_service import bind_service
 from arkhe_runtime.metacognition.interrupt import (
@@ -21,7 +20,6 @@ from arkhe_runtime.teleology.constraint_engine import (
     VerificationOutcome,
 )
 from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
-
 
 NOMINAL = {
     "cpu_usage": 35.0,

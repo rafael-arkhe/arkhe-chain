@@ -1,5 +1,4 @@
 import pytest
-
 from arkhe_runtime.metacognition import (
     GateDecision,
     InterruptAuthority,
@@ -366,9 +365,7 @@ def test_gate_halts_when_constraint_raises():
     )
     rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
 
-    engine = ConstraintEngine(
-        [RaisingConstraint("safety", RuntimeError("constraint crashed"))]
-    )
+    engine = ConstraintEngine([RaisingConstraint("safety", RuntimeError("constraint crashed"))])
     evaluator = TrajectoryEvaluator(engine)
     gate = MetacognitiveGate(
         interrupt_authority=InterruptAuthority(),
