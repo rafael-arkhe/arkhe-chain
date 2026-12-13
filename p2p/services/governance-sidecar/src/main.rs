@@ -6,12 +6,14 @@ use governance_sidecar::{
 use rand::rngs::OsRng;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Deserialize)]
 struct SidecarFileConfig {
     socket_path: Option<PathBuf>,
     ledger_path: Option<PathBuf>,
+    replay_journal_path: Option<PathBuf>,
     sidecar_signing_key_hex: Option<String>,
     validators: HashMap<String, String>,
     #[serde(default)]
@@ -55,7 +57,10 @@ fn parse_key_map(map: &HashMap<String, String>) -> Result<HashMap<String, Verify
     Ok(out)
 }
 
-fn build_default_config(ledger_path: Option<PathBuf>) -> GovernanceConfig {
+fn build_default_config(
+    ledger_path: Option<PathBuf>,
+    replay_journal_path: Option<PathBuf>,
+) -> GovernanceConfig {
     let mut rng = OsRng;
     let sidecar_signing_key = SigningKey::generate(&mut rng);
     let default_validator = SigningKey::generate(&mut rng);
@@ -74,6 +79,7 @@ fn build_default_config(ledger_path: Option<PathBuf>) -> GovernanceConfig {
         human_quorum_threshold: 1,
         lease_ttl_secs: 60,
         ledger_path,
+        replay_journal_path,
         trusted_telemetry_pubkeys: Vec::new(),
     }
 }
@@ -88,6 +94,7 @@ async fn main() {
     let mut config_path: Option<PathBuf> = None;
     let mut socket_override: Option<PathBuf> = None;
     let mut ledger_override: Option<PathBuf> = None;
+    let mut replay_journal_override: Option<PathBuf> = None;
     let mut check_health = false;
 
     while let Some(arg) = args.next() {
@@ -100,6 +107,9 @@ async fn main() {
             }
             "--ledger" => {
                 ledger_override = args.next().map(PathBuf::from);
+            }
+            "--replay-journal" => {
+                replay_journal_override = args.next().map(PathBuf::from);
             }
             "--check-health" => {
                 check_health = true;
@@ -298,6 +308,7 @@ async fn main() {
             .or(file_cfg.socket_path)
             .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
         let ledger = ledger_override.or(file_cfg.ledger_path);
+        let replay_journal = replay_journal_override.or(file_cfg.replay_journal_path);
         (
             socket,
             GovernanceConfig {
@@ -308,6 +319,7 @@ async fn main() {
                 human_quorum_threshold: file_cfg.human_quorum_threshold,
                 lease_ttl_secs: file_cfg.lease_ttl_secs,
                 ledger_path: ledger,
+                replay_journal_path: replay_journal,
                 trusted_telemetry_pubkeys,
             },
             evaluator_registry,
@@ -315,7 +327,7 @@ async fn main() {
     } else {
         let socket =
             socket_override.unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
-        let cfg = build_default_config(ledger_override);
+        let cfg = build_default_config(ledger_override, replay_journal_override);
         (socket, cfg, EvaluatorKeyRegistry::default())
     };
 
@@ -328,6 +340,36 @@ async fn main() {
         }
     };
     let pubkey_hex = engine.sidecar_pubkey_hex();
+    let _ = arkhe_observability::prometheus_handle();
+    metrics::describe_counter!(
+        "arkhe_governance_sidecar_requests_total",
+        "Total de requisições IPC processadas pelo governance-sidecar."
+    );
+    let metrics_addr: SocketAddr = std::env::var("GOVERNANCE_SIDECAR_METRICS_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9107".into())
+        .parse()
+        .expect("GOVERNANCE_SIDECAR_METRICS_ADDR must be a valid SocketAddr");
+    let _metrics_task =
+        match arkhe_observability::spawn_metrics_http_server(metrics_addr, "governance-sidecar")
+            .await
+        {
+            Ok((addr, handle)) => {
+                tracing::info!(
+                    service = "governance-sidecar",
+                    metrics_addr = %addr,
+                    "Endpoint /metrics do governance-sidecar ativo"
+                );
+                Some(handle)
+            }
+            Err(err) => {
+                tracing::error!(
+                    service = "governance-sidecar",
+                    error = %err,
+                    "Erro ao iniciar endpoint /metrics do governance-sidecar"
+                );
+                None
+            }
+        };
     let server = match SidecarServer::bind(&socket_path, engine) {
         Ok(server) => server,
         Err(e) => {

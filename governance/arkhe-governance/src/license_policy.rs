@@ -75,10 +75,7 @@ pub fn adopted_obligation_table() -> (BTreeMap<String, BTreeSet<String>>, BTreeS
             "Zlib".into(),
             BTreeSet::from(["attribution".into(), "license-copy".into()]),
         ),
-        (
-            "BSL-1.0".into(),
-            BTreeSet::from(["license-copy".into()]),
-        ),
+        ("BSL-1.0".into(), BTreeSet::from(["license-copy".into()])),
         (
             "Unicode-3.0".into(),
             BTreeSet::from(["attribution".into(), "license-copy".into()]),
@@ -201,12 +198,15 @@ pub fn load_verified_license_policy(
 
 /// Load a deployment [`TrustStore`] from a JSON object mapping `key_id -> 64-char hex Ed25519 public key`.
 pub fn load_trust_store_from_json(raw: &str) -> Result<TrustStore, LicensePolicyLoadError> {
-    let map: BTreeMap<String, String> = serde_json::from_str(raw)
-        .map_err(|e| LicensePolicyLoadError::InvalidLicensePolicy(format!("trust store JSON: {e}")))?;
+    let map: BTreeMap<String, String> = serde_json::from_str(raw).map_err(|e| {
+        LicensePolicyLoadError::InvalidLicensePolicy(format!("trust store JSON: {e}"))
+    })?;
     let mut store = TrustStore::new();
     for (key_id, key_hex) in map {
         let bytes = hex::decode(key_hex.trim()).map_err(|e| {
-            LicensePolicyLoadError::InvalidLicensePolicy(format!("invalid key hex for {key_id}: {e}"))
+            LicensePolicyLoadError::InvalidLicensePolicy(format!(
+                "invalid key hex for {key_id}: {e}"
+            ))
         })?;
         let key: [u8; 32] = bytes.try_into().map_err(|_| {
             LicensePolicyLoadError::InvalidLicensePolicy(format!(
@@ -214,7 +214,9 @@ pub fn load_trust_store_from_json(raw: &str) -> Result<TrustStore, LicensePolicy
             ))
         })?;
         store.insert(key_id, key).map_err(|e| {
-            LicensePolicyLoadError::InvalidLicensePolicy(format!("trust store insert failed: {e:?}"))
+            LicensePolicyLoadError::InvalidLicensePolicy(format!(
+                "trust store insert failed: {e:?}"
+            ))
         })?;
     }
     Ok(store)
@@ -239,6 +241,7 @@ mod tests {
                 sbom_key.verifying_key().to_bytes(),
             )]),
             sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
         }
     }
 
@@ -298,8 +301,7 @@ mod tests {
 
     #[test]
     fn committed_signed_license_policy_bundle_verifies_against_trust_store() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let bundle_raw =
             std::fs::read_to_string(root.join("config/license-policy.signed.json")).unwrap();
         let trust_raw =
