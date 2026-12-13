@@ -11,6 +11,7 @@ interface RoleCredential {
 
 interface FixtureHandle {
   origin: string;
+  govtechOrigin: string;
   dataDir: string;
   trustPath: string;
   credentials: Record<'author' | 'reviewer' | 'owner', RoleCredential>;
@@ -25,13 +26,23 @@ async function maybeCapture(page: Page, filename: string) {
   await page.screenshot({ path: join(screenshotDir, filename), fullPage: true });
 }
 
-async function loginAs(page: Page, origin: string, cred: RoleCredential, nextPath?: string) {
+async function loginAs(
+  page: Page,
+  origin: string,
+  cred: RoleCredential,
+  nextPath?: string,
+  govtechOrigin?: string,
+) {
   const url = nextPath ? `${origin}/login?next=${encodeURIComponent(nextPath)}` : `${origin}/login`;
   await page.goto(url);
   await page.locator('input[name="email"]').fill(cred.email);
   await page.locator('input[name="password"]').fill(cred.password);
   await page.getByRole('button', { name: /Acessar ambiente/i }).click();
-  if (nextPath) {
+  if (nextPath && (nextPath === '/govtech' || nextPath.startsWith('/govtech/'))) {
+    const expectedOrigin = govtechOrigin || 'http://127.0.0.1:3012';
+    const expectedPath = nextPath.slice('/govtech'.length) || '/';
+    await page.waitForURL((targetUrl) => targetUrl.origin === expectedOrigin && targetUrl.pathname === expectedPath);
+  } else if (nextPath) {
     await page.waitForURL(new RegExp(`${nextPath.replace('/', '\\/')}$`));
   } else {
     await page.waitForURL(`${origin}/`);
@@ -142,7 +153,7 @@ test.describe('Arkhe-Intra and GovTech E2E workflows', () => {
     const authorPage = await authorContext.newPage();
 
     // 1. Author opens /govtech and creates a structured proposal.
-    await loginAs(authorPage, fixture.origin, fixture.credentials.author, '/govtech');
+    await loginAs(authorPage, fixture.origin, fixture.credentials.author, '/govtech', fixture.govtechOrigin);
     await expect(authorPage.locator('.gov-app')).toBeVisible();
     await authorPage.getByRole('button', { name: /Novo processo/i }).click();
 
@@ -174,7 +185,7 @@ test.describe('Arkhe-Intra and GovTech E2E workflows', () => {
     // 2. Reviewer opens /govtech, signs approval with Ed25519 key, and verifies bundle.
     const reviewerContext = await browser.newContext();
     const reviewerPage = await reviewerContext.newPage();
-    await loginAs(reviewerPage, fixture.origin, fixture.credentials.reviewer, '/govtech');
+    await loginAs(reviewerPage, fixture.origin, fixture.credentials.reviewer, '/govtech', fixture.govtechOrigin);
     await expect(reviewerPage.locator('.gov-app')).toBeVisible();
 
     await reviewerPage.getByRole('button', { name: 'Aquisição Sintética E2E GovTech', exact: true }).click();
@@ -209,7 +220,7 @@ test.describe('Arkhe-Intra and GovTech E2E workflows', () => {
     await expect(reviewerPage.locator('.gov-proof')).toContainText(/eventos verificados/i);
 
     // Verify in standalone /govtech/offline.html without network calls.
-    await reviewerPage.goto(`${fixture.origin}/govtech/offline.html`);
+    await reviewerPage.goto(`${fixture.govtechOrigin}/govtech/offline.html`);
     await reviewerPage.locator('#file').setInputFiles(bundlePath);
     await reviewerPage.locator('#checkpoint').fill(bundleJson.checkpoint);
     await reviewerPage.locator('#verify').click();

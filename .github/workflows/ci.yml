@@ -151,6 +151,7 @@ jobs:
       - name: Install Playwright browser (${{ matrix.browser }})
         run: pnpm --filter @arkhe/intra exec playwright install --with-deps ${{ matrix.browser }}
       - run: python scripts/record_gate.py intra-build -- pnpm build:intra
+      - run: python scripts/record_gate.py govtech-build -- pnpm --filter @arkhe/govtech... build
       - name: Run Playwright E2E suite (${{ matrix.browser }})
         run: python scripts/record_gate.py playwright-e2e-${{ matrix.browser }} -- pnpm --filter @arkhe/intra exec playwright test --project=${{ matrix.browser }}
       - name: Upload Playwright report and traces

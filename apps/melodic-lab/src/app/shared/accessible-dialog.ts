@@ -1,4 +1,4 @@
-import { DialogConfig } from '@angular/cdk/dialog';
+import type { DialogConfig } from '@angular/cdk/dialog';
 
 export interface AccessibleDialogOptions<D = unknown> {
   ariaLabelledBy: string;
