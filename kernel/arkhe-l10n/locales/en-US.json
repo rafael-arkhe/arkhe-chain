@@ -97,6 +97,7 @@
   "http.error.AP2_ATTESTATION_REJECTED": "AP2 attestation rejected during cryptographic or constraint validation.",
   "http.error.AP2_CHALLENGE_FAILED": "Failed to issue AP2 cryptographic challenge.",
   "http.error.AP2_UPSTREAM_FAILED": "Failed to communicate with the external AP2 role service.",
+  "http.error.AP2_ROLE_UNCONFIGURED": "External AP2 role service is not configured (ARKHE_AP2_ROLE_URL unset).",
   "http.error.INVALID_CANDIDATE_BYTES_HEX": "Field candidate_bytes_hex must be valid hex.",
   "http.error.INVALID_TARGET_HEX": "Field target_hex must be 64 hexadecimal characters.",
   "http.error.INVALID_ACTION_INPUT_HEX": "Field action_input_hex must be valid hex.",

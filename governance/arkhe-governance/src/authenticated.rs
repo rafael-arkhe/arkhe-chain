@@ -9,6 +9,10 @@ impl<R> AuthenticatedResolver<R> {
     pub fn new(inner: R, context: Context) -> Self {
         Self { inner, context }
     }
+
+    pub fn inner(&self) -> &R {
+        &self.inner
+    }
 }
 impl<R: PolicyResolver> PolicyResolver for AuthenticatedResolver<R> {
     fn authenticated_context(&self, _: &WorkIntent, _: &PolicyBinding) -> Option<Context> {

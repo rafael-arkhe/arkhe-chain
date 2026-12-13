@@ -2,6 +2,7 @@
 //! - Prometheus `/metrics` exposition
 //! - `/readyz` readiness probe with PostgreSQL connectivity check
 //! - W3C `traceparent` distributed trace propagation
+//! - `POST /v1/auth/tokens` stateless short-lived `CallerToken` minting
 //! - `POST /v1/auth/revoke` distributed token revocation
 //! - `GET /v1/billing/plans` static Stripe Payment Links with tenant `client_reference_id`
 //! - `GET /v1/billing/portal` static Stripe Customer Portal login URL
@@ -168,11 +169,50 @@ pub async fn http_metrics_middleware(
 
 use crate::AppState;
 
+/// Redacted wrapper for the operator Ed25519 signing seed used exclusively
+/// on the server to mint short-lived [`arkhe_platform::CallerToken`] credentials.
+#[derive(Clone)]
+pub struct OperatorSigningSeed([u8; 32]);
+
+impl OperatorSigningSeed {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn from_hex(raw: &str) -> anyhow::Result<Self> {
+        Ok(Self(arkhe_platform::parse_signing_seed_hex(raw)?))
+    }
+
+    pub fn load_file(path: &std::path::Path) -> anyhow::Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        Self::from_hex(&content)
+    }
+
+    pub fn as_bytes(&self) -> [u8; 32] {
+        self.0
+    }
+
+    pub fn public_key_hex(&self) -> String {
+        hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&self.0)
+                .verifying_key()
+                .to_bytes(),
+        )
+    }
+}
+
+impl std::fmt::Debug for OperatorSigningSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OperatorSigningSeed([REDACTED])")
+    }
+}
+
 /// Optional managed-cloud components attached to [`AppState`].
 #[derive(Clone, Default)]
 pub struct CloudState {
     pub oidc: Option<arkhe_platform::OidcConfig>,
     pub kms_keyring: Option<arkhe_platform::KmsKeyRing>,
+    pub caller_token_signing_seed: Option<OperatorSigningSeed>,
     pub revocations: Option<Arc<arkhe_platform::RevocationList>>,
     pub rate_limiter: Option<Arc<arkhe_platform::TenantRateLimiter>>,
     pub stripe_billing: Option<arkhe_platform::StripeBillingConfig>,
@@ -451,9 +491,292 @@ pub async fn metrics_http(State(state): State<AppState>) -> axum::response::Resp
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct MintTokenRequest {
+    #[serde(default)]
+    pub seat: Option<String>,
+    pub subject: String,
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default)]
+    pub ttl_seconds: Option<i64>,
+}
+
+/// `POST /v1/auth/tokens`: mint a short-lived Ed25519-signed [`arkhe_platform::CallerToken`]
+/// using the active key in [`arkhe_platform::KmsKeyRing`] (or legacy `CallerAuthKey`).
+pub async fn mint_caller_token_http(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MintTokenRequest>,
+) -> axum::response::Response {
+    let locale = crate::http_error::resolve_locale(&headers);
+    let traceparent = resolve_traceparent(&headers);
+
+    let caller = match crate::authenticate_request(&state, &headers) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            state
+                .cloud
+                .metrics
+                .auth_rejected_missing
+                .fetch_add(1, Ordering::Relaxed);
+            return crate::http_error::HttpApiError::new(
+                StatusCode::UNAUTHORIZED,
+                locale,
+                "AUTH_REQUIRED",
+                "verify.error.AUTH_REQUIRED",
+            )
+            .with_header("traceparent", &traceparent)
+            .into_response();
+        }
+        Err(err) => {
+            return err.with_header("traceparent", &traceparent).into_response();
+        }
+    };
+
+    let Some(signing_seed) = &state.cloud.caller_token_signing_seed else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "code": "TOKEN_MINTING_DISABLED",
+                "error": "a emissão de CallerToken não está configurada neste serviço"
+            })),
+        )
+            .into_response();
+    };
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let derived_pub = signing_seed.public_key_hex();
+    let kid = if let Some(ring) = &state.cloud.kms_keyring {
+        match ring.active_key() {
+            Ok(active) => {
+                if active.public_key_hex != derived_pub {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "code": "SIGNING_KEY_MISMATCH",
+                            "error": "a semente Ed25519 configurada não corresponde à chave ativa no KmsKeyRing"
+                        })),
+                    )
+                        .into_response();
+                }
+                if now_unix < active.created_at || now_unix >= active.expires_at {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "code": "ACTIVE_KEY_EXPIRED",
+                            "error": "a chave ativa no KmsKeyRing está fora da janela de validade"
+                        })),
+                    )
+                        .into_response();
+                }
+                Some(active.kid.clone())
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "code": "KMS_KEYRING_INVALID",
+                        "error": format!("falha ao resolver chave ativa do KmsKeyRing: {err}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else if let Some(auth_key) = &state.caller_auth {
+        if auth_key.public_key_hex != derived_pub {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "code": "SIGNING_KEY_MISMATCH",
+                    "error": "a semente Ed25519 configurada não corresponde à chave pública CallerAuthKey"
+                })),
+            )
+                .into_response();
+        }
+        None
+    } else {
+        None
+    };
+
+    let seat = req
+        .seat
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(caller.seat.as_str())
+        .to_string();
+
+    let is_operator = caller
+        .roles
+        .iter()
+        .any(|r| matches!(r.as_str(), "operator" | "admin" | "owner"));
+    if seat != caller.seat && !is_operator {
+        state
+            .cloud
+            .metrics
+            .auth_rejected_cross_seat
+            .fetch_add(1, Ordering::Relaxed);
+        return crate::http_error::HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "SEAT_MISMATCH",
+            "verify.error.SEAT_MISMATCH",
+        )
+        .with_header("traceparent", &traceparent)
+        .into_response();
+    }
+
+    if let Some(platform) = &state.platform {
+        if arkhe_platform::require_active(&platform.seats, &seat).is_err() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "code": "SEAT_INACTIVE",
+                    "error": "o assento solicitado não está ativo"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let ttl_seconds = req
+        .ttl_seconds
+        .unwrap_or(arkhe_platform::DEFAULT_CALLER_TOKEN_TTL_SECONDS);
+    if let Err(err) = arkhe_platform::validate_caller_token_ttl(ttl_seconds) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "code": "INVALID_TTL",
+                "error": format!("validade (ttl_seconds) inválida: {err}")
+            })),
+        )
+            .into_response();
+    }
+
+    let requested_scopes = req
+        .scopes
+        .unwrap_or_else(|| vec!["verify:read".to_string()]);
+    let scopes = match arkhe_platform::validate_caller_token_scopes(&requested_scopes) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "code": "INVALID_SCOPE",
+                    "error": format!("escopos inválidos: {err}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let subject = req.subject.trim();
+    if subject.is_empty() || subject.len() > 128 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "code": "INVALID_SUBJECT",
+                "error": "o identificador (subject) deve ter entre 1 e 128 caracteres"
+            })),
+        )
+            .into_response();
+    }
+
+    let nonce = arkhe_platform::generate_caller_token_nonce();
+    let expires_at = now_unix.saturating_add(ttl_seconds);
+    let token = match arkhe_platform::sign_caller_token_with_scopes(
+        &seat,
+        subject,
+        now_unix,
+        expires_at,
+        &nonce,
+        &scopes,
+        signing_seed.as_bytes(),
+    ) {
+        Ok(tok) => tok,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "code": "INVALID_TOKEN_REQUEST",
+                    "error": format!("não foi possível assinar o CallerToken: {err}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let bearer = match arkhe_platform::encode_caller_token_bearer(&token) {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "code": "TOKEN_ENCODING_ERROR",
+                    "error": format!("falha ao codificar CallerToken: {err}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut resp = (
+        StatusCode::CREATED,
+        Json(json!({
+            "schema": token.schema,
+            "token": bearer,
+            "token_type": "Bearer",
+            "kid": kid,
+            "seat": token.seat,
+            "subject": token.subject,
+            "scopes": token.scopes,
+            "nonce": token.nonce,
+            "issued_at": token.issued_at,
+            "expires_at": token.expires_at,
+            "ttl_seconds": ttl_seconds,
+        })),
+    )
+        .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+        resp.headers_mut().insert("traceparent", hv);
+    }
+    resp
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RevokeRequest {
     pub token_id: String,
     pub expires_at: i64,
+}
+
+async fn persist_revoked_token(
+    pool: &sqlx::PgPool,
+    tenant_id: &str,
+    token_id: &str,
+    expires_at_unix: i64,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO revoked_tokens (token_id, tenant_id, expires_at) \
+         VALUES ($1, $2, to_timestamp($3::double precision)) \
+         ON CONFLICT (token_id) DO UPDATE SET expires_at = EXCLUDED.expires_at",
+    )
+    .bind(token_id)
+    .bind(tenant_id)
+    .bind(expires_at_unix as f64)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// `POST /v1/auth/revoke`: revoke a token `jti` or `nonce` across the service.
@@ -487,6 +810,18 @@ pub async fn revoke_token_http(
         )
             .into_response();
     }
+    if let (Some(pool), Some(caller)) = (&state.pool, authenticated) {
+        let tenant_id = caller.tenant.unwrap_or(caller.seat);
+        if let Err(err) =
+            persist_revoked_token(pool, &tenant_id, &req.token_id, req.expires_at).await
+        {
+            tracing::warn!(
+                token_id = %req.token_id,
+                error = %err,
+                "failed to persist revoked token to PostgreSQL revoked_tokens table"
+            );
+        }
+    }
     (
         StatusCode::OK,
         Json(json!({"revoked": true, "token_id": req.token_id})),
@@ -514,6 +849,9 @@ async fn require_authenticated_tenant(
             return Err((err.status, err.code));
         }
     };
+    if !caller.scopes.is_empty() && !caller.scopes.iter().any(|s| s == "billing:read") {
+        return Err((StatusCode::FORBIDDEN, "INSUFFICIENT_SCOPE"));
+    }
     let tenant_id = caller.tenant.unwrap_or(caller.seat);
     Ok(tenant_id)
 }

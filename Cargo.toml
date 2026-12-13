@@ -70,6 +70,7 @@ members = [
   "integration/arkhe-federation-proto",
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
+  "apps/arkhe-custody",
   "formal/arkhe-tla-trace",
 ]
 

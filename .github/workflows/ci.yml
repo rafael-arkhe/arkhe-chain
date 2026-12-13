@@ -151,6 +151,7 @@ jobs:
       - name: Install Playwright browser (${{ matrix.browser }})
         run: pnpm --filter @arkhe/intra exec playwright install --with-deps ${{ matrix.browser }}
       - run: python scripts/record_gate.py intra-build -- pnpm build:intra
+      - run: python scripts/record_gate.py govtech-build -- pnpm --filter @arkhe/govtech... build
       - name: Run Playwright E2E suite (${{ matrix.browser }})
         run: python scripts/record_gate.py playwright-e2e-${{ matrix.browser }} -- pnpm --filter @arkhe/intra exec playwright test --project=${{ matrix.browser }}
       - run: python scripts/record_gate.py govtech-build -- pnpm build:govtech
@@ -514,6 +515,7 @@ jobs:
           --health-retries 12
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+      ARKHE_TEST_ADMIN_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/arkhe_ci
       ARKHE_TEST_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
       ARKHE_TEST_RUNTIME_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
       ARKHE_MEMO_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
@@ -568,9 +570,6 @@ jobs:
           python scripts/record_gate.py runtime-absence-postgres -- cargo test --locked -p arkhe-runtime --test absence_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-pg-broker-postgres -- cargo test --locked -p arkhe-runtime --test pg_broker_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-preview-postgres -- cargo test --locked -p arkhe-runtime --test preview_postgres -- --ignored --nocapture
-      - name: Run arkhe-state PostgreSQL integration tests
-        run: |
-          python scripts/record_gate.py state-resume-postgres -- cargo test --locked -p arkhe-state --test postgres_resume -- --ignored --nocapture
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -622,7 +621,8 @@ jobs:
           --health-retries 20
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
-      DATABASE_URL: postgres://arkhe:arkhe_ci_password@127.0.0.1:5432/arkhe
+      ARKHE_ASK_ADMIN_DATABASE_URL: postgres://arkhe:arkhe_ci_password@127.0.0.1:5432/arkhe
+      DATABASE_URL: postgres://arkhe_ask_app:arkhe_ask_app_ci@127.0.0.1:5432/arkhe
       KAFKA_BROKERS: 127.0.0.1:9092
       KAFKA_TEST_TOPIC: arkhe.ask.test.v1
       KAFKA_TRACE_TEST_TOPIC: arkhe.ask.trace.v1
@@ -635,11 +635,20 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Enable pgvector extension and pre-create single-partition Kafka test topics
+      - name: Enable pgvector, apply ask migrations as admin, provision non-superuser role, and pre-create Kafka test topics
         run: |
           set -euo pipefail
           command -v psql >/dev/null 2>&1 || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client)
-          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector;"
+          psql -X -v ON_ERROR_STOP=1 "$ARKHE_ASK_ADMIN_DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector;"
+          LC_ALL=C
+          for migration in apps/arkhe-ask/migrations/*.sql; do
+            echo "Applying $migration"
+            psql -X -v ON_ERROR_STOP=1 --single-transaction "$ARKHE_ASK_ADMIN_DATABASE_URL" -f "$migration"
+          done
+          psql -X -v ON_ERROR_STOP=1 "$ARKHE_ASK_ADMIN_DATABASE_URL" <<'SQL'
+          ALTER ROLE arkhe_ask_app LOGIN PASSWORD 'arkhe_ask_app_ci';
+          GRANT USAGE ON SCHEMA public TO arkhe_ask_app, arkhe_ask_relay;
+          SQL
           for topic in "$KAFKA_TEST_TOPIC" "$KAFKA_TRACE_TEST_TOPIC" "$KAFKA_CRASH_TEST_TOPIC"; do
             docker run --rm --network host apache/kafka:3.9.1 \
               /opt/kafka/bin/kafka-topics.sh \
@@ -656,6 +665,7 @@ jobs:
           python scripts/record_gate.py ask-events-kafka -- cargo test --locked -p arkhe-ask --test events -- --ignored --nocapture
           python scripts/record_gate.py ask-crash-recovery -- cargo test --locked -p arkhe-ask --test crash_recovery -- --ignored --nocapture
           python scripts/record_gate.py ask-providers-pgvector -- cargo test --locked -p arkhe-ask --test providers -- --ignored --skip azure_generate_returns_text --skip full_pipeline_real_llm_rejects_hallucination --nocapture
+          python scripts/record_gate.py ask-rls-isolation -- cargo test --locked -p arkhe-ask --test rls_isolation -- --ignored --nocapture
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

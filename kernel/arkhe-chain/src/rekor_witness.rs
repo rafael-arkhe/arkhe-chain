@@ -8,7 +8,15 @@
 use crate::error::ChainError;
 use crate::rfc6962::{hash_leaf, verify_inclusion_proof};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+use p256::ecdsa::{DerSignature, SigningKey};
+use p256::pkcs8::EncodePublicKey as _;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Default public Rekor instance (`rekor.sigstore.dev` shard 0).
 pub const DEFAULT_REKOR_ORIGIN: &str = "rekor.sigstore.dev - 1193050959916656506";
@@ -126,6 +134,281 @@ pub fn verify_recorded_witness(
     witness: &RekorInclusionWitness,
 ) -> Result<(), ChainError> {
     verify_recorded_witness_rekor_log(bundle_digest, witness)
+}
+
+/// Strictly verifies a live Rekor `hashedrekord` inclusion witness against the
+/// pinned Sigstore trusted root, rejecting unsigned/synthetic witnesses and
+/// enforcing that the `hashedrekord` entry body commits to `bundle_digest`.
+pub fn verify_live_witness_rekor_log(
+    bundle_digest: &[u8; 32],
+    witness: &RekorInclusionWitness,
+) -> Result<(), ChainError> {
+    if &witness.anchored_digest != bundle_digest {
+        return Err(ChainError::ExternalAnchorRekor("digest"));
+    }
+    if hashedrekord_sha256_digest(&witness.leaf_body)? != *bundle_digest {
+        return Err(ChainError::ExternalAnchorRekor("body-digest"));
+    }
+    if witness.tree_size == 0 || witness.log_index >= witness.tree_size {
+        return Err(ChainError::ExternalAnchorRekor("index"));
+    }
+    verify_checkpoint_envelope(
+        &witness.checkpoint_envelope,
+        &witness.log_origin,
+        witness.tree_size,
+        &witness.root_hash,
+    )?;
+    if witness.root_hash != decode_checkpoint_root(&witness.checkpoint_envelope)? {
+        return Err(ChainError::ExternalAnchorRekor("checkpoint"));
+    }
+    let leaf_hash = hash_leaf(&witness.leaf_body);
+    if !verify_inclusion_proof(
+        &leaf_hash,
+        witness.log_index,
+        witness.tree_size,
+        &witness.sibling_hashes,
+        &witness.root_hash,
+    ) {
+        return Err(ChainError::ExternalAnchorRekor("inclusion"));
+    }
+    crate::rekor_trust::verify_live_witness_log_signatures(witness)?;
+    Ok(())
+}
+
+/// Build a Rekor `hashedrekord` v0.0.1 submission body containing ONLY the
+/// 32-byte SHA-256 checkpoint digest, its DER ECDSA P-256 prehash signature,
+/// and the PEM-encoded SPKI public key. Never transmits raw user data.
+pub fn build_hashedrekord_submission(
+    digest: &[u8; 32],
+    signing_key: &SigningKey,
+) -> Result<serde_json::Value, ChainError> {
+    let der_sig: DerSignature = signing_key
+        .sign_prehash(digest)
+        .map_err(|_| ChainError::ExternalAnchorRekor("sign"))?;
+    let spki_der = signing_key
+        .verifying_key()
+        .to_public_key_der()
+        .map_err(|_| ChainError::ExternalAnchorRekor("pubkey"))?;
+    let pubkey_pem = encode_spki_pem(spki_der.as_bytes());
+    Ok(serde_json::json!({
+        "apiVersion": "0.0.1",
+        "kind": "hashedrekord",
+        "spec": {
+            "data": {
+                "hash": {
+                    "algorithm": "sha256",
+                    "value": hex::encode(digest),
+                }
+            },
+            "signature": {
+                "content": STANDARD.encode(der_sig.as_bytes()),
+                "publicKey": {
+                    "content": STANDARD.encode(pubkey_pem.as_bytes()),
+                }
+            }
+        }
+    }))
+}
+
+fn encode_spki_pem(der: &[u8]) -> String {
+    let b64 = STANDARD.encode(der);
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        pem.push('\n');
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    pem
+}
+
+/// Persistence interface for verified [`RekorInclusionWitness`] records.
+pub trait RekorWitnessStore: Send + Sync {
+    fn persist(&self, digest: &[u8; 32], witness: &RekorInclusionWitness)
+        -> Result<(), ChainError>;
+    fn load(&self, digest: &[u8; 32]) -> Result<Option<RekorInclusionWitness>, ChainError>;
+}
+
+/// Atomic filesystem store for verified [`RekorInclusionWitness`] JSON records.
+#[derive(Debug, Clone)]
+pub struct FileRekorWitnessStore {
+    dir: PathBuf,
+}
+
+impl FileRekorWitnessStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    pub fn path_for(&self, digest: &[u8; 32]) -> PathBuf {
+        self.dir.join(format!("{}.rekor.json", hex::encode(digest)))
+    }
+}
+
+impl RekorWitnessStore for FileRekorWitnessStore {
+    fn persist(
+        &self,
+        digest: &[u8; 32],
+        witness: &RekorInclusionWitness,
+    ) -> Result<(), ChainError> {
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|_| ChainError::ExternalAnchorRekor("store-io"))?;
+        let bytes = serde_json::to_vec_pretty(witness)
+            .map_err(|_| ChainError::ExternalAnchorRekor("store-serialize"))?;
+        let target = self.path_for(digest);
+        crate::persist::write_atomic(&target, &bytes)
+            .map_err(|_| ChainError::ExternalAnchorRekor("store-io"))?;
+        Ok(())
+    }
+
+    fn load(&self, digest: &[u8; 32]) -> Result<Option<RekorInclusionWitness>, ChainError> {
+        let target = self.path_for(digest);
+        if !target.exists() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&target)
+            .map_err(|_| ChainError::ExternalAnchorRekor("store-io"))?;
+        let witness: RekorInclusionWitness = serde_json::from_slice(&bytes)
+            .map_err(|_| ChainError::ExternalAnchorRekor("store-deserialize"))?;
+        Ok(Some(witness))
+    }
+}
+
+/// Async submitter interface for anchoring 32-byte checkpoint digests into Sigstore Rekor.
+pub trait RekorSubmitter: Send + Sync {
+    fn submit_digest<'a>(
+        &'a self,
+        digest: &'a [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = Result<RekorInclusionWitness, ChainError>> + Send + 'a>>;
+}
+
+/// Live HTTP submitter for Sigstore Rekor `hashedrekord` entries.
+///
+/// Submits strictly a 32-byte SHA-256 digest (`POST /api/v1/log/entries`),
+/// handles `409 Conflict` idempotent lookups via `Location`, verifies the
+/// returned inclusion proof and checkpoint/SET signatures offline against the
+/// pinned Sigstore `TrustedRoot`, and optionally persists the verified witness.
+pub struct HttpRekorSubmitter {
+    base_url: String,
+    log_origin: String,
+    signing_key: SigningKey,
+    client: reqwest::Client,
+    store: Option<Arc<dyn RekorWitnessStore>>,
+}
+
+impl HttpRekorSubmitter {
+    pub fn new(
+        base_url: impl Into<String>,
+        log_origin: impl Into<String>,
+        signing_key: SigningKey,
+    ) -> Result<Self, ChainError> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|_| ChainError::ExternalAnchorRekor("http-client"))?;
+        Ok(Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            log_origin: log_origin.into(),
+            signing_key,
+            client,
+            store: None,
+        })
+    }
+
+    /// Construct a submitter from a 32-byte P-256 private scalar.
+    pub fn from_secret_bytes(
+        base_url: impl Into<String>,
+        log_origin: impl Into<String>,
+        secret_bytes: &[u8; 32],
+    ) -> Result<Self, ChainError> {
+        let signing_key = SigningKey::from_slice(secret_bytes)
+            .map_err(|_| ChainError::ExternalAnchorRekor("signing-key"))?;
+        Self::new(base_url, log_origin, signing_key)
+    }
+
+    pub fn with_store(mut self, store: Arc<dyn RekorWitnessStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn with_file_store(mut self, dir: impl AsRef<Path>) -> Self {
+        self.store = Some(Arc::new(FileRekorWitnessStore::new(dir.as_ref())));
+        self
+    }
+
+    pub async fn submit_checkpoint_digest(
+        &self,
+        digest: &[u8; 32],
+    ) -> Result<RekorInclusionWitness, ChainError> {
+        let payload = build_hashedrekord_submission(digest, &self.signing_key)?;
+        let entries_url = format!("{}/api/v1/log/entries", self.base_url);
+        let resp = self
+            .client
+            .post(&entries_url)
+            .header("Accept", "application/json")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|_| ChainError::ExternalAnchorRekor("http-send"))?;
+
+        let status = resp.status();
+        let entry_bytes = if status == reqwest::StatusCode::CREATED
+            || status == reqwest::StatusCode::OK
+        {
+            resp.bytes()
+                .await
+                .map_err(|_| ChainError::ExternalAnchorRekor("http-body"))?
+                .to_vec()
+        } else if status == reqwest::StatusCode::CONFLICT {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or(ChainError::ExternalAnchorRekor("conflict-no-location"))?;
+            let fetch_url = if location.starts_with("http://") || location.starts_with("https://") {
+                location.to_string()
+            } else {
+                format!("{}/{}", self.base_url, location.trim_start_matches('/'))
+            };
+            let existing = self
+                .client
+                .get(&fetch_url)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|_| ChainError::ExternalAnchorRekor("http-fetch"))?;
+            if !existing.status().is_success() {
+                return Err(ChainError::ExternalAnchorRekor("http-status"));
+            }
+            existing
+                .bytes()
+                .await
+                .map_err(|_| ChainError::ExternalAnchorRekor("http-body"))?
+                .to_vec()
+        } else {
+            return Err(ChainError::ExternalAnchorRekor("http-status"));
+        };
+
+        let witness = witness_from_rekor_entry_json(
+            digest,
+            &self.base_url,
+            &self.log_origin,
+            &entry_bytes,
+        )?;
+        verify_live_witness_rekor_log(digest, &witness)?;
+        if let Some(store) = &self.store {
+            store.persist(digest, &witness)?;
+        }
+        Ok(witness)
+    }
+}
+
+impl RekorSubmitter for HttpRekorSubmitter {
+    fn submit_digest<'a>(
+        &'a self,
+        digest: &'a [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = Result<RekorInclusionWitness, ChainError>> + Send + 'a>> {
+        Box::pin(self.submit_checkpoint_digest(digest))
+    }
 }
 
 fn verify_checkpoint_envelope(
@@ -355,5 +638,168 @@ mod tests {
             verify_recorded_witness(&bad, &witness),
             Err(ChainError::ExternalAnchorRekor("digest"))
         );
+    }
+
+    struct MockRekorSigner;
+    impl RekorEntrySigner for MockRekorSigner {
+        fn sign_hashedrekord_digest(
+            &self,
+            artifact_sha256: &[u8; 32],
+        ) -> Result<(String, String), ChainError> {
+            let sig_b64 = STANDARD.encode(artifact_sha256);
+            let pem = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest\n-----END PUBLIC KEY-----\n";
+            Ok((sig_b64, STANDARD.encode(pem.as_bytes())))
+        }
+    }
+
+    #[test]
+    fn http_rekor_submitter_submits_hashedrekord_and_verifies_witness() {
+        use p256::ecdsa::{signature::Signer as _, Signature, SigningKey};
+        use sha2::{Digest, Sha256};
+
+        let digest = [0xab; 32];
+        let log_key = SigningKey::from_bytes((&[0x42u8; 32]).into()).unwrap();
+        let log_vk = log_key.verifying_key();
+        let sec1 = log_vk.to_sec1_point(false);
+        const P256_SPKI_PREFIX: [u8; 26] = [
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+        ];
+        let mut spki_der = Vec::with_capacity(26 + sec1.as_bytes().len());
+        spki_der.extend_from_slice(&P256_SPKI_PREFIX);
+        spki_der.extend_from_slice(sec1.as_bytes());
+        let log_id_bytes: [u8; 32] = Sha256::digest(&spki_der).into();
+        let log_id_hex = hex::encode(log_id_bytes);
+        let log_id_b64 = STANDARD.encode(log_id_bytes);
+        let pub_der_b64 = STANDARD.encode(&spki_der);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let origin = "rekor.arkhe.test";
+        let trusted_root_json = serde_json::json!({
+            "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+            "tlogs": [{
+                "baseUrl": base_url,
+                "hashAlgorithm": "SHA2_256",
+                "publicKey": {
+                    "rawBytes": pub_der_b64,
+                    "keyDetails": "PKIX_ECDSA_P256_SHA_256",
+                    "validFor": { "start": "2021-01-01T00:00:00Z" }
+                },
+                "logId": { "keyId": log_id_b64 }
+            }],
+            "certificateAuthorities": [],
+            "ctlogs": [],
+            "timestampAuthorities": []
+        })
+        .to_string();
+
+        let log_id_hex_srv = log_id_hex.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = std::io::Read::read(&mut sock, &mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let cl = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + cl);
+                    }
+                }
+                if let Some(total) = expected_total {
+                    if raw.len() >= total {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw);
+            let expected_sha256: [u8; 32] = Sha256::digest(digest).into();
+            assert!(req.starts_with("POST /api/v1/log/entries HTTP/1.1"));
+            assert!(req.contains("\"kind\":\"hashedrekord\""));
+            assert!(req.contains(&hex::encode(expected_sha256)));
+
+            let body_split = req.find("\r\n\r\n").unwrap();
+            let req_body = &req[body_split + 4..];
+            let body_b64 = STANDARD.encode(req_body.as_bytes());
+            let leaf_h = crate::rfc6962::hash_leaf(req_body.as_bytes());
+            let sibling = [0x33u8; 32];
+            let mut hasher = Sha256::new();
+            hasher.update([0x01u8]);
+            hasher.update(leaf_h);
+            hasher.update(sibling);
+            let root: [u8; 32] = hasher.finalize().into();
+
+            let note_body = format!("{origin}\n2\n{}\n", STANDARD.encode(root));
+            let ckpt_sig: Signature = log_key.sign(note_body.as_bytes());
+            let ckpt_sig_der = ckpt_sig.to_der();
+            let mut sig_blob = Vec::with_capacity(4 + ckpt_sig_der.as_bytes().len());
+            sig_blob.extend_from_slice(&log_id_bytes[..4]);
+            sig_blob.extend_from_slice(ckpt_sig_der.as_bytes());
+            let checkpoint = format!(
+                "{note_body}\n\u{2014} {origin} {}\n",
+                STANDARD.encode(&sig_blob)
+            );
+
+            let integrated_time = 1_770_000_000i64;
+            let set_payload = format!(
+                r#"{{"body":"{body_b64}","integratedTime":{integrated_time},"logID":"{log_id_hex_srv}","logIndex":0}}"#
+            );
+            let set_sig: Signature = log_key.sign(set_payload.as_bytes());
+            let set_b64 = STANDARD.encode(set_sig.to_der().as_bytes());
+
+            let resp_json = serde_json::json!({
+                "24296fb24b8ad77a0000000000000001": {
+                    "body": body_b64,
+                    "integratedTime": integrated_time,
+                    "logID": log_id_hex_srv,
+                    "logIndex": 0,
+                    "verification": {
+                        "signedEntryTimestamp": set_b64,
+                        "inclusionProof": {
+                            "logIndex": 0,
+                            "treeSize": 2,
+                            "rootHash": hex::encode(root),
+                            "hashes": [hex::encode(sibling)],
+                            "checkpoint": checkpoint
+                        }
+                    }
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                resp_json.len()
+            );
+            let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
+        });
+
+        let submitter = HttpRekorSubmitter::new(&base_url, origin)
+            .with_trusted_root_json(trusted_root_json.clone());
+        let witness = submitter
+            .submit_hashedrekord(&digest, &MockRekorSigner)
+            .unwrap();
+        verify_recorded_witness_with_root(&digest, &witness, &trusted_root_json).unwrap();
+        assert_eq!(witness.log_index, 0);
+        assert_eq!(witness.tree_size, 2);
+        assert!(witness.signed_entry_timestamp.is_some());
     }
 }

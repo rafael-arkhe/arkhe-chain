@@ -12,6 +12,7 @@ type RequestRow = { id: string; name: string; email: string; role: 'author' | 'r
 type Overview = { requests: RequestRow[]; invitations: { id: string; email: string; role: string; expiresAt: number; consumedAt: string | null }[] };
 type Invitation = { token: string; email: string; role: string; expiresAt: string };
 type CurrentCredential = User & { fingerprint: string; status: 'active' };
+type CredentialsTab = 'human' | 'api-tokens';
 export default function Credentials() {
   const client = useQueryClient();
   const [activeTab, setActiveTab] = useState<'human' | 'api-keys'>('human');
@@ -19,6 +20,7 @@ export default function Credentials() {
   const current = useQuery({ queryKey: ['credential-me'], queryFn: () => api<CurrentCredential>('credentials/me') });
   const owner = user.data?.role === 'owner';
   const overview = useQuery({ queryKey: ['credentials'], queryFn: () => api<Overview>('credentials'), enabled: owner });
+  const [activeTab, setActiveTab] = useState<CredentialsTab>('human');
   const [invite, setInvite] = useState<Invitation | null>(null), [busy, setBusy] = useState(false), [error, setError] = useState(''), [success, setSuccess] = useState(''), [copied, setCopied] = useState(false);
   const [selected, setSelected] = useState('');
   const [showInvite, setShowInvite] = useState(false);
