@@ -158,10 +158,12 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(verdict.exit_code());
         }
         Command::Serve { bind } => {
-            let telemetry =
-                arkhe_telemetry::init("arkhe-provenance-mcp", "info,arkhe_provenance_mcp=info")
-                    .await
-                    .map_err(anyhow::Error::msg)?;
+            let telemetry = arkhe_platform::telemetry::init(
+                "arkhe-provenance-mcp",
+                "info,arkhe_provenance_mcp=info",
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
             let pool = connect_if_configured().await?;
             let platform = match std::env::var("ARKHE_SEATS") {
                 Ok(path) if !path.is_empty() => {
@@ -416,19 +418,17 @@ async fn main() -> anyhow::Result<()> {
                         stripe_client,
                         billing_ledger,
                         api_keys: std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new()),
-                        metrics: std::sync::Arc::new(
-                            arkhe_provenance_mcp::MetricsRegistry::default(),
-                        ),
+                        metrics: std::sync::Arc::clone(&metrics),
                     },
                 }),
             )
-            .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
+            .with_graceful_shutdown(arkhe_platform::telemetry::shutdown_signal())
             .await?;
             let _ = worker_shutdown_tx.send(true);
             if let Some(handle) = worker_handle {
                 let _ = handle.await;
             }
-            telemetry.shutdown().await;
+            arkhe_platform::telemetry::shutdown(telemetry).await;
         }
         Command::Mcp => serve_stdio()?,
     }

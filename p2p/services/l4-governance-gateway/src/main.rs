@@ -8,13 +8,10 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
-    let telemetry = arkhe_telemetry::init(
-        "l4-governance-gateway",
-        "info,l4_governance_gateway=info",
-    )
-    .await
-    .expect("falha ao inicializar telemetria");
-
+    let telemetry =
+        arkhe_telemetry::init("l4-governance-gateway", "info,l4_governance_gateway=info")
+            .await
+            .expect("falha ao inicializar telemetria do gateway L4");
     let gateway_id =
         env::var("ARKHE_GATEWAY_ID").unwrap_or_else(|_| "l4-governance-gateway-1".to_string());
     let listen_addr =
@@ -48,7 +45,7 @@ async fn main() {
             .expect("falha ao inicializar L4GatewayService"),
     );
 
-    let router = arkhe_telemetry::instrument(build_router(HttpGatewayState {
+    let router = arkhe_telemetry::http::instrument(build_router(HttpGatewayState {
         service,
         bearer_token,
     }));
@@ -64,5 +61,5 @@ async fn main() {
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await
         .expect("erro fatal no servidor HTTP do gateway L4");
-    telemetry.shutdown().await;
+    arkhe_telemetry::shutdown(telemetry).await;
 }

@@ -85,8 +85,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         PgWormGraph::migrate(&env::var("DATABASE_URL")?)
             .await
             .map_err(std::io::Error::other)?;
-        tracing::info!("arkhe-sql migrations applied and checksums verified");
-        telemetry.shutdown().await;
+        tracing::info!(
+            service = "arkhe-runtime",
+            "arkhe-sql migrations applied and checksums verified"
+        );
+        arkhe_telemetry::shutdown(telemetry).await;
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("audit-expectation") {
@@ -264,7 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((gov_state, gov_router)) => {
             tracing::info!(
                 kill_switch_engaged = gov_state.is_kill_switch_engaged().unwrap_or(true),
-                "mounted /v1/governed/* single-node SQLite gateway"
+                "Mounted /v1/governed/* single-node SQLite gateway (OS process isolation remains a deployment obligation)"
             );
             let _mirror_worker =
                 arkhe_runtime::governed_gateway::spawn_mirror_replay_worker(Arc::clone(&gov_state));
@@ -277,7 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
-    let app = arkhe_telemetry::instrument_layers(app);
+    let app = arkhe_telemetry::http::instrument(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
@@ -290,6 +293,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await?;
-    telemetry.shutdown().await;
+    arkhe_telemetry::shutdown(telemetry).await;
     Ok(())
 }

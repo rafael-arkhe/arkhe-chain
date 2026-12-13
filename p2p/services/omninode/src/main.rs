@@ -1,29 +1,37 @@
+use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthState};
 use omninode_service::server::OmniNodeServer;
 use omninode_service::storage::ChunkStorage;
+use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    let telemetry = arkhe_telemetry::init("omninode", "info,omninode=info,omninode_service=info")
+    let telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
         .await
-        .expect("falha ao inicializar telemetria");
-    tracing::info!("iniciando serviço Arkhe OmniNode");
+        .expect("falha ao inicializar telemetria do OmniNode");
+    tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
+    let metrics_addr: SocketAddr = std::env::var("OMNINODE_METRICS_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9101".into())
+        .parse()
+        .expect("OMNINODE_METRICS_ADDR must be a valid SocketAddr");
+    if let Err(err) = arkhe_observability::spawn_metrics_http_server(metrics_addr, "omninode").await
+    {
+        tracing::error!(
+            service = "omninode",
+            error = %err,
+            "Erro ao iniciar endpoint /metrics do OmniNode"
+        );
+    }
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, 9001);
-    tracing::info!(port = 9001, "servidor OmniNode inicializado");
-    let mut exit_code = 0;
-    tokio::select! {
-        _ = arkhe_telemetry::shutdown_signal() => {
-            tracing::info!("servidor OmniNode encerrando por sinal");
-        }
-        res = server.run() => {
-            if let Err(err) = res {
-                tracing::error!(error = %err, "erro ao executar servidor OmniNode");
-                exit_code = 1;
-            }
-        }
-    }
-    telemetry.shutdown().await;
-    if exit_code != 0 {
-        std::process::exit(exit_code);
+    health_state.set_ready(true);
+    tracing::info!(
+        service = "omninode",
+        port = 9001,
+        "Servidor OmniNode inicializado"
+    );
+    if let Err(err) = server.run().await {
+        health_state.set_ready(false);
+        tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
+        std::process::exit(1);
     }
 }
