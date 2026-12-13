@@ -543,14 +543,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence: &E,
     ) -> AuthorizationDecision {
-        let now = u64::try_from(intent.claimed_created_at).unwrap_or(0);
-        if self.enforce_capability_gate {
-            if let GateDecision::Deny { reason } = self.check_work_capability(intent, now) {
-                return AuthorizationDecision::Reject {
-                    reason: format!("capability gate denied: {reason:?}"),
-                };
-            }
-        }
         if self.resolver.review_routing_required(intent, policy) {
             return AuthorizationDecision::Reject {
                 reason: "policy requires review routing".into(),
@@ -562,6 +554,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy,
             evidence,
             &agi_gate::AgiAuthorizationMetrics::default(),
+            None,
         )
         .await
     }
@@ -613,15 +606,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
         };
-        if self.enforce_capability_gate {
-            let now_u64 = match u64::try_from(now) {
-                Ok(ts) => ts,
-                Err(_) => return reject("capability gate denied: negative timestamp"),
-            };
-            if let GateDecision::Deny { reason } = self.check_work_capability(intent, now_u64) {
-                return reject(&format!("capability gate denied: {reason:?}"));
-            }
-        }
         if decision.verdict == ReviewVerdict::AutoReject {
             return reject("review router rejected proposal");
         }
@@ -690,6 +674,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy,
             evidence,
             &agi_gate::AgiAuthorizationMetrics::default(),
+            Some(now),
         )
         .await
     }
@@ -701,6 +686,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence: &E,
         _metrics: &agi_gate::AgiAuthorizationMetrics,
+        now: Option<i64>,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
@@ -884,7 +870,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy,
             proof_digest,
             formal_digest,
-            None,
+            now,
         )
     }
 

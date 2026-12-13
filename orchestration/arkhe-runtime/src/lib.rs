@@ -27,6 +27,7 @@ pub mod cognition_bridge;
 pub mod cognitive_advisory;
 pub mod control_plane;
 pub mod exec_dispatch;
+pub mod federation;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]
