@@ -21,7 +21,8 @@ required-features = ["mmr"]
 default = ["gate", "mmr", "ethercat", "perception"]
 gate = ["dep:arkhe-core", "dep:arkhe-kernel", "dep:arkhe-governance"]
 mmr = ["dep:arkhe-verify-core"]
-ethercat = ["dep:arkhe-ethercat-bus", "dep:arkhe-barrier", "dep:ed25519-dalek"]
+ethercat = ["dep:arkhe-ethercat-bus", "dep:arkhe-barrier"]
+dev-auth = ["ethercat", "dep:ed25519-dalek"]
 perception = ["dep:arkhe-perception"]
 
 [dependencies]
@@ -35,3 +36,6 @@ arkhe-perception = { path = "../../../cognition/arkhe-perception", optional = tr
 ed25519-dalek = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
