@@ -1,9 +1,12 @@
-/* Unified light-mode design tokens for all Arkhe surfaces (Core, Enterprise, GovTech, E02 Audit).
+/* Unified light- and dark-mode design tokens for all Arkhe surfaces
+ * (Core, Enterprise, GovTech, E02 Audit, Preflight, Melodic Lab, Site, UI, Solana).
  * Local-only font stacks: zero remote CDN or font requests to preserve strict offline CSP. */
 :root {
-  /* Canonical light-mode palette */
+  color-scheme: light;
+
+  /* Canonical light-mode palette (single source of truth; resolves --arkhe-surface & --arkhe-border) */
   --arkhe-bg: #f7f9fc;
-  --arkhe-surface: #f7f9fc;
+  --arkhe-surface: #ffffff;
   --arkhe-surface-lowest: #ffffff;
   --arkhe-surface-low: #f2f4f7;
   --arkhe-surface-container: #eceef1;
@@ -36,31 +39,77 @@
   --arkhe-warning-soft: #fffbeb;
   --arkhe-warning-border: #fde68a;
 
+  /* Semantic status tokens (WCAG AA on light surfaces) */
+  --arkhe-pass: #047857;
+  --arkhe-pass-bg: #ecfdf5;
+  --arkhe-pass-border: #a7f3d0;
+  --arkhe-fail: #b91c1c;
+  --arkhe-fail-bg: #fef2f2;
+  --arkhe-fail-border: #fecaca;
+  --arkhe-inconclusive: #92400e;
+  --arkhe-inconclusive-bg: #fffbeb;
+  --arkhe-inconclusive-border: #fde68a;
+
   --arkhe-on-surface: #191c1e;
   --arkhe-on-surface-variant: #434655;
+  --arkhe-text-primary: var(--arkhe-on-surface);
+  --arkhe-text-secondary: var(--arkhe-on-surface-variant);
+  --arkhe-text-muted: #5c647a;
   --arkhe-outline: #737686;
   --arkhe-outline-variant: #c3c6d7;
   --arkhe-border: #dce2ec;
+  --arkhe-border-strong: #c3c6d7;
   --arkhe-input-border: #64748b;
   --arkhe-focus-ring: #7c3aed;
   --arkhe-focus-halo: #ffffff;
 
+  /* Shared sidebar geometry (fixed across surfaces) */
+  --arkhe-sidebar-bg: #131b2e;
+  --arkhe-sidebar-surface: #232c42;
+  --arkhe-sidebar-surface-hover: #2f3954;
+  --arkhe-sidebar-border: #3f465c;
+  --arkhe-sidebar-text: #ffffff;
+  --arkhe-sidebar-muted: #bec6e0;
+  --arkhe-sidebar-width: 240px;
+  --arkhe-topbar-height: 68px;
+
+  /* Typography */
   --arkhe-font-sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
   --arkhe-font-display: 'Plus Jakarta Sans', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --arkhe-font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
 
+  /* Spacing */
+  --arkhe-space-xs: 0.25rem;
+  --arkhe-space-sm: 0.5rem;
+  --arkhe-space-md: 1rem;
+  --arkhe-space-lg: 1.5rem;
+  --arkhe-space-xl: 2rem;
+
+  /* Radii & shadows */
   --arkhe-radius-sm: 6px;
   --arkhe-radius-md: 8px;
   --arkhe-radius-lg: 12px;
+  --arkhe-radius-full: 9999px;
   --arkhe-shadow-sm: 0 1px 2px rgb(25 28 30 / 0.04);
   --arkhe-shadow-md: 0 8px 24px rgb(25 28 30 / 0.08);
   --arkhe-shadow-card: 0 4px 18px rgb(25 28 30 / 0.04);
+
+  /* Default surface accent (Core) */
+  --surface-accent: #004ac6;
+  --surface-accent-hover: #003ea8;
+  --surface-accent-soft: #eff4ff;
+  --surface-accent-border: #b4c5ff;
+  --surface-accent-ink: #002b7a;
+  --surface-on-accent: #ffffff;
+  --surface-sidebar-indicator: #93c5fd;
+  --surface-sidebar-badge: #2563eb;
+  --surface-sidebar-badge-ink: #ffffff;
 
   /* Backward-compatible semantic aliases consumed by Core and E02 audit verifier */
   --color-primary: var(--arkhe-primary);
   --color-accent: #7c3aed;
   --color-background: var(--arkhe-bg);
-  --color-surface: var(--arkhe-surface-lowest);
+  --color-surface: var(--arkhe-surface);
   --color-text-primary: var(--arkhe-on-surface);
   --color-text-secondary: var(--arkhe-on-surface-variant);
   --color-border: var(--arkhe-border);
@@ -69,4 +118,116 @@
   --color-fail: var(--arkhe-error);
   --color-inconclusive: var(--arkhe-warning);
   --shadow: var(--arkhe-shadow-card);
+}
+
+/* Dark-mode semantic token layer (WCAG AA contrast >= 4.5:1 text, >= 3:1 UI controls) */
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --arkhe-bg: #0c1323;
+  --arkhe-surface: #141b2c;
+  --arkhe-surface-lowest: #070e1e;
+  --arkhe-surface-low: #141b2c;
+  --arkhe-surface-container: #181f30;
+  --arkhe-surface-high: #232a3b;
+  --arkhe-surface-highest: #2e3446;
+
+  --arkhe-primary: #60a5fa;
+  --arkhe-primary-container: #2563eb;
+  --arkhe-primary-hover: #93c5fd;
+  --arkhe-primary-fixed: #1e3a8a;
+  --arkhe-primary-fixed-dim: #1d4ed8;
+  --arkhe-on-primary: #070e1e;
+  --arkhe-on-primary-fixed: #dbeafe;
+
+  --arkhe-secondary: #94a3b8;
+  --arkhe-secondary-container: #1e293b;
+  --arkhe-on-secondary-container: #e2e8f0;
+
+  --arkhe-tertiary: #34d399;
+  --arkhe-tertiary-container: #065f46;
+  --arkhe-tertiary-fixed: #6ffbbe;
+  --arkhe-tertiary-fixed-dim: #4edea3;
+  --arkhe-tertiary-soft: #062c22;
+
+  --arkhe-error: #fca5a5;
+  --arkhe-error-container: #3b1219;
+  --arkhe-on-error-container: #fecaca;
+
+  --arkhe-warning: #fbbf24;
+  --arkhe-warning-soft: #332106;
+  --arkhe-warning-border: #78350f;
+
+  --arkhe-pass: #34d399;
+  --arkhe-pass-bg: #062c22;
+  --arkhe-pass-border: #0f513d;
+  --arkhe-fail: #fca5a5;
+  --arkhe-fail-bg: #3b1219;
+  --arkhe-fail-border: #7f1d1d;
+  --arkhe-inconclusive: #fbbf24;
+  --arkhe-inconclusive-bg: #332106;
+  --arkhe-inconclusive-border: #78350f;
+
+  --arkhe-on-surface: #e6ecfa;
+  --arkhe-on-surface-variant: #b3bfd6;
+  --arkhe-text-primary: var(--arkhe-on-surface);
+  --arkhe-text-secondary: var(--arkhe-on-surface-variant);
+  --arkhe-text-muted: #98a6c2;
+  --arkhe-outline: #8d9bb5;
+  --arkhe-outline-variant: #2f3b52;
+  --arkhe-border: #263147;
+  --arkhe-border-strong: #3b4a68;
+  --arkhe-input-border: #7c8da8;
+  --arkhe-focus-ring: #a78bfa;
+  --arkhe-focus-halo: #0c1323;
+
+  --arkhe-shadow-sm: 0 1px 2px rgb(0 0 0 / 0.35);
+  --arkhe-shadow-md: 0 8px 24px rgb(0 0 0 / 0.45);
+  --arkhe-shadow-card: 0 4px 18px rgb(0 0 0 / 0.35);
+
+  --color-accent: var(--arkhe-focus-ring);
+  --color-border-strong: var(--arkhe-input-border);
+}
+
+/* Scoped surface accent presets: adjust only primary accent and active sidebar indicator */
+[data-surface='core'] {
+  --surface-accent: #004ac6;
+  --surface-accent-hover: #003ea8;
+  --surface-accent-soft: #eff4ff;
+  --surface-accent-border: #b4c5ff;
+  --surface-accent-ink: #002b7a;
+  --surface-on-accent: #ffffff;
+  --surface-sidebar-indicator: #93c5fd;
+  --surface-sidebar-badge: #2563eb;
+  --surface-sidebar-badge-ink: #ffffff;
+  --color-primary: var(--surface-accent);
+  --color-accent: var(--surface-accent);
+}
+
+[data-surface='enterprise'] {
+  --surface-accent: #006242;
+  --surface-accent-hover: #005236;
+  --surface-accent-soft: #ecfdf5;
+  --surface-accent-border: #a7f3d0;
+  --surface-accent-ink: #003824;
+  --surface-on-accent: #ffffff;
+  --surface-sidebar-indicator: #4edea3;
+  --surface-sidebar-badge: #00704b;
+  --surface-sidebar-badge-ink: #ffffff;
+  --color-primary: var(--surface-accent);
+  --color-accent: var(--surface-accent);
+}
+
+[data-surface='govtech'] {
+  --surface-accent: #166534;
+  --surface-accent-hover: #14532d;
+  --surface-accent-soft: #f0fdf4;
+  --surface-accent-border: #bbf7d0;
+  --surface-accent-ink: #14532d;
+  --surface-on-accent: #ffffff;
+  --surface-sidebar-indicator: #86efac;
+  --surface-sidebar-badge: #166534;
+  --surface-sidebar-badge-ink: #ffffff;
+  --color-primary: var(--surface-accent);
+  --color-accent: var(--surface-accent);
 }

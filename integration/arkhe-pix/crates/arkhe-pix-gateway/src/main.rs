@@ -4,7 +4,7 @@ use arkhe_pix_bcb::DEFAULT_MAX_CLOCK_SKEW_SECS;
 use arkhe_pix_bcb_native::certificates::{NativeCertificateRegistry, RevocationChecker};
 use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
 use arkhe_pix_bcb_native::signer::{
-    RemoteMessageSigner, RemoteSignerConfig, RemoteSignerEndpoint, SigningAlgorithm,
+    MessageSigner, RemoteMessageSigner, RemoteSignerConfig, RemoteSignerEndpoint, SigningAlgorithm,
 };
 use arkhe_pix_bcb_native::x509::{
     CrlOcspRevocationChecker, HttpOcspCrlRevocationChecker, IcpBrasilPolicy,
@@ -104,14 +104,6 @@ struct Args {
     /// Optional offline DER OCSP response file for CERTPIC enrollment.
     #[arg(long)]
     revocation_ocsp: Option<PathBuf>,
-
-    /// Optional PEM/DER leaf CERTPIA certificate file for Pix message signing (private key remains in HSM or KMS).
-    #[arg(long)]
-    certpia_cert: Option<PathBuf>,
-
-    /// Optional intermediate CA certificate(s) for CERTPIA chain validation (repeatable).
-    #[arg(long)]
-    certpia_intermediate: Vec<PathBuf>,
 
     /// Optional offline DER CRL file for CERTPIA enrollment (otherwise uses live AIA OCSP / CDP CRL).
     #[arg(long)]

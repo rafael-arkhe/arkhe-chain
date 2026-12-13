@@ -292,14 +292,23 @@ impl Drop for LoadedAgiKernel {
     }
 }
 
+/// Hashes SHA-256 opcionais esperados para bibliotecas companheiras carregadas com `RTLD_GLOBAL`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct CompanionSha256<'a> {
+    pub(crate) params_sha256: Option<&'a str>,
+    pub(crate) lean_shared_sha256: Option<&'a str>,
+}
+
 impl LoadedAgiKernel {
     pub(crate) fn load_verified(
         path: &Path,
         expected_sha256: Option<&str>,
+        companions: CompanionSha256<'_>,
     ) -> Result<Self, AgiBridgeError> {
         if !path.is_file() {
             return Err(AgiBridgeError::LibraryNotFound(path.to_path_buf()));
         }
+        let verified_mode = expected_sha256.is_some();
         if let Some(expected) = expected_sha256 {
             let _ = crate::verify_file_sha256(path, expected)?;
         }
@@ -309,18 +318,49 @@ impl LoadedAgiKernel {
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let lean_shared = match find_lean_shared_library(lib_dir) {
-            Some(p) => match open_shared(&p, true) {
-                Ok(handle) => Some(handle),
-                Err(err) if require_lean_shared => return Err(err),
-                Err(_) => None,
-            },
+            Some(p) => {
+                if verified_mode {
+                    if require_lean_shared {
+                        let expected_lean = companions
+                            .lean_shared_sha256
+                            .ok_or(AgiBridgeError::ChecksumRequired)?;
+                        let _ = crate::verify_file_sha256(&p, expected_lean)?;
+                        Some(open_shared(&p, true)?)
+                    } else if let Some(expected_lean) = companions.lean_shared_sha256 {
+                        let _ = crate::verify_file_sha256(&p, expected_lean)?;
+                        Some(open_shared(&p, true)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    if let Some(expected_lean) = companions.lean_shared_sha256 {
+                        let _ = crate::verify_file_sha256(&p, expected_lean)?;
+                    }
+                    match open_shared(&p, true) {
+                        Ok(handle) => Some(handle),
+                        Err(err) if require_lean_shared => return Err(err),
+                        Err(_) => None,
+                    }
+                }
+            }
             None if require_lean_shared => return Err(AgiBridgeError::LeanSharedNotFound),
             None => None,
         };
 
         let params_path = lib_dir.join(format!("libllm__agi_AGIKernelParams.{}", shared_lib_ext()));
         let params_shared = if params_path.is_file() {
-            open_shared(&params_path, true).ok()
+            if verified_mode {
+                let expected_params = companions
+                    .params_sha256
+                    .ok_or(AgiBridgeError::ChecksumRequired)?;
+                let _ = crate::verify_file_sha256(&params_path, expected_params)?;
+                Some(open_shared(&params_path, true)?)
+            } else if let Some(expected_params) = companions.params_sha256 {
+                let _ = crate::verify_file_sha256(&params_path, expected_params)?;
+                Some(open_shared(&params_path, true)?)
+            } else {
+                open_shared(&params_path, true).ok()
+            }
         } else {
             None
         };

@@ -5,9 +5,14 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    let _telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
+    let telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
         .await
         .expect("falha ao inicializar telemetria do OmniNode");
+    let _ = arkhe_observability::prometheus_handle();
+    metrics::describe_histogram!(
+        "omninode_request_duration_seconds",
+        "Latência das requisições TCP do OmniNode em segundos."
+    );
     tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
 
     let health_addr: SocketAddr = std::env::var("OMNINODE_HEALTH_ADDR")
@@ -40,7 +45,7 @@ async fn main() {
                 error = %err,
                 "Erro ao iniciar servidor de saúde do OmniNode"
             );
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -63,9 +68,9 @@ async fn main() {
     if let Err(err) = server.run_with_health(&health).await {
         health.mark_unhealthy();
         tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         std::process::exit(1);
     }
 
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
 }
