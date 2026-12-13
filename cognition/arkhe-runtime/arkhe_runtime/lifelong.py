@@ -40,6 +40,7 @@ class LifelongProjector:
         reward_weight: float = 1.0,
         next_weight: float = 0.25,
         gate: MetacognitiveGate | None = None,
+        authority_client: object | None = None,
         enforce_gate: bool = True,
         seed: int = 42,
     ):

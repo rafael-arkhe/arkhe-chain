@@ -1141,6 +1141,9 @@ version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
  "arkhe-p2p-core",
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "hex",
  "pyo3",
  "serde_json",
 ]
@@ -1213,6 +1216,31 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber 0.3.23",
  "uuid",
+]
+
+[[package]]
+name = "arkhe-attestation-daemon"
+version = "0.1.0"
+dependencies = [
+ "arkhe-agi-lean-bridge",
+ "arkhe-cognition-bridge",
+ "arkhe-core",
+ "arkhe-gate",
+ "arkhe-governance",
+ "arkhe-kernel",
+ "async-trait",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "rand 0.8.8",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1312,6 +1340,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "blake3",
+ "blst",
  "ed25519-dalek 2.2.0",
  "fips204",
  "futures",
@@ -1588,6 +1617,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-lean-bridge",
  "arkhe-core",
+ "arkhe-ethercat-bus",
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-safety-core",
@@ -1997,6 +2027,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agent",
  "arkhe-agi-lean-bridge",
+ "arkhe-attestation-daemon",
  "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-core",
@@ -2173,6 +2204,8 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "sqlx",
  "tokio",
@@ -2439,6 +2472,44 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-zkvm-guest"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "ed25519-dalek 2.2.0",
+ "fips204",
+ "getrandom 0.2.17",
+ "risc0-zkvm",
+ "serde",
+ "sp1-zkvm",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "arkhe-zkvm-prover"
+version = "0.1.0"
+dependencies = [
+ "arkhe-crypto",
+ "arkhe-hyperspace-sdk",
+ "arkhe-zkvm-guest",
+ "ciborium",
+ "ed25519-dalek 2.2.0",
+ "fips204",
+ "hex",
+ "reqwest 0.12.28",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
+ "risc0-zkvm",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -6421,6 +6492,7 @@ dependencies = [
 name = "governance-sidecar"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-lean-bridge",
  "arkhe-ann-spec",
  "arkhe-governance-journal",
  "arkhe-health",
@@ -6429,6 +6501,7 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-sp1-prover",
  "arkhe-telemetry",
+ "arkhe-zkvm-prover",
  "async-trait",
  "blake3",
  "ed25519-dalek 2.2.0",
@@ -6974,6 +7047,7 @@ dependencies = [
  "arkhe-p2p-guard",
  "arkhe-sp1-prover",
  "arkhe-telemetry",
+ "arkhe-zkvm-prover",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -9206,7 +9280,6 @@ dependencies = [
  "arkhe-sp1-prover",
  "arkhe-spice",
  "arkhe-tee",
- "arkhe-telemetry",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -13044,6 +13117,23 @@ dependencies = [
  "sha2 0.10.9",
  "substrate-bn-succinct",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sp1-zkvm"
+version = "5.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6247de4d980d1f3311fa877cc5d2d3b7e111258878c8196a8bb9728aec98c8c"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "lazy_static",
+ "libm",
+ "rand 0.8.8",
+ "sha2 0.10.9",
+ "sp1-lib",
+ "sp1-primitives",
 ]
 
 [[package]]

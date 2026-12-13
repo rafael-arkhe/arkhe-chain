@@ -29,6 +29,7 @@ class MetaController:
         self,
         gate: MetacognitiveGate | None = None,
         *,
+        authority_client: object | None = None,
         kp_alpha_error: float = 18.0,
         kp_alpha_regret: float = 8.0,
         kp_lr_error: float = 0.35,

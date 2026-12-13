@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+zkvm-prover = ["dep:arkhe-zkvm-prover"]
+zkvm-local-prover = ["zkvm-prover", "arkhe-zkvm-prover/local-prover"]
+zkvm-bonsai = ["zkvm-prover", "arkhe-zkvm-prover/bonsai"]
+
 [dependencies]
 arkhe-ann-spec.workspace = true
 arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
@@ -16,6 +22,7 @@ arkhe-inference-router.workspace = true
 arkhe-omninode-client.workspace = true
 arkhe-sp1-prover.workspace = true
 arkhe-observability = { path = "../../../probes/arkhe-observability", default-features = false, features = ["tokio-server"] }
+arkhe-zkvm-prover = { workspace = true, optional = true }
 metrics = "0.24"
 ed25519-dalek.workspace = true
 hex.workspace = true

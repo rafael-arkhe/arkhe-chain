@@ -143,6 +143,7 @@ pub struct AskPipeline<S, L> {
     llm: L,
     verifier: OverlapVerifier,
     snapshot_trust: Option<crate::providers::invariant::SnapshotCheckpointTrust>,
+    pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
 }
 
 impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
@@ -152,6 +153,7 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
             llm,
             verifier: OverlapVerifier::default(),
             snapshot_trust: None,
+            pinned_snapshot_keys: Vec::new(),
         }
     }
 
@@ -162,6 +164,13 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
         trust: crate::providers::invariant::SnapshotCheckpointTrust,
     ) -> Self {
         self.snapshot_trust = Some(trust);
+        self
+    }
+
+    /// Require every retrieved `ChunkEvidence` MMR root to be authenticated by a
+    /// valid `arkhe_rag::SignedSnapshotCheckpoint` under `keys`.
+    pub fn with_pinned_snapshot_keys(mut self, keys: Vec<arkhe_rag::PinnedSnapshotKey>) -> Self {
+        self.pinned_snapshot_keys = keys;
         self
     }
 
@@ -194,6 +203,14 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
                 if let Some(ref trust) = self.snapshot_trust {
                     e.verify_with_checkpoint(tenant, trust)
                         .map_err(AskError::Store)?;
+                } else if !self.pinned_snapshot_keys.is_empty()
+                    || e.rag_snapshot_checkpoint.is_some()
+                {
+                    if !e.verify_authenticated(tenant, &self.pinned_snapshot_keys) {
+                        return Err(AskError::Store(
+                            "invalid retrieval inclusion evidence".into(),
+                        ));
+                    }
                 } else if !e.verify(tenant, &e.inclusion_proof.root) {
                     return Err(AskError::Store(
                         "invalid retrieval inclusion evidence".into(),

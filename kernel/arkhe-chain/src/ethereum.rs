@@ -1,3 +1,5 @@
+use blst::min_pk::{PublicKey as BlsPublicKey, Signature as BlsSignature};
+use blst::BLST_ERROR;
 use sha2::{Digest, Sha256};
 
 use crate::error::ChainError;
@@ -9,6 +11,10 @@ pub const ETH_LINK_DOMAIN: &[u8] = b"AKG:ETH:LINK:v1\0";
 const ETH_EXEC_LEAF_DOMAIN: &[u8] = b"AKG:ETH:EXEC:v1\0";
 /// Domain for persisted Ethereum settlement proof digests.
 const ETH_PROOF_DIGEST_DOMAIN: &[u8] = b"AKG:ETH:PROOF:v1\0";
+/// Ethereum Beacon Consensus Spec sync committee domain type (`DOMAIN_SYNC_COMMITTEE`).
+const DOMAIN_SYNC_COMMITTEE: [u8; 4] = [0x07, 0x00, 0x00, 0x00];
+/// Ethereum Consensus Spec BLS12-381 POP DST for G2 signatures (`min_pk` scheme).
+pub const ETH_BLS_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
 /// Maximum SSZ finality Merkle branch depth accepted during light-client verification.
 pub const MAX_FINALITY_BRANCH_DEPTH: usize = 64;
@@ -16,6 +22,8 @@ pub const MAX_FINALITY_BRANCH_DEPTH: usize = 64;
 pub const MAX_MPT_DEPTH: usize = 64;
 /// Maximum byte length of a single RLP-encoded MPT node.
 pub const MAX_MPT_NODE_BYTES: usize = 8 * 1024;
+/// Maximum sync committee size accepted during BLS12-381 verification (mainnet is 512).
+pub const MAX_SYNC_COMMITTEE_SIZE: usize = 1024;
 
 /// Authentication header configuration for HTTP/HTTPS JSON-RPC endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +139,125 @@ pub fn ethereum_link_with_proof(
     }
 }
 
+/// Ethereum Beacon Consensus `BeaconBlockHeader` with SSZ `hash_tree_root` computation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeaconBlockHeader {
+    pub slot: u64,
+    pub proposer_index: u64,
+    pub parent_root: [u8; 32],
+    pub state_root: [u8; 32],
+    pub body_root: [u8; 32],
+}
+
+impl BeaconBlockHeader {
+    /// Compute the canonical SSZ `hash_tree_root` of this `BeaconBlockHeader` (5 fields padded to 8 chunks).
+    pub fn hash_tree_root(&self) -> [u8; 32] {
+        let mut slot_chunk = [0u8; 32];
+        slot_chunk[..8].copy_from_slice(&self.slot.to_le_bytes());
+        let mut proposer_chunk = [0u8; 32];
+        proposer_chunk[..8].copy_from_slice(&self.proposer_index.to_le_bytes());
+        let zero = [0u8; 32];
+
+        let h01 = sha256_pair(&slot_chunk, &proposer_chunk);
+        let h23 = sha256_pair(&self.parent_root, &self.state_root);
+        let h45 = sha256_pair(&self.body_root, &zero);
+        let h67 = sha256_pair(&zero, &zero);
+
+        let h0123 = sha256_pair(&h01, &h23);
+        let h4567 = sha256_pair(&h45, &h67);
+        sha256_pair(&h0123, &h4567)
+    }
+}
+
+/// Pinned Ethereum beacon light-client trust anchor required for offline settlement verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeaconTrustAnchor {
+    /// 32-byte genesis validators root of the pinned Ethereum beacon network.
+    pub genesis_validators_root: [u8; 32],
+    /// 4-byte fork version active for the attested sync committee signature.
+    pub fork_version: [u8; 4],
+    /// Pinned 48-byte compressed BLS12-381 G1 public keys of the active sync committee.
+    pub sync_committee_pubkeys: Vec<[u8; 48]>,
+}
+
+impl BeaconTrustAnchor {
+    /// Validate that the trust anchor pins a non-zero genesis root and valid BLS12-381 committee keys.
+    pub fn validate(&self) -> Result<(), ChainError> {
+        if self.genesis_validators_root == [0u8; 32] {
+            return Err(ChainError::EthereumProof(
+                "unpinned_genesis_validators_root",
+            ));
+        }
+        if self.sync_committee_pubkeys.is_empty()
+            || self.sync_committee_pubkeys.len() > MAX_SYNC_COMMITTEE_SIZE
+        {
+            return Err(ChainError::EthereumProof("invalid_sync_committee_size"));
+        }
+        for pk_bytes in &self.sync_committee_pubkeys {
+            let pk = BlsPublicKey::from_bytes(pk_bytes)
+                .map_err(|_| ChainError::EthereumProof("invalid_sync_committee_pubkey"))?;
+            pk.validate()
+                .map_err(|_| ChainError::EthereumProof("invalid_sync_committee_pubkey"))?;
+        }
+        Ok(())
+    }
+
+    /// Compute the Ethereum Consensus Spec sync committee signing domain (`compute_domain`).
+    pub fn sync_committee_domain(&self) -> [u8; 32] {
+        let mut version_chunk = [0u8; 32];
+        version_chunk[..4].copy_from_slice(&self.fork_version);
+        let fork_data_root = sha256_pair(&version_chunk, &self.genesis_validators_root);
+        let mut domain = [0u8; 32];
+        domain[..4].copy_from_slice(&DOMAIN_SYNC_COMMITTEE);
+        domain[4..].copy_from_slice(&fork_data_root[..28]);
+        domain
+    }
+
+    /// Compute the Ethereum Consensus Spec `signing_root` for `object_root` under this trust anchor.
+    pub fn signing_root(&self, object_root: &[u8; 32]) -> [u8; 32] {
+        let domain = self.sync_committee_domain();
+        sha256_pair(object_root, &domain)
+    }
+}
+
+fn sha256_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(left);
+    hasher.update(right);
+    hasher.finalize().into()
+}
+
+fn verify_ssz_merkle_branch(
+    leaf: [u8; 32],
+    branch: &[[u8; 32]],
+    leaf_index: u64,
+    expected_root: &[u8; 32],
+    empty_err: &'static str,
+    depth_err: &'static str,
+    mismatch_err: &'static str,
+) -> Result<(), ChainError> {
+    if branch.is_empty() {
+        return Err(ChainError::EthereumProof(empty_err));
+    }
+    if branch.len() > MAX_FINALITY_BRANCH_DEPTH {
+        return Err(ChainError::EthereumProof(depth_err));
+    }
+    let mut current = leaf;
+    let mut idx = leaf_index;
+    for sibling in branch {
+        current = if idx & 1 == 0 {
+            sha256_pair(&current, sibling)
+        } else {
+            sha256_pair(sibling, &current)
+        };
+        idx >>= 1;
+    }
+    if idx != 0 || current != *expected_root {
+        return Err(ChainError::EthereumProof(mismatch_err));
+    }
+    Ok(())
+}
+
 /// Finalized beacon light-client header attesting an Ethereum execution payload header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalizedExecutionHeader {
@@ -139,13 +266,22 @@ pub struct FinalizedExecutionHeader {
     pub execution_number: u64,
     pub execution_hash: [u8; 32],
     pub state_root: [u8; 32],
-    /// Number of sync committee participants that signed the finalized header.
+    /// Attested beacon header signed by the pinned sync committee.
+    pub attested_header: BeaconBlockHeader,
+    /// Number of sync committee participants that signed `attested_header`.
     pub attested_participants: u32,
     /// Total sync committee size (e.g. 512 on Ethereum mainnet).
     pub committee_size: u32,
-    /// SHA-256 SSZ Merkle branch from the execution payload leaf to `beacon_block_root`.
+    /// SSZ participation bitfield (little-endian bit order) selecting committee signers.
+    pub sync_committee_bits: Vec<u8>,
+    /// 96-byte compressed BLS12-381 G2 aggregate signature over the attested header signing root.
+    pub sync_committee_signature: [u8; 96],
+    /// SHA-256 SSZ Merkle branch from `beacon_block_root` to `attested_header.state_root`.
     pub finality_branch: Vec<[u8; 32]>,
     pub finality_leaf_index: u64,
+    /// SHA-256 SSZ Merkle branch from `execution_leaf(...)` to `beacon_block_root`.
+    pub execution_branch: Vec<[u8; 32]>,
+    pub execution_leaf_index: u64,
 }
 
 impl FinalizedExecutionHeader {
@@ -163,47 +299,102 @@ impl FinalizedExecutionHeader {
         hasher.finalize().into()
     }
 
-    pub fn verify(&self, execution: EthereumExecutionId) -> Result<(), ChainError> {
+    pub fn verify(
+        &self,
+        execution: EthereumExecutionId,
+        trust_anchor: &BeaconTrustAnchor,
+    ) -> Result<(), ChainError> {
+        trust_anchor.validate()?;
         if self.slot == 0
             || self.beacon_block_root == [0u8; 32]
             || self.execution_hash == [0u8; 32]
             || self.state_root == [0u8; 32]
+            || self.attested_header.slot == 0
+            || self.attested_header.state_root == [0u8; 32]
         {
             return Err(ChainError::EthereumProof("zero_finalized_header_field"));
+        }
+        if self.attested_header.slot < self.slot {
+            return Err(ChainError::EthereumProof("attested_slot_before_finalized"));
         }
         if self.execution_number != execution.number || self.execution_hash != execution.hash {
             return Err(ChainError::EthereumConflict);
         }
-        if self.committee_size == 0
-            || self.attested_participants > self.committee_size
-            || (self.attested_participants as u64) * 3 < (self.committee_size as u64) * 2
-        {
+
+        let committee_len = trust_anchor.sync_committee_pubkeys.len();
+        if self.committee_size as usize != committee_len {
+            return Err(ChainError::EthereumProof("sync_committee_size_mismatch"));
+        }
+        let expected_bitfield_len = committee_len.div_ceil(8);
+        if self.sync_committee_bits.len() != expected_bitfield_len {
+            return Err(ChainError::EthereumProof("invalid_sync_committee_bits"));
+        }
+        let remainder_bits = committee_len % 8;
+        if remainder_bits != 0 {
+            let unused_mask = !((1u8 << remainder_bits) - 1);
+            if (self.sync_committee_bits[expected_bitfield_len - 1] & unused_mask) != 0 {
+                return Err(ChainError::EthereumProof("invalid_sync_committee_bits"));
+            }
+        }
+
+        let mut participating_pks = Vec::with_capacity(committee_len);
+        for (idx, pk_bytes) in trust_anchor.sync_committee_pubkeys.iter().enumerate() {
+            let byte = self.sync_committee_bits[idx / 8];
+            if (byte & (1u8 << (idx % 8))) != 0 {
+                let pk = BlsPublicKey::from_bytes(pk_bytes)
+                    .map_err(|_| ChainError::EthereumProof("invalid_sync_committee_pubkey"))?;
+                participating_pks.push(pk);
+            }
+        }
+        let participants = participating_pks.len();
+        if participants as u32 != self.attested_participants {
+            return Err(ChainError::EthereumProof("sync_committee_bits_mismatch"));
+        }
+        if participants == 0 || (participants as u64) * 3 < (committee_len as u64) * 2 {
             return Err(ChainError::EthereumProof("sync_committee_quorum_absent"));
         }
-        if self.finality_branch.len() > MAX_FINALITY_BRANCH_DEPTH {
-            return Err(ChainError::EthereumProof("finality_branch_too_deep"));
+
+        let signature = BlsSignature::from_bytes(&self.sync_committee_signature)
+            .map_err(|_| ChainError::EthereumProof("invalid_bls_signature"))?;
+        signature
+            .validate(true)
+            .map_err(|_| ChainError::EthereumProof("invalid_bls_signature"))?;
+
+        let attested_root = self.attested_header.hash_tree_root();
+        let signing_root = trust_anchor.signing_root(&attested_root);
+        let pk_refs: Vec<&BlsPublicKey> = participating_pks.iter().collect();
+        let bls_res = signature.fast_aggregate_verify(true, &signing_root, ETH_BLS_DST, &pk_refs);
+        if bls_res != BLST_ERROR::BLST_SUCCESS {
+            return Err(ChainError::EthereumProof(
+                "bls_signature_verification_failed",
+            ));
         }
-        let mut current = Self::execution_leaf(
+
+        verify_ssz_merkle_branch(
+            self.beacon_block_root,
+            &self.finality_branch,
+            self.finality_leaf_index,
+            &self.attested_header.state_root,
+            "empty_finality_branch",
+            "finality_branch_too_deep",
+            "finality_branch_mismatch",
+        )?;
+
+        let exec_leaf = Self::execution_leaf(
             self.execution_number,
             &self.execution_hash,
             &self.state_root,
         );
-        let mut idx = self.finality_leaf_index;
-        for sibling in &self.finality_branch {
-            let mut hasher = Sha256::new();
-            if idx & 1 == 0 {
-                hasher.update(current);
-                hasher.update(sibling);
-            } else {
-                hasher.update(sibling);
-                hasher.update(current);
-            }
-            current = hasher.finalize().into();
-            idx >>= 1;
-        }
-        if idx != 0 || current != self.beacon_block_root {
-            return Err(ChainError::EthereumProof("finality_branch_mismatch"));
-        }
+        verify_ssz_merkle_branch(
+            exec_leaf,
+            &self.execution_branch,
+            self.execution_leaf_index,
+            &self.beacon_block_root,
+            "empty_execution_branch",
+            "execution_branch_too_deep",
+            "execution_branch_mismatch",
+        )?;
+
         Ok(())
     }
 }
@@ -267,6 +458,9 @@ impl EthereumSettlementProof {
         hasher.update(ETH_PROOF_DIGEST_DOMAIN);
         hasher.update(&self.finalized_header.slot.to_be_bytes());
         hasher.update(&self.finalized_header.beacon_block_root);
+        hasher.update(&self.finalized_header.attested_header.hash_tree_root());
+        hasher.update(&self.finalized_header.sync_committee_bits);
+        hasher.update(&self.finalized_header.sync_committee_signature);
         hasher.update(&self.finalized_header.execution_number.to_be_bytes());
         hasher.update(&self.finalized_header.execution_hash);
         hasher.update(&self.finalized_header.state_root);
@@ -281,8 +475,9 @@ impl EthereumSettlementProof {
         &self,
         execution: EthereumExecutionId,
         expected_arkhe_root: &[u8; 32],
+        trust_anchor: &BeaconTrustAnchor,
     ) -> Result<[u8; 32], ChainError> {
-        self.finalized_header.verify(execution)?;
+        self.finalized_header.verify(execution, trust_anchor)?;
         self.storage_proof
             .verify(&self.finalized_header.state_root, expected_arkhe_root)?;
         Ok(self.digest())
@@ -526,6 +721,62 @@ impl ExecutionRpc for HttpExecutionRpc {
         } else {
             fin_state_root
         };
+        let attested_obj = h
+            .get("attestedHeader")
+            .filter(|v| v.is_object())
+            .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?;
+        let attested_header = BeaconBlockHeader {
+            slot: attested_obj
+                .get("slot")
+                .and_then(|v| v.as_u64())
+                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?,
+            proposer_index: attested_obj
+                .get("proposerIndex")
+                .and_then(|v| v.as_u64())
+                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?,
+            parent_root: parse_hex_bytes32(
+                attested_obj
+                    .get("parentRoot")
+                    .and_then(|v| v.as_str())
+                    .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?,
+            )?,
+            state_root: parse_hex_bytes32(
+                attested_obj
+                    .get("stateRoot")
+                    .and_then(|v| v.as_str())
+                    .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?,
+            )?,
+            body_root: parse_hex_bytes32(
+                attested_obj
+                    .get("bodyRoot")
+                    .and_then(|v| v.as_str())
+                    .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?,
+            )?,
+        };
+        let sync_committee_bits_hex = h
+            .get("syncCommitteeBits")
+            .and_then(|v| v.as_str())
+            .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?;
+        let sync_committee_bits = hex::decode(
+            sync_committee_bits_hex
+                .strip_prefix("0x")
+                .unwrap_or(sync_committee_bits_hex),
+        )
+        .map_err(|_| ChainError::EthereumProof("invalid_sync_committee_bits"))?;
+        let sync_committee_sig_hex = h
+            .get("syncCommitteeSignature")
+            .and_then(|v| v.as_str())
+            .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?;
+        let sync_committee_sig_raw = hex::decode(
+            sync_committee_sig_hex
+                .strip_prefix("0x")
+                .unwrap_or(sync_committee_sig_hex),
+        )
+        .map_err(|_| ChainError::EthereumProof("invalid_bls_signature"))?;
+        let sync_committee_signature: [u8; 96] = sync_committee_sig_raw
+            .try_into()
+            .map_err(|_| ChainError::EthereumProof("invalid_bls_signature"))?;
+
         let attested_participants =
             h.get("attestedParticipants")
                 .and_then(|v| v.as_u64())
@@ -538,20 +789,22 @@ impl ExecutionRpc for HttpExecutionRpc {
             .get("finalityLeafIndex")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let branch_arr = h
-            .get("finalityBranch")
-            .and_then(|v| v.as_array())
-            .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?;
-        if branch_arr.len() > MAX_FINALITY_BRANCH_DEPTH {
-            return Err(ChainError::EthereumProof("finality_branch_too_deep"));
-        }
-        let mut finality_branch = Vec::with_capacity(branch_arr.len());
-        for item in branch_arr {
-            let s = item
-                .as_str()
-                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?;
-            finality_branch.push(parse_hex_bytes32(s)?);
-        }
+        let finality_branch = parse_hex_branch(
+            h.get("finalityBranch")
+                .and_then(|v| v.as_array())
+                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?,
+            "finality_branch_too_deep",
+        )?;
+        let execution_leaf_index = h
+            .get("executionLeafIndex")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let execution_branch = parse_hex_branch(
+            h.get("executionBranch")
+                .and_then(|v| v.as_array())
+                .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?,
+            "execution_branch_too_deep",
+        )?;
 
         let storage_proof = self.get_proof(contract, storage_key, link.execution_number)?;
         Ok(Some(EthereumSettlementProof {
@@ -561,14 +814,36 @@ impl ExecutionRpc for HttpExecutionRpc {
                 execution_number,
                 execution_hash,
                 state_root,
+                attested_header,
                 attested_participants,
                 committee_size,
+                sync_committee_bits,
+                sync_committee_signature,
                 finality_branch,
                 finality_leaf_index,
+                execution_branch,
+                execution_leaf_index,
             },
             storage_proof,
         }))
     }
+}
+
+fn parse_hex_branch(
+    items: &[serde_json::Value],
+    depth_err: &'static str,
+) -> Result<Vec<[u8; 32]>, ChainError> {
+    if items.len() > MAX_FINALITY_BRANCH_DEPTH {
+        return Err(ChainError::EthereumProof(depth_err));
+    }
+    let mut branch = Vec::with_capacity(items.len());
+    for item in items {
+        let s = item
+            .as_str()
+            .ok_or(ChainError::EthereumProof("invalid_finalized_header"))?;
+        branch.push(parse_hex_bytes32(s)?);
+    }
+    Ok(branch)
 }
 
 fn parse_hex_u64(text: &str) -> Result<u64, ChainError> {
@@ -1189,9 +1464,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn settlement_proof_verifies_finalized_header_and_mpt_storage_proof() {
-        let arkhe_root = [0x42; 32];
+    fn test_bls_keypair(seed: u8) -> (blst::min_pk::SecretKey, [u8; 48]) {
+        let mut ikm = [0u8; 32];
+        ikm[0] = seed;
+        ikm[31] = seed.wrapping_mul(17).wrapping_add(1);
+        let sk = blst::min_pk::SecretKey::key_gen(&ikm, &[]).expect("valid bls key_gen");
+        let pk = sk.sk_to_pk().to_bytes();
+        (sk, pk)
+    }
+
+    fn build_signed_settlement_fixture(
+        arkhe_root: [u8; 32],
+        execution: EthereumExecutionId,
+        committee_size: usize,
+        signers: usize,
+    ) -> (EthereumSettlementProof, BeaconTrustAnchor) {
         let contract = [0x11; 20];
         let storage_key = [0x22; 32];
 
@@ -1208,20 +1495,50 @@ mod tests {
         let (state_root, account_proof) =
             build_single_leaf_mpt_proof(&keccak256(&contract), &account_rlp);
 
-        let execution = EthereumExecutionId {
-            number: 21_000_000,
-            hash: [0xab; 32],
-        };
         let exec_leaf = FinalizedExecutionHeader::execution_leaf(
             execution.number,
             &execution.hash,
             &state_root,
         );
-        let sibling = [0x33; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(exec_leaf);
-        hasher.update(sibling);
-        let beacon_block_root: [u8; 32] = hasher.finalize().into();
+        let exec_sibling = [0x33; 32];
+        let beacon_block_root = sha256_pair(&exec_leaf, &exec_sibling);
+
+        let finality_sibling = [0x66; 32];
+        let attested_state_root = sha256_pair(&beacon_block_root, &finality_sibling);
+        let attested_header = BeaconBlockHeader {
+            slot: 9_000_064,
+            proposer_index: 42,
+            parent_root: [0x12; 32],
+            state_root: attested_state_root,
+            body_root: [0x34; 32],
+        };
+
+        let mut sks = Vec::with_capacity(committee_size);
+        let mut pks = Vec::with_capacity(committee_size);
+        for i in 0..committee_size {
+            let (sk, pk) = test_bls_keypair((i as u8).wrapping_add(1));
+            sks.push(sk);
+            pks.push(pk);
+        }
+
+        let trust_anchor = BeaconTrustAnchor {
+            genesis_validators_root: [0xaa; 32],
+            fork_version: [0x04, 0x00, 0x00, 0x00],
+            sync_committee_pubkeys: pks,
+        };
+
+        let mut bits = vec![0u8; committee_size.div_ceil(8)];
+        let signing_root = trust_anchor.signing_root(&attested_header.hash_tree_root());
+        let mut sigs = Vec::with_capacity(signers);
+        for (i, sk) in sks.iter().enumerate().take(signers) {
+            bits[i / 8] |= 1u8 << (i % 8);
+            sigs.push(sk.sign(&signing_root, ETH_BLS_DST, &[]));
+        }
+        let sig_refs: Vec<&BlsSignature> = sigs.iter().collect();
+        let agg_sig = blst::min_pk::AggregateSignature::aggregate(&sig_refs, true)
+            .expect("aggregate signature")
+            .to_signature()
+            .to_bytes();
 
         let proof = EthereumSettlementProof {
             finalized_header: FinalizedExecutionHeader {
@@ -1230,10 +1547,15 @@ mod tests {
                 execution_number: execution.number,
                 execution_hash: execution.hash,
                 state_root,
-                attested_participants: 400,
-                committee_size: 512,
-                finality_branch: vec![sibling],
+                attested_header,
+                attested_participants: signers as u32,
+                committee_size: committee_size as u32,
+                sync_committee_bits: bits,
+                sync_committee_signature: agg_sig,
+                finality_branch: vec![finality_sibling],
                 finality_leaf_index: 0,
+                execution_branch: vec![exec_sibling],
+                execution_leaf_index: 0,
             },
             storage_proof: EthStorageProof {
                 address: contract,
@@ -1244,21 +1566,76 @@ mod tests {
                 storage_proof,
             },
         };
+        (proof, trust_anchor)
+    }
 
-        let digest = proof.verify(execution, &arkhe_root).unwrap();
+    #[test]
+    fn settlement_proof_verifies_bls_signature_ssz_branches_and_mpt_storage_proof() {
+        let arkhe_root = [0x42; 32];
+        let execution = EthereumExecutionId {
+            number: 21_000_000,
+            hash: [0xab; 32],
+        };
+        let (proof, trust_anchor) = build_signed_settlement_fixture(arkhe_root, execution, 9, 7);
+
+        let digest = proof.verify(execution, &arkhe_root, &trust_anchor).unwrap();
         assert_eq!(digest, proof.digest());
 
-        // Reject insufficient sync committee quorum.
-        let mut low_quorum = proof.clone();
-        low_quorum.finalized_header.attested_participants = 300;
+        // Reject unpinned zero genesis validators root.
+        let mut zero_genesis = trust_anchor.clone();
+        zero_genesis.genesis_validators_root = [0u8; 32];
         assert_eq!(
-            low_quorum.verify(execution, &arkhe_root).unwrap_err(),
+            proof
+                .verify(execution, &arkhe_root, &zero_genesis)
+                .unwrap_err(),
+            ChainError::EthereumProof("unpinned_genesis_validators_root")
+        );
+
+        // Reject forged proof with empty finality branch.
+        let mut empty_finality = proof.clone();
+        empty_finality.finalized_header.finality_branch.clear();
+        assert_eq!(
+            empty_finality
+                .verify(execution, &arkhe_root, &trust_anchor)
+                .unwrap_err(),
+            ChainError::EthereumProof("empty_finality_branch")
+        );
+
+        // Reject forged proof with arbitrary beacon_block_root.
+        let mut arbitrary_beacon = proof.clone();
+        arbitrary_beacon.finalized_header.beacon_block_root = [0xfe; 32];
+        assert_eq!(
+            arbitrary_beacon
+                .verify(execution, &arkhe_root, &trust_anchor)
+                .unwrap_err(),
+            ChainError::EthereumProof("finality_branch_mismatch")
+        );
+
+        // Reject forged proof with mismatched BLS aggregate signature (wrong committee / tampered root).
+        let (rogue_proof, _) = build_signed_settlement_fixture(arkhe_root, execution, 9, 7);
+        let mut wrong_anchor = trust_anchor.clone();
+        wrong_anchor.fork_version = [0x05, 0x00, 0x00, 0x00];
+        assert_eq!(
+            rogue_proof
+                .verify(execution, &arkhe_root, &wrong_anchor)
+                .unwrap_err(),
+            ChainError::EthereumProof("bls_signature_verification_failed")
+        );
+
+        // Reject insufficient sync committee quorum (< 2/3).
+        let (low_quorum, low_anchor) = build_signed_settlement_fixture(arkhe_root, execution, 9, 5);
+        assert_eq!(
+            low_quorum
+                .verify(execution, &arkhe_root, &low_anchor)
+                .unwrap_err(),
             ChainError::EthereumProof("sync_committee_quorum_absent")
         );
 
         // Reject mismatched Arkhe state root.
         assert_eq!(
-            proof.verify(execution, &[0x99; 32]).unwrap_err(),
+            proof
+                .verify(execution, &[0x99; 32], &trust_anchor)
+                .unwrap_err(),
             ChainError::EthereumProof("storage_value_mismatch")
         );
     }
