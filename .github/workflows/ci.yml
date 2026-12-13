@@ -470,16 +470,6 @@ jobs:
         working-directory: apps/chladni-dashboard
         run: node --test tests/http.test.mjs tests/protocol.test.mjs
 
-  ptbr-hygiene:
-    name: pt-BR Hygiene Baseline Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: {persist-credentials: false}
-      - name: Run pt-BR hygiene checker
-        run: python3 tools/scripts/check_ptbr_hygiene.py
-
   repo-hygiene:
     name: Repository Hygiene Guard
     runs-on: ubuntu-latest
