@@ -1299,7 +1299,6 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -7257,6 +7256,7 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-spice",
  "arkhe-tee",
+ "arkhe-telemetry",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",
