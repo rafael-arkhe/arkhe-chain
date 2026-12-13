@@ -565,4 +565,67 @@ describe('App (Arkhe Preflight Studio)', () => {
       `Script Python ${PREFLIGHT_VERSION.versionTag}`
     );
   });
+
+  it('exposes ARIA tab/tabpanel linkage, roving tabindex, and Arrow/Home/End keyboard navigation for primary tabs', () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]'));
+    expect(tabs.length).toBe(4);
+
+    const expectedGroups = ['verification', 'proofs', 'solana', 'tools'] as const;
+    tabs.forEach((tab, index) => {
+      const group = expectedGroups[index];
+      expect(tab.id).toBe(`preflight-tab-${group}`);
+      expect(tab.getAttribute('aria-controls')).toBe(`preflight-tabpanel-${group}`);
+      expect(tab.getAttribute('aria-selected')).toBe(index === 0 ? 'true' : 'false');
+      expect(tab.getAttribute('tabindex')).toBe(index === 0 ? '0' : '-1');
+    });
+
+    let panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+    expect(panel?.id).toBe('preflight-tabpanel-verification');
+    expect(panel?.getAttribute('aria-labelledby')).toBe('preflight-tab-verification');
+
+    // ArrowRight -> proofs
+    tabs[0].focus();
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.activeGroup()).toBe('proofs');
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs[0].getAttribute('tabindex')).toBe('-1');
+    expect(tabs[1].getAttribute('tabindex')).toBe('0');
+    panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+    expect(panel?.id).toBe('preflight-tabpanel-proofs');
+    expect(panel?.getAttribute('aria-labelledby')).toBe('preflight-tab-proofs');
+
+    // End -> tools
+    tabs[1].dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.activeGroup()).toBe('tools');
+    expect(document.activeElement).toBe(tabs[3]);
+    expect(tabs[3].getAttribute('tabindex')).toBe('0');
+    panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+    expect(panel?.id).toBe('preflight-tabpanel-tools');
+    expect(panel?.getAttribute('aria-labelledby')).toBe('preflight-tab-tools');
+
+    // ArrowRight wraps around -> verification
+    tabs[3].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.activeGroup()).toBe('verification');
+    expect(document.activeElement).toBe(tabs[0]);
+
+    // ArrowLeft wraps around -> tools
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.activeGroup()).toBe('tools');
+    expect(document.activeElement).toBe(tabs[3]);
+
+    // Home -> verification
+    tabs[3].dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.activeGroup()).toBe('verification');
+    expect(document.activeElement).toBe(tabs[0]);
+  });
 });
