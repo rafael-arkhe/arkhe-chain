@@ -20,7 +20,7 @@ const WITNESS_TIMESTAMP_DOMAIN: &[u8] = b"AKG:WORMGRAPH:WITNESS-TS:v1\0";
 const RFC3161_ATTESTATION_DOMAIN: &[u8] = b"AKG:WORMGRAPH:RFC3161-TS:v1\0";
 const MAX_ROTATED_KEYS: usize = 64;
 const MAX_AUTHORITIES: usize = 64;
-#[cfg(feature = "dev-insecure-anchors")]
+#[cfg(all(test, feature = "dev-insecure-anchors"))]
 const MAX_RFC3161_DER_BYTES: usize = 64 * 1024;
 
 /// DER-encoded OID for SHA-256 (2.16.840.1.101.3.4.2.1).
@@ -82,9 +82,9 @@ pub struct TimestampAuthorityTrust {
     /// When true (default), a missing `timestamp_proof` is rejected.
     #[serde(default = "default_true")]
     pub required: bool,
-    /// When true (default, required in production custody), Ed25519-only tokens and witness cosignatures
-    /// are rejected and a real RFC 3161 CMS `TimeStampToken` verified against `pinned_tsa_root_certs_der_hex`
-    /// is mandatory.
+    /// When true (default and required in production custody), Ed25519-only tokens and witness
+    /// cosignatures are rejected and a real RFC 3161 CMS `TimeStampToken` verified against
+    /// `pinned_tsa_root_certs_der_hex` is mandatory.
     #[serde(default = "default_true")]
     pub require_rfc3161_cms: bool,
 }
@@ -173,12 +173,12 @@ pub fn build_rfc3161_tst_info_der(
     der_encode_tlv(0x30, &body)
 }
 
-#[cfg(feature = "dev-insecure-anchors")]
+#[cfg(all(test, feature = "dev-insecure-anchors"))]
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-#[cfg(feature = "dev-insecure-anchors")]
+#[cfg(all(test, feature = "dev-insecure-anchors"))]
 fn verify_rfc3161_der(
     der: &[u8],
     expected_imprint: &[u8; 32],
@@ -603,26 +603,43 @@ impl SignedCheckpoint {
                 message_imprint_hex,
                 tsa_signature_hex,
             } => {
-                if require_cms {
-                    return Err(AnchorError(
-                        "Ed25519-only RFC 3161 token rejected when RFC 3161 CMS is required".into(),
-                    ));
+                #[cfg(not(test))]
+                {
+                    let _ = (
+                        tsa_id,
+                        token_der_hex,
+                        gen_time,
+                        message_imprint_hex,
+                        tsa_signature_hex,
+                    );
+                    Err(AnchorError(
+                        "Ed25519-only RFC 3161 token disabled in production builds".into(),
+                    ))
                 }
-                check_time_bounds(*gen_time)?;
-                let expected_imprint = self.timestamp_imprint();
-                if *message_imprint_hex != hex::encode(expected_imprint) {
-                    return Err(AnchorError("RFC 3161 message_imprint_hex mismatch".into()));
+                #[cfg(test)]
+                {
+                    if require_cms {
+                        return Err(AnchorError(
+                            "Ed25519-only RFC 3161 token rejected when RFC 3161 CMS is required"
+                                .into(),
+                        ));
+                    }
+                    check_time_bounds(*gen_time)?;
+                    let expected_imprint = self.timestamp_imprint();
+                    if *message_imprint_hex != hex::encode(expected_imprint) {
+                        return Err(AnchorError("RFC 3161 message_imprint_hex mismatch".into()));
+                    }
+                    let der = hex::decode(token_der_hex)
+                        .map_err(|_| AnchorError("invalid RFC 3161 DER hex".into()))?;
+                    verify_rfc3161_der(&der, &expected_imprint, *gen_time)?;
+                    let key = check_authority_key(tsa_id)?;
+                    let raw = hex::decode(tsa_signature_hex)
+                        .map_err(|_| AnchorError("invalid TSA signature hex".into()))?;
+                    let sig = Signature::from_slice(&raw)
+                        .map_err(|_| AnchorError("invalid TSA signature length".into()))?;
+                    key.verify_strict(&Self::rfc3161_signing_bytes(&der), &sig)
+                        .map_err(|_| AnchorError("RFC 3161 TSA signature rejected".into()))
                 }
-                let der = hex::decode(token_der_hex)
-                    .map_err(|_| AnchorError("invalid RFC 3161 DER hex".into()))?;
-                verify_rfc3161_der(&der, &expected_imprint, *gen_time)?;
-                let key = check_authority_key(tsa_id)?;
-                let raw = hex::decode(tsa_signature_hex)
-                    .map_err(|_| AnchorError("invalid TSA signature hex".into()))?;
-                let sig = Signature::from_slice(&raw)
-                    .map_err(|_| AnchorError("invalid TSA signature length".into()))?;
-                key.verify_strict(&Self::rfc3161_signing_bytes(&der), &sig)
-                    .map_err(|_| AnchorError("RFC 3161 TSA signature rejected".into()))
             }
             #[cfg(not(feature = "dev-insecure-anchors"))]
             TimestampProof::Rfc3161Token { .. } => Err(AnchorError(
@@ -699,18 +716,19 @@ impl SignedCheckpoint {
 
         #[cfg(not(feature = "dev-insecure-anchors"))]
         {
-            let has_cms_tsa = trust.timestamp_authority.as_ref().is_some_and(|tsa| {
+            let has_witness_quorum = trust
+                .witness_quorum
+                .as_ref()
+                .is_some_and(|q| !q.witness_public_keys.is_empty() && q.threshold >= 2);
+            let has_pinned_x509_tsa = trust.timestamp_authority.as_ref().is_some_and(|tsa| {
                 tsa.required
                     && tsa.require_rfc3161_cms
                     && !tsa.pinned_tsa_root_certs_der_hex.is_empty()
             });
-            let has_witness_quorum = trust
-                .witness_quorum
-                .as_ref()
-                .is_some_and(|q| q.threshold >= 1 && !q.witness_public_keys.is_empty());
-            if !has_cms_tsa && !has_witness_quorum {
+            if !has_witness_quorum && !has_pinned_x509_tsa {
                 return Err(AnchorError(
-                    "FAIL_CLOSED: CheckpointTrust must require either a pinned RFC 3161 CMS timestamp_authority or a witness_quorum (threshold >= 1)".into(),
+                    "FAIL_CLOSED: checkpoint trust requires non-empty witness_quorum (threshold >= 2) or pinned X.509 timestamp_authority"
+                        .into(),
                 ));
             }
         }
@@ -847,15 +865,16 @@ mod tests {
         SigningKey::from_bytes(&[7u8; 32])
     }
 
-    fn witness_keys() -> [SigningKey; 2] {
+    fn default_witnesses() -> [SigningKey; 3] {
         [
-            SigningKey::from_bytes(&[77u8; 32]),
-            SigningKey::from_bytes(&[78u8; 32]),
+            SigningKey::from_bytes(&[61u8; 32]),
+            SigningKey::from_bytes(&[62u8; 32]),
+            SigningKey::from_bytes(&[63u8; 32]),
         ]
     }
 
     fn trust() -> CheckpointTrust {
-        let [w1, w2] = witness_keys();
+        let [w1, w2, w3] = default_witnesses();
         CheckpointTrust {
             log_id: [9u8; 32],
             public_key: key().verifying_key().to_bytes(),
@@ -870,6 +889,7 @@ mod tests {
                 witness_public_keys: vec![
                     w1.verifying_key().to_bytes(),
                     w2.verifying_key().to_bytes(),
+                    w3.verifying_key().to_bytes(),
                 ],
                 threshold: 2,
             }),
@@ -879,7 +899,7 @@ mod tests {
     }
 
     fn signed() -> SignedCheckpoint {
-        let [w1, w2] = witness_keys();
+        let [w1, w2, _] = default_witnesses();
         let mut checkpoint =
             SignedCheckpoint::from_binding(&binding(), [9u8; 32], 1_500, String::new());
         let signature = key().sign(&checkpoint.signing_bytes());
@@ -1053,7 +1073,7 @@ mod tests {
         ];
 
         // Historical checkpoint signed by log-v1 BEFORE revocation (1500 < 1800) verifies.
-        let [w1, w2] = witness_keys();
+        let [w1, w2, _] = default_witnesses();
         let mut historical =
             SignedCheckpoint::from_binding(&binding(), [9u8; 32], 1_500, String::new());
         historical.key_id = Some("log-v1".into());
@@ -1208,6 +1228,14 @@ mod tests {
             serde_json::from_str(r#"{"max_skew_secs": 30}"#).expect("deserialize");
         assert!(parsed.required);
         assert!(parsed.require_rfc3161_cms);
+
+        let tsa: TimestampAuthorityTrust = serde_json::from_value(json!({
+            "pinned_tsa_root_certs_der_hex": ["30820100"],
+            "max_skew_secs": 60
+        }))
+        .expect("deserialize TimestampAuthorityTrust");
+        assert!(tsa.require_rfc3161_cms);
+        assert!(tsa.required);
     }
 
     #[cfg(not(feature = "dev-insecure-anchors"))]
@@ -1220,6 +1248,13 @@ mod tests {
             .verify(&binding(), &issuer_only_trust)
             .expect_err("issuer-only trust must fail closed in production");
         assert!(err.0.contains("FAIL_CLOSED"), "unexpected error: {}", err.0);
+
+        let mut single_witness_trust = trust();
+        single_witness_trust.witness_quorum = Some(WitnessQuorumTrust {
+            witness_public_keys: vec![default_witnesses()[0].verifying_key().to_bytes()],
+            threshold: 1,
+        });
+        assert!(signed().verify(&binding(), &single_witness_trust).is_err());
 
         let tsa_key = SigningKey::from_bytes(&[88u8; 32]);
         let mut cp = signed();
@@ -1249,5 +1284,49 @@ mod tests {
             .verify(&binding(), &legacy_trust)
             .expect_err("legacy RFC 3161 DER fallback must fail closed in production");
         assert!(err.0.contains("FAIL_CLOSED"), "unexpected error: {}", err.0);
+    }
+
+    #[test]
+    fn pinned_x509_tsa_alone_satisfies_checkpoint_trust_without_witness_quorum() {
+        use arkhe_verify_core::rfc3161::{
+            build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
+        };
+
+        let root_seed = [0x41u8; 32];
+        let leaf_seed = [0x42u8; 32];
+        let (root_der, leaf_der) =
+            build_p256_tsa_chain_from_seeds(&root_seed, &leaf_seed, 1_000, 3_000).unwrap();
+
+        let mut cp = signed();
+        cp.witness_signatures.clear();
+        let imprint = cp.timestamp_imprint();
+        let gen_time = 1_505;
+        let cms_der = build_rfc3161_cms_token_from_seed(
+            &imprint,
+            200,
+            gen_time,
+            &leaf_seed,
+            std::slice::from_ref(&leaf_der),
+        )
+        .unwrap();
+        cp.timestamp_proof = Some(TimestampProof::Rfc3161CmsToken {
+            tsa_id: "tsa-x509-only".into(),
+            token_der_hex: hex::encode(&cms_der),
+            gen_time,
+            message_imprint_hex: hex::encode(imprint),
+        });
+
+        let mut t = trust();
+        t.witness_quorum = None;
+        t.timestamp_authority = Some(TimestampAuthorityTrust {
+            trusted_authorities: BTreeMap::new(),
+            pinned_tsa_root_certs_der_hex: vec![hex::encode(&root_der)],
+            max_skew_secs: 60,
+            required: true,
+            require_rfc3161_cms: true,
+        });
+
+        cp.verify(&binding(), &t)
+            .expect("pinned X.509 RFC 3161 CMS TSA satisfies CheckpointTrust");
     }
 }

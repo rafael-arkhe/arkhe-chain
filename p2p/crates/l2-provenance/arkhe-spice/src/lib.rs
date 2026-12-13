@@ -14,13 +14,13 @@ pub use tee::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use tee::{
     evaluate_verification_policies, CollateralPolicy, TeeQuoteVerifier, TeeVerificationError,
-    TeeVerifierConfig, VerifiedTeeAttestation,
+    TeeVerifierBackend, TeeVerifierConfig, VerifiedTeeAttestation,
 };
-#[cfg(feature = "zkml-halo2")]
-pub use zkml::Halo2ZkmlBackend;
 #[cfg(feature = "zkml-risc0")]
 pub use zkml::Risc0ZkmlBackend;
 pub use zkml::{
     FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier, HALO2_PROOF_SYSTEM,
     RISC0_PROOF_SYSTEM,
 };
+#[cfg(feature = "zkml-halo2")]
+pub use zkml::{Halo2KzgZkmlProver, Halo2ZkmlBackend};

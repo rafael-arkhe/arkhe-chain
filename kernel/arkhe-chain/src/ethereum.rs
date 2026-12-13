@@ -64,7 +64,8 @@ pub struct EthereumExecutionId {
 
 /// A checked pairing of one sealed Arkhe block with one Ethereum execution identifier.
 /// `settled` is true only when a finalized light-client header and `eth_getProof`
-/// Merkle-Patricia storage proof of `state_root` have been verified and persisted.
+/// Merkle-Patricia storage proof of `state_root` OR a verified `AnchorAttestation`
+/// has been verified and persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EthereumLink {
     pub arkhe_height: u64,
@@ -73,12 +74,14 @@ pub struct EthereumLink {
     pub execution_number: u64,
     pub execution_hash: [u8; 32],
     pub commitment: [u8; 32],
-    /// True only after verified finalized light-client header + storage proof persistence.
+    /// True only after verified finalized light-client header + storage proof OR `AnchorAttestation` persistence.
     pub settled: bool,
-    /// True when confirmed against an execution client (or settled via finalized proof).
+    /// True when confirmed against an execution client (or settled via finalized proof / attestation).
     pub confirmed: bool,
-    /// Persisted BLAKE3 digest of the verified [`EthereumSettlementProof`], if settled.
+    /// Persisted BLAKE3 digest of the verified [`EthereumSettlementProof`], if settled via light-client proof.
     pub proof_digest: Option<[u8; 32]>,
+    /// Persisted BLAKE3 digest of the verified `AnchorAttestation`, if settled via gateway attestation.
+    pub attestation_digest: Option<[u8; 32]>,
 }
 
 pub fn ethereum_link_preimage(
@@ -125,6 +128,7 @@ pub fn ethereum_link_with_proof(
         settled,
         confirmed: settled,
         proof_digest,
+        attestation_digest: None,
     }
 }
 
@@ -334,7 +338,11 @@ impl HttpExecutionRpc {
         }
     }
 
-    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+    pub fn with_bearer_token(endpoint: impl Into<String>, token: impl Into<String>) -> Self {
+        Self::new(endpoint).with_bearer_auth(token)
+    }
+
+    pub fn with_bearer_auth(mut self, token: impl Into<String>) -> Self {
         self.auth = Some(RpcAuth::Bearer(token.into()));
         self
     }
@@ -455,7 +463,11 @@ impl HttpExecutionRpc {
             &body,
             self.auth.as_ref(),
             self.custom_root_ca_pem.as_deref(),
-        )?;
+        )
+        .map_err(|err| match err {
+            ChainError::RpcAuth => ChainError::GatewayAuth,
+            other => other,
+        })?;
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| ChainError::RpcUnavailable)?;
         if value.get("error").is_some_and(|e| !e.is_null()) {
@@ -612,6 +624,20 @@ fn parse_hex_node_list(items: &[serde_json::Value]) -> Result<Vec<Vec<u8>>, Chai
         nodes.push(bytes);
     }
     Ok(nodes)
+}
+
+pub(crate) fn post_json_authenticated(
+    endpoint: &str,
+    body: &str,
+    bearer_token: Option<&str>,
+) -> Result<String, ChainError> {
+    let auth = bearer_token
+        .filter(|token| !token.trim().is_empty())
+        .map(|token| RpcAuth::Bearer(token.to_string()));
+    post_json_with_config(endpoint, body, auth.as_ref(), None).map_err(|err| match err {
+        ChainError::RpcAuth => ChainError::GatewayAuth,
+        other => other,
+    })
 }
 
 pub(crate) fn post_json_with_config(

@@ -205,9 +205,18 @@ impl CognitiveAdvisoryClient {
         if payload.ethics.verdict == "VETO" {
             return deterministic_fallback(telemetry, "sidecar_action_vetoed");
         }
+        if !matches!(payload.ethics.verdict.as_str(), "ALLOW" | "PENALIZE") {
+            return deterministic_fallback(telemetry, "sidecar_unknown_verdict");
+        }
         let Some(action) = payload.action.filter(|act| !act.trim().is_empty()) else {
             return deterministic_fallback(telemetry, "sidecar_empty_action");
         };
+        if !is_allowed_action_for_anchor(&payload.anchor, &action) {
+            return deterministic_fallback(telemetry, "sidecar_disallowed_action");
+        }
+        if payload.anchor == "CRITICAL_STRESS" && payload.goal != "VIABILITY" {
+            return deterministic_fallback(telemetry, "sidecar_critical_goal_mismatch");
+        }
         if !payload.saturation.is_finite() {
             return deterministic_fallback(telemetry, "sidecar_invalid_saturation");
         }
@@ -224,6 +233,23 @@ impl CognitiveAdvisoryClient {
             ranked_actions: payload.ranked_actions,
             source: AdvisorySource::Sidecar,
         }
+    }
+}
+
+fn is_allowed_action_for_anchor(anchor: &str, action: &str) -> bool {
+    match anchor {
+        "NOMINAL_ACTIVE" | "NOMINAL_IDLE" => matches!(
+            action,
+            "OPTIMIZE_CONGESTION" | "MAINTAIN_STEADY_STATE" | "COLLECT_METRICS"
+        ),
+        "CRITICAL_STRESS" => matches!(
+            action,
+            "TRIGGER_AGRESSIVE_PURGE"
+                | "TRIGGER_AGGRESSIVE_PURGE"
+                | "SCALE_UP_RESOURCES"
+                | "SHED_LIGHT_LOAD"
+        ),
+        _ => false,
     }
 }
 

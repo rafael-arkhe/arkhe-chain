@@ -9,6 +9,8 @@ services:
       ARKHE_SOLANA_SWAP_TOKEN: ${ARKHE_SOLANA_SWAP_TOKEN:?ARKHE_SOLANA_SWAP_TOKEN must be set}
       ZEROX_API_KEY: ${ZEROX_API_KEY:-}
       ARKHE_ALT_OBSERVER_KEY_HEX: ${ARKHE_ALT_OBSERVER_KEY_HEX:-}
+      OTEL_SERVICE_NAME: arkhe-solana-swap-gateway
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     command:
       - serve
       - --bind
@@ -53,15 +55,32 @@ services:
     networks:
       - arkhe-firewall
 
+  otel-collector:
+    image: docker.io/otel/opentelemetry-collector-contrib:0.135.0
+    container_name: arkhe-firewall-otel
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    mem_limit: 320m
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    networks:
+      - arkhe-firewall
+
   prometheus:
     image: prom/prometheus:v3.2.1
     container_name: arkhe-firewall-prometheus
     restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--enable-feature=exemplar-storage"
     depends_on:
+      otel-collector:
+        condition: service_started
       solana-swap-gateway:
         condition: service_healthy
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
       - ${PROMETHEUS_BEARER_TOKEN_FILE:-./secrets/gateway-bearer.token}:/etc/prometheus/gateway-bearer.token:ro
     ports:
       - "127.0.0.1:9090:9090"

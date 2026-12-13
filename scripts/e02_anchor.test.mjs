@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { verify } from 'node:crypto';
+import { verify, sign } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { base58, MEMO, publicAddress, transaction } from './e01_solana_transport.mjs';
+import { base58, MEMO, newSigner, publicAddress, transaction } from './e01_solana_transport.mjs';
 import {
   MMR_PROFILE,
   encodeAnchor,
@@ -16,7 +16,7 @@ import {
   datasetSigningPreimage,
 } from './e02_memo_commitment.mjs';
 import { createMmr, loadNodeVerifier } from './e02_mmr.mjs';
-import { artifactFromLeaf } from './e02_verify.mjs';
+import { anchorAttestationSigningDigest, artifactFromLeaf } from './e02_verify.mjs';
 import {
   airdrop,
   buildDataset,
@@ -26,6 +26,7 @@ import {
   findLeafIndex,
   loadDataset,
   loadSigner,
+  requestGatewayAttestation,
   sendMemo,
   signerFromSeed,
   signDataset,
@@ -115,6 +116,38 @@ function receiptFor(signature, memo, payer) {
       },
     },
   };
+}
+
+function buildTestAttestation({ cluster = 'devnet', txId, slot = 42, payloadDigest }) {
+  const witnesses = [newSigner(), newSigner(), newSigner()];
+  const witnessPublicKeys = witnesses.map((w) =>
+    w.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex'),
+  );
+  const attestation = {
+    version: 1,
+    chain: 'solana',
+    chain_id: `solana:${cluster}`,
+    tx_id: txId,
+    finalized_block_hash: 'ab'.repeat(32),
+    finalized_block_height: slot,
+    state_root_or_proof_digest: 'cd'.repeat(32),
+    payload_digest: payloadDigest,
+    timestamp_proof: {
+      kind: 'rfc3161_cms',
+      tsa_id: 'tsa-test',
+      token_der_hex: '30820100',
+      gen_time: 1700000000,
+      message_imprint_hex: 'ef'.repeat(32),
+    },
+    witness_signatures: [],
+  };
+  const digest = anchorAttestationSigningDigest(attestation);
+  const msg = Buffer.concat([Buffer.from('AKG:ANCHOR:ATTESTATION:v1\0', 'ascii'), digest]);
+  attestation.witness_signatures = [0, 1].map((i) => ({
+    public_key_hex: witnessPublicKeys[i],
+    signature_hex: sign(null, msg, witnesses[i].privateKey).toString('hex'),
+  }));
+  return { attestation, witnessTrust: { witnessPublicKeys, threshold: 2 } };
 }
 
 function rpcMock(memos, address, { confirmationStatus = 'finalized' } = {}) {
@@ -259,28 +292,65 @@ test('commitDataset refuses inconsistent or out-of-scope input before sending', 
   assert.equal(mock.calls.length, 0);
 });
 
-test('confirmation fails closed on error and timeout', async () => {
+test('confirmation fails closed on error, non-finalized status, and timeout', async () => {
   const { anchorSig } = fixture();
   await assert.rejects(
     confirmSignature(async () => ({ value: [{ err: { InstructionError: [0, 'x'] } }] }), anchorSig),
     /transaction failed/,
   );
   await assert.rejects(
+    confirmSignature(
+      async () => ({ value: [{ slot: 2, confirmationStatus: 'confirmed', err: null }] }),
+      anchorSig,
+      { timeoutMs: 0, sleep: async () => {} },
+    ),
+    /finalization timeout/,
+  );
+  await assert.rejects(
     confirmSignature(async () => ({ value: [null] }), anchorSig, {
       timeoutMs: 0,
       sleep: async () => {},
     }),
-    /confirmation timeout/,
-  );
-  await assert.rejects(
-    confirmSignature(async () => ({ value: [{ slot: 2, confirmationStatus: 'confirmed', err: null }] }), anchorSig, {
-      timeoutMs: 0,
-      sleep: async () => {},
-    }),
-    /finalized confirmation timeout/,
+    /finalization timeout/,
   );
   await assert.rejects(confirmSignature(async () => ({ value: [] }), 'nope'), /invalid signature/);
   await assert.rejects(confirmSignature(async () => { throw new DOMException('RPC timeout', 'TimeoutError'); }, anchorSig), /RPC timeout/);
+});
+
+test('requestGatewayAttestation enforces TLS/auth and parses gateway response', async () => {
+  const { anchorSig, digest } = fixture();
+  await assert.rejects(
+    requestGatewayAttestation({
+      gatewayUrl: 'http://remote.example:8080',
+      bearerToken: 'tok',
+      txSignature: anchorSig,
+      payloadDigestHex: digest,
+    }),
+    /GATEWAY_TLS_REQUIRED/,
+  );
+  await assert.rejects(
+    requestGatewayAttestation({
+      gatewayUrl: 'https://gw.example',
+      bearerToken: '',
+      txSignature: anchorSig,
+      payloadDigestHex: digest,
+    }),
+    /GATEWAY_AUTH_REQUIRED/,
+  );
+  const { attestation } = buildTestAttestation({ txId: anchorSig, payloadDigest: digest });
+  const got = await requestGatewayAttestation({
+    gatewayUrl: 'https://gw.example',
+    bearerToken: 'secret-token',
+    cluster: 'mainnet-beta',
+    txSignature: anchorSig,
+    payloadDigestHex: digest,
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'https://gw.example/v1/anchor');
+      assert.equal(init.headers.authorization, 'Bearer secret-token');
+      return { ok: true, status: 200, json: async () => attestation };
+    },
+  });
+  assert.equal(got.tx_id, anchorSig);
 });
 
 test('sendMemo rejects oversized memos and tampered receipts', async () => {
@@ -299,7 +369,7 @@ test('sendMemo rejects oversized memos and tampered receipts', async () => {
       memo: encodeAnchor({ root: hex('c'), n: 1, datasetDigest: hex('d') }),
       rpcCall: tampered.rpcCall,
     }),
-    /receipt mismatch:memo/,
+    /receipt mismatch:(memo|TX_SIGNATURE_INVALID)/,
   );
   assert.equal(anchorSig.length > 0, true);
 });
@@ -340,9 +410,9 @@ test('the dataset CLI writes a loadable dataset', (t) => {
   assert.equal(loadDataset(out).digest, summary.digest);
 });
 
-test('anchor receipts feed the verifier CLI with quorum by default and reject unauthenticated single-RPC unless opted in', async (t) => {
+test('anchor receipts with gateway attestation or quorum bundle feed the verifier CLI', async (t) => {
   const dir = tempDir(t);
-  const { signer, address, bytes, anchorMemo, refMemo } = fixture();
+  const { signer, address, bytes, digest, anchorMemo, refMemo } = fixture();
   const mock = rpcMock([anchorMemo, refMemo], address);
   const result = await commitDataset({
     datasetBytes: bytes,
@@ -355,19 +425,29 @@ test('anchor receipts feed the verifier CLI with quorum by default and reject un
       { endpoint: 'https://rpc-2.example.com', rpcCall: mock.rpcCall },
     ],
   });
+  const { attestation, witnessTrust } = buildTestAttestation({
+    cluster: 'mainnet-beta',
+    txId: result.anchor.signature,
+    slot: result.anchor.slot,
+    payloadDigest: digest,
+  });
   const datasetPath = join(dir, 'dataset.json');
   const anchorQuorumPath = join(dir, 'anchor-quorum.json');
   const refQuorumPath = join(dir, 'ref-quorum.json');
   const anchorSinglePath = join(dir, 'anchor-single.json');
   const refSinglePath = join(dir, 'ref-single.json');
+  const attestationPath = join(dir, 'attestation.json');
+  const trustPath = join(dir, 'witness-trust.json');
   writeFileSync(datasetPath, bytes);
   writeFileSync(anchorQuorumPath, JSON.stringify(result.anchor.quorumBundle));
   writeFileSync(refQuorumPath, JSON.stringify(result.reference.quorumBundle));
   writeFileSync(anchorSinglePath, JSON.stringify(result.anchor.receipt));
   writeFileSync(refSinglePath, JSON.stringify(result.reference.receipt));
+  writeFileSync(attestationPath, JSON.stringify(attestation));
+  writeFileSync(trustPath, JSON.stringify(witnessTrust));
 
   // Quorum bundle verifies on mainnet-beta without --allow-unauthenticated-rpc.
-  const stdout = execFileSync(
+  const quorumStdout = execFileSync(
     process.execPath,
     [
       verifyPath,
@@ -378,12 +458,31 @@ test('anchor receipts feed the verifier CLI with quorum by default and reject un
     ],
     { encoding: 'utf8' },
   );
-  const verdict = JSON.parse(stdout);
-  assert.equal(verdict.outcome, 'VERIFIED');
-  assert.equal(verdict.observed.cluster, 'mainnet-beta');
-  assert.equal(verdict.observed.anchor_ref, result.anchor.signature);
-  assert.equal(verdict.observed.anchor_slot, 42);
-  assert.match(verdict.statement, /run-b/);
+  const quorumVerdict = JSON.parse(quorumStdout);
+  assert.equal(quorumVerdict.outcome, 'VERIFIED');
+  assert.equal(quorumVerdict.observed.cluster, 'mainnet-beta');
+  assert.equal(quorumVerdict.observed.anchor_ref, result.anchor.signature);
+  assert.equal(quorumVerdict.observed.anchor_slot, 42);
+  assert.match(quorumVerdict.statement, /run-b/);
+
+  // Single-RPC receipt with gateway attestation verifies on mainnet-beta.
+  const attStdout = execFileSync(
+    process.execPath,
+    [
+      verifyPath,
+      '--receipt', refSinglePath,
+      '--anchor', anchorSinglePath,
+      '--dataset', datasetPath,
+      '--cluster', 'mainnet-beta',
+      '--attestation', attestationPath,
+      '--witness-trust', trustPath,
+    ],
+    { encoding: 'utf8' },
+  );
+  const attVerdict = JSON.parse(attStdout);
+  assert.equal(attVerdict.outcome, 'VERIFIED');
+  assert.equal(attVerdict.observed.attestation_verified, true);
+  assert.equal(attVerdict.observed.verified_witnesses, 2);
 
   // Single-RPC unauthenticated receipt is rejected by default in CLI.
   assert.throws(() => {

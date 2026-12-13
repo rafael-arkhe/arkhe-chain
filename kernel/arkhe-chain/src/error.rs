@@ -109,6 +109,10 @@ pub enum ChainError {
     P2p(&'static str),
     #[error("FAIL_CLOSED: SNAPSHOT")]
     Snapshot,
+    #[error("FAIL_CLOSED: ANCHOR_ATTESTATION: {0}")]
+    AnchorAttestation(&'static str),
+    #[error("FAIL_CLOSED: GATEWAY_AUTH")]
+    GatewayAuth,
 }
 
 impl ChainError {
@@ -169,6 +173,8 @@ impl ChainError {
             Self::HaltConfig => "HALT_CONFIG",
             Self::P2p(_) => "P2P",
             Self::Snapshot => "SNAPSHOT",
+            Self::AnchorAttestation(_) => "ANCHOR_ATTESTATION",
+            Self::GatewayAuth => "GATEWAY_AUTH",
         }
     }
 
@@ -182,7 +188,10 @@ impl ChainError {
             | Self::ExternalAnchorRekor(detail)
             | Self::BitcoinProof(detail)
             | Self::EthereumProof(detail)
-            | Self::P2p(detail) => arkhe_l10n::t_fmt_for(locale, &key, &[("detail", detail)]),
+            | Self::P2p(detail)
+            | Self::AnchorAttestation(detail) => {
+                arkhe_l10n::t_fmt_for(locale, &key, &[("detail", detail)])
+            }
             Self::InvalidSealLength { expected, got } => {
                 let expected_str = expected.to_string();
                 let got_str = got.to_string();
@@ -294,6 +303,8 @@ mod tests {
             ChainError::HaltConfig,
             ChainError::P2p("disconnected"),
             ChainError::Snapshot,
+            ChainError::AnchorAttestation("threshold"),
+            ChainError::GatewayAuth,
         ];
 
         for err in samples {
