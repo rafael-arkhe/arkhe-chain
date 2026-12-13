@@ -1,13 +1,35 @@
 name: staging-promotion
-# Gated release promotion workflow: runs ONLY on protected release branches/tags
-# or manual dispatch with GitHub Environment approval. Untrusted pull requests
-# must never trigger this workflow or access cloud OIDC cluster credentials.
+# Gated release promotion workflow: runs ONLY via workflow_call from verified
+# release workflows (e.g. arkhe-verify-release.yml) or manual workflow_dispatch
+# with GitHub Environment approval. Untrusted pull requests must never trigger
+# this workflow or access cloud OIDC cluster credentials.
 on:
-  push:
-    branches:
-      - "release/*"
-    tags:
-      - "arkhe-verify-v*"
+  workflow_call:
+    inputs:
+      cloud:
+        description: "Target managed staging cluster cloud provider (aws or azure)"
+        type: string
+        required: false
+        default: "aws"
+      image_repository:
+        description: "OCI image repository (without tag or digest)"
+        type: string
+        required: false
+        default: "ghcr.io/rafael-arkhe/arkhe-provenance-mcp"
+      image_digest:
+        description: "Immutable sha256 digest of the Cosign-signed release image"
+        type: string
+        required: true
+      unsigned_probe_image:
+        description: "Optional digest-pinned unsigned image override for negative admission probe (defaults to vars.ARKHE_STAGING_UNSIGNED_PROBE_IMAGE)"
+        type: string
+        required: false
+        default: ""
+      unauthorized_probe_image:
+        description: "Optional digest-pinned unauthorized image override for negative admission probe (defaults to vars.ARKHE_STAGING_UNAUTHORIZED_PROBE_IMAGE)"
+        type: string
+        required: false
+        default: ""
   workflow_dispatch:
     inputs:
       cloud:
@@ -28,13 +50,15 @@ on:
         type: string
         required: true
       unsigned_probe_image:
-        description: "Digest-pinned unsigned image used for negative admission probe"
+        description: "Optional digest-pinned unsigned image override for negative admission probe (defaults to vars.ARKHE_STAGING_UNSIGNED_PROBE_IMAGE)"
         type: string
-        required: true
+        required: false
+        default: ""
       unauthorized_probe_image:
-        description: "Digest-pinned image signed by an unauthorized identity for negative admission probe"
+        description: "Optional digest-pinned image signed by an unauthorized identity override for negative admission probe (defaults to vars.ARKHE_STAGING_UNAUTHORIZED_PROBE_IMAGE)"
         type: string
-        required: true
+        required: false
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -76,6 +100,10 @@ jobs:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: |
           set -euo pipefail
+          if [[ "$CLOUD" != "aws" && "$CLOUD" != "azure" ]]; then
+            echo "cloud must be 'aws' or 'azure'" >&2
+            exit 1
+          fi
           if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
             echo "image_digest must match ^sha256:[a-f0-9]{64}$" >&2
             exit 1
@@ -146,10 +174,18 @@ jobs:
         shell: bash
         env:
           SIGNED_IMAGE: ${{ steps.candidate.outputs.image_ref }}
-          UNSIGNED_IMAGE: ${{ inputs.unsigned_probe_image }}
-          UNAUTHORIZED_IMAGE: ${{ inputs.unauthorized_probe_image }}
+          UNSIGNED_IMAGE: ${{ inputs.unsigned_probe_image || vars.ARKHE_STAGING_UNSIGNED_PROBE_IMAGE }}
+          UNAUTHORIZED_IMAGE: ${{ inputs.unauthorized_probe_image || vars.ARKHE_STAGING_UNAUTHORIZED_PROBE_IMAGE }}
         run: |
           set -euo pipefail
+          if [[ -z "$UNSIGNED_IMAGE" ]]; then
+            echo "unsigned_probe_image input or ARKHE_STAGING_UNSIGNED_PROBE_IMAGE environment variable must be set" >&2
+            exit 1
+          fi
+          if [[ -z "$UNAUTHORIZED_IMAGE" ]]; then
+            echo "unauthorized_probe_image input or ARKHE_STAGING_UNAUTHORIZED_PROBE_IMAGE environment variable must be set" >&2
+            exit 1
+          fi
           mkdir -p evidence-out
           python3 ops/multicloud/scripts/staging_admission_probe.py \
             --namespace arkhe-system \
