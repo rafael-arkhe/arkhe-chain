@@ -68,19 +68,13 @@ interface KeyFunctionChip {
 
       <!-- Function Jump Navigator -->
       <div class="shrink-0 px-4 py-2 border-b border-slate-800/80 bg-slate-950/40 flex items-center gap-2 overflow-x-auto text-[11px] font-mono text-slate-400">
-        <span class="text-slate-400 shrink-0">ALGORITMOS-CHAVE:</span>
-        @for (fn of keyFunctions; track fn.name) {
-          <button
-            type="button"
-            (click)="jumpToFunction(fn.name)"
-            [disabled]="!scriptLoaded()"
-            [attr.aria-pressed]="activeFunction() === fn.name"
-            class="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition"
-            [class]="fn.colorClass + (activeFunction() === fn.name ? ' ring-1 ring-amber-400/70 bg-slate-700' : '')"
-          >
-            {{ fn.name }}()
-          </button>
-        }
+        <span class="text-[color:var(--arkhe-dark-text-muted)] shrink-0">ALGORITMOS-CHAVE:</span>
+        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">extract_skyline()</span>
+        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">intervals_from_pitches()</span>
+        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">smith_waterman()</span>
+        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-purple-300 shrink-0">calibrate_threshold()</span>
+        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-emerald-300 shrink-0">fingerprint_acoustid()</span>
+        <span class="px-2 py-0.5 rounded bg-slate-800/80 text-sky-300 shrink-0">clap_embed()</span>
       </div>
 
       <!-- Code Block -->

@@ -1,4 +1,5 @@
 """Read-only Ritual RPC smoke test. No keys, transactions, wallet or deposits."""
+
 import argparse
 import json
 import urllib.request
@@ -28,7 +29,11 @@ def main():
 
     def rpc(method, params):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
-        request = urllib.request.Request(args.rpc, body, {"Content-Type": "application/json", "User-Agent": "arkhe-ritual-readonly-probe/0.1"})
+        request = urllib.request.Request(
+            args.rpc,
+            body,
+            {"Content-Type": "application/json", "User-Agent": "arkhe-ritual-readonly-probe/0.1"},
+        )
         with urllib.request.urlopen(request, timeout=30) as response:
             result = json.loads(response.read(8_000_000))
         if "error" in result:
@@ -48,7 +53,16 @@ def main():
     signature = bytes.fromhex(vector["signature_hex"])
 
     def verify(msg):
-        value = rpc("eth_call", [{"to": "0x0000000000000000000000000000000000000009", "data": abi_bytes3(pub, msg, signature)}, "latest"])
+        value = rpc(
+            "eth_call",
+            [
+                {
+                    "to": "0x0000000000000000000000000000000000000009",
+                    "data": abi_bytes3(pub, msg, signature),
+                },
+                "latest",
+            ],
+        )
         raw = bytes.fromhex(value.removeprefix("0x"))
         if len(raw) != 32 or int.from_bytes(raw, "big") not in (0, 1):
             raise RuntimeError(f"Unexpected Ed25519 response: {value}")
@@ -59,9 +73,13 @@ def main():
     invalid_accepted = verify(altered)
     report = {
         "observed_at_utc": datetime.now(timezone.utc).isoformat(),
-        "rpc": args.rpc, "chain_id": chain, "genesis_hash": genesis,
-        "registry_address": registry, "registry_code_bytes": (len(code) - 2) // 2,
-        "precompile": "0x0009", "valid_signature_accepted": valid,
+        "rpc": args.rpc,
+        "chain_id": chain,
+        "genesis_hash": genesis,
+        "registry_address": registry,
+        "registry_code_bytes": (len(code) - 2) // 2,
+        "precompile": "0x0009",
+        "valid_signature_accepted": valid,
         "altered_message_rejected": not invalid_accepted,
         "transactions_sent": 0,
     }

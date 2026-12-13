@@ -78,7 +78,7 @@ class HierarchicalPlanner:
             if best_step is None:
                 break
             step_score, sim_telemetry, sim_sat = best_step
-            accumulated += (discount ** depth) * step_score
+            accumulated += (discount**depth) * step_score
             sim_anchor = cognitive_anchor(sim_telemetry)
 
         return float(accumulated), float(sim_sat), sim_anchor
@@ -105,7 +105,9 @@ class HierarchicalPlanner:
             transition_model=transition_model,
             action_embeddings=action_embeddings,
         )
-        utility = {item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]}
+        utility = {
+            item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]
+        }
         legal = set(LEGAL_ACTIONS.get(anchor, ()))
         subgoal_names = _SUBGOALS.get(goal, _SUBGOALS["VIABILITY"]).get(
             anchor, ("HOLD_STABILITY", "OBSERVE")

@@ -13,7 +13,6 @@ axum = [
     "dep:arkhe-observability",
     "dep:metrics-exporter-prometheus",
 ]
-http = ["axum"]
 
 [dependencies]
 opentelemetry = "0.33"

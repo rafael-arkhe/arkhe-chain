@@ -57,19 +57,19 @@ import { PipelineService } from '../services/pipeline.service';
       <!-- SHA-256 Hash Chain Summary -->
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span class="text-slate-400 text-[10px] block">SHA-256 DO ÁUDIO ALVO A</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO ÁUDIO ALVO A</span>
           <span class="text-slate-300 break-all select-all">{{ report().target_a.sha256 || 'Não medido' }}</span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span class="text-slate-400 text-[10px] block">SHA-256 DO ÁUDIO ALVO B</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO ÁUDIO ALVO B</span>
           <span class="text-slate-300 break-all select-all">{{ report().target_b.sha256 || 'Não medido' }}</span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span class="text-slate-400 text-[10px] block">SHA-256 DO SCRIPT (arkhe_melodic_pipeline.py v11)</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO SCRIPT (arkhe_melodic_pipeline.py v11)</span>
           <span class="text-amber-400 break-all select-all">{{ report().script_sha256 || 'Não medido nesta análise de navegador' }}</span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span class="text-slate-400 text-[10px] block">SHA-256 DO RELATÓRIO (JSON COM CHAVES ORDENADAS)</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO RELATÓRIO (JSON COM CHAVES ORDENADAS)</span>
           <span class="text-emerald-400 break-all select-all">{{ exportHash() || 'Calculado ao copiar, baixar ou salvar' }}</span>
         </div>
       </div>
@@ -100,7 +100,7 @@ import { PipelineService } from '../services/pipeline.service';
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
             <div class="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
-              <span class="text-slate-400 text-[10px] block">ASSINATURA DA TRANSAÇÃO</span>
+              <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">ASSINATURA DA TRANSAÇÃO</span>
               <a
                 [href]="report().anchor?.explorer_url"
                 target="_blank"
@@ -113,7 +113,7 @@ import { PipelineService } from '../services/pipeline.service';
             </div>
 
             <div class="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
-              <span class="text-slate-400 text-[10px] block">RAIZ MERKLE MOUNTAIN RANGE (MMR)</span>
+              <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">RAIZ MERKLE MOUNTAIN RANGE (MMR)</span>
               <span class="text-purple-300 break-all select-all">{{ report().anchor?.mmr_root }}</span>
             </div>
           </div>
@@ -140,7 +140,7 @@ import { PipelineService } from '../services/pipeline.service';
             <span class="text-slate-400 flex items-center gap-1.5 font-bold">
               <mat-icon class="text-xs text-amber-400" svgIcon="terminal"></mat-icon> CLI de Geração do Pipeline
             </span>
-            <span class="text-[10px] text-slate-400">Python v11</span>
+            <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">Python v11</span>
           </div>
           <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-amber-300 overflow-x-auto select-all">python3 arkhe_melodic_pipeline.py \
   --audio-a "data/{{ sanitizeForFilename(report().target_a.title) }}_{{ report().target_a.year }}.wav" \
@@ -177,7 +177,7 @@ import { PipelineService } from '../services/pipeline.service';
       <div class="space-y-1.5">
         <div class="flex justify-between items-center text-xs font-mono text-slate-400">
           <span>JSON da análise (antes da exportação)</span>
-          <span class="text-[10px] text-slate-400">Carimbo de data/hora ISO 8601: {{ report().generated_at }}</span>
+          <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">Carimbo de data/hora ISO 8601: {{ report().generated_at }}</span>
         </div>
         <pre class="p-4 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 max-h-96 overflow-y-auto custom-scrollbar select-all">{{ formattedJson() }}</pre>
       </div>

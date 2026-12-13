@@ -1,5 +1,6 @@
 'use client';
 import Link from 'next/link';
+import * as Tabs from '@radix-ui/react-tabs';
 import { AccountManagement, type RoleChangePrefill } from '@/components/account-management';
 import { ApiKeysTab } from '@/components/api-keys-tab';
 import { useRef, useState } from 'react';
@@ -49,7 +50,6 @@ type Overview = { requests: RequestRow[]; invitations: InvitationRow[] };
 type Invitation = { token: string; email: string; role: string; expiresAt: string };
 type CurrentCredential = User & { fingerprint: string; status: 'active' };
 type CredentialsTab = 'human' | 'api-keys';
-const CREDENTIALS_TABS: readonly CredentialsTab[] = ['human', 'api-keys'];
 
 function formatInviteValidity(row: InvitationRow) {
   if (row.status === 'consumed' && row.consumedAt) {
@@ -83,7 +83,6 @@ function inviteStatusClass(status: InvitationRow['status']) {
 export default function Credentials() {
   const client = useQueryClient();
   const [activeTab, setActiveTab] = useState<CredentialsTab>('human');
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const inviteFormRef = useRef<HTMLElement | null>(null);
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const current = useQuery({
@@ -142,19 +141,6 @@ export default function Credentials() {
     setSuccess('');
   }
 
-  function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
-    let nextIndex: number | null = null;
-    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % CREDENTIALS_TABS.length;
-    else if (event.key === 'ArrowLeft')
-      nextIndex = (currentIndex - 1 + CREDENTIALS_TABS.length) % CREDENTIALS_TABS.length;
-    else if (event.key === 'Home') nextIndex = 0;
-    else if (event.key === 'End') nextIndex = CREDENTIALS_TABS.length - 1;
-    if (nextIndex === null) return;
-    event.preventDefault();
-    setActiveTab(CREDENTIALS_TABS[nextIndex]);
-    tabRefs.current[nextIndex]?.focus();
-  }
-
   return (
     <>
       <PageTitle eyebrow="IDENTIDADE / ACESSO / CONFIANÇA" title="Identidade & credenciais">
@@ -170,47 +156,24 @@ export default function Credentials() {
         ) : null}
       </PageTitle>
 
-      <div className="credential-tabs-bar" role="tablist" aria-label="Abas de credenciais">
-        <button
-          ref={el => {
-            tabRefs.current[0] = el;
-          }}
-          type="button"
-          role="tab"
-          id="tab-human"
-          aria-selected={activeTab === 'human'}
-          aria-controls="panel-human"
-          tabIndex={activeTab === 'human' ? 0 : -1}
-          className={'credential-tab' + (activeTab === 'human' ? ' active' : '')}
-          onClick={() => setActiveTab('human')}
-          onKeyDown={event => handleTabKeyDown(event, 0)}
-        >
-          Identidade humana
-        </button>
-        <button
-          ref={el => {
-            tabRefs.current[1] = el;
-          }}
-          type="button"
-          role="tab"
-          id="tab-api-keys"
-          aria-selected={activeTab === 'api-keys'}
-          aria-controls="panel-api-keys"
-          tabIndex={activeTab === 'api-keys' ? 0 : -1}
-          className={'credential-tab' + (activeTab === 'api-keys' ? ' active' : '')}
-          onClick={() => setActiveTab('api-keys')}
-          onKeyDown={event => handleTabKeyDown(event, 1)}
-        >
-          Chaves de API
-        </button>
-      </div>
+      <Tabs.Root
+        value={activeTab}
+        onValueChange={value => setActiveTab(value as CredentialsTab)}
+      >
+        <Tabs.List className="credential-tabs-bar" aria-label="Abas de credenciais">
+          <Tabs.Trigger value="human" className="credential-tab">
+            Identidade humana
+          </Tabs.Trigger>
+          <Tabs.Trigger value="api-keys" className="credential-tab">
+            Chaves de API
+          </Tabs.Trigger>
+        </Tabs.List>
 
-      {activeTab === 'api-keys' ? (
-        <div role="tabpanel" id="panel-api-keys" aria-labelledby="tab-api-keys">
+        <Tabs.Content value="api-keys">
           <ApiKeysTab />
-        </div>
-      ) : (
-        <div role="tabpanel" id="panel-human" aria-labelledby="tab-human">
+        </Tabs.Content>
+
+        <Tabs.Content value="human">
           <p className="page-description credential-intro">
             Consulte sua identidade de assinatura e acompanhe como o acesso é concedido neste
             ambiente.
@@ -707,8 +670,8 @@ export default function Credentials() {
               </Notice>
             </section>
           )}
-        </div>
-      )}
+        </Tabs.Content>
+      </Tabs.Root>
     </>
   );
 }
