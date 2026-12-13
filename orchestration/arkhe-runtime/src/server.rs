@@ -65,7 +65,6 @@ pub struct LiveState {
     pub dispatch: Option<Arc<LiveDispatchPipeline>>,
     pub cognition_bridge: Option<PythonCognitionBridge>,
     pub formal_verifier: Option<Arc<dyn FormalKernelVerifier>>,
-    pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub federation: Option<Arc<FederationCoordinator>>,
 }
 

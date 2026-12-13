@@ -2,23 +2,13 @@
   "version": 1,
   "workspace_root": ".",
   "rust_members": [
-    "work/arkhe-twin",
-    "integration/arkhe-crm-bridge",
-    "integration/arkhe-depin",
-    "integration/arkhe-p2p",
-    "integration/arkhe-network",
-    "integration/auth-md",
-    "integration/orkut",
-    "integration/arkhe-ollama",
-    "integration/arkhe-bugbounty",
-    "integration/arkhe-exec-adapter",
-    "integration/arkhe-ethercat-bus",
-    "integration/arkhe-federation-proto",
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
     "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
+    "kernel/arkhe-p2p-guard",
+    "kernel/arkhe-consensus-core",
     "kernel/arkhe-chain",
     "barrier/arkhe-barrier",
     "state/arkhe-state",
@@ -45,12 +35,12 @@
     "orchestration/arkhe-safety-daemon",
     "storage/sql/crates/arkhe-sql",
     "storage/sql/crates/arkhe-sql-migrate",
-    "verification/crates/arkhe-mmr",
     "verification/crates/arkhe-verify-core",
     "verification/crates/arkhe-verify-cli",
     "verification/crates/arkhe-verify-wasm",
     "verification/crates/arkhe-license-issuer",
     "verification/arkhe-native-control-lab",
+    "integration/arkhe-anchor-gateway",
     "integration/arkhe-crm-bridge",
     "integration/arkhe-depin",
     "integration/arkhe-p2p",
@@ -61,9 +51,12 @@
     "integration/arkhe-bugbounty",
     "integration/arkhe-exec-adapter",
     "integration/arkhe-ethercat-bus",
+    "integration/arkhe-federation-proto",
     "integrations/arkhe-python-runtime/bridge",
     "apps/arkhe-ask",
-    "formal/arkhe-tla-trace"
+    "formal/arkhe-tla-trace",
+    "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
+    "p2p/services/hyperspace-node"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
@@ -551,10 +544,10 @@
     "authority": false
   },
   "eval_task": {
-    "path": "eval/tasks/none.json",
-    "id": "none",
-    "frozen": false,
-    "human_hours": null,
+    "path": "eval/tasks/adversarial_suite_v1.json",
+    "id": "adversarial-suite-v1",
+    "frozen": true,
+    "human_hours": 4.0,
     "write_set_excludes": [
       "eval/tasks",
       "eval/verifiers"
@@ -708,10 +701,11 @@
     {
       "path": "eval/verifiers/refuse.py",
       "requires": [
-        "not scored"
+        "score_frozen_suite",
+        "adversarial_suite_v1.json"
       ],
       "forbids": [
-        "score ="
+        "not scored"
       ]
     }
   ],

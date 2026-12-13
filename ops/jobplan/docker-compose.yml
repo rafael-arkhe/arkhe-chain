@@ -115,9 +115,10 @@ services:
         condition: service_started
 
   otel-collector:
-    image: docker.io/otel/opentelemetry-collector:0.135.0
+    image: docker.io/otel/opentelemetry-collector-contrib:0.135.0
     container_name: arkhe-jobplan-otel
     command: ["--config=/etc/otelcol/config.yaml"]
+    mem_limit: 320m
     volumes:
       - ./telemetry/collector.yaml:/etc/otelcol/config.yaml:ro
     ports:
@@ -126,12 +127,17 @@ services:
   prometheus:
     image: docker.io/prom/prometheus:v3.5.0
     container_name: arkhe-jobplan-prometheus
-    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--enable-feature=exemplar-storage"
     volumes:
       - ./telemetry/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
     ports:
       - "127.0.0.1:${ARKHE_JOBPLAN_PROMETHEUS_PORT:-59095}:9090"
     depends_on:
+      otel-collector:
+        condition: service_started
       ask:
         condition: service_started
 
@@ -145,7 +151,9 @@ services:
       ARKHE_LISTEN: 0.0.0.0:3000
       ARKHE_AUTH_MODE: keycloak
       OTEL_SERVICE_NAME: arkhe-ask
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://otel-collector:4318/v1/metrics
       KAFKA_BROKERS: kafka:9092
       KAFKA_TOPIC: arkhe.ask.verified.v1
       KEYCLOAK_URL: http://keycloak:8080

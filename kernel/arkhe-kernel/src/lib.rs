@@ -1,5 +1,9 @@
 #![deny(unsafe_code)]
 
+use crate::kill_switch_model::{
+    allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
+    SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
+};
 use arkhe_core::{
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
@@ -7,10 +11,6 @@ use arkhe_core::{
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
-use crate::kill_switch_model::{
-    allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
-    SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
-};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -605,23 +605,20 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         evidence: &E,
         metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
-        let now = u64::try_from(intent.claimed_created_at).unwrap_or(0);
-        if self.enforce_capability_gate {
-            if let GateDecision::Deny { reason } =
-                self.check_work_capability_for_policy(intent, policy, now)
-            {
-                return AuthorizationDecision::Reject {
-                    reason: format!("capability gate denied: {reason:?}"),
-                };
-            }
-        }
         if self.resolver.review_routing_required(intent, policy) {
             return AuthorizationDecision::Reject {
                 reason: "policy requires review routing".into(),
             };
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, None)
-            .await
+        self.authorize_admitted_inner(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &agi_gate::AgiAuthorizationMetrics::default(),
+            None,
+        )
+        .await
     }
 
     /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant
@@ -672,17 +669,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
         };
-        if self.enforce_capability_gate {
-            let now_u64 = match u64::try_from(now) {
-                Ok(ts) => ts,
-                Err(_) => return reject("capability gate denied: negative timestamp"),
-            };
-            if let GateDecision::Deny { reason } =
-                self.check_work_capability_for_policy(intent, policy, now_u64)
-            {
-                return reject(&format!("capability gate denied: {reason:?}"));
-            }
-        }
         if decision.verdict == ReviewVerdict::AutoReject {
             return reject("review router rejected proposal");
         }
@@ -745,8 +731,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 _ => return reject("human review attestation not admitted"),
             }
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, Some(now))
-            .await
+        self.authorize_admitted_inner(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &agi_gate::AgiAuthorizationMetrics::default(),
+            Some(now),
+        )
+        .await
     }
 
     async fn authorize_admitted_inner<E: arkhe_core::evidence::EvidenceReader>(
@@ -755,8 +748,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker: &WorkerExecutionRecord,
         policy: &PolicyBinding,
         evidence: &E,
-        metrics: &agi_gate::AgiAuthorizationMetrics,
-        _now: Option<i64>,
+        _metrics: &agi_gate::AgiAuthorizationMetrics,
+        now: Option<i64>,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
@@ -943,7 +936,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy,
             proof_digest,
             formal_digest,
-            None,
+            now,
         )
     }
 

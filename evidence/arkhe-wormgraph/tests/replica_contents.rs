@@ -4,7 +4,7 @@ use arkhe_core::{
 };
 use arkhe_sql::mmr::profile::PROFILE_DIGEST_HEX;
 use arkhe_wormgraph::{
-    anchor::{CheckpointTrust, SignedCheckpoint},
+    anchor::{CheckpointTrust, SignedCheckpoint, WitnessQuorumTrust},
     regenerate::{rebuild, CheckpointBinding},
     replica::{ReplicaBundle, ReplicaObject, ReplicaRecord, ReplicaTrust},
 };
@@ -27,6 +27,12 @@ fn fixture() -> (ReplicaBundle, ReplicaTrust, SigningKey) {
     };
     let mut checkpoint = SignedCheckpoint::from_binding(&cp, [9; 32], 1500, String::new());
     checkpoint.signature_hex = hex::encode(key.sign(&checkpoint.signing_bytes()).to_bytes());
+    let witness_key_1 = SigningKey::from_bytes(&[17; 32]);
+    let witness_key_2 = SigningKey::from_bytes(&[18; 32]);
+    checkpoint.witness_signatures = vec![
+        checkpoint.sign_witness(&witness_key_1),
+        checkpoint.sign_witness(&witness_key_2),
+    ];
     let mut bundle = ReplicaBundle {
         schema: "arkhe-replica-bundle-v1".into(),
         writer_epoch: 2,
@@ -63,9 +69,14 @@ fn fixture() -> (ReplicaBundle, ReplicaTrust, SigningKey) {
             earliest_issued_at: 1000,
             latest_issued_at: 2000,
             rotated_keys: vec![],
-            witness_quorum: None,
+            witness_quorum: Some(WitnessQuorumTrust {
+                witness_public_keys: vec![
+                    witness_key_1.verifying_key().to_bytes(),
+                    witness_key_2.verifying_key().to_bytes(),
+                ],
+                threshold: 2,
+            }),
             timestamp_trust: None,
-            rotated_keys: vec![],
             timestamp_authority: None,
         },
     };
@@ -138,6 +149,12 @@ fn missing_journal_entries_and_wrong_order_are_rejected() {
     b.checkpoint.peaks = mmr.peaks.iter().map(|p| p.0).collect();
     b.checkpoint.covered_up_to = hash.0;
     b.checkpoint.signature_hex = hex::encode(key.sign(&b.checkpoint.signing_bytes()).to_bytes());
+    b.checkpoint.witness_signatures = vec![
+        b.checkpoint
+            .sign_witness(&SigningKey::from_bytes(&[17; 32])),
+        b.checkpoint
+            .sign_witness(&SigningKey::from_bytes(&[18; 32])),
+    ];
     t.checkpoint.maximum_leaf_count = 2;
     sign(&mut b, &key);
     assert!(b.verify(&t).is_ok());

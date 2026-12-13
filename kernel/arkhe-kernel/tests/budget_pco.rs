@@ -339,7 +339,11 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
     let gate = ContainmentGate::with_capability_gate(
         p.clone(),
         arkhe_gate::Gate {
-            capabilities: vec![arkhe_kernel::capability_for_intent(&i, &p.binding, u64::MAX)],
+            capabilities: vec![arkhe_kernel::capability_for_intent(
+                &i,
+                &p.binding,
+                u64::MAX,
+            )],
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )

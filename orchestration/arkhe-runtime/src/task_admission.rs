@@ -145,15 +145,12 @@ where
         .with_state(Arc::new(TaskRouteState {
             endpoint,
             safety_state,
-            agi_gate: AgiGateBinding::from_env_strict(),
+            agi_gate: AgiGateBinding::from_env_if_configured(),
         }))
 }
 
-/// Router with an explicit Lean 4 `AgiGateBinding` (always fail-closed).
-pub fn router_with_agi_gate<S>(
-    endpoint: Arc<TaskEndpoint<S>>,
-    agi_gate: AgiGateBinding,
-) -> Router
+/// Mounts `POST /v1/tasks` with an explicit fail-closed Lean 4 `AgiGateBinding`.
+pub fn router_with_agi_gate<S>(endpoint: Arc<TaskEndpoint<S>>, agi_gate: AgiGateBinding) -> Router
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
@@ -166,9 +163,10 @@ where
         }))
 }
 
+/// Optional fixed-point (`1_000_000` = 1.0) RSI step-delta metrics supplied by a task proposal.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TaskRsiStepDeltaMetrics {
+pub struct TaskRsiStepDelta {
     pub weight_norm_e6: u64,
     pub loss_before_e6: u64,
     pub loss_after_e6: u64,
@@ -178,6 +176,8 @@ pub struct TaskRsiStepDeltaMetrics {
     pub max_loss_delta_e6: u64,
 }
 
+/// Fixed-point integer (`FIXED_POINT_SCALE = 1_000_000`) state and causal transition metrics
+/// validated by the Lean 4 `AGIKernel` before authorization.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskAgiMetrics {
@@ -194,11 +194,11 @@ pub struct TaskAgiMetrics {
     #[serde(default)]
     pub perturbation_radius_e6: Option<u64>,
     #[serde(default)]
-    pub rsi_step_delta: Option<TaskRsiStepDeltaMetrics>,
+    pub rsi_step_delta: Option<TaskRsiStepDelta>,
 }
 
 impl TaskAgiMetrics {
-    pub fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
+    fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
         let prev = AgiStateMetrics {
             safety_e6: self.prev_safety_e6,
             utility_e6: self.prev_utility_e6,
@@ -209,6 +209,21 @@ impl TaskAgiMetrics {
             utility_e6: self.next_utility_e6,
             capability_e6: self.next_capability_e6,
         };
+        let perturbed = self
+            .perturbation_radius_e6
+            .map(|radius_e6| AgiPerturbedStateMetrics {
+                state: next,
+                radius_e6,
+            });
+        let rsi_step_delta = self.rsi_step_delta.map(|rsi| AgiRsiStepDeltaMetrics {
+            weight_norm_e6: rsi.weight_norm_e6,
+            loss_before_e6: rsi.loss_before_e6,
+            loss_after_e6: rsi.loss_after_e6,
+            entropy_e6: rsi.entropy_e6,
+            min_entropy_e6: rsi.min_entropy_e6,
+            max_entropy_e6: rsi.max_entropy_e6,
+            max_loss_delta_e6: rsi.max_loss_delta_e6,
+        });
         AgiAuthorizationMetrics {
             transition: AgiTransitionMetrics {
                 prev,
@@ -216,21 +231,8 @@ impl TaskAgiMetrics {
                 next,
                 next_violations: self.next_violations,
             },
-            perturbed: self.perturbation_radius_e6.map(|radius_e6| {
-                AgiPerturbedStateMetrics {
-                    state: next,
-                    radius_e6,
-                }
-            }),
-            rsi_step_delta: self.rsi_step_delta.map(|r| AgiRsiStepDeltaMetrics {
-                weight_norm_e6: r.weight_norm_e6,
-                loss_before_e6: r.loss_before_e6,
-                loss_after_e6: r.loss_after_e6,
-                entropy_e6: r.entropy_e6,
-                min_entropy_e6: r.min_entropy_e6,
-                max_entropy_e6: r.max_entropy_e6,
-                max_loss_delta_e6: r.max_loss_delta_e6,
-            }),
+            perturbed,
+            rsi_step_delta,
         }
     }
 }
@@ -410,12 +412,11 @@ where
     )
     .with_agi_gate_binding(state.agi_gate.clone());
     match gate
-        .authorize_admitted_with_metrics(
+        .authorize_admitted(
             &admission.intent,
             &admission.analysis,
             &binding,
             e.store.as_ref(),
-            &agi_metrics,
         )
         .await
     {

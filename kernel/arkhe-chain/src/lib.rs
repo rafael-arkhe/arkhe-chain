@@ -42,8 +42,13 @@ mod validity;
 mod validity_bridge;
 
 pub use anchor::{
-    btc_op_return, check_btc_op_return, AnchorPlan, AnchorPublisher, BTC_OP_RETURN_LEN,
+    btc_op_return, check_btc_op_return, AnchorGatewayClient, AnchorPlan, AnchorPublisher,
+    HttpAnchorGatewayClient, BTC_OP_RETURN_LEN,
 };
+pub use arkhe_verify_core::anchor_attestation::{
+    AnchorAttestation, AnchorChain, AnchorTimestampProof, AnchorTrustPolicy, AnchorWitnessSignature,
+};
+pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use attest::{
     build_rotation_proof, check_rotation, sign_attestation, AttestOp, AttestPolicy, AttestRegistry,
     AttestStatus, Attestation, Claim, Grant, Receipt, Role, RotationOutcome, ATTEST_AUDIENCE,
@@ -57,13 +62,18 @@ pub use audit_bundle::{
 pub use codec::{decode_block, encode_block, proposer_message};
 pub use consensus::{
     bft_commit, commit_verdict_from_precommits, precommit_to_canonical_vote, total_validator_power,
-    CanonicalVote, CommitVerdict, VoteType, CANONICAL_CHAIN_ID,
+    CanonicalVote, CertifiedVote, CommitVerdict, ConsensusCoreError, EquivocationEvidence,
+    QuorumCertificate, SlashRecord, ValidatorRegistry, ValidatorSet, ViewChangeConfig,
+    ViewChangeDriver, VoteType, CANONICAL_CHAIN_ID,
 };
 pub use contingency::{hold_for_absent_verifier, SettlementContingency};
 pub use error::ChainError;
 pub use ethereum::{
-    ethereum_link, ethereum_link_commitment, ethereum_link_preimage, AbsentExecutionRpc,
-    EthereumExecutionId, EthereumLink, ExecutionRpc, HttpExecutionRpc, ETH_LINK_DOMAIN,
+    build_single_leaf_mpt_proof, encode_rlp_bytes, encode_rlp_list, ethereum_link,
+    ethereum_link_commitment, ethereum_link_preimage, ethereum_link_with_proof, keccak256,
+    verify_mpt_proof, AbsentExecutionRpc, EthStorageProof, EthereumExecutionId, EthereumLink,
+    EthereumSettlementProof, ExecutionRpc, FinalizedExecutionHeader, HttpExecutionRpc, RpcAuth,
+    ETH_LINK_DOMAIN, MAX_FINALITY_BRANCH_DEPTH, MAX_MPT_DEPTH, MAX_MPT_NODE_BYTES,
 };
 pub use halt::load_emergency_halt;
 pub use operator::{
@@ -74,9 +84,9 @@ pub use operator::{
     OperatorHandle, OperatorRequest, PeerFile,
 };
 pub use p2p::{
-    attest_configured, import_synced, spawn_server, spawn_server_on, spawn_server_with_limits,
-    submit_precommit, submit_tx, sync_canonical, sync_configured, ConfiguredPeer, SyncServer,
-    PRECOMMIT_PROTOCOL, SYNC_PROTOCOL, TX_PROTOCOL,
+    attest_configured, attest_with_view_change, import_synced, spawn_server, spawn_server_on,
+    spawn_server_with_policy, submit_precommit, submit_tx, sync_canonical, sync_configured,
+    ConfiguredPeer, SyncServer, PRECOMMIT_PROTOCOL, SYNC_PROTOCOL, TX_PROTOCOL,
 };
 pub use proof_verification::{
     check_shape, Groth16Verifier, RejectingVerifier, UndeployedVerifier, PHASE0_SELECTOR, SEAL_LEN,
@@ -129,6 +139,7 @@ struct Inner {
     round_tracker: BTreeMap<u64, RoundState>,
     round_timeout: Duration,
     ethereum_links: BTreeMap<u64, EthereumExecutionId>,
+    ethereum_attestations: BTreeMap<u64, [u8; 32]>,
     committed: u64,
     genesis_hash: [u8; 32],
 }
@@ -265,6 +276,7 @@ impl ArkheNode {
                 round_tracker: BTreeMap::new(),
                 round_timeout: DEFAULT_ROUND_TIMEOUT,
                 ethereum_links: BTreeMap::new(),
+                ethereum_attestations: BTreeMap::new(),
                 committed: 0,
                 genesis_hash,
             }),
@@ -369,13 +381,24 @@ impl ArkheNode {
                 return Err(ChainError::Snapshot);
             }
             drop(inner);
-            for (height, execution) in &snap.ethereum_links {
-                node.cite_ethereum_execution(*height, *execution)
+            for (height, stored) in &snap.ethereum_links {
+                node.cite_ethereum_execution(*height, stored.execution)
                     .map_err(|_| ChainError::Snapshot)?;
+                if let Some(digest) = stored.proof_digest {
+                    if let Some(entry) = node.lock()?.ethereum_links.get_mut(height) {
+                        entry.proof_digest = Some(digest);
+                    }
+                }
             }
             if node.lock()?.ethereum_links != snap.ethereum_links {
                 return Err(ChainError::Snapshot);
             }
+            for (height, digest) in &snap.ethereum_attestations {
+                if *digest == [0u8; 32] || !snap.ethereum_links.contains_key(height) {
+                    return Err(ChainError::Snapshot);
+                }
+            }
+            node.lock()?.ethereum_attestations = snap.ethereum_attestations;
             for tx in snap.mempool {
                 node.ingest(tx)?;
             }
@@ -877,12 +900,23 @@ impl ArkheNode {
     /// change the tip.
     pub fn attest_own_next(&self) -> Result<u64, ChainError> {
         let height = self.committed_height()?.saturating_add(1);
+        let round = match self.next_attest_round(height) {
+            Ok(round) => round,
+            Err(ChainError::UnknownBlock) => return self.committed_height(),
+            Err(error) => return Err(error),
+        };
+        self.attest_own_round(round)
+    }
+
+    /// Sign `round` for the next uncommitted height, allowing view-change recovery
+    /// from round-0 splits via [`ViewChangeDriver`].
+    pub fn attest_own_round(&self, round: u64) -> Result<u64, ChainError> {
+        let height = self.committed_height()?.saturating_add(1);
         let hash = match self.block_hash_at(height) {
             Ok(hash) => hash,
             Err(ChainError::UnknownBlock) => return self.committed_height(),
             Err(error) => return Err(error),
         };
-        let round = self.next_attest_round(height)?;
         let mut vote = Precommit {
             validator_id: self.node_id.clone(),
             height,
@@ -910,84 +944,85 @@ impl ArkheNode {
         self.committed_height()
     }
 
+    /// Build a canonical [`ValidatorSet`] for `epoch` from this node's configured validators.
+    pub fn validator_set(&self, epoch: u64) -> Result<ValidatorSet, ConsensusCoreError> {
+        let total = self.validators.len();
+        let byzantine = total.saturating_sub(1) / 3;
+        let entries = self
+            .validators
+            .iter()
+            .map(|(id, pk)| (id.clone(), pk.to_bytes()));
+        ValidatorSet::from_raw_keys(CHAIN_ID, epoch, entries, byzantine)
+    }
+
+    /// Verify a canonical [`QuorumCertificate`] against this node's configured validator set.
+    pub fn verify_quorum_certificate(
+        &self,
+        cert: &QuorumCertificate,
+        epoch: u64,
+    ) -> Result<(), ConsensusCoreError> {
+        let vs = self.validator_set(epoch)?;
+        cert.verify(&vs)
+    }
+
     /// Highest height whose canonical hash has been accepted by `bft_commit`.
     /// Zero means no height has been committed. This does not change the tip.
     pub fn committed_height(&self) -> Result<u64, ChainError> {
         Ok(self.lock()?.committed)
     }
 
-    /// Accept the next uncommitted height when a single round on its canonical
-    /// hash exceeds two thirds of the configured validators. Live v4 precommits
-    /// are verified and tallied through [`commit_verdict_from_precommits`]. Each
-    /// validator has weight 1 and earlier rounds do not add. The tip hash does
-    /// not change. A height above the next uncommitted one is
-    /// [`ChainError::CommitGap`]. A later missing quorum does not erase a height
-    /// already stored.
+    /// Accept the next uncommitted height when a round-keyed verified verdict
+    /// (`arkhe-consensus-core::bft_commit`) exceeds two thirds of the configured
+    /// validators on the canonical hash, while preserving backward-compatible
+    /// decoding for historical pre-v4 precommit records.
     pub fn bft_commit(&self, height: u64) -> Result<(), ChainError> {
         let path = self.store_path()?;
-        let mut inner = self.lock()?;
-        let canonical = inner
-            .by_height
-            .get(&height)
-            .copied()
-            .ok_or(ChainError::UnknownBlock)?;
-        let mut v4_precommits = Vec::new();
-        let mut has_legacy_preimage = false;
-        let mut legacy_rounds = Vec::new();
-        for ((stored_height, validator_id), stored) in &inner.precommits {
-            if *stored_height != height || stored.block_hash != canonical {
-                continue;
+        let (canonical, has_legacy_preimage, legacy_quorum) = {
+            let inner = self.lock()?;
+            let canonical = inner
+                .by_height
+                .get(&height)
+                .copied()
+                .ok_or(ChainError::UnknownBlock)?;
+            let mut has_legacy = false;
+            let mut legacy_rounds = Vec::new();
+            for ((stored_height, _), stored) in &inner.precommits {
+                if *stored_height == height && stored.block_hash == canonical {
+                    if stored.preimage < 4 {
+                        has_legacy = true;
+                    }
+                    legacy_rounds.push(stored.round);
+                }
             }
-            legacy_rounds.push(stored.round);
-            if stored.preimage == 4 {
-                v4_precommits.push(Precommit {
-                    validator_id: validator_id.clone(),
-                    height,
-                    round: stored.round,
-                    block_hash: stored.block_hash,
-                    parts: 1,
-                    part_hash: stored.block_hash,
-                    chain_id: CHAIN_ID.to_string(),
-                    signature: stored.signature,
-                });
+            let legacy_ok = if has_legacy {
+                if let Some(top) = legacy_rounds.iter().copied().max() {
+                    let votes = legacy_rounds.iter().filter(|r| **r == top).count();
+                    let validators = self.validators.len();
+                    validators > 0 && votes.saturating_mul(3) > validators.saturating_mul(2)
+                } else {
+                    false
+                }
             } else {
-                has_legacy_preimage = true;
-            }
-        }
-        if has_legacy_preimage {
-            let Some(top) = legacy_rounds.iter().copied().max() else {
-                return Err(ChainError::QuorumAbsent);
+                false
             };
-            let votes = legacy_rounds.iter().filter(|round| **round == top).count();
-            let validators = self.validators.len();
-            if validators == 0 || votes.saturating_mul(3) <= validators.saturating_mul(2) {
-                return Err(ChainError::QuorumAbsent);
+            (canonical, has_legacy, legacy_ok)
+        };
+
+        let verdict = self.canonical_commit_verdict(height)?;
+        match verdict {
+            CommitVerdict::Commit { block_id, .. } if block_id == canonical => {}
+            CommitVerdict::Equivocation { .. } => return Err(ChainError::Equivocation),
+            CommitVerdict::InvalidVote { .. } if !has_legacy_preimage => {
+                return Err(ChainError::BadProposerSignature);
             }
-        } else {
-            let validator_power = self.validators.keys().map(|id| (id.clone(), 1)).collect();
-            let validator_keys: std::collections::HashMap<_, _> = self
-                .validators
-                .iter()
-                .map(|(id, key)| (id.clone(), key.clone()))
-                .collect();
-            match commit_verdict_from_precommits(
-                height,
-                canonical,
-                &v4_precommits,
-                &validator_power,
-                &validator_keys,
-            ) {
-                CommitVerdict::Commit {
-                    height: committed_height,
-                    block_id,
-                    ..
-                } if committed_height == height && block_id == canonical => {}
-                CommitVerdict::Commit { .. } => return Err(ChainError::QuorumAbsent),
-                CommitVerdict::QuorumAbsent { .. } => return Err(ChainError::QuorumAbsent),
-                CommitVerdict::Equivocation { .. } => return Err(ChainError::Equivocation),
-                CommitVerdict::InvalidVote { .. } => return Err(ChainError::BadProposerSignature),
+            _ => {
+                if !legacy_quorum {
+                    return Err(ChainError::QuorumAbsent);
+                }
             }
         }
+
+        let mut inner = self.lock()?;
         if height <= inner.committed {
             return Ok(());
         }
@@ -1110,6 +1145,27 @@ impl ArkheNode {
         height: u64,
         execution: EthereumExecutionId,
     ) -> Result<EthereumLink, ChainError> {
+        self.cite_ethereum_execution_inner(height, execution, None)
+    }
+
+    /// Cite an Ethereum execution block together with a finalized light-client header and
+    /// `eth_getProof` Merkle-Patricia storage proof of the sealed block's `state_root`.
+    /// Sets `settled: true` and persists the proof digest only when verification succeeds.
+    pub fn cite_ethereum_execution_with_proof(
+        &self,
+        height: u64,
+        execution: EthereumExecutionId,
+        proof: &EthereumSettlementProof,
+    ) -> Result<EthereumLink, ChainError> {
+        self.cite_ethereum_execution_inner(height, execution, Some(proof))
+    }
+
+    fn cite_ethereum_execution_inner(
+        &self,
+        height: u64,
+        execution: EthereumExecutionId,
+        proof: Option<&EthereumSettlementProof>,
+    ) -> Result<EthereumLink, ChainError> {
         if execution.number == 0 || execution.hash == [0u8; 32] {
             return Err(ChainError::EthereumHeader);
         }
@@ -1128,24 +1184,62 @@ impl ArkheNode {
         if header.block_number != height {
             return Err(ChainError::StateMismatch);
         }
+        let verified_digest = match proof {
+            Some(p) => Some(p.verify(execution, &header.state_root)?),
+            None => None,
+        };
         if let Some(stored) = inner.ethereum_links.get(&height).copied() {
-            if stored == execution {
-                return Ok(ethereum_link(&header, arkhe_block_hash, execution));
+            if stored.execution != execution {
+                return Err(ChainError::EthereumConflict);
             }
+            if let Some(digest) = verified_digest {
+                if stored
+                    .proof_digest
+                    .is_some_and(|existing| existing != digest)
+                {
+                    return Err(ChainError::EthereumConflict);
+                }
+                if stored.proof_digest.is_none() {
+                    let prev = stored;
+                    if let Some(entry) = inner.ethereum_links.get_mut(&height) {
+                        entry.proof_digest = Some(digest);
+                    }
+                    if let Some(path) = path.as_deref() {
+                        let written = encode_from(&inner.state, &inner, &inner.mempool)
+                            .and_then(|encoded| persist::write_atomic(path, &encoded));
+                        if let Err(error) = written {
+                            inner.ethereum_links.insert(height, prev);
+                            return Err(error);
+                        }
+                    }
+                }
+                return Ok(ethereum_link_with_proof(
+                    &header,
+                    arkhe_block_hash,
+                    execution,
+                    Some(digest),
+                ));
+            }
+            return Ok(ethereum_link_with_proof(
+                &header,
+                arkhe_block_hash,
+                execution,
+                stored.proof_digest,
+            ));
+        }
+        if inner.ethereum_links.values().any(|stored| {
+            stored.execution.number == execution.number || stored.execution.hash == execution.hash
+        }) || inner.ethereum_links.iter().any(|(stored_height, stored)| {
+            (*stored_height < height && stored.execution.number >= execution.number)
+                || (*stored_height > height && stored.execution.number <= execution.number)
+        }) {
             return Err(ChainError::EthereumConflict);
         }
-        if inner
-            .ethereum_links
-            .values()
-            .any(|stored| stored.number == execution.number || stored.hash == execution.hash)
-            || inner.ethereum_links.iter().any(|(stored_height, stored)| {
-                (*stored_height < height && stored.number >= execution.number)
-                    || (*stored_height > height && stored.number <= execution.number)
-            })
-        {
-            return Err(ChainError::EthereumConflict);
-        }
-        inner.ethereum_links.insert(height, execution);
+        let stored_entry = persist::StoredEthereumLink {
+            execution,
+            proof_digest: verified_digest,
+        };
+        inner.ethereum_links.insert(height, stored_entry);
         if let Some(path) = path.as_deref() {
             let written = encode_from(&inner.state, &inner, &inner.mempool)
                 .and_then(|encoded| persist::write_atomic(path, &encoded));
@@ -1154,15 +1248,17 @@ impl ArkheNode {
                 return Err(error);
             }
         }
-        Ok(ethereum_link(&header, arkhe_block_hash, execution))
+        Ok(ethereum_link_with_proof(
+            &header,
+            arkhe_block_hash,
+            execution,
+            verified_digest,
+        ))
     }
 
-    /// Ask an execution client whether the stored citation names that block.
-    ///
-    /// A missing client returns [`ChainError::RpcAbsent`]. A different hash
-    /// returns [`ChainError::EthereumConflict`] and leaves the stored citation
-    /// in place. The returned link has `confirmed` set and `settled` clear.
-    /// Nothing is written: reopening the file does not keep the confirmation.
+    /// Ask an execution client whether the stored citation names that block, and when a
+    /// finalized light-client header + `eth_getProof` storage proof is available, verify it
+    /// against the sealed block's `state_root` and persist the proof digest (`settled: true`).
     pub fn confirm_ethereum_execution<R: ExecutionRpc>(
         &self,
         height: u64,
@@ -1178,16 +1274,123 @@ impl ArkheNode {
         if reported != link.execution_hash {
             return Err(ChainError::EthereumConflict);
         }
+        if let Some(proof) = rpc.settlement_proof(&link)? {
+            let execution = EthereumExecutionId {
+                number: link.execution_number,
+                hash: link.execution_hash,
+            };
+            let digest = proof.verify(execution, &link.state_root)?;
+            let path = self.store_path()?;
+            let mut inner = self.lock()?;
+            let prev = *inner
+                .ethereum_links
+                .get(&height)
+                .ok_or(ChainError::UnknownBlock)?;
+            if prev.proof_digest.is_some_and(|existing| existing != digest) {
+                return Err(ChainError::EthereumConflict);
+            }
+            if let Some(entry) = inner.ethereum_links.get_mut(&height) {
+                entry.proof_digest = Some(digest);
+            }
+            if let Some(path) = path.as_deref() {
+                let written = encode_from(&inner.state, &inner, &inner.mempool)
+                    .and_then(|encoded| persist::write_atomic(path, &encoded));
+                if let Err(error) = written {
+                    inner.ethereum_links.insert(height, prev);
+                    return Err(error);
+                }
+            }
+            link.proof_digest = Some(digest);
+            link.settled = true;
+            link.confirmed = true;
+            return Ok(link);
+        }
         link.confirmed = true;
-        link.settled = false;
+        link.settled = link.attestation_digest.is_some();
+        Ok(link)
+    }
+
+    /// Verifica offline uma `AnchorAttestation` emitida pelo `arkhe-anchor-gateway`
+    /// para a citação Ethereum em `height`, valida o hash do bloco finalizado e o
+    /// resumo da prova de armazenamento/estado, persiste o resumo da atestação no
+    /// snapshot e retorna o vínculo com `settled: true`.
+    pub fn settle_ethereum_execution(
+        &self,
+        height: u64,
+        attestation: &AnchorAttestation,
+        trust: &AnchorTrustPolicy,
+    ) -> Result<EthereumLink, ChainError> {
+        attestation
+            .verify(trust)
+            .map_err(|_| ChainError::AnchorAttestation("unverified"))?;
+        if attestation.chain != AnchorChain::Ethereum {
+            return Err(ChainError::AnchorAttestation("chain_mismatch"));
+        }
+        let path = self.store_path()?;
+        let mut inner = self.lock()?;
+        let execution = inner
+            .ethereum_links
+            .get(&height)
+            .copied()
+            .ok_or(ChainError::UnknownBlock)?;
+        let arkhe_block_hash = inner
+            .by_height
+            .get(&height)
+            .copied()
+            .ok_or(ChainError::UnknownBlock)?;
+        let bytes = inner
+            .blocks
+            .get(&arkhe_block_hash)
+            .ok_or(ChainError::UnknownBlock)?;
+        let header = decode_block(bytes)?.header;
+        let mut link = ethereum_link(&header, arkhe_block_hash, execution);
+
+        let att_block_hash = attestation
+            .finalized_block_hash
+            .strip_prefix("0x")
+            .unwrap_or(&attestation.finalized_block_hash);
+        if attestation.finalized_block_height != link.execution_number
+            || !att_block_hash.eq_ignore_ascii_case(&hex::encode(link.execution_hash))
+        {
+            return Err(ChainError::EthereumConflict);
+        }
+
+        let att_payload = attestation
+            .payload_digest
+            .strip_prefix("0x")
+            .unwrap_or(&attestation.payload_digest);
+        let matches_commitment = att_payload.eq_ignore_ascii_case(&hex::encode(link.commitment));
+        let matches_state_root = att_payload.eq_ignore_ascii_case(&hex::encode(link.state_root));
+        if !matches_commitment && !matches_state_root {
+            return Err(ChainError::AnchorAttestation("payload_mismatch"));
+        }
+
+        let digest = attestation.attestation_digest();
+        let previous = inner.ethereum_attestations.insert(height, digest);
+        if let Some(path) = path.as_deref() {
+            let written = encode_from(&inner.state, &inner, &inner.mempool)
+                .and_then(|encoded| persist::write_atomic(path, &encoded));
+            if let Err(error) = written {
+                if let Some(old) = previous {
+                    inner.ethereum_attestations.insert(height, old);
+                } else {
+                    inner.ethereum_attestations.remove(&height);
+                }
+                return Err(error);
+            }
+        }
+        link.confirmed = true;
+        link.settled = true;
+        link.attestation_digest = Some(digest);
         Ok(link)
     }
 
     /// Stored citation for `height`. `None` means this chain has not cited one.
-    /// `confirmed` is false: the file does not record a client check.
+    /// When a verified `AnchorAttestation` digest was persisted, `settled` and
+    /// `confirmed` survive reload.
     pub fn ethereum_citation(&self, height: u64) -> Result<Option<EthereumLink>, ChainError> {
         let inner = self.lock()?;
-        let Some(execution) = inner.ethereum_links.get(&height).copied() else {
+        let Some(stored) = inner.ethereum_links.get(&height).copied() else {
             return Ok(None);
         };
         let arkhe_block_hash = inner
@@ -1200,7 +1403,13 @@ impl ArkheNode {
             .get(&arkhe_block_hash)
             .ok_or(ChainError::UnknownBlock)?;
         let header = decode_block(bytes)?.header;
-        Ok(Some(ethereum_link(&header, arkhe_block_hash, execution)))
+        let mut link = ethereum_link(&header, arkhe_block_hash, execution);
+        if let Some(digest) = inner.ethereum_attestations.get(&height).copied() {
+            link.settled = true;
+            link.confirmed = true;
+            link.attestation_digest = Some(digest);
+        }
+        Ok(Some(link))
     }
 
     /// Seal a block from the mempool and the attestation pool. The block
@@ -1623,6 +1832,7 @@ fn encode_from(
         &inner.fork_blocks,
         &inner.precommits,
         &inner.ethereum_links,
+        &inner.ethereum_attestations,
         sync.as_ref(),
         inner.committed,
         inner.genesis_hash,
