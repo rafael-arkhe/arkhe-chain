@@ -24,6 +24,7 @@ from arkhe_runtime.gate import (
     SelfImprovementProposal,
     compute_weights_hash,
 )
+from arkhe_runtime.local_testing_authority import LocalAuthorityAdapter
 
 
 def _write_json(path: Path, data: dict) -> Path:
@@ -96,6 +97,7 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
             initial_weights=self.w_parent,
             profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=[self.eval_pub_hex],
+            authority_client=LocalAuthorityAdapter(initial_weights=self.w_parent),
         )
         proposal = SelfImprovementProposal(
             proposal_id="prop-good-1",
@@ -242,6 +244,7 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
             initial_weights=self.w_parent,
             profile=GateProfile.EVALUATOR_LOCAL,
             evaluator_key_registry=registry,
+            authority_client=LocalAuthorityAdapter(initial_weights=self.w_parent),
         )
 
         old_receipt = evaluate_checkpoints_and_sign(

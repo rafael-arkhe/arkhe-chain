@@ -65,6 +65,18 @@ MAX_INLINE_WEIGHT_BYTES = 1024 * 1024  # 1 MiB threshold before chunked IPC uplo
 WEIGHT_CHUNK_RAW_BYTES = 512 * 1024  # 512 KiB raw -> 1 MiB hex (< 4 MiB MAX_IPC_FRAME_BYTES)
 
 
+@runtime_checkable
+class AuthorityProvider(Protocol):
+    """Protocolo explícito de autoridade para avaliação de promoção e emissão de GateDecisionLease."""
+
+    @property
+    def pinned_sidecar_pubkey_hex(self) -> str: ...
+
+    def evaluate_promotion(
+        self, proposal: SelfImprovementProposal
+    ) -> tuple[dict[str, Any], dict[str, Any]]: ...
+
+
 class AuthorityVerificationError(RuntimeError):
     """Erro fail-closed quando a autoridade Rust está indisponível ou o lease Ed25519 é inválido."""
 
