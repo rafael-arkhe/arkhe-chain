@@ -8,11 +8,11 @@ Those weights move by gradient from the cycle reward and the next state.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import threading
 import time
-from typing import Callable
+from collections.abc import Callable
+from dataclasses import dataclass
 
 try:
     import numpy as np
@@ -85,7 +85,7 @@ class ProprioceptiveEkfLoop:
         pred_pos = (
             self.position_rad
             + self.velocity_radps * self.dt_s
-            + 0.5 * sample.imu_accel_mps2 * (self.dt_s ** 2)
+            + 0.5 * sample.imu_accel_mps2 * (self.dt_s**2)
         )
         pred_vel = self.velocity_radps + sample.imu_accel_mps2 * self.dt_s
         pred_cov = self.covariance + self.process_noise
@@ -96,9 +96,7 @@ class ProprioceptiveEkfLoop:
         ):
             gain = pred_cov / (pred_cov + self.measurement_noise)
             self.position_rad = pred_pos + gain * (sample.encoder_position_rad - pred_pos)
-            self.velocity_radps = pred_vel + gain * (
-                sample.encoder_velocity_radps - pred_vel
-            )
+            self.velocity_radps = pred_vel + gain * (sample.encoder_velocity_radps - pred_vel)
             self.covariance = (1.0 - gain) * pred_cov
         else:
             self.position_rad = pred_pos
@@ -215,14 +213,10 @@ class PerceptionCore:
 
     def __init__(self, state_dim: int = 4):
         self.state_dim = state_dim
-        self.projection_matrix = np.random.RandomState(42).uniform(
-            -0.5, 0.5, (4, state_dim)
-        )
+        self.projection_matrix = np.random.RandomState(42).uniform(-0.5, 0.5, (4, state_dim))
 
     def process_telemetry(self, raw_telemetry: dict) -> dict:
-        capture_timestamp_ns = int(
-            raw_telemetry.get("capture_timestamp_ns", time.monotonic_ns())
-        )
+        capture_timestamp_ns = int(raw_telemetry.get("capture_timestamp_ns", time.monotonic_ns()))
         latent = l2_normalize(raw_vector(raw_telemetry) @ self.projection_matrix)
         return {
             "capture_timestamp_ns": capture_timestamp_ns,

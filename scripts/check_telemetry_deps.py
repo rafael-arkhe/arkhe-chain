@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import pathlib
 import sys
+
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -39,11 +40,7 @@ def main() -> int:
             continue
 
         telemetry_dep = deps["arkhe-telemetry"]
-        features = (
-            telemetry_dep.get("features", [])
-            if isinstance(telemetry_dep, dict)
-            else []
-        )
+        features = telemetry_dep.get("features", []) if isinstance(telemetry_dep, dict) else []
 
         if is_http:
             if "axum" not in features:
@@ -56,9 +53,7 @@ def main() -> int:
                     f"{rel_dir}: non-HTTP daemon must not enable `axum` feature on `arkhe-telemetry`"
                 )
             if "axum" in deps:
-                errors.append(
-                    f"{rel_dir}: non-HTTP daemon must not depend on `axum`"
-                )
+                errors.append(f"{rel_dir}: non-HTTP daemon must not depend on `axum`")
 
         if "tracing-subscriber" in deps:
             errors.append(

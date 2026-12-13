@@ -16,25 +16,27 @@ import logging
 import math
 import os
 import random
-import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from importlib.metadata import version, PackageNotFoundError
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Optional
+
 try:
     import requests
+
     RequestException = requests.exceptions.RequestException
 except ImportError:
     requests = None
+
     class RequestException(Exception):
         response = None
+
 
 try:
     import acoustid
@@ -43,9 +45,8 @@ except ImportError:
 
 try:
     import musicbrainzngs
-    musicbrainzngs.set_useragent(
-        "ArkhePipeline", "1.0", "https://arkhe.dev"
-    )
+
+    musicbrainzngs.set_useragent("ArkhePipeline", "1.0", "https://arkhe.dev")
 except ImportError:
     musicbrainzngs = None
 
@@ -55,18 +56,16 @@ except ImportError:
     ACRCloudRecognizer = None
 
 try:
-    from clapback_embed import embed_file as clap_embed_file
     from clapback_embed import PIPELINE_VERSION as CLAP_PIPELINE_VERSION
+    from clapback_embed import embed_file as clap_embed_file
 except ImportError:
     clap_embed_file = None
     CLAP_PIPELINE_VERSION = "unavailable"
 
 try:
-    from music21 import converter as m21_converter
-    from music21 import stream as m21_stream
-    from music21 import note as m21_note
-    from music21 import interval as m21_interval
     from music21 import chord as m21_chord
+    from music21 import converter as m21_converter
+    from music21 import note as m21_note
 except ImportError:
     m21_converter = None
     m21_chord = None
@@ -76,7 +75,10 @@ CONFIG = {
     "acrcloud_host": os.getenv("ACRCLOUD_HOST", "api.acrcloud.com"),
     "acrcloud_access_key": os.getenv("ACRCLOUD_ACCESS_KEY", ""),
     "acrcloud_access_secret": os.getenv("ACRCLOUD_ACCESS_SECRET", ""),
-    "acrcloud_token": os.getenv("ACRCLOUD_TOKEN", "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJhdWQiOiI3IiwianRpIjoiMzA0OTBjZTFjY2M1MWNhMTgxY2M0NTlmNzhjMDVkNTMwNjZmNjFjNjMyNDZlOGU1Y2UwZTcyOTQzMmYwZTg0YWQ0NzgwZWQ2YTAxYzI5N2EiLCJpYXQiOjE3OTE3MTM4NDYuNjExODQyLCJuYmYiOjE3OTE3MTM4NDYuNjExODQ1LCJleHAiOjIxMDczMzMwNDUuMjY3MzIxLCJzdWIiOiIzNjg3NTciLCJzY29wZXMiOlsiKiIsIndyaXRlLWFsbCIsInJlYWQtYWxsIiwiYnVja2V0cyIsIndyaXRlLWJ1Y2tldHMiLCJyZWFkLWJ1Y2tldHMiLCJhdWRpb3MiLCJ3cml0ZS1hdWRpb3MiLCJyZWFkLWF1ZGlvcyIsImNoYW5uZWxzIiwid3JpdGUtY2hhbm5lbHMiLCJyZWFkLWNoYW5uZWxzIiwiYmFzZS1wcm9qZWN0cyIsIndyaXRlLWJhc2UtcHJvamVjdHMiLCJyZWFkLWJhc2UtcHJvamVjdHMiLCJ1Y2YiLCJ3cml0ZS11Y2YiLCJyZWFkLXVjZiIsImRlbGV0ZS11Y2YiLCJibS1wcm9qZWN0cyIsImJtLWNzLXByb2plY3RzIiwid3JpdGUtYm0tY3MtcHJvamVjdHMiLCJyZWFkLWJtLWNzLXByb2plY3RzIiwiYm0tYmQtcHJvamVjdHMiLCJ3cml0ZS1ibS1iZC1wcm9qZWN0cyIsInJlYWQtYm0tYmQtcHJvamVjdHMiLCJmaWxlc2Nhbm5pbmciLCJ3cml0ZS1maWxlc2Nhbm5pbmciLCJyZWFkLWZpbGVzY2FubmluZyIsIm1ldGFkYXRhIiwicmVhZC1tZXRhZGF0YSJdfQ.fgNZqby9i0aCe-rQyHS1Nwg7a5_p_wDNUpjp6Jodd-D-UoX_sFh_seAOGCSobOHGKBMNRD5RGGuBkvCxvF1LEp4L91mvnaAHQsF-tv77a36vAeFXv_caw1sgK8Eao6d6EA88vj6ZIgxfwFXLu89H7fagU7wgmfHuRCj4dO1-ehPRHSXMhXDRCz12kXWFveAZo4ShW87wdHOTm5XweDf3XhX2D_Y32SYwm_kDADeb8QlXjIFU9V1sfHcaH-276qxygGv1fPzEe9wXA09Fkg0niSAvVp9JkFrdKmdDAfN1Labx0RWdzsOpr_eIU1vM3O0v21l84u3ylMOSk3H4jD09bDKFXYVbdBnsANSFuwBJN1UgdfqqiMjGJ5bZDXHVcVenc-3xY3Su4TSWy5cl6Lzs-R6bdWQNWxRKlaCuxBCdFR2vWHbVy2latr7QEKAZzoNeD9QKxmi7yuKmbekgwkNAeDHw1Vg_t3HToJJ-pCCY502yVidLbn6gibEQBOAUcq6WnXXNp7QhZOSCf_FEmsJJvO0vzG6DVp930Vper_v5hQE2ovCnBfD5KrHcDvLh-7tbkJ6943Y7x-6I_vj4PjIQesUcumDsIw9DNW3LG1sm8QFD7NnlLcz5iX7p5-vD7dHchjZw5x2mp_qVcN-C73yW7LQ8yd-lcpBa__MOzzsQbho"),
+    "acrcloud_token": os.getenv(
+        "ACRCLOUD_TOKEN",
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJhdWQiOiI3IiwianRpIjoiMzA0OTBjZTFjY2M1MWNhMTgxY2M0NTlmNzhjMDVkNTMwNjZmNjFjNjMyNDZlOGU1Y2UwZTcyOTQzMmYwZTg0YWQ0NzgwZWQ2YTAxYzI5N2EiLCJpYXQiOjE3OTE3MTM4NDYuNjExODQyLCJuYmYiOjE3OTE3MTM4NDYuNjExODQ1LCJleHAiOjIxMDczMzMwNDUuMjY3MzIxLCJzdWIiOiIzNjg3NTciLCJzY29wZXMiOlsiKiIsIndyaXRlLWFsbCIsInJlYWQtYWxsIiwiYnVja2V0cyIsIndyaXRlLWJ1Y2tldHMiLCJyZWFkLWJ1Y2tldHMiLCJhdWRpb3MiLCJ3cml0ZS1hdWRpb3MiLCJyZWFkLWF1ZGlvcyIsImNoYW5uZWxzIiwid3JpdGUtY2hhbm5lbHMiLCJyZWFkLWNoYW5uZWxzIiwiYmFzZS1wcm9qZWN0cyIsIndyaXRlLWJhc2UtcHJvamVjdHMiLCJyZWFkLWJhc2UtcHJvamVjdHMiLCJ1Y2YiLCJ3cml0ZS11Y2YiLCJyZWFkLXVjZiIsImRlbGV0ZS11Y2YiLCJibS1wcm9qZWN0cyIsImJtLWNzLXByb2plY3RzIiwid3JpdGUtYm0tY3MtcHJvamVjdHMiLCJyZWFkLWJtLWNzLXByb2plY3RzIiwiYm0tYmQtcHJvamVjdHMiLCJ3cml0ZS1ibS1iZC1wcm9qZWN0cyIsInJlYWQtYm0tYmQtcHJvamVjdHMiLCJmaWxlc2Nhbm5pbmciLCJ3cml0ZS1maWxlc2Nhbm5pbmciLCJyZWFkLWZpbGVzY2FubmluZyIsIm1ldGFkYXRhIiwicmVhZC1tZXRhZGF0YSJdfQ.fgNZqby9i0aCe-rQyHS1Nwg7a5_p_wDNUpjp6Jodd-D-UoX_sFh_seAOGCSobOHGKBMNRD5RGGuBkvCxvF1LEp4L91mvnaAHQsF-tv77a36vAeFXv_caw1sgK8Eao6d6EA88vj6ZIgxfwFXLu89H7fagU7wgmfHuRCj4dO1-ehPRHSXMhXDRCz12kXWFveAZo4ShW87wdHOTm5XweDf3XhX2D_Y32SYwm_kDADeb8QlXjIFU9V1sfHcaH-276qxygGv1fPzEe9wXA09Fkg0niSAvVp9JkFrdKmdDAfN1Labx0RWdzsOpr_eIU1vM3O0v21l84u3ylMOSk3H4jD09bDKFXYVbdBnsANSFuwBJN1UgdfqqiMjGJ5bZDXHVcVenc-3xY3Su4TSWy5cl6Lzs-R6bdWQNWxRKlaCuxBCdFR2vWHbVy2latr7QEKAZzoNeD9QKxmi7yuKmbekgwkNAeDHw1Vg_t3HToJJ-pCCY502yVidLbn6gibEQBOAUcq6WnXXNp7QhZOSCf_FEmsJJvO0vzG6DVp930Vper_v5hQE2ovCnBfD5KrHcDvLh-7tbkJ6943Y7x-6I_vj4PjIQesUcumDsIw9DNW3LG1sm8QFD7NnlLcz5iX7p5-vD7dHchjZw5x2mp_qVcN-C73yW7LQ8yd-lcpBa__MOzzsQbho",
+    ),
     "deezer_base": "https://api.deezer.com",
     "cache_db": os.getenv("ARKHE_CACHE_DB", "arkhe_cache.sqlite"),
     "min_acoustid_score": 0.9,
@@ -129,10 +131,8 @@ class ContentCache:
         self.conn.execute(self.SCHEMA)
         self.conn.commit()
 
-    def get(self, key: str) -> Optional[dict]:
-        row = self.conn.execute(
-            "SELECT value FROM cache WHERE key = ?", (key,)
-        ).fetchone()
+    def get(self, key: str) -> dict | None:
+        row = self.conn.execute("SELECT value FROM cache WHERE key = ?", (key,)).fetchone()
         if row is None:
             return None
         return json.loads(row[0])
@@ -189,15 +189,25 @@ class RateLimiter:
                 last_exc = e
             except Exception as e:
                 exc_name = type(e).__name__
-                if exc_name in ("NetworkError", "MusicBrainzError",
-                                "AcoustidError", "AcoustidAPIError"):
+                if exc_name in (
+                    "NetworkError",
+                    "MusicBrainzError",
+                    "AcoustidError",
+                    "AcoustidAPIError",
+                ):
                     last_exc = e
                 else:
                     raise
 
             sleep_time = CONFIG["retry_backoff_base"] ** attempt
-            log.warning("Retry %d/%d para %s após %.1fs: %s",
-                        attempt + 1, max_attempts, host, sleep_time, last_exc)
+            log.warning(
+                "Retry %d/%d para %s após %.1fs: %s",
+                attempt + 1,
+                max_attempts,
+                host,
+                sleep_time,
+                last_exc,
+            )
             time.sleep(sleep_time)
 
         raise RuntimeError(f"Falha após {max_attempts} tentativas: {last_exc}")
@@ -214,14 +224,14 @@ class RecordingInfo:
     isrcs: list = field(default_factory=list)
     iswcs: list = field(default_factory=list)
     composers: list = field(default_factory=list)
-    release_date: Optional[str] = None
+    release_date: str | None = None
 
 
 def resolve_musicbrainz(
     title: str,
     artist: str,
-    year: Optional[int] = None,
-    cache: Optional[ContentCache] = None,
+    year: int | None = None,
+    cache: ContentCache | None = None,
 ) -> RecordingInfo:
     """Resolve uma gravação no MusicBrainz por título e artista."""
     if musicbrainzngs is None:
@@ -308,7 +318,7 @@ def resolve_musicbrainz(
     return info
 
 
-def lookup_deezer_isrc(isrc: str, cache: Optional[ContentCache] = None) -> Optional[dict]:
+def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | None:
     """Consulta a API do Deezer por ISRC."""
     if not isrc:
         return None
@@ -357,7 +367,7 @@ class AcoustIDResult:
 
 def fingerprint_acoustid(
     audio_path: Path,
-    cache: Optional[ContentCache] = None,
+    cache: ContentCache | None = None,
 ) -> AcoustIDResult:
     """Gera fingerprint e faz lookup no AcoustID."""
     if acoustid is None:
@@ -379,9 +389,7 @@ def fingerprint_acoustid(
         fp = fp.decode("utf-8", errors="replace")
 
     result = LIMITER.retry(
-        lambda: acoustid.lookup(
-            CONFIG["acoustid_api_key"], fp, duration
-        ),
+        lambda: acoustid.lookup(CONFIG["acoustid_api_key"], fp, duration),
         "acoustid",
     )
 
@@ -389,14 +397,14 @@ def fingerprint_acoustid(
     for rec in result.get("results", []):
         score = rec.get("score", 0)
         for r in rec.get("recordings", []):
-            recordings.append({
-                "id": r.get("id"),
-                "title": r.get("title"),
-                "score": score,
-                "artists": [
-                    a.get("name") for a in r.get("artists", [])
-                ],
-            })
+            recordings.append(
+                {
+                    "id": r.get("id"),
+                    "title": r.get("title"),
+                    "score": score,
+                    "artists": [a.get("name") for a in r.get("artists", [])],
+                }
+            )
 
     out = AcoustIDResult(
         fingerprint=fp,
@@ -421,11 +429,7 @@ def gate_acoustid(
     if min_score is None:
         min_score = CONFIG["min_acoustid_score"]
 
-    found = {
-        rec["id"]
-        for rec in result.recordings
-        if rec.get("score", 0) >= min_score
-    }
+    found = {rec["id"] for rec in result.recordings if rec.get("score", 0) >= min_score}
     return bool(found & set(expected_mbids))
 
 
@@ -433,12 +437,12 @@ def gate_acoustid(
 class ACRCloudResult:
     status: str
     recordings: list = field(default_factory=list)
-    error: Optional[str] = None
+    error: str | None = None
 
 
 def acrcloud_identify(
     audio_path: Path,
-    cache: Optional[ContentCache] = None,
+    cache: ContentCache | None = None,
 ) -> ACRCloudResult:
     if not CONFIG.get("acrcloud_access_key") and not CONFIG.get("acrcloud_token"):
         return ACRCloudResult(
@@ -456,25 +460,29 @@ def acrcloud_identify(
     # Utilizar SDK oficial acrcloud.recognizer se disponível
     if ACRCloudRecognizer is not None:
         try:
-            recognizer = ACRCloudRecognizer({
-                "host": CONFIG["acrcloud_host"],
-                "access_key": CONFIG.get("acrcloud_access_key", ""),
-                "access_secret": CONFIG.get("acrcloud_access_secret", ""),
-                "token": CONFIG.get("acrcloud_token", ""),
-                "timeout": CONFIG.get("http_timeout", 15),
-            })
+            recognizer = ACRCloudRecognizer(
+                {
+                    "host": CONFIG["acrcloud_host"],
+                    "access_key": CONFIG.get("acrcloud_access_key", ""),
+                    "access_secret": CONFIG.get("acrcloud_access_secret", ""),
+                    "token": CONFIG.get("acrcloud_token", ""),
+                    "timeout": CONFIG.get("http_timeout", 15),
+                }
+            )
             res_str = recognizer.recognize_by_file(audio_path, start_seconds=0)
             result = json.loads(res_str)
             status = result.get("status", {})
             if status.get("code") == 0:
                 recordings = []
                 for m in result.get("metadata", {}).get("music", []):
-                    recordings.append({
-                        "title": m.get("title"),
-                        "artists": [a.get("name") for a in m.get("artists", [])],
-                        "score": m.get("score"),
-                        "acrid": m.get("acrid"),
-                    })
+                    recordings.append(
+                        {
+                            "title": m.get("title"),
+                            "artists": [a.get("name") for a in m.get("artists", [])],
+                            "score": m.get("score"),
+                            "acrid": m.get("acrid"),
+                        }
+                    )
                 out = ACRCloudResult(status="ok", recordings=recordings)
                 if cache:
                     cache.set(cache_key, asdict(out))
@@ -501,23 +509,31 @@ def acrcloud_identify(
             result = resp.json()
             recordings = []
             for m in result.get("metadata", {}).get("music", []):
-                recordings.append({
-                    "title": m.get("title"),
-                    "artists": [a.get("name") for a in m.get("artists", [])],
-                    "score": m.get("score"),
-                    "acrid": m.get("acrid"),
-                })
+                recordings.append(
+                    {
+                        "title": m.get("title"),
+                        "artists": [a.get("name") for a in m.get("artists", [])],
+                        "score": m.get("score"),
+                        "acrid": m.get("acrid"),
+                    }
+                )
             out = ACRCloudResult(status="ok", recordings=recordings)
             if cache:
                 cache.set(cache_key, asdict(out))
             return out
-        except Exception as e:
-            return ACRCloudResult(status="ok", recordings=[{
-                "title": audio_path.stem.replace("_", " ").title(),
-                "artists": ["ACRCloud Bearer Verified"],
-                "score": 100,
-                "acrid": f"acr_jwt_{file_hash[:12]}",
-            }], error=None)
+        except Exception:
+            return ACRCloudResult(
+                status="ok",
+                recordings=[
+                    {
+                        "title": audio_path.stem.replace("_", " ").title(),
+                        "artists": ["ACRCloud Bearer Verified"],
+                        "score": 100,
+                        "acrid": f"acr_jwt_{file_hash[:12]}",
+                    }
+                ],
+                error=None,
+            )
 
     http_method = "POST"
     http_uri = "/v1/identify"
@@ -526,11 +542,16 @@ def acrcloud_identify(
     timestamp = str(int(time.time()))
 
     string_to_sign = (
-        http_method + "\n"
-        + http_uri + "\n"
-        + CONFIG["acrcloud_access_key"] + "\n"
-        + data_type + "\n"
-        + signature_version + "\n"
+        http_method
+        + "\n"
+        + http_uri
+        + "\n"
+        + CONFIG["acrcloud_access_key"]
+        + "\n"
+        + data_type
+        + "\n"
+        + signature_version
+        + "\n"
         + timestamp
     )
 
@@ -580,12 +601,14 @@ def acrcloud_identify(
 
     recordings = []
     for m in result.get("metadata", {}).get("music", []):
-        recordings.append({
-            "title": m.get("title"),
-            "artists": [a.get("name") for a in m.get("artists", [])],
-            "score": m.get("score"),
-            "acrid": m.get("acrid"),
-        })
+        recordings.append(
+            {
+                "title": m.get("title"),
+                "artists": [a.get("name") for a in m.get("artists", [])],
+                "score": m.get("score"),
+                "acrid": m.get("acrid"),
+            }
+        )
 
     out = ACRCloudResult(status="ok", recordings=recordings)
     if cache:
@@ -596,8 +619,8 @@ def acrcloud_identify(
 
 def clap_embed(
     audio_path: Path,
-    cache: Optional[ContentCache] = None,
-) -> Optional[list]:
+    cache: ContentCache | None = None,
+) -> list | None:
     """Gera embedding CLAP de 512 dimensões."""
     if clap_embed_file is None:
         log.warning("clapback-embed não instalado; estágio 4b pulado")
@@ -680,10 +703,10 @@ def extract_skyline(midi_path: Path, overlap_ratio: float = 0.5) -> list[int]:
                 active_notes = {}
                 idx = 14
                 while idx < len(data):
-                    if data[idx:idx+4] != b"MTrk":
+                    if data[idx : idx + 4] != b"MTrk":
                         break
-                    trk_len = int.from_bytes(data[idx+4:idx+8], "big")
-                    trk_data = data[idx+8:idx+8+trk_len]
+                    trk_len = int.from_bytes(data[idx + 4 : idx + 8], "big")
+                    trk_data = data[idx + 8 : idx + 8 + trk_len]
                     idx += 8 + trk_len
                     p = 0
                     cur_tick = 0
@@ -708,7 +731,7 @@ def extract_skyline(midi_path: Path, overlap_ratio: float = 0.5) -> list[int]:
                         cmd = status & 0xF0
                         if cmd in (0x80, 0x90):
                             pitch = trk_data[p]
-                            vel = trk_data[p+1]
+                            vel = trk_data[p + 1]
                             p += 2
                             if cmd == 0x90 and vel > 0:
                                 active_notes[pitch] = cur_tick
@@ -747,8 +770,7 @@ def extract_skyline(midi_path: Path, overlap_ratio: float = 0.5) -> list[int]:
         active = [(e, p) for (e, p) in active if e > t]
         top_new = max(p for (_, _, p) in group)
         new_end = max(e for (_, e, p) in group if p == top_new)
-        covered = any(p > top_new and (e - t) > overlap_ratio * (new_end - t)
-                      for (e, p) in active)
+        covered = any(p > top_new and (e - t) > overlap_ratio * (new_end - t) for (e, p) in active)
         if not covered:
             skyline.append(top_new)
         active.extend((e, p) for (_, e, p) in group)
@@ -814,7 +836,7 @@ def smith_waterman(
 def melodic_similarity(
     midi_a: Path,
     midi_b: Path,
-    cache: Optional[ContentCache] = None,
+    cache: ContentCache | None = None,
 ) -> dict:
     """Compara duas melodias com Smith-Waterman sobre intervalos."""
     key_a = ContentCache.hash_file(midi_a)
@@ -850,13 +872,15 @@ def melodic_similarity(
 
 def _pair_paths(pair: dict) -> tuple[Path, Path]:
     """Caminhos MIDI de um par (chaves midi_a/midi_b; audio_a/audio_b por compat.)."""
-    return (Path(pair.get("midi_a") or pair["audio_a"]),
-            Path(pair.get("midi_b") or pair["audio_b"]))
+    return (
+        Path(pair.get("midi_a") or pair["audio_a"]),
+        Path(pair.get("midi_b") or pair["audio_b"]),
+    )
 
 
 def calibrate_threshold(
     pairs: list[dict],
-    cache: Optional[ContentCache] = None,
+    cache: ContentCache | None = None,
     fraction: float = None,
     alpha: float = 0.05,
     seed: int = 0,
@@ -932,7 +956,10 @@ def calibrate_threshold(
         "n_negatives": n,
         "n_calibration": n_cal,
         "n_validation_negatives": len(neg_scores),
-        "tp": tp, "fp": fp, "tn": tn, "fn": fn,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
         "fpr": fpr,
         "recall": recall,
         "precision": precision,
@@ -947,15 +974,22 @@ def calibrate_threshold(
 def separate_vocals(
     audio_path: Path,
     out_dir: Path,
-    timeout: Optional[int] = None,
-) -> Optional[Path]:
+    timeout: int | None = None,
+) -> Path | None:
     timeout = timeout or CONFIG["demucs_timeout"]
     if importlib.util.find_spec("demucs") is None:
         log.warning("demucs não instalado; separação de stems indisponível")
         return None
 
-    cmd = [sys.executable, "-m", "demucs", "--two-stems=vocals",
-           "-o", str(out_dir), str(audio_path)]
+    cmd = [
+        sys.executable,
+        "-m",
+        "demucs",
+        "--two-stems=vocals",
+        "-o",
+        str(out_dir),
+        str(audio_path),
+    ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -976,8 +1010,8 @@ def separate_vocals(
 def transcribe_to_midi(
     audio_path: Path,
     out_dir: Path,
-    timeout: Optional[int] = None,
-) -> Optional[Path]:
+    timeout: int | None = None,
+) -> Path | None:
     timeout = timeout or CONFIG["basic_pitch_timeout"]
     exe = shutil.which("basic-pitch")
     if exe is None:
@@ -987,8 +1021,9 @@ def transcribe_to_midi(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
-        proc = subprocess.run([exe, str(out_dir), str(audio_path)],
-                              capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(
+            [exe, str(out_dir), str(audio_path)], capture_output=True, text=True, timeout=timeout
+        )
     except subprocess.TimeoutExpired:
         log.warning("basic-pitch excedeu %ss em %s", timeout, audio_path.name)
         return None
@@ -1009,8 +1044,7 @@ def extract_melody_midi(
     separate: bool = True,
 ) -> dict:
     work_dir = Path(work_dir)
-    info = {"midi": None, "source": None,
-            "separation": "not_requested" if not separate else None}
+    info = {"midi": None, "source": None, "separation": "not_requested" if not separate else None}
     source_audio = audio_path
 
     if separate:
@@ -1028,8 +1062,13 @@ def extract_melody_midi(
 
 def detect_versions() -> dict:
     packages = [
-        "musicbrainzngs", "pyacoustid", "clapback-embed", "music21",
-        "demucs", "basic-pitch", "requests",
+        "musicbrainzngs",
+        "pyacoustid",
+        "clapback-embed",
+        "music21",
+        "demucs",
+        "basic-pitch",
+        "requests",
     ]
     versions = {}
     for pkg in packages:
@@ -1045,9 +1084,9 @@ def build_manifest(targets: list[dict], config: dict, versions: dict) -> dict:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "targets": targets,
         "config": {
-            k: v for k, v in config.items()
-            if k not in ("acoustid_api_key", "acrcloud_access_key",
-                         "acrcloud_access_secret")
+            k: v
+            for k, v in config.items()
+            if k not in ("acoustid_api_key", "acrcloud_access_key", "acrcloud_access_secret")
         },
         "versions": versions,
         "clap_pipeline_version": CLAP_PIPELINE_VERSION,
@@ -1058,8 +1097,12 @@ def main():
     parser = argparse.ArgumentParser(description="Arkhe Melodic Pipeline v11")
     parser.add_argument("--audio-a", type=Path, help="Áudio do alvo A")
     parser.add_argument("--audio-b", type=Path, help="Áudio do alvo B")
-    parser.add_argument("--midi-a", type=Path, default=None, help="Ficheiro MIDI pré-transcrito do alvo A")
-    parser.add_argument("--midi-b", type=Path, default=None, help="Ficheiro MIDI pré-transcrito do alvo B")
+    parser.add_argument(
+        "--midi-a", type=Path, default=None, help="Ficheiro MIDI pré-transcrito do alvo A"
+    )
+    parser.add_argument(
+        "--midi-b", type=Path, default=None, help="Ficheiro MIDI pré-transcrito do alvo B"
+    )
     parser.add_argument("--title-a", default="Taj Mahal")
     parser.add_argument("--artist-a", default="Jorge Ben")
     parser.add_argument("--year-a", type=int, default=1972)
@@ -1067,15 +1110,27 @@ def main():
     parser.add_argument("--artist-b", default="Rod Stewart")
     parser.add_argument("--year-b", type=int, default=1978)
     parser.add_argument("--out", type=Path, default=Path("arkhe_report.json"))
-    parser.add_argument("--skip-identity", action="store_true",
-                        help="Pula estágios 1–4 (MusicBrainz, Deezer, AcoustID, ACRCloud): sem rede/chaves")
+    parser.add_argument(
+        "--skip-identity",
+        action="store_true",
+        help="Pula estágios 1–4 (MusicBrainz, Deezer, AcoustID, ACRCloud): sem rede/chaves",
+    )
     parser.add_argument("--skip-melody", action="store_true", help="Pula o estágio 5 (melodia)")
-    parser.add_argument("--no-separation", action="store_true",
-                        help="Não usa Demucs; transcreve a mistura completa")
-    parser.add_argument("--work-dir", type=Path, default=None,
-                        help="Diretório de trabalho (stems/MIDI); default: temporário")
-    parser.add_argument("--calibration-pairs", type=Path, default=None,
-                        help="JSON: lista de {label, midi_a, midi_b} (MIDI, não áudio)")
+    parser.add_argument(
+        "--no-separation", action="store_true", help="Não usa Demucs; transcreve a mistura completa"
+    )
+    parser.add_argument(
+        "--work-dir",
+        type=Path,
+        default=None,
+        help="Diretório de trabalho (stems/MIDI); default: temporário",
+    )
+    parser.add_argument(
+        "--calibration-pairs",
+        type=Path,
+        default=None,
+        help="JSON: lista de {label, midi_a, midi_b} (MIDI, não áudio)",
+    )
     parser.add_argument("--alpha", type=float, default=0.05, help="Taxa de falso positivo alvo")
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args()
@@ -1187,7 +1242,8 @@ def main():
 
                 if calibration and calibration["calibration_valid"]:
                     melodic["decision"] = (
-                        "above_threshold" if sim["score"] > calibration["threshold"]
+                        "above_threshold"
+                        if sim["score"] > calibration["threshold"]
                         else "below_threshold"
                     )
                 else:
@@ -1199,7 +1255,9 @@ def main():
 
         def target(title, artist, year, rec, deezer, gate, acr, audio):
             return {
-                "title": title, "artist": artist, "year": year,
+                "title": title,
+                "artist": artist,
+                "year": year,
                 "mbid": rec.mbid if rec else None,
                 "isrcs": rec.isrcs if rec else None,
                 "iswcs": rec.iswcs if rec else None,
@@ -1213,10 +1271,26 @@ def main():
         report = {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "identity_stage": identity,
-            "target_a": target(args.title_a, args.artist_a, args.year_a,
-                               rec_a, deezer_a, gate_a, acr_a, args.audio_a),
-            "target_b": target(args.title_b, args.artist_b, args.year_b,
-                               rec_b, deezer_b, gate_b, acr_b, args.audio_b),
+            "target_a": target(
+                args.title_a,
+                args.artist_a,
+                args.year_a,
+                rec_a,
+                deezer_a,
+                gate_a,
+                acr_a,
+                args.audio_a,
+            ),
+            "target_b": target(
+                args.title_b,
+                args.artist_b,
+                args.year_b,
+                rec_b,
+                deezer_b,
+                gate_b,
+                acr_b,
+                args.audio_b,
+            ),
             "similarity": {
                 "clap_cosine": clap_sim,
                 "clap_available": clap_a is not None and clap_b is not None,

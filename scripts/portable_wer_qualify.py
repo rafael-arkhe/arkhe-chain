@@ -3,6 +3,7 @@ pinned multi-key WerTrust policies, optional PostgreSQL custody, and external TS
 
 Never generates throwaway private keys or writes raw private key seeds to disk.
 """
+
 import argparse
 import hashlib
 import json
@@ -21,7 +22,11 @@ def _validate_url(url, label):
 
 
 def _validate_pubkey_hex(value, label):
-    if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdefABCDEF" for c in value):
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(c not in "0123456789abcdefABCDEF" for c in value)
+    ):
         raise ValueError(f"{label} must be 64-character hex Ed25519 public key")
 
 
@@ -66,20 +71,31 @@ def qualify(
             capture_output=True,
             timeout=60,
             check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+            creationflags=subprocess.CREATE_NO_WINDOW
+            if hasattr(subprocess, "CREATE_NO_WINDOW")
+            else 0,
         )
 
     seal_args = [
         "seal",
-        "--native", Path(native).resolve(),
-        "--trust", Path(trust_path).resolve(),
-        "--worker-kms-url", worker_kms_url,
-        "--worker-key-id", worker_key_id,
-        "--worker-public-key-hex", worker_public_key_hex,
-        "--log-kms-url", log_kms_url,
-        "--log-key-id", log_key_id,
-        "--log-public-key-hex", log_public_key_hex,
-        "--output", output / "portable-wer.json",
+        "--native",
+        Path(native).resolve(),
+        "--trust",
+        Path(trust_path).resolve(),
+        "--worker-kms-url",
+        worker_kms_url,
+        "--worker-key-id",
+        worker_key_id,
+        "--worker-public-key-hex",
+        worker_public_key_hex,
+        "--log-kms-url",
+        log_kms_url,
+        "--log-key-id",
+        log_key_id,
+        "--log-public-key-hex",
+        log_public_key_hex,
+        "--output",
+        output / "portable-wer.json",
     ]
     if worker_kms_token_env:
         seal_args.extend(["--worker-kms-token-env", worker_kms_token_env])
@@ -100,7 +116,9 @@ def qualify(
     receipt = json.loads(sealed.stdout)
     save("receipt.json", receipt)
 
-    verified = command("verify", "--bundle", output / "portable-wer.json", "--trust", Path(trust_path).resolve())
+    verified = command(
+        "verify", "--bundle", output / "portable-wer.json", "--trust", Path(trust_path).resolve()
+    )
     if verified.returncode:
         raise RuntimeError(verified.stderr.decode(errors="replace"))
     verification = json.loads(verified.stdout)
@@ -110,7 +128,9 @@ def qualify(
     tampered = json.loads((output / "portable-wer.json").read_text(encoding="utf-8"))
     tampered["signed_wer"]["worker"]["output_digest"][0] ^= 1
     save("tampered-wer.json", tampered)
-    rejected = command("verify", "--bundle", output / "tampered-wer.json", "--trust", Path(trust_path).resolve())
+    rejected = command(
+        "verify", "--bundle", output / "tampered-wer.json", "--trust", Path(trust_path).resolve()
+    )
     if rejected.returncode == 0:
         raise AssertionError("tampered WER accepted")
 
@@ -122,7 +142,9 @@ def qualify(
     else:
         wrong_trust["worker_public_key"][0] ^= 1
     save("wrong-trust.json", wrong_trust)
-    wrong = command("verify", "--bundle", output / "portable-wer.json", "--trust", output / "wrong-trust.json")
+    wrong = command(
+        "verify", "--bundle", output / "portable-wer.json", "--trust", output / "wrong-trust.json"
+    )
     if wrong.returncode == 0:
         raise AssertionError("wrong signer accepted")
 
@@ -136,7 +158,8 @@ def qualify(
         "offline_verification": "PASS",
         "tampered_wer_rejected": True,
         "wrong_signer_rejected": True,
-        "trusted_timestamp_verified": verification.get("trusted_timestamp") == "VERIFIED_EXTERNAL_TIMESTAMP",
+        "trusted_timestamp_verified": verification.get("trusted_timestamp")
+        == "VERIFIED_EXTERNAL_TIMESTAMP",
         "capability_demonstrated": False,
     }
     save("qualification-result.json", result)

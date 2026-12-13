@@ -21,6 +21,7 @@ Quatro categorias, e tres sao exercicio:
                  de teste que faltava.
   equivalente    nenhuma entrada distingue do original. NAO e exercicio.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -35,6 +36,7 @@ sys.path.insert(0, HERE)
 import fuzz  # noqa: E402
 import grade  # noqa: E402
 import mutate  # noqa: E402
+
 from specs import SPECS  # noqa: E402
 
 MAX_LINES = 12
@@ -43,15 +45,23 @@ MAX_DIFF_LINES = 2
 MAX_INPUT_SIZE = 12
 
 COUNTERS = (
-    "mutants", "killed_value", "killed_budget", "survived", "weak_spec",
-    "equivalent", "undetermined", "infra", "legible_bug", "legible_hang",
+    "mutants",
+    "killed_value",
+    "killed_budget",
+    "survived",
+    "weak_spec",
+    "equivalent",
+    "undetermined",
+    "infra",
+    "legible_bug",
+    "legible_hang",
     "legible_weak",
 )
 
 
 def fits_phone(source):
     lines = source.split("\n")
-    return len(lines) <= MAX_LINES and max(len(l) for l in lines) <= MAX_WIDTH
+    return len(lines) <= MAX_LINES and max(len(line) for line in lines) <= MAX_WIDTH
 
 
 def build_oracle(base, spec, tmp, budget):
@@ -60,9 +70,11 @@ def build_oracle(base, spec, tmp, budget):
     if not args_list:
         return None
     outcome, res = grade.run_cases(
-        base, spec["entry"],
+        base,
+        spec["entry"],
         [{"args": a, "expected": None} for a in args_list],
-        tmp, budget=budget,
+        tmp,
+        budget=budget,
     )
     if outcome not in ("passed", "failed") or not all("got" in r for r in res):
         return None
@@ -76,8 +88,7 @@ def process_spec(spec, tmp, all_ex):
     row["baseline_fits"] = fits_phone(base)
     row["mutants"] = len(mutants)
 
-    budget, base_steps, base_outcome = grade.measure_budget(
-        base, spec["entry"], spec["cases"], tmp)
+    budget, base_steps, base_outcome = grade.measure_budget(base, spec["entry"], spec["cases"], tmp)
     row["base_steps"] = base_steps
     row["budget"] = budget
     if base_outcome != "passed":
@@ -89,8 +100,7 @@ def process_spec(spec, tmp, all_ex):
         row["ERRO"] = "sem oraculo diferencial"
 
     for mid, msrc, label in mutants:
-        outcome, res = grade.run_cases(
-            msrc, spec["entry"], spec["cases"], tmp, budget=budget)
+        outcome, res = grade.run_cases(msrc, spec["entry"], spec["cases"], tmp, budget=budget)
 
         if outcome.startswith("infra_"):
             # Nao e veredito: o orcamento deveria ter contido isso.
@@ -109,8 +119,7 @@ def process_spec(spec, tmp, all_ex):
             row["survived"] += 1
             tipo, ce = "indeterminado", None
             if oracle:
-                fo, fr = grade.run_cases(msrc, spec["entry"], oracle, tmp,
-                                         budget=budget)
+                fo, fr = grade.run_cases(msrc, spec["entry"], oracle, tmp, budget=budget)
                 if fo in ("failed", "budget_exceeded"):
                     tipo = "spec_fraca"
                     ce = grade.minimal_counterexample(oracle, fr)
@@ -135,26 +144,32 @@ def process_spec(spec, tmp, all_ex):
         }
         legible = all(checks.values())
         if legible:
-            row[{"ache_o_bug": "legible_bug",
-                 "nunca_termina": "legible_hang",
-                 "spec_fraca": "legible_weak"}[tipo]] += 1
+            row[
+                {
+                    "ache_o_bug": "legible_bug",
+                    "nunca_termina": "legible_hang",
+                    "spec_fraca": "legible_weak",
+                }[tipo]
+            ] += 1
 
-        all_ex.append({
-            "spec": spec["id"],
-            "requirement": spec["requirement"],
-            "mutant_id": mid,
-            "erro_nomeado": label,
-            "tipo": tipo,
-            "baseline": base,
-            "candidato": msrc,
-            "diff_linhas": dl,
-            "linhas": len(msrc.split("\n")),
-            "largura_max": max(len(l) for l in msrc.split("\n")),
-            "budget": budget,
-            "contraexemplo": ce,
-            "checks": checks,
-            "legivel": legible,
-        })
+        all_ex.append(
+            {
+                "spec": spec["id"],
+                "requirement": spec["requirement"],
+                "mutant_id": mid,
+                "erro_nomeado": label,
+                "tipo": tipo,
+                "baseline": base,
+                "candidato": msrc,
+                "diff_linhas": dl,
+                "linhas": len(msrc.split("\n")),
+                "largura_max": max(len(line) for line in msrc.split("\n")),
+                "budget": budget,
+                "contraexemplo": ce,
+                "checks": checks,
+                "legivel": legible,
+            }
+        )
     return row
 
 
@@ -165,8 +180,14 @@ def fingerprint(exercises):
     passos tambem e estavel, nao so a classificacao.
     """
     rows = sorted(
-        (e["spec"], e["mutant_id"], e["tipo"], e["legivel"], e["budget"],
-         json.dumps(e["contraexemplo"], sort_keys=True, ensure_ascii=False))
+        (
+            e["spec"],
+            e["mutant_id"],
+            e["tipo"],
+            e["legivel"],
+            e["budget"],
+            json.dumps(e["contraexemplo"], sort_keys=True, ensure_ascii=False),
+        )
         for e in exercises
     )
     blob = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
@@ -183,33 +204,38 @@ def main():
             summary.append(process_spec(spec, tmp, all_ex))
 
         fp = fingerprint(all_ex)
-        with open(os.path.join(out_dir, "exercises.json"), "w",
-                  encoding="utf-8") as fh:
-            json.dump({"fingerprint": fp, "total": len(all_ex),
-                       "exercicios": all_ex}, fh, ensure_ascii=False, indent=2)
+        with open(os.path.join(out_dir, "exercises.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {"fingerprint": fp, "total": len(all_ex), "exercicios": all_ex},
+                fh,
+                ensure_ascii=False,
+                indent=2,
+            )
 
-        hdr = ("spec              mut  base$  orcam  bug  hang  surv  fraca "
-               " equiv  infra   leg")
+        hdr = "spec              mut  base$  orcam  bug  hang  surv  fraca  equiv  infra   leg"
         print("=" * len(hdr))
         print(hdr)
         print("-" * len(hdr))
         t = dict.fromkeys(COUNTERS, 0)
         for r in summary:
             leg = r["legible_bug"] + r["legible_hang"] + r["legible_weak"]
-            print(f"{r['spec']:17s}{r['mutants']:4d} {str(r['base_steps']):>6s} "
-                  f"{str(r['budget']):>6s} {r['killed_value']:4d} "
-                  f"{r['killed_budget']:5d} {r['survived']:5d} "
-                  f"{r['weak_spec']:6d} {r['equivalent']:6d} {r['infra']:6d} "
-                  f"{leg:5d}"
-                  + ("   <-- " + r["ERRO"] if "ERRO" in r else ""))
+            print(
+                f"{r['spec']:17s}{r['mutants']:4d} {str(r['base_steps']):>6s} "
+                f"{str(r['budget']):>6s} {r['killed_value']:4d} "
+                f"{r['killed_budget']:5d} {r['survived']:5d} "
+                f"{r['weak_spec']:6d} {r['equivalent']:6d} {r['infra']:6d} "
+                f"{leg:5d}" + ("   <-- " + r["ERRO"] if "ERRO" in r else "")
+            )
             for k in t:
                 t[k] += r[k]
         print("-" * len(hdr))
         leg_tot = t["legible_bug"] + t["legible_hang"] + t["legible_weak"]
-        print(f"{'TOTAL':17s}{t['mutants']:4d} {'':>6s} {'':>6s} "
-              f"{t['killed_value']:4d} {t['killed_budget']:5d} "
-              f"{t['survived']:5d} {t['weak_spec']:6d} {t['equivalent']:6d} "
-              f"{t['infra']:6d} {leg_tot:5d}")
+        print(
+            f"{'TOTAL':17s}{t['mutants']:4d} {'':>6s} {'':>6s} "
+            f"{t['killed_value']:4d} {t['killed_budget']:5d} "
+            f"{t['survived']:5d} {t['weak_spec']:6d} {t['equivalent']:6d} "
+            f"{t['infra']:6d} {leg_tot:5d}"
+        )
         print("=" * len(hdr))
         print()
 
@@ -220,21 +246,26 @@ def main():
         print(f"  estourou o orcamento         : {t['killed_budget']}")
         print(f"  sobreviveram a spec          : {t['survived']}")
         print(f"    -> spec fraca (exercicio)  : {t['weak_spec']}")
-        print(f"    -> equivalente (descartado): {t['equivalent']} "
-              f"({100*t['equivalent']/surv:.0f}% dos sobreviventes)")
+        print(
+            f"    -> equivalente (descartado): {t['equivalent']} "
+            f"({100 * t['equivalent'] / surv:.0f}% dos sobreviventes)"
+        )
         print(f"  infraestrutura (nao veredito): {t['infra']}")
         print()
         print(f"exercicios candidatos          : {usable}")
-        print(f"exercicios LEGIVEIS            : {leg_tot} de {usable} "
-              f"({100*leg_tot/max(usable,1):.0f}%)")
+        print(
+            f"exercicios LEGIVEIS            : {leg_tot} de {usable} "
+            f"({100 * leg_tot / max(usable, 1):.0f}%)"
+        )
         print(f"  'ache o bug'                 : {t['legible_bug']}")
         print(f"  'nunca termina'              : {t['legible_hang']}")
         print(f"  'spec fraca'                 : {t['legible_weak']}")
-        print(f"legiveis por spec              : "
-              f"{leg_tot/max(len(SPECS),1):.1f}")
+        print(f"legiveis por spec              : {leg_tot / max(len(SPECS), 1):.1f}")
         print()
-        print(f"baselines que cabem na tela    : "
-              f"{sum(1 for r in summary if r['baseline_fits'])}/{len(summary)}")
+        print(
+            f"baselines que cabem na tela    : "
+            f"{sum(1 for r in summary if r['baseline_fits'])}/{len(summary)}"
+        )
         print(f"FINGERPRINT                    : {fp}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

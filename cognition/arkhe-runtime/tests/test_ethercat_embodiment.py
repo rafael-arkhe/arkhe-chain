@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import copy
 import inspect
+import json
+import os
 import shutil
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,6 +21,7 @@ from arkhe_runtime.embodiment import (
     LOWER_DOF_COUNT,
     UPPER_DOF_COUNT,
     EtherCatHumanoidBody,
+    EtherCatTransportError,
     _InMemory33DofFallback,
 )
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
@@ -31,12 +35,72 @@ NOMINAL = {
 
 # Vetor determinístico de teste assinado com chave efêmera exclusiva desta suíte.
 _TEST_PROFILE_DIGEST = [
-    255, 239, 81, 190, 200, 99, 165, 182, 69, 21, 101, 55, 129, 31, 219, 209,
-    243, 169, 209, 145, 123, 129, 187, 10, 114, 51, 85, 140, 136, 174, 29, 160,
+    255,
+    239,
+    81,
+    190,
+    200,
+    99,
+    165,
+    182,
+    69,
+    21,
+    101,
+    55,
+    129,
+    31,
+    219,
+    209,
+    243,
+    169,
+    209,
+    145,
+    123,
+    129,
+    187,
+    10,
+    114,
+    51,
+    85,
+    140,
+    136,
+    174,
+    29,
+    160,
 ]
 _TEST_QUALIFICATION_PUBKEY = [
-    25, 127, 107, 35, 225, 108, 133, 50, 198, 171, 200, 56, 250, 205, 94, 167,
-    137, 190, 12, 118, 178, 146, 3, 52, 3, 155, 250, 139, 61, 54, 141, 97,
+    25,
+    127,
+    107,
+    35,
+    225,
+    108,
+    133,
+    50,
+    198,
+    171,
+    200,
+    56,
+    250,
+    205,
+    94,
+    167,
+    137,
+    190,
+    12,
+    118,
+    178,
+    146,
+    3,
+    52,
+    3,
+    155,
+    250,
+    139,
+    61,
+    54,
+    141,
+    97,
 ]
 _TEST_QUALIFICATION_SIGNATURE = (
     "06da537e67d942061a68a345b40a616fea5b83042a531a94bb19671590830e2a"

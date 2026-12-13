@@ -8,6 +8,7 @@ on:
       - "scripts/conformance_attestation.py"
       - "scripts/consolidate_humanoid_conformance.py"
       - "scripts/generate_humanoid_conformance_audits.py"
+      - "scripts/generate_live_humanoid_reports.py"
       - "scripts/orin_trt_vision_worker.py"
       - "tests/test_humanoid_conformance_gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/gate.py"
@@ -114,6 +115,10 @@ jobs:
           if pc5["status"] != "NOT_VERIFIED":
               raise SystemExit(
                   f"ERRO: PC-5 deve ser NOT_VERIFIED no runner CPU sem --hil-orin (encontrado {pc5['status']!r})"
+              )
+          if pc5.get("verification_mode") != "SYNTHETIC_STUB":
+              raise SystemExit(
+                  f"ERRO: PC-5 deve declarar verification_mode='SYNTHETIC_STUB' no runner CPU (encontrado {pc5.get('verification_mode')!r})"
               )
           PY
 

@@ -25,6 +25,7 @@ cobriria a memoria inteira. Mas o campo `content` deles carrega apenas
 O ovb.json pode ser entregue a um terceiro sem vazar o tier sensivel, e ao
 mesmo tempo prova que aqueles atomos existiam e nao foram trocados.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -43,13 +44,22 @@ def h(s):
     return _b3.blake3(b).hexdigest()
 
 
-def build_node(state_id, intent_id, verdict, transition_id, reject_reason,
-               parent_ids, timestamp, content):
+def build_node(
+    state_id, intent_id, verdict, transition_id, reject_reason, parent_ids, timestamp, content
+):
     parts = [
-        state_id, "|", intent_id, "|", verdict, "|",
-        transition_id or "", "|",
-        reject_reason or "", "|",
-        ",".join(parent_ids), "|",
+        state_id,
+        "|",
+        intent_id,
+        "|",
+        verdict,
+        "|",
+        transition_id or "",
+        "|",
+        reject_reason or "",
+        "|",
+        ",".join(parent_ids),
+        "|",
         str(timestamp),
     ]
     return {
@@ -66,8 +76,7 @@ def build_node(state_id, intent_id, verdict, transition_id, reject_reason,
 
 
 def canonical_identity(nodes):
-    return h(json.dumps(nodes, sort_keys=True, separators=(",", ":"),
-                        ensure_ascii=False))
+    return h(json.dumps(nodes, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
 
 
 def verify(ovb, creator_key_id=CREATOR_KEY_ID):
@@ -100,8 +109,7 @@ def verify(ovb, creator_key_id=CREATOR_KEY_ID):
 
     # Cadeia: cada no aponta pro anterior; o primeiro nao tem pai.
     chain_ok = not nodes[0]["parent_ids"] and all(
-        nodes[i]["parent_ids"] == [nodes[i - 1]["node_id"]]
-        for i in range(1, len(nodes))
+        nodes[i]["parent_ids"] == [nodes[i - 1]["node_id"]] for i in range(1, len(nodes))
     )
     # Conteudo amarrado ao node_id via state_id. Sem este check, alterar
     # `content` e recalcular `agent_identity` passa pela verificacao.
@@ -110,18 +118,23 @@ def verify(ovb, creator_key_id=CREATOR_KEY_ID):
     # node_id recomputado a partir dos proprios campos do no. Sem isto,
     # alterar state_id (e com ele o content) sem mexer no node_id passa.
     node_ids_ok = all(
-        nd["node_id"] == build_node(
-            nd["state_id"], nd["intent_id"], nd["verdict"],
-            nd["transition_id"], nd["reject_reason"], nd["parent_ids"],
-            nd["timestamp"], nd["content"],
+        nd["node_id"]
+        == build_node(
+            nd["state_id"],
+            nd["intent_id"],
+            nd["verdict"],
+            nd["transition_id"],
+            nd["reject_reason"],
+            nd["parent_ids"],
+            nd["timestamp"],
+            nd["content"],
         )["node_id"]
         for nd in nodes
     )
 
     allows = sum(1 for nd in nodes if nd["verdict"] == "Allow")
     return {
-        "ok": (identity_ok and trust_ok and mmr_ok and chain_ok
-               and content_bound and node_ids_ok),
+        "ok": (identity_ok and trust_ok and mmr_ok and chain_ok and content_bound and node_ids_ok),
         "nodes_verified": len(nodes),
         "allows": allows,
         "rejects": len(nodes) - allows,
@@ -141,9 +154,11 @@ def run(out_dir):
     os.makedirs(adir, exist_ok=True)
     mem = os.path.join(out_dir, "memory")
 
-    pub = [json.loads(l) for l in open(os.path.join(mem, "atoms.jsonl"), encoding="utf-8")]
-    res = [json.loads(l) for l in open(os.path.join(mem, "atoms.restricted.jsonl"),
-                                       encoding="utf-8")]
+    pub = [json.loads(line) for line in open(os.path.join(mem, "atoms.jsonl"), encoding="utf-8")]
+    res = [
+        json.loads(line)
+        for line in open(os.path.join(mem, "atoms.restricted.jsonl"), encoding="utf-8")
+    ]
 
     # Ordem canonica do grafo: timestamp ordinal (primeira linha de suporte),
     # depois atom_id. Deterministica e independente da ordem dos arquivos.
@@ -154,10 +169,7 @@ def run(out_dir):
     prev = None
     for atom, tier in everything:
         verdict = atom["verdict"]
-        content = (
-            atom["claim"] if tier == "public"
-            else "restricted:" + h(atom["claim"])
-        )
+        content = atom["claim"] if tier == "public" else "restricted:" + h(atom["claim"])
         # DIVERGENCIA DELIBERADA do scaffold: state_id = blake3(content).
         #
         # No `WormNode.build` original, `content` nao entra no hash do
@@ -196,8 +208,9 @@ def run(out_dir):
 
     with open(os.path.join(adir, "wormgraph.jsonl"), "w", encoding="utf-8") as fh:
         for nd in nodes:
-            fh.write(json.dumps(nd, sort_keys=True, separators=(",", ":"),
-                                ensure_ascii=False) + "\n")
+            fh.write(
+                json.dumps(nd, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+            )
 
     ovb = {
         "bundle_version": BUNDLE_VERSION,
@@ -264,11 +277,12 @@ def run(out_dir):
     with open(os.path.join(adir, "MANIFEST.sha256"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
 
-    print(f"[attest] nos: {len(nodes)} (Allow {report['allows']} / "
-          f"Reject {report['rejects']})")
+    print(f"[attest] nos: {len(nodes)} (Allow {report['allows']} / Reject {report['rejects']})")
     print(f"[attest] agent_identity: {agent_identity}")
     print(f"[attest] mmr_root:       {mmr_root}")
-    print(f"[attest] verify ok: {report['ok']}  {('erros: ' + str(report['errors'])) if report['errors'] else ''}")
+    print(
+        f"[attest] verify ok: {report['ok']}  {('erros: ' + str(report['errors'])) if report['errors'] else ''}"
+    )
     print(f"[attest] manifest: {len(lines)} arquivos")
     return identity
 

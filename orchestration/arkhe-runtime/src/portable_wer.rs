@@ -195,6 +195,11 @@ impl HttpKmsBackend {
             timeout: Duration::from_secs(15),
         })
     }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
 }
 
 #[derive(Deserialize)]

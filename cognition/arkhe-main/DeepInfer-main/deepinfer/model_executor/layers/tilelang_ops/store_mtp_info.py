@@ -189,17 +189,19 @@ def test_store_mtp_info_benchmark(
     logprobs_index_pool = torch.empty((pool_rows, vocab_size), dtype=torch.int32, device="cuda") if has_index else None
     confidence_pool = torch.empty((pool_rows,), dtype=torch.float32, device="cuda")
 
-    fn = lambda: store_mtp_info(
-        write_slots,
-        token_ids,
-        logprobs,
-        logprobs_index,
-        confidence,
-        token_ids_pool,
-        logprobs_pool,
-        logprobs_index_pool,
-        confidence_pool,
-    )
+    def fn():
+        return store_mtp_info(
+            write_slots,
+            token_ids,
+            logprobs,
+            logprobs_index,
+            confidence,
+            token_ids_pool,
+            logprobs_pool,
+            logprobs_index_pool,
+            confidence_pool,
+        )
+
     time_us = benchmark_timer(fn)
     total_bytes = (
         write_slots.numel() * write_slots.element_size()
