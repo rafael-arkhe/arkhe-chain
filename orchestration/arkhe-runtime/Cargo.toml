@@ -13,14 +13,10 @@ arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
-arkhe-agent = { path = "../../cognition/arkhe-agent", optional = true }
-arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk", optional = true }
-arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge", optional = true }
-arkhe-metacognition = { path = "../../cognition/arkhe-metacognition", optional = true }
-arkhe-perception = { path = "../../cognition/arkhe-perception", optional = true }
-arkhe-rag = { path = "../../cognition/arkhe-rag", optional = true }
-arkhe-world-model = { path = "../../cognition/arkhe-world-model", optional = true }
-arkhe-learning = { path = "../../cognition/arkhe-learning", optional = true }
+arkhe-agent = { path = "../../cognition/arkhe-agent" }
+arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
+arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
+arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
 arkhe-observability.workspace = true
 arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
@@ -40,19 +36,12 @@ async-trait.workspace = true
 clap.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [features]
 default = ["sqlite-dispatch", "cognition-full"]
-cognition-full = [
-    "dep:arkhe-cognition-sdk",
-    "dep:arkhe-metacognition",
-    "dep:arkhe-perception",
-    "dep:arkhe-rag",
-    "dep:arkhe-world-model",
-    "dep:arkhe-learning",
-    "dep:arkhe-cognition-bridge",
-    "dep:arkhe-agent",
-]
+cognition-full = []
 sqlite-dispatch = ["arkhe-kernel/sqlite-broker"]
 sqlite-activation = ["arkhe-kernel/sqlite-activation"]
 postgres-integration = []

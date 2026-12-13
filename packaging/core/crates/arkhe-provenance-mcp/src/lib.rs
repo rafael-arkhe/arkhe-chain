@@ -229,6 +229,7 @@ pub fn router_with(state: AppState) -> Router {
             "/v1/billing/webhooks/stripe",
             post(cloud::stripe_webhook_http),
         )
+        .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
         .with_state(state);
     arkhe_observability::apply_http_metrics_layer(app, "arkhe-verify")
 }

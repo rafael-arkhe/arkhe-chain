@@ -91,6 +91,8 @@ pub fn compute_eth_signed_message_hash(settlement_hash: &[u8; 32]) -> [u8; 32] {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaymentChannel {
     pub channel_id: Digest32,
+    pub chain_id: u64,
+    pub verifying_contract: [u8; 20],
     pub sender: String,
     pub sender_pubkey: MlDsa65PublicKey,
     pub recipient: String,
@@ -109,7 +111,22 @@ impl PaymentChannel {
         recipient: String,
         deposit: u64,
     ) -> Self {
+        Self::new_with_domain(sender, sender_pubkey, recipient, deposit, 0, [0u8; 20])
+    }
+
+    pub fn new_with_domain(
+        sender: String,
+        sender_pubkey: MlDsa65PublicKey,
+        recipient: String,
+        deposit: u64,
+        chain_id: u64,
+        verifying_contract: [u8; 20],
+    ) -> Self {
         let mut id_input = Vec::new();
+        id_input.extend_from_slice(&chain_id.to_be_bytes());
+        id_input.push(b':');
+        id_input.extend_from_slice(&verifying_contract);
+        id_input.push(b':');
         id_input.extend_from_slice(sender.as_bytes());
         id_input.push(b':');
         id_input.extend_from_slice(&sender_pubkey.key_bytes);
@@ -121,6 +138,8 @@ impl PaymentChannel {
 
         Self {
             channel_id,
+            chain_id,
+            verifying_contract,
             sender,
             sender_pubkey,
             recipient,
@@ -242,6 +261,8 @@ impl PaymentChannel {
         self.nonce = next_nonce;
 
         Ok(StreamingSettlement {
+            chain_id: self.chain_id,
+            verifying_contract: self.verifying_contract,
             channel_id: self.channel_id,
             cumulative_amount: self.settled_amount,
             nonce: self.nonce,
@@ -302,6 +323,8 @@ impl PaymentChannel {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamingSettlement {
+    pub chain_id: u64,
+    pub verifying_contract: [u8; 20],
     pub channel_id: Digest32,
     pub cumulative_amount: u64,
     pub nonce: u64,
@@ -317,6 +340,8 @@ impl StreamingSettlement {
     pub fn canonical_payload(channel_id: &Digest32, cumulative_amount: u64, nonce: u64) -> Vec<u8> {
         let mut payload = Vec::with_capacity(SETTLEMENT_DOMAIN.len() + 32 + 8 + 8);
         payload.extend_from_slice(SETTLEMENT_DOMAIN);
+        payload.extend_from_slice(&chain_id.to_be_bytes());
+        payload.extend_from_slice(verifying_contract);
         payload.extend_from_slice(channel_id.as_bytes());
         payload.extend_from_slice(&cumulative_amount.to_be_bytes());
         payload.extend_from_slice(&nonce.to_be_bytes());
@@ -326,8 +351,13 @@ impl StreamingSettlement {
     /// Verifica o resumo da liquidação, a assinatura ML-DSA-65 contra um
     /// [`TrustRootRegistry`] fixado e, quando presente, o envelope secp256k1 EIP-191.
     pub fn verify_offline(&self, trust_roots: &TrustRootRegistry) -> Result<(), ChannelError> {
-        let canonical =
-            Self::canonical_payload(&self.channel_id, self.cumulative_amount, self.nonce);
+        let canonical = Self::canonical_payload(
+            self.chain_id,
+            &self.verifying_contract,
+            &self.channel_id,
+            self.cumulative_amount,
+            self.nonce,
+        );
         let expected_digest = arkhe_core::hash_blake3(&canonical);
         if self.settlement_digest != expected_digest {
             return Err(ChannelError::InvalidSettlementDigest);
@@ -452,11 +482,14 @@ mod tests {
             .register_mldsa65(sender_kp.public.clone())
             .unwrap();
 
-        let mut chan = PaymentChannel::new(
+        let verifying_contract = [0x42u8; 20];
+        let mut chan = PaymentChannel::new_with_domain(
             "agent_alice".into(),
             sender_kp.public.clone(),
             "worker_bob".into(),
             1000,
+            31337,
+            verifying_contract,
         );
         let s1 = chan.stream_payment(200, &sender_kp).unwrap();
         assert_eq!(s1.cumulative_amount, 200);
@@ -473,6 +506,22 @@ mod tests {
         tampered.cumulative_amount = 999;
         assert_eq!(
             tampered.verify_offline(&trust_roots),
+            Err(ChannelError::InvalidSettlementDigest)
+        );
+
+        // Tampering with chain_id fails verification
+        let mut wrong_chain = s2.clone();
+        wrong_chain.chain_id = 1;
+        assert_eq!(
+            wrong_chain.verify_offline(&trust_roots),
+            Err(ChannelError::InvalidSettlementDigest)
+        );
+
+        // Tampering with verifying_contract fails verification
+        let mut wrong_contract = s2.clone();
+        wrong_contract.verifying_contract = [0x99u8; 20];
+        assert_eq!(
+            wrong_contract.verify_offline(&trust_roots),
             Err(ChannelError::InvalidSettlementDigest)
         );
 

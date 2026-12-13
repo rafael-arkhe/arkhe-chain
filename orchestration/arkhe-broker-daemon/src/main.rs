@@ -9,12 +9,13 @@ use arkhe_barrier::{container::OsPreemptionDriver, MediatedGrant};
 use arkhe_broker_daemon::{
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, BrokerEffectExecutor, ProcessOutcome},
-    kill_switch::{serve_unix_socket, KillSwitchController},
+    kill_switch::{serve_unix_socket_with_shutdown, KillSwitchController},
     queue::{LeasedBrokerJob, PgBrokerDispatchStore},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
 };
 use arkhe_core::Digest32;
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
+use arkhe_supervisor::{BackoffPolicy, WorkerSupervisor};
 use async_trait::async_trait;
 use clap::Parser;
 use ed25519_dalek::SigningKey;
@@ -126,8 +127,19 @@ fn touch_heartbeat(path: Option<&std::path::Path>) {
 
 #[tokio::main]
 async fn main() {
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,arkhe_broker_daemon=info".into()),
+        )
+        .init();
+
     if let Err(err) = run().await {
-        eprintln!("arkhe-broker-daemon: {err}");
+        tracing::error!(service = "arkhe-broker-daemon", error = %err, "arkhe-broker-daemon exited with error");
         std::process::exit(1);
     }
 }
@@ -155,13 +167,16 @@ async fn run() -> Result<(), String> {
         InitialKillSwitchMode::Halted,
     )?);
     let driver = Arc::new(OsPreemptionDriver);
-    let _ks_task = serve_unix_socket(
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let ks_task = serve_unix_socket(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
         driver.clone(),
+        shutdown_rx.clone(),
     )
     .await?;
+    supervisor.track("ks_task", ks_task);
 
     // 4. Recover in-flight checkpoints from arkhe-state and start async reconciler.
     let reconciler = Arc::new(ReconcilerWorker::new(
@@ -172,18 +187,19 @@ async fn run() -> Result<(), String> {
         config.max_reconcile_attempts,
     ));
     let recovered = reconciler.recover_on_startup().await?;
-    println!(
-        "{{\"event\":\"broker_daemon_started\",\"uid\":{uid},\"recovered_uncertain\":{}}}",
-        recovered.len()
+    tracing::info!(
+        event = "broker_daemon_started",
+        uid,
+        recovered_uncertain = recovered.len(),
+        "broker daemon started"
     );
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let _reconcile_task = reconciler.clone().spawn_loop(
+    let reconcile_task = reconciler.clone().spawn_loop(
         Duration::from_millis(config.reconcile_interval_ms),
         shutdown_rx,
     );
 
-    // 5. Run broker dispatch loop.
+    // 5. Run broker dispatch loop under WorkerSupervisor.
     let daemon = BrokerDaemon::new(
         config,
         store,
@@ -193,11 +209,23 @@ async fn run() -> Result<(), String> {
         signing_key,
     );
 
+    let drain_timeout = std::env::var("ARKHE_BROKER_SHUTDOWN_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
+
     if args.once {
         let outcome = daemon.process_one(unix_now()).await?;
-        println!("{{\"event\":\"oneshot_complete\",\"outcome\":\"{outcome:?}\"}}");
+        tracing::info!(
+            event = "oneshot_complete",
+            outcome = ?outcome,
+            "broker oneshot job complete"
+        );
         let _ = shutdown_tx.send(true);
-        return Ok(());
+        arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+        return result.map(|_| ());
     }
 
     let heartbeat_file = args.heartbeat_file.or_else(|| {
@@ -212,7 +240,7 @@ async fn run() -> Result<(), String> {
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
                 break;
             }
@@ -224,15 +252,34 @@ async fn run() -> Result<(), String> {
                     }
                     Ok(outcome) => {
                         touch_heartbeat(heartbeat_file.as_deref());
-                        println!("{{\"event\":\"job_processed\",\"outcome\":\"{outcome:?}\"}}");
+                        tracing::info!(
+                            event = "job_processed",
+                            outcome = ?outcome,
+                            "broker job processed"
+                        );
                     }
                     Err(err) => {
-                        eprintln!("arkhe-broker-daemon dispatch error: {err}");
+                        tracing::error!(
+                            service = "arkhe-broker-daemon",
+                            error = %err,
+                            "arkhe-broker-daemon dispatch error"
+                        );
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
             }
         }
+    });
+
+    let report = supervisor.wait_for_shutdown_and_drain().await;
+    if !report.is_clean() {
+        tracing::warn!(
+            completed = ?report.completed,
+            panicked = ?report.panicked,
+            timed_out = ?report.timed_out,
+            "arkhe-broker-daemon drain finished with warnings"
+        );
     }
+    arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
     Ok(())
 }
