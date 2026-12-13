@@ -40,6 +40,7 @@ async fn question_through_http_hybrid_reranking_citations_and_inclusion() {
     let snapshot = corpus();
     let retriever = store(Ok(vec![snapshot[1].clone(), snapshot[0].clone()]));
     let root = retriever.snapshot_root("a").unwrap();
+    let trust = retriever.snapshot_trust("a").unwrap();
     let app = arkhe_ask::router(Box::new(retriever), Box::new(EchoProvider));
     let response = app
         .oneshot(
@@ -61,8 +62,16 @@ async fn question_through_http_hybrid_reranking_citations_and_inclusion() {
     assert_eq!(answer.chunk_evidence.len(), 1);
     let proof = &answer.chunk_evidence[0];
     assert!(proof.verify("a", &root));
+    assert!(proof.verify_authenticated("a", &trust));
     assert!(!proof.verify("b", &root));
+    assert!(!proof.verify_authenticated("b", &trust));
     assert!(!proof.verify("a", &[0; 32]));
+    let mut forged_trust = trust.clone();
+    forged_trust.public_key[0] ^= 1;
+    assert!(!proof.verify_authenticated("a", &forged_trust));
+    let mut unsigned = proof.clone();
+    unsigned.snapshot_checkpoint = None;
+    assert!(!unsigned.verify_authenticated("a", &trust));
     let mut tampered = proof.clone();
     tampered.text.push('!');
     assert!(!tampered.verify("a", &root));
@@ -201,4 +210,52 @@ async fn pipeline_rejects_tampered_inclusion_before_generation() {
         .ask("a", "aprovação")
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn pipeline_enforces_signed_snapshot_checkpoint_before_trusting_mmr_root() {
+    use arkhe_ask::pipeline::AskPipeline;
+    use arkhe_ask::providers::invariant::{SignedSnapshotCheckpoint, SnapshotCheckpointTrust};
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+
+    let sk = SigningKey::from_bytes(&[0x62u8; 32]);
+    let trust = SnapshotCheckpointTrust::single_key("corpus-k1", sk.verifying_key().to_bytes());
+
+    // Unsigned retriever must be rejected when snapshot_trust is enforced.
+    let unsigned_retriever = store(Err("offline".into()));
+    let err = AskPipeline::new(unsigned_retriever, EchoProvider)
+        .with_snapshot_trust(trust.clone())
+        .ask("a", "Pagamentos exigem aprovação humana?")
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("missing signed snapshot checkpoint"));
+
+    // Properly signed retriever succeeds and produces verifiable ChunkEvidence.
+    let base = store(Err("offline".into()));
+    let mut checkpoints = BTreeMap::new();
+    for (tenant, count) in [("a", 2usize), ("b", 1usize)] {
+        let root = base.snapshot_root(tenant).unwrap();
+        let cp = SignedSnapshotCheckpoint::sign(
+            tenant,
+            format!("snap-{tenant}-v1"),
+            root,
+            count,
+            1_760_000_000,
+            "corpus-k1",
+            &sk,
+        )
+        .unwrap();
+        checkpoints.insert(tenant.to_string(), cp);
+    }
+    let signed_retriever = base.with_signed_checkpoints(checkpoints, &trust).unwrap();
+    let response = AskPipeline::new(signed_retriever, EchoProvider)
+        .with_snapshot_trust(trust.clone())
+        .ask("a", "Pagamentos exigem aprovação humana?")
+        .await
+        .unwrap();
+    assert_eq!(response.chunk_evidence.len(), 1);
+    response.chunk_evidence[0]
+        .verify_with_checkpoint("a", &trust)
+        .unwrap();
 }
