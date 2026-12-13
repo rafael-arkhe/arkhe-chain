@@ -1,2 +1,0 @@
-# Arkhe OS Encrypted Volume Table
-arkhe_store /dev/disk/by-uuid/00000000-0000-0000-0000-000000000002 /etc/arkhe/keys/store.key luks,noatime,nodiratime,discard=async

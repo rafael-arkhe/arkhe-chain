@@ -1,5 +1,6 @@
 import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
+import {PreflightIconName} from '../icons/preflight-icons';
 
 let nextUploadInputId = 0;
 
@@ -12,7 +13,7 @@ let nextUploadInputId = 0;
       [attr.for]="inputId()"
       [attr.title]="tooltip()"
       class="relative px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-within:outline-2 focus-within:outline-cyan-400 focus-within:outline-offset-2">
-      <mat-icon class="text-sm" aria-hidden="true">{{ icon() }}</mat-icon>
+      <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="icon()"></mat-icon>
       <span>{{ label() }}</span>
       @if (srLabelSuffix()) {
         <span class="sr-only"> {{ srLabelSuffix() }}</span>
@@ -31,7 +32,7 @@ export class AccessibleFileUploadComponent {
   readonly srLabelSuffix = input<string>('');
   readonly tooltip = input<string>('Substituir por arquivo local');
   readonly accept = input<string>('audio/*');
-  readonly icon = input<string>('upload_file');
+  readonly icon = input<PreflightIconName>('upload_file');
   readonly inputId = input<string>(`accessible-file-upload-${++nextUploadInputId}`);
 
   readonly fileSelected = output<Event>();
