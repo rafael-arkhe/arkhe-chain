@@ -1,11 +1,13 @@
 //! Public low-cardinality HTTP metrics and OTLP request/pipeline spans.
 //! Query strings, bodies, JWTs and tenant identifiers are not telemetry attributes.
+
 use axum::Router;
 use std::sync::OnceLock;
 
 pub use arkhe_telemetry::{capture_context, restore_parent, shutdown_signal, TelemetryGuard};
 
 fn describe_ask_metrics() {
+    let _ = arkhe_observability::prometheus_handle();
     static DESCRIBED: OnceLock<()> = OnceLock::new();
     DESCRIBED.get_or_init(|| {
         metrics::describe_counter!(
@@ -56,9 +58,8 @@ pub fn record_kafka_quarantine_rows(rows: u64) {
 }
 
 pub fn instrument(app: Router) -> Router {
-    let app = arkhe_telemetry::instrument(app);
     describe_ask_metrics();
-    app
+    arkhe_telemetry::instrument_with_service(app, "arkhe-ask")
 }
 
 pub async fn init() -> Result<TelemetryGuard, String> {
