@@ -1281,6 +1281,8 @@ async fn reconcile_cohort_store(
         sample_count: report.count(),
         minimum_samples: report.minimum_samples(),
         status: status_str.into(),
+        last_pair_sequence: 0,
+        accumulator_state: None,
     };
     let committed = store
         .commit_calibration_snapshot(
@@ -1356,6 +1358,12 @@ fn map_storage_err(err: String) -> CalibrationError {
         CalibrationError::Conflict(err)
     } else {
         CalibrationError::Storage(err)
+    }
+}
+
+impl From<String> for CalibrationError {
+    fn from(err: String) -> Self {
+        map_storage_err(err)
     }
 }
 

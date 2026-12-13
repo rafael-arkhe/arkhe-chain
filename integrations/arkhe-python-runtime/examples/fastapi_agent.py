@@ -1,10 +1,12 @@
 """Run from this directory with uvicorn fastapi_agent:create_app --factory."""
+
 import os
 from pathlib import Path
+
+from arkhe_agent_guard import guarded_tool
+from arkhe_verify import AuthorizationRejected, LocalDevGate, MmrVerifier, VerificationError
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict
-from arkhe_verify import LocalDevGate, AuthorizationRejected, MmrVerifier, VerificationError
-from arkhe_agent_guard import guarded_tool
 
 
 class Simulation(BaseModel):
@@ -44,7 +46,9 @@ def create_app():
     @app.post("/verify-mmr-proof")
     def verify(request: Proof):
         try:
-            valid = verifier.verify(bytes.fromhex(request.leaf_hex), request.leaf_count, request.proof, root)
+            valid = verifier.verify(
+                bytes.fromhex(request.leaf_hex), request.leaf_count, request.proof, root
+            )
         except (ValueError, VerificationError) as error:
             raise HTTPException(422, str(error)) from error
         if not valid:

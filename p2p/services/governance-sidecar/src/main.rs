@@ -1,7 +1,8 @@
+use arkhe_crypto::GatewayTrustPolicy;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance_sidecar::{
-    verifying_key_from_hex, GovernanceConfig, GovernanceEngine, IpcRequest, IpcResponse,
-    SidecarIpcClient, SidecarServer,
+    verifying_key_from_hex, EvaluatorKeyRegistry, GovernanceConfig, GovernanceEngine, IpcRequest,
+    IpcResponse, SidecarIpcClient, SidecarServer,
 };
 use rand::rngs::OsRng;
 use serde::Deserialize;
@@ -24,6 +25,12 @@ struct SidecarFileConfig {
     lease_ttl_secs: u64,
     #[serde(default)]
     trusted_telemetry_pubkeys: Vec<String>,
+    #[serde(default)]
+    gateway_policy: GatewayTrustPolicy,
+    #[serde(default)]
+    trusted_evaluator_pubkeys: Vec<String>,
+    #[serde(default)]
+    revoked_evaluator_pubkeys: Vec<String>,
 }
 
 fn default_lease_ttl() -> u64 {
@@ -63,7 +70,8 @@ fn build_default_config(
     let default_operator = SigningKey::generate(&mut rng);
 
     let mut validators = HashMap::new();
-    validators.insert("validator_0".to_string(), default_validator.verifying_key());
+    let default_validator_pk = default_validator.verifying_key();
+    validators.insert("validator_0".to_string(), default_validator_pk);
     let mut human_operators = HashMap::new();
     human_operators.insert("operator_0".to_string(), default_operator.verifying_key());
 
@@ -76,7 +84,8 @@ fn build_default_config(
         lease_ttl_secs: 60,
         ledger_path,
         replay_journal_path,
-        trusted_telemetry_pubkeys: Vec::new(),
+        trusted_telemetry_pubkeys: vec![default_validator_pk.to_bytes()],
+        policy_manifest: None,
     }
 }
 
@@ -112,7 +121,7 @@ async fn main() {
             }
             _ => {
                 tracing::error!(service = "governance-sidecar", arg = %arg, "Argumento desconhecido");
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(2);
             }
         }
@@ -207,7 +216,7 @@ async fn main() {
         }
     }
 
-    let (socket_path, gov_config) = if let Some(cfg_path) = config_path {
+    let (socket_path, gov_config, evaluator_registry) = if let Some(cfg_path) = config_path {
         let raw = match std::fs::read_to_string(&cfg_path) {
             Ok(raw) => raw,
             Err(e) => {
@@ -217,7 +226,7 @@ async fn main() {
                     error = %e,
                     "Falha ao ler configuração"
                 );
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(1);
             }
         };
@@ -225,7 +234,7 @@ async fn main() {
             Ok(cfg) => cfg,
             Err(e) => {
                 tracing::error!(error = %e, "Configuração JSON inválida");
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(1);
             }
         };
@@ -234,7 +243,7 @@ async fn main() {
                 Ok(key) => key,
                 Err(e) => {
                     tracing::error!(error = %e, "Falha ao carregar chave privada do sidecar");
-                    arkhe_telemetry::shutdown(telemetry).await;
+                    telemetry.shutdown().await;
                     std::process::exit(1);
                 }
             },
@@ -244,7 +253,7 @@ async fn main() {
             Ok(map) => map,
             Err(e) => {
                 tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos validadores");
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(1);
             }
         };
@@ -252,7 +261,7 @@ async fn main() {
             Ok(map) => map,
             Err(e) => {
                 tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos operadores humanos");
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(1);
             }
         };
@@ -260,19 +269,52 @@ async fn main() {
             .trusted_telemetry_pubkeys
             .iter()
             .map(|hex_pk| {
-                verifying_key_from_hex(hex_pk)
-                    .map(|vk| vk.to_bytes())
-                    .map_err(|e| format!("chave pública de telemetria inválida: {e}"))
+                let raw = hex::decode(hex_pk.trim())
+                    .map_err(|e| format!("chave pública de telemetria inválida (hex): {e}"))?;
+                let bytes: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+                    format!(
+                        "chave pública de telemetria inválida: esperado 32 bytes, obtido {}",
+                        v.len()
+                    )
+                })?;
+                Ok::<[u8; 32], String>(bytes)
             })
             .collect::<Result<Vec<_>, _>>()
         {
             Ok(keys) => keys,
             Err(e) => {
                 tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves de telemetria");
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        };
+        let parse_eval_keys = |items: &[String]| -> Result<Vec<[u8; 32]>, String> {
+            items
+                .iter()
+                .map(|hex_pk| {
+                    verifying_key_from_hex(hex_pk)
+                        .map(|vk| vk.to_bytes())
+                        .map_err(|e| format!("chave pública de avaliador inválida: {e}"))
+                })
+                .collect()
+        };
+        let trusted_eval = match parse_eval_keys(&file_cfg.trusted_evaluator_pubkeys) {
+            Ok(keys) => keys,
+            Err(e) => {
+                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves confiáveis do avaliador");
                 arkhe_telemetry::shutdown(telemetry).await;
                 std::process::exit(1);
             }
         };
+        let revoked_eval = match parse_eval_keys(&file_cfg.revoked_evaluator_pubkeys) {
+            Ok(keys) => keys,
+            Err(e) => {
+                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves revogadas do avaliador");
+                arkhe_telemetry::shutdown(telemetry).await;
+                std::process::exit(1);
+            }
+        };
+        let evaluator_registry = EvaluatorKeyRegistry::new(trusted_eval, revoked_eval);
         let socket = socket_override
             .or(file_cfg.socket_path)
             .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
@@ -290,23 +332,46 @@ async fn main() {
                 ledger_path: ledger,
                 replay_journal_path: replay_journal,
                 trusted_telemetry_pubkeys,
+                policy_manifest: file_cfg.policy_manifest,
             },
+            evaluator_registry,
         )
     } else {
         let socket =
             socket_override.unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
         let cfg = build_default_config(ledger_override, replay_journal_override);
-        (socket, cfg)
+        (socket, cfg, EvaluatorKeyRegistry::default())
     };
 
     let engine = match GovernanceEngine::new(gov_config) {
-        Ok(engine) => engine,
+        Ok(engine) => engine.with_evaluator_keys(evaluator_registry),
         Err(e) => {
             tracing::error!(service = "governance-sidecar", error = %e, "Falha ao inicializar GovernanceEngine");
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
+    let _sp1_prover_worker =
+        match governance_sidecar::BftQuorumProofDispatcher::try_spawn_from_env(1, [0u8; 20]) {
+            Ok(Some((dispatcher, handle))) => {
+                tracing::info!(
+                    service = "governance-sidecar",
+                    program_vkey = %hex::encode(dispatcher.program_vkey()),
+                    "Worker SP1 Groth16 de quórum BFT iniciado em segundo plano"
+                );
+                Some((dispatcher, handle))
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::error!(
+                    service = "governance-sidecar",
+                    error = %err,
+                    "Falha ao inicializar worker SP1 Groth16 no governance-sidecar"
+                );
+                arkhe_telemetry::shutdown(telemetry).await;
+                std::process::exit(1);
+            }
+        };
     let pubkey_hex = engine.sidecar_pubkey_hex();
     let _ = arkhe_observability::prometheus_handle();
     metrics::describe_counter!(
@@ -347,7 +412,7 @@ async fn main() {
                 error = %e,
                 "Falha ao abrir socket IPC"
             );
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -367,7 +432,7 @@ async fn main() {
             1
         }
     };
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     if exit_code != 0 {
         std::process::exit(exit_code);
     }

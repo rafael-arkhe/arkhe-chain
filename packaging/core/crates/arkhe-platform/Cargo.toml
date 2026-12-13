@@ -14,7 +14,7 @@ http = [
 
 [dependencies]
 anyhow.workspace = true
-arkhe-observability = { path = "../../../../probes/arkhe-observability", default-features = false, features = ["axum"], optional = true }
+arkhe-observability = { workspace = true, optional = true }
 async-nats.workspace = true
 axum = { workspace = true, optional = true }
 chrono.workspace = true

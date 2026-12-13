@@ -26,12 +26,12 @@ struct Spy {
 }
 #[async_trait]
 impl ProofJournal for Spy {
-    async fn record(&self, _proof: &CitationProof) -> Result<(), String> {
+    async fn record(&self, _proof: &CitationProof) -> Result<String, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail {
             Err("unavailable".into())
         } else {
-            Ok(())
+            Ok("spy-receipt-id".into())
         }
     }
 }
@@ -265,7 +265,7 @@ async fn kafka_replays_lost_ack_once_and_rehydrates_wormgraph() {
     assert_eq!(post_forged_consumed, 4);
 
     let (offset,): (i64,) =
-        sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
+        sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1 AND partition=0")
             .bind(&topic)
             .fetch_one(journal.pool())
             .await
@@ -611,6 +611,217 @@ async fn custody_seals_with_kms_and_rfc3161_cms_fails_closed_and_rejects_unsigne
 
     // Fail closed when KMS / TSA are unreachable.
     assert!(cfg.seal_event(&ev, &[], issued_at).is_err());
+}
+
+#[test]
+fn custody_seal_event_enforces_bounded_timeout_on_hung_kms() {
+    use arkhe_ask::events::AskCustodyConfig;
+    use arkhe_runtime::portable_wer::{TimestampProvider, WerSigner};
+    use arkhe_wormgraph::anchor::{CheckpointTrust, SignedCheckpoint, TimestampProof};
+    use std::time::{Duration, Instant};
+
+    struct HungSigner;
+    impl WerSigner for HungSigner {
+        fn sign(&self, _payload: &[u8]) -> Result<[u8; 64], String> {
+            std::thread::sleep(Duration::from_secs(30));
+            Ok([0u8; 64])
+        }
+        fn public_key(&self) -> [u8; 32] {
+            [0x11; 32]
+        }
+        fn key_id(&self) -> Option<&str> {
+            Some("hung-kms-key")
+        }
+    }
+
+    struct UnusedTsa;
+    impl TimestampProvider for UnusedTsa {
+        fn timestamp_checkpoint(&self, _cp: &SignedCheckpoint) -> Result<TimestampProof, String> {
+            Err("should not reach TSA when KMS times out".into())
+        }
+    }
+
+    let cfg = AskCustodyConfig {
+        policy_digest: Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"timeout-test"),
+        signer: Arc::new(HungSigner),
+        tsa_provider: Arc::new(UnusedTsa),
+        trust: CheckpointTrust {
+            log_id: [0x22; 32],
+            public_key: [0x11; 32],
+            tenant_id: "arkhe-ask".into(),
+            stream_id: "citation-proofs".into(),
+            minimum_leaf_count: 1,
+            maximum_leaf_count: 100,
+            earliest_issued_at: 1,
+            latest_issued_at: u64::MAX / 2,
+            rotated_keys: vec![],
+            witness_quorum: None,
+            timestamp_trust: None,
+            timestamp_authority: None,
+        },
+        require_production_custody: true,
+    };
+
+    let started = Instant::now();
+    let err = cfg
+        .seal_event_with_timeout(&event(), &[], 1_750_000_000, Duration::from_millis(120))
+        .unwrap_err();
+    assert!(
+        err.contains("timed out"),
+        "expected bounded timeout error, got: {err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "hung KMS signer was not bounded by timeout: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn isolated_http_pool_serves_readyz_and_ask_while_worker_pool_is_wedged() {
+    use arkhe_ask::{events::PgPoolConfig, router_with_readiness, ReadinessState};
+    use std::time::Duration;
+
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let admin_url = std::env::var("ARKHE_ASK_ADMIN_DATABASE_URL").unwrap_or_else(|_| url.clone());
+    let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let schema = format!("ask_pool_iso_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.chunks(id TEXT PRIMARY KEY,text TEXT NOT NULL,embedding vector(1536) NOT NULL)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let search_path = format!("SET search_path TO {schema}, public");
+    let setup_path = search_path.clone();
+    let setup_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let path = setup_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(path)).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&admin_url)
+        .await
+        .unwrap();
+    for ddl in [
+        include_str!("../migrations/002_tenant_chunks.sql"),
+        include_str!("../migrations/003_verified_outbox.sql"),
+        include_str!("../migrations/004_outbox_trace_context.sql"),
+        include_str!("../migrations/005_proof_anchor_custody.sql"),
+        include_str!("../migrations/006_custody_batches_and_receipts.sql"),
+        include_str!("../migrations/007_rls_and_roles.sql"),
+    ] {
+        sqlx::raw_sql(ddl).execute(&setup_pool).await.unwrap();
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay"
+    )))
+    .execute(&setup_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "GRANT SELECT, INSERT, UPDATE ON ask_custody_batches, ask_custody_receipts TO arkhe_ask_app",
+    )
+    .execute(&setup_pool)
+    .await
+    .unwrap();
+    setup_pool.close().await;
+
+    let pool_cfg = PgPoolConfig {
+        http_max_connections: 2,
+        http_acquire_timeout: Duration::from_secs(2),
+        worker_max_connections: 1,
+        worker_acquire_timeout: Duration::from_millis(150),
+    };
+    let http_path = search_path.clone();
+    let http_pool = pool_cfg
+        .http_pool_options()
+        .after_connect(move |conn, _| {
+            let path = http_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(path))
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("SET ROLE arkhe_ask_app")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    let worker_path = search_path.clone();
+    let worker_pool = pool_cfg
+        .worker_pool_options()
+        .after_connect(move |conn, _| {
+            let path = worker_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(path))
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("SET ROLE arkhe_ask_app")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+
+    let http_journal = PgProofJournal::connect(http_pool).await.unwrap();
+    let worker_journal = Arc::new(http_journal.with_pool(worker_pool.clone()));
+    let http_journal = Arc::new(http_journal);
+    let readiness = ReadinessState::new(Some(http_journal.pool().clone()), None);
+    let app = router_with_readiness(
+        corpus(),
+        Box::new(EchoProvider),
+        None,
+        Some(http_journal.clone()),
+        readiness,
+    );
+
+    // Wedge the entire 1-connection worker pool with an open transaction.
+    let mut wedged_tx = worker_journal.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1")
+        .execute(&mut *wedged_tx)
+        .await
+        .unwrap();
+
+    // Confirm the worker pool is genuinely exhausted and fails fast via acquire_timeout.
+    let worker_starved = worker_journal.pending_outbox_count().await;
+    assert!(
+        worker_starved.is_err(),
+        "expected worker pool acquire_timeout while wedged"
+    );
+
+    // Despite the wedged worker pool, /readyz and /v1/ask succeed using the isolated HTTP pool.
+    let readyz_resp = app
+        .clone()
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(readyz_resp.status(), StatusCode::OK);
+
+    let ask_resp = app.oneshot(request()).await.unwrap();
+    assert_eq!(ask_resp.status(), StatusCode::OK);
+
+    drop(wedged_tx);
+    worker_pool.close().await;
+    cleanup(&http_journal, admin, schema).await;
 }
 
 #[tokio::test]

@@ -46,21 +46,39 @@ import {C2paVerifiedStatus} from '../models/tab-views.types';
           <div class="space-y-2 text-xs">
             <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
               <span class="text-slate-400">Integridade JUMBF (I10v)</span>
-              <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paAVerified().integrity }}</span>
+              <span
+                class="font-mono font-bold uppercase"
+                [class.text-emerald-400]="c2paAVerified().integrity === 'valid'"
+                [class.text-amber-400]="c2paAVerified().integrity === 'structural_only' || c2paAVerified().integrity === 'scanning'"
+                [class.text-rose-400]="c2paAVerified().integrity !== 'valid' && c2paAVerified().integrity !== 'structural_only' && c2paAVerified().integrity !== 'scanning'">
+                {{ c2paAVerified().integrity }}
+              </span>
             </div>
             <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
               <span class="text-slate-400">Assinatura Digital X.509</span>
-              <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paAVerified().signature }}</span>
+              <span
+                class="font-mono font-bold uppercase"
+                [class.text-emerald-400]="c2paAVerified().signature === 'valid'"
+                [class.text-amber-400]="c2paAVerified().signature === 'not_checked_browser'"
+                [class.text-rose-400]="c2paAVerified().signature !== 'valid' && c2paAVerified().signature !== 'not_checked_browser'">
+                {{ c2paAVerified().signature }}
+              </span>
             </div>
             <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
               <span class="text-slate-400">Hard Binding SHA-256 (I3)</span>
-              <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paAVerified().hard_binding }}</span>
+              <span
+                class="font-mono font-bold uppercase"
+                [class.text-emerald-400]="c2paAVerified().hard_binding === 'match'"
+                [class.text-amber-400]="c2paAVerified().hard_binding === 'not_checked'"
+                [class.text-rose-400]="c2paAVerified().hard_binding !== 'match' && c2paAVerified().hard_binding !== 'not_checked'">
+                {{ c2paAVerified().hard_binding }}
+              </span>
             </div>
           </div>
 
           <!-- Certificate Box -->
           <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1">
-            <span class="text-slate-500 block text-[10px]">Cadeia de Certificação X.509</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">Cadeia de Certificação X.509</span>
             <div class="text-slate-300">Emissor: DigiCert Global Root CA</div>
             <div class="text-slate-300">Sujeito: Arkhe Music Provenance Vault IT</div>
             <div class="text-slate-400 truncate">S/N: 4A:8B:12:F3:99:C2:55:01</div>
@@ -101,21 +119,39 @@ import {C2paVerifiedStatus} from '../models/tab-views.types';
           <div class="space-y-2 text-xs">
             <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
               <span class="text-slate-400">Integridade JUMBF (I10v)</span>
-              <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paBVerified().integrity }}</span>
+              <span
+                class="font-mono font-bold uppercase"
+                [class.text-emerald-400]="c2paBVerified().integrity === 'valid'"
+                [class.text-amber-400]="c2paBVerified().integrity === 'structural_only' || c2paBVerified().integrity === 'scanning'"
+                [class.text-rose-400]="c2paBVerified().integrity !== 'valid' && c2paBVerified().integrity !== 'structural_only' && c2paBVerified().integrity !== 'scanning'">
+                {{ c2paBVerified().integrity }}
+              </span>
             </div>
             <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
               <span class="text-slate-400">Assinatura Digital X.509</span>
-              <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paBVerified().signature }}</span>
+              <span
+                class="font-mono font-bold uppercase"
+                [class.text-emerald-400]="c2paBVerified().signature === 'valid'"
+                [class.text-amber-400]="c2paBVerified().signature === 'not_checked_browser'"
+                [class.text-rose-400]="c2paBVerified().signature !== 'valid' && c2paBVerified().signature !== 'not_checked_browser'">
+                {{ c2paBVerified().signature }}
+              </span>
             </div>
             <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
               <span class="text-slate-400">Hard Binding SHA-256 (I3)</span>
-              <span class="font-mono font-bold text-emerald-400 uppercase">{{ c2paBVerified().hard_binding }}</span>
+              <span
+                class="font-mono font-bold uppercase"
+                [class.text-emerald-400]="c2paBVerified().hard_binding === 'match'"
+                [class.text-amber-400]="c2paBVerified().hard_binding === 'not_checked'"
+                [class.text-rose-400]="c2paBVerified().hard_binding !== 'match' && c2paBVerified().hard_binding !== 'not_checked'">
+                {{ c2paBVerified().hard_binding }}
+              </span>
             </div>
           </div>
 
           <!-- Certificate Box -->
           <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1">
-            <span class="text-slate-500 block text-[10px]">Cadeia de Certificação X.509</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">Cadeia de Certificação X.509</span>
             <div class="text-slate-300">Emissor: DigiCert Global Root CA</div>
             <div class="text-slate-300">Sujeito: Deutsche Grammophon Master CA DE</div>
             <div class="text-slate-400 truncate">S/N: 7C:1E:44:A2:81:99:00:BF</div>

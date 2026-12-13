@@ -15,9 +15,9 @@ interface Vm {
 
 /**
  * @title ZkTestHelper
- * @notice Generates mathematically valid BN254 Groth16 verifying keys and proofs against
- *         EVM BN254 precompiles (0x06, 0x07, 0x08) for deterministic Foundry verification
- *         and real gas measurement.
+ * @notice Generates mathematically valid BN254 Groth16 verifying keys and canonical RISC Zero
+ *         260-byte seals against EVM BN254 precompiles (0x06, 0x07, 0x08) for deterministic
+ *         Foundry verification and real gas measurement.
  */
 abstract contract ZkTestHelper {
     Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
@@ -39,12 +39,23 @@ abstract contract ZkTestHelper {
     uint256 internal constant SNARK_SCALAR_FIELD =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
-    uint256 internal constant PUBLIC_VALUES_MASK = (uint256(1) << 253) - 1;
+    bytes32 internal constant TEST_CONTROL_ROOT =
+        0xe6feef13db7aed4a731c7b0852de1f5c89b137726073f625d05333184d3a551d;
+    bytes32 internal constant TEST_BN254_CONTROL_ID =
+        0xde81d091ba14062acb5023b3b36deee95624e3fd47475cb7ff64aed5f9eac20a;
+    bytes4 internal constant TEST_SELECTOR = 0xe71e6620;
+
+    bytes32 private constant TAG_SYSTEM_STATE = sha256("risc0.SystemState");
+    bytes32 private constant TAG_OUTPUT = sha256("risc0.Output");
+    bytes32 private constant TAG_RECEIPT_CLAIM = sha256("risc0.ReceiptClaim");
 
     function _testVerifyingKey() internal pure returns (ArkheZkVerifier.VerifyingKey memory vk) {
         uint256[2] memory g1 = [G1_X, G1_Y];
         uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
 
+        vk.controlRoot = TEST_CONTROL_ROOT;
+        vk.bn254ControlId = TEST_BN254_CONTROL_ID;
+        vk.selector = TEST_SELECTOR;
         vk.alpha1 = g1;
         vk.beta2 = g2;
         vk.gamma2 = g2;
@@ -52,41 +63,87 @@ abstract contract ZkTestHelper {
         vk.ic0 = g1;
         vk.ic1 = g1;
         vk.ic2 = g1;
+        vk.ic3 = g1;
+        vk.ic4 = g1;
+        vk.ic5 = g1;
     }
 
     /**
-     * @notice Derives a valid BN254 scalar vkey from an arbitrary label.
+     * @notice Derives a deterministic 32-byte RISC Zero image ID from a label.
      */
     function _vkey(string memory label) internal pure returns (bytes32) {
-        return bytes32(uint256(keccak256(bytes(label))) & PUBLIC_VALUES_MASK);
+        return sha256(bytes(label));
+    }
+
+    function _reverseBytes32(bytes32 input) internal pure returns (bytes32 out) {
+        uint256 v = uint256(input);
+        uint256 r = 0;
+        for (uint256 i = 0; i < 32; i++) {
+            r = (r << 8) | (v & 0xff);
+            v >>= 8;
+        }
+        out = bytes32(r);
+    }
+
+    function _splitDigest(bytes32 digest) internal pure returns (uint256 low128, uint256 high128) {
+        uint256 reversed = uint256(_reverseBytes32(digest));
+        low128 = uint256(uint128(reversed));
+        high128 = reversed >> 128;
+    }
+
+    function _computeClaimDigest(bytes32 imageId, bytes32 journalDigest)
+        internal
+        pure
+        returns (bytes32)
+    {
+        bytes32 sysZero = sha256(
+            abi.encodePacked(TAG_SYSTEM_STATE, bytes32(0), bytes4(0), bytes2(0x0100))
+        );
+        bytes32 outputDigest = sha256(
+            abi.encodePacked(TAG_OUTPUT, journalDigest, bytes32(0), bytes2(0x0200))
+        );
+        return sha256(
+            abi.encodePacked(
+                TAG_RECEIPT_CLAIM,
+                bytes32(0),
+                imageId,
+                sysZero,
+                outputDigest,
+                bytes4(0),
+                bytes4(0),
+                bytes2(0x0400)
+            )
+        );
     }
 
     /**
-     * @notice Produces a mathematically valid 256-byte BN254 Groth16 proof for `_testVerifyingKey()`
-     *         over `(programVKey, publicValues)` such that EVM precompile 0x08 returns 1.
+     * @notice Produces a mathematically valid canonical 260-byte RISC Zero Groth16 seal
+     *         (`selector || A || B || C`) for `_testVerifyingKey()` over `(programVKey, publicValues)`
+     *         such that EVM precompile 0x08 returns 1.
      */
     function _makeGroth16Proof(bytes32 programVKey, bytes memory publicValues)
         internal
         view
         returns (bytes memory)
     {
-        uint256 publicDigest = uint256(sha256(publicValues)) & PUBLIC_VALUES_MASK;
-        uint256 vkeyScalar = uint256(programVKey);
+        (uint256 a0, uint256 a1) = _splitDigest(TEST_CONTROL_ROOT);
+        bytes32 claimDigest = _computeClaimDigest(programVKey, sha256(publicValues));
+        (uint256 c0, uint256 c1) = _splitDigest(claimDigest);
+        uint256 idScalar = uint256(_reverseBytes32(TEST_BN254_CONTROL_ID));
 
-        // With alpha = G1, IC0 = IC1 = IC2 = G1, C = G1, B = beta = gamma = delta = G2:
-        // A = (1 + 1 + vkeyScalar + publicDigest + 1) * G1 = (3 + vkeyScalar + publicDigest) * G1
-        uint256 scalarA = addmod(3, addmod(vkeyScalar, publicDigest, SNARK_SCALAR_FIELD), SNARK_SCALAR_FIELD);
+        // With alpha = IC0..IC5 = C = G1 and B = beta = gamma = delta = G2:
+        // A = (1 + 1 + a0 + a1 + c0 + c1 + idScalar + 1) * G1
+        uint256 scalarA = addmod(3, a0, SNARK_SCALAR_FIELD);
+        scalarA = addmod(scalarA, a1, SNARK_SCALAR_FIELD);
+        scalarA = addmod(scalarA, c0, SNARK_SCALAR_FIELD);
+        scalarA = addmod(scalarA, c1, SNARK_SCALAR_FIELD);
+        scalarA = addmod(scalarA, idScalar, SNARK_SCALAR_FIELD);
+
         uint256[2] memory pointA = _g1Mul(scalarA);
 
-        return abi.encode(
-            pointA[0],
-            pointA[1],
-            G2_X1,
-            G2_X2,
-            G2_Y1,
-            G2_Y2,
-            G1_X,
-            G1_Y
+        return abi.encodePacked(
+            TEST_SELECTOR,
+            abi.encode(pointA[0], pointA[1], G2_X1, G2_X2, G2_Y1, G2_Y2, G1_X, G1_Y)
         );
     }
 

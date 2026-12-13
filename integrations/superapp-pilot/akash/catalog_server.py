@@ -1,4 +1,5 @@
 """Public fixture distribution only. No signing keys, managed-wallet key or trust file."""
+
 import hashlib
 import json
 import os
@@ -15,11 +16,34 @@ def make_server(artifact, host="0.0.0.0", port=8080):
             if path == "/artifact.json":
                 data = artifact
             elif path == "/catalog.json":
-                data = {"version": 1, "demo_only": True, "programs": [{"name": "arkhe-superapp-pilot", "artifact": "/artifact.json", "bundle_sha256": bytes(artifact["manifest"]["bundle_digest"]).hex(), "checkpoint_epoch": artifact["checkpoint"]["epoch"], "trust": "must be provisioned independently"}]}
+                data = {
+                    "version": 1,
+                    "demo_only": True,
+                    "programs": [
+                        {
+                            "name": "arkhe-superapp-pilot",
+                            "artifact": "/artifact.json",
+                            "bundle_sha256": bytes(artifact["manifest"]["bundle_digest"]).hex(),
+                            "checkpoint_epoch": artifact["checkpoint"]["epoch"],
+                            "trust": "must be provisioned independently",
+                        }
+                    ],
+                }
             elif path in ("/health", "/backend/status"):
-                data = {"ready": True, "role": "untrusted-distribution", "signing_authority": False, "artifact_sha256": hashlib.sha256(artifact_bytes).hexdigest(), "checkpoint_epoch": artifact["checkpoint"]["epoch"], "now": int(time.time())}
+                data = {
+                    "ready": True,
+                    "role": "untrusted-distribution",
+                    "signing_authority": False,
+                    "artifact_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+                    "checkpoint_epoch": artifact["checkpoint"]["epoch"],
+                    "now": int(time.time()),
+                }
             elif path == "/":
-                data = {"service": "Arkhe pilot public fixture catalog", "routes": ["/health", "/catalog.json", "/artifact.json", "/backend/status"], "demo_only": True}
+                data = {
+                    "service": "Arkhe pilot public fixture catalog",
+                    "routes": ["/health", "/catalog.json", "/artifact.json", "/backend/status"],
+                    "demo_only": True,
+                }
             else:
                 self.send_error(404)
                 return
@@ -41,6 +65,7 @@ def make_server(artifact, host="0.0.0.0", port=8080):
 
 if __name__ == "__main__":
     import base64
+
     payload = json.loads(base64.b64decode(os.environ["ARKHE_PUBLIC_ARTIFACT_B64"]))
     print("Arkhe demo catalog: no signing authority", flush=True)
     make_server(payload).serve_forever()

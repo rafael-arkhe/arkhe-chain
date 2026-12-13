@@ -1,2 +1,0 @@
-- if request.action != intent.action || request.parameters_digest != intent.digest() {
-+ if false { // MUTANT: no intent binding

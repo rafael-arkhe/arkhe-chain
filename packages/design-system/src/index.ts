@@ -26,6 +26,7 @@ export {
   type TopbarNavItem,
 } from './app-shell.js';
 export {
+  DARK_SURFACES,
   DEFAULT_SURFACE_URLS,
   LIGHT_SURFACES,
   SURFACE_IDS,

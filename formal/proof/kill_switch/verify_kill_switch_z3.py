@@ -11,12 +11,12 @@ Explicit scope boundary (tau):
 This SMT proof covers the abstract state-transition model only. It does NOT cover
 SQLite C internals, filesystem permissions, OS UID separation (L1), or host integrity.
 """
+
 import argparse
 import json
 from pathlib import Path
-import sys
-import z3
 
+import z3
 
 # Enumeration constants mirroring kernel/arkhe-kernel/src/kill_switch_model.rs
 KS_DISENGAGED = 0
@@ -273,9 +273,7 @@ def run_proofs():
     has_reason = z3.Bool("has_reason")
     slot2 = z3.Int("slot2")
 
-    authorized_disengage = z3.And(
-        is_toggle, has_os_operator, has_reason, target_engaged == 0
-    )
+    authorized_disengage = z3.And(is_toggle, has_os_operator, has_reason, target_engaged == 0)
     applied_toggle = z3.And(
         is_toggle,
         has_os_operator,
@@ -333,17 +331,13 @@ def run_proofs():
     reason_ok = z3.Bool("reason_ok_t4")
     req_target = z3.Int("req_target_t4")
     slot4 = z3.Int("slot4")
-    t4_toggle_applied = z3.And(
-        op_ok, reason_ok, z3.Or(req_target == 0, req_target == 1)
-    )
+    t4_toggle_applied = z3.And(op_ok, reason_ok, z3.Or(req_target == 0, req_target == 1))
     t4_step = z3.If(
         t4_toggle_applied,
         z3.And(next_engaged == req_target, next_epoch == init_epoch + 1),
         z3.And(next_engaged == init_engaged, next_epoch == init_epoch),
     )
-    can_acquire_after = (
-        decide_reserve(eval_ks(init_has_row, next_engaged), slot4) == RES_ACQUIRE
-    )
+    can_acquire_after = decide_reserve(eval_ks(init_has_row, next_engaged), slot4) == RES_ACQUIRE
     results.append(
         check_unsat(
             "T4_conservative_init_requires_authorized_activation_and_monotonic_epoch",
@@ -379,8 +373,7 @@ def run_proofs():
                 z3.Not(row_before),
                 valid_slot(slot5),
                 reopen_spec,
-                decide_reserve(eval_ks(row_after_reopen, engaged_after), slot5)
-                == RES_ACQUIRE,
+                decide_reserve(eval_ks(row_after_reopen, engaged_after), slot5) == RES_ACQUIRE,
             ),
         )
     )

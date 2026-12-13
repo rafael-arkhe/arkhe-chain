@@ -11,17 +11,11 @@ import urllib.error
 import urllib.request
 
 import numpy as np
-
 from arkhe_runtime.broker_service import (
-    ADVISORY_HMAC_HEADER,
-    ADVISORY_TIMESTAMP_HEADER,
     bind_service,
     probe,
-    sign_advisory_request,
 )
-from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
-import time
 
 
 class BrokerServiceTests(unittest.TestCase):
@@ -38,7 +32,9 @@ class BrokerServiceTests(unittest.TestCase):
         thread = threading.Thread(target=service.serve_forever, daemon=True)
         thread.start()
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{service.port}/health", timeout=2) as response:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{service.port}/health", timeout=2
+            ) as response:
                 health = json.load(response)
             self.assertEqual(health["port"], service.port)
             self.assertEqual(health["mode"], "read-only")
@@ -107,7 +103,9 @@ class BrokerServiceTests(unittest.TestCase):
                 bad_auth = json.load(response)
             self.assertEqual(bad_auth["goal"], "VIABILITY")
 
-            good_req = urllib.request.Request(url, headers={"Authorization": "Bearer local-secret-token"})
+            good_req = urllib.request.Request(
+                url, headers={"Authorization": "Bearer local-secret-token"}
+            )
             with urllib.request.urlopen(good_req, timeout=2) as response:
                 good_auth = json.load(response)
             self.assertEqual(good_auth["goal"], "COMPETENCE")
@@ -116,7 +114,9 @@ class BrokerServiceTests(unittest.TestCase):
                 f"http://127.0.0.1:{service.port}/v1/advisory"
                 "?cpu_usage=96&network_latency=450&active_connections=950&memory_usage=90&goal=COMPETENCE"
             )
-            crit_req = urllib.request.Request(crit_url, headers={"Authorization": "Bearer local-secret-token"})
+            crit_req = urllib.request.Request(
+                crit_url, headers={"Authorization": "Bearer local-secret-token"}
+            )
             with urllib.request.urlopen(crit_req, timeout=2) as response:
                 crit_auth = json.load(response)
             self.assertEqual(crit_auth["anchor"], "CRITICAL_STRESS")
