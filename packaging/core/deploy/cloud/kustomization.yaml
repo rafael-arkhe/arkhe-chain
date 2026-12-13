@@ -7,6 +7,7 @@ resources:
   - hpa-pdb.yaml
   - ingress-tls-waf.yaml
   - networkpolicy.yaml
+  - nats-jetstream.yaml
   - postgres-ha.yaml
   - monitoring.yaml
 commonLabels:

@@ -73,6 +73,12 @@ spec:
               value: "120"
             - name: ARKHE_RATE_LIMIT_RPS
               value: "20"
+            - name: ARKHE_BROKER_URL
+              value: "nats://arkhe-nats.arkhe-verify-cloud.svc.cluster.local:4222"
+            - name: ARKHE_BROKER_OUTAGE_POLICY
+              value: "fail_closed"
+            - name: ARKHE_ENTITLEMENT_RECONCILE_SECS
+              value: "60"
             - name: ARKHE_BILLING_LEDGER
               value: "true"
             - name: ARKHE_ENFORCE_BILLING_STATUS
