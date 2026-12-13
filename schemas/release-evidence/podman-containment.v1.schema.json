@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/podman-containment.v1.schema.json",
+  "title": "Arkhe Podman 22-Vector Runtime Containment Evidence Bundle (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "gate",
+    "release_tag",
+    "commit_sha",
+    "ci_run_id",
+    "runner_os",
+    "podman_version",
+    "oci_runtime",
+    "rootless",
+    "seccomp_profile_sha256",
+    "vectors_total",
+    "vectors_passed",
+    "cleanup_confirmed",
+    "runtime_verified",
+    "synthetic",
+    "verification_report_sha256",
+    "executed_at_utc",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-podman-containment/v1"
+    },
+    "authority": {
+      "const": false
+    },
+    "gate": {
+      "const": "podman_runtime_containment"
+    },
+    "release_tag": {
+      "type": "string",
+      "minLength": 2
+    },
+    "commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "ci_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "runner_os": {
+      "type": "string",
+      "minLength": 3
+    },
+    "podman_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "oci_runtime": {
+      "const": "crun"
+    },
+    "rootless": {
+      "const": true
+    },
+    "seccomp_profile_sha256": {
+      "const": "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
+    },
+    "vectors_total": {
+      "const": 22
+    },
+    "vectors_passed": {
+      "const": 22
+    },
+    "cleanup_confirmed": {
+      "const": true
+    },
+    "runtime_verified": {
+      "const": true
+    },
+    "synthetic": {
+      "const": false
+    },
+    "verification_report_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "executed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "signature": {
+      "$ref": "./signature-envelope.v1.schema.json"
+    }
+  }
+}
