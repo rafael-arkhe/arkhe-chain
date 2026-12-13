@@ -59,5 +59,8 @@ describe('MmrTabComponent', () => {
     indexInput.value = '4';
     indexInput.dispatchEvent(new Event('input'));
     expect(indexSpy).toHaveBeenCalledWith('4');
+
+    expect(countInput.className).toContain('border-slate-500');
+    expect(indexInput.className).toContain('border-slate-500');
   });
 });
