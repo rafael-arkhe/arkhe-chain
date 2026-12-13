@@ -119,6 +119,8 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
           enable-sccache: "true"
+      - name: Verificar paridade dos contratos EVM e payment.rs
+        run: python3 scripts/check_evm_p2p_parity.py
       - name: Verificar formatação dos crates e serviços P2P
         run: |
           # p2p/mobile/native permanece excluído do workspace (bridge UniFFI Android/iOS).

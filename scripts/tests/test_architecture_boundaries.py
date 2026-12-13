@@ -7,7 +7,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from check_architecture import check_preflight_verifier, function_body  # noqa: E402
+from check_architecture import (  # noqa: E402
+    check_migration_prefixes,
+    check_preflight_verifier,
+    function_body,
+)
 
 
 class ArchitectureBoundariesTests(unittest.TestCase):
@@ -110,6 +114,47 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             )
             errors = check_preflight_verifier(root)
             self.assertTrue(any("apps/preflight/metadata.json" in err for err in errors), errors)
+
+    def test_migration_prefix_uniqueness_passes_on_repository(self):
+        self.assertEqual(check_migration_prefixes(ROOT / "storage/sql/migrations"), [])
+
+    def test_migration_prefix_uniqueness_rejects_duplicates_and_missing_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            migrations_dir = Path(tmp)
+            (migrations_dir / "20261212000021_first.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            (migrations_dir / "20261212000022_second.sql").write_text("SELECT 2;\n", encoding="utf-8")
+            self.assertEqual(check_migration_prefixes(migrations_dir), [])
+
+            dup = migrations_dir / "20261212000021_collision.sql"
+            dup.write_text("SELECT 3;\n", encoding="utf-8")
+            errors = check_migration_prefixes(migrations_dir)
+            self.assertTrue(
+                any(
+                    "20261212000021" in err
+                    and "20261212000021_collision.sql" in err
+                    and "20261212000021_first.sql" in err
+                    for err in errors
+                ),
+                errors,
+            )
+            dup.unlink()
+
+            invalid = migrations_dir / "no_numeric_prefix.sql"
+            invalid.write_text("SELECT 4;\n", encoding="utf-8")
+            errors = check_migration_prefixes(migrations_dir)
+            self.assertTrue(
+                any("no_numeric_prefix.sql" in err for err in errors),
+                errors,
+            )
+            invalid.unlink()
+
+            no_sep = migrations_dir / "20261212000023.sql"
+            no_sep.write_text("SELECT 5;\n", encoding="utf-8")
+            errors = check_migration_prefixes(migrations_dir)
+            self.assertTrue(
+                any("20261212000023.sql" in err for err in errors),
+                errors,
+            )
 
 
 if __name__ == "__main__":

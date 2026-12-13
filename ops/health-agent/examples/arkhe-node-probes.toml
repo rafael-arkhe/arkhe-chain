@@ -1,0 +1,12 @@
+# Manifesto declarativo de sondas para o no validador arkhe-chain via systemd.
+service = "arkhe-node"
+listen = "127.0.0.1:9091"
+probe_interval_ms = 5000
+shutdown_grace_ms = 1000
+
+[[probes]]
+name = "p2p-listener"
+type = "tcp"
+scope = "both"
+address = "127.0.0.1:26656"
+timeout_ms = 1500

@@ -1,0 +1,36 @@
+[Unit]
+Description=Arkhe Health Sidecar Probe Agent (%i)
+After=network.target arkhe-node@%i.service
+BindsTo=arkhe-node@%i.service
+PartOf=arkhe-node@%i.service
+
+[Service]
+Type=simple
+User=arkhe
+Group=arkhe
+EnvironmentFile=-/etc/arkhe/health-%i.env
+ExecStart=/usr/local/bin/arkhe-health-agent --config /etc/arkhe/health-%i.toml
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+# Limites estritos de recursos (< 32 MiB RAM, < 50m CPU)
+MemoryMax=32M
+CPUQuota=5%
+
+# Endurecimento de privilegio minimo (sistema de arquivos raiz somente leitura, sem capabilities)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

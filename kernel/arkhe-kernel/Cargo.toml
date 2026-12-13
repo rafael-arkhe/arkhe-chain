@@ -9,35 +9,23 @@ rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 uuid = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
-arkhe-core = { path = "../arkhe-core", optional = true }
-arkhe-agi-lean-bridge = { version = "0.1.0", path = "../arkhe-agi-lean-bridge", optional = true }
-arkhe-gate = { path = "../arkhe-gate", optional = true }
-arkhe-governance = { path = "../../governance/arkhe-governance", optional = true }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", optional = true }
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
-wasmi = { workspace = true, optional = true }
-async-trait = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["net", "io-util", "time"], optional = true }
-sha3 = { version = "0.10", default-features = false, optional = true }
+arkhe-core = { path = "../arkhe-core" }
+arkhe-agi-lean-bridge = { version = "0.1.0", path = "../arkhe-agi-lean-bridge" }
+arkhe-gate = { path = "../arkhe-gate" }
+arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+wasmi.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
 
 [features]
 default = ["std", "baremetal"]
-std = [
-    "dep:arkhe-core",
-    "dep:arkhe-agi-lean-bridge",
-    "dep:arkhe-gate",
-    "dep:arkhe-governance",
-    "dep:arkhe-verify-core",
-    "dep:serde",
-    "dep:serde_json",
-    "dep:sha2",
-    "dep:wasmi",
-    "dep:async-trait",
-    "dep:tokio",
-]
-baremetal = ["dep:sha3"]
+std = []
+baremetal = []
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite", "dep:ed25519-dalek", "dep:hex"]
 dev-simulated-zk = ["std", "arkhe-verify-core/dev-simulated-zk"]
