@@ -175,7 +175,10 @@ async function dispatch(request, segments = []) {
         if (segments[2] === 'export' && method === 'GET') return json({...exportDocument(id), nativeDrafts: nativeDraftRecords(id)}, 200, { 'Content-Disposition': `attachment; filename="arkhe-${id}.json"` });
         if (segments[2] === 'native-draft' && method === 'GET') return json(nativeDraftStatus(user,id));
         if (segments[2] === 'native-draft' && method === 'POST') return json(await registerNativeDraft(user,id));
-        if (segments[2] === 'challenge' && method === 'POST') return json(challenge(user, id, (await body(request)).action));
+        if (segments[2] === 'challenge' && method === 'POST') {
+          const data = await body(request);
+          return json(challenge(user, id, data.action, { reason: data.reason }));
+        }
         if (segments[2] === 'transition' && method === 'POST') return json(transition(user, id, await body(request)));
         if (segments[2] === 'publish' && method === 'POST') return json(await publish(user, id));
         if (segments[2] === 'reconcile' && method === 'POST') return json(reconcile(user, id, await body(request)));

@@ -141,7 +141,7 @@ function pendingTaskFilter(user) {
   if (!user) return null;
   if (user.role === 'author') {
     return {
-      where: `WHERE json_extract(value, '$.authorId') = ? AND json_extract(value, '$.state') = 'draft'`,
+      where: `WHERE json_extract(value, '$.authorId') = ? AND json_extract(value, '$.state') IN ('draft', 'changes_requested')`,
       params: [user.id],
     };
   }
