@@ -112,8 +112,11 @@ jobs:
             echo "image_repository must not contain wildcards" >&2
             exit 1
           fi
-          echo "cloud=${CLOUD}" >> "$GITHUB_OUTPUT"
-          echo "image_ref=${IMAGE_REPO}@${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
+          {
+            echo "cloud=${CLOUD}"
+            echo "image_digest=${IMAGE_DIGEST}"
+            echo "image_ref=${IMAGE_REPO}@${IMAGE_DIGEST}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Authenticate to AWS EKS via OIDC
         if: ${{ steps.candidate.outputs.cloud == 'aws' }}
@@ -155,7 +158,7 @@ jobs:
         env:
           CLOUD: ${{ steps.candidate.outputs.cloud }}
           IMAGE_REPO: ${{ inputs.image_repository || 'ghcr.io/rafael-arkhe/arkhe-provenance-mcp' }}
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          IMAGE_DIGEST: ${{ steps.candidate.outputs.image_digest }}
         run: |
           set -euo pipefail
           chart=ops/multicloud/charts/arkhe-service
