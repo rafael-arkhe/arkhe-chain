@@ -941,6 +941,7 @@ dependencies = [
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
+ "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
  "rusqlite",
@@ -1378,7 +1379,6 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower 0.5.3",
- "tracing",
  "tracing-opentelemetry",
  "uuid",
 ]
@@ -1391,7 +1391,11 @@ version = "0.1.0"
 name = "arkhe-safety-daemon"
 version = "0.1.0"
 dependencies = [
+ "arkhe-barrier",
+ "arkhe-core",
+ "arkhe-ethercat-bus",
  "arkhe-gate",
+ "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
  "arkhe-observability",
