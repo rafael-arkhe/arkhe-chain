@@ -7,7 +7,7 @@
     {
       "status": "FAIL_LEXICAL",
       "evidence_id": "provider",
-      "reason": "InsufficientSupport { claim: \"The local Ollama provider uses the north-mini-code-1.0:latest model.\", score: 0.391304347826087 }"
+      "reason": "PolarityMismatch { claim: \"The local Ollama provider uses the north-mini-code-1.0:latest model.\", claim_negations: 0, evidence_negations: 1 }"
     }
   ],
   "authorized_chunks": [

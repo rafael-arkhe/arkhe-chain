@@ -73,7 +73,7 @@ def gpu_state():
 
 
 def provider_worker(config, prompt, output_cap, timeout, device_placement="provider-default",
-                    response_format=None, messages=None):
+                    response_format=None, messages=None, system=None):
     base = local_endpoint(config["base_url"])
     pinned_model(request_json(base, "/api/tags", None, timeout), config)
     options = {"num_predict": output_cap, "temperature": SAMPLING_TEMPERATURE,
@@ -95,6 +95,8 @@ def provider_worker(config, prompt, output_cap, timeout, device_placement="provi
     else:
         payload = {"model": config["model"], "prompt": prompt, "stream": False,
                    "raw": False, "options": options}
+        if system is not None:
+            payload["system"] = system
         route = "/api/generate"
     if response_format is not None:
         payload["format"] = response_format
@@ -107,7 +109,7 @@ def provider_worker(config, prompt, output_cap, timeout, device_placement="provi
 
 
 def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=True,
-             device_placement="provider-default", response_format=None, messages=None):
+             device_placement="provider-default", response_format=None, messages=None, system=None):
     if require_hard_total_cap:
         raise UnsupportedBudget("Ollama adapter cannot pre-enforce prompt+output tokens; strict mode refused")
     local_endpoint(config["base_url"])
@@ -126,7 +128,7 @@ def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=Tr
     timeout = broker.remaining_seconds()
     payload = {"config": config, "prompt": prompt, "output_cap": output_cap, "timeout": timeout,
                "device_placement": device_placement, "response_format": response_format,
-               "messages": messages}
+               "messages": messages, "system": system}
     try:
         process = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker"],
             input=json.dumps(payload, allow_nan=False).encode(), capture_output=True,

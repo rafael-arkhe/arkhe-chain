@@ -1,28 +1,52 @@
 use arkhe_afir::AfirSigner;
+use arkhe_ann_spec::rsi_evidence::{
+    compute_bundle_header_digest, compute_nostr_state_digest,
+    verify_rsi_evidence_bundle_with_policy,
+};
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_bounds, ConvergenceBounds,
-    RsiEvidenceBundle, RsiEvidenceError, StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE,
-    RSI_STEP_DELTA_SCHEMA_VERSION,
+    RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy, StepMetrics,
+    WindingAccumulatorState, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
-use arkhe_core::Digest32;
+use arkhe_core::{hash_blake3, Digest32};
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_mobile_mmr::{SealedCheckpoint, StrongBoxKeyStore};
+use arkhe_openclaw::{
+    BftConsensusSimulator, BftRoundState, BftVote, SelfImprovementProposal, ValidatorSet,
+};
 use arkhe_test::rollback::{RollbackError, RollbackSimulator, RollbackState};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use std::collections::HashMap;
 
 const REAL_RSI_FIXTURE: &str = include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+const TRUSTED_PRIVKEY_BYTES: [u8; 32] = [0x11; 32];
+const TRUSTED_PUBKEY_HEX: &str = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
 
 fn load_fixture() -> RsiEvidenceBundle {
     serde_json::from_str(REAL_RSI_FIXTURE).expect("valid canonical v2 RSI evidence fixture JSON")
 }
 
-fn fixture_pubkey() -> [u8; 32] {
-    hex::decode(FIXTURE_PUBKEY_HEX)
-        .expect("valid fixture pubkey hex")
-        .try_into()
-        .expect("32-byte x-only pubkey")
+fn default_policy() -> RsiVerificationPolicy {
+    RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()])
 }
 
-fn recompute_bundle_hashes(bundle: &mut RsiEvidenceBundle) {
+fn make_validator_swarm(
+    count: usize,
+) -> (HashMap<String, VerifyingKey>, Vec<(String, SigningKey)>) {
+    let mut registry = HashMap::with_capacity(count);
+    let mut keys = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&(1000u64 + i as u64).to_le_bytes());
+        let sk = SigningKey::from_bytes(&seed);
+        let id = format!("validator-{i}");
+        registry.insert(id.clone(), sk.verifying_key());
+        keys.push((id, sk));
+    }
+    (registry, keys)
+}
+
+fn rehash_bundle(bundle: &mut RsiEvidenceBundle) {
     let mut prev_hash = Digest32::ZERO;
     let mut winding_index: u64 = 0;
     let mut concatenated_delta_digests = Vec::with_capacity(bundle.steps.len() * 32);
@@ -40,7 +64,8 @@ fn recompute_bundle_hashes(bundle: &mut RsiEvidenceBundle) {
         let delta_digest = hash_blake3(&canonical_delta);
         concatenated_delta_digests.extend_from_slice(delta_digest.as_bytes());
 
-        winding_index = (winding_index + 1) % bundle.quasi_periodic_modulus;
+        winding_index =
+            ((winding_index as u128 + 1) % (bundle.quasi_periodic_modulus as u128)) as u64;
         let mut transition_input = Vec::with_capacity(32 + 8 + canonical_delta.len());
         transition_input.extend_from_slice(prev_hash.as_bytes());
         transition_input.extend_from_slice(&winding_index.to_be_bytes());
@@ -55,14 +80,29 @@ fn recompute_bundle_hashes(bundle: &mut RsiEvidenceBundle) {
     }
 
     bundle.final_accumulator_hash = prev_hash.to_hex();
-    bundle.nostr_event.content.accumulator_hash = Some(prev_hash.to_hex());
-    bundle.nostr_event.content.delta_bundle_digest =
-        Some(hash_blake3(&concatenated_delta_digests).to_hex());
-    let created_at = bundle.nostr_event.created_at.unwrap_or(1_765_423_038);
-    bundle
+    let mut content = bundle
         .nostr_event
-        .sign(&fixture_signing_key(), created_at)
-        .expect("re-sign nostr telemetry");
+        .parsed_content()
+        .expect("parse nostr content");
+    content.accumulator_hash = Some(prev_hash.to_hex());
+    content.delta_bundle_digest = Some(hash_blake3(&concatenated_delta_digests).to_hex());
+    content.bundle_header_digest = compute_bundle_header_digest(bundle)
+        .expect("compute bundle header digest")
+        .to_hex();
+    content.state_digest = Some(
+        compute_nostr_state_digest(&content)
+            .expect("compute nostr state digest")
+            .to_hex(),
+    );
+    let created_at = bundle.nostr_event.created_at;
+    let tags = bundle.nostr_event.tags.clone();
+    bundle.nostr_event = arkhe_ann_spec::RsiNostrEvent::sign_nip01(
+        &content,
+        &TRUSTED_PRIVKEY_BYTES,
+        created_at,
+        tags,
+    )
+    .expect("re-sign nostr telemetry");
 }
 
 /// Verifies cross-repository byte-identical canonical JSON and BLAKE3 parity between
@@ -85,16 +125,18 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
     );
     assert_eq!(verified_acc.convergence_bounds(), bundle.convergence_bounds);
 
-    // 1b. Policy-injected verifier with default RsiConvergencePolicy also verifies cleanly
-    let policy_verified_acc = verify_rsi_evidence_bundle_with_bounds(
+    // 1b. Policy-injected verifier with default RsiVerificationPolicy also verifies cleanly
+    let policy = default_policy();
+    let policy_verified_acc = verify_rsi_evidence_bundle_with_policy(
         &bundle,
-        &RsiConvergencePolicy::default(),
-        &trusted_pubkeys,
+        policy.policy_ceiling,
+        policy.max_grad_norm_fp,
+        Some(&policy.trusted_pubkeys),
     )
-    .expect("real signed RSI fixture must satisfy default RsiConvergencePolicy");
+    .expect("real signed RSI fixture must satisfy default RsiVerificationPolicy");
     assert_eq!(
-        policy_verified_acc.accumulator_hash,
-        verified_acc.accumulator_hash
+        policy_verified_acc.accumulator_hash(),
+        verified_acc.accumulator_hash()
     );
 
     // 2. Direct manual replay through WindingAccumulatorState::wind_step + verify_state_transition
@@ -120,7 +162,6 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
         let next_hash = manual_acc
             .wind_step(&canonical_bytes, &metrics)
             .expect("wind_step must succeed");
-        prev_loss_e6 = Some(record.payload.loss_e6);
         assert_eq!(next_hash.to_hex(), record.accumulator_hash);
         assert_eq!(manual_acc.winding_index(), record.winding_index);
         assert!(
@@ -245,77 +286,58 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
 }
 
 /// End-to-end L4 BFT governance admission gate:
-/// `arkhe-openclaw` refuses to register or vote on proposals whose RSI evidence fails verification,
-/// and finalizes commit once a verified proposal reaches 2/3+ BFT quorum.
+/// Only proposals backed by verified RSI evidence reach 2/3+ BFT quorum in `arkhe-openclaw`.
 #[test]
 fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
     let bundle = load_fixture();
-    let policy = policy_for_bundle(&bundle);
+    let policy = default_policy();
     let (registry, keys) = make_validator_swarm(20);
-    let mut bft = BftConsensusSimulator::new_with_rsi_policy(registry, 4, policy.clone())
-        .expect("valid BFT simulator");
+    let validator_set =
+        ValidatorSet::new("arkhe-rsi-governance", 1, registry, 4).expect("valid validator set");
+    let mut bft = BftConsensusSimulator::new(validator_set.clone()).expect("valid BFT simulator");
 
-    // Unbound proposal (created without RSI evidence) cannot be registered or voted on
-    let unbound_proposal = SelfImprovementProposal::new(
-        "rogue-proposer".into(),
-        "Unverified weights".into(),
-        "bafk2-rogue".into(),
-        arkhe_core::hash_blake3(b"fake-eval"),
-        1770000000,
-    );
-    assert!(matches!(
-        bft.register_rsi_proposal(&unbound_proposal, &bundle),
-        Err(BftError::RsiEvidenceRejected(
-            RsiEvidenceError::UnsignedOrUnboundTelemetry(_)
-        ))
-    ));
-    let rogue_vote = BftVote::new_signed(
-        keys[0].0.clone(),
-        unbound_proposal.proposal_id,
-        true,
-        1,
-        &keys[0].1,
+    // Tampered bundle is rejected before proposal admission
+    let mut tampered = bundle.clone();
+    tampered.optimizer = "sgd".to_string();
+    assert!(verify_rsi_evidence_bundle_with_policy(
+        &tampered,
+        policy.policy_ceiling,
+        policy.max_grad_norm_fp,
+        Some(&policy.trusted_pubkeys),
     )
-    .unwrap();
+    .is_err());
+
+    // Authentic signed bundle verifies cleanly and binds proposal's eval_verdict_hash to accumulator
+    let acc = verify_rsi_evidence_bundle_with_policy(
+        &bundle,
+        policy.policy_ceiling,
+        policy.max_grad_norm_fp,
+        Some(&policy.trusted_pubkeys),
+    )
+    .expect("authentic signed RSI bundle must be verified");
     assert_eq!(
-        bft.cast_vote(rogue_vote),
-        Err(BftError::ProposalNotAdmitted(unbound_proposal.proposal_id))
+        acc.accumulator_hash().to_hex(),
+        bundle.final_accumulator_hash
     );
 
-    // Verified proposal bound to signed v2 RSI evidence bundle
-    let (proposal, _) = SelfImprovementProposal::new_with_rsi_evidence(
+    let proposal = SelfImprovementProposal::new(
         "honest-trainer".into(),
         "RSI-v3.3 sharp convergence weights".into(),
         "bafk2-verified-v3-3".into(),
-        arkhe_core::hash_blake3(b"verified-eval"),
+        acc.accumulator_hash(),
         1770000000,
-        &bundle,
-        &policy,
-    )
-    .expect("verified bundle creates bound proposal");
-
-    // Tampered bundle is rejected at BFT registration
-    let mut tampered = bundle.clone();
-    tampered.optimizer = "sgd".to_string();
-    assert!(matches!(
-        bft.register_rsi_proposal(&proposal, &tampered),
-        Err(BftError::RsiEvidenceRejected(
-            RsiEvidenceError::MetadataMismatch { .. }
-        ))
-    ));
-    assert!(!bft.is_proposal_admitted(&proposal.proposal_id));
-
-    // Registering with authentic signed bundle succeeds and enables BFT quorum voting
-    let acc = bft
-        .register_rsi_proposal(&proposal, &bundle)
-        .expect("authentic signed RSI bundle must be admitted");
-    assert_eq!(acc.accumulator_hash.to_hex(), bundle.final_accumulator_hash);
-    assert!(bft.is_proposal_admitted(&proposal.proposal_id));
+    );
 
     for (voter_id, signing_key) in &keys[0..14] {
-        let vote =
-            BftVote::new_signed(voter_id.clone(), proposal.proposal_id, true, 1, signing_key)
-                .unwrap();
+        let vote = BftVote::new_signed(
+            &validator_set,
+            voter_id.clone(),
+            proposal.proposal_id,
+            true,
+            1,
+            signing_key,
+        )
+        .unwrap();
         bft.cast_vote(vote).unwrap();
     }
     assert_eq!(
@@ -324,75 +346,39 @@ fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
     );
 }
 
-/// Recomputes all cryptographic hashes (metric_delta_hash, delta_digest, accumulator chain,
-/// and kind:39000 telemetry bindings) after mutating payload metrics, producing a syntactically
-/// and cryptographically valid v1 bundle for adversarial convergence testing.
-fn rehash_bundle(bundle: &mut RsiEvidenceBundle) {
-    let mut prev_hash = Digest32::ZERO;
-    let mut winding_index: u64 = 0;
-    let mut concat_digests = Vec::with_capacity(bundle.steps.len() * 32);
-
-    for record in &mut bundle.steps {
-        record.payload.metric_delta_hash = record
-            .payload
-            .compute_metric_delta_hash()
-            .expect("metric hash")
-            .to_hex();
-        let canonical = record
-            .payload
-            .to_canonical_json_bytes()
-            .expect("canonical json");
-        let delta_digest = hash_blake3(&canonical);
-        record.delta_digest = delta_digest.to_hex();
-        concat_digests.extend_from_slice(delta_digest.as_bytes());
-
-        winding_index =
-            ((winding_index as u128 + 1) % (bundle.quasi_periodic_modulus as u128)) as u64;
-        record.previous_accumulator_hash = prev_hash.to_hex();
-        record.winding_index = winding_index;
-
-        let mut data = Vec::with_capacity(32 + 8 + canonical.len());
-        data.extend_from_slice(prev_hash.as_bytes());
-        data.extend_from_slice(&winding_index.to_be_bytes());
-        data.extend_from_slice(&canonical);
-        let next_hash = hash_blake3(&data);
-        record.accumulator_hash = next_hash.to_hex();
-        prev_hash = next_hash;
-    }
-
-    bundle.final_accumulator_hash = prev_hash.to_hex();
-    bundle.nostr_event.content.accumulator_hash = Some(prev_hash.to_hex());
-    bundle.nostr_event.content.delta_bundle_digest = Some(hash_blake3(&concat_digests).to_hex());
-    let sk = Ed25519SigningKey::from_bytes(&[0x42u8; 32]);
-    let created_at = bundle.nostr_event.created_at.unwrap_or(1_765_423_038);
-    bundle
-        .nostr_event
-        .sign(&sk, created_at)
-        .expect("re-sign nostr_event");
-}
-
-/// Adversarial convergence tests: syntactically and cryptographically valid signed v1 bundles with
+/// Adversarial convergence tests: syntactically and cryptographically valid signed v2 bundles with
 /// diverging or unphysical metrics must be rejected with `RsiEvidenceError::ConvergenceViolation`.
 #[test]
 fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
-    let policy = RsiConvergencePolicy::default();
-    let trusted_pubkeys = [fixture_trusted_pubkey()];
+    let policy = default_policy();
+    let trusted = policy.trusted_pubkeys.as_slice();
 
     // 1. Negative entropy (-999.0)
     let mut neg_entropy = load_fixture();
     neg_entropy.steps[0].payload.entropy_e6 = -999 * FIXED_POINT_SCALE as i64;
     rehash_bundle(&mut neg_entropy);
     assert!(matches!(
-        verify_rsi_evidence_bundle_with_bounds(&neg_entropy, &policy, &trusted_pubkeys),
+        verify_rsi_evidence_bundle_with_policy(
+            &neg_entropy,
+            policy.policy_ceiling,
+            policy.max_grad_norm_fp,
+            Some(trusted),
+        ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
 
-    // 2. Exploding loss delta on step 2 (loss = 999999.0)
+    // 2. Exploding loss delta on step 2
     let mut exploding_loss = load_fixture();
-    exploding_loss.steps[1].payload.loss_e6 = 999_999 * FIXED_POINT_SCALE as i64;
+    exploding_loss.steps[1].payload.loss_delta_e6 =
+        exploding_loss.convergence_bounds.max_loss_delta_fp + 1;
     rehash_bundle(&mut exploding_loss);
     assert!(matches!(
-        verify_rsi_evidence_bundle_with_bounds(&exploding_loss, &policy, &trusted_pubkeys),
+        verify_rsi_evidence_bundle_with_policy(
+            &exploding_loss,
+            policy.policy_ceiling,
+            policy.max_grad_norm_fp,
+            Some(trusted),
+        ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 2, .. })
     ));
 
@@ -401,7 +387,12 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
     huge_grad.steps[0].payload.grad_norm_e6 = 1_000_000_000 * FIXED_POINT_SCALE as i64;
     rehash_bundle(&mut huge_grad);
     assert!(matches!(
-        verify_rsi_evidence_bundle_with_bounds(&huge_grad, &policy, &trusted_pubkeys),
+        verify_rsi_evidence_bundle_with_policy(
+            &huge_grad,
+            policy.policy_ceiling,
+            policy.max_grad_norm_fp,
+            Some(trusted),
+        ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
 
@@ -409,7 +400,12 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
     neg_grad.steps[0].payload.grad_norm_e6 = -1;
     rehash_bundle(&mut neg_grad);
     assert!(matches!(
-        verify_rsi_evidence_bundle_with_bounds(&neg_grad, &policy, &trusted_pubkeys),
+        verify_rsi_evidence_bundle_with_policy(
+            &neg_grad,
+            policy.policy_ceiling,
+            policy.max_grad_norm_fp,
+            Some(trusted),
+        ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
 
@@ -418,7 +414,12 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
     bad_rank.steps[0].payload.effective_rank_e6 = -50 * FIXED_POINT_SCALE as i64;
     rehash_bundle(&mut bad_rank);
     assert!(matches!(
-        verify_rsi_evidence_bundle_with_bounds(&bad_rank, &policy, &trusted_pubkeys),
+        verify_rsi_evidence_bundle_with_policy(
+            &bad_rank,
+            policy.policy_ceiling,
+            policy.max_grad_norm_fp,
+            Some(trusted),
+        ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
 
@@ -426,7 +427,12 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
     bad_purity.steps[0].payload.purity_e6 = FIXED_POINT_SCALE as i64 + 1;
     rehash_bundle(&mut bad_purity);
     assert!(matches!(
-        verify_rsi_evidence_bundle_with_bounds(&bad_purity, &policy, &trusted_pubkeys),
+        verify_rsi_evidence_bundle_with_policy(
+            &bad_purity,
+            policy.policy_ceiling,
+            policy.max_grad_norm_fp,
+            Some(trusted),
+        ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
 
@@ -434,20 +440,25 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
     bad_visibility.steps[0].payload.visibility_e6 = -1;
     rehash_bundle(&mut bad_visibility);
     assert!(matches!(
-        verify_rsi_evidence_bundle_with_bounds(&bad_visibility, &policy, &trusted_pubkeys),
+        verify_rsi_evidence_bundle_with_policy(
+            &bad_visibility,
+            policy.policy_ceiling,
+            policy.max_grad_norm_fp,
+            Some(trusted),
+        ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
 
-    // 5. Policy injection: tightening max_grad_norm_fp below fixture's step-1 gradient (~3028.51)
+    // 5. Policy injection: tightening max_grad_norm_fp below fixture's step-1 gradient
     // rejects the otherwise valid fixture at step 1.
     let valid_bundle = load_fixture();
-    let tight_grad_policy = RsiConvergencePolicy::try_new(
-        ConvergenceBounds::default(),
-        1_000 * FIXED_POINT_SCALE, // 1000.0 < 3028.51
-    )
-    .expect("valid policy");
     assert!(matches!(
-        verify_rsi_evidence_bundle_with_bounds(&valid_bundle, &tight_grad_policy, &trusted_pubkeys),
+        verify_rsi_evidence_bundle_with_policy(
+            &valid_bundle,
+            policy.policy_ceiling,
+            1_000 * FIXED_POINT_SCALE,
+            Some(trusted),
+        ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
 }

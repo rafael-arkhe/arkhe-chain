@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from arkhe_arm_bc import native_call
+from arkhe_arm_bc import isolate_untrusted_context, native_call
 from generality_pilot import digest
 from ollama_arm_a import generate, check_matches_manifest, SAMPLING_SEED, SAMPLING_TEMPERATURE
 from prompt_firewall import (

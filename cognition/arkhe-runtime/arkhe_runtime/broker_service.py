@@ -29,6 +29,7 @@ ADVISORY_SCHEMA_VERSION_V2 = "v2"
 ADVISORY_HMAC_HEADER = "X-Arkhe-Signature"
 ADVISORY_TIMESTAMP_HEADER = "X-Arkhe-Timestamp"
 ADVISORY_HMAC_MAX_SKEW_SECONDS = 60
+GOAL_TOKEN_ENV = "ARKHE_BROKER_GOAL_TOKEN"
 
 DEFAULT_TELEMETRY = {
     "cpu_usage": 35.0,
@@ -95,6 +96,7 @@ class BrokerService(ThreadingHTTPServer):
         cycle: AgenticCognitiveCycle,
         telemetry: dict,
         hmac_secret: str | None = None,
+        goal_token: str | None = None,
     ):
         self.cycle = cycle
         self.telemetry = dict(telemetry)
@@ -103,8 +105,18 @@ class BrokerService(ThreadingHTTPServer):
             if isinstance(hmac_secret, str) and hmac_secret.strip()
             else os.environ.get("ARKHE_ADVISORY_HMAC_SECRET", "").strip() or None
         )
+        configured = goal_token if goal_token is not None else os.environ.get(GOAL_TOKEN_ENV)
+        self.goal_token: str | None = configured.strip() if isinstance(configured, str) and configured.strip() else None
         self._lock = threading.Lock()
         super().__init__(("127.0.0.1", port), _Handler)
+
+    def authorize_goal_override(self, auth_header: str | None) -> bool:
+        if not self.goal_token or not auth_header:
+            return False
+        scheme, _, token = auth_header.strip().partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            return False
+        return hmac.compare_digest(token.strip(), self.goal_token)
 
     @property
     def port(self) -> int:
@@ -180,14 +192,32 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send({"error": str(exc), "mode": "read-only"}, status=400)
                 return
             if external_goal is not None:
-                path_and_query = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
-                ok, reason = verify_advisory_hmac(
-                    self.server.hmac_secret,
-                    path_and_query,
-                    self.headers.get(ADVISORY_HMAC_HEADER),
-                    self.headers.get(ADVISORY_TIMESTAMP_HEADER),
+                has_hmac_headers = bool(
+                    self.headers.get(ADVISORY_HMAC_HEADER)
+                    or self.headers.get(ADVISORY_TIMESTAMP_HEADER)
                 )
-                if not ok:
+                if self.server.hmac_secret is not None or has_hmac_headers:
+                    path_and_query = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+                    ok, reason = verify_advisory_hmac(
+                        self.server.hmac_secret,
+                        path_and_query,
+                        self.headers.get(ADVISORY_HMAC_HEADER),
+                        self.headers.get(ADVISORY_TIMESTAMP_HEADER),
+                    )
+                    if not ok:
+                        LOG.info("rejected unauthenticated goal override path=%s reason=%s", parsed.path, reason)
+                        self._send({"error": reason, "mode": "read-only"}, status=401)
+                        return
+                elif self.server.goal_token is not None:
+                    if not self.server.authorize_goal_override(self.headers.get("Authorization")):
+                        LOG.info(
+                            "ignored unauthenticated goal override goal=%s port=%s",
+                            external_goal,
+                            self.server.port,
+                        )
+                        external_goal = None
+                else:
+                    reason = "goal override authentication not configured"
                     LOG.info("rejected unauthenticated goal override path=%s reason=%s", parsed.path, reason)
                     self._send({"error": reason, "mode": "read-only"}, status=401)
                     return
@@ -242,12 +272,14 @@ def bind_service(
     telemetry: dict | None = None,
     cycle: AgenticCognitiveCycle | None = None,
     hmac_secret: str | None = None,
+    goal_token: str | None = None,
 ) -> BrokerService:
     service = BrokerService(
         port,
         cycle or AgenticCognitiveCycle(),
         telemetry or DEFAULT_TELEMETRY,
         hmac_secret=hmac_secret,
+        goal_token=goal_token,
     )
     LOG.info("listening host=127.0.0.1 port=%s mode=read-only", service.port)
     return service

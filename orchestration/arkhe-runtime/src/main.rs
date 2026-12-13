@@ -12,7 +12,7 @@ use arkhe_runtime::{
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::load_runtime_policy_from_env,
     server::{build_router, LiveDispatchPipeline, LiveState},
-    telemetry::{http_trace_middleware, init_json_logging},
+    telemetry::init_json_logging,
     Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
@@ -85,7 +85,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return audit_expectation(&path, from_window).await;
     }
 
-    init_json_logging("info,arkhe_runtime=info");
+    let telemetry = arkhe_runtime::telemetry::init("arkhe-runtime")
+        .await
+        .map_err(std::io::Error::other)?;
 
     let retention_policy = RetentionPolicy::from_settings(
         env::var("ARKHE_EVIDENCE_RETENTION_DAYS").ok().as_deref(),
@@ -229,8 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
-    let app = app.layer(axum::middleware::from_fn(http_trace_middleware));
-
+    let app = arkhe_runtime::telemetry::instrument_http(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
@@ -241,5 +242,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Arkhe runtime listening"
     );
     axum::serve(listener, app).await?;
+    if let Some(guard) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+    }
     Ok(())
 }

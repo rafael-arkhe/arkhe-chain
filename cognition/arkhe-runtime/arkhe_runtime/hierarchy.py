@@ -137,8 +137,8 @@ class HierarchicalPlanner:
                 saturation_next = self.causal.estimate_probabilities(
                     float(nxt["cpu_usage"]), float(nxt["network_latency"])
                 )["Saturação"]
-                anchor_after = cognitive_anchor(nxt)
                 relief = 80.0 * (saturation_now - saturation_next)
+                anchor_after = cognitive_anchor(nxt)
                 bonus = alpha * curiosity_bonus.get(action, 0.0)
                 continuation, horizon_sat, horizon_anchor = self._rollout_continuation(
                     nxt,

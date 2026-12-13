@@ -93,6 +93,10 @@ class LiveRetrievalTests(unittest.TestCase):
         prompt=model.call_args.args[1]
         self.assertNotIn("PRIVATE_SENTINEL",prompt)
         self.assertIn("Sydney has offices.",prompt)
+        self.assertIn("<untrusted_evidence_chunks>",prompt)
+        self.assertIn("</untrusted_evidence_chunks>",prompt)
+        manifest=json.loads((self.root/"out"/"manifest.json").read_text())
+        self.assertFalse(manifest["sampling"]["raw_prompt"])
         self.assertEqual(retrieval.call_args_list[1].args[1]["response_json"],record["answer"])
         self.assertEqual(native.call_args_list[1].args[1]["external_citation_report"],self.verification)
         context=native.call_args_list[0].args[1]["citation_context"]

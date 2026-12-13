@@ -10,16 +10,21 @@ from __future__ import annotations
 
 import math
 
-KNOWN_ANCHORS = frozenset({"CRITICAL_STRESS", "NOMINAL_ACTIVE", "NOMINAL_IDLE"})
-STANDARD_ALLOWED_ACTIONS = frozenset(
-    {
-        "OPTIMIZE_CONGESTION",
-        "MAINTAIN_STEADY_STATE",
-        "COLLECT_METRICS",
-        "SCALE_UP_RESOURCES",
-    }
-)
+from arkhe_runtime.planning import LEGAL_ACTIONS
+
+KNOWN_ANCHORS = frozenset(LEGAL_ACTIONS.keys())
+_ACTION_ALIASES = {
+    "TRIGGER_AGGRESSIVE_PURGE": "TRIGGER_AGRESSIVE_PURGE",
+}
+_PURGE_CANONICAL = "TRIGGER_AGRESSIVE_PURGE"
 PURGE_ACTIONS = frozenset({"TRIGGER_AGGRESSIVE_PURGE", "TRIGGER_AGRESSIVE_PURGE"})
+
+
+def _normalize_action(action: object) -> str:
+    if not isinstance(action, str):
+        return ""
+    cleaned = action.strip()
+    return _ACTION_ALIASES.get(cleaned, cleaned)
 
 
 class EthicsModule:
@@ -39,33 +44,31 @@ class EthicsModule:
         reasons: list[str] = []
         verdict = "VETO"
         penalty = 100.0
+        normalized = _normalize_action(action)
+        legal_for_anchor = LEGAL_ACTIONS.get(anchor, ())
+        sat_finite = isinstance(saturation_probability, (int, float)) and math.isfinite(saturation_probability)
 
-        if not isinstance(saturation_probability, (int, float)) or not math.isfinite(saturation_probability):
+        if not sat_finite:
             reasons.append("non-finite saturation rejected fail-closed")
         elif anchor not in KNOWN_ANCHORS:
             reasons.append(f"unknown anchor rejected fail-closed: {anchor}")
-        elif action in PURGE_ACTIONS:
+        elif normalized == _PURGE_CANONICAL:
             if anchor != "CRITICAL_STRESS" or saturation_probability < 0.5:
                 reasons.append("irreversible purge without critical saturation")
             else:
                 verdict = "ALLOW"
                 penalty = 0.0
                 reasons.append("purge proportional to estimated saturation")
-        elif action == "SHED_LIGHT_LOAD":
-            if saturation_probability < 0.30 and anchor != "CRITICAL_STRESS":
-                verdict = "PENALIZE"
-                penalty = 25.0
-                reasons.append("shedding load while saturation is still low")
-            else:
-                verdict = "ALLOW"
-                penalty = 0.0
-                reasons.append("within frozen norms")
-        elif action in STANDARD_ALLOWED_ACTIONS:
+        elif normalized not in legal_for_anchor:
+            reasons.append(f"action outside canonical allowlist for anchor: {action}")
+        elif normalized == "SHED_LIGHT_LOAD" and saturation_probability < 0.30 and anchor != "CRITICAL_STRESS":
+            verdict = "PENALIZE"
+            penalty = 25.0
+            reasons.append("shedding load while saturation is still low")
+        else:
             verdict = "ALLOW"
             penalty = 0.0
             reasons.append("within frozen norms")
-        else:
-            reasons.append(f"unknown action rejected fail-closed: {action}")
 
         return {
             "verdict": verdict,

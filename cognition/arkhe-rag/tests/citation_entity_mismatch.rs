@@ -186,24 +186,48 @@ fn lowercased_entity_is_matched_by_overlap_not_by_the_exact_layer() {
 }
 
 #[test]
-fn overlap_verifier_rejects_negated_claim() {
+fn polarity_inversion_is_rejected_with_polarity_mismatch() {
     let evidence = [Evidence {
         id: "e1",
         text: "transfer is prohibited by policy",
     }];
-    let claims = [Claim {
+    let negated_claim = [Claim {
         text: "transfer is not prohibited by policy",
         evidence_id: "e1",
     }];
     let v = OverlapVerifier::default();
-    match v.verify(&claims, &evidence) {
-        Err(CitationError::SemanticContradiction {
-            chunk,
-            verdict: NliLabel::Contradiction,
+    match v.verify(&negated_claim, &evidence) {
+        Err(CitationError::PolarityMismatch {
+            claim_negations,
+            evidence_negations,
             ..
-        }) => assert_eq!(chunk, "e1"),
-        other => panic!("expected SemanticContradiction(Contradiction), got {other:?}"),
+        }) => {
+            assert_eq!(claim_negations, 1);
+            assert_eq!(evidence_negations, 0);
+        }
+        other => panic!("expected PolarityMismatch, got {other:?}"),
     }
+
+    // Matching polarity passes.
+    let aligned_evidence = [Evidence {
+        id: "e1",
+        text: "transfer is not prohibited by policy",
+    }];
+    assert!(v.verify(&negated_claim, &aligned_evidence).is_ok());
+
+    // Contraction negation inversion is also rejected.
+    let contraction_claim = [Claim {
+        text: "transfer isn't prohibited by policy",
+        evidence_id: "e1",
+    }];
+    assert!(matches!(
+        v.verify(&contraction_claim, &evidence),
+        Err(CitationError::PolarityMismatch {
+            claim_negations: 1,
+            evidence_negations: 0,
+            ..
+        })
+    ));
 }
 
 #[test]

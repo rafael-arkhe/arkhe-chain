@@ -166,6 +166,41 @@ class BrokerServiceTests(unittest.TestCase):
             thread.join(timeout=2)
             service.server_close()
 
+    def test_advisory_goal_override_requires_valid_bearer_token(self):
+        cycle = AgenticCognitiveCycle()
+        service = bind_service(0, cycle=cycle, goal_token="local-secret-token")
+        thread = threading.Thread(target=service.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{service.port}/v1/advisory?goal=COMPETENCE"
+            with urllib.request.urlopen(url, timeout=2) as response:
+                unauth = json.load(response)
+            self.assertEqual(unauth["goal"], "VIABILITY")
+
+            bad_req = urllib.request.Request(url, headers={"Authorization": "Bearer wrong-token"})
+            with urllib.request.urlopen(bad_req, timeout=2) as response:
+                bad_auth = json.load(response)
+            self.assertEqual(bad_auth["goal"], "VIABILITY")
+
+            good_req = urllib.request.Request(url, headers={"Authorization": "Bearer local-secret-token"})
+            with urllib.request.urlopen(good_req, timeout=2) as response:
+                good_auth = json.load(response)
+            self.assertEqual(good_auth["goal"], "COMPETENCE")
+
+            crit_url = (
+                f"http://127.0.0.1:{service.port}/v1/advisory"
+                "?cpu_usage=96&network_latency=450&active_connections=950&memory_usage=90&goal=COMPETENCE"
+            )
+            crit_req = urllib.request.Request(crit_url, headers={"Authorization": "Bearer local-secret-token"})
+            with urllib.request.urlopen(crit_req, timeout=2) as response:
+                crit_auth = json.load(response)
+            self.assertEqual(crit_auth["anchor"], "CRITICAL_STRESS")
+            self.assertEqual(crit_auth["goal"], "VIABILITY")
+        finally:
+            service.shutdown()
+            thread.join(timeout=2)
+            service.server_close()
+
     def test_ethics_module_fails_closed_on_unknown_and_misspelled_actions(self):
         ethics = EthicsModule()
         self.assertEqual(ethics.evaluate("UNKNOWN_ACTION", "NOMINAL_ACTIVE", 0.1)["verdict"], "VETO")
@@ -173,7 +208,6 @@ class BrokerServiceTests(unittest.TestCase):
         self.assertEqual(ethics.evaluate("TRIGGER_AGRESSIVE_PURGE", "NOMINAL_ACTIVE", 0.1)["verdict"], "VETO")
         self.assertEqual(ethics.evaluate("TRIGGER_AGGRESSIVE_PURGE", "CRITICAL_STRESS", 0.9)["verdict"], "ALLOW")
         self.assertEqual(ethics.evaluate("MAINTAIN_STEADY_STATE", "UNKNOWN_ANCHOR", 0.1)["verdict"], "VETO")
-
 
 def _unbound_port() -> int:
     sock = socket.socket()
