@@ -14,6 +14,7 @@ use arkhe_custody::service::{
     HttpTsaClient, LiveBitcoinRail, LiveRekorRail, RekorRail,
 };
 use arkhe_custody::store::PgCustodyStore;
+use arkhe_verify_core::rfc3161::validate_x509_cert_der;
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sqlx::postgres::PgPoolOptions;
@@ -67,6 +68,30 @@ fn require_env(name: &str) -> Result<String, String> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .ok_or_else(|| format!("missing required environment variable {name}"))
+}
+
+fn parse_tsa_trust_anchors_b64(raw: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut anchors = Vec::new();
+    for (idx, part) in raw.split(',').enumerate() {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "ARKHE_TSA_ROOT_DER_B64 entry [{idx}] must not be empty"
+            ));
+        }
+        let der = STANDARD
+            .decode(trimmed)
+            .map_err(|e| format!("ARKHE_TSA_ROOT_DER_B64 entry [{idx}] invalid base64: {e}"))?;
+        validate_x509_cert_der(&der)
+            .map_err(|e| format!("ARKHE_TSA_ROOT_DER_B64 entry [{idx}] invalid X.509 DER: {e}"))?;
+        anchors.push(der);
+    }
+    if anchors.is_empty() {
+        return Err(
+            "ARKHE_TSA_ROOT_DER_B64 must contain at least one DER X.509 certificate".into(),
+        );
+    }
+    Ok(anchors)
 }
 
 #[tokio::main]
@@ -134,6 +159,20 @@ async fn main() {
         std::process::exit(1);
     }
     let snapshot_trust = SnapshotCheckpointTrust::single_key("default", snapshot_pk);
+    let tsa_root_b64 = match require_env("ARKHE_TSA_ROOT_DER_B64") {
+        Ok(v) => v,
+        Err(e) => {
+            error!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let tsa_trust_anchors_der = match parse_tsa_trust_anchors_b64(&tsa_root_b64) {
+        Ok(anchors) => anchors,
+        Err(e) => {
+            error!("Refusing startup due to invalid ARKHE_TSA_ROOT_DER_B64: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let pool = match PgPoolOptions::new()
         .max_connections(16)
@@ -174,14 +213,9 @@ async fn main() {
         .unwrap_or(true);
     let revocation_fetcher = Arc::new(
         HttpRevocationFetcher::new(Duration::from_secs(10), require_collateral)
-            .expect("revocation fetcher init"),
+            .expect("revocation fetcher init")
+            .with_trust_anchors(tsa_trust_anchors_der.clone()),
     );
-
-    let tsa_trust_anchors_der = std::env::var("ARKHE_TSA_ROOT_DER_B64")
-        .ok()
-        .and_then(|b64| STANDARD.decode(b64.trim()).ok())
-        .map(|der| vec![der])
-        .unwrap_or_default();
 
     let rekor_rail: Option<Arc<dyn RekorRail>> = match (
         std::env::var("ARKHE_REKOR_URL").ok(),

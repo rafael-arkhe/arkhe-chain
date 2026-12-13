@@ -9,12 +9,12 @@ use crate::events::{AskCustodyConfig, ProofJournal, VerifiedEvent};
 use crate::pipeline::CitationProof;
 use arkhe_core::{evidence::EvidenceEnvelope, Digest32};
 use arkhe_verify_core::{
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep},
+    mmr::{verify_inclusion_proof, InclusionProof, Mmr},
     ots::{build_ots_proof, upgrade_ots_proof, verify_ots_proof},
 };
 use arkhe_wormgraph::{
     anchor::{CheckpointTrust, SignedCheckpoint},
-    regenerate::{rebuild, CheckpointBinding},
+    regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,7 @@ pub struct CustodyBundle {
     pub policy_digest_hex: String,
     pub leaf_index: usize,
     pub leaf_count: usize,
-    pub mmr_inclusion_steps: Vec<ProofStep>,
+    pub mmr_inclusion_steps: InclusionProof,
     pub checkpoint: SignedCheckpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ots_proof_hex: Option<String>,
@@ -98,14 +98,16 @@ impl CustodyBundle {
             .verify(&self.checkpoint.binding(), trust)
             .map_err(|e| format!("checkpoint verification failed: {}", e.0))?;
 
-        let included = verify_proof_at(
+        if self.mmr_inclusion_steps.leaf_index as usize != self.leaf_index
+            || self.mmr_inclusion_steps.total_leaves as usize != self.leaf_count
+        {
+            return Err("MMR inclusion proof metadata does not match custody bundle".into());
+        }
+        let included = verify_inclusion_proof(
             &envelope.record_hash.0,
-            self.leaf_count,
-            self.leaf_index,
             &self.mmr_inclusion_steps,
             &self.checkpoint.root,
-        )
-        .map_err(|e| format!("MMR inclusion proof verification failed: {e}"))?;
+        );
         if !included {
             return Err("envelope record_hash is not included in checkpoint MMR root".into());
         }
@@ -337,7 +339,7 @@ pub struct SealedReceiptUpdate {
     pub envelope: EvidenceEnvelope,
     pub leaf_index: usize,
     pub leaf_count: usize,
-    pub mmr_inclusion_steps: Vec<ProofStep>,
+    pub mmr_inclusion_steps: InclusionProof,
 }
 
 /// Sealed batch awaiting Bitcoin block attestation upgrade from an OTS calendar.
@@ -491,13 +493,13 @@ impl BatchSealer {
 
         let mut envelopes = Vec::with_capacity(pending.len());
         let mut record_hashes = Vec::with_capacity(pending.len());
-        let mut leaves = Vec::with_capacity(pending.len());
+        let mut mmr_builder = Mmr::new();
         for item in &pending {
             let env = item
                 .event
                 .envelope_with_policy(Some(self.custody.policy_digest))?;
             record_hashes.push(env.record_hash);
-            leaves.push(env.record_hash.0.to_vec());
+            mmr_builder.append(env.record_hash.0);
             envelopes.push(env);
         }
 
@@ -543,19 +545,21 @@ impl BatchSealer {
             .await
             .map_err(|e| format!("batch checkpoint signing task failed: {e}"))??;
 
-        let mut updates = Vec::with_capacity(pending.len());
+        if mmr_builder.root() != checkpoint.root {
+            return Err("batch MMR root mismatch between rebuild and inclusion builder".into());
+        }
+        let total_leaves = pending.len();
+        let mut updates = Vec::with_capacity(total_leaves);
         for (idx, (item, env)) in pending.into_iter().zip(envelopes).enumerate() {
-            let (root, steps) = build_root_and_proof(&leaves, idx)
+            let proof = mmr_builder
+                .generate_proof(idx)
                 .map_err(|e| format!("MMR inclusion proof build failed: {e:?}"))?;
-            if root != checkpoint.root {
-                return Err("batch MMR root mismatch between rebuild and inclusion builder".into());
-            }
             updates.push(SealedReceiptUpdate {
                 receipt_id: item.receipt_id,
                 envelope: env,
                 leaf_index: idx,
-                leaf_count: leaves.len(),
-                mmr_inclusion_steps: steps,
+                leaf_count: total_leaves,
+                mmr_inclusion_steps: proof,
             });
         }
 
@@ -590,7 +594,7 @@ impl BatchSealer {
             batch_id: batch_id.clone(),
             status,
             policy_digest_hex: self.custody.policy_digest.to_hex(),
-            leaf_count: leaves.len(),
+            leaf_count: total_leaves,
             checkpoint,
             ots_proof_hex,
             ots_pending_commitment_hex,
@@ -743,7 +747,7 @@ struct InMemoryReceiptRow {
     batch_id: Option<String>,
     leaf_index: Option<usize>,
     leaf_count: Option<usize>,
-    mmr_inclusion_steps: Option<Vec<ProofStep>>,
+    mmr_inclusion_steps: Option<InclusionProof>,
 }
 
 /// In-memory [`ProofJournal`] + [`CustodyReceiptStore`] for deterministic tests
