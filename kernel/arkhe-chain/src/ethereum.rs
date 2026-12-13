@@ -697,7 +697,7 @@ fn check_http_status(head: &str) -> Result<(), ChainError> {
         || head.starts_with("HTTP/1.1 403")
         || head.starts_with("HTTP/1.0 403")
     {
-        return Err(ChainError::RpcAuth);
+        return Err(ChainError::GatewayAuth);
     }
     if !head.starts_with("HTTP/1.1 200")
         && !head.starts_with("HTTP/1.0 200")
