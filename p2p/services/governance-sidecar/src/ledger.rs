@@ -21,6 +21,7 @@ pub enum LedgerError {
 #[serde(rename_all = "snake_case")]
 pub enum AuditEventType {
     GateDecision,
+    WeightGateDecision,
     Rollback,
     ProposalSubmitted,
     BftVoteCast,

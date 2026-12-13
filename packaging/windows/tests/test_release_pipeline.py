@@ -110,16 +110,25 @@ class WindowsReleaseManifestTests(unittest.TestCase):
             )
 
     def test_windows_release_workflow_never_runs_on_pull_request(self) -> None:
-        workflow_text = (REPO_ROOT / ".github/workflows/windows-release.yml").read_text(encoding="utf-8")
-        # Ensure pull_request is not a trigger under `on:`
-        on_section = workflow_text.split("jobs:")[0]
-        self.assertNotIn("pull_request:", on_section)
-        self.assertNotIn("pull_request_target:", on_section)
-        self.assertIn("environment: windows-release", workflow_text)
-        self.assertIn("runs-on: windows-latest", workflow_text)
-        self.assertIn("--require-signing", workflow_text)
+        release_text = (REPO_ROOT / ".github/workflows/windows-release.yml").read_text(encoding="utf-8")
+        reusable_text = (REPO_ROOT / ".github/workflows/reusable-windows-build-and-sign.yml").read_text(encoding="utf-8")
+        # Ensure pull_request is not a trigger under `on:` in either workflow
+        for text in (release_text, reusable_text):
+            on_section = text.split("jobs:")[0]
+            self.assertNotIn("pull_request:", on_section)
+            self.assertNotIn("pull_request_target:", on_section)
+        self.assertIn("uses: ./.github/workflows/reusable-windows-build-and-sign.yml", release_text)
+        self.assertIn(
+            "if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish_release == true",
+            release_text,
+        )
+        self.assertIn("environment: windows-release", reusable_text)
+        self.assertIn("runs-on: windows-latest", reusable_text)
+        self.assertIn("attestations: write", reusable_text)
+        self.assertIn("^(arkhe-verify-|intra-)?v", reusable_text)
+        self.assertIn("--require-signing", reusable_text)
         for binary in ("Arkhe.exe", "arkhe-cli.exe", "bin/arkhe-ollama.exe", "bin/arkhe-verify.exe"):
-            self.assertIn(binary, workflow_text)
+            self.assertIn(binary, reusable_text)
 
     def test_to_msi_version_strips_prerelease_and_enforces_bounds(self) -> None:
         self.assertEqual(win_build.to_msi_version("0.1.0"), "0.1.0")
@@ -181,12 +190,20 @@ class WindowsReleaseManifestTests(unittest.TestCase):
             )
 
     def test_windows_release_workflow_verification_paths_and_fail_closed_installers(self) -> None:
-        workflow_text = (REPO_ROOT / ".github/workflows/windows-release.yml").read_text(encoding="utf-8")
+        workflow_text = (REPO_ROOT / ".github/workflows/reusable-windows-build-and-sign.yml").read_text(encoding="utf-8")
         self.assertIn('$extracted = "$env:RUNNER_TEMP/verify-extract/$distName"', workflow_text)
         self.assertNotIn("$distName/$distName", workflow_text)
         self.assertIn("dist/velopack/ArkheIntra-$env:ARKHE_RELEASE_CHANNEL-Setup.exe", workflow_text)
         self.assertNotIn("dist/velopack/Arkhe-$env:ARKHE_RELEASE_CHANNEL-Setup.exe", workflow_text)
         self.assertIn("if (-not (Test-Path $installer))", workflow_text)
+
+    def test_release_train_gate_calls_reusable_windows_build_and_sign_without_contents_write(self) -> None:
+        gate_text = (REPO_ROOT / ".github/workflows/release-train-gate.yml").read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/workflows/reusable-windows-build-and-sign.yml", gate_text)
+        self.assertNotIn("uses: ./.github/workflows/windows-release.yml", gate_text)
+        self.assertNotIn("contents: write", gate_text)
+        self.assertIn("attestations: write", gate_text)
+        self.assertIn("id-token: write", gate_text)
 
     def test_windows_msi_workflow_has_no_tag_triggers_or_legacy_pfx_signing(self) -> None:
         workflow_text = (REPO_ROOT / ".github/workflows/windows-msi.yml").read_text(encoding="utf-8")
@@ -199,6 +216,11 @@ class WindowsReleaseManifestTests(unittest.TestCase):
         self.assertNotIn("WINDOWS_CERT_PFX_BASE64", workflow_text)
         self.assertNotIn("WINDOWS_CERT_PASSWORD", workflow_text)
         self.assertNotIn("arkhe-codesign.pfx", workflow_text)
+        self.assertIn("artifact_pattern: arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}", workflow_text)
+        self.assertIn(
+            "output_artifact_name: arkhe-windows-msi-unsigned-preview-attested-${{ github.run_attempt }}",
+            workflow_text,
+        )
 
 
 if __name__ == "__main__":
