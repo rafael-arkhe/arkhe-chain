@@ -1,45 +1,17 @@
 {
   "contracts": {
-    "AgiN1ActionGate": {
-      "abi_file": "AgiN1ActionGate.abi.json",
-      "event_count": 2,
-      "function_count": 14,
-      "sha256": "4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a",
-      "source": "ActionGate.sol"
+    "ActionGate": {
+      "abi_sha256": "866dd11a0015cb76c8d1d5e6f386e5a0bfd1d8f1a40fa49a64eb964575e8517f",
+      "file": "ActionGate.json",
+      "file_sha256": "f3961418960d6a3d6dbcac1fd6d3a528f1fbe97ce27b20d3f2163ed5d58a206d"
     },
-    "AgiN1SafetyPlane": {
-      "abi_file": "AgiN1SafetyPlane.abi.json",
-      "event_count": 7,
-      "function_count": 28,
-      "sha256": "936129e791b68e8072e0e15fc78fae2e2c855c88932f304ae51008af9e35690c",
-      "source": "SafetyPlane.sol"
-    },
-    "AgiN1Stage3SafetyPlane": {
-      "abi_file": "AgiN1Stage3SafetyPlane.abi.json",
-      "event_count": 7,
-      "function_count": 28,
-      "sha256": "936129e791b68e8072e0e15fc78fae2e2c855c88932f304ae51008af9e35690c",
-      "source": "SafetyPlane.sol"
-    },
-    "ModelVersionRegistry": {
-      "abi_file": "ModelVersionRegistry.abi.json",
-      "event_count": 3,
-      "function_count": 14,
-      "sha256": "fcc690285bc4b61b69791cf3403f2bac6d62eed218ce39169f8abfeb4897f83f",
-      "source": "ModelVersionRegistry.sol"
-    },
-    "N1EpisodeAnchor": {
-      "abi_file": "N1EpisodeAnchor.abi.json",
-      "event_count": 3,
-      "function_count": 13,
-      "sha256": "e2c1249a2d00f5e9defd71f21dee9967330757a9bf6830ce552af356dfea5a81",
-      "source": "N1EpisodeAnchor.sol"
+    "SafetyPlane": {
+      "abi_sha256": "56f6f28bc30336c867966f72be971bd800e79971011bfd6dc06f6b3aa07d3e06",
+      "file": "SafetyPlane.json",
+      "file_sha256": "4198118394d3449e1a5480c7504a5f51cb5e0e961b62be193162913d0e25cadd"
     }
   },
   "evm_version": "cancun",
-  "schema_version": 1,
-  "solc": "0.8.28",
-  "source_dir": "contracts/agi-n1",
-  "source_repo": "rafael-arkhe/arkhe-chain",
-  "via_ir": true
+  "schema_version": "agi-n1-abi-v1",
+  "solc_version": "0.8.28"
 }

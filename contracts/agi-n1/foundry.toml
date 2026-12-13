@@ -16,4 +16,5 @@ remappings = [
     "forge-std/=../agievm/lib/forge-std/src/",
     "@agievm/=../agievm/src/",
     "@agi-n1/=./",
+    "@agi-n1-src/=src/",
 ]

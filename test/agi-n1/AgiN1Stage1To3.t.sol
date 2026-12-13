@@ -6,7 +6,7 @@ import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
-import {AgiN1ActionGate} from "@agi-n1/ActionGate.sol";
+import {AgiN1ActionGate} from "@agi-n1/AgiN1ActionGate.sol";
 import {
     AgiN1ReasonCodes,
     GateDecision,
@@ -19,7 +19,7 @@ import {
 } from "@agi-n1/AgiN1Types.sol";
 import {ModelVersionRegistry} from "@agi-n1/ModelVersionRegistry.sol";
 import {N1EpisodeAnchor} from "@agi-n1/N1EpisodeAnchor.sol";
-import {AgiN1Stage3SafetyPlane} from "@agi-n1/SafetyPlane.sol";
+import {AgiN1Stage3SafetyPlane} from "@agi-n1/AgiN1SafetyPlane.sol";
 
 /// @title AgiN1Stage1To3Test
 /// @notice Suíte Foundry cobrindo Estágio 1 (N1EpisodeAnchor + MMR + HumanDecision) e

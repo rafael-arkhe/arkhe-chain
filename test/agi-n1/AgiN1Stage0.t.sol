@@ -5,7 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
-import {AgiN1ActionGate} from "@agi-n1/ActionGate.sol";
+import {AgiN1ActionGate} from "@agi-n1/AgiN1ActionGate.sol";
 import {
     AgiN1ReasonCodes,
     GateDecision,
@@ -15,7 +15,7 @@ import {
     SafetyDecision
 } from "@agi-n1/AgiN1Types.sol";
 import {ModelVersionRegistry} from "@agi-n1/ModelVersionRegistry.sol";
-import {AgiN1SafetyPlane} from "@agi-n1/SafetyPlane.sol";
+import {AgiN1SafetyPlane} from "@agi-n1/AgiN1SafetyPlane.sol";
 
 /// @notice Mock de ModelRegistry que reverte para validar modo fail-closed (REJECTED_INDETERMINATE).
 contract RevertingModelRegistry is IModelVersionRegistry {
