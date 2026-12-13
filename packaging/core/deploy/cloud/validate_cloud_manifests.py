@@ -157,7 +157,9 @@ def main() -> int:
     if "arkhe-billing-api" in mon:
         errors.append("monitoring.yaml must not reference retired arkhe-billing-api")
 
-    sql = (CLOUD_DIR / "migrations" / "001_cloud_billing_rls.sql").read_text(encoding="utf-8")
+    sql = (CLOUD_DIR / "migrations" / "20261201000001_cloud_billing_rls.sql").read_text(
+        encoding="utf-8"
+    )
     for token in [
         "arkhe_assert_tenant()",
         "arkhe_reject_mutation()",
@@ -172,9 +174,11 @@ def main() -> int:
         "revoked_tokens",
     ]:
         if token not in sql:
-            errors.append(f"001_cloud_billing_rls.sql missing required security invariant: {token}")
+            errors.append(
+                f"20261201000001_cloud_billing_rls.sql missing required security invariant: {token}"
+            )
 
-    sql2 = (CLOUD_DIR / "migrations" / "002_billing_meter_sync_trigger.sql").read_text(
+    sql2 = (CLOUD_DIR / "migrations" / "20261201000002_billing_meter_sync_trigger.sql").read_text(
         encoding="utf-8"
     )
     for token in [
@@ -184,10 +188,10 @@ def main() -> int:
     ]:
         if token not in sql2:
             errors.append(
-                f"002_billing_meter_sync_trigger.sql missing required security invariant: {token}"
+                f"20261201000002_billing_meter_sync_trigger.sql missing required security invariant: {token}"
             )
 
-    sql3 = (CLOUD_DIR / "migrations" / "003_meter_sync_discovery.sql").read_text(
+    sql3 = (CLOUD_DIR / "migrations" / "20261201000004_meter_sync_discovery.sql").read_text(
         encoding="utf-8"
     )
     for token in [
@@ -202,10 +206,10 @@ def main() -> int:
     ]:
         if token not in sql3:
             errors.append(
-                f"003_meter_sync_discovery.sql missing required discovery invariant: {token}"
+                f"20261201000004_meter_sync_discovery.sql missing required discovery invariant: {token}"
             )
     if "GRANT BYPASSRLS" in sql3.upper() or "ALTER ROLE" in sql3.upper():
-        errors.append("003_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
+        errors.append("20261201000004_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
 
     errors.extend(check_migration_prefixes(CLOUD_DIR / "migrations"))
 
