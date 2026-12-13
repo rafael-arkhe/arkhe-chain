@@ -33,6 +33,29 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+  runtime-health-agent:
+    image: localhost/arkhe-health-agent:dev
+    build: {context: ., dockerfile: ops/health-agent/Dockerfile}
+    container_name: arkhe-live-runtime-health-agent
+    labels: {io.arkhe.environment: live-v1}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      ARKHE_HEALTH_DATABASE_URL: ${ARKHE_HEALTH_DATABASE_URL:-postgres://arkhe_health_ro@postgres:5432/arkhe}
+    ports: ["127.0.0.1:9091:9091"]
+    volumes:
+      - "./ops/health-agent/examples/runtime-probes.toml:/etc/arkhe-health/probes.toml:ro"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      runtime:
+        condition: service_started
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 32M
   redis:
     image: docker.io/library/redis:7-alpine
     container_name: arkhe-live-redis

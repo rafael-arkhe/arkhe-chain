@@ -6,7 +6,12 @@ use arkhe_safety_daemon::{
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
 use clap::Parser;
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,6 +42,23 @@ struct Args {
     /// Caminho para arquivo JSON de capacidades (`Vec<CapabilitySpec>` ou `{"capabilities": [...]}`).
     #[arg(long)]
     capabilities: Option<PathBuf>,
+
+    /// Caminho opcional do arquivo de heartbeat atualizado pelo loop de supervisao para o arkhe-health-agent.
+    #[arg(long)]
+    heartbeat_file: Option<PathBuf>,
+}
+
+fn touch_heartbeat(path: &Path) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = format!("{now}\n");
+    let tmp = path.with_extension("heartbeat.tmp");
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::write(path, payload);
 }
 
 #[derive(serde::Deserialize)]
@@ -164,11 +186,25 @@ fn main() -> Result<(), String> {
 
         let tick_engine = engine.clone();
         let tick_ms = args.tick_ms.max(1);
+        let heartbeat_file = args.heartbeat_file.clone().or_else(|| {
+            std::env::var("ARKHE_SAFETY_HEARTBEAT_FILE")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
+            let mut last_hb: Option<Instant> = None;
             loop {
                 interval.tick().await;
                 let _ = tick_engine.tick_watchdog();
+                if let Some(ref hb_path) = heartbeat_file {
+                    if last_hb.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                        touch_heartbeat(hb_path);
+                        last_hb = Some(Instant::now());
+                    }
+                }
             }
         });
 

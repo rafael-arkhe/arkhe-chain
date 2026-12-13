@@ -1,7 +1,8 @@
 [Unit]
 Description=Arkhe Chain Validator Node %i
 After=network.target
-Wants=network.target
+Wants=network.target arkhe-health-agent@%i.service
+Before=arkhe-health-agent@%i.service
 
 [Service]
 Type=simple

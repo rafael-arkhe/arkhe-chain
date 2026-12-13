@@ -38,6 +38,9 @@ struct Args {
     /// Process at most one job and exit (useful for supervised oneshot execution).
     #[arg(long, default_value_t = false)]
     once: bool,
+    /// Optional heartbeat timestamp file updated on each healthy dispatch iteration for arkhe-health-agent.
+    #[arg(long)]
+    heartbeat_file: Option<PathBuf>,
 }
 
 /// Fail-closed default provider client when no external provider adapter is
@@ -107,6 +110,18 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn touch_heartbeat(path: Option<&std::path::Path>) {
+    let Some(path) = path else {
+        return;
+    };
+    let payload = format!("{}\n", unix_now());
+    let tmp = path.with_extension("heartbeat.tmp");
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::write(path, payload);
 }
 
 #[tokio::main]
@@ -202,6 +217,16 @@ async fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    let heartbeat_file = args.heartbeat_file.or_else(|| {
+        std::env::var("ARKHE_BROKER_HEARTBEAT_FILE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+
+    touch_heartbeat(heartbeat_file.as_deref());
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -211,9 +236,11 @@ async fn run() -> Result<(), String> {
             res = daemon.process_one(unix_now()) => {
                 match res {
                     Ok(ProcessOutcome::Idle) => {
+                        touch_heartbeat(heartbeat_file.as_deref());
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Ok(outcome) => {
+                        touch_heartbeat(heartbeat_file.as_deref());
                         tracing::info!(
                             event = "job_processed",
                             outcome = ?outcome,
