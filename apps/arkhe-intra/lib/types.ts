@@ -48,3 +48,62 @@ export type BillingInvoicesResponse = {
   nextCursor: string | null;
   hasMore: boolean;
 };
+
+export type DevelopmentModule = {
+  id: string;
+  path: string;
+  boundary: string;
+  criterion: string;
+  test: string;
+};
+
+export type DevelopmentRun = {
+  id: string;
+  moduleId: string;
+  objective: string;
+  state: string;
+  createdAt: string;
+  finishedAt?: string;
+  failure?: string;
+  log?: string;
+  testsPassed?: number;
+  exitCode?: number | null;
+  proposalDigest?: string;
+  evidenceDigest?: string;
+  baselineDigest?: string;
+  proposal?: { summary: string; files: { path: string; content: string }[] };
+  baseline?: Record<string, string>;
+  review?: { statement: string; signature: string; publicKey: string; at: string };
+};
+
+export type DevelopmentOverview = {
+  modules: DevelopmentModule[];
+  runs: DevelopmentRun[];
+  busy: boolean;
+  policy: {
+    automatic?: boolean;
+    incorporation?: string;
+    agi?: string;
+    sandboxConfigured: boolean;
+  };
+};
+
+export type DevelopmentPreview = {
+  configured: boolean;
+  requestAvailable?: boolean;
+  operationId?: string;
+  state: string;
+  attempts?: number;
+  fence?: number;
+  result?: { reason?: string };
+};
+
+export const developmentStateLabels: Record<string, string> = {
+  generating: 'Gerando proposta',
+  testing: 'Testando em sandbox',
+  passed: 'Aguardando governança',
+  failed: 'Falhou',
+  approved: 'Exportação aprovada',
+  rejected: 'Rejeitada',
+  interrupted: 'Interrompida',
+};

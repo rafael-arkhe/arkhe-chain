@@ -44,7 +44,7 @@ const sections = [
     label: 'Evolução',
     links: [
       ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles, false],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft, false],
+      ['/bancada', 'Bancada Arkhe', PanelsTopLeft, true],
       ['/avaliacoes', 'Avaliações de capacidade', Fingerprint, false],
     ],
   },
