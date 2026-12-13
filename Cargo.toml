@@ -6,6 +6,8 @@ members = [
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-kernel",
+  "kernel/arkhe-p2p-guard",
+  "kernel/arkhe-consensus-core",
   "kernel/arkhe-chain",
 
   # Barrier, State & Probes
@@ -14,7 +16,6 @@ members = [
   "probes/arkhe-probes",
 
   # Evidence & Provenance (AKG-MMR-v2 + WormGraph + Memory)
-  "evidence/arkhe-mmr",
   "evidence/arkhe-wormgraph",
   "evidence/arkhe-memory",
 
@@ -97,6 +98,7 @@ members = [
 ]
 
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
+# `verification/crates/arkhe-mmr` é mantido excluído para evitar duplicidade com `evidence/arkhe-mmr`.
 exclude = [
   "p2p/mobile/native",
 ]
@@ -108,7 +110,9 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
-arkhe-mmr = { path = "evidence/arkhe-mmr" }
+arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
+arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
 arkhe-crypto = { path = "p2p/crates/common/arkhe-crypto" }
@@ -139,7 +143,7 @@ ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 fips204 = "0.4"
 getrandom = { version = "0.2", features = ["js"] }
 hex = "0.4"
-k256 = { version = "0.13", features = ["schnorr"] }
+k256 = { version = "0.14", features = ["schnorr"] }
 pgvector = { version = "0.4", features = ["sqlx"] }
 postcard = { version = "1.0", features = ["alloc"] }
 rand = "0.8"
@@ -161,13 +165,6 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"
-
-# OS zk/crypto foundations
-ark-groth16 = "0.6.0"
-ark-bls12-381 = "0.6.0"
-ark-ff = "0.6.0"
-ark-ec = "0.6.0"
-ark-snark = "0.6.0"
 
 # Unoptimized Ed25519 verification made exhaustive signature tests slow: the
 # arkhe-verify-core custody byte-flip test measured ~22 s in debug, ~0.5 s with

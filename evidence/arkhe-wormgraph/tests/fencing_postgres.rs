@@ -5,7 +5,7 @@ use arkhe_core::{
 };
 use arkhe_sql::mmr::profile::PROFILE_DIGEST_HEX;
 use arkhe_wormgraph::{
-    anchor::{CheckpointTrust, SignedCheckpoint},
+    anchor::{CheckpointTrust, SignedCheckpoint, WitnessQuorumTrust},
     fencing::promote_after_external_anchor,
     postgres::PgWormGraph,
     regenerate::rebuild,
@@ -67,8 +67,14 @@ async fn storage_fences_old_login_and_export_recovers_contents() {
         .unwrap()
         .unwrap();
     let key = SigningKey::from_bytes(&[7; 32]);
+    let witness_key_1 = SigningKey::from_bytes(&[17; 32]);
+    let witness_key_2 = SigningKey::from_bytes(&[18; 32]);
     let mut cp = SignedCheckpoint::from_binding(&binding, [9; 32], 1500, String::new());
     cp.signature_hex = hex::encode(key.sign(&cp.signing_bytes()).to_bytes());
+    cp.witness_signatures = vec![
+        cp.sign_witness(&witness_key_1),
+        cp.sign_witness(&witness_key_2),
+    ];
     let mut bundle = aws.export_replica_snapshot(cp).await.unwrap();
     bundle.signature_hex = hex::encode(key.sign(&bundle.signing_bytes()).to_bytes());
     let trust = ReplicaTrust {
@@ -83,9 +89,14 @@ async fn storage_fences_old_login_and_export_recovers_contents() {
             earliest_issued_at: 1000,
             latest_issued_at: 2000,
             rotated_keys: vec![],
-            witness_quorum: None,
+            witness_quorum: Some(WitnessQuorumTrust {
+                witness_public_keys: vec![
+                    witness_key_1.verifying_key().to_bytes(),
+                    witness_key_2.verifying_key().to_bytes(),
+                ],
+                threshold: 2,
+            }),
             timestamp_trust: None,
-            rotated_keys: vec![],
             timestamp_authority: None,
         },
     };

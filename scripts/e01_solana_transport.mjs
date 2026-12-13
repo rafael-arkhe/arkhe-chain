@@ -27,6 +27,14 @@ export const MEMO = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
 export const PROFILE = 'bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450';
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+export function resolveCluster(cluster = 'devnet') {
+  if (typeof cluster !== 'string' || !Object.hasOwn(CLUSTER_PROFILES, cluster)) {
+    throw new Error(`unsupported Solana cluster: ${cluster}`);
+  }
+  return CLUSTER_PROFILES[cluster];
+}
+
 export function base58(bytes) {
   let n = BigInt('0x' + (Buffer.from(bytes).toString('hex') || '0')), out = '';
   while (n) { out = alphabet[Number(n % 58n)] + out; n /= 58n; }
@@ -156,6 +164,105 @@ export function transaction(signer, blockhash, commitment) {
   if (bytes.length > 1232) throw new Error('legacy packet budget exceeded');
   return {message,bytes,blockhash,signature:base58(signature)};
 }
+export function reconstructLegacyMessage(message) {
+  if (!message || typeof message !== 'object') throw new Error('missing transaction message');
+  const header = message.header;
+  if (
+    !header
+    || !Number.isInteger(header.numRequiredSignatures)
+    || !Number.isInteger(header.numReadonlySignedAccounts)
+    || !Number.isInteger(header.numReadonlyUnsignedAccounts)
+    || header.numRequiredSignatures < 1
+    || header.numRequiredSignatures > 255
+    || header.numReadonlySignedAccounts < 0
+    || header.numReadonlySignedAccounts > 255
+    || header.numReadonlyUnsignedAccounts < 0
+    || header.numReadonlyUnsignedAccounts > 255
+  ) {
+    throw new Error('invalid message header');
+  }
+  const keys = (message.accountKeys ?? []).map((key) => (typeof key === 'string' ? key : key?.pubkey));
+  if (keys.length < header.numRequiredSignatures || keys.some((k) => typeof k !== 'string')) {
+    throw new Error('invalid accountKeys');
+  }
+  const keyBytes = keys.map((k) => {
+    const raw = unbase58(k);
+    if (raw.length !== 32) throw new Error('invalid account key length');
+    return raw;
+  });
+  if (typeof message.recentBlockhash !== 'string') throw new Error('missing recentBlockhash');
+  const blockhashBytes = unbase58(message.recentBlockhash);
+  if (blockhashBytes.length !== 32) throw new Error('invalid recentBlockhash length');
+  const instructions = message.instructions;
+  if (!Array.isArray(instructions)) throw new Error('invalid instructions');
+  const encodedInstructions = instructions.map((ix) => {
+    let programIdIndex = ix?.programIdIndex;
+    if (!Number.isInteger(programIdIndex) && typeof ix?.programId === 'string') {
+      programIdIndex = keys.indexOf(ix.programId);
+    }
+    if (!Number.isInteger(programIdIndex) || programIdIndex < 0 || programIdIndex >= keys.length) {
+      throw new Error('invalid instruction programIdIndex');
+    }
+    const accounts = Array.isArray(ix?.accounts) ? ix.accounts : [];
+    if (accounts.some((idx) => !Number.isInteger(idx) || idx < 0 || idx >= keys.length)) {
+      throw new Error('invalid instruction accounts');
+    }
+    if (typeof ix?.data !== 'string') throw new Error('invalid instruction data');
+    const dataBytes = unbase58(ix.data);
+    return Buffer.concat([
+      Buffer.from([programIdIndex]),
+      shortvec(accounts.length),
+      Buffer.from(accounts),
+      shortvec(dataBytes.length),
+      dataBytes,
+    ]);
+  });
+  return Buffer.concat([
+    Buffer.from([
+      header.numRequiredSignatures,
+      header.numReadonlySignedAccounts,
+      header.numReadonlyUnsignedAccounts,
+    ]),
+    shortvec(keyBytes.length),
+    ...keyBytes,
+    blockhashBytes,
+    shortvec(encodedInstructions.length),
+    ...encodedInstructions,
+  ]);
+}
+export function verifyTransactionSignatures(receipt) {
+  try {
+    const message = receipt?.transaction?.message;
+    const signatures = receipt?.transaction?.signatures;
+    if (!message || !Array.isArray(signatures) || signatures.length === 0) {
+      return { ok: false, error: 'SIGNATURE_INVALID' };
+    }
+    const messageBytes = reconstructLegacyMessage(message);
+    const required = message.header.numRequiredSignatures;
+    if (signatures.length !== required) {
+      return { ok: false, error: 'SIGNATURE_INVALID' };
+    }
+    const keys = message.accountKeys.map((key) => (typeof key === 'string' ? key : key?.pubkey));
+    for (let i = 0; i < required; i += 1) {
+      const sigBytes = unbase58(signatures[i]);
+      const pubBytes = unbase58(keys[i]);
+      if (sigBytes.length !== 64 || pubBytes.length !== 32) {
+        return { ok: false, error: 'SIGNATURE_INVALID' };
+      }
+      const pubKey = createPublicKey({
+        key: Buffer.concat([ED25519_SPKI_PREFIX, pubBytes]),
+        format: 'der',
+        type: 'spki',
+      });
+      if (!verify(null, messageBytes, pubKey, sigBytes)) {
+        return { ok: false, error: 'SIGNATURE_INVALID' };
+      }
+    }
+    return { ok: true, messageBytes };
+  } catch {
+    return { ok: false, error: 'SIGNATURE_INVALID' };
+  }
+}
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export async function rpc(method, params=[], endpoint=RPC) {
   if (!ALLOWED_RPCS.has(endpoint)) {
@@ -164,10 +271,82 @@ export async function rpc(method, params=[], endpoint=RPC) {
   const response = await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json'},
     body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),signal:AbortSignal.timeout(15000)});
   if (!response.ok) throw new Error(`RPC HTTP ${response.status}`);
-  const data = await response.json(); if (data.error) throw new Error(`RPC ${JSON.stringify(data.error)}`);
-  if (!Object.hasOwn(data,'result')) throw new Error('missing RPC result');
+  const data = await response.json();
+  if (data.error) throw new Error(`RPC ${JSON.stringify(data.error)}`);
+  if (!Object.hasOwn(data, 'result')) throw new Error('missing RPC result');
   return data.result;
 }
+
+export async function rpcQuorum(
+  method,
+  params = [],
+  {
+    endpoints = [],
+    minQuorum = 2,
+    cluster = 'devnet',
+    auth,
+    allowInsecureHttp = false,
+    fetch: fetchImpl = fetch,
+    timeoutMs = 15000,
+    agree = (a, b) => JSON.stringify(a) === JSON.stringify(b),
+  } = {},
+) {
+  resolveCluster(cluster);
+  if (!Number.isInteger(minQuorum) || minQuorum < 2) {
+    throw new Error('RPC_QUORUM_INVALID: minQuorum must be >= 2');
+  }
+  const normalized = [];
+  const seen = new Set();
+  for (const item of endpoints) {
+    const ep = typeof item === 'string' ? { url: item, auth } : item;
+    if (!ep || typeof ep.url !== 'string') throw new Error('invalid quorum endpoint entry');
+    const url = validateEndpoint(ep.url, {
+      cluster,
+      allowCustomEndpoint: true,
+      allowInsecureHttp,
+    });
+    if (seen.has(url)) continue;
+    seen.add(url);
+    normalized.push({ url, auth: ep.auth ?? auth });
+  }
+  if (normalized.length < minQuorum) {
+    throw new Error(`RPC_QUORUM_UNMET: need at least ${minQuorum} distinct RPC endpoints`);
+  }
+  const settled = await Promise.all(
+    normalized.map(async (ep) => {
+      try {
+        const result = await rpc(method, params, ep.url, {
+          cluster,
+          allowCustomEndpoint: true,
+          allowInsecureHttp,
+          auth: ep.auth,
+          fetch: fetchImpl,
+          timeoutMs,
+        });
+        return { ok: true, endpoint: ep.url, result };
+      } catch (error) {
+        return { ok: false, endpoint: ep.url, error: error.message };
+      }
+    }),
+  );
+  const successes = settled.filter((s) => s.ok);
+  for (const candidate of successes) {
+    const agreed = successes.filter((other) => agree(candidate.result, other.result));
+    if (agreed.length >= minQuorum) {
+      return {
+        cluster,
+        quorumThreshold: minQuorum,
+        result: candidate.result,
+        agreed,
+        responses: settled,
+      };
+    }
+  }
+  throw new Error(
+    `RPC_QUORUM_UNMET: ${successes.length}/${normalized.length} succeeded without ${minQuorum}-endpoint agreement`,
+  );
+}
+
 export function checkReceipt(receipt, tx, commitment, payer) {
   if (!receipt || receipt.meta?.err !== null || !Number.isSafeInteger(receipt.slot)
     || receipt.transaction?.signatures?.[0] !== tx.signature) throw new Error('receipt identity/status mismatch');
@@ -179,5 +358,7 @@ export function checkReceipt(receipt, tx, commitment, payer) {
   const ix = msg.instructions[0];
   if (ix.programIdIndex !== 1 || JSON.stringify(ix.accounts) !== '[0]'
     || !unbase58(ix.data).equals(commitment)) throw new Error('receipt commitment mismatch');
+  const sigCheck = verifyTransactionSignatures(receipt);
+  if (!sigCheck.ok) throw new Error('receipt Ed25519 signature mismatch');
   return {slot:receipt.slot,fee_lamports:receipt.meta.fee};
 }

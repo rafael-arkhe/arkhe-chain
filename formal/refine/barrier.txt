@@ -1,3 +1,3 @@
-arkhe-barrier::admit returns Release::Held(HoldReason::Unmediated) for every channel.
-arkhe-state::resume returns Resume::Unavailable for every kind (NotImplemented for Atomic, NotConfigured for unconfigured Journal).
-formal/spec/admit.tla is TLC-checked in CI and validated against deterministic Rust traces via formal/arkhe-tla-trace.
+arkhe-barrier::admit returns Release::Held(HoldReason::Unmediated) for every channel (fail-closed without binding).
+arkhe-barrier::admit_mediated returns Release::Mediated iff a valid ChannelPolicyBinding, verified rootless ContainerIsolationSpec, and valid signed BarrierQualification are present; otherwise it fails closed with one of the six HoldReason variants (Unmediated, PolicyDenied, QualificationInvalid, QualificationExpired, ChannelNotBound, ContainerIsolationNotVerified).
+formal/spec/admit.tla is TLC-checked in CI and validated against deterministic Rust traces for both admit() and admit_mediated() via formal/arkhe-tla-trace.

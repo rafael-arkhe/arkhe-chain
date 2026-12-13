@@ -95,6 +95,12 @@ pub enum ChainError {
     RpcTimeout,
     #[error("FAIL_CLOSED: RPC_UNAVAILABLE")]
     RpcUnavailable,
+    #[error("FAIL_CLOSED: RPC_AUTH")]
+    RpcAuth,
+    #[error("FAIL_CLOSED: BITCOIN_PROOF: {0}")]
+    BitcoinProof(&'static str),
+    #[error("FAIL_CLOSED: ETHEREUM_PROOF: {0}")]
+    EthereumProof(&'static str),
     #[error("FAIL_CLOSED: EMERGENCY_HALT")]
     EmergencyHalt,
     #[error("FAIL_CLOSED: HALT_CONFIG")]
@@ -160,6 +166,9 @@ impl ChainError {
             Self::RpcAbsent => "RPC_ABSENT",
             Self::RpcTimeout => "RPC_TIMEOUT",
             Self::RpcUnavailable => "RPC_UNAVAILABLE",
+            Self::RpcAuth => "RPC_AUTH",
+            Self::BitcoinProof(_) => "BITCOIN_PROOF",
+            Self::EthereumProof(_) => "ETHEREUM_PROOF",
             Self::EmergencyHalt => "EMERGENCY_HALT",
             Self::HaltConfig => "HALT_CONFIG",
             Self::P2p(_) => "P2P",
@@ -285,6 +294,9 @@ mod tests {
             ChainError::RpcAbsent,
             ChainError::RpcTimeout,
             ChainError::RpcUnavailable,
+            ChainError::RpcAuth,
+            ChainError::BitcoinProof("merkle_mismatch"),
+            ChainError::EthereumProof("storage_mismatch"),
             ChainError::EmergencyHalt,
             ChainError::HaltConfig,
             ChainError::P2p("disconnected"),

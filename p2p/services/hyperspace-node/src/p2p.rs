@@ -9,10 +9,10 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Snapshot of tracked AFiR replay-guard state for cluster diagnostics.
+/// Snapshot of the AFiR replay guard state exchanged on DAG broadcasts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AfirReplaySnapshot {
-    pub tracked_sessions: usize,
+    pub tracked_entries: usize,
 }
 
 /// Maximum serialized P2P frame size (4 MiB) to prevent unbounded allocation DoS.

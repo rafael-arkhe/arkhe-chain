@@ -444,7 +444,8 @@ async fn trusted_publisher_allowlist_filters_untrusted_events() {
 
     let discovery = NostrDiscovery::new(vec![r], POLICY, Duration::from_secs(2), 16, 4)
         .unwrap()
-        .with_trusted_publishers([trusted_keys.public_key().to_hex()]);
+        .with_trusted_publishers([trusted_keys.public_key().to_hex()])
+        .unwrap();
 
     let obs = discovery.lookup(digests.sha256).await;
     assert_eq!(obs.candidates.len(), 1);

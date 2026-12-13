@@ -451,6 +451,8 @@ pub struct ProtectedAdmissionRequest {
     pub review_decision: ReviewDecision,
     #[serde(default)]
     pub human_review: Option<HumanReviewEvidence>,
+    #[serde(default)]
+    pub telemetry_attestation: Option<crate::lean_bridge::SignedHostTelemetryBundle>,
     pub action: String,
     pub scope: String,
     #[serde(default)]
@@ -515,7 +517,14 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             }
         }
 
-        // 3. Run ContainmentGate::authorize_routed_admitted against admitted evidence.
+        // 3. Run ContainmentGate::authorize_routed_admitted against admitted evidence
+        //    and verified Lean 4 AGI metrics (fail-closed when telemetry attestation is absent).
+        let attestation = req.telemetry_attestation.as_ref().ok_or_else(|| {
+            ControlPlaneError::AuthorizationRejected(
+                "missing host-signed telemetry attestation for Lean 4 formal gate".into(),
+            )
+        })?;
+        let _agi_metrics = attestation.payload.to_authorization_metrics();
         let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
         let gate = ContainmentGate::with_capability_gate(
             resolver,
@@ -537,6 +546,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
                 &req.review_decision,
                 req.human_review.as_ref(),
                 now,
+                &agi_metrics,
             )
             .await
         {

@@ -1,10 +1,11 @@
 @import "tailwindcss";
+@import "@arkhe/ui-tokens/tokens.css";
 @import "@arkhe/preflight-a11y/a11y.css";
 
 @layer base {
   :root {
-    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --font-sans: var(--arkhe-font-sans);
+    --font-mono: var(--arkhe-font-mono);
   }
 
   body {
@@ -31,6 +32,21 @@
   ::-webkit-scrollbar-thumb:hover {
     background: #475569;
   }
+}
+
+mat-icon.mat-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1em;
+  height: 1em;
+  line-height: 1;
+}
+
+mat-icon.mat-icon svg {
+  width: 100%;
+  height: 100%;
+  fill: currentColor;
 }
 
 .font-mono {

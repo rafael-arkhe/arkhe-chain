@@ -1,3 +1,4 @@
+import copy
 from types import MappingProxyType
 import pytest
 from arkhe_runtime.registry import Registry, RestorableLayer
@@ -12,12 +13,20 @@ class StatefulLayer:
         self.state = initial_state
         self.restore_calls = 0
 
+    def capture_state(self):
+        return copy.deepcopy(self.state)
+
     def restore_state(self, state) -> None:
         self.restore_calls += 1
         self.state = state
         # Mutate received dict to verify deep-copy isolation from caller
         if isinstance(state, dict):
             state["mutated_by_layer"] = True
+
+
+class RestoreOnlyPlugin:
+    def restore_state(self, state) -> None:
+        self.state = state
 
 
 def test_registry_registration_and_resolution():
@@ -92,3 +101,26 @@ def test_registry_restore_layers_accepts_mapping_proxy():
 
     assert layer_a.restore_calls == 1
     assert layer_a.state["step"] == 5
+
+
+def test_registry_capture_layers_and_requires_capture_state():
+    layer_a = StatefulLayer({"step": 3})
+    registry = Registry()
+    registry.register("layer_a", layer_a)
+    assert registry.has_layer("layer_a") is True
+    assert registry.has_layer("missing") is False
+    assert registry.layer_names() == ("layer_a",)
+
+    captured = registry.capture_layers()
+    assert captured == {"layer_a": {"step": 3}}
+    captured["layer_a"]["step"] = 999
+    assert layer_a.state == {"step": 3}
+
+    # A plugin with only restore_state (missing capture_state) is rejected
+    restore_only = RestoreOnlyPlugin()
+    assert not isinstance(restore_only, RestorableLayer)
+    registry.register("legacy", restore_only)
+    with pytest.raises(TypeError, match="RestorableLayer"):
+        registry.restore_layers({"layer_a": {"step": 1}, "legacy": {"step": 2}})
+    assert layer_a.restore_calls == 0
+    assert layer_a.state == {"step": 3}
