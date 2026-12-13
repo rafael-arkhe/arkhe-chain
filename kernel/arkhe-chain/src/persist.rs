@@ -258,7 +258,7 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
     }
     let precommits = read_precommits(&mut rd, rounds)?;
     let ethereum_links = if citations {
-        read_ethereum_links(&mut rd, attestation_trailer)?
+        read_ethereum_links(&mut rd, attestation_trailer || eth_proofs)?
     } else {
         BTreeMap::new()
     };

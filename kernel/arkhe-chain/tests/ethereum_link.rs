@@ -564,9 +564,9 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
     );
 
     // Authenticated RPC verifies finalized header + MPT proof and persists settled: true.
-    let authed_rpc = HttpExecutionRpc::new(format!("http://127.0.0.1:{port}"))
-        .with_bearer_token("eth-secret-token")
-        .with_anchor_storage(contract, storage_key);
+    let authed_rpc =
+        HttpExecutionRpc::with_bearer_token(format!("http://127.0.0.1:{port}"), "eth-secret-token")
+            .with_anchor_storage(contract, storage_key);
     let settled = node.confirm_ethereum_execution(1, &authed_rpc).unwrap();
     assert!(settled.confirmed);
     assert!(settled.settled);

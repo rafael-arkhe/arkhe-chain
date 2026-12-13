@@ -11,6 +11,7 @@ use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
+use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -406,6 +407,14 @@ impl AgiGateBinding {
         Self::FailedClosed(
             "ARKHE_AGI_KERNEL_LIB and ARKHE_AGI_KERNEL_SHA256 are not configured (set ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1 to opt out)".into(),
         )
+    }
+
+    /// Ensures the bound gate is available (fails closed if `FailedClosed`).
+    pub fn ensure_available(&self) -> Result<(), AgiGateError> {
+        match self {
+            Self::Enforced(_) | Self::Disabled => Ok(()),
+            Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+        }
     }
 
     /// Evaluates the gate against a single constitutional state via Lean 4 FFI.
