@@ -5,16 +5,12 @@ use arkhe_pix_bcb_native::certificates::{
     NativeCertificateRegistry as CertificateRegistry, Purpose, RevocationCheckInput,
     RevocationChecker, RevocationDecision,
 };
+#[cfg(feature = "psp-http")]
+use arkhe_pix_bcb_native::x509::HttpOcspCrlRevocationChecker;
 use arkhe_pix_bcb_native::x509::{
     certificate_sha256, extract_crl_distribution_points, extract_ocsp_urls, public_key_sha256,
     CrlOcspRevocationChecker, IcpBrasilPolicy, InMemoryRevocationSource,
     OcspWithCrlFallbackChecker, RevocationEvidence, TrustAnchorStore,
-};
-#[cfg(feature = "psp-http")]
-use arkhe_pix_bcb_native::x509::{extract_crl_distribution_points, extract_ocsp_responders};
-#[cfg(feature = "psp-http")]
-use const_oid::db::rfc5280::{
-    ID_AD_OCSP, ID_CE_CRL_DISTRIBUTION_POINTS, ID_PE_AUTHORITY_INFO_ACCESS,
 };
 use const_oid::db::rfc5280::{
     ID_AD_OCSP, ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_CRL_DISTRIBUTION_POINTS,
@@ -799,8 +795,6 @@ fn crl_and_ocsp_revocation_failure_modes_fail_closed() {
     ));
 
     // OCSP: Good -> succeeds (with valid root CRL for intermediate CA)
-    let inter_fp = certificate_sha256(&ca.inter_der);
-    let root_crl = build_crl(&ca.root_dn, &ca.root_key, NOW - 60, Some(GOOD_UNTIL), &[]);
     let good_ocsp = build_ocsp_response(
         &leaf,
         &ca.inter_cert,
@@ -982,9 +976,91 @@ fn trust_anchor_store_loads_operator_override_and_fails_closed_on_empty_bundle()
     let tmp_path =
         std::env::temp_dir().join(format!("arkhe-pix-test-roots-{}.pem", std::process::id()));
     std::fs::write(&tmp_path, root_pem.as_bytes()).unwrap();
-    let loaded = TrustAnchorStore::load_icp_brasil_or_override(Some(&tmp_path)).unwrap();
+    let loaded = TrustAnchorStore::with_override_or_default(Some(&tmp_path)).unwrap();
     assert_eq!(loaded.root_count(), 1);
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn bundled_icp_brasil_loads_four_official_iti_roots_with_verified_sha256_fingerprints() {
+    let store = TrustAnchorStore::bundled_icp_brasil().unwrap();
+    assert_eq!(store.root_count(), 4);
+    assert!(!store.is_empty());
+
+    let default_store = TrustAnchorStore::default();
+    assert_eq!(default_store.root_count(), 4);
+
+    let via_override = TrustAnchorStore::with_override_or_default(None).unwrap();
+    assert_eq!(via_override.root_count(), 4);
+
+    let actual_hex: Vec<String> = store
+        .root_fingerprints()
+        .into_iter()
+        .map(|fp| {
+            fp.iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .collect();
+
+    let expected_hex = vec![
+        // ICP-Brasilv5.pem
+        "CA:A5:3F:C6:09:1C:69:51:88:7C:97:6E:37:8F:6E:F8:9A:A6:37:7C:55:D9:7B:64:75:42:2B:71:ED:7E:9B:17".to_string(),
+        // ICP-Brasilv10.pem
+        "6E:0B:FF:06:9A:26:99:4C:15:DE:2C:48:88:CC:54:AF:84:88:2E:54:95:B7:FB:F6:6B:E9:CC:FF:EC:74:89:F6".to_string(),
+        // ICP-Brasilv11.pem
+        "14:06:71:00:58:18:0F:A4:08:1A:AB:3F:24:6F:17:02:42:9C:55:2A:11:FA:31:43:B8:4C:88:CB:3A:B8:E5:E7".to_string(),
+        // ICP-Brasilv12.pem
+        "D8:47:8E:37:CE:19:C6:90:CF:65:73:81:E6:8F:E6:00:E4:E1:A0:42:53:68:30:F0:68:47:E0:3E:55:4C:4B:01".to_string(),
+    ];
+    assert_eq!(actual_hex, expected_hex);
+}
+
+#[test]
+fn empty_trust_anchor_store_has_zero_roots_and_rejects_chain_until_root_added() {
+    let ca = SyntheticIcpBrasilCa::new();
+    let policy = IcpBrasilPolicy::default();
+    let leaf_key = SigningKey::random(&mut OsRng);
+    let leaf = ca.issue_certpic(901, &leaf_key);
+    let leaf_der = leaf.to_der().unwrap();
+
+    let mut anchors = TrustAnchorStore::empty();
+    assert_eq!(anchors.root_count(), 0);
+    assert!(anchors.is_empty());
+
+    let mut reg = CertificateRegistry::empty();
+    let err = reg
+        .register_x509(
+            &leaf_der,
+            &[ca.inter_der.as_slice()],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &anchors,
+            &policy,
+            &StaticGoodRevocation(GOOD_UNTIL),
+            NOW,
+        )
+        .unwrap_err();
+    assert!(matches!(err, CertificateError::UntrustedChain(_)));
+
+    anchors.add_root_ca(&ca.root_der).unwrap();
+    assert_eq!(anchors.root_count(), 1);
+    assert!(!anchors.is_empty());
+
+    let fp = reg
+        .register_x509(
+            &leaf_der,
+            &[ca.inter_der.as_slice()],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &anchors,
+            &policy,
+            &StaticGoodRevocation(GOOD_UNTIL),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(fp, certificate_sha256(&leaf_der));
 }
 
 fn spawn_mock_http_server(
@@ -1075,6 +1151,7 @@ fn issue_leaf_with_aia_and_cdp(
     )
 }
 
+#[cfg(feature = "psp-http")]
 #[test]
 fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_unknown() {
     let ca = SyntheticIcpBrasilCa::new();
@@ -1119,7 +1196,7 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
             stream.flush().unwrap();
         });
 
-        let checker = OcspWithCrlFallbackChecker::new(Duration::from_secs(5)).unwrap();
+        let checker = HttpOcspCrlRevocationChecker::new(Duration::from_secs(5)).unwrap();
         let mut reg = CertificateRegistry::empty();
         let fp = reg
             .register_x509(
@@ -1161,7 +1238,7 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
         &format!("http://127.0.0.1:{port2}/ocsp"),
         &format!("http://127.0.0.1:{port2}/ca.crl"),
     );
-    let checker = OcspWithCrlFallbackChecker::new(Duration::from_secs(5)).unwrap();
+    let checker = HttpOcspCrlRevocationChecker::new(Duration::from_secs(5)).unwrap();
     let mut reg2 = CertificateRegistry::empty();
     let fp2 = reg2
         .register_x509(
@@ -1272,4 +1349,44 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
         Err(CertificateError::TrustNotChecked)
     );
     handle4.join().unwrap();
+}
+
+#[test]
+fn bundled_icp_brasil_roots_parse_all_four_official_iti_fingerprints() {
+    use arkhe_pix_bcb_native::x509::{parse_pem_certificates, BUNDLED_ICP_BRASIL_ROOTS_PEM};
+
+    let parsed = parse_pem_certificates(BUNDLED_ICP_BRASIL_ROOTS_PEM.as_bytes()).unwrap();
+    assert_eq!(parsed.len(), 4);
+
+    let store = TrustAnchorStore::icp_brasil_default().unwrap();
+    assert_eq!(store.root_count(), 4);
+
+    let actual_fps: Vec<String> = parsed
+        .iter()
+        .map(|cert| {
+            certificate_sha256(&cert.der)
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .collect();
+
+    let expected_fps = [
+        // ICP-Brasilv5.pem
+        "CA:A5:3F:C6:09:1C:69:51:88:7C:97:6E:37:8F:6E:F8:9A:A6:37:7C:55:D9:7B:64:75:42:2B:71:ED:7E:9B:17",
+        // ICP-Brasilv10.pem
+        "6E:0B:FF:06:9A:26:99:4C:15:DE:2C:48:88:CC:54:AF:84:88:2E:54:95:B7:FB:F6:6B:E9:CC:FF:EC:74:89:F6",
+        // ICP-Brasilv11.pem
+        "14:06:71:00:58:18:0F:A4:08:1A:AB:3F:24:6F:17:02:42:9C:55:2A:11:FA:31:43:B8:4C:88:CB:3A:B8:E5:E7",
+        // ICP-Brasilv12.pem
+        "D8:47:8E:37:CE:19:C6:90:CF:65:73:81:E6:8F:E6:00:E4:E1:A0:42:53:68:30:F0:68:47:E0:3E:55:4C:4B:01",
+    ];
+
+    for expected in expected_fps {
+        assert!(
+            actual_fps.iter().any(|fp| fp == expected),
+            "missing official ITI AC-Raiz root fingerprint {expected}; found {actual_fps:?}"
+        );
+    }
 }

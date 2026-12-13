@@ -3,7 +3,7 @@ import {vi} from 'vitest';
 import {App} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {sha256Sync} from './services/crypto-utils';
-import {PreflightCheck, PreflightVerificationReport} from './models/arkhe.types';
+import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
 
 const flushMicrotasks = () => new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -457,13 +457,177 @@ describe('App (Arkhe Preflight Studio)', () => {
     const app = fixture.componentInstance;
     await app.executeVerification();
 
-    for (const tab of ['cockpit', 'audio', 'matrix', 'mmr', 'solana', 'editor'] as const) {
-      app.activeTab.set(tab);
+    for (const tab of ['cockpit', 'audio', 'matrix', 'mmr', 'c2pa', 'solana', 'calibration', 'selftest', 'editor'] as const) {
+      app.setTab(tab);
       fixture.detectChanges();
       const lowContrast = fixture.nativeElement.querySelectorAll(
         '.text-slate-500, .text-slate-600, .text-slate-700'
       );
       expect(lowContrast.length, `Found low-contrast slate text in Preflight tab "${tab}"`).toBe(0);
     }
+  });
+
+  it('renders all nine NavTab panels via dedicated standalone components and preserves state across group switches', () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+
+    const tabSelectors: readonly [Parameters<App['setTab']>[0], string][] = [
+      ['cockpit', 'app-cockpit-tab'],
+      ['audio', 'app-audio-tab'],
+      ['matrix', 'app-matrix-tab'],
+      ['mmr', 'app-mmr-tab'],
+      ['c2pa', 'app-c2pa-tab'],
+      ['solana', 'app-solana-tab'],
+      ['calibration', 'app-calibration-tab'],
+      ['selftest', 'app-selftest-tab'],
+      ['editor', 'app-editor-tab'],
+    ];
+
+    for (const [tab, selector] of tabSelectors) {
+      app.setTab(tab);
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector(selector)).toBeTruthy();
+    }
+
+    // Preserves interactive state across tab and group switches
+    app.setTab('mmr');
+    app.updateMmrCalcCount('12');
+    app.setGroup('tools');
+    app.setTab('calibration');
+    app.updateCpTrials('250');
+    app.setGroup('proofs');
+    fixture.detectChanges();
+
+    expect(app.activeTab()).toBe('mmr');
+    expect(app.calcLeafCount()).toBe(12);
+    expect(app.cpTrials()).toBe(250);
+  });
+
+  it('configures #preflight-main as a vertically scrollable flex child on desktop viewports', () => {
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+
+    const mainEl = fixture.nativeElement.querySelector('main#preflight-main') as HTMLElement | null;
+    expect(mainEl).toBeTruthy();
+    expect(mainEl!.classList.contains('min-h-0')).toBe(true);
+    expect(mainEl!.classList.contains('overflow-y-auto')).toBe(true);
+  });
+
+  it('invokes loadHealthMetadata() on startup and syncs header badge, download button, and check modal metadata', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({status: 'ok', version: '24', releaseDate: '2026-11-05'}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json'},
+      })
+    );
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+
+    await vi.waitFor(() => {
+      expect(app.appVersion()).toBe('24');
+      expect(app.releaseDate()).toBe('5 nov 2026');
+    });
+
+    expect(fetchSpy).toHaveBeenCalledWith('/api/health');
+
+    app.setTab('matrix');
+    app.selectedCheck.set({
+      id: 'I1a',
+      name: 'Integridade Alvo A',
+      result: 'PASS',
+      detail: 'SHA-256 validado',
+      severity: 'hard',
+      category: 'audio',
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim()).toBe('v24 · 5 nov 2026');
+    const downloadBtn = el.querySelector('[data-testid="download-script-btn"]') as HTMLButtonElement;
+    expect(downloadBtn.textContent).toContain('Script Python v24');
+    expect(downloadBtn.getAttribute('title')).toBe('Baixar arkhe_preflight_v24.py');
+    const dialog = el.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain('Especificação Arkhe Preflight v24 (5 nov 2026)');
+    expect(dialog?.textContent).toContain('arkhe_preflight_v24.py');
+  });
+
+  it('falls back to PREFLIGHT_VERSION metadata when /api/health fails on startup', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Network offline'));
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await flushMicrotasks();
+    fixture.detectChanges();
+
+    expect(app.appVersion()).toBe(PREFLIGHT_VERSION.version);
+    expect(app.releaseDate()).toBe(PREFLIGHT_VERSION.releaseDateDisplay);
+    const badge = fixture.nativeElement.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim();
+    expect(badge).toBe(`${PREFLIGHT_VERSION.versionTag} · ${PREFLIGHT_VERSION.releaseDateDisplay}`);
+  });
+
+  it('exposes ARIA tab/tabpanel linkage, roving tabindex, and Arrow/Home/End keyboard navigation for primary tabs', () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]'));
+    expect(tabs.length).toBe(4);
+
+    const expectedGroups = ['verification', 'proofs', 'solana', 'tools'] as const;
+    tabs.forEach((tab, index) => {
+      const group = expectedGroups[index];
+      expect(tab.id).toBe(`preflight-tab-${group}`);
+      expect(tab.getAttribute('aria-controls')).toBe(`preflight-tabpanel-${group}`);
+      expect(tab.getAttribute('aria-selected')).toBe(index === 0 ? 'true' : 'false');
+      expect(tab.getAttribute('tabindex')).toBe(index === 0 ? '0' : '-1');
+    });
+
+    let panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+    expect(panel?.id).toBe('preflight-tabpanel-verification');
+    expect(panel?.getAttribute('aria-labelledby')).toBe('preflight-tab-verification');
+
+    // ArrowRight -> proofs
+    tabs[0].focus();
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.activeGroup()).toBe('proofs');
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs[0].getAttribute('tabindex')).toBe('-1');
+    expect(tabs[1].getAttribute('tabindex')).toBe('0');
+    panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+    expect(panel?.id).toBe('preflight-tabpanel-proofs');
+    expect(panel?.getAttribute('aria-labelledby')).toBe('preflight-tab-proofs');
+
+    // End -> tools
+    tabs[1].dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.activeGroup()).toBe('tools');
+    expect(document.activeElement).toBe(tabs[3]);
+    expect(tabs[3].getAttribute('tabindex')).toBe('0');
+    panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+    expect(panel?.id).toBe('preflight-tabpanel-tools');
+    expect(panel?.getAttribute('aria-labelledby')).toBe('preflight-tab-tools');
+
+    // ArrowRight wraps around -> verification
+    tabs[3].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.activeGroup()).toBe('verification');
+    expect(document.activeElement).toBe(tabs[0]);
+
+    // ArrowLeft wraps around -> tools
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.activeGroup()).toBe('tools');
+    expect(document.activeElement).toBe(tabs[3]);
+
+    // Home -> verification
+    tabs[3].dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.activeGroup()).toBe('verification');
+    expect(document.activeElement).toBe(tabs[0]);
   });
 });
