@@ -723,9 +723,6 @@
   .equipe-split.has-drawer {
     grid-template-columns: minmax(0, 1fr);
   }
-  .equipe-drawer {
-    position: static;
-  }
   .owner-onboarding-steps {
     grid-template-columns: 1fr;
   }
