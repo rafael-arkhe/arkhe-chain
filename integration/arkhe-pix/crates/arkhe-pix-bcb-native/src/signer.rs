@@ -215,70 +215,80 @@ pub mod pkcs11 {
     }
 }
 
-/// Production cloud KMS signing backend (`cloud-kms` feature) using AWS KMS
-/// `TrentService.Sign` over HTTPS with AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
-///
-/// Private keys never leave the cloud KMS boundary. All timeouts, HTTP errors, and
-/// malformed responses fail closed.
-#[cfg(feature = "cloud-kms")]
-pub mod cloud_kms {
+/// Production AWS KMS `TrentService.Sign` backend (`kms-aws` feature) using
+/// AWS Signature Version 4 (`AWS4-HMAC-SHA256`) over HTTPS.
+#[cfg(feature = "kms-aws")]
+pub mod aws_kms {
     use super::{KmsSigningBackend, SignerError, SigningAlgorithm};
-    use base64::engine::general_purpose::STANDARD;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use base64::Engine;
     use hmac::{Hmac, Mac};
+    use rustls::crypto::ring;
+    use rustls_pki_types::CertificateDer;
     use serde::{Deserialize, Serialize};
-    use sha2::{Digest, Sha256, Sha384};
+    use sha2::{Digest, Sha256};
+    use std::io::Cursor;
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     use ureq::Agent;
 
     type HmacSha256 = Hmac<Sha256>;
+    const MAX_KMS_RESPONSE_BYTES: u64 = 1024 * 1024;
 
     #[derive(Debug, Clone)]
     pub struct AwsKmsConfig {
-        /// AWS KMS endpoint URL (e.g. `https://kms.sa-east-1.amazonaws.com`).
-        pub endpoint_url: String,
-        /// AWS region (e.g. `sa-east-1`).
+        /// AWS region (e.g. `"sa-east-1"`).
         pub region: String,
-        /// AWS access key ID.
+        /// AWS IAM access key ID.
         pub access_key_id: String,
-        /// AWS secret access key.
+        /// AWS IAM secret access key.
         pub secret_access_key: String,
-        /// Optional temporary STS session token.
+        /// Optional AWS STS session token for IAM role credentials.
         pub session_token: Option<String>,
-        /// Strict end-to-end timeout; requests fail closed if exceeded.
+        /// Optional custom HTTPS endpoint URL (defaults to `https://kms.<region>.amazonaws.com`).
+        pub endpoint_url: Option<String>,
+        /// PEM-encoded server CA certificates for pinning AWS / custom KMS TLS endpoints.
+        pub server_ca_certs_pem: Vec<u8>,
+        /// Strict end-to-end timeout; operations fail closed if exceeded.
         pub timeout: Duration,
-        /// Explicitly allows `http://127.0.0.1` or `http://localhost` for local KMS
-        /// sandboxes and tests. Must be `false` in production.
-        pub allow_insecure_loopback: bool,
     }
 
     pub struct AwsKmsSigningBackend {
-        config: AwsKmsConfig,
-        host: String,
-        path: String,
         agent: Agent,
+        region: String,
+        access_key_id: String,
+        secret_access_key: String,
+        session_token: Option<String>,
+        endpoint_url: String,
+        host_header: String,
     }
 
     #[derive(Serialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct AwsKmsSignRequest<'a> {
+    struct KmsSignRequest<'a> {
+        #[serde(rename = "KeyId")]
         key_id: &'a str,
+        #[serde(rename = "Message")]
         message: String,
+        #[serde(rename = "MessageType")]
         message_type: &'static str,
+        #[serde(rename = "SigningAlgorithm")]
         signing_algorithm: &'static str,
     }
 
     #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct AwsKmsSignResponse {
+    struct KmsSignResponse {
+        #[serde(rename = "Signature")]
         signature: String,
+        #[serde(rename = "SigningAlgorithm")]
+        signing_algorithm: String,
     }
 
     impl AwsKmsSigningBackend {
         pub fn new(config: AwsKmsConfig) -> Result<Self, SignerError> {
             if config.timeout.is_zero() {
                 return Err(SignerError::BackendError(
-                    "KMS timeout must be non-zero".into(),
+                    "AWS KMS timeout must be non-zero".into(),
                 ));
             }
             if config.region.trim().is_empty()
@@ -286,43 +296,58 @@ pub mod cloud_kms {
                 || config.secret_access_key.trim().is_empty()
             {
                 return Err(SignerError::BackendError(
-                    "KMS region, access_key_id, and secret_access_key must be non-empty".into(),
+                    "AWS KMS region and credentials must not be empty".into(),
                 ));
             }
 
-            let is_https = config.endpoint_url.starts_with("https://");
-            let is_loopback_http = config.endpoint_url.starts_with("http://127.0.0.1")
-                || config.endpoint_url.starts_with("http://localhost");
-            if !is_https && !(config.allow_insecure_loopback && is_loopback_http) {
-                return Err(SignerError::BackendError(
-                    "KMS endpoint_url must use https://".into(),
-                ));
-            }
-
-            let without_scheme = config
+            let endpoint_url = config
                 .endpoint_url
-                .strip_prefix("https://")
-                .or_else(|| config.endpoint_url.strip_prefix("http://"))
-                .ok_or_else(|| SignerError::BackendError("invalid KMS endpoint URL".into()))?;
-            let (host, path) = match without_scheme.split_once('/') {
-                Some((h, p)) => (h.to_string(), format!("/{p}")),
-                None => (without_scheme.to_string(), "/".to_string()),
-            };
-            if host.is_empty() {
+                .unwrap_or_else(|| format!("https://kms.{}.amazonaws.com", config.region));
+            if !endpoint_url.starts_with("https://") {
                 return Err(SignerError::BackendError(
-                    "KMS endpoint URL missing host".into(),
+                    "AWS KMS endpoint_url must use https://".into(),
                 ));
             }
+            let host_header = extract_host_header(&endpoint_url)?;
+
+            let server_roots: Vec<CertificateDer<'static>> =
+                rustls_pemfile::certs(&mut Cursor::new(&config.server_ca_certs_pem))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| {
+                        SignerError::BackendError(format!("parse KMS server CA PEM: {err}"))
+                    })?;
+            if server_roots.is_empty() {
+                return Err(SignerError::BackendError(
+                    "KMS server_ca_certs_pem contains no CA certificates".into(),
+                ));
+            }
+            let ureq_roots: Vec<ureq::tls::Certificate<'static>> = server_roots
+                .into_iter()
+                .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
+                .collect();
+
+            #[allow(deprecated)]
+            let crypto_provider = Arc::new(ring::default_provider());
+            let tls = TlsConfig::builder()
+                .provider(TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(crypto_provider)
+                .root_certs(RootCerts::new_with_certs(&ureq_roots))
+                .build();
 
             let agent_config = Agent::config_builder()
+                .tls_config(tls)
                 .timeout_global(Some(config.timeout))
                 .http_status_as_error(false)
                 .build();
+
             Ok(Self {
-                config,
-                host,
-                path,
                 agent: Agent::new_with_config(agent_config),
+                region: config.region,
+                access_key_id: config.access_key_id,
+                secret_access_key: config.secret_access_key,
+                session_token: config.session_token,
+                endpoint_url,
+                host_header,
             })
         }
 
@@ -331,15 +356,6 @@ pub mod cloud_kms {
                 SigningAlgorithm::RsaPkcs1v15Sha256 => "RSASSA_PKCS1_V1_5_SHA_256",
                 SigningAlgorithm::EcdsaP256Sha256 => "ECDSA_SHA_256",
                 SigningAlgorithm::EcdsaP384Sha384 => "ECDSA_SHA_384",
-            }
-        }
-
-        fn compute_digest(algorithm: SigningAlgorithm, payload: &[u8]) -> Vec<u8> {
-            match algorithm {
-                SigningAlgorithm::RsaPkcs1v15Sha256 | SigningAlgorithm::EcdsaP256Sha256 => {
-                    Sha256::digest(payload).to_vec()
-                }
-                SigningAlgorithm::EcdsaP384Sha384 => Sha384::digest(payload).to_vec(),
             }
         }
     }
@@ -358,132 +374,151 @@ pub mod cloud_kms {
                 return Err(SignerError::UnknownKey);
             }
 
-            let digest = Self::compute_digest(algorithm, payload);
-            let req_body = serde_json::to_vec(&AwsKmsSignRequest {
+            let aws_alg = Self::aws_algorithm(algorithm);
+            let body = serde_json::to_vec(&KmsSignRequest {
                 key_id,
-                message: STANDARD.encode(&digest),
-                message_type: "DIGEST",
-                signing_algorithm: Self::aws_algorithm(algorithm),
+                message: BASE64_STANDARD.encode(payload),
+                message_type: "RAW",
+                signing_algorithm: aws_alg,
             })
             .map_err(|err| SignerError::BackendError(format!("serialize KMS request: {err}")))?;
 
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map_err(|_| SignerError::BackendError("system clock before unix epoch".into()))?
+                .map_err(|err| SignerError::BackendError(format!("system clock error: {err}")))?
                 .as_secs();
-            let (amz_date, date_stamp) = format_amz_timestamps(now_secs);
-            let payload_hash = hex::encode(Sha256::digest(&req_body));
-            let target = "TrentService.Sign";
-            let content_type = "application/x-amz-json-1.1";
+            let (amz_date, date_stamp) = format_sigv4_timestamps(now_secs);
+            let payload_hash = hex::encode(Sha256::digest(&body));
 
-            let (canonical_headers, signed_headers) = if let Some(token) =
-                &self.config.session_token
-            {
-                (
+            let content_type = "application/x-amz-json-1.1";
+            let amz_target = "TrentService.Sign";
+            let (canonical_headers, signed_headers) = match &self.session_token {
+                Some(token) => (
                     format!(
-                        "content-type:{content_type}\nhost:{}\nx-amz-date:{amz_date}\nx-amz-security-token:{token}\nx-amz-target:{target}\n",
-                        self.host
+                        "content-type:{content_type}\nhost:{}\nx-amz-date:{amz_date}\nx-amz-security-token:{token}\nx-amz-target:{amz_target}\n",
+                        self.host_header
                     ),
                     "content-type;host;x-amz-date;x-amz-security-token;x-amz-target",
-                )
-            } else {
-                (
+                ),
+                None => (
                     format!(
-                        "content-type:{content_type}\nhost:{}\nx-amz-date:{amz_date}\nx-amz-target:{target}\n",
-                        self.host
+                        "content-type:{content_type}\nhost:{}\nx-amz-date:{amz_date}\nx-amz-target:{amz_target}\n",
+                        self.host_header
                     ),
                     "content-type;host;x-amz-date;x-amz-target",
-                )
+                ),
             };
 
-            let canonical_request = format!(
-                "POST\n{}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
-                self.path
-            );
-            let credential_scope = format!("{date_stamp}/{}/kms/aws4_request", self.config.region);
-            let string_to_sign = format!(
-                "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
-                hex::encode(Sha256::digest(canonical_request.as_bytes()))
-            );
+            let canonical_request =
+                format!("POST\n/\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+            let canonical_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+            let credential_scope = format!("{date_stamp}/{}/kms/aws4_request", self.region);
+            let string_to_sign =
+                format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_hash}");
 
-            let signing_key = derive_sigv4_key(
-                &self.config.secret_access_key,
+            let signing_key = derive_sigv4_signing_key(
+                &self.secret_access_key,
                 &date_stamp,
-                &self.config.region,
+                &self.region,
                 "kms",
             )?;
             let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes())?);
-            let auth_header = format!(
+            let authorization = format!(
                 "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
-                self.config.access_key_id
+                self.access_key_id
             );
 
+            let url = format!("{}/", self.endpoint_url.trim_end_matches('/'));
             let mut req = self
                 .agent
-                .post(&self.config.endpoint_url)
+                .post(&url)
                 .header("Content-Type", content_type)
                 .header("X-Amz-Date", &amz_date)
-                .header("X-Amz-Target", target)
-                .header("Authorization", &auth_header);
-            if let Some(token) = &self.config.session_token {
+                .header("X-Amz-Target", amz_target)
+                .header("Authorization", &authorization);
+            if let Some(token) = &self.session_token {
                 req = req.header("X-Amz-Security-Token", token);
             }
 
-            let mut response = req.send(req_body.as_slice()).map_err(|err| {
-                SignerError::BackendError(format!("KMS HTTP request failed: {err}"))
-            })?;
+            let mut response = req
+                .send(body.as_slice())
+                .map_err(|err| SignerError::BackendError(format!("AWS KMS HTTP error: {err}")))?;
             let status = response.status().as_u16();
-            let body = response
+            let resp_bytes = response
                 .body_mut()
+                .with_config()
+                .limit(MAX_KMS_RESPONSE_BYTES)
                 .read_to_vec()
-                .map_err(|err| SignerError::BackendError(format!("KMS HTTP read failed: {err}")))?;
+                .map_err(|err| {
+                    SignerError::BackendError(format!("AWS KMS read response body: {err}"))
+                })?;
 
             if status != 200 {
                 return Err(SignerError::BackendError(format!(
-                    "KMS returned HTTP {status}: {}",
-                    String::from_utf8_lossy(&body)
+                    "AWS KMS returned HTTP {status}: {}",
+                    String::from_utf8_lossy(&resp_bytes)
                 )));
             }
 
-            let parsed: AwsKmsSignResponse = serde_json::from_slice(&body).map_err(|err| {
-                SignerError::BackendError(format!("invalid KMS Sign JSON response: {err}"))
+            let parsed: KmsSignResponse = serde_json::from_slice(&resp_bytes).map_err(|err| {
+                SignerError::BackendError(format!("parse AWS KMS Sign response: {err}"))
             })?;
-            let sig_bytes = STANDARD
+            if parsed.signing_algorithm != aws_alg {
+                return Err(SignerError::BackendError(format!(
+                    "AWS KMS returned algorithm {}, expected {aws_alg}",
+                    parsed.signing_algorithm
+                )));
+            }
+            let sig_bytes = BASE64_STANDARD
                 .decode(parsed.signature.as_bytes())
                 .map_err(|err| {
-                    SignerError::BackendError(format!("invalid base64 KMS signature: {err}"))
+                    SignerError::BackendError(format!("decode AWS KMS base64 signature: {err}"))
                 })?;
             if sig_bytes.is_empty() {
                 return Err(SignerError::BackendError(
-                    "KMS returned empty signature".into(),
+                    "AWS KMS returned an empty signature".into(),
                 ));
             }
             Ok(sig_bytes)
         }
     }
 
+    fn extract_host_header(endpoint_url: &str) -> Result<String, SignerError> {
+        let rest = endpoint_url.strip_prefix("https://").ok_or_else(|| {
+            SignerError::BackendError("AWS KMS endpoint_url must use https://".into())
+        })?;
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() {
+            return Err(SignerError::BackendError(
+                "AWS KMS endpoint_url missing host".into(),
+            ));
+        }
+        Ok(authority.to_string())
+    }
+
     fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, SignerError> {
         let mut mac = HmacSha256::new_from_slice(key)
-            .map_err(|err| SignerError::BackendError(format!("HMAC key error: {err}")))?;
+            .map_err(|err| SignerError::BackendError(format!("HMAC init failed: {err}")))?;
         mac.update(data);
         Ok(mac.finalize().into_bytes().to_vec())
     }
 
-    fn derive_sigv4_key(
+    fn derive_sigv4_signing_key(
         secret_key: &str,
         date_stamp: &str,
         region: &str,
         service: &str,
     ) -> Result<Vec<u8>, SignerError> {
-        let k_secret = format!("AWS4{secret_key}");
-        let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes())?;
+        let k_date = hmac_sha256(
+            format!("AWS4{secret_key}").as_bytes(),
+            date_stamp.as_bytes(),
+        )?;
         let k_region = hmac_sha256(&k_date, region.as_bytes())?;
         let k_service = hmac_sha256(&k_region, service.as_bytes())?;
         hmac_sha256(&k_service, b"aws4_request")
     }
 
-    /// Formats Unix seconds into `(YYYYMMDDTHHMMSSZ, YYYYMMDD)` UTC strings.
-    fn format_amz_timestamps(unix_secs: u64) -> (String, String) {
+    fn format_sigv4_timestamps(unix_secs: u64) -> (String, String) {
         let days = (unix_secs / 86_400) as i64;
         let secs_of_day = unix_secs % 86_400;
         let hour = secs_of_day / 3_600;
@@ -492,17 +527,17 @@ pub mod cloud_kms {
 
         // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
         let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z.rem_euclid(146_097) as u64;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
         let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe as i64 + era * 400;
+        let y = (yoe as i64) + era * 400;
         let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
         let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = y + i64::from(m <= 2);
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + if month <= 2 { 1 } else { 0 };
 
-        let date_stamp = format!("{year:04}{m:02}{d:02}");
+        let date_stamp = format!("{year:04}{month:02}{day:02}");
         let amz_date = format!("{date_stamp}T{hour:02}{minute:02}{second:02}Z");
         (amz_date, date_stamp)
     }

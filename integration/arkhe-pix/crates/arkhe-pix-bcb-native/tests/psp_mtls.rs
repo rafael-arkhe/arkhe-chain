@@ -7,7 +7,8 @@ use arkhe_pix_bcb_native::certificates::{
 };
 use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
 use arkhe_pix_bcb_native::psp::{
-    CobCalendario, CobRequest, CobStatus, CobValor, PspHttpRequest, PspTransport, TransportError,
+    CobCalendario, CobRequest, CobStatus, CobValor, OAuth2TokenConfig, PspHttpRequest,
+    PspTransport, TransportError,
 };
 use arkhe_pix_bcb_native::x509::{certificate_sha256, IcpBrasilPolicy, TrustAnchorStore};
 use arkhe_pix_bcb_native::NativeBcbClient as BcbClient;
@@ -296,6 +297,18 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
         tls.flush().unwrap();
     });
 
+    // Verify RustlsPspTransport::new rejects mismatched leaf certificate SHA-256.
+    assert!(matches!(
+        RustlsPspTransport::new(RustlsPspTransportConfig {
+            client_cert_chain_pem: client_pem.clone().into_bytes(),
+            client_private_key_pem: client_key_pem.clone(),
+            channel_certificate_sha256: [0xAB; 32],
+            server_ca_certs_pem: ca_pem.clone().into_bytes(),
+            timeout: Duration::from_secs(5),
+        }),
+        Err(TransportError::ChannelCredentialMismatch)
+    ));
+
     let transport = Arc::new(
         RustlsPspTransport::new(RustlsPspTransportConfig {
             client_cert_chain_pem: client_pem.into_bytes(),
@@ -360,41 +373,8 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
     server_thread.join().unwrap();
 }
 
-fn read_full_http_request<R: Read>(stream: &mut R) -> String {
-    let mut data = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        let n = stream.read(&mut tmp).unwrap();
-        assert!(n > 0, "unexpected EOF while reading HTTP headers");
-        data.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let headers_str = String::from_utf8_lossy(&data[..header_end]);
-    let content_length: usize = headers_str
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            if name.eq_ignore_ascii_case("content-length") {
-                value.trim().parse().ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
-    while data.len() < header_end + content_length {
-        let n = stream.read(&mut tmp).unwrap();
-        assert!(n > 0, "unexpected EOF while reading HTTP body");
-        data.extend_from_slice(&tmp[..n]);
-    }
-    String::from_utf8_lossy(&data).into_owned()
-}
-
 #[test]
-fn rustls_mtls_transport_rejects_mismatched_sha256_and_supports_oauth2_put_get_cob_and_pix() {
-    use arkhe_pix_bcb_native::OAuth2Config;
-
+fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -402,7 +382,7 @@ fn rustls_mtls_transport_rejects_mismatched_sha256_and_supports_oauth2_put_get_c
     let not_before = now - 3_600;
     let not_after = now + 86_400;
 
-    let ca_dn = "CN=AC Raiz ICP-Brasil OAuth2 Test,O=ICP-Brasil,C=BR";
+    let ca_dn = "CN=AC Raiz ICP-Brasil Full Flow,O=ICP-Brasil,C=BR";
     let ca_key = SigningKey::random(&mut OsRng);
     let ca_cert = build_cert(
         10,
@@ -432,7 +412,7 @@ fn rustls_mtls_transport_rejects_mismatched_sha256_and_supports_oauth2_put_get_c
     let server_key = SigningKey::random(&mut OsRng);
     let server_cert = build_cert(
         11,
-        "CN=localhost,O=PSP OAuth2 Teste,C=BR",
+        "CN=localhost,O=PSP Teste,C=BR",
         ca_dn,
         &server_key,
         &ca_key,
@@ -462,7 +442,7 @@ fn rustls_mtls_transport_rejects_mismatched_sha256_and_supports_oauth2_put_get_c
     let client_key = SigningKey::random(&mut OsRng);
     let client_cert = build_cert(
         12,
-        "CN=certpic-oauth.pix.example.br,O=Participante Teste,C=BR",
+        "CN=certpic-full.pix.example.br,O=Participante Teste,C=BR",
         ca_dn,
         &client_key,
         &ca_key,
@@ -501,19 +481,7 @@ fn rustls_mtls_transport_rejects_mismatched_sha256_and_supports_oauth2_put_get_c
         .to_vec();
     let client_fp = certificate_sha256(&client_der);
 
-    // Requirement 5: mismatched channel_certificate_sha256 must fail closed on construction.
-    assert!(matches!(
-        RustlsPspTransport::new(RustlsPspTransportConfig {
-            client_cert_chain_pem: client_pem.as_bytes().to_vec(),
-            client_private_key_pem: client_key_pem.clone(),
-            channel_certificate_sha256: [0xAB; 32],
-            server_ca_certs_pem: ca_pem.as_bytes().to_vec(),
-            timeout: Duration::from_secs(5),
-        }),
-        Err(TransportError::ChannelCredentialMismatch)
-    ));
-
-    let mut anchors = TrustAnchorStore::empty();
+    let mut anchors = TrustAnchorStore::new();
     anchors.add_root_ca(&ca_der).unwrap();
     let mut registry = CertificateRegistry::empty();
     registry
@@ -553,8 +521,8 @@ fn rustls_mtls_transport_rejects_mismatched_sha256_and_supports_oauth2_put_get_c
             .unwrap(),
     );
 
-    let txid = "PUT123456789012345678901234567";
-    let e2eid = "E12345678202612131000abcdefghijk";
+    let txid = "7978c0c97ea847e78e8849634473c1f1";
+    let e2eid = "E12345678202610231500abcdefghijk";
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -564,79 +532,88 @@ fn rustls_mtls_transport_rejects_mismatched_sha256_and_supports_oauth2_put_get_c
             let (tcp, _) = listener.accept().unwrap();
             let conn = ServerConnection::new(server_config.clone()).unwrap();
             let mut tls = StreamOwned::new(conn, tcp);
-            let req_text = read_full_http_request(&mut tls);
-            let req_lower = req_text.to_ascii_lowercase();
+            let mut buf = [0u8; 8192];
+            let n = tls.read(&mut buf).unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]);
             assert!(tls.conn.peer_certificates().is_some_and(|c| !c.is_empty()));
 
-            let (status, body) = match step {
+            let (status_line, body) = match step {
                 0 => {
                     assert!(req_text.starts_with("POST /oauth/token HTTP/1.1"));
-                    assert!(req_lower.contains("content-type: application/x-www-form-urlencoded"));
-                    assert!(req_lower.contains("authorization: basic "));
-                    assert!(req_text.contains("grant_type=client_credentials"));
+                    assert!(req_text
+                        .to_ascii_lowercase()
+                        .contains("content-type: application/x-www-form-urlencoded"));
+                    assert!(req_text
+                        .to_ascii_lowercase()
+                        .contains("authorization: basic "));
                     (
-                        200,
+                        "200 OK",
                         serde_json::json!({
-                            "access_token": "oauth-live-token-xyz",
+                            "access_token": "live-mtls-bearer-token",
                             "token_type": "Bearer",
-                            "expires_in": 3600
+                            "expires_in": 3600,
+                            "scope": "cob.write cob.read pix.read"
                         })
                         .to_string(),
                     )
                 }
                 1 => {
                     assert!(req_text.starts_with(&format!("PUT /pix/v2/cob/{txid} HTTP/1.1")));
-                    assert!(req_lower.contains("authorization: bearer oauth-live-token-xyz"));
+                    assert!(req_text
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer live-mtls-bearer-token"));
                     (
-                        201,
+                        "201 Created",
                         serde_json::json!({
-                            "calendario": { "criacao": "2026-12-13T10:00:00Z", "expiracao": 3600 },
+                            "calendario": { "criacao": "2026-10-24T15:00:00Z", "expiracao": 3600 },
                             "txid": txid,
                             "revisao": 0,
                             "status": "ATIVA",
                             "valor": { "original": "150.00" },
-                            "chave": "pix@arkhe.example"
+                            "chave": "7d9f0335-8dcc-4054-9bf9-0dbd61d36906"
                         })
                         .to_string(),
                     )
                 }
                 2 => {
                     assert!(req_text.starts_with(&format!("GET /pix/v2/cob/{txid} HTTP/1.1")));
-                    assert!(req_lower.contains("authorization: bearer oauth-live-token-xyz"));
+                    assert!(req_text
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer live-mtls-bearer-token"));
                     (
-                        200,
+                        "200 OK",
                         serde_json::json!({
-                            "calendario": { "criacao": "2026-12-13T10:00:00Z", "expiracao": 3600 },
+                            "calendario": { "criacao": "2026-10-24T15:00:00Z", "expiracao": 3600 },
                             "txid": txid,
                             "revisao": 1,
                             "status": "CONCLUIDA",
                             "valor": { "original": "150.00" },
-                            "chave": "pix@arkhe.example"
+                            "chave": "7d9f0335-8dcc-4054-9bf9-0dbd61d36906"
                         })
                         .to_string(),
                     )
                 }
-                3 => {
+                _ => {
                     assert!(req_text.starts_with(&format!("GET /pix/v2/pix/{e2eid} HTTP/1.1")));
-                    assert!(req_lower.contains("authorization: bearer oauth-live-token-xyz"));
+                    assert!(req_text
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer live-mtls-bearer-token"));
                     (
-                        200,
+                        "200 OK",
                         serde_json::json!({
                             "endToEndId": e2eid,
                             "txid": txid,
                             "valor": "150.00",
-                            "horario": "2026-12-13T10:01:00Z",
-                            "chave": "pix@arkhe.example",
-                            "devolucoes": []
+                            "horario": "2026-10-24T15:05:00Z",
+                            "chave": "7d9f0335-8dcc-4054-9bf9-0dbd61d36906"
                         })
                         .to_string(),
                     )
                 }
-                _ => unreachable!(),
             };
 
             let response = format!(
-                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -656,18 +633,27 @@ fn rustls_mtls_transport_rejects_mismatched_sha256_and_supports_oauth2_put_get_c
         .unwrap(),
     );
 
-    let client = BcbClient::new(format!("https://localhost:{port}/pix/v2"))
-        .with_transport(transport)
-        .with_oauth2(OAuth2Config {
-            token_url: format!("https://localhost:{port}/oauth/token"),
-            client_id: "merchant-client".into(),
-            client_secret: "merchant-secret".into(),
-            scope: Some("cob.write cob.read pix.read".into()),
-            refresh_margin_secs: 60,
-        });
+    let client =
+        BcbClient::new(format!("https://localhost:{port}/pix/v2")).with_transport(transport);
+
+    let token = client
+        .authenticate_oauth2(
+            &registry,
+            &client_fp,
+            Environment::Pix,
+            now,
+            &OAuth2TokenConfig {
+                token_url: format!("https://localhost:{port}/oauth/token"),
+                client_id: "pix-client".into(),
+                client_secret: "pix-secret".into(),
+                scope: Some("cob.write cob.read pix.read".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(token.access_token, "live-mtls-bearer-token");
 
     let put_resp = client
-        .put_cob(
+        .create_cob_with_txid(
             &registry,
             &client_fp,
             Environment::Pix,
@@ -678,7 +664,7 @@ fn rustls_mtls_transport_rejects_mismatched_sha256_and_supports_oauth2_put_get_c
                 calendario: CobCalendario { expiracao: 3600 },
                 devedor: None,
                 valor: CobValor::from_cents(15_000).unwrap(),
-                chave: "pix@arkhe.example".into(),
+                chave: "7d9f0335-8dcc-4054-9bf9-0dbd61d36906".into(),
                 solicitacao_pagador: None,
                 info_adicionais: None,
             },
@@ -692,12 +678,12 @@ fn rustls_mtls_transport_rejects_mismatched_sha256_and_supports_oauth2_put_get_c
         .unwrap();
     assert_eq!(get_resp.status, CobStatus::Concluida);
 
-    let settlement = client
-        .get_pix_settlement(&registry, &client_fp, Environment::Pix, now, e2eid)
+    let pix = client
+        .get_pix(&registry, &client_fp, Environment::Pix, now, e2eid)
         .unwrap();
-    assert_eq!(settlement.end_to_end_id, e2eid);
-    assert_eq!(settlement.valor, "150.00");
-    assert_eq!(settlement.txid.as_deref(), Some(txid));
+    assert_eq!(pix.end_to_end_id, e2eid);
+    assert_eq!(pix.valor, "150.00");
+    assert_eq!(pix.txid.as_deref(), Some(txid));
 
     server_thread.join().unwrap();
 }

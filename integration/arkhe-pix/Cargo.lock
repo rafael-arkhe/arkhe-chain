@@ -108,31 +108,8 @@ name = "arkhe-pix-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arkhe-pix-bcb",
  "arkhe-pix-bcb-native",
- "arkhe-pix-gateway",
  "arkhe-pix-receipt",
- "clap",
- "const-oid",
- "der",
- "ed25519-dalek",
- "hex",
- "p256",
- "rand_core",
- "serde_jcs",
- "serde_json",
- "signature",
- "x509-cert",
-]
-
-[[package]]
-name = "arkhe-pix-gateway"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arkhe-pix-bcb",
- "arkhe-pix-bcb-native",
- "base64 0.22.1",
  "clap",
  "const-oid",
  "der",
@@ -142,10 +119,9 @@ dependencies = [
  "rand_core",
  "rustls",
  "rustls-pki-types",
- "serde",
+ "serde_jcs",
  "serde_json",
  "signature",
- "thiserror",
  "x509-cert",
 ]
 

@@ -7,7 +7,7 @@
     "3": "Verificador offline WASM — `arkhe-verify-wasm`",
     "4": "Kernel — `arkhe-kernel`",
     "5": "WormGraph / MMR — `arkhe-wormgraph`",
-    "6": "Deteção de equivocação — `arkhe-depin::slashing`",
+    "6": "Detecção de equivocação — `arkhe-depin::slashing`",
     "7": "Journal — `arkhe-journal`",
     "8": "Adaptador de codificação — `arkhe-coding-agent` (Jules)",
     "9": "Camada cognitiva (P1–P2)",
@@ -25,7 +25,7 @@
   "items": [
     {
       "id": "1.1",
-      "feature": "`ContentHash` (BLAKE3, domain separation)",
+      "feature": "`ContentHash` (BLAKE3, separação de domínio)",
       "original_priority": "P0",
       "original_status": "`LEMMA`",
       "original_dependencies": "—",
@@ -43,7 +43,7 @@
     },
     {
       "id": "1.2",
-      "feature": "Canonical CBOR (RFC 8949 §4.2.1, chaves ordenadas pelo encoding, duplicados rejeitados, floats determinísticos)",
+      "feature": "CBOR canônico (RFC 8949 §4.2.1, chaves ordenadas pelo encoding, duplicados rejeitados, floats determinísticos)",
       "original_priority": "P0",
       "original_status": "`LEMMA`",
       "original_dependencies": "—",
@@ -79,7 +79,7 @@
     },
     {
       "id": "1.4",
-      "feature": "`ArtifactEnvelope` (envelope genérico de artefacto)",
+      "feature": "`ArtifactEnvelope` (envelope genérico de artefato)",
       "original_priority": "P0",
       "original_status": "`LEMMA`",
       "original_dependencies": "1.1, 1.2",
@@ -151,7 +151,7 @@
     },
     {
       "id": "2.1",
-      "feature": "**Gate 1** — parser GGUF v2/v3 com bounds checks, `checked_mul`, validação de `offset+nbytes`, `general.alignment`",
+      "feature": "**Gate 1** — parser GGUF v2/v3 com verificações de limites, `checked_mul`, validação de `offset+nbytes`, `general.alignment`",
       "original_priority": "P1",
       "original_status": "`CONJECTURE` (spec escrita, não executada)",
       "original_dependencies": "1.1",
@@ -170,7 +170,7 @@
     },
     {
       "id": "2.2",
-      "feature": "**Gate 2** — projeção canónica (CBOR determinístico, tipo de array preservado, floats por bit-pattern) + raiz Merkle de tensores",
+      "feature": "**Gate 2** — projeção canônica (CBOR determinístico, tipo de array preservado, floats por bit-pattern) + raiz Merkle de tensores",
       "original_priority": "P1",
       "original_status": "`CONJECTURE`",
       "original_dependencies": "1.2, 2.1",
@@ -249,7 +249,7 @@
     },
     {
       "id": "2.6",
-      "feature": "12+ testes unitários negativos (magic inválido, versão, alinhamento, overflow, tensor fora dos limites, digest mismatch, assinatura de outra chave)",
+      "feature": "12+ testes unitários negativos (magic inválido, versão, alinhamento, overflow, tensor fora dos limites, divergência de digest, assinatura de outra chave)",
       "original_priority": "P0",
       "original_status": "`PENDING`",
       "original_dependencies": "2.1–2.4",
@@ -269,7 +269,7 @@
     },
     {
       "id": "2.7",
-      "feature": "Correção do design de assinatura: statement assinado deve incluir digest do artefacto completo (não só metadados)",
+      "feature": "Correção do design de assinatura: statement assinado deve incluir digest do artefato completo (não só metadados)",
       "original_priority": "P0",
       "original_status": "`PENDING`",
       "original_dependencies": "2.3",
@@ -324,12 +324,12 @@
     },
     {
       "id": "3.3",
-      "feature": "Paridade WASM ↔ nativo (mesmos test vectors)",
+      "feature": "Paridade WASM ↔ nativo (mesmos vetores de teste)",
       "original_priority": "P1",
       "original_status": "`PENDING`",
       "original_dependencies": "3.1, 5.1",
       "status": "IMPLEMENTADO",
-      "assessment": "Golden vectors são consumidos pelo núcleo e adapters WASM; executar build e testes do adapter com os mesmos vetores, sem regenerar expected values.",
+      "assessment": "Golden vectors são consumidos pelo núcleo e adapters WASM; executar build e testes do adapter com os mesmos vetores, sem regenerar valores esperados.",
       "evidence": [
         "verification/crates/arkhe-verify-wasm/src/lib.rs",
         "verification/crates/arkhe-verify-core/tests/golden_contract.rs",
@@ -507,7 +507,7 @@
     },
     {
       "id": "4.8",
-      "feature": "`ReviewRouter` — decisão `AutoAccept`/`ReviewRequired`/`AutoReject` derivada de evidência (não de contagem fornecida pelo caller)",
+      "feature": "`ReviewRouter` — decisão `AutoAccept`/`ReviewRequired`/`AutoReject` derivada de evidência (não de contagem fornecida pelo chamador)",
       "original_priority": "P1",
       "original_status": "`LEMMA` (mínimo)",
       "original_dependencies": "4.1",
@@ -534,7 +534,7 @@
       "original_status": "`PENDING`",
       "original_dependencies": "4.8",
       "status": "PENDENTE",
-      "assessment": "Não inferir trivialidade por contagem livre do caller. Aceite: diff autenticado, parser e tamanho/escopo derivados em worker confiável, com casos adversariais.",
+      "assessment": "Não inferir trivialidade por contagem livre do chamador. Aceite: diff autenticado, parser e tamanho/escopo derivados em worker confiável, com casos adversariais.",
       "evidence": [
         "kernel/arkhe-kernel/src/lib.rs",
         "kernel/arkhe-kernel/tests",
@@ -549,7 +549,7 @@
     },
     {
       "id": "4.10",
-      "feature": "`records_equal_except_signature` (comparação completa, defense-in-depth)",
+      "feature": "`records_equal_except_signature` (comparação completa, defesa em profundidade)",
       "original_priority": "P1",
       "original_status": "`PENDING`",
       "original_dependencies": "4.1",
@@ -569,12 +569,12 @@
     },
     {
       "id": "4.11",
-      "feature": "`JournalConfirmation` assinado pelo journal (não construído pelo caller)",
+      "feature": "`JournalConfirmation` assinado pelo journal (não construído pelo chamador)",
       "original_priority": "P2",
       "original_status": "`PENDING`",
       "original_dependencies": "7.2",
       "status": "PENDENTE",
-      "assessment": "Sem JournalConfirmation universal assinado. Aceite: identidade/chave do journal, binding do estado/owner e testes de replay; recibo não pode ser construído pelo caller.",
+      "assessment": "Sem JournalConfirmation universal assinado. Aceite: identidade/chave do journal, binding do estado/owner e testes de replay; recibo não pode ser construído pelo chamador.",
       "evidence": [
         "kernel/arkhe-kernel/src/lib.rs",
         "kernel/arkhe-kernel/tests",
@@ -648,7 +648,7 @@
     },
     {
       "id": "5.3",
-      "feature": "**`MMR-PROFILE.md`** — pinar 7 pontos (domain separation, peak ordering, bagging direction, acc init, empty tree, inclusion proof format, consistency proof format)",
+      "feature": "**`MMR-PROFILE.md`** — pinar 7 pontos (separação de domínio, peak ordering, bagging direction, acc init, empty tree, inclusion proof format, consistency proof format)",
       "original_priority": "P0",
       "original_status": "`PENDING`",
       "original_dependencies": "—",
@@ -666,12 +666,12 @@
     },
     {
       "id": "5.4",
-      "feature": "Bagging right-to-left (corrigir `.rev()` e comentário contraditório)",
+      "feature": "Bagging da direita para a esquerda (corrigir `.rev()` e comentário contraditório)",
       "original_priority": "P0",
       "original_status": "`PENDING`",
       "original_dependencies": "5.3",
       "status": "IMPLEMENTADO",
-      "assessment": "Bagging right-to-left em ambos os perfis com vetores independentes. Não aplicar correção textual antiga sobre implementação já correta.",
+      "assessment": "Bagging da direita para a esquerda em ambos os perfis com vetores independentes. Não aplicar correção textual antiga sobre implementação já correta.",
       "evidence": [
         "specs/mmr/spec/mmr-profile-v1.md",
         "verification/crates/arkhe-verify-core/src/mmr",
@@ -706,7 +706,7 @@
     },
     {
       "id": "5.6",
-      "feature": "Teste de tamper em todas as posições para 3, 5, 7 folhas",
+      "feature": "Teste de adulteração em todas as posições para 3, 5, 7 folhas",
       "original_priority": "P0",
       "original_status": "`PENDING`",
       "original_dependencies": "5.1",
@@ -822,7 +822,7 @@
       "original_status": "`PENDING`",
       "original_dependencies": "6.1",
       "status": "PENDENTE",
-      "assessment": "Aceite: duas declarações incompatíveis autenticadas da mesma autoridade no mesmo slot, roots e política fixadas; conflito do caller não basta para punição.",
+      "assessment": "Aceite: duas declarações incompatíveis autenticadas da mesma autoridade no mesmo slot, roots e política fixadas; conflito do chamador não basta para punição.",
       "evidence": [
         "integration/arkhe-depin/src",
         "integration/arkhe-bugbounty/src/journal.rs",
@@ -895,7 +895,7 @@
     },
     {
       "id": "7.2",
-      "feature": "**Journal durável** com `rusqlite` (SQLite WAL) como default; `redb` como alternativa",
+      "feature": "**Journal durável** com `rusqlite` (SQLite WAL) como padrão; `redb` como alternativa",
       "original_priority": "P1",
       "original_status": "`PENDING`",
       "original_dependencies": "—",
@@ -980,7 +980,7 @@
     },
     {
       "id": "7.6",
-      "feature": "Reconciler — processo externo que deteta `Pending` expirado e transita para `ManualReconciliationRequired`",
+      "feature": "Reconciler — processo externo que detecta `Pending` expirado e transita para `ManualReconciliationRequired`",
       "original_priority": "P2",
       "original_status": "`PENDING`",
       "original_dependencies": "7.4",
@@ -1003,7 +1003,7 @@
     },
     {
       "id": "7.7",
-      "feature": "Idempotência **antes** do side effect (admissão com `OperationId` conhecido a priori)",
+      "feature": "Idempotência **antes** do efeito colateral (admissão com `OperationId` conhecido a priori)",
       "original_priority": "P0",
       "original_status": "`PENDING`",
       "original_dependencies": "1.6, 7.1",
@@ -1197,7 +1197,7 @@
       "original_status": "`CONJECTURE`",
       "original_dependencies": "",
       "status": "PARCIAL",
-      "assessment": "Pipeline e demo de cinco estágios no AGI; autonomia design/edição/deploy real não demonstrada. Sem autoridade de produção por default.",
+      "assessment": "Pipeline e demo de cinco estágios no AGI; autonomia design/edição/deploy real não demonstrada. Sem autoridade de produção por padrão.",
       "evidence": [
         "cognition",
         "agi-coder/crates/agi-coder-cognition/src",
@@ -1466,7 +1466,7 @@
       "original_status": "`PENDING`",
       "original_dependencies": "4.1, 5.2",
       "status": "PENDENTE",
-      "assessment": "TemporalSealer/RWA não implementado. Aceite: fonte autenticada, freshness, estado/ativo e checkpoint ligados à ação, distinguindo âncora de verdade econômica.",
+      "assessment": "TemporalSealer/RWA não implementado. Aceite: fonte autenticada, atualidade, estado/ativo e checkpoint ligados à ação, distinguindo âncora de verdade econômica.",
       "evidence": [
         "docs/ACTION-BROKER.md",
         "verification/crates/arkhe-verify-core/src/action_proof.rs",
@@ -1510,7 +1510,7 @@
       "original_status": "`PENDING`",
       "original_dependencies": "14.2",
       "status": "PENDENTE",
-      "assessment": "Certificado de orçamento não é prova ZK de solvência. Aceite: statement, política e inputs fixados, prover/verifier revisados e contraexemplos de replay/policy swap.",
+      "assessment": "Certificado de orçamento não é prova ZK de solvência. Aceite: statement, política e inputs fixados, prover/verifier revisados e contraexemplos de replay/troca de política.",
       "evidence": [
         "docs/ACTION-BROKER.md",
         "verification/crates/arkhe-verify-core/src/action_proof.rs",
@@ -1738,7 +1738,7 @@
       "original_status": "`PENDING`",
       "original_dependencies": "12.2, 12.3",
       "status": "IMPLEMENTADO",
-      "assessment": "formal_predicates cobre licença válida, artefato adulterado, predicado falso, policy swap, replay, prova ausente/não admitida, kind incorreto e ZK indisponível.",
+      "assessment": "formal_predicates cobre licença válida, artefato adulterado, predicado falso, troca de política, replay, prova ausente/não admitida, kind incorreto e ZK indisponível.",
       "evidence": [
         "docs/PROOF-CARRYING-BUDGET.md",
         "verification/crates/arkhe-verify-core/src/output_proof.rs",
@@ -1972,7 +1972,7 @@
       "original_status": "`PENDING`",
       "original_dependencies": "4.1",
       "status": "ADIADO",
-      "assessment": "Cache de autorização não adotado. Exigir binding de política/revogação/freshness e invalidação; cache não pode prolongar permissão revogada.",
+      "assessment": "Cache de autorização não adotado. Exigir binding de política/revogação/atualidade e invalidação; cache não pode prolongar permissão revogada.",
       "evidence": [
         "docs/MMR-PROFILE.md",
         "docs/adr/ADR-018-journal-persistence.md",
@@ -1984,7 +1984,7 @@
     },
     {
       "id": "14.5",
-      "feature": "Deteção de equivocação (`HashMap`, não union-find) — §6",
+      "feature": "Detecção de equivocação (`HashMap`, não union-find) — §6",
       "original_priority": "P1",
       "original_status": "`PENDING`",
       "original_dependencies": "6.1",
@@ -2353,7 +2353,7 @@
     "Otimizações pvec/LRU/Bloom/ketama e canais de distribuição adicionais vêm após necessidade medida e gates de qualificação; não há estimativa de semanas validada."
   ],
   "activation_blockers": [
-    "Operação unattended: qualificar persistência de sessão AGI, resultados/testes independentes e credenciais. Nenhuma sessão Jules remota foi criada.",
+    "Operação não assistida: qualificar persistência de sessão AGI, resultados/testes independentes e credenciais. Nenhuma sessão Jules remota foi criada.",
     "AP2: ponte, modos e consumo único SQLite implementados; role real, emissão/revogação da atestação e executor Payment Mandate leg não qualificados. Tokens/roles dos testes são sintéticos.",
     "Licença: aprovar tabela de obrigações real e origem autenticada/completude do SBOM. Checker prova compatibilidade com o documento fornecido; require_zk falha fechado.",
     "Isolamento: broker é biblioteca opt-in; serviço com credenciais fora do agente e configuração real de sandbox/OS ainda exigem qualificação.",

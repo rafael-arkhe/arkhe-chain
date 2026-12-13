@@ -1,27 +1,19 @@
-use arkhe_pix_bcb::certificates::{
-    Environment, Purpose, Registration, TrustBrokerKey, TrustBrokerKeySet,
-};
-use arkhe_pix_bcb::DEFAULT_MAX_CLOCK_SKEW_SECS;
-use arkhe_pix_bcb_native::certificates::NativeCertificateRegistry;
-use arkhe_pix_bcb_native::psp::{PspHttpRequest, PspHttpResponse, PspTransport, TransportError};
-use arkhe_pix_bcb_native::NativeBcbClient;
-use arkhe_pix_gateway::{
-    PixGatewayConfig, PixGatewayServer, DEFAULT_ATTESTATION_TTL_SECS, DEFAULT_MAX_REQUEST_BYTES,
-    DEFAULT_SERVER_IO_TIMEOUT,
-};
 use const_oid::db::rfc5280::{
     ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
-    ID_KP_CLIENT_AUTH,
+    ID_CE_SUBJECT_ALT_NAME, ID_KP_CLIENT_AUTH, ID_KP_SERVER_AUTH,
 };
 use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
 use const_oid::ObjectIdentifier;
-use der::asn1::{BitString, OctetString, UtcTime};
+use der::asn1::{BitString, Ia5String, OctetString, UtcTime};
 use der::{Encode, EncodePem};
-use ed25519_dalek::SigningKey as EdSigningKey;
 use p256::ecdsa::{DerSignature, SigningKey};
-use p256::pkcs8::EncodePublicKey;
+use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use rand_core::OsRng;
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use signature::Signer;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
@@ -29,10 +21,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use x509_cert::crl::{CertificateList, TbsCertList};
+use x509_cert::crl::{CertificateList, RevokedCert, TbsCertList};
 use x509_cert::ext::pkix::certpolicy::PolicyInformation;
+use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{
-    BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, KeyUsages,
+    BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectAltName,
 };
 use x509_cert::ext::Extension;
 use x509_cert::name::Name;
@@ -103,14 +96,29 @@ fn build_crl(
     issuer_key: &SigningKey,
     this_update: u64,
     next_update: u64,
+    revoked_serials: &[u64],
 ) -> Vec<u8> {
+    let revoked_certificates = if revoked_serials.is_empty() {
+        None
+    } else {
+        Some(
+            revoked_serials
+                .iter()
+                .map(|s| RevokedCert {
+                    serial_number: SerialNumber::from(*s),
+                    revocation_date: utc(this_update),
+                    crl_entry_extensions: None,
+                })
+                .collect(),
+        )
+    };
     let tbs = TbsCertList {
         version: Version::V2,
         signature: alg(),
         issuer: Name::from_str(issuer_dn).unwrap(),
         this_update: utc(this_update),
         next_update: Some(utc(next_update)),
-        revoked_certificates: None,
+        revoked_certificates,
         crl_extensions: None,
     };
     let tbs_der = tbs.to_der().unwrap();
@@ -124,70 +132,62 @@ fn build_crl(
     .unwrap()
 }
 
-struct StubSettlementTransport {
-    e2eid: String,
-}
-
-impl PspTransport for StubSettlementTransport {
-    fn send(&self, request: &PspHttpRequest) -> Result<PspHttpResponse, TransportError> {
-        assert_eq!(request.method, "GET");
-        assert!(request.url.ends_with(&format!("/pix/{}", self.e2eid)));
-        let body = serde_json::json!({
-            "endToEndId": self.e2eid,
-            "txid": "CLI123456789012345678901234567",
-            "valor": "42.00",
-            "horario": "2026-12-13T11:00:00Z",
-            "chave": "cli@arkhe.example",
-            "devolucoes": []
-        })
-        .to_string()
-        .into_bytes();
-        Ok(PspHttpResponse { status: 200, body })
-    }
+fn cli_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_arkhe-pix")
 }
 
 #[test]
-fn cli_preserves_synthetic_verify_and_runs_verify_x509_and_verify_settlement() {
-    let bin = env!("CARGO_BIN_EXE_arkhe-pix");
+fn cli_verify_synthetic_receipt_output_remains_unchanged() {
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
+        .join("..")
+        .join("..");
+    let receipt = workspace_root.join("tests/fixtures/receipt-clear.json");
+    let key =
+        std::fs::read_to_string(workspace_root.join("tests/fixtures/keys/test-signer.pub.hex"))
+            .unwrap()
+            .trim()
+            .to_string();
+    let golden: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(workspace_root.join("tests/fixtures/golden-outcome.json"))
+            .unwrap(),
+    )
+    .unwrap();
 
-    // 1. Existing `verify` subcommand keeps synthetic receipt behavior unchanged (ADR-001).
-    let receipt_path = workspace_root.join("tests/fixtures/receipt-clear.json");
-    let verify_out = Command::new(bin)
-        .args([
-            "verify",
-            "--receipt",
-            receipt_path.to_str().unwrap(),
-            "--signer-hex",
-            "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
-        ])
+    let output = Command::new(cli_bin())
+        .args(["verify", "--receipt"])
+        .arg(&receipt)
+        .args(["--signer-hex", &key])
         .output()
         .unwrap();
-    assert!(verify_out.status.success());
-    let verify_json: serde_json::Value = serde_json::from_slice(&verify_out.stdout).unwrap();
-    assert_eq!(verify_json["verdict"], "signature_valid_synthetic");
-    assert_eq!(verify_json["settlement"], "NOT_VERIFIED");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(actual, golden);
+    assert_eq!(actual["verdict"], "signature_valid_synthetic");
+}
 
-    // 2. New `verify-x509` subcommand validates ICP-Brasil CERTPIC chain with offline CRL.
+#[test]
+fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let root_dn = "CN=AC Raiz CLI Test,O=ICP-Brasil,C=BR";
-    let root_key = SigningKey::random(&mut OsRng);
-    let root_cert = build_cert(
+    let not_before = now - 3_600;
+    let not_after = now + 86_400;
+
+    let ca_dn = "CN=AC Raiz ICP-Brasil CLI Test,O=ICP-Brasil,C=BR";
+    let ca_key = SigningKey::random(&mut OsRng);
+    let ca_cert = build_cert(
         1,
-        root_dn,
-        root_dn,
-        &root_key,
-        &root_key,
-        now - 3_600,
-        now + 86_400,
+        ca_dn,
+        ca_dn,
+        &ca_key,
+        &ca_key,
+        not_before,
+        not_after,
         vec![
             ext(
                 ID_CE_BASIC_CONSTRAINTS,
@@ -204,24 +204,47 @@ fn cli_preserves_synthetic_verify_and_runs_verify_x509_and_verify_settlement() {
             ),
         ],
     );
-    let leaf_key = SigningKey::random(&mut OsRng);
-    let leaf_cert = build_cert(
+
+    let server_key = SigningKey::random(&mut OsRng);
+    let server_cert = build_cert(
         2,
-        "CN=cli-certpic.pix.example.br,O=Teste,C=BR",
-        root_dn,
-        &leaf_key,
-        &root_key,
-        now - 3_600,
-        now + 86_400,
+        "CN=localhost,O=PSP CLI Test,C=BR",
+        ca_dn,
+        &server_key,
+        &ca_key,
+        not_before,
+        not_after,
         vec![
             ext(
-                ID_CE_BASIC_CONSTRAINTS,
+                ID_CE_KEY_USAGE,
                 true,
-                &BasicConstraints {
-                    ca: false,
-                    path_len_constraint: None,
-                },
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
             ),
+            ext(
+                ID_CE_EXT_KEY_USAGE,
+                false,
+                &ExtendedKeyUsage(vec![ID_KP_SERVER_AUTH]),
+            ),
+            ext(
+                ID_CE_SUBJECT_ALT_NAME,
+                false,
+                &SubjectAltName(vec![GeneralName::DnsName(
+                    Ia5String::new("localhost").unwrap(),
+                )]),
+            ),
+        ],
+    );
+
+    let client_key = SigningKey::random(&mut OsRng);
+    let client_cert = build_cert(
+        3,
+        "CN=certpic-cli.pix.example.br,O=Participante CLI,C=BR",
+        ca_dn,
+        &client_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
             ext(
                 ID_CE_KEY_USAGE,
                 true,
@@ -242,139 +265,222 @@ fn cli_preserves_synthetic_verify_and_runs_verify_x509_and_verify_settlement() {
             ),
         ],
     );
-    let crl_der = build_crl(root_dn, &root_key, now - 60, now + 3_600);
 
     let tmp_dir = std::env::temp_dir().join(format!("arkhe-pix-cli-test-{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    let root_path = tmp_dir.join("root.pem");
-    let leaf_path = tmp_dir.join("leaf.pem");
-    let crl_path = tmp_dir.join("root.crl");
+    let ca_path = tmp_dir.join("ca.pem");
+    let client_cert_path = tmp_dir.join("client.pem");
+    let client_key_path = tmp_dir.join("client.key.pem");
+    let crl_path = tmp_dir.join("ca.crl");
+
+    std::fs::write(&ca_path, ca_cert.to_pem(der::pem::LineEnding::LF).unwrap()).unwrap();
     std::fs::write(
-        &root_path,
-        root_cert.to_pem(der::pem::LineEnding::LF).unwrap(),
+        &client_cert_path,
+        client_cert.to_pem(der::pem::LineEnding::LF).unwrap(),
     )
     .unwrap();
     std::fs::write(
-        &leaf_path,
-        leaf_cert.to_pem(der::pem::LineEnding::LF).unwrap(),
+        &client_key_path,
+        client_key
+            .to_pkcs8_pem(der::pem::LineEnding::LF)
+            .unwrap()
+            .as_bytes(),
     )
     .unwrap();
+    let crl_der = build_crl(ca_dn, &ca_key, now - 60, now + 7_200, &[]);
     std::fs::write(&crl_path, &crl_der).unwrap();
 
-    let x509_out = Command::new(bin)
-        .args([
-            "verify-x509",
-            "--cert",
-            leaf_path.to_str().unwrap(),
-            "--purpose",
-            "certpic",
-            "--root-ca",
-            root_path.to_str().unwrap(),
-            "--crl",
-            crl_path.to_str().unwrap(),
-            "--now",
-            &now.to_string(),
-        ])
+    // 1. CLI verify-x509 succeeds against local fixtures.
+    let x509_out = Command::new(cli_bin())
+        .args(["verify-x509", "--cert"])
+        .arg(&client_cert_path)
+        .arg("--ca-bundle")
+        .arg(&ca_path)
+        .arg("--crl")
+        .arg(&crl_path)
+        .args(["--purpose", "certpic", "--now", &now.to_string()])
         .output()
         .unwrap();
     assert!(
         x509_out.status.success(),
         "verify-x509 failed: {}",
-        String::from_utf8_lossy(&x509_out.stdout)
+        String::from_utf8_lossy(&x509_out.stderr)
     );
     let x509_json: serde_json::Value = serde_json::from_slice(&x509_out.stdout).unwrap();
     assert_eq!(x509_json["verdict"], "x509_valid");
-    assert_eq!(x509_json["settlement"], "NOT_VERIFIED");
+    assert_eq!(x509_json["purpose"], "certpic_channel");
 
-    // 3. New `verify-settlement` subcommand queries live Pix settlement through gateway.
-    let e2eid = "E55555555202612131100abcdefghijk";
-    let certpic_fp = [0x33; 32];
-    let native_registry = Arc::new(
-        NativeCertificateRegistry::new(vec![Registration {
-            certificate_sha256: certpic_fp,
-            public_key_sha256: [0x44; 32],
-            purpose: Purpose::CertpicChannel,
-            environment: Environment::Pix,
-            valid_from: now - 100,
-            valid_until: now + 3_600,
-            chain_checked: true,
-            revocation_good_until: Some(now + 1_800),
-            revoked: false,
-        }])
-        .unwrap(),
+    // 2. Spin up local mTLS server for verify-settlement (OAuth2 + GET /pix/{e2eid}) and create-cob (PUT /cob/{txid}).
+    let mut client_roots = RootCertStore::empty();
+    client_roots
+        .add(CertificateDer::from(ca_cert.to_der().unwrap()))
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
+            .build()
+            .unwrap();
+    let server_key_der =
+        PrivateKeyDer::try_from(server_key.to_pkcs8_der().unwrap().as_bytes().to_vec()).unwrap();
+    let server_config = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(
+                vec![CertificateDer::from(server_cert.to_der().unwrap())],
+                server_key_der,
+            )
+            .unwrap(),
     );
-    let native_client = Arc::new(
-        NativeBcbClient::new("https://psp.example.com/pix/v2").with_transport(Arc::new(
-            StubSettlementTransport {
-                e2eid: e2eid.to_string(),
-            },
-        )),
-    );
 
-    let client_sk = EdSigningKey::from_bytes(&[81; 32]);
-    let gw_sk = EdSigningKey::from_bytes(&[82; 32]);
-    let client_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
-        "cli-node",
-        client_sk.verifying_key(),
-        now - 100,
-        now + 3_600,
-    )
-    .unwrap()])
-    .unwrap();
-
-    let gateway = PixGatewayServer::new(
-        PixGatewayConfig {
-            gateway_key_id: "cli-gw".into(),
-            gateway_signing_key: gw_sk.clone(),
-            broker_key_id: "cli-gw".into(),
-            broker_signing_key: gw_sk.clone(),
-            client_keys,
-            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
-            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
-            io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
-            attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
-        },
-        native_client,
-        native_registry,
-    )
-    .unwrap();
+    let e2eid = "E12345678202610231500abcdefghijk";
+    let txid = "7978c0c97ea847e78e8849634473c1f1";
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let gw_addr = listener.local_addr().unwrap();
-    let gw_thread = thread::spawn(move || {
-        gateway.serve_tcp(listener, Some(2)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_thread = thread::spawn(move || {
+        for step in 0..3 {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = ServerConnection::new(server_config.clone()).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 8192];
+            let n = tls.read(&mut buf).unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+
+            let (status_line, body) = match step {
+                0 => {
+                    assert!(req_text.starts_with("POST /oauth/token HTTP/1.1"));
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "access_token": "cli-oauth-token",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        })
+                        .to_string(),
+                    )
+                }
+                1 => {
+                    assert!(req_text.starts_with(&format!("GET /pix/v2/pix/{e2eid} HTTP/1.1")));
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "endToEndId": e2eid,
+                            "txid": txid,
+                            "valor": "125.00",
+                            "horario": "2026-10-23T15:00:00Z",
+                            "chave": "7d9f0335-8dcc-4054-9bf9-0dbd61d36906"
+                        })
+                        .to_string(),
+                    )
+                }
+                _ => {
+                    assert!(req_text.starts_with(&format!("PUT /pix/v2/cob/{txid} HTTP/1.1")));
+                    (
+                        "201 Created",
+                        serde_json::json!({
+                            "calendario": { "criacao": "2026-10-23T15:00:00Z", "expiracao": 3600 },
+                            "txid": txid,
+                            "revisao": 0,
+                            "status": "ATIVA",
+                            "valor": { "original": "125.00" },
+                            "chave": "7d9f0335-8dcc-4054-9bf9-0dbd61d36906"
+                        })
+                        .to_string(),
+                    )
+                }
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tls.write_all(response.as_bytes()).unwrap();
+            tls.flush().unwrap();
+        }
     });
 
-    let settle_out = Command::new(bin)
+    // 3. CLI verify-settlement with OAuth2 + mTLS.
+    let settle_out = Command::new(cli_bin())
         .args([
             "verify-settlement",
             "--e2eid",
             e2eid,
-            "--gateway-tcp",
-            &gw_addr.to_string(),
-            "--client-key-id",
-            "cli-node",
-            "--client-signing-key-hex",
-            &hex::encode(client_sk.to_bytes()),
-            "--gateway-key-id",
-            "cli-gw",
-            "--gateway-pub-hex",
-            &hex::encode(gw_sk.verifying_key().to_bytes()),
+            "--base-url",
+            &format!("https://localhost:{port}/pix/v2"),
+            "--oauth-token-url",
+            &format!("https://localhost:{port}/oauth/token"),
+            "--oauth-client-id",
+            "cli-client",
+            "--oauth-client-secret",
+            "cli-secret",
+            "--now",
+            &now.to_string(),
         ])
+        .arg("--client-cert")
+        .arg(&client_cert_path)
+        .arg("--client-key")
+        .arg(&client_key_path)
+        .arg("--server-ca")
+        .arg(&ca_path)
+        .arg("--ca-bundle")
+        .arg(&ca_path)
+        .arg("--crl")
+        .arg(&crl_path)
         .output()
         .unwrap();
     assert!(
         settle_out.status.success(),
-        "verify-settlement failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&settle_out.stdout),
+        "verify-settlement failed: {}",
         String::from_utf8_lossy(&settle_out.stderr)
     );
     let settle_json: serde_json::Value = serde_json::from_slice(&settle_out.stdout).unwrap();
-    assert_eq!(settle_json["verdict"], "psp_settlement_verified");
-    assert_eq!(settle_json["source"], "psp_gateway");
-    assert_eq!(settle_json["end_to_end_id"], e2eid);
-    assert_eq!(settle_json["valor"], "42.00");
+    assert_eq!(settle_json["verdict"], "psp_settlement_confirmed");
+    assert_eq!(settle_json["source"], "psp_api");
+    assert_eq!(settle_json["settlement"]["endToEndId"], e2eid);
+    assert_eq!(settle_json["settlement"]["valor"], "125.00");
 
-    gw_thread.join().unwrap();
+    // 4. CLI create-cob with PUT /cob/{txid}.
+    let cob_out = Command::new(cli_bin())
+        .args([
+            "create-cob",
+            "--txid",
+            txid,
+            "--amount-cents",
+            "12500",
+            "--chave",
+            "7d9f0335-8dcc-4054-9bf9-0dbd61d36906",
+            "--base-url",
+            &format!("https://localhost:{port}/pix/v2"),
+            "--bearer-token",
+            "cli-oauth-token",
+            "--now",
+            &now.to_string(),
+        ])
+        .arg("--client-cert")
+        .arg(&client_cert_path)
+        .arg("--client-key")
+        .arg(&client_key_path)
+        .arg("--server-ca")
+        .arg(&ca_path)
+        .arg("--ca-bundle")
+        .arg(&ca_path)
+        .arg("--crl")
+        .arg(&crl_path)
+        .output()
+        .unwrap();
+    assert!(
+        cob_out.status.success(),
+        "create-cob failed: {}",
+        String::from_utf8_lossy(&cob_out.stderr)
+    );
+    let cob_json: serde_json::Value = serde_json::from_slice(&cob_out.stdout).unwrap();
+    assert_eq!(cob_json["verdict"], "psp_cob_created");
+    assert_eq!(cob_json["cob"]["txid"], txid);
+
+    server_thread.join().unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
