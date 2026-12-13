@@ -451,4 +451,63 @@ describe('App (Arkhe Preflight Studio)', () => {
     const title = svg!.querySelector(`title#${labelledBy}`);
     expect(title?.textContent?.trim().length).toBeGreaterThan(0);
   });
+
+  it('renders MatTabsModule workflow tabs with tablist, linked tabpanel, roving tabindex, and arrow-key navigation', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App]
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const tablist = el.querySelector<HTMLElement>('[role="tablist"]');
+    expect(tablist).toBeTruthy();
+
+    const tabs = Array.from(el.querySelectorAll<HTMLElement>('[role="tab"]'));
+    expect(tabs.length).toBe(4);
+    expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+    expect(tabs[0].getAttribute('tabindex')).toBe('0');
+    expect(tabs[1].getAttribute('aria-selected')).toBe('false');
+    expect(tabs[1].getAttribute('tabindex')).toBe('-1');
+
+    const panelId = tabs[0].getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+    const panel = el.querySelector<HTMLElement>(`#${panelId}[role="tabpanel"]`);
+    expect(panel).toBeTruthy();
+    expect(panel?.getAttribute('aria-labelledby')).toBe(tabs[0].id);
+
+    // ArrowRight / End / Home roving tabindex
+    tabs[0].focus();
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', keyCode: 39, bubbles: true}));
+    fixture.detectChanges();
+    expect(tabs[1].getAttribute('tabindex')).toBe('0');
+
+    tabs[1].dispatchEvent(new KeyboardEvent('keydown', {key: 'End', keyCode: 35, bubbles: true}));
+    fixture.detectChanges();
+    expect(tabs[3].getAttribute('tabindex')).toBe('0');
+
+    tabs[3].dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', keyCode: 36, bubbles: true}));
+    fixture.detectChanges();
+    expect(tabs[0].getAttribute('tabindex')).toBe('0');
+
+    // Clicking second tab calls setGroup('proofs') and activates proofs tabpanel
+    tabs[1].click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.activeGroup()).toBe('proofs');
+    expect(fixture.componentInstance.activeTab()).toBe('mmr');
+    expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+    const proofsPanelId = tabs[1].getAttribute('aria-controls');
+    expect(proofsPanelId).toBeTruthy();
+    const proofsPanel = el.querySelector<HTMLElement>(`#${proofsPanelId}[role="tabpanel"]`);
+    expect(proofsPanel).toBeTruthy();
+    expect(proofsPanel?.getAttribute('aria-labelledby')).toBe(tabs[1].id);
+  });
 });

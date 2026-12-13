@@ -108,3 +108,29 @@ test('Shared accessibility tokens and stylesheets remove duplicate border overri
   assert.ok(baseCss.includes('.filter:focus-within'), 'base.css must style .filter:focus-within');
   assert.ok(govtechCss.includes('.gov-filters > label:focus-within'), 'govtech.css must style .gov-filters > label:focus-within');
 });
+
+test('Arkhe-Intra adopts Radix UI Tabs in credenciais and Radix UI Dialog in BenchModal and Shell', () => {
+  const credenciais = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  assert.ok(credenciais.includes('@radix-ui/react-tabs'), 'credenciais must import @radix-ui/react-tabs');
+  assert.ok(credenciais.includes('<Tabs.Root'), 'credenciais must render Tabs.Root');
+  assert.ok(credenciais.includes('<Tabs.List'), 'credenciais must render Tabs.List');
+  assert.ok(credenciais.includes('<Tabs.Trigger'), 'credenciais must render Tabs.Trigger');
+  assert.ok(credenciais.includes('<Tabs.Content'), 'credenciais must render Tabs.Content');
+  const activeTabDecls = credenciais.match(/const\s+\[activeTab\s*,\s*setActiveTab\]/g) ?? [];
+  assert.equal(activeTabDecls.length, 1, 'credenciais must declare activeTab state exactly once');
+
+  const benchModal = readFileSync(join(root, 'components/bench-modal.tsx'), 'utf8');
+  assert.ok(benchModal.includes('@radix-ui/react-dialog'), 'BenchModal must import @radix-ui/react-dialog');
+  assert.ok(benchModal.includes('<Dialog.Root'), 'BenchModal must render Dialog.Root');
+  assert.ok(benchModal.includes('<Dialog.Portal'), 'BenchModal must render Dialog.Portal');
+  assert.ok(benchModal.includes('<Dialog.Overlay'), 'BenchModal must render Dialog.Overlay');
+  assert.ok(benchModal.includes('<Dialog.Content'), 'BenchModal must render Dialog.Content');
+  assert.ok(benchModal.includes('<Dialog.Title'), 'BenchModal must render Dialog.Title');
+  assert.ok(benchModal.includes('<Dialog.Close'), 'BenchModal must render Dialog.Close');
+
+  const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(shell.includes('@radix-ui/react-dialog'), 'Shell must import @radix-ui/react-dialog');
+  assert.ok(shell.includes("window.matchMedia('(max-width: 1000px)')"), 'Shell must gate mobile drawer on <=1000px media query');
+  assert.ok(shell.includes('<Dialog.Content'), 'Shell must render mobile #primary-sidebar inside Dialog.Content');
+  assert.ok(shell.includes('<aside id="primary-sidebar"'), 'Shell must keep static <aside> on desktop viewports');
+});

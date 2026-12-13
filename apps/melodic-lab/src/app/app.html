@@ -17,85 +17,38 @@
     <!-- Hero Context Header -->
     <app-case-hero />
 
-    <!-- Navigation Tabs Bar -->
-    <div class="flex items-center justify-between border-b border-slate-800 pb-2 overflow-x-auto text-xs font-mono">
-      <div class="flex items-center space-x-1 sm:space-x-2" role="tablist" [attr.aria-label]="i18n.t('tabs.ariaLabel')">
+    <!-- Navigation Tabs Bar & Tab Panels (Angular Material MatTabsModule) -->
+    <div class="relative">
+      <div class="flex justify-end mb-2 sm:mb-0 sm:absolute sm:right-0 sm:top-1.5 sm:z-10">
+        <!-- Quick Custom Melodic Comparator Button -->
         <button
           type="button"
-          role="tab"
-          [attr.aria-selected]="activeTab() === 'workbench'"
-          (click)="activeTab.set('workbench')"
-          class="flex items-center space-x-2 px-3.5 py-2 rounded-xl transition cursor-pointer font-bold"
-          [class]="activeTab() === 'workbench' ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
+          aria-label="Abrir Comparador de Entrada Personalizada"
+          (click)="openCustomModal()"
+          class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono transition shrink-0 cursor-pointer"
         >
-          <mat-icon class="text-base text-amber-400" aria-hidden="true" svgIcon="graphic_eq"></mat-icon>
-          <span>{{ i18n.t('tabs.workbench') }}</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          [attr.aria-selected]="activeTab() === 'calibration'"
-          (click)="activeTab.set('calibration')"
-          class="flex items-center space-x-2 px-3.5 py-2 rounded-xl transition cursor-pointer font-bold"
-          [class]="activeTab() === 'calibration' ? 'bg-purple-500/15 text-purple-300 border border-purple-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
-        >
-          <mat-icon class="text-base text-purple-400" aria-hidden="true" svgIcon="tune"></mat-icon>
-          <span>{{ i18n.t('tabs.calibration') }}</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          [attr.aria-selected]="activeTab() === 'report'"
-          (click)="activeTab.set('report')"
-          class="flex items-center space-x-2 px-3.5 py-2 rounded-xl transition cursor-pointer font-bold"
-          [class]="activeTab() === 'report' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
-        >
-          <mat-icon class="text-base text-emerald-400" aria-hidden="true" svgIcon="verified"></mat-icon>
-          <span>{{ i18n.t('tabs.report') }}</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          [attr.aria-selected]="activeTab() === 'cases'"
-          (click)="activeTab.set('cases')"
-          class="flex items-center space-x-2 px-3.5 py-2 rounded-xl transition cursor-pointer font-bold"
-          [class]="activeTab() === 'cases' ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
-        >
-          <mat-icon class="text-base text-sky-400" aria-hidden="true" svgIcon="folder_special"></mat-icon>
-          <span>Biblioteca de Casos</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          [attr.aria-selected]="activeTab() === 'youtube'"
-          (click)="activeTab.set('youtube')"
-          class="flex items-center space-x-2 px-3.5 py-2 rounded-xl transition cursor-pointer font-bold"
-          [class]="activeTab() === 'youtube' ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
-        >
-          <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="play_circle_filled"></mat-icon>
-          <span>YouTube Music</span>
+          <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="edit_note"></mat-icon>
+          <span class="hidden sm:inline">Comparador Personalizado</span>
         </button>
       </div>
 
-      <!-- Quick Custom Melodic Comparator Button -->
-      <button
-        type="button"
-        aria-label="Abrir Comparador de Entrada Personalizada"
-        (click)="openCustomModal()"
-        class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono transition ml-2 shrink-0"
+      <mat-tab-group
+        class="melodic-tabs"
+        mat-stretch-tabs="false"
+        animationDuration="0ms"
+        [selectedIndex]="activeTabIndex()"
+        (selectedIndexChange)="onTabIndexChange($event)"
       >
-        <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="edit_note"></mat-icon>
-        <span class="hidden sm:inline">Comparador Personalizado</span>
-      </button>
-    </div>
-
-    <!-- Tab 1: Forensic Workbench -->
-    @if (activeTab() === 'workbench') {
-      <div class="space-y-6">
+        <!-- Tab 1: Forensic Workbench -->
+        <mat-tab>
+          <ng-template mat-tab-label>
+            <span class="melodic-tab-label" data-testid="melodic-tab-workbench">
+              <mat-icon class="text-base text-amber-400" aria-hidden="true" svgIcon="graphic_eq"></mat-icon>
+              <span>{{ i18n.t('tabs.workbench') }}</span>
+            </span>
+          </ng-template>
+          <ng-template matTabContent>
+            <div class="space-y-6 pt-6">
         <!-- Stages 1–5 Multi-stage Architecture -->
         <app-pipeline-stepper />
 
@@ -134,12 +87,20 @@
             Role para carregar referências comparativas do YouTube Music…
           </div>
         }
-      </div>
-    }
+            </div>
+          </ng-template>
+        </mat-tab>
 
-    <!-- Tab 2: Conformal Calibration -->
-    @if (activeTab() === 'calibration') {
-      <div class="space-y-6">
+        <!-- Tab 2: Conformal Calibration -->
+        <mat-tab>
+          <ng-template mat-tab-label>
+            <span class="melodic-tab-label" data-testid="melodic-tab-calibration">
+              <mat-icon class="text-base text-purple-400" aria-hidden="true" svgIcon="tune"></mat-icon>
+              <span>{{ i18n.t('tabs.calibration') }}</span>
+            </span>
+          </ng-template>
+          <ng-template matTabContent>
+            <div class="space-y-6 pt-6">
         @defer {
           <app-calibration-view />
         } @placeholder {
@@ -189,12 +150,20 @@
             }
           </div>
         </div>
-      </div>
-    }
+            </div>
+          </ng-template>
+        </mat-tab>
 
-    <!-- Tab 3: Cryptographic Report & Hashes -->
-    @if (activeTab() === 'report') {
-      <div class="space-y-6">
+        <!-- Tab 3: Cryptographic Report & Hashes -->
+        <mat-tab>
+          <ng-template mat-tab-label>
+            <span class="melodic-tab-label" data-testid="melodic-tab-report">
+              <mat-icon class="text-base text-emerald-400" aria-hidden="true" svgIcon="verified"></mat-icon>
+              <span>{{ i18n.t('tabs.report') }}</span>
+            </span>
+          </ng-template>
+          <ng-template matTabContent>
+            <div class="space-y-6 pt-6">
         @defer {
           <app-report-export-view />
         } @placeholder {
@@ -202,12 +171,20 @@
             Carregando relatório criptográfico…
           </div>
         }
-      </div>
-    }
+            </div>
+          </ng-template>
+        </mat-tab>
 
-    <!-- Tab 4: Benchmark Case Library -->
-    @if (activeTab() === 'cases') {
-      <div class="space-y-4">
+        <!-- Tab 4: Benchmark Case Library -->
+        <mat-tab>
+          <ng-template mat-tab-label>
+            <span class="melodic-tab-label" data-testid="melodic-tab-cases">
+              <mat-icon class="text-base text-sky-400" aria-hidden="true" svgIcon="folder_special"></mat-icon>
+              <span>Biblioteca de Casos</span>
+            </span>
+          </ng-template>
+          <ng-template matTabContent>
+            <div class="space-y-4 pt-6">
         <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
           <div>
             <h3 class="text-base font-bold text-white flex items-center gap-2">
@@ -249,12 +226,20 @@
             }
           </div>
         </div>
-      </div>
-    }
+            </div>
+          </ng-template>
+        </mat-tab>
 
-    <!-- Tab 5: YouTube Music Audio Proof -->
-    @if (activeTab() === 'youtube') {
-      <div class="space-y-6">
+        <!-- Tab 5: YouTube Music Audio Proof -->
+        <mat-tab>
+          <ng-template mat-tab-label>
+            <span class="melodic-tab-label" data-testid="melodic-tab-youtube">
+              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="play_circle_filled"></mat-icon>
+              <span>YouTube Music</span>
+            </span>
+          </ng-template>
+          <ng-template matTabContent>
+            <div class="space-y-6 pt-6">
         @defer {
           <app-youtube-music-explorer />
         } @placeholder {
@@ -262,8 +247,11 @@
             Carregando explorador do YouTube Music…
           </div>
         }
-      </div>
-    }
+            </div>
+          </ng-template>
+        </mat-tab>
+      </mat-tab-group>
+    </div>
   </main>
 
   <!-- Footer -->

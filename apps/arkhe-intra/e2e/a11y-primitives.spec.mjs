@@ -120,4 +120,126 @@ test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, AppLaunch
     const textareaBorder = await page.locator('#pix-receipt').evaluate(el => getComputedStyle(el).borderTopColor);
     expect(contrastRatio(parseRgb(textareaBorder), [255, 255, 255])).toBeGreaterThanOrEqual(3);
   });
+
+  test('credentials tabs use Radix UI Tabs with Arrow, Home, and End navigation and zero hydration warnings', async ({ page }) => {
+    const hydrationErrors = [];
+    page.on('console', msg => {
+      if (msg.type() === 'error' && /hydrat/i.test(msg.text())) {
+        hydrationErrors.push(msg.text());
+      }
+    });
+
+    await loginAs(page, 'owner');
+    await page.goto('/credenciais');
+
+    const tablist = page.getByRole('tablist', { name: 'Abas de credenciais' });
+    await expect(tablist).toBeVisible();
+
+    const humanTab = page.getByRole('tab', { name: 'Identidade humana' });
+    const apiKeysTab = page.getByRole('tab', { name: 'Chaves de API' });
+
+    await expect(humanTab).toHaveAttribute('aria-selected', 'true');
+    await expect(apiKeysTab).toHaveAttribute('aria-selected', 'false');
+
+    const humanPanelId = await humanTab.getAttribute('aria-controls');
+    expect(humanPanelId).toBeTruthy();
+    await expect(page.locator(`#${humanPanelId}[role="tabpanel"]`)).toBeVisible();
+
+    // Focus tab and verify roving tabindex + ArrowRight moves focus & activates second tab
+    await humanTab.focus();
+    await expect(humanTab).toHaveAttribute('tabindex', '0');
+    await expect(apiKeysTab).toHaveAttribute('tabindex', '-1');
+    await page.keyboard.press('ArrowRight');
+    await expect(apiKeysTab).toBeFocused();
+    await expect(apiKeysTab).toHaveAttribute('tabindex', '0');
+    await expect(humanTab).toHaveAttribute('tabindex', '-1');
+    await expect(apiKeysTab).toHaveAttribute('aria-selected', 'true');
+    const apiPanelId = await apiKeysTab.getAttribute('aria-controls');
+    expect(apiPanelId).toBeTruthy();
+    await expect(page.locator(`#${apiPanelId}[role="tabpanel"]`)).toBeVisible();
+
+    // Home returns to first tab
+    await page.keyboard.press('Home');
+    await expect(humanTab).toBeFocused();
+    await expect(humanTab).toHaveAttribute('aria-selected', 'true');
+
+    // End moves to last tab
+    await page.keyboard.press('End');
+    await expect(apiKeysTab).toBeFocused();
+    await expect(apiKeysTab).toHaveAttribute('aria-selected', 'true');
+
+    // ArrowLeft returns to first tab
+    await page.keyboard.press('ArrowLeft');
+    await expect(humanTab).toBeFocused();
+    await expect(humanTab).toHaveAttribute('aria-selected', 'true');
+
+    expect(hydrationErrors).toEqual([]);
+  });
+
+  test('BenchModal traps focus and restores focus to its trigger on Escape close', async ({ page }) => {
+    await loginAs(page, 'owner');
+    await page.goto('/bancada/politica');
+
+    const openBtn = page.getByRole('button', { name: 'Abrir função' });
+    await expect(openBtn).toBeVisible();
+    await openBtn.focus();
+    await openBtn.click();
+
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    const labelledBy = await dialog.getAttribute('aria-labelledby');
+    expect(labelledBy).toBeTruthy();
+    await expect(page.locator(`#${labelledBy}`)).toBeVisible();
+
+    // Focus must move inside the dialog
+    const focusInsideDialog = await dialog.evaluate(el => el.contains(document.activeElement));
+    expect(focusInsideDialog).toBe(true);
+
+    // Escape closes dialog and restores focus to the trigger button
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(openBtn).toBeFocused();
+  });
+
+  test('Shell renders #primary-sidebar in a modal drawer on mobile (<=1000px) and as static aside on desktop', async ({ page }) => {
+    const hydrationErrors = [];
+    page.on('console', msg => {
+      if (msg.type() === 'error' && /hydrat/i.test(msg.text())) {
+        hydrationErrors.push(msg.text());
+      }
+    });
+
+    await loginAs(page, 'owner');
+
+    // Desktop viewport (>1000px): static <aside id="primary-sidebar">
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await expect(page.locator('aside#primary-sidebar')).toBeVisible();
+
+    // Mobile viewport (<=1000px): modal dialog drawer with focus trap and focus return
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    await expect(page.locator('aside#primary-sidebar')).toHaveCount(0);
+
+    const toggleBtn = page.locator('button.mobile-menu');
+    await expect(toggleBtn).toBeVisible();
+    await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    await toggleBtn.focus();
+    await toggleBtn.click();
+
+    const drawer = page.locator('#primary-sidebar[role="dialog"]');
+    await expect(drawer).toBeVisible();
+    await expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+
+    const focusInsideDrawer = await drawer.evaluate(el => el.contains(document.activeElement));
+    expect(focusInsideDrawer).toBe(true);
+
+    // Escape closes drawer and returns focus to the mobile menu toggle button
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+    await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(toggleBtn).toBeFocused();
+
+    expect(hydrationErrors).toEqual([]);
+  });
 });

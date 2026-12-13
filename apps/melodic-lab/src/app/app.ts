@@ -1,5 +1,6 @@
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
+import { MatTabsModule } from '@angular/material/tabs';
 import { Header } from './components/header';
 import { CaseHero } from './components/case-hero';
 import { PipelineStepper } from './components/pipeline-stepper';
@@ -20,6 +21,7 @@ import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     MatIconModule,
+    MatTabsModule,
     Header,
     CaseHero,
     PipelineStepper,
@@ -40,7 +42,16 @@ export class App {
   readonly i18n = inject(I18nService);
   private readonly dialog = inject(NativeDialogService);
 
+  readonly tabOrder = ['workbench', 'calibration', 'report', 'cases', 'youtube'] as const;
   readonly activeTab = signal<'workbench' | 'calibration' | 'report' | 'cases' | 'youtube'>('workbench');
+  readonly activeTabIndex = computed(() => this.tabOrder.indexOf(this.activeTab()));
+
+  onTabIndexChange(index: number): void {
+    const nextTab = this.tabOrder[index];
+    if (nextTab) {
+      this.activeTab.set(nextTab);
+    }
+  }
 
   async openScriptModal(): Promise<NativeDialogRef<void>> {
     const { ScriptViewerModal, SCRIPT_VIEWER_DIALOG_TITLE_ID } = await import(

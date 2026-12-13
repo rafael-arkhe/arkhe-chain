@@ -38,6 +38,61 @@ describe('Melodic Lab Accessibility', () => {
     dialog?.closeAll();
   });
 
+  describe('Angular Material MatTabsModule navigation', () => {
+    it('renders tablist, tabs, linked tabpanel, roving tabindex, and switches tabs via keyboard and selection', async () => {
+      await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const tablist = el.querySelector<HTMLElement>('[role="tablist"]');
+      expect(tablist).toBeTruthy();
+
+      const tabs = Array.from(el.querySelectorAll<HTMLElement>('[role="tab"]'));
+      expect(tabs.length).toBe(5);
+      expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+      expect(tabs[0].getAttribute('tabindex')).toBe('0');
+      expect(tabs[1].getAttribute('aria-selected')).toBe('false');
+      expect(tabs[1].getAttribute('tabindex')).toBe('-1');
+
+      const controlledPanelId = tabs[0].getAttribute('aria-controls');
+      expect(controlledPanelId).toBeTruthy();
+      const activePanel = el.querySelector<HTMLElement>(`#${controlledPanelId}[role="tabpanel"]`);
+      expect(activePanel).toBeTruthy();
+      expect(activePanel?.getAttribute('aria-labelledby')).toBe(tabs[0].id);
+
+      // Keyboard navigation: ArrowRight moves focus to second tab, End moves to last, Home moves to first
+      tabs[0].focus();
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', keyCode: 39, bubbles: true }));
+      fixture.detectChanges();
+      expect(tabs[1].getAttribute('tabindex')).toBe('0');
+
+      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', keyCode: 35, bubbles: true }));
+      fixture.detectChanges();
+      expect(tabs[4].getAttribute('tabindex')).toBe('0');
+
+      tabs[4].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', keyCode: 36, bubbles: true }));
+      fixture.detectChanges();
+      expect(tabs[0].getAttribute('tabindex')).toBe('0');
+
+      // Clicking second tab updates activeTab signal and links its tabpanel
+      tabs[1].click();
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      expect(fixture.componentInstance.activeTab()).toBe('calibration');
+      expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+      const calibrationPanelId = tabs[1].getAttribute('aria-controls');
+      expect(calibrationPanelId).toBeTruthy();
+      const calibrationPanel = el.querySelector<HTMLElement>(`#${calibrationPanelId}[role="tabpanel"]`);
+      expect(calibrationPanel).toBeTruthy();
+      expect(calibrationPanel?.getAttribute('aria-labelledby')).toBe(tabs[1].id);
+    });
+  });
+
   describe('Native <dialog> modals', () => {
     it('opens CustomBenchmarkModal in native <dialog> with ARIA attributes, Escape dismissal, and focus restoration', async () => {
       await TestBed.configureTestingModule({ imports: [App] }).compileComponents();

@@ -1,6 +1,7 @@
 import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild} from '@angular/core';
 import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
+import {MatTabsModule} from '@angular/material/tabs';
 import {
   ArkheLedger,
   GoldenVectorResult,
@@ -53,7 +54,7 @@ export interface MmrEdgeVisual {
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
-  imports: [CommonModule, MatIconModule, AccessibleFileUploadComponent, AccessibleDialogComponent],
+  imports: [CommonModule, MatIconModule, MatTabsModule, AccessibleFileUploadComponent, AccessibleDialogComponent],
   templateUrl: './app.html',
   styleUrl: './app.css',
   host: {
@@ -82,6 +83,7 @@ export class App {
   readonly selectedScenarioId = signal<string>('valid-release');
 
   // Active configurations
+  readonly navGroups: readonly NavGroup[] = ['verification', 'proofs', 'solana', 'tools'];
   readonly activeTab = signal<NavTab>('cockpit');
   readonly activeGroup = computed<NavGroup>(() => {
     const tab = this.activeTab();
@@ -90,6 +92,7 @@ export class App {
     if (tab === 'solana') return 'solana';
     return 'tools';
   });
+  readonly activeGroupIndex = computed<number>(() => this.navGroups.indexOf(this.activeGroup()));
   readonly mode = signal<VerificationMode>('release');
   readonly requireTrustPolicy = signal<'none' | TrustPolicy>('none');
   readonly online = signal<boolean>(false);
@@ -398,6 +401,13 @@ export class App {
 
   setGroup(group: NavGroup) {
     this.activeTab.set(this.lastTabByGroup[group]);
+  }
+
+  onGroupIndexChange(index: number) {
+    const group = this.navGroups[index];
+    if (group) {
+      this.setGroup(group);
+    }
   }
 
   setTab(tab: NavTab) {
