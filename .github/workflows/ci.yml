@@ -392,7 +392,9 @@ jobs:
         with: {python-version: "3.12"}
       - run: python scripts/check_ai_release.py
       - run: cargo test -p arkhe-rag --test adversarial --locked
+      - run: cargo test -p arkhe-rag --test behavioral_adversarial --locked
       - run: cargo test -p arkhe-ollama --test client --locked
+      - run: cargo test -p arkhe-ollama --test behavioral_adversarial --locked
 
   ptbr-localization:
     name: pt-BR Localization Validation
