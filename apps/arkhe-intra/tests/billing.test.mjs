@@ -226,49 +226,80 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
     ['login'],
   );
   const cookie = login.headers.get('set-cookie').split(';')[0];
+  const state = await handle(new Request(`${base}/api/billing`, { headers: { Cookie: cookie } }), ['billing']);
+  assert.equal(state.status, 200);
+  assert.equal((await state.json()).tenantId, 'test-tenant');
 
+  // Non-owner sessions must receive HTTP 403 on /api/billing/usage and /api/billing/invoices.
+  const authorCred = creds.find(row => row.email.startsWith('author@'));
+  assert.ok(authorCred, 'author fixture credential required');
+  const authorLogin = await handle(new Request(`${base}/api/login`, { method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' }, body: JSON.stringify(authorCred) }), ['login']);
+  const authorCookie = authorLogin.headers.get('set-cookie').split(';')[0];
+  const authorUsage = await handle(new Request(`${base}/api/billing/usage`, { headers: { Cookie: authorCookie } }), ['billing', 'usage']);
+  assert.equal(authorUsage.status, 403);
+  const authorInvoices = await handle(new Request(`${base}/api/billing/invoices`, { headers: { Cookie: authorCookie } }), ['billing', 'invoices']);
+  assert.equal(authorInvoices.status, 403);
+
+  // Owner session reads cycle-windowed usage (including recorded usage-rest-001 batch) and paginated invoices.
+  const usageRes = await handle(new Request(`${base}/api/billing/usage?granularity=day`, { headers: { Cookie: cookie } }), ['billing', 'usage']);
+  assert.equal(usageRes.status, 200);
+  const usageBody = await usageRes.json();
+  assert.equal(usageBody.schema, 'arkhe-billing-usage/v1');
+  assert.equal(usageBody.source, 'local');
+  assert.equal(usageBody.tenantId, 'test-tenant');
+  assert.equal(usageBody.totalUnits, 2);
+  assert.equal(usageBody.buckets.length, 1);
+
+  const invRes = await handle(new Request(`${base}/api/billing/invoices?limit=1`, { headers: { Cookie: cookie } }), ['billing', 'invoices']);
+  assert.equal(invRes.status, 200);
+  const invBody = await invRes.json();
+  assert.equal(invBody.schema, 'arkhe-billing-invoices/v1');
+  assert.equal(invBody.source, 'local');
+  assert.equal(invBody.invoices.length, 1);
+  assert.equal(invBody.hasMore, true);
+  assert.ok(invBody.nextCursor);
+
+  const invPage2 = await handle(new Request(`${base}/api/billing/invoices?limit=1&cursor=${encodeURIComponent(invBody.nextCursor)}`, { headers: { Cookie: cookie } }), ['billing', 'invoices']);
+  assert.equal(invPage2.status, 200);
+  const invBody2 = await invPage2.json();
+  assert.equal(invBody2.invoices.length, 1);
+  assert.notEqual(invBody2.invoices[0].id, invBody.invoices[0].id);
+
+  // Cloud proxy mode forwards usage and invoice reads when ARKHE_BILLING_API_URL is configured.
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async url => {
-    if (url.endsWith('/v1/billing/account')) {
+  process.env.ARKHE_BILLING_API_URL = 'https://billing.arkhe.test';
+  process.env.ARKHE_BILLING_API_TOKEN = 'tok_test_cloud';
+  const proxiedUrls = [];
+  globalThis.fetch = async (url, options) => {
+    proxiedUrls.push({ url: String(url), auth: options.headers.Authorization, tenant: options.headers['X-Arkhe-Tenant'] });
+    if (String(url).includes('/v1/billing/usage')) {
       return Response.json({
-        schema: 'arkhe-billing-account/v1',
-        tenant_id: 'org-acme-br',
-        stripe_customer_id: 'cus_acme_1',
-        stripe_subscription_id: 'sub_acme_1',
-        plan_tier: 'pro',
-        status: 'trialing',
-        anchoring_allowed: true,
-        updated_at: '2026-12-13T10:00:00Z',
+        schema: 'arkhe-billing-usage/v1', tenant_id: 'test-tenant', plan_tier: 'pro', plan_name: 'Pro', status: 'active',
+        granularity: 'day', from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z', currency: 'USD',
+        total_units: 68420, included_units: 100000, overage_units: 0, quota_utilization_pct: 68.42,
+        monthly_base_minor: 29900, unit_price_minor: 15, overage_cost_minor: 0, estimated_cost_minor: 29900,
+        buckets: [{ bucket: '2026-12-01', units: 68420 }],
       });
     }
-    if (url.endsWith('/v1/billing/plans')) {
-      return Response.json({
-        schema: 'arkhe-billing-plans/v1',
-        plans: [{ tier: 'pro', name: 'Pro', description: 'Pro', billing_mode: 'subscription', currencies: ['USD', 'BRL'] }],
-      });
-    }
-    return Response.json({ error: 'unexpected' }, { status: 404 });
+    return Response.json({
+      schema: 'arkhe-billing-invoices/v1', tenant_id: 'test-tenant', has_more: false, next_cursor: null,
+      invoices: [{ stripe_invoice_id: 'in_cloud_1', status: 'paid', currency: 'USD', total_minor: 29900, settled_at: '2026-12-05T12:00:00Z', updated_at: '2026-12-05T12:00:00Z' }],
+    });
   };
-
   try {
-    const stateResp = await handle(
-      new Request(`${base}/api/billing`, { headers: { Cookie: cookie } }),
-      ['billing'],
-    );
-    assert.equal(stateResp.status, 200);
-    const stateJson = await stateResp.json();
-    assert.equal(stateJson.tenantId, 'org-acme-br');
-    assert.equal(stateJson.anchoringAllowed, true);
-
-    const plansResp = await handle(
-      new Request(`${base}/api/billing/plans`, { headers: { Cookie: cookie } }),
-      ['billing', 'plans'],
-    );
-    assert.equal(plansResp.status, 200);
-    const plansJson = await plansResp.json();
-    assert.equal(plansJson.plans.length, 1);
-    assert.equal(plansJson.plans[0].tier, 'pro');
+    const cloudUsage = await (await handle(new Request(`${base}/api/billing/usage?from=2026-12-01&to=2026-12-31`, { headers: { Cookie: cookie } }), ['billing', 'usage'])).json();
+    assert.equal(cloudUsage.source, 'cloud');
+    assert.equal(cloudUsage.totalUnits, 68420);
+    assert.equal(cloudUsage.quotaUtilizationPct, 68.42);
+    const cloudInv = await (await handle(new Request(`${base}/api/billing/invoices?limit=10`, { headers: { Cookie: cookie } }), ['billing', 'invoices'])).json();
+    assert.equal(cloudInv.source, 'cloud');
+    assert.equal(cloudInv.invoices[0].id, 'in_cloud_1');
+    assert.equal(proxiedUrls.length, 2);
+    assert.equal(proxiedUrls[0].auth, 'Bearer tok_test_cloud');
+    assert.equal(proxiedUrls[0].tenant, 'test-tenant');
   } finally {
     globalThis.fetch = originalFetch;
+    delete process.env.ARKHE_BILLING_API_URL;
+    delete process.env.ARKHE_BILLING_API_TOKEN;
   }
 });

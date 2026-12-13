@@ -343,6 +343,16 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self
     }
 
+    /// Constrói um `ContainmentGate` tipado com `AgiGateBinding` explícito e
+    /// verificador externo de capacidade (`CapabilityChecker`).
+    pub fn with_agi_gate_and_capability_checker(
+        resolver: R,
+        agi_gate: agi_gate::AgiGateBinding,
+        checker: Arc<dyn CapabilityChecker>,
+    ) -> Self {
+        Self::with_agi_gate(resolver, agi_gate).with_capability_checker(checker)
+    }
+
     /// Construct a `ContainmentGate` observing an externally-enforced halted safety plane state.
     /// The state is immutable in-process; `arkhe-kernel` cannot mutate or disable safety.
     pub fn new_halted(resolver: R) -> Self {
@@ -610,6 +620,19 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "emergency stop".into(),
             };
         }
+        if let Err(err) = self.agi_gate.ensure_available() {
+            return AuthorizationDecision::Reject {
+                reason: format!("AGI formal gate rejected: {err}"),
+            };
+        }
+        if let Some(worker) = worker_record {
+            let derived = agi_gate::AgiAuthorizationMetrics::from_admitted_worker(worker);
+            if let Err(err) = self.agi_gate.check(&derived) {
+                return AuthorizationDecision::Reject {
+                    reason: format!("AGI formal gate rejected: {err}"),
+                };
+            }
+        }
         // A caller-supplied record is not proof of admission. All protected
         // intent types must use the evidence-reader path, including future types.
         if classify(&intent.intent_type) == Classification::Protected {
@@ -712,6 +735,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence: &E,
         agi_check: &wasm_verifier::AgiInvariantCheck,
+        metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
         if let Err(err) = &self.matrix_completeness {
             return AuthorizationDecision::Reject {
@@ -738,7 +762,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 ),
             };
         }
-        self.authorize_admitted(intent, worker, policy, evidence)
+        self.authorize_admitted_with_metrics(intent, worker, policy, evidence, metrics)
             .await
     }
 

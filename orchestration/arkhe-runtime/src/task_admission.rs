@@ -145,7 +145,7 @@ where
         .with_state(Arc::new(TaskRouteState {
             endpoint,
             safety_state,
-            agi_gate: AgiGateBinding::from_env_if_configured(),
+            agi_gate: AgiGateBinding::from_env_strict(),
         }))
 }
 
@@ -412,11 +412,12 @@ where
     )
     .with_agi_gate_binding(state.agi_gate.clone());
     match gate
-        .authorize_admitted(
+        .authorize_admitted_with_metrics(
             &admission.intent,
             &admission.analysis,
             &binding,
             e.store.as_ref(),
+            &agi_metrics,
         )
         .await
     {

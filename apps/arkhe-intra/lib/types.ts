@@ -4,35 +4,46 @@ export type Document = { id: string; title: string; body: string; department: st
 export type Dashboard = { documents: Document[]; tasks: Document[]; counts: { documents: number; published: number; pending: number; events: number }; auditIntegrity: boolean; rekorConfigured: boolean };
 export type AuditEvent = { seq: number; previous: string; hash: string; event: { at: string; actor: string; action: string; documentId: string; details: Record<string, unknown> } };
 export const stateNames: Record<string, string> = { draft: 'Rascunho', review: 'Em revisão', reviewed: 'Revisado', approved: 'Aprovado', anchoring: 'Reconciliação pendente', published: 'Publicado' };
-export type BillingPlan = {
-  tier: 'starter' | 'pro' | 'enterprise' | string;
-  name: string;
-  description: string;
-  billing_mode: string;
-  currencies: string[];
-  stripe_price_id?: string | null;
-};
-export type BillingPlansResponse = {
+export type BillingUsageBucket = { bucket: string; units: number };
+export type BillingUsageResponse = {
   schema: string;
-  mode?: 'cloud-gateway' | 'offline-bypass';
-  plans: BillingPlan[];
-};
-export type BillingAccountState = {
-  mode: 'cloud-gateway' | 'offline-bypass';
-  enforced: boolean;
-  tenantId: string | null;
-  customerId: string | null;
-  subscriptionId: string | null;
+  source: 'local' | 'cloud';
+  tenantId: string;
   plan: string | null;
+  planName: string | null;
   status: string;
   anchoringAllowed: boolean;
-  updatedAt: string | null;
+  customerId: string | null;
+  granularity: 'day' | 'month';
+  from: string;
+  to: string;
+  currency: string;
+  totalUnits: number;
+  includedUnits: number;
+  overageUnits: number;
+  quotaUtilizationPct: number;
+  monthlyBaseMinor: number;
+  unitPriceMinor: number;
+  overageCostMinor: number;
+  estimatedCostMinor: number;
+  buckets: BillingUsageBucket[];
 };
-export type BillingSessionResponse = {
+export type BillingInvoiceRow = {
   id: string;
-  sessionId: string;
-  url: string;
-  stripeCustomerId: string | null;
-  planTier?: string;
-  tenantId: string | null;
+  status: string;
+  currency: string;
+  totalMinor: number;
+  createdAt: string | null;
+  dueDate: string | null;
+  settledAt: string | null;
+  periodStart: string | null;
+  periodEnd: string | null;
+};
+export type BillingInvoicesResponse = {
+  schema: string;
+  source: 'local' | 'cloud';
+  tenantId: string;
+  invoices: BillingInvoiceRow[];
+  nextCursor: string | null;
+  hasMore: boolean;
 };

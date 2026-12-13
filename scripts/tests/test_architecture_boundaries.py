@@ -198,6 +198,18 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             self.assertTrue(any("Espelho OS (AGPL-3.0-only)" in e for e in errors), errors)
             self.assertTrue(any("arkhe-os-wormgraph" in e for e in errors), errors)
 
+            # Declaring os as a canonical git submodule pointing to rafael-arkhe/arkhe-os is allowed
+            (root / ".gitmodules").write_text(
+                '[submodule "os"]\n'
+                "\tpath = os\n"
+                "\turl = https://github.com/rafael-arkhe/arkhe-os.git\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                validate_repository(root, "rafael-arkhe/arkhe-chain", registry_path),
+                [],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

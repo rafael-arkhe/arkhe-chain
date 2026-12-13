@@ -613,7 +613,6 @@ dependencies = [
 name = "arkhe-kernel"
 version = "0.1.0"
 dependencies = [
- "arkhe-agent",
  "arkhe-agi-lean-bridge",
  "arkhe-core",
  "arkhe-gate",
