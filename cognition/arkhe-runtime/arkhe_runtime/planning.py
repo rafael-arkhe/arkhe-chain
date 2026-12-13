@@ -76,10 +76,11 @@ class PlanningCore:
         discount: float,
         transition_model=None,
         action_embeddings: dict | None = None,
-    ) -> tuple[float, float]:
+    ) -> tuple[float, float, list[float]]:
         p_stress_0 = float(np.clip(np.mean(np.abs(latent)), 0.0, 1.0))
         immediate = self._one_step_utility(action, p_stress_0)
         total = immediate
+        rollout_utilities = [float(immediate)]
         cur_latent = latent
         cur_action_name = action["name"]
 
@@ -98,10 +99,11 @@ class PlanningCore:
                 key=lambda cand: self._one_step_utility(cand, p_stress),
             )
             step_utility = self._one_step_utility(best_next, p_stress)
+            rollout_utilities.append(float(step_utility))
             total += (discount**depth) * step_utility
             cur_action_name = best_next["name"]
 
-        return float(total), float(immediate)
+        return float(total), float(immediate), rollout_utilities
 
     def generate_plans(
         self,
@@ -123,7 +125,7 @@ class PlanningCore:
         )
         plans = []
         for action in available:
-            expected, immediate = self._rollout_utility(
+            expected, immediate, rollout_utilities = self._rollout_utility(
                 action,
                 available,
                 latent,
@@ -139,6 +141,7 @@ class PlanningCore:
                     "immediate_utility": float(immediate),
                     "probability_stress": latent_intensity,
                     "rollout_horizon": effective_horizon,
+                    "rollout_utilities": rollout_utilities,
                 }
             )
         plans.sort(key=lambda item: item["expected_utility"], reverse=True)

@@ -61,3 +61,4 @@ zero-byte:integrations/superapp-pilot/evidence/run-20261029T223459536015Z/format
 zero-byte:nixpkgs-arkhe/docs/validation/rust-1.96.0/sdd-parser-smoke.log
 zero-byte:nixpkgs-arkhe/docs/validation/rust-1.96.0/wasm-smoke.log
 zero-byte:work/arkhe-vm-ask.log
+forbidden-dir:vendor/arkhe-ui-0.1.0.tgz

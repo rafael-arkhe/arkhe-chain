@@ -8,7 +8,7 @@ import {
   ArkheTopbar,
   resolveSurfaceUrls,
   userInitials,
-} from '@arkhe/design-system';
+} from '@arkhe/ui';
 import { api } from '@intra/lib/client';
 import type { User } from '@intra/lib/types';
 

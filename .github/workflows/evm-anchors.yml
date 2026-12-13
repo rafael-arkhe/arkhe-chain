@@ -5,7 +5,7 @@ on:
     paths:
       - 'integrations/afir-anchor-evm/**'
       - 'integrations/quasar-anchor/**'
-      - 'architecture-registry.toml'
+      - 'integrations/agievm-core/**'
       - '.github/workflows/evm-anchors.yml'
       - '.github/workflows/reusable-foundry-ci.yml'
   push:
@@ -14,7 +14,7 @@ on:
     paths:
       - 'integrations/afir-anchor-evm/**'
       - 'integrations/quasar-anchor/**'
-      - 'architecture-registry.toml'
+      - 'integrations/agievm-core/**'
       - '.github/workflows/evm-anchors.yml'
       - '.github/workflows/reusable-foundry-ci.yml'
   workflow_dispatch:
@@ -27,20 +27,31 @@ permissions:
   contents: read
 
 jobs:
-  afir-anchor-evm:
-    name: Build & Test integrations/afir-anchor-evm
-    uses: ./.github/workflows/reusable-foundry-ci.yml
-    with:
-      working_directory: integrations/afir-anchor-evm
-      forge_build_args: "--force"
-      forge_test_args: "-vv"
-      timeout_minutes: 15
+  foundry-build-and-test:
+    name: Build & Test EVM Anchor Contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-  quasar-anchor:
-    name: Build & Test integrations/quasar-anchor
-    uses: ./.github/workflows/reusable-foundry-ci.yml
-    with:
-      working_directory: integrations/quasar-anchor
-      forge_build_args: "--force"
-      forge_test_args: "-vv"
-      timeout_minutes: 15
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Build and test integrations/afir-anchor-evm
+        working-directory: integrations/afir-anchor-evm
+        run: |
+          forge build --force
+          forge test -vv
+
+      - name: Build and test integrations/quasar-anchor
+        working-directory: integrations/quasar-anchor
+        run: |
+          forge build --force
+          forge test -vv
+
+      - name: Build and test integrations/agievm-core
+        working-directory: integrations/agievm-core
+        run: |
+          forge build --force
+          forge test -vv

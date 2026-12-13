@@ -12,6 +12,7 @@ on:
       - "p2p/services/omninode/**"
       - "p2p/scripts/**"
       - "architecture-registry.toml"
+      - ".github/actions/setup-foundry/**"
       - ".github/workflows/p2p-zk-contracts.yml"
       - ".github/workflows/reusable-foundry-ci.yml"
   pull_request:
@@ -25,6 +26,7 @@ on:
       - "p2p/services/omninode/**"
       - "p2p/scripts/**"
       - "architecture-registry.toml"
+      - ".github/actions/setup-foundry/**"
       - ".github/workflows/p2p-zk-contracts.yml"
       - ".github/workflows/reusable-foundry-ci.yml"
 
@@ -38,12 +40,20 @@ permissions:
 jobs:
   foundry-contracts:
     name: Foundry Contracts & Golden SP1 Groth16 Gas Guard
-    uses: ./.github/workflows/reusable-foundry-ci.yml
-    with:
-      working_directory: p2p/contracts
-      run_build: false
-      forge_test_args: '-vv --gas-report --match-path test/ArkheZkVerifier.t.sol --skip "InferenceAttestation" --skip "Governance" --skip "PaymentChannel"'
-      timeout_minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Run Golden SP1 Groth16 Foundry tests and gas report
+        working-directory: p2p/contracts
+        run: forge test -vv --gas-report --match-path test/ArkheZkVerifier.t.sol --skip "InferenceAttestation" --skip "Governance" --skip "PaymentChannel"
 
   zkvm-guest:
     name: Deterministic SP1 zkVM Guest, ELF Hash & Prover Host

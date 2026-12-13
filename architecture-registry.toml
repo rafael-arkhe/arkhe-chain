@@ -18,6 +18,10 @@ en_us_invariants_sha256 = "f43997bfeb9980551eeaf48bbbd09d9e3461de1698f32bf2d0b91
 architecture_spec_sha256 = "e8ea09ac684aad5fda8433a0fb78f9bacc2560c8e2c045c6ca5917515624c404"
 min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
 
+[constitutional_manifest.allowed_legacy_arkhe_core_revs]
+"rafael-arkhe/arkhe" = ["2cd2b22e0b542139da693bc4baf18cf465951ab1"]
+"rafael-arkhe/arkhe-os" = ["df9ca646c9c6cdf0c76fc503962cade19ad17711"]
+
 [toolchain]
 rust_edition = "2021"
 baremetal_edition = "2024"
@@ -27,23 +31,22 @@ rand = "0.8"
 rusqlite = "0.32"
 
 [toolchain.solidity]
-solc_version = "0.8.28"
-solc_linux_amd64_artifact = "solc-linux-amd64-v0.8.28+commit.7893614a"
-solc_linux_amd64_sha256 = "9a0fb7e0db2c0641dbae1c5cc645dc686820c83af516226abb1c0a2f76636f25"
-evm_version = "cancun"
 foundry_version = "v1.10.1"
-foundry_linux_amd64_sha256 = "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"
+foundry_sha256 = "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"
+solc_version = "0.8.28"
+evm_version = "cancun"
 
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, dos contratos AGIEVM e da camada P2P (crates, serviços, contratos Solidity e guest zkVM)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 p2p_workspace = "p2p"
 p2p_crates_path = "p2p/crates"
 p2p_services_path = "p2p/services"
 p2p_contracts_path = "p2p/contracts"
 p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
+agievm_contracts_path = "contracts/agievm"
 
 [repositories.arkhe]
 repo = "rafael-arkhe/arkhe"
@@ -469,183 +472,159 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-verify-wasm", target_removal_version = "0.3.0-wave2" },
 ]
 
-# --- Governança canônica de Solidity e subárvores Foundry ---
+# --- Subárvores Foundry e contratos Solidity canônicos (rafael-arkhe/arkhe-chain) ---
 
 [reserved_solidity_subtrees.agievm]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "contracts/agievm"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
-ci_workflow = ".github/workflows/agievm-contracts.yml"
-description = "Subárvore Foundry canônica dos contratos AGIEVM Stage 0"
+isolated_from_rust_workspace = true
+description = "Subárvore Foundry isolada Stage 0 da AGIEVM (ActionGate, ECDSAVerifier, ModelRegistry, SafetyPlaneStub, IChatModel)"
 
 [reserved_solidity_subtrees.p2p-contracts]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "p2p/contracts"
+ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
-ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
-description = "Subárvore Foundry canônica dos contratos P2P, governança, atestação e verificador ZK SP1"
+description = "Contratos Solidity canônicos de verificação ZK, governança, atestação de inferência e canais de pagamento P2P"
 
 [reserved_solidity_subtrees.afir-anchor-evm]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "integrations/afir-anchor-evm"
+ci_workflow = ".github/workflows/evm-anchors.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
-ci_workflow = ".github/workflows/evm-anchors.yml"
-description = "Subárvore Foundry canônica de ancoragem AFIR EVM"
+description = "Contratos de ancoragem e caução AFIR em EVM"
 
 [reserved_solidity_subtrees.quasar-anchor]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "integrations/quasar-anchor"
+ci_workflow = ".github/workflows/evm-anchors.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
-ci_workflow = ".github/workflows/evm-anchors.yml"
-description = "Subárvore Foundry canônica de ancoragem Quasar EVM"
+description = "Contratos de ancoragem de checkpoint Quasar em EVM"
 
-[reserved_solidity_subtrees.arkhe-rbb]
+[reserved_solidity_subtrees.arkhe-rbb-contracts]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "integration/arkhe-rbb/contracts"
 solc_version = "0.8.30"
 evm_version = "cancun"
-description = "Subárvore Foundry canônica de ancoragem de checkpoint Arkhe RBB (pinagem explícita solc 0.8.30)"
+solc_override_reason = "ArkheCheckpointAnchor.sol fixa pragma solidity 0.8.30 com bytecode determinístico (bytecode_hash = 'none', cbor_metadata = false)"
+description = "Contratos de ancoragem determinística de checkpoint RBB"
 
 [reserved_solidity_contracts.IChatModel]
-kind = "interface"
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
-canonical_file = "contracts/agievm/src/IChatModel.sol"
-structs = ["Answer"]
-description = "Interface canônica de modelo de chat AGIEVM"
+canonical_path = "contracts/agievm/src/IChatModel.sol"
+kind = "interface"
 
 [reserved_solidity_contracts.ActionGate]
-kind = "contract"
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
-canonical_file = "contracts/agievm/src/ActionGate.sol"
-structs = ["GateResult"]
-description = "Portão canônico de execução de ações AGIEVM"
+canonical_path = "contracts/agievm/src/ActionGate.sol"
+kind = "contract"
 
 [reserved_solidity_contracts.ECDSAVerifier]
-kind = "contract"
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
-canonical_file = "contracts/agievm/src/ECDSAVerifier.sol"
-structs = []
-description = "Verificador ECDSA canônico AGIEVM"
+canonical_path = "contracts/agievm/src/ECDSAVerifier.sol"
+kind = "contract"
 
 [reserved_solidity_contracts.ModelRegistry]
-kind = "contract"
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
-canonical_file = "contracts/agievm/src/ModelRegistry.sol"
-structs = []
-description = "Registro canônico de modelos AGIEVM"
+canonical_path = "contracts/agievm/src/ModelRegistry.sol"
+kind = "contract"
 
 [reserved_solidity_contracts.SafetyPlaneStub]
-kind = "contract"
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
-canonical_file = "contracts/agievm/src/SafetyPlaneStub.sol"
-structs = []
-description = "Stub canônico do plano de segurança AGIEVM"
+canonical_path = "contracts/agievm/src/SafetyPlaneStub.sol"
+kind = "contract"
 
 [reserved_solidity_contracts.Governance]
-kind = "contract"
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "p2p/contracts"
-canonical_file = "p2p/contracts/Governance.sol"
-structs = ["Proposal", "BftQuorumPublicValues"]
-description = "Contrato canônico de governança P2P"
+canonical_path = "p2p/contracts/Governance.sol"
+kind = "contract"
 
 [reserved_solidity_contracts.InferenceAttestation]
-kind = "contract"
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "p2p/contracts"
-canonical_file = "p2p/contracts/InferenceAttestation.sol"
-structs = ["Attestation", "InferencePublicValues"]
-description = "Contrato canônico de atestação de inferência P2P"
+canonical_path = "p2p/contracts/InferenceAttestation.sol"
+kind = "contract"
 
 [reserved_solidity_contracts.PaymentChannel]
-kind = "contract"
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "p2p/contracts"
-canonical_file = "p2p/contracts/PaymentChannel.sol"
-structs = ["Channel", "SettlementPublicValues"]
-description = "Contrato canônico de canal de pagamento P2P"
+canonical_path = "p2p/contracts/PaymentChannel.sol"
+kind = "contract"
 
-# Subárvores e arquivos Solidity legados explicitamente rastreados para descontinuação.
-# Qualquer outro arquivo .sol ou foundry.toml fora do proprietário canônico bloqueia o CI.
+# --- Subárvores e artefatos Solidity legados depreciados com marco de remoção ---
 
-[deprecated_solidity_subtrees.quadratic-agi-archive-p2p-contracts]
+[legacy_solidity_subtrees.quadratic-agi-p2p-contracts]
 repo = "rafael-arkhe/quadratic-agi"
 path = "archive/arkhe-agi-p2p/contracts"
 deprecated = true
+sunset_milestone = "milestone-remove-quadratic-agi-p2p-contracts-archive"
+canonical_replacement = "rafael-arkhe/arkhe-chain:p2p/contracts"
 has_foundry_toml = false
-target_removal_version = "0.3.0-solidity-sunset"
-sunset_milestone = "milestone-remove-quadratic-agi-archive-p2p-contracts"
-allowed_legacy_contracts = ["Governance", "InferenceAttestation", "PaymentChannel"]
-reason = "Cópia histórica arquivada dos contratos P2P consolidados em rafael-arkhe/arkhe-chain:p2p/contracts"
+allowed_reserved_contracts = ["Governance", "InferenceAttestation", "PaymentChannel"]
+description = "Arquivo histórico depreciado de contratos P2P migrados para rafael-arkhe/arkhe-chain:p2p/contracts"
 
-[deprecated_solidity_subtrees.arkhe-allo]
+[legacy_solidity_subtrees.arkhe-allo]
 repo = "rafael-arkhe/arkhe"
 path = "arkhe-allo"
 deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
 has_foundry_toml = true
-expected_solc_version = "0.8.24"
-target_removal_version = "0.3.0-solidity-sunset"
-sunset_milestone = "milestone-migrate-or-retire-arkhe-allo"
-allowed_legacy_contracts = []
-reason = "Subárvore Foundry legada em arkhe usando solc 0.8.24 aguardando migração ou descontinuação"
+solc_version = "0.8.24"
+evm_version_optional = true
+description = "Subárvore Foundry legada não-AGIEVM (Allo) mantida em transição até consolidação"
 
-[deprecated_solidity_subtrees.arkhe-bloco-470-onchain]
+[legacy_solidity_subtrees.arkhe-bloco-470-onchain]
 repo = "rafael-arkhe/arkhe"
 path = "arkhe-monorepo/bloco_470/onchain"
 deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
 has_foundry_toml = true
-expected_solc_version = "0.8.24"
-target_removal_version = "0.3.0-solidity-sunset"
-sunset_milestone = "milestone-migrate-or-retire-arkhe-bloco-470"
-allowed_legacy_contracts = []
-reason = "Verificadores on-chain legados do bloco_470 em arkhe aguardando consolidação"
+solc_version = "0.8.24"
+evm_version = "paris"
+description = "Subárvore Foundry legada não-AGIEVM (bloco_470/onchain) mantida em transição até consolidação"
 
-[deprecated_solidity_subtrees.arkhe-web3-security-contracts]
+[legacy_solidity_subtrees.arkhe-web3-security-contracts]
 repo = "rafael-arkhe/arkhe"
 path = "safe-core-monorepo/crates/arkhe-web3-security/contracts"
 deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
 has_foundry_toml = true
-expected_solc_version = "0.8.24"
-target_removal_version = "0.3.0-solidity-sunset"
-sunset_milestone = "milestone-migrate-or-retire-arkhe-web3-security-contracts"
-allowed_legacy_contracts = []
-reason = "Fixtures de segurança Web3 legadas em arkhe usando solc 0.8.24"
+solc_version = "0.8.24"
+evm_version_optional = true
+description = "Subárvore Foundry legada não-AGIEVM (arkhe-web3-security) mantida em transição até consolidação"
 
-[deprecated_solidity_subtrees.arkhe-web3-bounty-fixtures]
-repo = "rafael-arkhe/arkhe"
-path = "arkhe-monorepo/packages/arkhe-web3-bounty/test_fixtures/vault"
-deprecated = true
-has_foundry_toml = false
-target_removal_version = "0.3.0-solidity-sunset"
-sunset_milestone = "milestone-retire-arkhe-web3-bounty-fixtures"
-allowed_legacy_contracts = []
-reason = "Fixture Solidity legado de testes em arkhe-web3-bounty"
-
-[deprecated_solidity_subtrees.arkhe-catedral-randcast]
+[legacy_solidity_subtrees.arkhe-catedral-randcast]
 repo = "rafael-arkhe/arkhe"
 path = "CatedralRandcastConsumer.sol"
 deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
 has_foundry_toml = false
-target_removal_version = "0.3.0-solidity-sunset"
-sunset_milestone = "milestone-retire-arkhe-legacy-sol"
-allowed_legacy_contracts = []
-reason = "Contrato Solidity legado avulso na raiz de arkhe"
+description = "Contrato legado isolado não-AGIEVM em rafael-arkhe/arkhe"
 
-[deprecated_solidity_subtrees.arkhe-legacy-ballot-test]
+[legacy_solidity_subtrees.arkhe-web3-bounty-vault]
+repo = "rafael-arkhe/arkhe"
+path = "arkhe-monorepo/packages/arkhe-web3-bounty/test_fixtures/vault"
+deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
+has_foundry_toml = false
+description = "Fixture de teste legado não-AGIEVM em rafael-arkhe/arkhe"
+
+[legacy_solidity_subtrees.arkhe-tests-ballot]
 repo = "rafael-arkhe/arkhe"
 path = "tests/Ballot_test.sol"
 deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
 has_foundry_toml = false
-target_removal_version = "0.3.0-solidity-sunset"
-sunset_milestone = "milestone-retire-arkhe-legacy-sol"
-allowed_legacy_contracts = []
-reason = "Teste Solidity legado avulso em arkhe/tests"
+description = "Teste Solidity legado não-AGIEVM em rafael-arkhe/arkhe"

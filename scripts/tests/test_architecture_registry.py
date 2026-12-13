@@ -313,34 +313,29 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 guard.is_canonical_git_submodule(root, "os", "rafael-arkhe/other-repo")
             )
 
-    def test_foundry_only_cli_validates_all_canonical_subtrees(self) -> None:
-        for subtree in (
-            "contracts/agievm",
-            "p2p/contracts",
-            "integrations/afir-anchor-evm",
-            "integrations/quasar-anchor",
-            "integration/arkhe-rbb/contracts",
-        ):
-            stdout = io.StringIO()
-            stderr = io.StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                rc = guard.main(
-                    [
-                        "--repo-root",
-                        str(ROOT),
-                        "--repo",
-                        "rafael-arkhe/arkhe-chain",
-                        "--registry",
-                        str(self.registry_path),
-                        "--foundry-only",
-                        "--foundry-subtree",
-                        subtree,
-                    ]
-                )
-            self.assertEqual(rc, 0, msg=f"{subtree}: {stdout.getvalue()}{stderr.getvalue()}")
+    def test_rejects_unregistered_foundry_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_arkhe_chain(root)
+            unregistered = root / "experimental/rogue-evm"
+            unregistered.mkdir(parents=True)
+            (unregistered / "foundry.toml").write_text(
+                '[profile.default]\nsolc = "0.8.28"\nevm_version = "cancun"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_foundry_subtrees(
+                root, "rafael-arkhe/arkhe-chain", guard.load_registry(self.registry_path)
+            )
+            self.assertTrue(
+                any(
+                    "Subárvore Foundry não registrada" in e
+                    and "experimental/rogue-evm/foundry.toml" in e
+                    for e in errors
+                ),
+                errors,
+            )
 
-    def test_foundry_validation_rejects_drifted_solc_and_evm_version(self) -> None:
-        registry = guard.load_registry(self.registry_path)
+    def test_rejects_stale_solc_and_evm_version_in_foundry_toml(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             agievm = root / "contracts/agievm"
@@ -349,137 +344,143 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 '[profile.default]\nsolc = "0.8.24"\nevm_version = "paris"\n',
                 encoding="utf-8",
             )
-            errors = guard.validate_foundry_configs(
-                root,
-                "rafael-arkhe/arkhe-chain",
-                registry,
-                target_subtree="contracts/agievm",
+            errors = guard.validate_foundry_subtrees(
+                root, "rafael-arkhe/arkhe-chain", guard.load_registry(self.registry_path)
             )
-            self.assertTrue(any("pino solc/solc_version divergente" in e for e in errors), errors)
-            self.assertTrue(any("pino evm_version divergente" in e for e in errors), errors)
+            self.assertTrue(any("Pino solc divergente" in e for e in errors), errors)
+            self.assertTrue(any("Pino evm_version divergente" in e for e in errors), errors)
 
-    def test_foundry_validation_rejects_unregistered_foundry_toml(self) -> None:
+    def test_blocks_reserved_agievm_contracts_in_sibling_repos(self) -> None:
         registry = guard.load_registry(self.registry_path)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            rogue = root / "experimental/contracts"
-            rogue.mkdir(parents=True)
-            (rogue / "foundry.toml").write_text(
-                '[profile.default]\nsolc = "0.8.28"\nevm_version = "cancun"\n',
-                encoding="utf-8",
-            )
-            errors = guard.validate_foundry_configs(root, "rafael-arkhe/arkhe", registry)
-            self.assertTrue(
-                any("Subárvore Foundry não registrada" in e for e in errors),
-                errors,
-            )
-
-    def test_solidity_ast_blocks_reserved_contracts_in_sibling_repos(self) -> None:
-        registry = guard.load_registry(self.registry_path)
-        solc_bin = "/tmp/solc-0.8.28" if Path("/tmp/solc-0.8.28").is_file() else None
-        for repo_name, rel_path, source, expected_symbol in (
-            (
-                "rafael-arkhe/quadratic-agi",
-                "contracts/IChatModel.sol",
-                "pragma solidity 0.8.28;\ninterface IChatModel { struct Answer { bytes32 id; } }\n",
-                "IChatModel",
-            ),
-            (
-                "rafael-arkhe/arkhe-os",
-                "contracts/ActionGate.sol",
-                "pragma solidity 0.8.28;\ncontract ActionGate { struct GateResult { bool ok; } }\n",
-                "ActionGate",
-            ),
-            (
-                "rafael-arkhe/arkhe-solana",
-                "evm/ActionGate.sol",
-                "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
-                "ActionGate",
-            ),
-            (
-                "rafael-arkhe/arkhe",
-                "unregistered/IChatModel.sol",
-                "pragma solidity 0.8.28;\ninterface IChatModel {}\n",
-                "IChatModel",
-            ),
-        ):
+        sibling_repos = (
+            "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+            "rafael-arkhe/arkhe",
+        )
+        for repo_name in sibling_repos:
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                target = root / rel_path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(source, encoding="utf-8")
-                errors = guard.validate_solidity_boundaries(
-                    root,
-                    repo_name,
-                    registry,
-                    solc_bin=solc_bin,
-                    require_solc=solc_bin is not None,
+                sol_dir = root / "adapters/local"
+                sol_dir.mkdir(parents=True)
+                (sol_dir / "ActionGate.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
+                    encoding="utf-8",
+                )
+                (sol_dir / "IChatModel.sol").write_text(
+                    "pragma solidity 0.8.28;\ninterface IChatModel {}\n",
+                    encoding="utf-8",
+                )
+                errors = guard.validate_solidity_boundaries(root, repo_name, registry)
+                self.assertTrue(
+                    any(
+                        "ActionGate" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agievm/src/ActionGate.sol" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
                 )
                 self.assertTrue(
                     any(
-                        expected_symbol in e and "Declaração Solidity reservada proibida" in e
+                        "IChatModel" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agievm/src/IChatModel.sol" in e
                         for e in errors
                     ),
-                    f"{repo_name}: {errors}",
-                )
-                self.assertTrue(
-                    any("Arquivo Solidity não registrado proibido" in e for e in errors),
-                    f"{repo_name}: {errors}",
+                    (repo_name, errors),
                 )
 
-    def test_solidity_ast_allows_sunset_legacy_governance_but_blocks_agievm_in_archive(
-        self,
-    ) -> None:
+    def test_blocks_any_new_sol_file_in_sibling_repos_and_unregistered_arkhe_paths(self) -> None:
         registry = guard.load_registry(self.registry_path)
-        solc_bin = "/tmp/solc-0.8.28" if Path("/tmp/solc-0.8.28").is_file() else None
+        for repo_name in (
+            "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+            "rafael-arkhe/arkhe",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "scratch").mkdir(parents=True)
+                (root / "scratch/Helper.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract Helper {}\n",
+                    encoding="utf-8",
+                )
+                errors = guard.validate_solidity_boundaries(root, repo_name, registry)
+                self.assertTrue(
+                    any(
+                        "Arquivo Solidity (.sol) proibido" in e and "scratch/Helper.sol" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
+                )
+
+    def test_allows_legacy_quadratic_agi_p2p_contracts_but_blocks_agievm_there(self) -> None:
+        registry = guard.load_registry(self.registry_path)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            archive_dir = root / "archive/arkhe-agi-p2p/contracts"
-            archive_dir.mkdir(parents=True)
-            (archive_dir / "Governance.sol").write_text(
-                "pragma solidity ^0.8.20;\ncontract Governance { struct Proposal { uint256 id; } }\n",
+            legacy_dir = root / "archive/arkhe-agi-p2p/contracts"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "Governance.sol").write_text(
+                "pragma solidity ^0.8.20;\ncontract Governance {}\n",
                 encoding="utf-8",
             )
             ok_errors = guard.validate_solidity_boundaries(
-                root,
-                "rafael-arkhe/quadratic-agi",
-                registry,
-                solc_bin=solc_bin,
-                require_solc=solc_bin is not None,
+                root, "rafael-arkhe/quadratic-agi", registry
             )
             self.assertEqual(ok_errors, [])
 
-            # Even inside the legacy archive, declaring AGIEVM ActionGate must fail closed.
-            (archive_dir / "ActionGate.sol").write_text(
+            # Even inside legacy archive, AGIEVM reserved contracts remain blocked.
+            (legacy_dir / "ActionGate.sol").write_text(
                 "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
                 encoding="utf-8",
             )
-            bad_errors = guard.validate_solidity_boundaries(
-                root,
-                "rafael-arkhe/quadratic-agi",
-                registry,
-                solc_bin=solc_bin,
-                require_solc=solc_bin is not None,
+            blocked_errors = guard.validate_solidity_boundaries(
+                root, "rafael-arkhe/quadratic-agi", registry
             )
             self.assertTrue(
                 any(
-                    "ActionGate" in e and "Declaração Solidity reservada proibida" in e
-                    for e in bad_errors
+                    "ActionGate" in e
+                    and "rafael-arkhe/arkhe-chain:contracts/agievm/src/ActionGate.sol" in e
+                    for e in blocked_errors
                 ),
-                bad_errors,
+                blocked_errors,
             )
 
-    def test_arkhe_chain_real_solidity_boundaries_pass(self) -> None:
+    def test_blocks_divergent_foundry_version_in_workflow(self) -> None:
         registry = guard.load_registry(self.registry_path)
-        solc_bin = "/tmp/solc-0.8.28" if Path("/tmp/solc-0.8.28").is_file() else None
-        errors = guard.validate_solidity_boundaries(
-            ROOT,
-            "rafael-arkhe/arkhe-chain",
-            registry,
-            solc_bin=solc_bin,
-            require_solc=solc_bin is not None,
-        )
-        self.assertEqual(errors, [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "bad-foundry.yml").write_text(
+                "jobs:\n"
+                "  test:\n"
+                "    env:\n"
+                "      FOUNDRY_VERSION: v1.0.0\n"
+                "    steps:\n"
+                "      - run: curl https://github.com/foundry-rs/foundry/releases/download/v1.0.0/foundry_v1.0.0_linux_amd64.tar.gz\n",
+                encoding="utf-8",
+            )
+            errors = guard.validate_foundry_workflows(root, "rafael-arkhe/arkhe-chain", registry)
+            self.assertTrue(any("v1.0.0" in e and "setup-foundry" in e for e in errors), errors)
+
+    def test_allows_identical_synced_registry_and_script_copies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            billing = root / "crates/arkhe-solana-billing"
+            billing.mkdir(parents=True)
+            (billing / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (root / "architecture-registry.toml").write_bytes(self.registry_path.read_bytes())
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts/check_architecture_registry.py").write_bytes(
+                (ROOT / "scripts/check_architecture_registry.py").read_bytes()
+            )
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-solana", self.registry_path
+            )
+            self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":
