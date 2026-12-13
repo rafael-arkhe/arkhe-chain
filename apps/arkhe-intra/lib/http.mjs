@@ -16,6 +16,7 @@ import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
 import { createInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
+import { apiTokensConfig, mintApiToken, revokeApiToken } from './api-tokens.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
 export const allowedOrigins = () => new Set([
   origin(),
@@ -113,6 +114,9 @@ async function dispatch(request, segments = []) {
       if (segments[2] === 'execute') return json(executeAccountAction(user,segments[1],await body(request)));
     }
     if (path === 'credentials/me' && method === 'GET') return json({ ...user, fingerprint: keyFingerprint(user.publicKey), status: 'active' });
+    if (path === 'credentials/tokens/config' && method === 'GET') return json(apiTokensConfig());
+    if (path === 'credentials/tokens' && method === 'POST') return json(await mintApiToken(user, await body(request)), 201);
+    if (path === 'credentials/tokens/revoke' && method === 'POST') return json(await revokeApiToken(user, await body(request)));
     if (path === 'credentials' && method === 'GET') return json(credentialOverview(user));
     if (path === 'credentials/invitations' && method === 'POST') return json(createInvitation(user, await body(request)), 201);
     if (path === 'credentials/trust' && method === 'GET') return json(exportTrust(user), 200, { 'Content-Disposition': 'attachment; filename="arkhe-trust.json"' });

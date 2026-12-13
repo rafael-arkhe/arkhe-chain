@@ -201,6 +201,20 @@ async fn main() -> anyhow::Result<()> {
                 )?),
                 _ => None,
             };
+            let caller_token_signing_seed =
+                match std::env::var("ARKHE_CALLER_TOKEN_SIGNING_SEED_FILE") {
+                    Ok(path) if !path.is_empty() => {
+                        Some(arkhe_provenance_mcp::OperatorSigningSeed::load_file(
+                            std::path::Path::new(&path),
+                        )?)
+                    }
+                    _ => match std::env::var("ARKHE_CALLER_TOKEN_SIGNING_SEED_HEX") {
+                        Ok(raw) if !raw.is_empty() => {
+                            Some(arkhe_provenance_mcp::OperatorSigningSeed::from_hex(&raw)?)
+                        }
+                        _ => None,
+                    },
+                };
             let rate_limiter = match (
                 std::env::var("ARKHE_RATE_LIMIT_CAPACITY").ok(),
                 std::env::var("ARKHE_RATE_LIMIT_RPS").ok(),
@@ -358,6 +372,7 @@ async fn main() -> anyhow::Result<()> {
                 cloud: arkhe_provenance_mcp::CloudState {
                     oidc,
                     kms_keyring,
+                    caller_token_signing_seed,
                     revocations,
                     rate_limiter,
                     stripe_billing,
