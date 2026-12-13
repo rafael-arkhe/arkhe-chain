@@ -1,5 +1,5 @@
 //! HTTP route contract with test handlers; no assertion about PostgreSQL uptime.
-use arkhe_runtime::http_routes::{calibration_routes, versioned_routes};
+use arkhe_runtime::http_routes::{calibration_routes, edge_adapter_routes, versioned_routes};
 use axum::{
     body::{to_bytes, Body},
     http::{HeaderMap, Request, StatusCode},
@@ -180,4 +180,37 @@ async fn versioned_routes_expose_metrics_with_bounded_cardinality() {
     assert!(body.contains("path=\"/v1/health\""), "{body}");
     assert!(body.contains("path=\"unmatched\""), "{body}");
     assert!(!body.contains("secret-runtime-path-999"), "{body}");
+}
+
+#[tokio::test]
+async fn edge_adapter_routes_enforce_post_method_and_bearer_auth() {
+    let app = edge_adapter_routes(post(guarded), post(guarded));
+    for path in ["/v1/work/simple", "/v1/cognition/handoff"] {
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{path}");
+
+        let accepted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("authorization", "Bearer synthetic-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK, "{path}");
+    }
 }

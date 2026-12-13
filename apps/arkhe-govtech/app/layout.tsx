@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="pt-BR">
+    <html lang="pt-BR" data-theme="light" data-surface="govtech">
       <body>
         <a className="skip" href="#conteudo">Ir para o conteúdo principal</a>
         <Providers>
