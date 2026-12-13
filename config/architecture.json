@@ -13,6 +13,7 @@
     "barrier/arkhe-barrier",
     "state/arkhe-state",
     "probes/arkhe-probes",
+    "probes/arkhe-observability",
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-memory",
     "governance/arkhe-governance",
