@@ -2474,6 +2474,7 @@ dependencies = [
  "getrandom 0.2.17",
  "risc0-zkvm",
  "serde",
+ "sp1-zkvm",
  "thiserror 2.0.21",
 ]
 
@@ -3478,6 +3479,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "backoff"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b62ddb9cb1ec0a098ad4bbf9344d0713fa193ae1a80af55febcff2627b6a00c1"
+dependencies = [
+ "futures-core",
+ "getrandom 0.2.17",
+ "instant",
+ "pin-project-lite",
+ "rand 0.8.8",
+ "tokio",
+]
+
+[[package]]
+name = "backtrace"
+version = "0.3.77"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42f4220217f3288537b83684130f42fad43320b1c3b805f1910d683d52ded24f"
+dependencies = [
+ "addr2line 0.27.1",
+ "cfg-if",
+ "libc",
+ "miniz_oxide",
+ "object 0.40.0",
+ "rustc-demangle",
+ "serde",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "bao"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3783,18 +3814,6 @@ dependencies = [
  "pairing",
  "rand_core 0.6.4",
  "subtle",
-]
-
-[[package]]
-name = "blst"
-version = "0.3.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c20659f9bbee16cbbd2f7393e40ab6309f5a98f76a2eb57a995ec508b72387fe"
-dependencies = [
- "cc",
- "glob",
- "threadpool",
- "zeroize",
 ]
 
 [[package]]
@@ -6471,6 +6490,7 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-sp1-prover",
  "arkhe-telemetry",
+ "arkhe-zkvm-prover",
  "async-trait",
  "blake3",
  "ed25519-dalek 2.2.0",
@@ -7016,6 +7036,7 @@ dependencies = [
  "arkhe-p2p-guard",
  "arkhe-sp1-prover",
  "arkhe-telemetry",
+ "arkhe-zkvm-prover",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -13085,6 +13106,23 @@ dependencies = [
  "sha2 0.10.9",
  "substrate-bn-succinct",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sp1-zkvm"
+version = "5.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6247de4d980d1f3311fa877cc5d2d3b7e111258878c8196a8bb9728aec98c8c"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "lazy_static",
+ "libm",
+ "rand 0.8.8",
+ "sha2 0.10.9",
+ "sp1-lib",
+ "sp1-primitives",
 ]
 
 [[package]]
