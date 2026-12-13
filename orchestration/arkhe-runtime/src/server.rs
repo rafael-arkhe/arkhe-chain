@@ -3,7 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    federation::FederationCoordinator,
+    federation::{FederationCoordinator, FederationError},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
@@ -46,8 +46,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Optional host-owned PostgreSQL dispatch pipeline attached to the live runtime.
 /// Credentials stay on the host executor; never accepted from agent payloads.
@@ -69,8 +71,6 @@ pub struct LiveState {
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
-    pub latest_formal_state: Mutex<Option<crate::lean_bridge::CommittedFormalState>>,
-    pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
 }
 
 type ApiError = HttpApiError;
@@ -127,6 +127,45 @@ fn current_unix_secs(locale: Locale) -> Result<i64, ApiError> {
             "http.error.CLOCK_OVERFLOW",
         )
     })
+}
+
+async fn healthz() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "service": "arkhe-runtime",
+        })),
+    )
+}
+
+async fn readyz(State(s): State<Arc<LiveState>>) -> (StatusCode, Json<Value>) {
+    evaluate_readiness(s.store.health(), READINESS_PROBE_TIMEOUT).await
+}
+
+async fn evaluate_readiness<F>(fut: F, timeout: Duration) -> (StatusCode, Json<Value>)
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let probe = tokio::time::timeout(timeout, fut).await;
+    match probe {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(json!({
+                "ready": true,
+                "service": "arkhe-runtime",
+                "store": "ready",
+            })),
+        ),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ready": false,
+                "service": "arkhe-runtime",
+                "store": "unavailable",
+            })),
+        ),
+    }
 }
 
 async fn health(
@@ -806,6 +845,13 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             )],
         },
     }));
+    let health_store = state.store.clone();
+    let health_registry = Arc::new(arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
+        arkhe_health::AsyncHealthCheck::new("evidence_store", move || {
+            let store = Arc::clone(&health_store);
+            async move { arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok()) }
+        }),
+    ));
     let router = http_routes::versioned_routes_raw(
         get(health),
         post(commit),
@@ -813,10 +859,117 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         get(object),
         get(retention),
     )
+    .route("/healthz", get(healthz))
+    .route("/readyz", get(readyz))
     .route("/v1/federated/work", post(federated_work))
     .with_state(state)
+    .merge(arkhe_health::axum::router(health_registry))
     .merge(runs)
     .merge(tasks)
     .layer(DefaultBodyLimit::max(262144));
-    crate::http_telemetry::instrument(router)
+    http_routes::instrument_with_metrics(router, "arkhe-runtime")
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn healthz_and_readyz_contract_handles_ok_error_and_timeout() {
+        let app = Router::new()
+            .route("/healthz", get(healthz))
+            .route(
+                "/readyz/ok",
+                get(|| async {
+                    evaluate_readiness(async { Ok(()) }, Duration::from_secs(1)).await
+                }),
+            )
+            .route(
+                "/readyz/err",
+                get(|| async {
+                    evaluate_readiness(
+                        async { Err("postgres://secret-cred@db:5432 failed".into()) },
+                        Duration::from_secs(1),
+                    )
+                    .await
+                }),
+            )
+            .route(
+                "/readyz/timeout",
+                get(|| async {
+                    evaluate_readiness(
+                        async {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            Ok(())
+                        },
+                        Duration::from_millis(50),
+                    )
+                    .await
+                }),
+            );
+
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(health.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["service"], "arkhe-runtime");
+
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz/ok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(ok.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["ready"], true);
+
+        let err = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz/err")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(err.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["ready"], false);
+        assert!(!body.to_string().contains("secret-cred"));
+
+        let timed_out = app
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz/timeout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(timed_out.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(timed_out.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["ready"], false);
+    }
 }

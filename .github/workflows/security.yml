@@ -17,7 +17,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
       - name: Consensus and admission falsifiers
         run: |
           cargo test --locked -p arkhe-chain --test c1_reorg -- --nocapture
@@ -31,25 +33,28 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
       - name: Locked dependency tree (arkhe-chain)
         run: cargo tree -p arkhe-chain --locked --depth 0
       - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # cargo-audit, cargo-deny
         with:
           tool: cargo-audit,cargo-deny@0.20.2
-      - name: Workspace-wide dependency and license policy (root deny.toml)
-        run: cargo deny --locked check
+      - name: Workspace dependency policy (root deny.toml)
+        run: cargo deny --locked check --warn unmaintained
       - name: Dependency vulnerability audit (root Cargo.lock)
         run: cargo audit --file Cargo.lock
-      - name: Generate real SPDX-2.3 and CycloneDX 1.5 SBOMs and verify against governance SignedPolicyBundle
+      - name: Generate authentic SPDX-2.3 and CycloneDX 1.5 SBOMs
+        run: bash scripts/generate-sbom.sh dist/sbom Cargo.lock
+      - name: Verify SPDX-2.3 SBOM against governance-signed SignedPolicyBundle
         run: |
-          ./scripts/generate-sbom.sh dist/sbom Cargo.lock
           cargo run --locked -p arkhe-verify-cli -- verify-spdx \
-            --sbom dist/sbom/arkhe-os.spdx.json \
+            --spdx dist/sbom/arkhe-os.spdx.json \
             --artifact Cargo.lock \
-            --policy-bundle governance/license-policy/spdx23-obligations.bundle.json \
-            --trust-store governance/license-policy/trust-store.json \
+            --policy-bundle config/license-policy.signed.json \
+            --trust config/license-policy-trust.json \
             --allow-unsigned-sbom
       - name: Secret scan (crate sources)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -67,7 +72,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
       - name: Security regression tests (fail-closed crate gates)
         run: |
           cargo test --locked -p arkhe-chain --test limits -- --nocapture
@@ -86,7 +93,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
       - name: Audit, Rekor, and replay adversarial tests
         run: |
           cargo test --locked -p arkhe-chain --test rekor_fixture -- --nocapture

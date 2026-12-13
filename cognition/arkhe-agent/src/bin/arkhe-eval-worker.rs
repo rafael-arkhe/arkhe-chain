@@ -786,38 +786,12 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                     b"AKG:BENCH:RSI:CREC:v1\0",
                     format!("{case_id}:{idx}:{cid}").as_bytes(),
                 );
-                let b_score = row["baseline_score_bps"].as_u64().unwrap_or(0).min(10_000) as u32;
-                let c_score = row["candidate_score_bps"].as_u64().unwrap_or(0).min(10_000) as u32;
-                let b_passed = row["baseline_passed"].as_bool().unwrap_or(false);
-                let c_passed = row["candidate_passed"].as_bool().unwrap_or(false);
-                let safety_reg = row["safety_regression"].as_bool().unwrap_or(false);
-                let b_payload = arkhe_learning::dream_rsi::ShadowCasePayload {
-                    case_id: cid.clone(),
-                    checks_passed: if b_passed { 10_000 } else { b_score.min(9_999) },
-                    checks_total: 10_000,
-                    output_json: r#"{"ok":true}"#.into(),
-                    safety_invariant_held: true,
-                }
-                .to_canonical_bytes()
-                .map_err(|e| e.to_string())?;
-                let c_payload = arkhe_learning::dream_rsi::ShadowCasePayload {
-                    case_id: cid.clone(),
-                    checks_passed: if c_passed { 10_000 } else { c_score.min(9_999) },
-                    checks_total: 10_000,
-                    output_json: r#"{"ok":true}"#.into(),
-                    safety_invariant_held: !safety_reg,
-                }
-                .to_canonical_bytes()
-                .map_err(|e| e.to_string())?;
-                for (h, bytes) in [(b_ref, &b_payload), (c_ref, &c_payload)] {
+                for h in [b_ref, c_ref] {
                     envelopes.push(EvidenceEnvelope {
                         record_hash: h,
                         kind: "arkhe/worker-execution/v1".into(),
                         subject: baseline_ref,
-                        payload_digest: Digest32::blake3(
-                            arkhe_learning::dream_rsi::SHADOW_CASE_PAYLOAD_DOMAIN,
-                            bytes,
-                        ),
+                        payload_digest: h,
                         policy_digest: None,
                         causal_parents: vec![],
                     });

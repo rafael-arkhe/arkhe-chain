@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arkhe_runtime::ap2_role_connector::{
@@ -18,6 +18,7 @@ use arkhe_runtime::ap2_role_connector::{
 };
 use arkhe_runtime::policy::load_strict_signing_key_file;
 use clap::Parser;
+use ed25519_dalek::SigningKey;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -57,6 +58,13 @@ struct Ap2RoleConfigFile {
     trusted_issuer_keys: BTreeMap<String, String>,
     /// Map of trusted Shopping Agent / Merchant `iss` -> 64-char hex Ed25519 public key.
     trusted_checkout_keys: BTreeMap<String, String>,
+}
+
+fn decode_hex_32(raw: &str, label: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label} must decode to exactly 32 bytes"))
 }
 
 fn decode_key_map(

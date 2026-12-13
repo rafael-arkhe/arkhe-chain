@@ -1,14 +1,98 @@
 //! Transparent and ZK-backed bounded SPDX-2.3 JSON policy compatibility.
 //! Not legal advice, full SPDX conformance validation, SBOM completeness or proof of fulfillment.
-use crate::spdx_zk;
+use crate::{hash::sha256, spdx_tee, spdx_zk};
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 pub use arkhe_spdx_eval::{evaluate_spdx_document, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::collections::HashSet;
 
-pub const CHECKER: &str = "arkhe/spdx23-obligations/v1";
+pub const CHECKER: &str = CHECKER_SPDX_V1;
 pub const CHECKER_ZK: &str = spdx_zk::CHECKER_ZK;
+pub const CHECKER_TEE: &str = spdx_tee::CHECKER_TEE;
+pub const MAX_SBOM_BYTES: usize = 512 * 1024;
+pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SBOM_ISSUERS: usize = 64;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Document {
+    spdx_version: String,
+    data_license: String,
+    #[serde(rename = "SPDXID")]
+    id: String,
+    name: String,
+    document_namespace: String,
+    creation_info: Creation,
+    document_describes: Vec<String>,
+    packages: Vec<Package>,
+    #[serde(default)]
+    files: Vec<File>,
+    #[serde(default)]
+    snippets: Vec<serde_json::Value>,
+    #[serde(default)]
+    external_document_refs: Vec<serde_json::Value>,
+}
+#[derive(Deserialize)]
+struct Creation {
+    creators: Vec<String>,
+    created: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PackageVerificationCode {
+    package_verification_code_value: String,
+    #[serde(default)]
+    package_verification_code_excluded_files: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Package {
+    #[serde(rename = "SPDXID")]
+    id: String,
+    name: String,
+    download_location: String,
+    files_analyzed: bool,
+    #[serde(default)]
+    package_verification_code: Option<PackageVerificationCode>,
+    license_concluded: String,
+    license_declared: String,
+    copyright_text: String,
+    #[serde(default)]
+    checksums: Vec<Checksum>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct File {
+    #[serde(rename = "SPDXID")]
+    id: String,
+    file_name: String,
+    license_concluded: String,
+    license_info_in_files: Vec<String>,
+    copyright_text: String,
+    checksums: Vec<Checksum>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Checksum {
+    algorithm: String,
+    checksum_value: String,
+}
+
+fn is_valid_sha1_hex(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Verify SBOM issuer Ed25519 signatures over `input.sbom_origin_message()`
+/// against `policy.trusted_sbom_issuers` and `policy.sbom_issuer_threshold`.
+pub fn verify_sbom_origin_signatures(
+    input: &LicenseInput,
+    policy: &LicensePolicy,
+) -> Result<(), &'static str> {
+    verify_sbom_origin(input, policy)
+}
 
 fn verify_sbom_origin(input: &LicenseInput, policy: &LicensePolicy) -> Result<(), &'static str> {
     let threshold = usize::from(policy.sbom_issuer_threshold);
@@ -67,6 +151,11 @@ pub fn evaluate(
             "capability unavailable: require_zk=true is not supported by transparent SPDX verifier",
         );
     }
+    if policy.require_tee {
+        return Err(
+            "capability unavailable: require_tee=true is not supported by transparent SPDX verifier",
+        );
+    }
     if policy.version != 1 {
         return Err("unsupported license policy version");
     }
@@ -93,6 +182,38 @@ pub fn verify(
         return Err("license proof binding mismatch");
     }
 
+    if spec.require_zk && spec.require_tee {
+        return Err("ambiguous license policy: cannot require both ZK and TEE modes");
+    }
+
+    if spec.require_tee {
+        // TEE mode: must use v2-tee checker, must NOT disclose raw SBOM/artifact bytes,
+        // and must carry a verified Intel TDX DCAP quote receipt bound to pinned MRTD/RTMR.
+        if proof.checker != CHECKER_TEE {
+            return Err("TEE license policy requires arkhe/spdx23-obligations/v2-tee checker");
+        }
+        if proof.input.is_some() {
+            return Err("TEE license proof must not disclose raw SBOM or artifact bytes");
+        }
+        if proof.zk_receipt.is_some() {
+            return Err("TEE license proof must not carry a ZK receipt");
+        }
+        let receipt = proof
+            .tee_receipt
+            .as_ref()
+            .ok_or("missing TEE receipt for require_tee license policy")?;
+        spdx_tee::verify_spdx_tee_receipt(receipt, spec)?;
+        if receipt.journal_digest != worker.input_digest
+            || receipt.public_inputs.sbom_digest != proof.output.sbom_digest
+            || receipt.public_inputs.artifact_digest != proof.output.artifact_digest
+            || !worker.evidence_refs.contains(&proof.output.sbom_digest)
+            || proof.output.artifact_digest != intent.target
+        {
+            return Err("TEE license proof commitment mismatch");
+        }
+        return Ok(());
+    }
+
     if spec.require_zk {
         // ZK mode: must use v2-zk checker, must NOT disclose raw SBOM/artifact bytes,
         // and must carry a verified zkVM receipt bound to the pinned guest image ID.
@@ -101,6 +222,9 @@ pub fn verify(
         }
         if proof.input.is_some() {
             return Err("ZK license proof must not disclose raw SBOM or artifact bytes");
+        }
+        if proof.tee_receipt.is_some() {
+            return Err("ZK license proof must not carry a TEE receipt");
         }
         let receipt = proof
             .zk_receipt
@@ -119,7 +243,7 @@ pub fn verify(
     }
 
     // Transparent v1 mode (backward compatible).
-    if proof.checker != CHECKER || proof.zk_receipt.is_some() {
+    if proof.checker != CHECKER || proof.zk_receipt.is_some() || proof.tee_receipt.is_some() {
         return Err("license proof checker mismatch");
     }
     let input = proof
@@ -345,6 +469,8 @@ mod tests {
             permitted_obligations: registry.permitted_obligations,
             require_zk: false,
             zk_config: None,
+            require_tee: false,
+            tee_config: None,
             trusted_sbom_issuers: BTreeMap::from([(
                 "issuer-1".into(),
                 issuer_key.verifying_key().to_bytes(),
@@ -355,6 +481,71 @@ mod tests {
         assert!(out.compatible);
     }
 
+    #[cfg(not(feature = "dev-simulated-zk"))]
+    #[test]
+    fn production_build_rejects_simulated_ed25519_zk_spdx_receipts() {
+        let gov_key = SigningKey::from_bytes(&[41u8; 32]);
+        let issuer_key = SigningKey::from_bytes(&[42u8; 32]);
+        let prover_key = SigningKey::from_bytes(&[43u8; 32]);
+        let registry = governance_registry(&gov_key);
+        let policy = LicensePolicy {
+            version: 1,
+            obligations: registry.obligations.clone(),
+            permitted_obligations: registry.permitted_obligations.clone(),
+            require_zk: true,
+            zk_config: Some(ZkLicenseConfig {
+                pinned_image_id: spdx_zk::guest_image_id(),
+                prover_public_key: prover_key.verifying_key().to_bytes(),
+                sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
+                governance_public_key: gov_key.verifying_key().to_bytes(),
+                policy_registry_digest: registry.digest(),
+            }),
+            require_tee: false,
+            tee_config: None,
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 1,
+        };
+        let artifact = b"confidential-release-binary-v2".to_vec();
+        let input = LicenseInput {
+            spdx_json: sample_spdx(&artifact, "MIT AND Apache-2.0"),
+            artifact,
+            sbom_signatures: vec![],
+        };
+        let witness = spdx_zk::SpdxZkGuestWitness {
+            sbom_issuer_signature_hex: spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key),
+            input: input.clone(),
+            policy_registry: registry.clone(),
+            blinding_salt: [0x5Au8; 32],
+        };
+        let prove_err = spdx_zk::prove_spdx_zk(&witness, &policy, &prover_key).unwrap_err();
+        assert!(prove_err.contains("dev-simulated-zk"));
+
+        let dummy_public = ZkSpdxPublicInputs {
+            checker: CHECKER_ZK.into(),
+            guest_image_id: spdx_zk::guest_image_id(),
+            policy_digest: policy.digest(),
+            policy_registry_digest: registry.digest(),
+            governance_public_key: gov_key.verifying_key().to_bytes(),
+            sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
+            sbom_digest: input.sbom_digest(),
+            artifact_digest: input.artifact_digest(),
+            compatible: true,
+        };
+        let dummy_receipt = ZkSpdxReceipt {
+            guest_image_id: spdx_zk::guest_image_id(),
+            journal_digest: dummy_public.digest(),
+            public_inputs: dummy_public,
+            witness_commitment: [1u8; 32],
+            trace_root: [2u8; 32],
+            fiat_shamir_challenge: [3u8; 32],
+            constraint_proof: [4u8; 32],
+            prover_signature_hex: "00".repeat(64),
+        };
+        let verify_err = spdx_zk::verify_spdx_zk_receipt(&dummy_receipt, &policy).unwrap_err();
+        assert!(verify_err.contains("dev-simulated-zk"));
+    }
+
+    #[cfg(feature = "dev-simulated-zk")]
     #[test]
     fn zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom() {
         let gov_key = SigningKey::from_bytes(&[41u8; 32]);
@@ -372,6 +563,8 @@ mod tests {
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
             }),
+            require_tee: false,
+            tee_config: None,
             trusted_sbom_issuers: BTreeMap::new(),
             sbom_issuer_threshold: 1,
         };
@@ -437,6 +630,7 @@ mod tests {
             input: None,
             output,
             zk_receipt: Some(receipt),
+            tee_receipt: None,
         };
 
         // Ensure serialized proof does NOT leak raw SBOM or artifact contents.
@@ -496,6 +690,8 @@ mod tests {
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
             }),
+            require_tee: false,
+            tee_config: None,
             trusted_sbom_issuers: BTreeMap::new(),
             sbom_issuer_threshold: 1,
         };
@@ -585,6 +781,8 @@ mod tests {
             )]),
             sbom_issuer_threshold: 1,
             zk_config: None,
+            require_tee: false,
+            tee_config: None,
         };
 
         let sign_input = |spdx_json: String| {
@@ -683,5 +881,120 @@ mod tests {
         }))
         .unwrap();
         assert!(legacy_input.sbom_signatures.is_empty());
+        assert!(!legacy_policy.require_tee);
+        assert!(legacy_policy.tee_config.is_none());
+    }
+
+    #[test]
+    fn tee_license_policy_enforces_non_disclosure_and_checker_mode() {
+        use arkhe_core::work::{ContextEntry, ContextKind, RequestIdentity, WorkIntentType};
+        use arkhe_core::worker::CognitiveOperation;
+
+        let artifact = b"confidential-tee-artifact".to_vec();
+        let input = LicenseInput {
+            spdx_json: sample_spdx(&artifact, "MIT"),
+            artifact,
+            sbom_signatures: vec![],
+        };
+        let policy = LicensePolicy {
+            version: 1,
+            obligations: BTreeMap::from([("MIT".into(), BTreeSet::from(["attribution".into()]))]),
+            permitted_obligations: BTreeSet::from(["attribution".into()]),
+            require_zk: false,
+            zk_config: None,
+            require_tee: true,
+            tee_config: Some(TeeLicenseConfig {
+                pinned_measurements: vec![TeeMeasurementPin {
+                    mr_td_hex: "aa".repeat(48),
+                    rtmrs_hex: [None, None, None, None],
+                }],
+                collateral_policy: TeeCollateralPolicy::StrictLivePccs,
+                max_collateral_ttl_secs: 3600,
+                governance_public_key: [0x11u8; 32],
+                governance_key_id: "gov-root-v1".into(),
+                policy_bundle_digest: Digest32([0x22u8; 32]),
+                min_policy_version: 1,
+                allowed_tcb_statuses: vec!["UpToDate".into()],
+            }),
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 1,
+        };
+
+        // Transparent evaluate() rejects require_tee=true.
+        assert!(evaluate(&input, &policy)
+            .unwrap_err()
+            .contains("require_tee=true"));
+
+        let output = LicenseOutput {
+            compatible: true,
+            sbom_digest: input.sbom_digest(),
+            artifact_digest: input.artifact_digest(),
+        };
+        let policy_digest = Digest32([9u8; 32]);
+        let worker = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "spdx-tee-worker".into(),
+            module_version: "2".into(),
+            input_digest: Digest32([0x33u8; 32]),
+            output_digest: output.digest(),
+            evidence_refs: vec![output.sbom_digest],
+            confidence_bps: None,
+            uncertainty_note: None,
+            execution_id: "tee-spdx-1".into(),
+        };
+        let intent = WorkIntent {
+            requested_by: "supplier".into(),
+            intent_type: WorkIntentType::ApproveExpense,
+            target: output.artifact_digest,
+            parameters_digest: output.digest(),
+            context: vec![
+                ContextEntry {
+                    kind: ContextKind::SourceReport,
+                    hash: Digest32([0x33u8; 32]),
+                },
+                ContextEntry {
+                    kind: ContextKind::AnalysisRecord,
+                    hash: worker.digest(),
+                },
+            ],
+            context_refs: vec![],
+            request_identity: RequestIdentity::new(b"tee-spdx-1"),
+            claimed_created_at: 0,
+        };
+
+        // Attaching raw SBOM/artifact bytes in LicenseProof.input is rejected under v2-tee.
+        let disclosed_proof = LicenseProof {
+            checker: CHECKER_TEE.into(),
+            policy_digest,
+            spec_digest: policy.digest(),
+            intent_digest: intent.digest(),
+            worker_digest: worker.digest(),
+            input: Some(input),
+            output: output.clone(),
+            zk_receipt: None,
+            tee_receipt: None,
+        };
+        assert_eq!(
+            verify(&disclosed_proof, &policy, policy_digest, &intent, &worker).unwrap_err(),
+            "TEE license proof must not disclose raw SBOM or artifact bytes"
+        );
+
+        // Wrong checker (v1) is rejected under require_tee.
+        let wrong_checker = LicenseProof {
+            checker: CHECKER.into(),
+            policy_digest,
+            spec_digest: policy.digest(),
+            intent_digest: intent.digest(),
+            worker_digest: worker.digest(),
+            input: None,
+            output,
+            zk_receipt: None,
+            tee_receipt: None,
+        };
+        assert_eq!(
+            verify(&wrong_checker, &policy, policy_digest, &intent, &worker).unwrap_err(),
+            "TEE license policy requires arkhe/spdx23-obligations/v2-tee checker"
+        );
     }
 }
