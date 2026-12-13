@@ -43,20 +43,26 @@ PLATFORM_BILLING_REL = "packaging/core/crates/arkhe-platform/src/billing.rs"
 DESIGN_PARTNERS_REL = "docs/mercado/design-partners.md"
 
 SALESFORCE_ROOT_WORKFLOW_REL = ".github/workflows/salesforce-crm-bridge.yml"
-SALESFORCE_NESTED_WORKFLOW_REL = "integration/arkhe-crm-bridge/salesforce/.github/workflows/salesforce-ci.yml"
 SALESFORCE_OPERATIONS_REL = "integration/arkhe-crm-bridge/salesforce/docs/OPERATIONS.md"
 SALESFORCE_IMPLEMENTATION_REL = "docs/SALESFORCE-IMPLEMENTATION-2026-10-25.md"
 SALESFORCE_VALIDATION_EVIDENCE_REL = "integration/arkhe-crm-bridge/salesforce/evidence/validation.json"
 
 ONPREM_PROFILE_REL = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
+ONPREM_REHEARSAL_SCRIPT_REL = "packaging/core/deploy/pg-backup-restore-rehearsal.sh"
+ONPREM_ALERTS_REL = "packaging/core/deploy/prometheus-alerts.yaml"
 ONPREM_REQUIRED_FILES = (
     ONPREM_PROFILE_REL,
     "packaging/core/deploy/compose.yaml",
-    "packaging/core/deploy/prometheus-alerts.yaml",
-    "packaging/core/deploy/pg-backup-restore-rehearsal.sh",
+    ONPREM_ALERTS_REL,
+    ONPREM_REHEARSAL_SCRIPT_REL,
 )
 ONPREM_REQUIRED_SIGNOFF_COUNT = 6
 
+EVIDENCE_LEDGER_REL = "evidence/release-ledger"
+EVIDENCE_VERIFIER_REL = "scripts/verify_release_evidence.py"
+RELEASE_TRAIN_WORKFLOW_REL = ".github/workflows/release-train-gate.yml"
+
+ARKHE_VERIFY_RELEASE_WORKFLOW_REL = ".github/workflows/arkhe-verify-release.yml"
 WINDOWS_RELEASE_WORKFLOW_REL = ".github/workflows/windows-release.yml"
 WINDOWS_MSI_WORKFLOW_REL = ".github/workflows/windows-msi.yml"
 WINDOWS_ATTESTATION_EVIDENCE_REL = "packaging/windows/evidence/release-attestation.json"
@@ -66,11 +72,6 @@ STATUS_SUMMARY_START = "<!-- RELEASE_GATES_SUMMARY:START -->"
 STATUS_SUMMARY_END = "<!-- RELEASE_GATES_SUMMARY:END -->"
 CLOSEOUT_MD_REL = "docs/RELEASE-GATE-CLOSEOUT.md"
 MANIFEST_REL = "config/release-gates.json"
-ONPREM_PROFILE_REL = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
-
-ARKHE_VERIFY_RELEASE_WORKFLOW_REL = ".github/workflows/arkhe-verify-release.yml"
-WINDOWS_RELEASE_WORKFLOW_REL = ".github/workflows/windows-release.yml"
-WINDOWS_MSI_WORKFLOW_REL = ".github/workflows/windows-msi.yml"
 
 RELEASE_WORKFLOW_RELS = (
     ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
@@ -305,39 +306,153 @@ def inspect_salesforce_bridge(root: Path) -> dict[str, Any]:
     }
 
 
+def _is_valid_utc_timestamp(value: str) -> bool:
+    cleaned = value.strip("`*_ ")
+    if not cleaned:
+        return False
+    normalized = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return False
+    return dt.tzinfo is not None and dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
+
+
+def _find_unpinned_uses(workflow_text: str) -> list[str]:
+    unpinned: list[str] = []
+    for match in PINNED_USES_RE.finditer(workflow_text):
+        target = match.group(1).strip().strip("'\"")
+        if target.startswith("./") or target.startswith("docker://"):
+            continue
+        if not SHA40_REF_RE.search(target):
+            unpinned.append(target)
+    return unpinned
+
+
 def inspect_onprem_signoffs(root: Path) -> dict[str, Any]:
+    files_present = all((root / rel).is_file() for rel in ONPREM_REQUIRED_FILES)
     profile_path = root / ONPREM_PROFILE_REL
-    if not profile_path.is_file():
-        return {
-            "source": f"{ONPREM_PROFILE_REL}#6-pre-onboarding-operational-sign-off-ledger",
-            "required_count": 6,
-            "completed_count": 0,
-            "status": "OPEN",
-        }
-    text = profile_path.read_text(encoding="utf-8")
-    sec6_rows = _parse_markdown_table_rows(_extract_markdown_section(text, "## 6."))
-    required_count = len(sec6_rows) if sec6_rows else 6
+    signoffs: list[dict[str, Any]] = []
+    pending_signoffs: list[str] = []
     completed_count = 0
-    for cells in sec6_rows:
-        # Columns: Gate | Required Evidence | Status | Executed At (UTC) | Operator / Reviewer
-        if len(cells) >= 5:
-            status_cell = cells[2].strip().lower()
-            executed_at = cells[3]
-            operator = cells[4]
-            if (
-                _is_non_empty_cell(status_cell)
-                and not status_cell.startswith("pending")
-                and not status_cell.startswith("pendente")
-                and _is_non_empty_cell(executed_at)
+
+    if profile_path.is_file():
+        text = profile_path.read_text(encoding="utf-8")
+        sec6_rows = _parse_markdown_table_rows(_extract_markdown_section(text, "## 6."))
+        for cells in sec6_rows:
+            if len(cells) < 5 or not _is_non_empty_cell(cells[0]):
+                continue
+            gate_name = cells[0].strip()
+            status_raw = cells[2].strip("`*_ ")
+            executed_at = cells[3].strip("`*_ ")
+            operator = cells[4].strip("`*_ ")
+            is_closed = (
+                status_raw.upper() in CLOSED_SIGNOFF_STATUSES
+                and _is_valid_utc_timestamp(executed_at)
                 and _is_non_empty_cell(operator)
-                and not _has_forbidden_external_token(cells[2:5])
-            ):
+                and not _has_forbidden_external_token(cells[2:])
+            )
+            if is_closed:
                 completed_count += 1
+            else:
+                pending_signoffs.append(gate_name)
+            signoffs.append(
+                {
+                    "gate": gate_name,
+                    "status": "CLOSED" if is_closed else "OPEN",
+                    "executed_at_utc": executed_at if is_closed else None,
+                    "operator": operator if is_closed else None,
+                }
+            )
+
+    required_count = ONPREM_REQUIRED_SIGNOFF_COUNT
+    code_ready = files_present and len(signoffs) == required_count
+    status = "CLOSED" if (required_count > 0 and completed_count >= required_count) else "OPEN"
     return {
         "source": f"{ONPREM_PROFILE_REL}#6-pre-onboarding-operational-sign-off-ledger",
+        "code_ready": code_ready,
         "required_count": required_count,
         "completed_count": completed_count,
-        "status": "CLOSED" if (required_count > 0 and completed_count >= required_count) else "OPEN",
+        "status": status,
+        "required_signoffs_count": required_count,
+        "found_signoffs_count": len(signoffs),
+        "completed_signoffs_count": completed_count,
+        "pending_signoffs": pending_signoffs,
+        "signoffs": signoffs,
+    }
+
+
+def inspect_windows_signed_release(root: Path) -> dict[str, Any]:
+    release_wf = root / WINDOWS_RELEASE_WORKFLOW_REL
+    msi_wf = root / WINDOWS_MSI_WORKFLOW_REL
+    release_text = release_wf.read_text(encoding="utf-8") if release_wf.is_file() else ""
+    msi_text = msi_wf.read_text(encoding="utf-8") if msi_wf.is_file() else ""
+
+    unpinned_release = _find_unpinned_uses(release_text) if release_text else ["missing:windows-release.yml"]
+    unpinned_msi = _find_unpinned_uses(msi_text) if msi_text else ["missing:windows-msi.yml"]
+    unpinned_actions = unpinned_release + unpinned_msi
+    all_actions_pinned = len(unpinned_actions) == 0
+
+    cosign_job_present = (
+        "sigstore/cosign-installer@" in release_text
+        and "cosign sign-blob" in release_text
+        and "actions/attest@" in release_text
+    )
+    authenticode_present = (
+        "Get-AuthenticodeSignature" in release_text
+        and "--require-signing" in release_text
+    )
+    msi_ci_labeled_unsigned = (
+        ("unsigned preview" in msi_text.lower() or "unsigned-preview" in msi_text.lower())
+        and "action-gh-release" not in msi_text
+    )
+
+    code_ready = (
+        release_wf.is_file()
+        and msi_wf.is_file()
+        and all_actions_pinned
+        and cosign_job_present
+        and authenticode_present
+        and msi_ci_labeled_unsigned
+    )
+
+    candidate_files: list[Path] = []
+    primary_ev = root / WINDOWS_ATTESTATION_EVIDENCE_REL
+    if primary_ev.is_file():
+        candidate_files.append(primary_ev)
+    evidence_dir = root / "docs" / "evidence"
+    if evidence_dir.is_dir():
+        candidate_files.extend(sorted(evidence_dir.rglob("windows-release-attestation*.json")))
+
+    valid_attestations: list[str] = []
+    for ev_path in candidate_files:
+        try:
+            payload = json.loads(ev_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        release_tag = str(payload.get("release_tag", "")).strip()
+        signer = str(payload.get("signer", "")).strip()
+        if (
+            payload.get("authenticode_verified") is True
+            and payload.get("cosign_attestation_verified") is True
+            and bool(release_tag)
+            and payload.get("synthetic") is not True
+            and not _has_forbidden_external_token([release_tag, signer])
+        ):
+            rel = ev_path.relative_to(root).as_posix()
+            if rel not in valid_attestations:
+                valid_attestations.append(rel)
+
+    return {
+        "code_ready": code_ready,
+        "all_actions_pinned": all_actions_pinned,
+        "unpinned_actions": unpinned_actions,
+        "cosign_attestation_job_present": cosign_job_present,
+        "authenticode_verification_present": authenticode_present,
+        "msi_ci_labeled_unsigned": msi_ci_labeled_unsigned,
+        "verified_release_attestations": valid_attestations,
     }
 
 
@@ -422,6 +537,7 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     sf_signed_bundles = [item["relative_path"] for item in valid_by_gate["salesforce_crm_bridge"]]
     sf_ext_closed = sf["org_compilation_verified"] or len(sf_signed_bundles) > 0
 
+    onprem = inspect_onprem_signoffs(root)
     onprem_code_ready = all(
         (root / rel).is_file()
         for rel in (
@@ -429,11 +545,22 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
             ONPREM_REHEARSAL_SCRIPT_REL,
             ONPREM_ALERTS_REL,
         )
-    )
+    ) and onprem["found_signoffs_count"] == onprem["required_signoffs_count"]
     onprem_signed_bundles = [item["relative_path"] for item in valid_by_gate["onprem_production_profile"]]
-    onprem_ext_closed = len(onprem_signed_bundles) > 0
+    onprem_ext_closed = (
+        onprem["required_signoffs_count"] > 0
+        and onprem["completed_signoffs_count"] >= onprem["required_signoffs_count"]
+    ) or len(onprem_signed_bundles) > 0
+    ga_onprem = {
+        "source": onprem["source"],
+        "required_count": onprem["required_count"],
+        "completed_count": onprem["completed_count"],
+        "status": "CLOSED" if onprem_ext_closed else "OPEN",
+    }
 
-    onprem = inspect_onprem_signoffs(root)
+    win = inspect_windows_signed_release(root)
+    win_code_ready = win["code_ready"]
+    win_ext_closed = len(win["verified_release_attestations"]) > 0
     win_wf = inspect_windows_release_workflows(root)
     tp_code_ready = (
         m1_code_ready
@@ -515,7 +642,7 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "salesforce_crm_bridge",
                     "onprem_production_signoffs",
                 ],
-                "onprem_signoffs": onprem,
+                "onprem_signoffs": ga_onprem,
                 "external_evidence": {
                     "status": "CLOSED" if ga_eligible else "OPEN",
                     "blocking_gates": ga_blocking,
@@ -569,7 +696,6 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                 "code_readiness": {
                     "status": "READY" if sf_code_ready else "NOT_READY",
                     "root_workflow": SALESFORCE_ROOT_WORKFLOW_REL,
-                    "nested_workflow_reference": SALESFORCE_NESTED_WORKFLOW_REL,
                     "operations_runbook": SALESFORCE_OPERATIONS_REL,
                 },
                 "external_evidence": {
@@ -695,6 +821,10 @@ def sync_status_md(root: Path, manifest: dict[str, Any]) -> None:
         else:
             updated = expected_block + "\n\n" + normalized
 
+    expected_fp = compute_release_surface_fingerprint(root, manifest)
+    if STATUS_FINGERPRINT_RE.search(updated):
+        updated = STATUS_FINGERPRINT_RE.sub(f"release-status-fingerprint: `{expected_fp}`", updated, count=1)
+
     status_path.write_bytes(updated.replace("\n", newline).encode("utf-8"))
 
 
@@ -706,22 +836,22 @@ def check_status_md_drift(root: Path, manifest: dict[str, Any]) -> list[str]:
     text = status_path.read_text(encoding="utf-8")
     normalized_text = text.replace("\r\n", "\n")
 
-    # 0. Auto-generated release gate block integrity (rejects manual edits)
-    expected_block = render_status_gate_block(manifest)
+    # 0. Auto-generated release gate summary block integrity (rejects manual edits)
+    expected_block = render_status_summary_block(manifest)
     gen_match = re.search(
-        rf"{re.escape(STATUS_GEN_START)}.*?{re.escape(STATUS_GEN_END)}",
+        rf"{re.escape(STATUS_SUMMARY_START)}.*?{re.escape(STATUS_SUMMARY_END)}",
         normalized_text,
         re.DOTALL,
     )
     if gen_match is None:
         errors.append(
-            f"{STATUS_MD_REL} is missing auto-generated release gates block ({STATUS_GEN_START} ... {STATUS_GEN_END}). "
-            "Regenerate with `python scripts/check_release_gates.py --sync`."
+            f"{STATUS_MD_REL} is missing auto-generated release gate summary block ({STATUS_SUMMARY_START} ... {STATUS_SUMMARY_END}). "
+            "Regenerate with `python scripts/check_release_gates.py --sync-status`."
         )
     elif gen_match.group(0) != expected_block:
         errors.append(
-            f"Manual edit or drift detected in auto-generated gate block of {STATUS_MD_REL}. "
-            "Regenerate with `python scripts/check_release_gates.py --sync`."
+            f"Manual edit or drift detected in auto-generated release gate summary block of {STATUS_MD_REL}. "
+            "Regenerate with `python scripts/check_release_gates.py --sync-status`."
         )
 
     # 1. Canonical Gate 0 verifier citation
@@ -906,6 +1036,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional git base ref to verify docs/STATUS.md changed alongside release workflows or config/release-gates.json.",
     )
     parser.add_argument(
+        "--sync-status",
+        "--sync",
+        dest="sync_status",
+        action="store_true",
+        help="Write config/release-gates.json and synchronize the generated release gate summary block and fingerprint in docs/STATUS.md.",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Fail non-zero if config/release-gates.json, docs/STATUS.md, or ONPREM-PRODUCTION-PROFILE.md drifts.",
@@ -915,10 +1052,13 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     manifest = build_release_gate_manifest(root)
 
-    if args.write_manifest or args.sync:
+    if args.write_manifest or args.sync_status:
         out_path = root / MANIFEST_REL
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(format_manifest_json(manifest), encoding="utf-8")
+
+    if args.sync_status:
+        sync_status_md(root, manifest)
 
     if args.print_status_fingerprint:
         print(compute_release_surface_fingerprint(root, manifest))
@@ -930,7 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.check:
             return 0
 
-    if args.check or (not args.emit_manifest and not args.write_manifest and not args.print_status_fingerprint):
+    if args.check or (not args.emit_manifest and not args.write_manifest and not args.sync_status and not args.print_status_fingerprint):
         _, errors = run_all_checks(root, base_ref=args.base_ref)
         if errors:
             print(f"FAIL: Release gate drift detected ({len(errors)} error(s)):", file=sys.stderr)

@@ -116,7 +116,6 @@
       "code_readiness": {
         "status": "READY",
         "root_workflow": ".github/workflows/salesforce-crm-bridge.yml",
-        "nested_workflow_reference": "integration/arkhe-crm-bridge/salesforce/.github/workflows/salesforce-ci.yml",
         "operations_runbook": "integration/arkhe-crm-bridge/salesforce/docs/OPERATIONS.md"
       },
       "external_evidence": {
