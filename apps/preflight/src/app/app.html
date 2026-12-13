@@ -89,15 +89,15 @@
           <ng-template matTabContent>
             <div class="pt-5">
               <nav aria-label="Subseções de Verificação" class="mb-5 flex flex-wrap items-center gap-2 text-xs">
-                <button type="button" (click)="setTab('cockpit')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'cockpit' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
-                  <mat-icon class="text-sm" svgIcon="dashboard"></mat-icon><span>Cockpit Geral</span>
+                <button type="button" (click)="setTab('cockpit')" [attr.aria-current]="activeTab() === 'cockpit' ? 'page' : null" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'cockpit' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="dashboard"></mat-icon><span>Cockpit Geral</span>
                 </button>
-                <button type="button" data-testid="subtab-matrix" (click)="setTab('matrix')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'matrix' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
-                  <mat-icon class="text-sm" svgIcon="checklist"></mat-icon><span>Matriz I1–I15b</span>
+                <button type="button" data-testid="subtab-matrix" (click)="setTab('matrix')" [attr.aria-current]="activeTab() === 'matrix' ? 'page' : null" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'matrix' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="checklist"></mat-icon><span>Matriz I1–I15b</span>
                   <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">{{ passCount() }}/{{ filteredChecks().length }}</span>
                 </button>
-                <button type="button" (click)="setTab('audio')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'audio' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
-                  <mat-icon class="text-sm" svgIcon="graphic_eq"></mat-icon><span>Laboratório de Áudio</span>
+                <button type="button" (click)="setTab('audio')" [attr.aria-current]="activeTab() === 'audio' ? 'page' : null" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'audio' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="graphic_eq"></mat-icon><span>Laboratório de Áudio</span>
                 </button>
               </nav>
 
@@ -153,11 +153,11 @@
           <ng-template matTabContent>
             <div class="pt-5">
               <nav aria-label="Subseções de Provas e MMR" class="mb-5 flex flex-wrap items-center gap-2 text-xs">
-                <button type="button" (click)="setTab('mmr')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'mmr' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
-                  <mat-icon class="text-sm" svgIcon="terrain"></mat-icon><span>Árvore &amp; MMR</span>
+                <button type="button" (click)="setTab('mmr')" [attr.aria-current]="activeTab() === 'mmr' ? 'page' : null" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'mmr' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="terrain"></mat-icon><span>Árvore &amp; MMR</span>
                 </button>
-                <button type="button" (click)="setTab('c2pa')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'c2pa' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
-                  <mat-icon class="text-sm" svgIcon="fingerprint"></mat-icon><span>Manifesto C2PA (P0-1)</span>
+                <button type="button" (click)="setTab('c2pa')" [attr.aria-current]="activeTab() === 'c2pa' ? 'page' : null" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'c2pa' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="fingerprint"></mat-icon><span>Manifesto C2PA (P0-1)</span>
                 </button>
               </nav>
 
@@ -210,14 +210,14 @@
           <ng-template matTabContent>
             <div class="pt-5">
               <nav aria-label="Subseções de Ferramentas" class="mb-5 flex flex-wrap items-center gap-2 text-xs">
-                <button type="button" (click)="setTab('editor')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'editor' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
-                  <mat-icon class="text-sm" svgIcon="terminal"></mat-icon><span>Estúdio JSON &amp; CLI</span>
+                <button type="button" (click)="setTab('editor')" [attr.aria-current]="activeTab() === 'editor' ? 'page' : null" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'editor' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="terminal"></mat-icon><span>Estúdio JSON &amp; CLI</span>
                 </button>
-                <button type="button" (click)="setTab('calibration')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'calibration' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
-                  <mat-icon class="text-sm" svgIcon="query_stats"></mat-icon><span>Calibração &amp; Clopper-Pearson</span>
+                <button type="button" (click)="setTab('calibration')" [attr.aria-current]="activeTab() === 'calibration' ? 'page' : null" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'calibration' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="query_stats"></mat-icon><span>Calibração &amp; Clopper-Pearson</span>
                 </button>
-                <button type="button" (click)="setTab('selftest')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'selftest' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
-                  <mat-icon class="text-sm" svgIcon="science"></mat-icon><span>Vetores Dourados</span>
+                <button type="button" (click)="setTab('selftest')" [attr.aria-current]="activeTab() === 'selftest' ? 'page' : null" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'selftest' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="science"></mat-icon><span>Vetores Dourados</span>
                 </button>
               </nav>
 

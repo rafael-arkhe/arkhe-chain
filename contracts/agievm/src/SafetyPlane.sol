@@ -255,10 +255,12 @@ contract SafetyPlane is ISafetyPlane {
         emit ModelWindowBudgetUpdated(modelId, budget);
     }
 
-    /// @notice Avalia somente-leitura se a ação seria permitida sem consumir orçamento nem emitir eventos.
-    function evaluateAction(bytes32 proposalHash, bytes32 modelId)
+    /// @inheritdoc ISafetyPlane
+    /// @dev Avalia somente-leitura se a ação seria permitida sem consumir orçamento nem emitir eventos.
+    function isActionAllowed(bytes32 proposalHash, bytes32 modelId)
         public
         view
+        override
         returns (bool allowed, bytes32 reasonCode)
     {
         // 0. Veto assinado irreversível (SAFETY_VETO) — prioridade máxima, imune a setProposalVeto
@@ -310,12 +312,12 @@ contract SafetyPlane is ISafetyPlane {
 
     /// @inheritdoc ISafetyPlane
     /// @dev Emite SafetyVetoRecorded em caso de rejeição e contabiliza orçamento quando aprovada.
-    function isActionAllowed(bytes32 proposalHash, bytes32 modelId)
-        public
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32)
+        external
         override
         returns (bool allowed, bytes32 reasonCode)
     {
-        (allowed, reasonCode) = evaluateAction(proposalHash, modelId);
+        (allowed, reasonCode) = isActionAllowed(proposalHash, modelId);
         if (!allowed) {
             emit SafetyVetoRecorded(
                 proposalHash, modelId, activePolicyId, activePolicyVersion, reasonCode

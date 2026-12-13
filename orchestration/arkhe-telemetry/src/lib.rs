@@ -122,6 +122,18 @@ impl TelemetryGuard {
     }
 }
 
+impl From<Option<SdkTracerProvider>> for TelemetryGuard {
+    fn from(provider: Option<SdkTracerProvider>) -> Self {
+        let otlp_enabled = provider.is_some();
+        Self {
+            provider,
+            meter_provider: None,
+            otlp_enabled,
+            otlp_metrics_enabled: false,
+        }
+    }
+}
+
 /// Returns an OpenTelemetry [`Meter`] from the process-wide global meter provider.
 pub fn meter(scope: &'static str) -> Meter {
     global::meter(scope)
@@ -439,16 +451,16 @@ pub async fn build_meter_provider(
 /// (`SdkMeterProvider` with `PeriodicReader`) with optional OTLP HTTP/protobuf export when
 /// `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or
 /// `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is configured.
-pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryGuard, String> {
+pub async fn init(default_service: &str, default_filter: &str) -> Result<TelemetryGuard, String> {
     let resolved_service = std::env::var("OTEL_SERVICE_NAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| service_name.to_string());
+        .unwrap_or_else(|| default_service.to_string());
     let _ =
         RESOLVED_SERVICE_NAME.get_or_init(|| Box::leak(resolved_service.clone().into_boxed_str()));
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
-    let fmt_layer = JsonLogLayer::new(resolved_service.clone());
+    let fmt = JsonLogLayer::new(resolved_service.clone());
 
     let traces_endpoint =
         resolve_otlp_signal_endpoint("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "/v1/traces");
@@ -467,6 +479,7 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
         })
         .await
         .map_err(|e| e.to_string())??;
+
         let provider = SdkTracerProvider::builder()
             .with_batch_exporter(exporter)
             .with_resource(
@@ -503,7 +516,7 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
 
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt_layer)
+        .with(fmt)
         .with(tracing_opentelemetry::layer().with_tracer(tracer))
         .try_init()
         .map_err(|e| e.to_string())?;
@@ -518,8 +531,8 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
 
 /// Convenience wrapper around [`TelemetryGuard::shutdown`] for services calling
 /// `arkhe_telemetry::shutdown(guard).await`.
-pub async fn shutdown(guard: TelemetryGuard) {
-    guard.shutdown().await;
+pub async fn shutdown(guard: impl Into<TelemetryGuard>) {
+    guard.into().shutdown().await;
 }
 
 /// Shared graceful shutdown signal future listening for `SIGINT` and (on Unix) `SIGTERM`.
@@ -530,8 +543,8 @@ pub async fn shutdown_signal() {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .expect("SIGTERM handler");
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
         }
     }
     #[cfg(not(unix))]
@@ -540,8 +553,7 @@ pub async fn shutdown_signal() {
     }
 }
 
-/// Capture whitelisted W3C trace context (`traceparent` and `tracestate`, <= 512 bytes)
-/// from the currently active span for outbound HTTP clients, queues, or Unix-socket IPC.
+/// Captura apenas metadados W3C permitidos (`traceparent` e `tracestate`, <= 512 bytes).
 pub fn capture_context() -> HashMap<String, String> {
     let mut context = HashMap::new();
     global::get_text_map_propagator(|p| {
@@ -551,7 +563,7 @@ pub fn capture_context() -> HashMap<String, String> {
     context
 }
 
-/// Restore a W3C parent trace context onto `span` from a carrier map produced by [`capture_context`].
+/// Restaura o contexto pai W3C em um span `tracing` a partir de um mapa de cabeçalhos.
 pub fn restore_parent(span: &tracing::Span, context: &HashMap<String, String>) {
     let parent = global::get_text_map_propagator(|p| p.extract(context));
     let _ = span.set_parent(parent);
@@ -562,7 +574,7 @@ pub fn current_traceparent() -> Option<String> {
     capture_context().remove("traceparent")
 }
 
-#[cfg(feature = "axum")]
+#[cfg(feature = "http")]
 pub mod http {
     //! Axum middleware recording low-cardinality OTLP `http.server.request.duration` histograms
     //! and W3C `traceparent` server spans.
@@ -691,5 +703,5 @@ pub mod http {
     }
 }
 
-#[cfg(feature = "axum")]
+#[cfg(feature = "http")]
 pub use http::{http_span, instrument, instrument_layers, trace_layer};

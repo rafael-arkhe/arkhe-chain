@@ -43,14 +43,14 @@ def main() -> int:
         features = telemetry_dep.get("features", []) if isinstance(telemetry_dep, dict) else []
 
         if is_http:
-            if "axum" not in features:
+            if "http" not in features:
                 errors.append(
-                    f"{rel_dir}: HTTP service must enable `axum` feature on `arkhe-telemetry`"
+                    f"{rel_dir}: HTTP service must enable `http` feature on `arkhe-telemetry`"
                 )
         else:
-            if "axum" in features:
+            if "http" in features:
                 errors.append(
-                    f"{rel_dir}: non-HTTP daemon must not enable `axum` feature on `arkhe-telemetry`"
+                    f"{rel_dir}: non-HTTP daemon must not enable `http` feature on `arkhe-telemetry`"
                 )
             if "axum" in deps:
                 errors.append(f"{rel_dir}: non-HTTP daemon must not depend on `axum`")

@@ -1,14 +1,16 @@
-import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, effect, inject, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 import {C2paVerifiedStatus, LocalJumbfNotice} from '../models/tab-views.types';
+import {PreflightStatusAnnouncerService} from '../services/preflight-status-announcer.service';
 import {SampleScenario} from '../services/sample-ledgers';
 import {AccessibleFileUploadComponent} from './accessible-file-upload.component';
+import {IconActionButtonComponent} from './icon-action-button.component';
 
 @Component({
   selector: 'app-cockpit-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, AccessibleFileUploadComponent],
+  imports: [MatIconModule, AccessibleFileUploadComponent, IconActionButtonComponent],
   template: `
     <div class="space-y-6">
       <!-- Compact Horizontal Intake Strip (Drag & Drop Audio + JSON Ledger) -->
@@ -26,6 +28,7 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
         (unsupportedFilesDropped)="unsupportedIntakeFiles.emit($event)" />
 
       <!-- JUMBF Structural Notice Bar(s) for Locally Uploaded Audio -->
+      <div role="status" aria-live="polite" aria-atomic="false" class="space-y-3" [class.hidden]="localJumbfNotices().length === 0">
       @for (notice of localJumbfNotices(); track notice.target) {
         @if (notice.scan.detected) {
           <section
@@ -108,8 +111,10 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
           </section>
         }
       }
+      </div>
 
       <!-- Status Banner -->
+      <div role="status" aria-live="polite" aria-atomic="true">
       @if (verificationReport(); as rep) {
         <div
           class="rounded-2xl p-6 border transition-all"
@@ -200,6 +205,7 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
           }
         </div>
       }
+      </div>
 
       <!-- Interactive Scenario Chooser -->
       <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
@@ -217,6 +223,7 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
           @for (scn of scenarios(); track scn.id) {
             <button
               type="button"
+              [attr.aria-pressed]="selectedScenarioId() === scn.id ? 'true' : 'false'"
               (click)="selectScenario.emit(scn.id)"
               class="text-left p-3.5 rounded-xl border transition-all cursor-pointer relative"
               [class.bg-cyan-950/20]="selectedScenarioId() === scn.id"
@@ -359,13 +366,11 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
                 <mat-icon class="text-sm" svgIcon="pest_control"></mat-icon>
                 <span>Corromper</span>
               </button>
-              <button
-                type="button"
-                (click)="restoreAudio.emit('A')"
-                class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
-                title="Restaura áudio original">
-                <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
-              </button>
+              <app-icon-action-button
+                icon="restart_alt"
+                ariaLabel="Restaurar áudio original do Alvo A"
+                title="Restaura áudio original"
+                (action)="restoreAudio.emit('A')" />
             </div>
           </div>
 
@@ -398,13 +403,11 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
                 <mat-icon class="text-sm" svgIcon="pest_control"></mat-icon>
                 <span>Corromper</span>
               </button>
-              <button
-                type="button"
-                (click)="restoreAudio.emit('B')"
-                class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
-                title="Restaura áudio original">
-                <mat-icon class="text-sm" svgIcon="restart_alt"></mat-icon>
-              </button>
+              <app-icon-action-button
+                icon="restart_alt"
+                ariaLabel="Restaurar áudio original do Alvo B"
+                title="Restaura áudio original"
+                (action)="restoreAudio.emit('B')" />
             </div>
           </div>
         </div>
@@ -444,4 +447,42 @@ export class CockpitTabComponent {
   readonly landingFilesDropped = output<File[]>();
   readonly dismissDropzoneError = output<void>();
   readonly selectInspectorTarget = output<'A' | 'B'>();
+
+  private readonly announcer = inject(PreflightStatusAnnouncerService);
+  private lastVerdictKey = '';
+  private lastJumbfKey = '';
+
+  constructor() {
+    effect(() => {
+      const rep = this.verificationReport();
+      if (!rep) return;
+      const key = `${rep.overallStatus}:${rep.mode}:${rep.hardFailures.length}`;
+      if (key === this.lastVerdictKey) return;
+      this.lastVerdictKey = key;
+      const summary =
+        rep.overallStatus === 'PASS'
+          ? `Verificação concluída: Aprovado para Release (${rep.mode}).`
+          : `Verificação reprovada: ${rep.hardFailures.length} falha(s) impeditiva(s) encontrada(s).`;
+      this.announcer.announcePolite(summary);
+    });
+
+    effect(() => {
+      const notices = this.localJumbfNotices();
+      if (notices.length === 0) {
+        this.lastJumbfKey = '';
+        return;
+      }
+      const key = notices
+        .map(n => `${n.target}:${n.fileName}:${n.scan.detected}:${n.status.hard_binding}`)
+        .join('|');
+      if (key === this.lastJumbfKey) return;
+      this.lastJumbfKey = key;
+      const parts = notices.map(n =>
+        n.scan.detected
+          ? `Alvo ${n.target} (${n.fileName}): manifesto C2PA detectado via leitura estrutural JUMBF.`
+          : `Alvo ${n.target} (${n.fileName}): manifesto C2PA ausente na leitura JUMBF.`
+      );
+      this.announcer.announcePolite(parts.join(' '));
+    });
+  }
 }

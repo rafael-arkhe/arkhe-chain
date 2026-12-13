@@ -123,7 +123,7 @@ export interface ContourTableRow {
 
       <!-- D3 Chart Canvas Container -->
       <div
-        class="relative bg-slate-950 rounded-xl border border-slate-800/80 p-2 sm:p-4 overflow-hidden select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+        class="relative bg-slate-950 rounded-xl border border-slate-800/80 p-2 sm:p-4 overflow-hidden select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
         tabindex="0"
         role="region"
         [attr.aria-label]="chartSummary() + '. Use as setas esquerda e direita para inspecionar cada tempo.'"
@@ -560,22 +560,21 @@ export class MelodicContourD3 {
       .attr('stroke', (d) => (d % 4 === 0 ? 'rgba(148, 163, 184, 0.25)' : 'rgba(51, 65, 85, 0.3)'))
       .attr('stroke-dasharray', '2 3');
 
-    // Axes
     // Y-Axis
     const yAxis = d3
       .axisLeft(yScale)
       .tickValues(pitches)
       .tickFormat((d) => this.pitchToName(d as number));
 
-    svg
+    const yAxisGroup = svg
       .append('g')
       .attr('transform', `translate(${margin.left}, 0)`)
       .call(yAxis)
-      .attr('color', 'rgba(148, 163, 184, 0.7)')
+      .attr('color', 'var(--arkhe-chart-tick-text, #94a3b8)')
       .attr('font-family', 'JetBrains Mono, monospace')
-      .attr('font-size', '10px')
-      .select('.domain')
-      .attr('stroke', 'rgba(100, 116, 139, 0.5)');
+      .attr('font-size', '10px');
+    yAxisGroup.select('.domain').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
+    yAxisGroup.selectAll('.tick line').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
 
     // X-Axis
     const xAxis = d3
@@ -583,15 +582,15 @@ export class MelodicContourD3 {
       .ticks(Math.min(12, Math.ceil(maxBeat)))
       .tickFormat((d) => `Tempo ${d}`);
 
-    svg
+    const xAxisGroup = svg
       .append('g')
       .attr('transform', `translate(0, ${margin.top + innerHeight})`)
       .call(xAxis)
-      .attr('color', 'rgba(148, 163, 184, 0.7)')
+      .attr('color', 'var(--arkhe-chart-tick-text, #94a3b8)')
       .attr('font-family', 'JetBrains Mono, monospace')
-      .attr('font-size', '10px')
-      .select('.domain')
-      .attr('stroke', 'rgba(100, 116, 139, 0.5)');
+      .attr('font-size', '10px');
+    xAxisGroup.select('.domain').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
+    xAxisGroup.selectAll('.tick line').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
 
     // Data points converter
     const dataPointsA = notesA.map((n) => ({ beat: n.onset, pitch: n.pitch, name: n.pitchName, dur: n.duration }));

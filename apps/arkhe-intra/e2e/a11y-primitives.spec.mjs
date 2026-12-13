@@ -217,4 +217,264 @@ test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, AppLaunch
 
     expect(hydrationErrors).toEqual([]);
   });
+
+  test('sidebar .nav-section labels meet >= 4.5:1 contrast (9.19:1) on desktop sidebar', async ({ page }) => {
+    await loginAs(page, 'owner');
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+
+    const sidebar = page.locator('aside#primary-sidebar');
+    const navSection = sidebar.locator('.nav-section').first();
+    await expect(navSection).toBeVisible();
+
+    const sidebarBg = await sidebar.evaluate(el => getComputedStyle(el).backgroundColor);
+    const labelColor = await navSection.evaluate(el => getComputedStyle(el).color);
+    const bgRgb = parseRgb(sidebarBg);
+    const fgRgb = parseRgb(labelColor);
+    expect(bgRgb).not.toBeNull();
+    expect(fgRgb).not.toBeNull();
+    expect(contrastRatio(fgRgb, bgRgb)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  test('equipe member drawer and batch dialog trap focus, restore focus on Escape, expose labels/toggles, and announce copies', async ({ page }) => {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await loginAs(page, 'owner');
+
+    const mockMembers = {
+      members: [
+        {
+          id: 'owner',
+          name: 'Ana Governança',
+          email: 'owner@arkhe.local',
+          role: 'owner',
+          status: 'active',
+          revision: 1,
+          publicKey: 'PUB_OWNER',
+          fingerprint: '1111111111111111111111111111111111111111111111111111111111111111',
+          keyHistory: [],
+          roleHistory: [{ role: 'owner', previousRole: null, validFrom: null, validUntil: null, actorId: null, actorName: null, revision: 1 }],
+        },
+        {
+          id: 'author',
+          name: 'Bruno Autoria',
+          email: 'author@arkhe.local',
+          role: 'author',
+          status: 'active',
+          revision: 1,
+          publicKey: 'PUB_AUTHOR',
+          fingerprint: '2222222222222222222222222222222222222222222222222222222222222222',
+          keyHistory: [],
+          roleHistory: [{ role: 'author', previousRole: null, validFrom: null, validUntil: null, actorId: 'owner', actorName: 'Ana Governança', revision: 1 }],
+        },
+      ],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 2, active: 2, revoked: 0, nonOwner: 1, pendingInvitations: 0, pendingActivations: 1, pendingRecoveries: 0 },
+      recoveryRequests: [],
+    };
+
+    await page.route('**/api/team/members**', route =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockMembers) }),
+    );
+    await page.route('**/api/team/invitations/batch', route =>
+      route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          issued: [
+            {
+              id: 'inv-1',
+              token: 'ARKHE-INVITE-TOKEN-1234',
+              email: 'novo@empresa.com',
+              role: 'author',
+              status: 'pending',
+              expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+            },
+          ],
+          errors: [],
+        }),
+      }),
+    );
+    await page.route('**/api/credentials', route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          requests: [
+            {
+              id: 'req-1',
+              name: 'Carla Nova',
+              email: 'carla@empresa.com',
+              role: 'reviewer',
+              publicKey: 'PUB_CARLA',
+              fingerprint: '3333333333333333333333333333333333333333333333333333333333333333',
+              createdAt: new Date().toISOString(),
+              status: 'pending',
+              reviewedAt: null,
+            },
+          ],
+        }),
+      }),
+    );
+
+    await page.goto('/equipe');
+
+    // Member row uses native button trigger; drawer is not open on initial load
+    const memberTrigger = page.locator('button.equipe-member-trigger', { hasText: 'Bruno Autoria' });
+    await expect(memberTrigger).toBeVisible();
+    await expect(page.locator('#equipe-member-dialog[role="dialog"]')).toHaveCount(0);
+
+    // Activate via keyboard Enter -> opens modal dialog and moves focus inside
+    await memberTrigger.focus();
+    await page.keyboard.press('Enter');
+    const memberDialog = page.locator('#equipe-member-dialog[role="dialog"]');
+    await expect(memberDialog).toBeVisible();
+    expect(await memberDialog.evaluate(el => el.contains(document.activeElement))).toBe(true);
+
+    // Escape closes dialog and restores focus to member button
+    await page.keyboard.press('Escape');
+    await expect(memberDialog).toBeHidden();
+    await expect(memberTrigger).toBeFocused();
+
+    // Copy fingerprint announces via LiveAnnouncer without moving focus
+    const copyFpBtn = page.getByRole('button', { name: 'Copiar fingerprint de Bruno Autoria' });
+    await copyFpBtn.focus();
+    await copyFpBtn.click();
+    const announcer = page.locator('[data-testid="live-announcer"][role="status"][aria-live="polite"]');
+    await expect(announcer).toContainText('Fingerprint de Bruno Autoria copiado.');
+    await expect(copyFpBtn).toBeFocused();
+
+    // Batch invite toggle button exposes aria-expanded / aria-controls and visible <label>s
+    const batchBtn = page.locator('button', { hasText: 'Convidar em lote' });
+    await expect(batchBtn).toHaveAttribute('aria-expanded', 'false');
+    await batchBtn.focus();
+    await batchBtn.click();
+    await expect(batchBtn).toHaveAttribute('aria-expanded', 'true');
+    await expect(batchBtn).toHaveAttribute('aria-controls', 'equipe-batch-dialog');
+
+    const batchDialog = page.locator('#equipe-batch-dialog[role="dialog"]');
+    await expect(batchDialog).toBeVisible();
+    // Background content is hidden from assistive technologies while modal dialog is open
+    await expect(page.getByRole('button', { name: 'Convidar em lote' })).toHaveCount(0);
+    const emailInput = batchDialog.getByLabel('E-mail do convite 1');
+    const roleSelect = batchDialog.getByLabel('Papel do convite 1');
+    await expect(emailInput).toBeVisible();
+    await expect(roleSelect).toBeVisible();
+    await emailInput.fill('novo@empresa.com');
+    await batchDialog.getByRole('button', { name: 'Gerar convites em lote' }).click();
+
+    // Token reveal toggle exposes aria-pressed
+    const revealBtn = batchDialog.getByRole('button', { name: 'Mostrar código' });
+    await expect(revealBtn).toHaveAttribute('aria-pressed', 'false');
+    await revealBtn.click();
+    const hideBtn = batchDialog.getByRole('button', { name: 'Ocultar código' });
+    await expect(hideBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // Escape closes batch dialog and restores focus to batch button
+    await page.keyboard.press('Escape');
+    await expect(batchDialog).toBeHidden();
+    await expect(batchBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(batchBtn).toBeFocused();
+
+    // Activations tab buttons expose aria-pressed
+    await page.getByRole('tab', { name: /Ativações/ }).click();
+    const activationBtn = page.locator('button.credential-request-item', { hasText: 'Carla Nova' });
+    await expect(activationBtn).toHaveAttribute('aria-pressed', 'false');
+    await activationBtn.click();
+    await expect(activationBtn).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('credenciais AccountManagement action drawer traps focus and restores focus on Escape', async ({ page }) => {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await loginAs(page, 'owner');
+
+    await page.route('**/api/accounts', route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          accounts: [
+            {
+              id: 'author',
+              name: 'Bruno Autoria',
+              email: 'author@arkhe.local',
+              role: 'author',
+              status: 'active',
+              fingerprint: '2222222222222222222222222222222222222222222222222222222222222222',
+              revision: 1,
+            },
+          ],
+          recoveryRequests: [],
+        }),
+      }),
+    );
+
+    await page.goto('/credenciais');
+    const revokeBtn = page.getByRole('button', { name: 'Revogar', exact: true });
+    await expect(revokeBtn).toBeVisible();
+    await revokeBtn.focus();
+    await revokeBtn.click();
+
+    const actionDialog = page.locator('#directory-action-dialog[role="dialog"]');
+    await expect(actionDialog).toBeVisible();
+    expect(await actionDialog.evaluate(el => el.contains(document.activeElement))).toBe(true);
+
+    await page.keyboard.press('Escape');
+    await expect(actionDialog).toBeHidden();
+    await expect(revokeBtn).toBeFocused();
+  });
+
+  test('LiveAnnouncerProvider announces polled status transitions in bancada without moving focus', async ({ page }) => {
+    await loginAs(page, 'owner');
+
+    let pollCount = 0;
+    const makeRun = state => ({
+      id: 'run-1',
+      moduleId: 'arkhe-agent',
+      objective: 'Acrescentar um teste de plano vazio em arkhe-agent.',
+      state,
+      createdAt: new Date().toISOString(),
+    });
+
+    await page.route('**/api/development', route => {
+      pollCount += 1;
+      const state = pollCount >= 2 ? 'passed' : 'running';
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          busy: state === 'running',
+          policy: { sandboxConfigured: true },
+          modules: [{ id: 'arkhe-agent', path: 'cognition/arkhe-agent', boundary: 'reference', criterion: 'ok', test: 'cargo test' }],
+          runs: [makeRun(state)],
+        }),
+      });
+    });
+    await page.route('**/api/development/runs/run-1', route => {
+      const state = pollCount >= 2 ? 'passed' : 'running';
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(makeRun(state)),
+      });
+    });
+    await page.route('**/api/development/runs/run-1/preview', route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ state: 'idle', attempts: 0, configured: false }),
+      }),
+    );
+
+    await page.goto('/bancada');
+    const stopBtn = page.getByRole('button', { name: 'Parar decisão' });
+    await expect(stopBtn).toBeVisible();
+    await stopBtn.focus();
+
+    const announcer = page.locator('[data-testid="live-announcer"][role="status"][aria-live="polite"]');
+    await expect(announcer).toContainText('Execução arkhe-agent: Sandbox aprovado.', { timeout: 12_000 });
+    await expect(stopBtn).toBeFocused();
+  });
 });

@@ -33,7 +33,10 @@ rusqlite = "0.32"
 [toolchain.solidity]
 foundry_version = "v1.10.1"
 foundry_sha256 = "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"
+foundry_linux_amd64_sha256 = "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"
 solc_version = "0.8.28"
+solc_linux_amd64_artifact = "solc-linux-amd64-v0.8.28+commit.7893614a"
+solc_linux_amd64_sha256 = "9a0fb7e0db2c0641dbae1c5cc645dc686820c83af516226abb1c0a2f76636f25"
 evm_version = "cancun"
 
 [repositories.arkhe-chain]
@@ -257,11 +260,11 @@ ci_workflow = ".github/workflows/build-verify-wasm.yml"
 
 [deprecated_duplicates.arkhe-telemetry]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "kernel/arkhe-telemetry"
+canonical_path = "orchestration/arkhe-telemetry"
 wave = 1
 target_removal_version = "0.2.0-wave1"
 legacy_paths = [
-    { repo = "rafael-arkhe/arkhe-chain", path = "orchestration/arkhe-telemetry", target_removal_version = "0.2.0-wave1" },
+    { repo = "rafael-arkhe/arkhe-chain", path = "kernel/arkhe-telemetry", target_removal_version = "0.2.0-wave1" },
 ]
 
 [deprecated_duplicates.arkhe-identity]
@@ -481,6 +484,15 @@ evm_version = "cancun"
 isolated_from_rust_workspace = true
 description = "Subárvore Foundry isolada Stage 0 da AGIEVM (ActionGate, ECDSAVerifier, ModelRegistry, SafetyPlaneStub, IChatModel)"
 
+[reserved_solidity_subtrees.agi-n1]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/agi-n1"
+ci_workflow = ".github/workflows/agi-n1-stage0.yml"
+solc_version = "0.8.28"
+evm_version = "cancun"
+isolated_from_rust_workspace = true
+description = "Subárvore Foundry isolada Stage 0 da AGI-N1 (AgiN1ActionGate, AgiN1SafetyPlane, ModelVersionRegistry)"
+
 [reserved_solidity_subtrees.p2p-contracts]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "p2p/contracts"
@@ -517,48 +529,70 @@ description = "Contratos de ancoragem determinística de checkpoint RBB"
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
 canonical_path = "contracts/agievm/src/IChatModel.sol"
+canonical_file = "contracts/agievm/src/IChatModel.sol"
 kind = "interface"
 
 [reserved_solidity_contracts.ActionGate]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
 canonical_path = "contracts/agievm/src/ActionGate.sol"
+canonical_file = "contracts/agievm/src/ActionGate.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.ECDSAVerifier]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
 canonical_path = "contracts/agievm/src/ECDSAVerifier.sol"
+canonical_file = "contracts/agievm/src/ECDSAVerifier.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.ModelRegistry]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
 canonical_path = "contracts/agievm/src/ModelRegistry.sol"
+canonical_file = "contracts/agievm/src/ModelRegistry.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.SafetyPlaneStub]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
 canonical_path = "contracts/agievm/src/SafetyPlaneStub.sol"
+canonical_file = "contracts/agievm/src/SafetyPlaneStub.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.AgiN1ActionGate]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agi-n1"
+canonical_path = "contracts/agi-n1/AgiN1ActionGate.sol"
+canonical_file = "contracts/agi-n1/AgiN1ActionGate.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.AgiN1SafetyPlane]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agi-n1"
+canonical_path = "contracts/agi-n1/AgiN1SafetyPlane.sol"
+canonical_file = "contracts/agi-n1/AgiN1SafetyPlane.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.Governance]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "p2p/contracts"
 canonical_path = "p2p/contracts/Governance.sol"
+canonical_file = "p2p/contracts/Governance.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.InferenceAttestation]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "p2p/contracts"
 canonical_path = "p2p/contracts/InferenceAttestation.sol"
+canonical_file = "p2p/contracts/InferenceAttestation.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.PaymentChannel]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "p2p/contracts"
 canonical_path = "p2p/contracts/PaymentChannel.sol"
+canonical_file = "p2p/contracts/PaymentChannel.sol"
 kind = "contract"
 
 # --- Subárvores e artefatos Solidity legados depreciados com marco de remoção ---
