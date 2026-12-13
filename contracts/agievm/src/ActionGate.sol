@@ -26,6 +26,8 @@ contract ActionGate {
     error Unauthorized();
     error InvalidScheme();
     error ReceiptAnchorAlreadySet();
+    error InvalidTrustConfig();
+    error InvalidTrustAttestation();
 
     enum ActionType {
         CHAT,
@@ -64,6 +66,12 @@ contract ActionGate {
         bytes32 skillHash;
     }
 
+    struct TrustAttestation {
+        uint256 trustScore;
+        uint64 lastVerifiedAt;
+        bool attested;
+    }
+
     event ReceiptAnchorBound(address indexed receiptAnchor);
     event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
     event PinnedSkillRegistryUpdated(
@@ -99,6 +107,12 @@ contract ActionGate {
     event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
     event P256StylusVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event Rip7212EnabledUpdated(bool enabled);
+    event TrustDecayConfigUpdated(uint256 lambdaWad, uint256 minEffectiveTrust, bool enabled);
+    event AgentTrustAttested(bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt);
+
+    uint256 public constant TRUST_DECAY_SCALE = 1e18;
+    uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
+    uint256 internal constant MAX_DECAY_X = 42 * 1e18;
 
     bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
@@ -129,6 +143,11 @@ contract ActionGate {
     bool public rip7212Enabled;
 
     mapping(bytes32 => uint256) public lastNonce;
+
+    uint256 public trustDecayLambdaWad;
+    uint256 public minEffectiveTrust;
+    bool public trustEnforcementEnabled;
+    mapping(bytes32 => TrustAttestation) public agentTrust;
 
     constructor(
         ISafetyPlane safetyPlane_,
@@ -343,6 +362,14 @@ contract ActionGate {
             }
         }
 
+        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
         // 3. Verificação monotônica de nonce por signatário + esquema
         if (nonce <= lastNonce[signerKey]) {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
@@ -545,6 +572,14 @@ contract ActionGate {
                 _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
             if (!validSig) {
                 return _rejectedTyped(verifyReason);
+            }
+        }
+
+        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejectedTyped(trustReason);
             }
         }
 

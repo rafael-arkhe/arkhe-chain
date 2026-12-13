@@ -50,9 +50,12 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_SKILL_HASH_MISMATCH =
         keccak256("REJECTED_SKILL_HASH_MISMATCH");
 
+    // Códigos canônicos de decaimento de confiança (Trust Decay) e Mandato DAO.
+    bytes32 internal constant REJECTED_LOW_TRUST = keccak256("REJECTED_LOW_TRUST");
+    bytes32 internal constant REJECTED_NO_MANDATE = keccak256("REJECTED_NO_MANDATE");
+
     bytes32 internal constant SCHEME_ECDSA_SECP256K1 = keccak256("ECDSA_SECP256K1");
     bytes32 internal constant SCHEME_EIP1271 = keccak256("EIP1271");
     bytes32 internal constant SCHEME_P256_SECP256R1 = keccak256("P256_SECP256R1");
     bytes32 internal constant SCHEME_ED25519 = keccak256("ED25519");
-    bytes32 internal constant SCHEME_P256 = keccak256("P256_SECP256R1");
 }
