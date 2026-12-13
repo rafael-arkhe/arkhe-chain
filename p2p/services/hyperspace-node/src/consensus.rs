@@ -14,12 +14,13 @@ use arkhe_p2p_guard::{
     SubmitterAcl, TokenBucketRateLimiter,
 };
 use ed25519_dalek::SigningKey;
+use opentelemetry::KeyValue;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -321,19 +322,6 @@ impl MysticetiConsensusEngine {
         write_frame(&mut stream, &resp_frame).await
     }
 
-    fn record_hyperspace_metrics(message_type: &'static str, ok: bool, elapsed: Duration) {
-        let status = if ok { "ok" } else { "error" };
-        let _ = arkhe_observability::prometheus_handle();
-        metrics::histogram!(
-            "hyperspace_message_duration_seconds",
-            "service" => "hyperspace-node",
-            "message_type" => message_type,
-            "status" => status,
-        )
-        .record(elapsed.as_secs_f64());
-        arkhe_observability::record_rpc_request("hyperspace-node", message_type, status, elapsed);
-    }
-
     pub fn process_authenticated_frame(
         &self,
         frame: &SignedP2pFrame,
@@ -343,14 +331,18 @@ impl MysticetiConsensusEngine {
         let msg: HyperspaceMessage = match serde_json::from_slice(&frame.payload) {
             Ok(m) => m,
             Err(err) => {
-                Self::record_hyperspace_metrics("invalid_payload", false, start.elapsed());
+                arkhe_telemetry::record_rpc_duration(
+                    "decode",
+                    arkhe_telemetry::rpc_status(false),
+                    start.elapsed(),
+                );
                 return HyperspaceResponse::Rejected {
                     reason: format!("payload inválido: {err}"),
                 };
             }
         };
 
-        let message_type = match &msg {
+        let rpc_method = match &msg {
             HyperspaceMessage::QueryStatus => "query_status",
             HyperspaceMessage::SubmitAfirAnchor { .. } => "submit_afir_anchor",
             HyperspaceMessage::SubmitMmrAnchor { .. } => "submit_mmr_anchor",
@@ -433,8 +425,20 @@ impl MysticetiConsensusEngine {
             }
         };
 
-        let ok = !matches!(response, HyperspaceResponse::Rejected { .. });
-        Self::record_hyperspace_metrics(message_type, ok, start.elapsed());
+        let status =
+            arkhe_telemetry::rpc_status(!matches!(response, HyperspaceResponse::Rejected { .. }));
+        arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+        arkhe_telemetry::meter("hyperspace-node")
+            .u64_counter("hyperspace.messages")
+            .with_description("Total authenticated Hyperspace P2P consensus messages processed")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("rpc.method", rpc_method),
+                    KeyValue::new("rpc.status", status),
+                ],
+            );
         response
     }
 
@@ -538,15 +542,8 @@ impl MysticetiConsensusEngine {
 
     /// Starts the authenticated TCP listener for the Hyperspace node at `bind_addr`.
     pub async fn start(&self, bind_addr: SocketAddr) -> Result<(), P2pError> {
-        let (local_addr, handle) = self.bind_and_serve(bind_addr).await?;
-        tracing::info!(
-            service = "hyperspace-node",
-            node_id = %self.node_id,
-            local_addr = %local_addr,
-            "Advancing DAG consensus rounds"
-        );
-        let _ = handle.await;
-        Ok(())
+        let health = HyperspaceHealthMonitor::new(self);
+        self.start_with_health(bind_addr, &health).await
     }
     /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
     pub async fn start_with_health(
@@ -754,33 +751,5 @@ mod tests {
         }
 
         handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_hyperspace_records_canonical_prometheus_metrics() {
-        let engine = MysticetiConsensusEngine::new("node-metrics".into());
-        let client_key = SigningKey::generate(&mut OsRng);
-        engine.allow_client(client_key.verifying_key().to_bytes());
-        let payload = serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap();
-        let frame = sign_frame("client-metrics", &client_key, payload);
-        let resp =
-            engine.process_authenticated_frame(&frame, MysticetiConsensusEngine::now_unix_secs());
-        assert!(matches!(resp, HyperspaceResponse::Status { .. }));
-
-        let rendered = arkhe_observability::prometheus_handle().render();
-        assert!(
-            rendered.contains("hyperspace_message_duration_seconds_bucket"),
-            "deve expor histograma hyperspace_message_duration_seconds:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("rpc_server_duration_seconds_bucket")
-                && rendered.contains("le=\"0.25\""),
-            "deve expor histograma rpc_server_duration_seconds com bucket 0.25s:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("rpc_requests_total")
-                && rendered.contains("service=\"hyperspace-node\""),
-            "deve expor rpc_requests_total com label service=\"hyperspace-node\":\n{rendered}"
-        );
     }
 }

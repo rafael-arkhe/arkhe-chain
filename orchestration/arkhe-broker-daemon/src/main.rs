@@ -25,8 +25,8 @@ use arkhe_broker_daemon::{
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
 use arkhe_supervisor::WorkerSupervisor;
 use clap::Parser;
+use opentelemetry::KeyValue;
 use std::{
-    net::SocketAddr,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -212,41 +212,6 @@ async fn run() -> Result<(), String> {
     let config: BrokerDaemonConfig =
         serde_json::from_str(&raw_cfg).map_err(|e| format!("invalid daemon config: {e}"))?;
 
-    let _ = arkhe_observability::prometheus_handle();
-    metrics::describe_counter!(
-        "arkhe_broker_jobs_total",
-        "Total de jobs processados pelo arkhe-broker-daemon por resultado."
-    );
-    metrics::describe_counter!(
-        "arkhe_broker_dispatch_errors_total",
-        "Total de erros de despacho no loop do arkhe-broker-daemon."
-    );
-    let metrics_addr: SocketAddr = std::env::var("ARKHE_BROKER_METRICS_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:9105".into())
-        .parse()
-        .map_err(|e| format!("ARKHE_BROKER_METRICS_ADDR inválido: {e}"))?;
-    let _metrics_task =
-        match arkhe_observability::spawn_metrics_http_server(metrics_addr, "arkhe-broker-daemon")
-            .await
-        {
-            Ok((addr, handle)) => {
-                tracing::info!(
-                    service = "arkhe-broker-daemon",
-                    metrics_addr = %addr,
-                    "Endpoint /metrics do arkhe-broker-daemon ativo"
-                );
-                Some(handle)
-            }
-            Err(err) => {
-                tracing::error!(
-                    service = "arkhe-broker-daemon",
-                    error = %err,
-                    "Erro ao iniciar endpoint /metrics do arkhe-broker-daemon"
-                );
-                None
-            }
-        };
-
     // 1. Verify OS UID isolation, credential directory permissions, sealed
     //    BarrierQualification digest, host kernel isolation, and KMS signer handle.
     let uid = config.verify_process_isolation()?;
@@ -313,7 +278,7 @@ async fn run() -> Result<(), String> {
     let shutdown_token = supervisor.shutdown_token();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let ks_task = serve_unix_socket_with_health_and_shutdown(
+    let ks_task = arkhe_broker_daemon::kill_switch::serve_unix_socket_with_health_and_shutdown(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
@@ -387,6 +352,7 @@ async fn run() -> Result<(), String> {
     tokio::pin!(shutdown);
 
     loop {
+        let dispatch_start = Instant::now();
         tokio::select! {
             _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
@@ -408,32 +374,17 @@ async fn run() -> Result<(), String> {
                     Ok(outcome) => {
                         dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
-                        let outcome_label = match &outcome {
-                            ProcessOutcome::Idle => "idle",
-                            ProcessOutcome::BlockedByKillSwitch(_) => "blocked_kill_switch",
-                            ProcessOutcome::DeniedByGate { .. } => "denied_by_gate",
-                            ProcessOutcome::HeldByBarrier { .. } => "held_by_barrier",
-                            ProcessOutcome::Succeeded { .. } => "succeeded",
-                            ProcessOutcome::Uncertain { .. } => "uncertain",
-                            _ => "other",
-                        };
-                        metrics::counter!(
-                            "arkhe_broker_jobs_total",
-                            "service" => "arkhe-broker-daemon",
-                            "outcome" => outcome_label,
-                        )
-                        .increment(1);
-                        let rpc_status = if matches!(outcome, ProcessOutcome::Uncertain { .. }) {
-                            "error"
-                        } else {
-                            "ok"
-                        };
-                        arkhe_observability::record_rpc_request(
-                            "arkhe-broker-daemon",
-                            "process_job",
-                            rpc_status,
-                            elapsed,
-                        );
+                        let status = arkhe_telemetry::rpc_status(!matches!(
+                            outcome,
+                            ProcessOutcome::Uncertain { .. }
+                        ));
+                        arkhe_telemetry::record_rpc_duration("process_job", status, elapsed);
+                        arkhe_telemetry::meter("arkhe-broker-daemon")
+                            .u64_counter("broker.jobs.processed")
+                            .with_description("Total broker jobs processed by status")
+                            .build()
+                            .add(1, &[KeyValue::new("rpc.status", status)]);
+                        let _ = dispatch_start;
                         tracing::info!(
                             event = "job_processed",
                             outcome = ?outcome,
@@ -442,17 +393,16 @@ async fn run() -> Result<(), String> {
                     }
                     Err(err) => {
                         dispatch_lease.mark_unhealthy();
-                        metrics::counter!(
-                            "arkhe_broker_dispatch_errors_total",
-                            "service" => "arkhe-broker-daemon",
-                        )
-                        .increment(1);
-                        arkhe_observability::record_rpc_request(
-                            "arkhe-broker-daemon",
+                        arkhe_telemetry::record_rpc_duration(
                             "process_job",
-                            "error",
+                            arkhe_telemetry::rpc_status(false),
                             elapsed,
                         );
+                        arkhe_telemetry::meter("arkhe-broker-daemon")
+                            .u64_counter("broker.jobs.processed")
+                            .with_description("Total broker jobs processed by status")
+                            .build()
+                            .add(1, &[KeyValue::new("rpc.status", "error")]);
                         tracing::error!(
                             error = %err,
                             "arkhe-broker-daemon dispatch error"
