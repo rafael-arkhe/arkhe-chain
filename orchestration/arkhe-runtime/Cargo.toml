@@ -90,5 +90,6 @@ arkhe-perception = { path = "../../cognition/arkhe-perception" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
 arkhe-world-model = { path = "../../cognition/arkhe-world-model" }
 arkhe-learning = { path = "../../cognition/arkhe-learning" }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
 
 tower = { version = "0.5", features = ["util"] }

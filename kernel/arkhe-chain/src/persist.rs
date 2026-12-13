@@ -95,10 +95,8 @@ pub(crate) fn encode_snapshot(
     let has_eth_proofs = ethereum_links
         .values()
         .any(|stored| stored.proof_digest.is_some());
-    let has_attestations = !ethereum_attestations.is_empty();
-    let magic = if has_eth_proofs {
-        MAGIC_V12
-    } else if has_attestations {
+    let has_attestations = !ethereum_attestations.is_empty() || has_eth_proofs;
+    let magic = if has_attestations {
         MAGIC_V11
     } else {
         match (sync.is_some(), committed > 0) {
@@ -149,8 +147,8 @@ pub(crate) fn encode_snapshot(
         out.extend_from_slice(fork);
     }
     write_precommits(&mut out, precommits)?;
-    write_ethereum_links(&mut out, ethereum_links, has_eth_proofs)?;
-    if has_attestations || has_eth_proofs {
+    write_ethereum_links(&mut out, ethereum_links, has_attestations)?;
+    if has_attestations {
         let mut flags = 0u8;
         if sync.is_some() {
             flags |= 1;
@@ -260,7 +258,7 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
     }
     let precommits = read_precommits(&mut rd, rounds)?;
     let ethereum_links = if citations {
-        read_ethereum_links(&mut rd, eth_proofs)?
+        read_ethereum_links(&mut rd, attestation_trailer)?
     } else {
         BTreeMap::new()
     };

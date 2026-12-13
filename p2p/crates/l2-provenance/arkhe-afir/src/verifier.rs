@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::receipt::{AfirReceipt, ReceiptError, AFIR_RECEIPT_VERSION};
-use arkhe_crypto::MlDsa65PublicKey;
+use arkhe_crypto::{MlDsa65PublicKey, FIPS204_CTX_AFIR_V2};
 use serde::{Deserialize, Serialize};
 
 /// Política de proteção contra replay para verificação de recibos AFiR.
@@ -254,7 +254,7 @@ impl AfirVerifier {
             pinned_key,
         )?;
 
-        if !pinned_key.verify(&payload, &receipt.signature) {
+        if !pinned_key.verify_with_context(&payload, &receipt.signature, FIPS204_CTX_AFIR_V2) {
             return Err(VerificationError::InvalidSignature);
         }
 

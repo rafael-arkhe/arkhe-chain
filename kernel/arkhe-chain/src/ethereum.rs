@@ -79,7 +79,7 @@ pub struct EthereumLink {
     pub confirmed: bool,
     /// Persisted BLAKE3 digest of the verified `AnchorAttestation`, if settled.
     pub attestation_digest: Option<[u8; 32]>,
-    /// Persisted BLAKE3 digest of the verified [`EthereumSettlementProof`], if settled.
+    /// Persisted BLAKE3 digest of the verified `EthereumSettlementProof`, if settled via MPT proof.
     pub proof_digest: Option<[u8; 32]>,
 }
 
@@ -126,7 +126,7 @@ pub fn ethereum_link_with_proof(
         commitment: ethereum_link_commitment(&preimage),
         settled,
         confirmed: settled,
-        attestation_digest: None,
+        attestation_digest: proof_digest,
         proof_digest,
     }
 }
@@ -609,10 +609,7 @@ pub(crate) fn post_json_authenticated(
     let auth = bearer_token
         .filter(|t| !t.trim().is_empty())
         .map(|t| RpcAuth::Bearer(t.to_string()));
-    post_json_with_config(endpoint, body, auth.as_ref(), None).map_err(|err| match err {
-        ChainError::RpcAuth => ChainError::GatewayAuth,
-        other => other,
-    })
+    post_json_with_config(endpoint, body, auth.as_ref(), None)
 }
 
 pub(crate) fn post_json_with_config(
@@ -693,6 +690,7 @@ fn read_response<S: std::io::Read + std::io::Write>(
     }
 }
 
+#[allow(dead_code)]
 fn check_http_status(head: &str) -> Result<(), ChainError> {
     if head.starts_with("HTTP/1.1 401")
         || head.starts_with("HTTP/1.0 401")

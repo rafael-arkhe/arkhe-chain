@@ -223,9 +223,13 @@ jobs:
       - name: Install cargo-kani
         run: |
           set -euo pipefail
-          cargo install --locked kani-verifier
+          cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
       - name: Verify arkhe-gate Kani harnesses
         run: RUSTFLAGS="--cap-lints=warn" cargo kani -p arkhe-gate
       - name: Verify arkhe-kernel kill-switch and AGI invariant Kani harnesses
         run: RUSTFLAGS="--cap-lints=warn" cargo kani -p arkhe-kernel
+      - name: Verify arkhe-governance policy bundle Kani harnesses
+        run: RUSTFLAGS="" cargo kani -p arkhe-governance
+      - name: Verify arkhe-wormgraph roster and identity Kani harnesses
+        run: RUSTFLAGS="" cargo kani -p arkhe-wormgraph

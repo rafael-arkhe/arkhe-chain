@@ -21,6 +21,7 @@ export default {
       { source: '/enterprise', destination: `${enterpriseOrigin}/`, permanent: false },
       { source: '/enterprise/:path*', destination: `${enterpriseOrigin}/:path*`, permanent: false },
       { source: '/govtech', destination: `${govtechOrigin}/`, permanent: false },
+      { source: '/govtech/offline.html', destination: `${govtechOrigin}/govtech/offline.html`, permanent: false },
       { source: '/govtech/:path*', destination: `${govtechOrigin}/:path*`, permanent: false },
     ];
   },

@@ -279,7 +279,7 @@ impl RsiNostrEvent {
     ) -> Result<Self, RsiEvidenceError> {
         use k256::schnorr::{signature::hazmat::PrehashSigner, SigningKey};
 
-        let signing_key = SigningKey::from_bytes(privkey_bytes)
+        let signing_key = SigningKey::from_bytes(privkey_bytes.into())
             .map_err(|err| RsiEvidenceError::UnsignedOrUnboundTelemetry(err.to_string()))?;
         let pubkey = hex::encode(signing_key.verifying_key().to_bytes());
         let content_json = serde_json::to_string(content)
@@ -491,7 +491,10 @@ fn verify_bip340_signature(
         RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_signature".to_string())
     })?;
 
-    let verifying_key = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
+    let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_pubkey".to_string())
+    })?;
+    let verifying_key = VerifyingKey::from_bytes((&pk_arr).into()).map_err(|_| {
         RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_pubkey".to_string())
     })?;
     let signature = Signature::try_from(sig_bytes.as_slice()).map_err(|_| {

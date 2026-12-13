@@ -109,6 +109,22 @@ impl SemanticInferenceRouter {
         }
     }
 
+    /// Creates a router configured with strict Intel TDX verification and the real Halo2-KZG SNARK backend
+    /// pinned to `allowed_vk_digests` (an empty list fails closed).
+    #[cfg(feature = "zkml-halo2")]
+    pub fn with_halo2_kzg(
+        tee_verifier: impl TeeVerifierBackend + 'static,
+        allowed_vk_digests: Vec<Digest32>,
+    ) -> Self {
+        Self {
+            chain: InferenceChain::new(),
+            tee_verifier: Box::new(tee_verifier),
+            zkml_verifier: Arc::new(ZkmlVerifier::halo2_kzg(allowed_vk_digests)),
+            trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Arc::new(system_unix_secs),
+        }
+    }
     pub fn with_verifiers(tee_verifier: TeeQuoteVerifier, zkml_verifier: ZkmlVerifier) -> Self {
         Self {
             chain: InferenceChain::new(),
@@ -665,8 +681,10 @@ mod tests {
         assert_eq!(router.chain_len(), 1);
     }
 
+    #[cfg(any(feature = "zkml-halo2", feature = "zkml-risc0"))]
     struct TestVerifiedTdxBackend;
 
+    #[cfg(any(feature = "zkml-halo2", feature = "zkml-risc0"))]
     #[async_trait::async_trait]
     impl TeeVerifierBackend for TestVerifiedTdxBackend {
         fn verify_quote(
@@ -804,11 +822,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dual_tee_zkml_enforces_both_layers_and_accepts_valid_composite_proof() {
+    async fn dual_tee_zkml_with_injected_backend_enforces_both_layers() {
         let mut router = SemanticInferenceRouter::with_backends(
             TestVerifiedTdxBackend,
             ZkmlVerifier::with_backend(TestVerifiedZkmlBackend),
         );
+        let in_d = arkhe_core::hash_blake3(b"critical-prompt-injected");
+        let out_d = arkhe_core::hash_blake3(b"critical-completion-injected");
+        let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
+        let candidate_root = router.preview_next_root(in_d, out_d);
+
+        let valid_tee = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: candidate_root,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+        let valid_zkml = TestVerifiedZkmlBackend::make_test_proof(&model_commit, &in_d, &out_d);
+
+        let mut bad_zkml = valid_zkml.clone();
+        bad_zkml.proof_bytes[0] ^= 0xFF;
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit-inj",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: bad_zkml,
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(_))
+        ));
+        assert_eq!(router.chain_len(), 0);
+
+        let env = router
+            .route_critical_inference_async(
+                "sess-crit-inj",
+                in_d,
+                out_d,
+                AttestationProof::DualTeeZkml {
+                    tee_quote: valid_tee,
+                    zkml_proof: valid_zkml,
+                },
+            )
+            .await
+            .expect("valid DualTeeZkml proof with injected backend must succeed");
+        assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
+        assert_eq!(env.inference_root, candidate_root);
+        assert_eq!(router.chain_len(), 1);
+    }
+
+    #[cfg(feature = "zkml-halo2")]
+    #[tokio::test]
+    async fn dual_tee_zkml_enforces_both_layers_and_accepts_valid_composite_proof() {
+        let vk_digest = arkhe_spice::Halo2KzgZkmlProver::verifying_key_digest();
+        let mut router =
+            SemanticInferenceRouter::with_halo2_kzg(TestVerifiedTdxBackend, vec![vk_digest]);
         let in_d = arkhe_core::hash_blake3(b"critical-prompt");
         let out_d = arkhe_core::hash_blake3(b"critical-completion");
         let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
@@ -820,7 +892,29 @@ mod tests {
             report_data: candidate_root,
             raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
         };
-        let valid_zkml = TestVerifiedZkmlBackend::make_test_proof(&model_commit, &in_d, &out_d);
+        let valid_zkml = arkhe_spice::Halo2KzgZkmlProver::prove(&model_commit, &in_d, &out_d)
+            .expect("Halo2-KZG proof must generate");
+
+        // Empty VK allowlist MUST fail closed even with valid TEE + valid Halo2-KZG proof
+        let mut empty_vk_router =
+            SemanticInferenceRouter::with_halo2_kzg(TestVerifiedTdxBackend, vec![]);
+        assert!(matches!(
+            empty_vk_router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: valid_zkml.clone(),
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::VerificationFailed { .. }
+            ))
+        ));
+        assert_eq!(empty_vk_router.chain_len(), 0);
 
         // Single-layer TEE-only or ZKML-only MUST be rejected by critical route
         assert!(matches!(
@@ -849,7 +943,8 @@ mod tests {
 
         // Valid TEE + tampered ZKML MUST fail closed without mutating chain
         let mut bad_zkml = valid_zkml.clone();
-        bad_zkml.proof_bytes[0] ^= 0xFF;
+        let last_idx = bad_zkml.proof_bytes.len() - 1;
+        bad_zkml.proof_bytes[last_idx] ^= 0xFF;
         assert!(matches!(
             router
                 .route_critical_inference_async(
@@ -885,6 +980,29 @@ mod tests {
         ));
         assert_eq!(router.chain_len(), 0);
 
+        // Untrusted VK allowlist MUST fail closed without mutating chain
+        let mut untrusted_vk_router = SemanticInferenceRouter::with_halo2_kzg(
+            TestVerifiedTdxBackend,
+            vec![arkhe_core::hash_blake3(b"untrusted-vk")],
+        );
+        assert!(matches!(
+            untrusted_vk_router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: valid_zkml.clone(),
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::VerificationFailed { .. }
+            ))
+        ));
+        assert_eq!(untrusted_vk_router.chain_len(), 0);
+
         // Valid TEE + valid real Halo2-KZG ZKML MUST succeed and advance chain
         let env = router
             .route_critical_inference_async(
@@ -905,6 +1023,120 @@ mod tests {
             env.proof,
             VerifiedProofArtifact::DualTeeZkml { .. }
         ));
+        assert_eq!(router.chain_len(), 1);
+    }
+
+    #[cfg(feature = "zkml-risc0")]
+    #[tokio::test]
+    async fn dual_tee_zkml_rejects_forged_risc0_seals_without_mutating_chain() {
+        let image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
+        let mut router =
+            SemanticInferenceRouter::with_risc0_stark(TestVerifiedTdxBackend, vec![image_id]);
+        let in_d = arkhe_core::hash_blake3(b"critical-prompt");
+        let out_d = arkhe_core::hash_blake3(b"critical-completion");
+        let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
+        let candidate_root = router.preview_next_root(in_d, out_d);
+
+        let valid_tee = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: candidate_root,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+
+        // Selo BLAKE3 forjado legado deve ser rejeitado sem alterar a cadeia.
+        let mut forged_bytes = b"ARKHE-RISC0-v1".to_vec();
+        forged_bytes.extend_from_slice(image_id.as_bytes());
+        forged_bytes.extend_from_slice(&[0xCC; 64]);
+        let forged_risc0 = ZkmlProof {
+            proof_system: arkhe_spice::RISC0_PROOF_SYSTEM.into(),
+            model_commitment: model_commit,
+            proof_bytes: forged_bytes,
+        };
+
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-risc0-forged",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee,
+                        zkml_proof: forged_risc0,
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::VerificationFailed { .. }
+            ))
+        ));
+        assert_eq!(router.chain_len(), 0);
+    }
+
+    #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
+    #[tokio::test]
+    async fn dual_tee_zkml_composite_router_enforces_both_proof_systems() {
+        let allowed_vk = arkhe_spice::Halo2KzgZkmlProver::verifying_key_digest();
+        let allowed_image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
+        let mut router = SemanticInferenceRouter::with_composite_zkml(
+            TestVerifiedTdxBackend,
+            vec![allowed_vk],
+            vec![allowed_image_id],
+        );
+
+        let in_d = arkhe_core::hash_blake3(b"composite-prompt");
+        let out_d = arkhe_core::hash_blake3(b"composite-completion");
+        let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
+        let candidate_root = router.preview_next_root(in_d, out_d);
+
+        let valid_tee = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: candidate_root,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+
+        // 1. Selo RISC0 forjado é rejeitado sem mutar a cadeia.
+        let forged_risc0 = ZkmlProof {
+            proof_system: arkhe_spice::RISC0_PROOF_SYSTEM.into(),
+            model_commitment: model_commit,
+            proof_bytes: b"ARKHE-RISC0-v1forged".to_vec(),
+        };
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-comp-bad-risc0",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: forged_risc0,
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::VerificationFailed { .. }
+            ))
+        ));
+        assert_eq!(router.chain_len(), 0);
+
+        // 2. Prova Halo2-KZG BN256 real com TEE válido é aceita e avança a cadeia.
+        let valid_halo2 = arkhe_spice::Halo2KzgZkmlProver::prove(&model_commit, &in_d, &out_d)
+            .expect("prova Halo2-KZG real deve ser gerada");
+        let env = router
+            .route_critical_inference_async(
+                "sess-comp-ok-halo2",
+                in_d,
+                out_d,
+                AttestationProof::DualTeeZkml {
+                    tee_quote: valid_tee,
+                    zkml_proof: valid_halo2,
+                },
+            )
+            .await
+            .expect("roteador composto deve aceitar DualTeeZkml com Halo2-KZG real");
+        assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
+        assert_eq!(env.inference_root, candidate_root);
         assert_eq!(router.chain_len(), 1);
     }
 }

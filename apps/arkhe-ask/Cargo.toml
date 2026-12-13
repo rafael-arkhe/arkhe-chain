@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-chain = { path = "../../kernel/arkhe-chain" }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-custody = { path = "../arkhe-custody" }
@@ -17,9 +18,10 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 async-trait.workspace = true
 axum.workspace = true
 axum-keycloak-auth = { version = "=0.8.1", default-features = false, features = ["rustls-tls"] }
-blake3.workspace = true
+ed25519-dalek.workspace = true
 hex.workspace = true
 pgvector.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 metrics = "0.24"
 axum-prometheus = "0.10.1"
@@ -34,6 +36,7 @@ rskafka = { version = "0.6", default-features = false }
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
