@@ -9,6 +9,7 @@ publish = false
 anyhow.workspace = true
 arkhe-core = { path = "../../../../kernel/arkhe-core" }
 arkhe-l10n = { path = "../../../../kernel/arkhe-l10n" }
+arkhe-observability = { path = "../../../../probes/arkhe-observability" }
 arkhe-platform = { path = "../arkhe-platform" }
 arkhe-flow = { path = "../arkhe-flow" }
 arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", features = ["full"] }

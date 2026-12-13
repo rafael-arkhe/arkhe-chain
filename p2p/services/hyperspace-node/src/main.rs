@@ -25,6 +25,16 @@ async fn main() {
         .parse()
         .expect("HYPERSPACE_BIND_ADDR must be a valid SocketAddr");
 
+    let metrics_addr: SocketAddr = std::env::var("HYPERSPACE_METRICS_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9102".into())
+        .parse()
+        .expect("HYPERSPACE_METRICS_ADDR must be a valid SocketAddr");
+    if let Err(err) =
+        arkhe_observability::spawn_metrics_http_server(metrics_addr, "hyperspace-node").await
+    {
+        eprintln!("Hyperspace metrics listener error: {err}");
+    }
+
     let engine = MysticetiConsensusEngine::new(node_id);
     tracing::info!(
         service = "hyperspace-node",

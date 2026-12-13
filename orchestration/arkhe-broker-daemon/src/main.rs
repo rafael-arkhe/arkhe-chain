@@ -239,12 +239,14 @@ async fn run() -> Result<(), String> {
         kms_key_id = receipt_signer.key_id().unwrap_or("unknown"),
         provider_adapters = provider_registry.len(),
         recovered_uncertain = recovered.len(),
+        providers = provider_adapter.provider_count(),
+        qualification_digest = %hex::encode(qualification_digest),
         "broker daemon started"
     );
 
-    let reconcile_task = reconciler.clone().spawn_loop(
+    reconciler.clone().spawn_supervised(
+        &mut supervisor,
         Duration::from_millis(config.reconcile_interval_ms),
-        shutdown_rx,
     );
 
     // 6. Run broker dispatch loop bound to ProviderAdapterRegistry & KMS signer.
@@ -327,6 +329,5 @@ async fn run() -> Result<(), String> {
             "arkhe-broker-daemon drain finished with warnings"
         );
     }
-    arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
     Ok(())
 }

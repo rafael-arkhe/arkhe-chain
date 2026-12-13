@@ -17,6 +17,7 @@ arkhe-agent = { path = "../../cognition/arkhe-agent", optional = true }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk", optional = true }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
 arkhe-metacognition = { path = "../../cognition/arkhe-metacognition", optional = true }
+arkhe-observability.workspace = true
 arkhe-perception = { path = "../../cognition/arkhe-perception", optional = true }
 arkhe-rag = { path = "../../cognition/arkhe-rag", optional = true }
 arkhe-world-model = { path = "../../cognition/arkhe-world-model", optional = true }
@@ -90,5 +91,6 @@ arkhe-perception = { path = "../../cognition/arkhe-perception" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
 arkhe-world-model = { path = "../../cognition/arkhe-world-model" }
 arkhe-learning = { path = "../../cognition/arkhe-learning" }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
 
 tower = { version = "0.5", features = ["util"] }

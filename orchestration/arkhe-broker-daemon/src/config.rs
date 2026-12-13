@@ -8,7 +8,86 @@ use arkhe_barrier::{
 use arkhe_gate::{Capability, Gate};
 use arkhe_state::Kind as StateKind;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// External HTTP provider adapter binding configured in [`BrokerDaemonConfig`].
+///
+/// Credentials are stored strictly as `0600` files inside `credential_dir` and
+/// are never embedded inline in configuration or exposed to `arkhe-runtime`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAdapterConfig {
+    pub name: String,
+    pub actions: Vec<String>,
+    pub scopes: Vec<String>,
+    pub dispatch_url: String,
+    pub idempotency_url: String,
+    pub credential_file: String,
+    #[serde(default = "default_auth_header")]
+    pub auth_header: String,
+    #[serde(default = "default_auth_scheme")]
+    pub auth_scheme: String,
+    #[serde(default = "default_provider_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_auth_header() -> String {
+    "Authorization".into()
+}
+
+fn default_auth_scheme() -> String {
+    "Bearer".into()
+}
+
+fn default_provider_timeout_ms() -> u64 {
+    10_000
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RuntimeUnifiedContractRuntime {
+    engine: String,
+    rootless: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RuntimeUnifiedTargetProfile {
+    uid: u32,
+    gid: u32,
+    capabilities: Vec<String>,
+    no_new_privileges: bool,
+    image_readonly: bool,
+    tmp_noexec: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RuntimeUnifiedSeccompContract {
+    profile_file_sha256: String,
+}
+
+/// Subset of `config/runtime-unified-contract.json` validated at broker daemon startup.
+#[derive(Debug, Clone, Deserialize)]
+struct RuntimeUnifiedContract {
+    state: String,
+    execution_enabled: bool,
+    runtime_verified: bool,
+    runtime: RuntimeUnifiedContractRuntime,
+    target_profile: RuntimeUnifiedTargetProfile,
+    seccomp_contract: RuntimeUnifiedSeccompContract,
+}
+
+/// Compute the deterministic BLAKE3 evidence digest binding a sealed
+/// `runtime-unified-contract.json` rootless Podman + Seccomp profile to a
+/// signed [`BarrierQualification`].
+pub fn compute_runtime_contract_evidence_digest(
+    contract_bytes: &[u8],
+    seccomp_profile_sha256: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"AKG:BARRIER:RUNTIME_CONTRACT:v1\0");
+    hasher.update(seccomp_profile_sha256.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(contract_bytes);
+    *hasher.finalize().as_bytes()
+}
 
 /// Serializable capability entry converted into [`arkhe_gate::Capability`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

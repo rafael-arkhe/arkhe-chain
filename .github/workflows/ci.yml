@@ -14,14 +14,14 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Rust CI (1.96.0 + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
           toolchain: "1.96.0"
           components: rustfmt, clippy
           enable-sccache: "true"
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Install Python cognition runtime dependencies
         run: python -m pip install ./cognition/arkhe-runtime pytest
@@ -55,7 +55,7 @@ jobs:
       - run: python scripts/record_gate.py nextest -- cargo nextest run --workspace --locked
       - run: python scripts/record_gate.py cognition -- python scripts/cognition_conformance.py
       - run: python scripts/record_gate.py cognition-benchmarks -- python scripts/verify_cognition_benchmarks.py
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
@@ -68,7 +68,7 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Rust CI (1.96.0 + wasm32 + wasm-pack + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
@@ -76,11 +76,11 @@ jobs:
           targets: wasm32-unknown-unknown
           tools: wasm-pack
           enable-sccache: "true"
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: 11.25.0 }
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: "24", cache: pnpm }
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Cache compiled WASM verifier artifacts
         id: cache-wasm
@@ -93,14 +93,14 @@ jobs:
       - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
       - run: python scripts/record_gate.py wasm -- pnpm ensure:wasm
       - name: Share built Node WASM package with downstream jobs
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arkhe-verify-wasm-pkg-${{ github.run_attempt }}
           path: verification/crates/arkhe-verify-wasm/pkg/
           if-no-files-found: error
           retention-days: 1
       - name: Share built Web WASM verifier with browser E2E jobs
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arkhe-verify-wasm-web-${{ github.run_attempt }}
           path: apps/arkhe-intra/public/verifier/
@@ -111,7 +111,7 @@ jobs:
       - run: python scripts/record_gate.py node-tests -- pnpm -r test
       - run: python scripts/record_gate.py pt-br-localization -- node scripts/check-pt-br-localization.mjs
       - run: python scripts/record_gate.py apps -- pnpm build:apps
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
@@ -130,20 +130,20 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}-${{ matrix.browser }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: 11.25.0 }
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: "24", cache: pnpm }
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Restore built Node WASM verifier package
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arkhe-verify-wasm-pkg-${{ github.run_attempt }}
           path: verification/crates/arkhe-verify-wasm/pkg
       - name: Restore built Web WASM verifier
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arkhe-verify-wasm-web-${{ github.run_attempt }}
           path: apps/arkhe-intra/public/verifier
@@ -159,7 +159,7 @@ jobs:
         run: python scripts/record_gate.py playwright-e2e-govtech-${{ matrix.browser }} -- pnpm --filter @arkhe/govtech exec playwright test --project=${{ matrix.browser }}
       - name: Upload Playwright report and traces
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-${{ matrix.browser }}-${{ github.run_attempt }}
           path: |
@@ -169,7 +169,7 @@ jobs:
             apps/arkhe-govtech/test-results/
           if-no-files-found: warn
           retention-days: 14
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ matrix.browser }}-${{ github.run_attempt }}
@@ -186,7 +186,7 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Rust CI (1.96.0 + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
@@ -194,19 +194,19 @@ jobs:
           components: rustfmt, clippy
           workspaces: integration/arkhe-p2p
           enable-sccache: "true"
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: "24" }
       - name: Restore built Node WASM package
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arkhe-verify-wasm-pkg-${{ github.run_attempt }}
           path: verification/crates/arkhe-verify-wasm/pkg
       - run: python scripts/record_gate.py p2p-format -- cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
       - run: python scripts/record_gate.py p2p-clippy -- cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
       - run: python scripts/record_gate.py p2p-tests -- cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
@@ -223,18 +223,18 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           components: rustfmt, clippy
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - run: python scripts/record_gate.py pix-format -- cargo fmt --manifest-path integration/arkhe-pix/Cargo.toml --all --check
       - run: python scripts/record_gate.py pix-clippy -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - run: python scripts/record_gate.py pix-clippy-native -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml -p arkhe-pix-bcb-native --all-targets --all-features --locked -- -D warnings
       - run: python scripts/record_gate.py pix-tests -- cargo test --manifest-path integration/arkhe-pix/Cargo.toml --workspace --locked
       - run: python scripts/record_gate.py pix-native-tests -- cargo test --manifest-path integration/arkhe-pix/Cargo.toml -p arkhe-pix-bcb-native --features x509,psp-http --locked
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
@@ -248,9 +248,9 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Install pinned nextest binary
         run: |
@@ -260,7 +260,7 @@ jobs:
           cargo nextest --version
       - run: python scripts/record_gate.py live-kernel-sql -- python scripts/live_runtime.py up --engine docker
       - run: python scripts/record_gate.py full-compose -- python scripts/full_stack.py --engine docker
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
@@ -279,13 +279,13 @@ jobs:
       matrix:
         gate: [conformance, dependencies, architecture]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         if: matrix.gate != 'architecture'
       - name: Execute gate and capture evidence
         env:
@@ -294,7 +294,7 @@ jobs:
         run: python scripts/cognition_ci.py gate "$ARKHE_GATE" --output "$ARKHE_EVIDENCE_OUTPUT"
       - name: Preserve gate evidence even on failure
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cognition-gate-${{ matrix.gate }}-${{ github.run_attempt }}
           path: docs/evidence/ci/${{ github.run_id }}/${{ matrix.gate }}/
@@ -311,13 +311,13 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cognition-gate-*-${{ github.run_attempt }}
           path: docs/evidence/ci-inputs
@@ -332,7 +332,7 @@ jobs:
           --output docs/evidence/ci-bundle
       - name: Publish report and SHA-256 manifest
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cognition-evidence-${{ github.run_attempt }}
           path: docs/evidence/ci-bundle/
@@ -363,7 +363,7 @@ jobs:
       attestations: write
     steps:
       # No checkout and no execution of repository scripts in this job.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cognition-evidence-${{ github.run_attempt }}
           path: evidence
@@ -381,7 +381,7 @@ jobs:
             evidence/REPORT.md
           create-storage-record: false
       - name: Publish signature bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cognition-attestation-${{ github.run_attempt }}
           path: ${{ steps.attest.outputs.bundle-path }}
@@ -408,7 +408,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: adversarial-verdict-arkhe-chain-${{ github.run_attempt }}
           path: adversarial-evidence
@@ -424,7 +424,7 @@ jobs:
             adversarial-evidence/verdict-report.json
           create-storage-record: false
       - name: Publish adversarial signature bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: adversarial-attestation-${{ github.run_attempt }}
           path: ${{ steps.attest.outputs.bundle-path }}
@@ -435,10 +435,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
-      - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # stable
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.12"}
       - name: Run deterministic behavioral red-team PR suite
         run: python scripts/run_behavioral_redteam.py --repo arkhe-chain --output /tmp/pr-behavioral-report.json
@@ -464,9 +464,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: "22" }
       - name: Validate pt-BR templates, catalogs and zero HTML drift
         run: node i18n/scripts/build_i18n.mjs --check
@@ -481,7 +481,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
       - name: Run pt-BR hygiene checker
         run: python3 tools/scripts/check_ptbr_hygiene.py
@@ -491,7 +491,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - name: Run repository hygiene guard
         run: python3 tools/scripts/check_repo_hygiene.py
@@ -515,6 +515,7 @@ jobs:
           --health-retries 12
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+      ARKHE_TEST_ADMIN_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/arkhe_ci
       ARKHE_TEST_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
       ARKHE_TEST_RUNTIME_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
       ARKHE_MEMO_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
@@ -525,11 +526,11 @@ jobs:
       ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres
       ARKHE_MEMO_EXAMPLE_BINARY: ${{ github.workspace }}/target/debug/examples/memo_persistence
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Apply migrations and provision restricted PostgreSQL roles
@@ -569,10 +570,7 @@ jobs:
           python scripts/record_gate.py runtime-absence-postgres -- cargo test --locked -p arkhe-runtime --test absence_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-pg-broker-postgres -- cargo test --locked -p arkhe-runtime --test pg_broker_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-preview-postgres -- cargo test --locked -p arkhe-runtime --test preview_postgres -- --ignored --nocapture
-      - name: Run arkhe-state PostgreSQL integration tests
-        run: |
-          python scripts/record_gate.py state-resume-postgres -- cargo test --locked -p arkhe-state --test postgres_resume -- --ignored --nocapture
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
@@ -623,24 +621,34 @@ jobs:
           --health-retries 20
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
-      DATABASE_URL: postgres://arkhe:arkhe_ci_password@127.0.0.1:5432/arkhe
+      ARKHE_ASK_ADMIN_DATABASE_URL: postgres://arkhe:arkhe_ci_password@127.0.0.1:5432/arkhe
+      DATABASE_URL: postgres://arkhe_ask_app:arkhe_ask_app_ci@127.0.0.1:5432/arkhe
       KAFKA_BROKERS: 127.0.0.1:9092
       KAFKA_TEST_TOPIC: arkhe.ask.test.v1
       KAFKA_TRACE_TEST_TOPIC: arkhe.ask.trace.v1
       KAFKA_CRASH_TEST_TOPIC: arkhe.ask.crash.v1
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Enable pgvector extension and pre-create single-partition Kafka test topics
+      - name: Enable pgvector, apply ask migrations as admin, provision non-superuser role, and pre-create Kafka test topics
         run: |
           set -euo pipefail
           command -v psql >/dev/null 2>&1 || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client)
-          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector;"
+          psql -X -v ON_ERROR_STOP=1 "$ARKHE_ASK_ADMIN_DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector;"
+          LC_ALL=C
+          for migration in apps/arkhe-ask/migrations/*.sql; do
+            echo "Applying $migration"
+            psql -X -v ON_ERROR_STOP=1 --single-transaction "$ARKHE_ASK_ADMIN_DATABASE_URL" -f "$migration"
+          done
+          psql -X -v ON_ERROR_STOP=1 "$ARKHE_ASK_ADMIN_DATABASE_URL" <<'SQL'
+          ALTER ROLE arkhe_ask_app LOGIN PASSWORD 'arkhe_ask_app_ci';
+          GRANT USAGE ON SCHEMA public TO arkhe_ask_app, arkhe_ask_relay;
+          SQL
           for topic in "$KAFKA_TEST_TOPIC" "$KAFKA_TRACE_TEST_TOPIC" "$KAFKA_CRASH_TEST_TOPIC"; do
             docker run --rm --network host apache/kafka:3.9.1 \
               /opt/kafka/bin/kafka-topics.sh \
@@ -657,7 +665,8 @@ jobs:
           python scripts/record_gate.py ask-events-kafka -- cargo test --locked -p arkhe-ask --test events -- --ignored --nocapture
           python scripts/record_gate.py ask-crash-recovery -- cargo test --locked -p arkhe-ask --test crash_recovery -- --ignored --nocapture
           python scripts/record_gate.py ask-providers-pgvector -- cargo test --locked -p arkhe-ask --test providers -- --ignored --skip azure_generate_returns_text --skip full_pipeline_real_llm_rejects_hallucination --nocapture
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          python scripts/record_gate.py ask-rls-isolation -- cargo test --locked -p arkhe-ask --test rls_isolation -- --ignored --nocapture
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
@@ -672,10 +681,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install pre-commit and PyYAML

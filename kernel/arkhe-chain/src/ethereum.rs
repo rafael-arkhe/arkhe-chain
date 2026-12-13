@@ -692,9 +692,6 @@ fn read_response<S: std::io::Read + std::io::Write>(
 
 #[allow(dead_code)]
 fn check_http_status(head: &str) -> Result<(), ChainError> {
-    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
-        return Ok(());
-    }
     if head.starts_with("HTTP/1.1 401")
         || head.starts_with("HTTP/1.0 401")
         || head.starts_with("HTTP/1.1 403")
@@ -702,7 +699,14 @@ fn check_http_status(head: &str) -> Result<(), ChainError> {
     {
         return Err(ChainError::RpcAuth);
     }
-    Err(ChainError::RpcUnavailable)
+    if !head.starts_with("HTTP/1.1 200")
+        && !head.starts_with("HTTP/1.0 200")
+        && !head.starts_with("HTTP/1.1 201")
+        && !head.starts_with("HTTP/1.0 201")
+    {
+        return Err(ChainError::RpcUnavailable);
+    }
+    Ok(())
 }
 
 fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
@@ -710,16 +714,7 @@ fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
         return Ok(None);
     };
     let head = std::str::from_utf8(&buf[..split]).map_err(|_| ChainError::RpcUnavailable)?;
-    if head.starts_with("HTTP/1.1 401")
-        || head.starts_with("HTTP/1.0 401")
-        || head.starts_with("HTTP/1.1 403")
-        || head.starts_with("HTTP/1.0 403")
-    {
-        return Err(ChainError::GatewayAuth);
-    }
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-        return Err(ChainError::RpcUnavailable);
-    }
+    check_http_status(head)?;
     let payload = &buf[split + 4..];
     if chunked(head) {
         return decode_chunked(payload);
@@ -734,16 +729,7 @@ fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
 fn take_body_at_end(buf: &[u8]) -> Result<Vec<u8>, ChainError> {
     let split = header_end(buf).ok_or(ChainError::RpcUnavailable)?;
     let head = std::str::from_utf8(&buf[..split]).map_err(|_| ChainError::RpcUnavailable)?;
-    if head.starts_with("HTTP/1.1 401")
-        || head.starts_with("HTTP/1.0 401")
-        || head.starts_with("HTTP/1.1 403")
-        || head.starts_with("HTTP/1.0 403")
-    {
-        return Err(ChainError::GatewayAuth);
-    }
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-        return Err(ChainError::RpcUnavailable);
-    }
+    check_http_status(head)?;
     let payload = &buf[split + 4..];
     if chunked(head) {
         return match decode_chunked(payload)? {
