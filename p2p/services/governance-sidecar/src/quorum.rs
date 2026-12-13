@@ -5,6 +5,7 @@ use crate::lease::{GateDecisionLease, HumanQuorumCertificate, LeaseError, Sideca
 use crate::ledger::{AuditEventType, AuditLedger, LedgerError};
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
+    RsiVerificationPolicy,
 };
 use arkhe_core::Digest32;
 use arkhe_openclaw::{
@@ -68,6 +69,8 @@ pub struct ProposalRecord {
     pub execution_permit: Option<GovernanceExecutionPermit>,
     #[serde(default)]
     pub governance_envelope: Option<SignedGovernanceEnvelope>,
+    #[serde(default)]
+    pub evidence_bundle: Option<RsiEvidenceBundle>,
 }
 
 /// Outcome of submitting or updating a `SelfImprovementProposal`.
@@ -219,6 +222,15 @@ impl GovernanceEngine {
     fn next_lease_id(&mut self, runtime_id: &str, now: u64) -> String {
         self.lease_counter += 1;
         format!("lease-{runtime_id}-{now}-{}", self.lease_counter)
+    }
+
+    fn rsi_verification_policy(&self) -> RsiVerificationPolicy {
+        let trusted_hex: Vec<String> = self
+            .trusted_telemetry_pubkeys
+            .iter()
+            .map(|pk| pk.iter().map(|b| format!("{b:02x}")).collect())
+            .collect();
+        RsiVerificationPolicy::new(trusted_hex, self.convergence_bounds)
     }
 
     /// Evaluates L4 metacognitive profile, teleological constraints, and optional
@@ -414,10 +426,16 @@ impl GovernanceEngine {
         if !proposal.scope.requires_human_quorum() {
             if let Some(qc) = self.bft.quorum_certificate(&proposal.proposal_id, round) {
                 if qc.approve {
+                    let rsi_policy = self.rsi_verification_policy();
+                    let rsi_evidence = evidence_bundle.map(|bundle| (bundle, &rsi_policy));
                     let permit = self.execution_gate.authorize_execution(
                         &proposal,
                         qc,
                         &self.validator_set,
+                        self.bft.reputation_tracker(),
+                        self.bft.jailed_validators(),
+                        self.bft.min_reputation_bps(),
+                        rsi_evidence,
                         &[],
                         now,
                     )?;
@@ -459,6 +477,7 @@ impl GovernanceEngine {
             human_quorum_certificate: None,
             execution_permit: execution_permit.clone(),
             governance_envelope: None,
+            evidence_bundle: evidence_bundle.cloned(),
         };
         self.proposals.insert(proposal.proposal_id, record);
 
@@ -620,21 +639,32 @@ impl GovernanceEngine {
                 .quorum_certificate(&proposal_id, record.round)
                 .cloned()
             {
+                let rsi_policy = self.rsi_verification_policy();
+                let rsi_evidence = record
+                    .evidence_bundle
+                    .as_ref()
+                    .map(|bundle| (bundle, &rsi_policy));
                 let sealed = SignedGovernanceEnvelope::seal(
                     self.bft.validator_set(),
                     &self.human_registry,
                     record.proposal.clone(),
                     qc,
                     updated_attestations.clone(),
+                    self.bft.reputation_tracker(),
+                    self.bft.jailed_validators(),
+                    self.bft.min_reputation_bps(),
+                    rsi_evidence,
                     now,
                     self.max_attestation_age_secs,
                 )?;
-                GovernanceExecutionGate::verify_envelope_with_reputation(
+                self.execution_gate.verify_and_consume_envelope(
                     &sealed,
                     self.bft.validator_set(),
                     &self.human_registry,
                     self.bft.reputation_tracker(),
+                    self.bft.jailed_validators(),
                     self.bft.min_reputation_bps(),
+                    rsi_evidence,
                     now,
                     self.max_attestation_age_secs,
                 )?;
@@ -781,10 +811,19 @@ impl GovernanceEngine {
                 .bft
                 .quorum_certificate(&record.proposal.proposal_id, record.round)
             {
+                let rsi_policy = self.rsi_verification_policy();
+                let rsi_evidence = record
+                    .evidence_bundle
+                    .as_ref()
+                    .map(|bundle| (bundle, &rsi_policy));
                 let permit = match self.execution_gate.authorize_execution(
                     &record.proposal,
                     qc,
                     &self.validator_set,
+                    self.bft.reputation_tracker(),
+                    self.bft.jailed_validators(),
+                    self.bft.min_reputation_bps(),
+                    rsi_evidence,
                     &updated_attestations,
                     now,
                 ) {
