@@ -39,6 +39,10 @@ jobs:
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "8.0.x"
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: wasm-pack@0.14.0
       - name: Install WiX 5.0.2
         shell: pwsh
         run: |

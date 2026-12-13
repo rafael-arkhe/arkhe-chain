@@ -35,8 +35,7 @@ jobs:
       ARKHE_E02_EVIDENCE_DIR: ${{ github.workspace }}/docs/evidence/ci-e02
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Setup Rust CI (1.96.0 + wasm32 + rust-cache + sccache)
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           toolchain: "1.96.0"
           targets: wasm32-unknown-unknown
@@ -47,8 +46,7 @@ jobs:
         with:
           node-version: '24'
           cache: pnpm
-      - name: Setup Python CI (3.12)
-        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
           cache: ''
