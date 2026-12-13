@@ -45,6 +45,15 @@ contract ArkheZkVerifierTest {
     address internal gov = address(0x6001);
     address internal attacker = address(0xBAD);
 
+    // Pinned RISC Zero 3.1.0 image_id of p2p/crates/common/arkhe-zkvm-guest/elf/arkhe-zkvm-guest.elf
+    bytes32 internal constant GOLDEN_P2P_IMAGE_ID =
+        0x3f52c1aa0f23ce1026da5a1b4a0d1e22b964c19ad3f6b8bc760f25c3332369c6;
+
+    // Exact ReceiptClaim::ok(GOLDEN_P2P_IMAGE_ID, "arkhe-p2p-golden-risc0-journal-v1").digest()
+    // computed by risc0-zkvm 3.1.0 in arkhe-zkvm-prover integration tests.
+    bytes32 internal constant GOLDEN_RECEIPT_CLAIM_DIGEST =
+        0xbca3acd7f5ddffa8db9862bee6e74c9f62338a759c75383c4fe64fe90ffa11f9;
+
     function setUp() public {
         verifier = new ArkheZkVerifier(gov, Sp1Groth16VerifyingKey.sp1V4VerifyingKey());
         verifierV5 = new ArkheZkVerifier(gov, Sp1Groth16VerifyingKey.sp1V5VerifyingKey());
@@ -78,6 +87,17 @@ contract ArkheZkVerifierTest {
 
         require(ok, "golden SP1 Groth16 proof 2 must verify against ArkheZkVerifier");
         require(gasUsed < 350_000, "SNARK verification gas must stay below 350k");
+
+        // Raw 256-byte seal (without 4-byte selector) must also verify under 350k gas.
+        bytes memory rawSeal = new bytes(256);
+        for (uint256 i = 0; i < 256; i++) {
+            rawSeal[i] = proof[i + 4];
+        }
+        uint256 rawGasBefore = gasleft();
+        bool rawOk = verifier.verifyProof(GOLDEN_P2P_IMAGE_ID, publicValues, rawSeal);
+        uint256 rawGasUsed = rawGasBefore - gasleft();
+        require(rawOk, "valid 256-byte raw Groth16 seal must verify");
+        require(rawGasUsed < 350_000, "raw SNARK verification gas must stay below 350k");
     }
 
     function testRejectsForgedProofTamperedValuesAndUnstrippedPrefix() public view {
@@ -151,5 +171,16 @@ contract ArkheZkVerifierTest {
         require(verifierV5.activeVKeys(programId) == v2, "v2 active");
         require(verifierV5.vkeyVersions(programId) == 2, "version 2");
         require(verifierV5.versionedVKeys(programId, 2) == v2, "v2 stored");
+    }
+
+    function _slice(bytes memory data, uint256 start, uint256 len)
+        internal
+        pure
+        returns (bytes memory out)
+    {
+        out = new bytes(len);
+        for (uint256 i = 0; i < len; i++) {
+            out[i] = data[start + i];
+        }
     }
 }
