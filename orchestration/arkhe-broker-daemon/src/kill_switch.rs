@@ -180,6 +180,7 @@ pub async fn serve_unix_socket(
     allowed_operator_uids: Vec<u32>,
     controller: Arc<KillSwitchController>,
     driver: Arc<dyn PreemptionDriver>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -204,17 +205,33 @@ pub async fn serve_unix_socket(
     }
 
     let handle = tokio::spawn(async move {
+        let mut peer_tasks = tokio::task::JoinSet::new();
         loop {
-            let Ok((stream, _addr)) = listener.accept().await else {
+            if *shutdown.borrow() {
                 break;
-            };
-            let allowed = allowed_operator_uids.clone();
-            let ctrl = controller.clone();
-            let drv = driver.clone();
-            tokio::spawn(async move {
-                let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
-            });
+            }
+            while peer_tasks.try_join_next().is_some() {}
+            tokio::select! {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _addr)) = accepted else {
+                        break;
+                    };
+                    let allowed = allowed_operator_uids.clone();
+                    let ctrl = controller.clone();
+                    let drv = driver.clone();
+                    peer_tasks.spawn(async move {
+                        let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
+                    });
+                }
+            }
         }
+        drop(listener);
+        while peer_tasks.join_next().await.is_some() {}
     });
     Ok(handle)
 }

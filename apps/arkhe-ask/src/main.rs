@@ -125,8 +125,13 @@ async fn main() {
         mode => panic!("unknown ARKHE_AUTH_MODE: {mode}"),
     };
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
+    let mut outbox_worker: Option<tokio::task::JoinHandle<()>> = None;
     let app = if !brokers.trim().is_empty() {
-        use arkhe_ask::events::{AskCustodyConfig, KafkaBus, PgProofJournal};
+        use arkhe_ask::events::{
+            spawn_outbox_worker, AskCustodyConfig, PgKafkaOutboxBackend, PgProofJournal,
+        };
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(5)
             .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required by outbox"))
@@ -140,38 +145,17 @@ async fn main() {
                 .await
                 .expect("outbox migrations and anchor replay verification"),
         );
-        let worker = Arc::clone(&journal);
         let topic = std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
-        tokio::spawn(async move {
-            loop {
-                match KafkaBus::connect(
-                    brokers.split(',').map(str::to_string).collect(),
-                    topic.clone(),
-                )
-                .await
-                {
-                    Ok(bus) => loop {
-                        let result = async {
-                            worker.relay_once(&bus).await?;
-                            worker.consume_once(&bus).await?;
-                            Ok::<_, String>(())
-                        }
-                        .await;
-                        if let Err(err) = result {
-                            eprintln!("proof worker retry: {err}");
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    },
-                    Err(err) => eprintln!("Kafka connect retry: {err}"),
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        });
-        eprintln!("proof journal: PostgreSQL outbox + Kafka");
+        let backend = Arc::new(PgKafkaOutboxBackend::new(
+            Arc::clone(&journal),
+            brokers.split(',').map(str::to_string).collect(),
+            topic,
+        ));
+        outbox_worker = Some(spawn_outbox_worker(backend, worker_config, shutdown_rx));
+        tracing::info!("proof journal: PostgreSQL outbox + Kafka");
         arkhe_ask::router_with_journal(store, llm, auth, journal)
     } else {
-        eprintln!("proof journal: disabled (KAFKA_BROKERS absent)");
+        tracing::info!("proof journal: disabled (KAFKA_BROKERS absent)");
         match auth {
             Some(auth) => arkhe_ask::router_with_auth(store, llm, auth),
             None => arkhe_ask::router(store, llm),
@@ -185,6 +169,10 @@ async fn main() {
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = outbox_worker {
+        arkhe_ask::events::drain_outbox_worker(handle, worker_config.drain_timeout).await;
+    }
     if let Some(provider) = telemetry {
         tokio::task::spawn_blocking(move || provider.shutdown())
             .await

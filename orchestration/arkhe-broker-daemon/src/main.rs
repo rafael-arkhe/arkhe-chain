@@ -140,11 +140,13 @@ async fn run() -> Result<(), String> {
         InitialKillSwitchMode::Halted,
     )?);
     let driver = Arc::new(OsPreemptionDriver);
-    let _ks_task = serve_unix_socket(
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let ks_task = serve_unix_socket(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
         driver.clone(),
+        shutdown_rx.clone(),
     )
     .await?;
 
@@ -156,14 +158,26 @@ async fn run() -> Result<(), String> {
         config.state_path.clone(),
         config.max_reconcile_attempts,
     ));
-    let recovered = reconciler.recover_on_startup().await?;
+    let recovered = match reconciler.recover_on_startup().await {
+        Ok(recovered) => recovered,
+        Err(err) => {
+            let _ = shutdown_tx.send(true);
+            let noop = tokio::spawn(async {});
+            arkhe_broker_daemon::drain_background_tasks(
+                noop,
+                ks_task,
+                arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+            )
+            .await;
+            return Err(err);
+        }
+    };
     println!(
         "{{\"event\":\"broker_daemon_started\",\"uid\":{uid},\"recovered_uncertain\":{}}}",
         recovered.len()
     );
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let _reconcile_task = reconciler.clone().spawn_loop(
+    let reconcile_task = reconciler.clone().spawn_loop(
         Duration::from_millis(config.reconcile_interval_ms),
         shutdown_rx,
     );
@@ -178,34 +192,60 @@ async fn run() -> Result<(), String> {
         signing_key,
     );
 
+    let drain_timeout = std::env::var("ARKHE_BROKER_SHUTDOWN_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
+
     if args.once {
-        let outcome = daemon.process_one(unix_now()).await?;
-        println!("{{\"event\":\"oneshot_complete\",\"outcome\":\"{outcome:?}\"}}");
+        let result = daemon.process_one(unix_now()).await;
+        if let Ok(ref outcome) = result {
+            println!("{{\"event\":\"oneshot_complete\",\"outcome\":\"{outcome:?}\"}}");
+        }
         let _ = shutdown_tx.send(true);
-        return Ok(());
+        arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+        return result.map(|_| ());
     }
+
+    let shutdown = arkhe_broker_daemon::shutdown_signal();
+    tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
                 break;
             }
             res = daemon.process_one(unix_now()) => {
                 match res {
                     Ok(ProcessOutcome::Idle) => {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        tokio::select! {
+                            _ = &mut shutdown => {
+                                let _ = shutdown_tx.send(true);
+                                break;
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
                     }
                     Ok(outcome) => {
                         println!("{{\"event\":\"job_processed\",\"outcome\":\"{outcome:?}\"}}");
                     }
                     Err(err) => {
                         eprintln!("arkhe-broker-daemon dispatch error: {err}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        tokio::select! {
+                            _ = &mut shutdown => {
+                                let _ = shutdown_tx.send(true);
+                                break;
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
                     }
                 }
             }
         }
     }
+    arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
     Ok(())
 }
