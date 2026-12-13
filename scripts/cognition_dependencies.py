@@ -1,11 +1,16 @@
 """Audit the resolved capability closure, independent of dependency aliases."""
+
 from pathlib import Path
+
 
 def audit_cognition_graph(metadata, approved, root):
     packages = {p["id"]: p for p in metadata["packages"]}
     nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
-    roots = [p["id"] for p in packages.values()
-             if Path(p["manifest_path"]).parent.parent.name == "cognition"]
+    roots = [
+        p["id"]
+        for p in packages.values()
+        if Path(p["manifest_path"]).parent.parent.name == "cognition"
+    ]
     errors = []
     seen = set()
     pending = list(roots)
@@ -19,12 +24,15 @@ def audit_cognition_graph(metadata, approved, root):
         actual = {"version": package["version"], "source": package.get("source")}
         if package.get("source") is None:
             try:
-                actual["manifest"] = Path(package["manifest_path"]).resolve().relative_to(root.resolve()).as_posix()
+                actual["manifest"] = (
+                    Path(package["manifest_path"]).resolve().relative_to(root.resolve()).as_posix()
+                )
             except ValueError:
                 actual["manifest"] = "OUTSIDE_WORKSPACE"
-        allowed = expected if isinstance(expected, list) else ([expected] if expected is not None else [])
+        allowed = (
+            expected if isinstance(expected, list) else ([expected] if expected is not None else [])
+        )
         if actual not in allowed:
             errors.append("unapproved cognition dependency: " + package["name"])
         pending.extend(nodes[identity]["dependencies"])
     return errors
-

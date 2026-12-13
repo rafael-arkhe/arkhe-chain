@@ -893,7 +893,7 @@ enum DispatchBrokerCmd {
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     GlobalKillSwitchState {
-        reply: tokio::sync::oneshot::Sender<Result<GlobalKillSwitchState, String>>,
+        reply: std::sync::mpsc::SyncSender<Result<GlobalKillSwitchState, String>>,
     },
     GlobalKillSwitchStateAndAuditCount {
         reply: tokio::sync::oneshot::Sender<Result<(GlobalKillSwitchState, usize), String>>,
@@ -1051,7 +1051,7 @@ impl DispatchBrokerHandle {
 
     fn call_blocking<T, F>(&self, make_cmd: F) -> Result<T, String>
     where
-        F: FnOnce(tokio::sync::oneshot::Sender<Result<T, String>>) -> DispatchBrokerCmd,
+        F: FnOnce(std::sync::mpsc::SyncSender<Result<T, String>>) -> DispatchBrokerCmd,
     {
         self.actor.call_blocking(make_cmd).map_err(|err| match err {
             ActorCallError::Overloaded => "dispatch broker queue overloaded".to_string(),

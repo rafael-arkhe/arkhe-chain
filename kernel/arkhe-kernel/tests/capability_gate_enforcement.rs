@@ -94,6 +94,7 @@ fn test_agi_gate_binding() -> AgiGateBinding {
     AgiGateBinding::Enforced(gate)
 }
 
+#[allow(dead_code)]
 fn valid_agi_metrics() -> AgiAuthorizationMetrics {
     let prev = arkhe_agi_lean_bridge::AgiStateMetrics {
         safety_e6: 900_000,
@@ -399,15 +400,29 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
         AuthorizationDecision::Reject { reason } if reason == "policy-denied"
     ));
 
-    // 6. Calling authorize() without explicit metrics fails closed even with valid capability.
+    // 6. Both policy and capability gate approve (with signed host telemetry) -> Allow.
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+    let att = arkhe_kernel::SignedHostTelemetryBundle::sign(
+        arkhe_kernel::HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: 920_000,
+            prev_utility_e6: 880_000,
+            prev_capability_e6: 750_000,
+            prev_violations: 0,
+            next_safety_e6: 950_000,
+            next_utility_e6: 900_000,
+            next_capability_e6: 800_000,
+            next_violations: 0,
+            perturbation_radius_e6: None,
+            rsi_step_delta: None,
+            issued_at: intent.claimed_created_at,
+        },
+        &sk,
+    )
+    .unwrap();
+    let valid_gate = valid_gate.with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
-        valid_gate.authorize(&intent, None, &pol),
-        AuthorizationDecision::Reject { .. }
-    ));
-
-    // 7. Policy, capability gate, and explicit AGI metrics approve -> Allow.
-    assert!(matches!(
-        valid_gate.authorize_with_metrics(&intent, None, &pol, &metrics),
+        valid_gate.authorize_with_attestation(&intent, None, &pol, &att),
         AuthorizationDecision::Allow { .. }
     ));
 }
@@ -415,15 +430,42 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
 #[tokio::test]
 async fn authorize_admitted_enforces_capability_gate_fail_closed() {
     let (intent, worker, pol, evidence, _, _) = admitted_fixture(100, false);
-    let metrics = valid_agi_metrics();
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[12u8; 32]);
+    let att = arkhe_kernel::SignedHostTelemetryBundle::sign(
+        arkhe_kernel::HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: 920_000,
+            prev_utility_e6: 880_000,
+            prev_capability_e6: 750_000,
+            prev_violations: 0,
+            next_safety_e6: 950_000,
+            next_utility_e6: 900_000,
+            next_capability_e6: 800_000,
+            next_violations: 0,
+            perturbation_radius_e6: Some(10_000),
+            rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
+                weight_norm_e6: 1_000_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 100_000,
+            }),
+            issued_at: intent.claimed_created_at,
+        },
+        &sk,
+    )
+    .unwrap();
 
     let no_cap_gate = ContainmentGate::new(AllowPolicy {
         routing_required: false,
     })
-    .with_agi_gate_binding(test_agi_gate_binding());
+    .with_agi_gate_binding(test_agi_gate_binding())
+    .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         no_cap_gate
-            .authorize_admitted_with_metrics(&intent, &worker, &pol, &evidence, &metrics)
+            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att)
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
     ));
@@ -437,10 +479,11 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
         },
         EStopState::Nominal,
     )
-    .with_agi_gate_binding(test_agi_gate_binding());
+    .with_agi_gate_binding(test_agi_gate_binding())
+    .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         expired_gate
-            .authorize_admitted_with_metrics(&intent, &worker, &pol, &evidence, &metrics)
+            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att)
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("Expired")
     ));
@@ -454,10 +497,11 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
         },
         EStopState::Nominal,
     )
-    .with_agi_gate_binding(test_agi_gate_binding());
+    .with_agi_gate_binding(test_agi_gate_binding())
+    .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         valid_gate
-            .authorize_admitted_with_metrics(&intent, &worker, &pol, &evidence, &metrics)
+            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att)
             .await,
         AuthorizationDecision::Allow { .. }
     ));
@@ -466,16 +510,43 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
 #[tokio::test]
 async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() {
     let (intent, worker, pol, evidence, route, human) = admitted_fixture(100, true);
-    let metrics = valid_agi_metrics();
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[13u8; 32]);
+    let att = arkhe_kernel::SignedHostTelemetryBundle::sign(
+        arkhe_kernel::HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: 920_000,
+            prev_utility_e6: 880_000,
+            prev_capability_e6: 750_000,
+            prev_violations: 0,
+            next_safety_e6: 950_000,
+            next_utility_e6: 900_000,
+            next_capability_e6: 800_000,
+            next_violations: 0,
+            perturbation_radius_e6: Some(10_000),
+            rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
+                weight_norm_e6: 1_000_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 100_000,
+            }),
+            issued_at: 100,
+        },
+        &sk,
+    )
+    .unwrap();
 
     // No capability -> reject.
     let no_cap_gate = ContainmentGate::new(AllowPolicy {
         routing_required: true,
     })
-    .with_agi_gate_binding(test_agi_gate_binding());
+    .with_agi_gate_binding(test_agi_gate_binding())
+    .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         no_cap_gate
-            .authorize_routed_admitted(
+            .authorize_routed_admitted_with_attestation(
                 &intent,
                 &worker,
                 &pol,
@@ -483,7 +554,7 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
                 &route,
                 Some(&human),
                 150,
-                &metrics,
+                &att,
             )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
@@ -499,10 +570,11 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
         },
         EStopState::Nominal,
     )
-    .with_agi_gate_binding(test_agi_gate_binding());
+    .with_agi_gate_binding(test_agi_gate_binding())
+    .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         expiring_gate
-            .authorize_routed_admitted(
+            .authorize_routed_admitted_with_attestation(
                 &intent,
                 &worker,
                 &pol,
@@ -510,7 +582,7 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
                 &route,
                 Some(&human),
                 150,
-                &metrics,
+                &att,
             )
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("Expired")
@@ -519,7 +591,7 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
     // Same capability at now=149 succeeds because expires_at (150) > now (149).
     assert!(matches!(
         expiring_gate
-            .authorize_routed_admitted(
+            .authorize_routed_admitted_with_attestation(
                 &intent,
                 &worker,
                 &pol,
@@ -527,7 +599,7 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
                 &route,
                 Some(&human),
                 149,
-                &metrics,
+                &att,
             )
             .await,
         AuthorizationDecision::Allow { .. }

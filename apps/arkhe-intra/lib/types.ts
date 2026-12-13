@@ -1,11 +1,13 @@
 export type User = { id: string; name: string; email: string; role: 'author' | 'reviewer' | 'owner'; publicKey: string };
-export type Signature = { actorId: string; action: string; statement: string; signature: string; publicKey: string; at: string };
-export type Document = { id: string; title: string; body: string; department: string; authorId: string; revision: number; digest: string; state: string; createdAt: string; publishedAt?: string; signatures: Signature[]; receipt: Record<string, any> | null };
+export type Signature = { actorId: string; action: string; statement: string; signature: string; publicKey: string; at: string; reason?: string; reasonDigest?: string };
+export type RevisionRejection = { actorId: string; reason: string; reasonDigest: string; at: string };
+export type RevisionCycle = { revision: number; digest: string; outcome: 'changes_requested'; archivedAt: string; signatures: Signature[]; rejection: RevisionRejection | null };
+export type Document = { id: string; title: string; body: string; department: string; authorId: string; revision: number; digest: string; state: string; createdAt: string; publishedAt?: string; signatures: Signature[]; revisionHistory?: RevisionCycle[]; receipt: Record<string, any> | null };
 export type TeamReadiness = { activeAuthors: number; activeReviewers: number; pendingInvitations: number; pendingRequests: number };
 export type Dashboard = { documents: Document[]; tasks: Document[]; counts: { documents: number; published: number; pending: number; events: number }; team?: TeamReadiness | null; auditIntegrity: boolean; rekorConfigured: boolean };
 export type AuditEvent = { seq: number; previous: string; hash: string; event: { at: string; actor: string; action: string; documentId: string; details: Record<string, unknown> } };
 export type BillingState = { tenantId: string; customerId: string | null; plan: string | null; status: string; anchoringAllowed: boolean };
-export const stateNames: Record<string, string> = { draft: 'Rascunho', review: 'Em revisão', reviewed: 'Revisado', approved: 'Aprovado', anchoring: 'Reconciliação pendente', published: 'Publicado' };
+export const stateNames: Record<string, string> = { draft: 'Rascunho', review: 'Em revisão', reviewed: 'Revisado', changes_requested: 'Ajustes solicitados', approved: 'Aprovado', anchoring: 'Reconciliação pendente', published: 'Publicado' };
 export type BillingUsageBucket = { bucket: string; units: number };
 export type BillingUsageResponse = {
   schema: string;
@@ -48,4 +50,63 @@ export type BillingInvoicesResponse = {
   invoices: BillingInvoiceRow[];
   nextCursor: string | null;
   hasMore: boolean;
+};
+
+export type DevelopmentModule = {
+  id: string;
+  path: string;
+  boundary: string;
+  criterion: string;
+  test: string;
+};
+
+export type DevelopmentRun = {
+  id: string;
+  moduleId: string;
+  objective: string;
+  state: string;
+  createdAt: string;
+  finishedAt?: string;
+  failure?: string;
+  log?: string;
+  testsPassed?: number;
+  exitCode?: number | null;
+  proposalDigest?: string;
+  evidenceDigest?: string;
+  baselineDigest?: string;
+  proposal?: { summary: string; files: { path: string; content: string }[] };
+  baseline?: Record<string, string>;
+  review?: { statement: string; signature: string; publicKey: string; at: string };
+};
+
+export type DevelopmentOverview = {
+  modules: DevelopmentModule[];
+  runs: DevelopmentRun[];
+  busy: boolean;
+  policy: {
+    automatic?: boolean;
+    incorporation?: string;
+    agi?: string;
+    sandboxConfigured: boolean;
+  };
+};
+
+export type DevelopmentPreview = {
+  configured: boolean;
+  requestAvailable?: boolean;
+  operationId?: string;
+  state: string;
+  attempts?: number;
+  fence?: number;
+  result?: { reason?: string };
+};
+
+export const developmentStateLabels: Record<string, string> = {
+  generating: 'Gerando proposta',
+  testing: 'Testando em sandbox',
+  passed: 'Aguardando governança',
+  failed: 'Falhou',
+  approved: 'Exportação aprovada',
+  rejected: 'Rejeitada',
+  interrupted: 'Interrompida',
 };

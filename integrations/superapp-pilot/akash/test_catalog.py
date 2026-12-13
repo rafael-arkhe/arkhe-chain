@@ -1,13 +1,15 @@
 import hashlib
 import json
-from pathlib import Path
 import sys
 import threading
 import unittest
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import urlopen
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from catalog_server import make_server
+
 
 class CatalogTests(unittest.TestCase):
     def test_distribution_is_exact_and_contains_no_trust_endpoint(self):
@@ -23,7 +25,10 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual(response.headers["Cache-Control"], "no-store")
                 received = json.load(response)
             self.assertEqual(received, artifact)
-            self.assertEqual(list(hashlib.sha256(bytes(received["bundle"])).digest()), received["manifest"]["bundle_digest"])
+            self.assertEqual(
+                list(hashlib.sha256(bytes(received["bundle"])).digest()),
+                received["manifest"]["bundle_digest"],
+            )
             with urlopen(base + "/backend/status", timeout=3) as response:
                 self.assertFalse(json.load(response)["signing_authority"])
             with self.assertRaises(HTTPError) as denied:
@@ -34,6 +39,7 @@ class CatalogTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

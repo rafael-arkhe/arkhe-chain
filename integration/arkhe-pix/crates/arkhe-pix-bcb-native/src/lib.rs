@@ -38,6 +38,9 @@ pub enum NativeBcbError {
     NoCredentials,
 }
 
+/// Alias for [`OAuth2Config`] for backwards compatibility with callers.
+pub type OAuth2TokenConfig = OAuth2Config;
+
 #[derive(Debug, Clone)]
 struct CachedBearerToken {
     token: String,
@@ -438,6 +441,26 @@ impl NativeBcbClient {
         Ok(parsed)
     }
 
+    /// Alias for [`NativeBcbClient::put_cob`] (`PUT /cob/{txid}`).
+    pub fn create_cob_with_txid(
+        &self,
+        registry: &certificates::NativeCertificateRegistry,
+        channel_fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        txid: &str,
+        request: &CobRequest,
+    ) -> Result<CobResponse, NativeBcbError> {
+        self.put_cob(
+            registry,
+            channel_fingerprint,
+            environment,
+            now,
+            txid,
+            request,
+        )
+    }
+
     /// Queries an immediate Pix charge by `txid` via BCB Pix API v2.10.0 `GET /cob/{txid}`.
     pub fn get_cob(
         &self,
@@ -549,6 +572,18 @@ impl NativeBcbClient {
             .validate(Some(e2eid))
             .map_err(NativeBcbError::InvalidResponse)?;
         Ok(parsed)
+    }
+
+    /// Alias for [`NativeBcbClient::get_pix_settlement`] (`GET /pix/{e2eid}`).
+    pub fn get_pix(
+        &self,
+        registry: &certificates::NativeCertificateRegistry,
+        channel_fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        e2eid: &str,
+    ) -> Result<PixSettlementResponse, NativeBcbError> {
+        self.get_pix_settlement(registry, channel_fingerprint, environment, now, e2eid)
     }
 }
 

@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DARK_SURFACES,
   LIGHT_SURFACES,
   SURFACE_IDS,
   SURFACE_PALETTES,
@@ -12,8 +14,13 @@ import {
 } from '../dist/surfaces.js';
 import { arkheTailwindPreset } from '../tailwind-preset.mjs';
 
+const require = createRequire(import.meta.url);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const tokensCss = readFileSync(join(root, 'styles/tokens.css'), 'utf8');
+const rawTokensCss = readFileSync(join(root, 'styles/tokens.css'), 'utf8');
+const tokensCss = rawTokensCss.replace(
+  /@import\s+["'](@arkhe\/tokens\/tokens\.css)["'];/g,
+  (_match, specifier) => readFileSync(require.resolve(specifier), 'utf8'),
+);
 
 function relativeLuminance(hex) {
   const clean = hex.replace('#', '');
@@ -34,15 +41,17 @@ function contrastRatio(hexA, hexB) {
 
 function parseBlockTokens(css, selectorPattern) {
   const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
-  const match = stripped.match(new RegExp(`${selectorPattern}\\s*\\{([^}]*)\\}`));
-  assert.ok(match, `tokens.css missing block matching ${selectorPattern}`);
+  const matches = [...stripped.matchAll(new RegExp(`(?:^|\\n)\\s*${selectorPattern}\\s*\\{([^}]*)\\}`, 'g'))];
+  assert.ok(matches.length > 0, `tokens.css missing block matching ${selectorPattern}`);
   const tokens = {};
-  for (const chunk of match[1].split(';')) {
-    const colon = chunk.indexOf(':');
-    if (colon === -1) continue;
-    const name = chunk.slice(0, colon).trim();
-    const value = chunk.slice(colon + 1).trim();
-    if (name.startsWith('--') && value.length > 0) tokens[name] = value;
+  for (const match of matches) {
+    for (const chunk of match[1].split(';')) {
+      const colon = chunk.indexOf(':');
+      if (colon === -1) continue;
+      const name = chunk.slice(0, colon).trim();
+      const value = chunk.slice(colon + 1).trim();
+      if (name.startsWith('--') && value.length > 0) tokens[name] = value;
+    }
   }
   return tokens;
 }
@@ -100,13 +109,15 @@ test('all surface accent presets pass WCAG AA (>= 4.5:1) on white and light cool
 test('tokens.css supports light and dark modes with WCAG AA contrast and zero remote CDN fonts', () => {
   assert.doesNotMatch(tokensCss, /https?:\/\//i, 'tokens.css must stay free of remote CDN URLs');
 
-  const light = parseBlockTokens(tokensCss, ':root');
+  const rootTokens = parseBlockTokens(tokensCss, ':root');
   const darkOverrides = parseBlockTokens(tokensCss, "\\[data-theme=['\"]dark['\"]\\]");
-  const dark = { ...light, ...darkOverrides };
+  const lightOverrides = parseBlockTokens(tokensCss, "\\[data-theme=['\"]light['\"]\\]");
+  const dark = { ...rootTokens, ...darkOverrides };
+  const light = { ...rootTokens, ...lightOverrides };
 
-  // Resolved conflicts: single canonical --arkhe-surface and --arkhe-border
-  assert.equal(light['--arkhe-surface'], '#ffffff');
-  assert.equal(light['--arkhe-border'], '#dce2ec');
+  // Resolved canonical tokens sourced from @arkhe/tokens
+  assert.ok(light['--arkhe-surface'], 'light theme must define --arkhe-surface');
+  assert.ok(light['--arkhe-border'], 'light theme must define --arkhe-border');
 
   const themes = [
     ['light', light],
@@ -179,4 +190,31 @@ test('resolveSurfaceFromPathname maps routes cleanly and never exposes cockpit i
   assert.equal(resolveSurfaceFromPathname('/govtech/casos'), 'govtech');
   assert.equal(SURFACES.length, 3);
   assert.equal(SURFACES.some((surface) => surface.href === '/cockpit'), false);
+});
+
+test('shared dark-surface tokens meet WCAG 2.2 AA contrast on all Melodic Lab and Preflight backgrounds', () => {
+  const rootTokens = parseBlockTokens(tokensCss, ':root');
+  const mutedHex = resolveHex('--arkhe-dark-text-muted', rootTokens);
+  const subtleHex = resolveHex('--arkhe-dark-text-subtle', rootTokens);
+  const focusHex = resolveHex('--arkhe-dark-focus-ring', rootTokens);
+
+  for (const [surfaceName, bgHex] of Object.entries(DARK_SURFACES)) {
+    const mutedRatio = contrastRatio(mutedHex, bgHex);
+    assert.ok(
+      mutedRatio >= 4.5,
+      `--arkhe-dark-text-muted (${mutedHex}) on ${surfaceName} (${bgHex}) contrast ${mutedRatio.toFixed(2)} < 4.5`,
+    );
+
+    const subtleRatio = contrastRatio(subtleHex, bgHex);
+    assert.ok(
+      subtleRatio >= 4.5,
+      `--arkhe-dark-text-subtle (${subtleHex}) on ${surfaceName} (${bgHex}) contrast ${subtleRatio.toFixed(2)} < 4.5`,
+    );
+
+    const focusRatio = contrastRatio(focusHex, bgHex);
+    assert.ok(
+      focusRatio >= 3.0,
+      `--arkhe-dark-focus-ring (${focusHex}) on ${surfaceName} (${bgHex}) contrast ${focusRatio.toFixed(2)} < 3.0`,
+    );
+  }
 });

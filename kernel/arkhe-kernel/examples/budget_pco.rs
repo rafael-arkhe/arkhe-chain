@@ -158,7 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rsi_step_delta: None,
     };
     let authorization = match gate
-        .authorize_admitted_with_metrics(&intent, &worker, &binding, &store, &agi_metrics)
+        .authorize_admitted_with_attestation(&intent, &worker, &binding, &store, &attestation)
         .await
     {
         AuthorizationDecision::Allow { authorization_ref } => authorization_ref,

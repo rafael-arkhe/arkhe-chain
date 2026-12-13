@@ -20,8 +20,8 @@ CORE_DIR = SDK_DIR.parent
 if str(SDK_DIR) not in sys.path:
     sys.path.insert(0, str(SDK_DIR))
 
-import arkhe_l10n
-import arkhe_sdk
+import arkhe_l10n  # noqa: E402
+import arkhe_sdk  # noqa: E402
 
 
 def _load_module(name: str, path: Path):
