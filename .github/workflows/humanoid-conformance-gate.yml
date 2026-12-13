@@ -5,7 +5,10 @@ on:
     paths:
       - "docs/humanoid/**"
       - "audits/humanoid/**"
+      - "scripts/conformance_attestation.py"
       - "scripts/consolidate_humanoid_conformance.py"
+      - "scripts/generate_humanoid_conformance_audits.py"
+      - "scripts/orin_trt_vision_worker.py"
       - "tests/test_humanoid_conformance_gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/perception.py"
@@ -23,17 +26,22 @@ on:
   workflow_dispatch:
     inputs:
       enforce_hardware_release_gate:
-        description: "Fail workflow if consolidated verdict is not READY_FOR_HARDWARE (26/26 PASS)"
+        description: "Fail workflow if consolidated verdict is not READY_FOR_HARDWARE (26/26 PASS + signed HIL)"
         required: false
         default: true
         type: boolean
+      max_attestation_age_seconds:
+        description: "TTL máximo em segundos para atestações assinadas Ed25519"
+        required: false
+        default: "86400"
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  humanoid-conformance:
-    name: Humanoid conformance matrix & Wave 1 blockers
+  humanoid-conformance-unit:
+    name: Fast PR & unit conformance checks (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -45,45 +53,152 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Python test dependencies
+        run: python3 -m pip install --quiet cryptography numpy
+
       - name: Install matching Rust toolchain
         run: rustup toolchain install 1.100.1 --profile minimal --no-self-update
 
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Verify canonical architecture specification exists
-        run: test -f docs/humanoid/architecture-spec-v1.md
+      - name: Verify canonical architecture specification and trusted public key registry exist
+        run: |
+          test -f docs/humanoid/architecture-spec-v1.md
+          test -f audits/humanoid/trusted_keys.json
 
       - name: Test Rust SafetyPlane Wave 1 blockers (CG-3, CG-7)
         run: cargo test -p arkhe-gate -- --nocapture
 
-      - name: Test fail-closed consolidator and Wave 1 blockers (MG-6, PC-3, PC-6, CG-3, CG-7)
+      - name: Test Rust dual-tier perception & TensorRT backend contract (PC-1..PC-6)
+        run: cargo test -p arkhe-perception -- --nocapture
+
+      - name: Test signed Ed25519 consolidator, tamper/replay/TTL checks, and Wave 1 blockers
         run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
 
-      - name: Validate component schemas and consolidated conformance report
-        run: python3 scripts/consolidate_humanoid_conformance.py --audits-dir audits/humanoid --check
+      - name: Generate and sign arkhe-chain MG & CG attestations on main/tags/releases
+        if: github.event_name != 'pull_request'
+        env:
+          HUMANOID_CONFORMANCE_SIGNING_KEY_PEM: ${{ secrets.HUMANOID_CONFORMANCE_SIGNING_KEY_PEM }}
+          ARKHE_COMMIT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p /tmp/conformance-attestations
+          python3 scripts/generate_humanoid_conformance_audits.py \
+            --output-dir /tmp/conformance-attestations \
+            --key-id ci-arkhe-chain-ed25519-v1 \
+            --components mgate containment
+
+      - name: Upload signed MG & CG attestations
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: humanoid-attestations-arkhe-chain-${{ github.sha }}
+          path: /tmp/conformance-attestations/
+          if-no-files-found: error
+
+  jetson-orin-hil-vision:
+    name: Jetson Orin HIL PC-5 TensorRT YOLOv8 + GPU stereo bench
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted, linux, arm64, jetson-orin, hil]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run PC-5 HIL benchmark on Jetson Orin and sign Ed25519 attestation
+        env:
+          HUMANOID_CONFORMANCE_SIGNING_KEY_PEM: ${{ secrets.HUMANOID_CONFORMANCE_SIGNING_KEY_PEM }}
+          ARKHE_COMMIT_SHA: ${{ github.sha }}
+          ARKHE_HARDWARE_PROFILE: jetson-orin-hil
+          ARKHE_TRT_ENGINE_PATH: /opt/arkhe/models/yolov8n_640x480_fp16.engine
+          ARKHE_STEREO_DATASET_DIR: /opt/arkhe/datasets/stereo_640x480_calibrated
+        run: |
+          mkdir -p /tmp/orin-hil-attestations
+          python3 scripts/generate_humanoid_conformance_audits.py \
+            --output-dir /tmp/orin-hil-attestations \
+            --key-id ci-arkhe-chain-ed25519-v1 \
+            --components perception \
+            --hil-orin \
+            --trt-engine "$ARKHE_TRT_ENGINE_PATH" \
+            --stereo-dataset "$ARKHE_STEREO_DATASET_DIR" \
+            --worker-cmd scripts/orin_trt_vision_worker.py
+
+      - name: Upload signed Jetson Orin HIL perception attestation
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: humanoid-attestations-orin-hil-${{ github.sha }}
+          path: /tmp/orin-hil-attestations/
+          if-no-files-found: error
+
+  consolidate-and-gate:
+    name: Fail-closed multi-repo Ed25519 consolidation & hardware gate
+    if: always() && github.event_name != 'pull_request'
+    needs: [humanoid-conformance-unit, jetson-orin-hil-vision]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install cryptography for Ed25519 verification
+        run: python3 -m pip install --quiet cryptography
+
+      - name: Download signed arkhe-chain attestations
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: humanoid-attestations-arkhe-chain-${{ github.sha }}
+          path: /tmp/conformance-ledger
+
+      - name: Download signed Jetson Orin HIL attestation
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: humanoid-attestations-orin-hil-${{ github.sha }}
+          path: /tmp/conformance-ledger
+
+      - name: Consolidate signed attestations and enforce fail-closed hardware release gate
+        env:
+          HIL_JOB_RESULT: ${{ needs.jetson-orin-hil-vision.result }}
+          MAX_AGE_SECONDS: ${{ inputs.max_attestation_age_seconds || '86400' }}
+        run: |
+          mkdir -p /tmp/conformance-ledger
+          if [ "$HIL_JOB_RESULT" != "success" ]; then
+            echo "Runner Jetson Orin HIL indisponível ou falhou (result=$HIL_JOB_RESULT); mantendo veredito BLOCKED." >&2
+          fi
+          GATE_ARGS=(
+            --audits-dir /tmp/conformance-ledger
+            --trusted-keys audits/humanoid/trusted_keys.json
+            --max-age-seconds "$MAX_AGE_SECONDS"
+            --require-hil-runner
+            --write
+          )
+          if [ "${{ github.event_name }}" = "release" ] || [[ "${{ github.ref }}" == refs/tags/hardware-* ]] || [ "${{ inputs.enforce_hardware_release_gate }}" = "true" ]; then
+            GATE_ARGS+=(--require-ready-for-hardware)
+          fi
+          python3 scripts/consolidate_humanoid_conformance.py "${GATE_ARGS[@]}"
 
       - name: Publish consolidated conformance matrix to step summary
         if: always()
         shell: bash
         run: |
-          if [ -f audits/humanoid/consolidated_conformance_report.md ]; then
-            cat audits/humanoid/consolidated_conformance_report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f /tmp/conformance-ledger/consolidated_conformance_report.md ]; then
+            cat /tmp/conformance-ledger/consolidated_conformance_report.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Enforce hardware release gate (fail-closed while BLOCKED)
-        if: >-
-          github.event_name == 'release' ||
-          startsWith(github.ref, 'refs/tags/hardware-') ||
-          (github.event_name == 'workflow_dispatch' && inputs.enforce_hardware_release_gate == true)
-        run: python3 scripts/consolidate_humanoid_conformance.py --audits-dir audits/humanoid --require-ready-for-hardware
-
-      - name: Preserve conformance audit evidence
+      - name: Preserve signed conformance ledger evidence
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: humanoid-conformance-${{ github.sha }}
+          name: humanoid-conformance-ledger-${{ github.sha }}
           path: |
             docs/humanoid/architecture-spec-v1.md
-            audits/humanoid/
-          if-no-files-found: error
+            audits/humanoid/trusted_keys.json
+            /tmp/conformance-ledger/
+          if-no-files-found: warn

@@ -196,4 +196,121 @@ fn auditoria_gera_artefatos_com_6_de_6_invariantes_pass() {
     write_audit_artifacts(&report, &tmp_dir).expect("escrita de artefatos");
     assert!(tmp_dir.join("perception_conformance_report.json").is_file());
     assert!(tmp_dir.join("perception_latency_breakdown.csv").is_file());
+    assert_ne!(
+        report.target.commit_sha, "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+        "commit_sha não pode permanecer fixo em constante histórica"
+    );
+    assert_ne!(
+        report.generated_at_utc, "2026-12-12T06:45:00Z",
+        "generated_at_utc não pode permanecer fixo em constante histórica"
+    );
+}
+
+#[test]
+fn tensorrt_yolov8_backend_falha_fechado_sem_engine_e_publica_no_atomic_snapshot_bus() {
+    use arkhe_perception::{
+        CalibratedStereoDatasetReader, StereoCalibration, TensorRtYoloV8Config,
+        TensorRtYoloV8GpuStereoBackend, VisionBackendError,
+    };
+
+    // 1. Fail-closed quando o arquivo .engine TensorRT está ausente.
+    let missing_cfg = TensorRtYoloV8Config {
+        engine_path: PathBuf::from("/tmp/inexistente-yolov8n.engine"),
+        worker_command: PathBuf::from("/tmp/inexistente-worker.py"),
+        ..TensorRtYoloV8Config::default()
+    };
+    let err = match TensorRtYoloV8GpuStereoBackend::new(missing_cfg) {
+        Ok(_) => panic!("backend TensorRT deve falhar fechado sem arquivo .engine"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, VisionBackendError::HardwareUnavailable(_)));
+
+    // 2. Dataset estéreo calibrado 640x480 + worker IPC publicando VisionSnapshot no AtomicSnapshotBus.
+    let test_dir = PathBuf::from("/tmp/arkhe-perception-trt-ipc-test");
+    std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
+    let fake_engine = test_dir.join("yolov8n_test.engine");
+    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine de teste");
+    let worker_script = test_dir.join("mock_orin_worker.py");
+    std::fs::write(
+        &worker_script,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    assert req["width"] == 640 and req["height"] == 480
+    resp = {
+        "ok": True,
+        "backend": "tensorrt-yolov8-gpu-stereo",
+        "hardware_accelerated": True,
+        "inference_ns": 14500000,
+        "obstacles": [
+            {
+                "class_id": 1,
+                "confidence": 0.92,
+                "distance_m": 2.15,
+                "bearing_rad": 0.05,
+                "width_m": 0.6,
+                "height_m": 1.7
+            }
+        ]
+    }
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .expect("gravar worker IPC de teste");
+
+    let cfg = TensorRtYoloV8Config {
+        engine_path: fake_engine,
+        worker_command: worker_script,
+        confidence_threshold: 0.45,
+        max_disparity_px: 64,
+        gpu_device_id: 0,
+    };
+    let pipeline =
+        VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg).expect("inicializar backend TensorRT");
+    assert_eq!(pipeline.backend_name(), "tensorrt-yolov8-gpu-stereo");
+    assert!(pipeline.is_hardware_accelerated());
+
+    let cal = StereoCalibration::default();
+    let frame_len = usize::from(cal.width) * usize::from(cal.height);
+    let reader = CalibratedStereoDatasetReader::from_in_memory(
+        cal,
+        vec![(vec![120u8; frame_len], vec![118u8; frame_len])],
+    )
+    .expect("leitor estéreo calibrado 640x480");
+
+    let engine_cfg = DualTierConfig {
+        frame_width: 640,
+        frame_height: 480,
+        ..DualTierConfig::default()
+    };
+    let engine = DualTierPerceptionEngine::start_with_vision_pipeline(
+        engine_cfg,
+        CameraFaultMode::Nominal,
+        pipeline,
+        Box::new(reader),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let vision_snap = loop {
+        if let Some(fused) = engine.latest_fused_snapshot() {
+            if let Some(snap) = fused.vision {
+                break snap;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "VisionSnapshot não foi publicado pelo backend TensorRT no AtomicSnapshotBus dentro de 2s (falhas={:?})",
+            engine.vision_fault_records()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(vision_snap.camera_online);
+    assert_eq!(vision_snap.obstacle_count, 1);
+    assert!((vision_snap.nearest_obstacle_distance_m - 2.15).abs() < 1e-2);
+    let metrics = engine.stop();
+    assert!(metrics.ekf_cycles >= 100);
+    assert!(metrics.vision_frames_processed >= 1);
 }
