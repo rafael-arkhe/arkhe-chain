@@ -44,9 +44,12 @@ cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
 
 ### Python
 
-Workflow de CI: job `kernel-and-contracts` em `.github/workflows/ci.yml`.
+Workflows de CI: job `python-ruff` em `.github/workflows/python-lint.yml` (configuração na raiz em `ruff.toml`, mirando Python 3.10) e job `kernel-and-contracts` em `.github/workflows/ci.yml`.
 
 ```bash
+pip install ruff==0.17.6
+ruff check .
+ruff format --check .
 python3 -m unittest discover -s scripts/tests -v
 python3 scripts/check_architecture.py
 python3 scripts/check_pt_br_locale.py
