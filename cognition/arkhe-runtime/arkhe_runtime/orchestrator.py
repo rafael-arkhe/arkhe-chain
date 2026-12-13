@@ -17,7 +17,6 @@ from typing import Any
 
 import numpy as np
 
-from arkhe_runtime.action_gate_client import ActionGateClient, ActionGateReceipt
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import IntrinsicDriver
@@ -27,7 +26,6 @@ from arkhe_runtime.embodiment import (
     decode_obstacle_map,
     sensory_energy,
 )
-from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.lifelong import LifelongProjector
@@ -145,8 +143,9 @@ class AgenticCognitiveCycle:
         rollback_manager: RollbackManager | None = None,
         agi_invariant_checker: Callable[[dict], bool] | None = None,
         checkpoint_db_path: str | Path | None = None,
-        episodic_memory: EpisodicMemoryAdapter | None = None,
+        wormgraph_client: WormGraphReceiptClient | None = None,
         action_gate_client: ActionGateClient | None = None,
+        strict_onchain_finality: bool = True,
     ):
         self.encoder_seed = encoder_seed
         self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
@@ -157,7 +156,9 @@ class AgenticCognitiveCycle:
         self.ethics = EthicsModule()
         self.social = TheoryOfMind()
         self.meta = MetaController()
-        self.body = body if body is not None else EtherCatHumanoidBody()
+        self.body = (
+            body if body is not None else EtherCatHumanoidBody(allow_simulation_fallback=True)
+        )
         self.self_model = SelfModel(identity)
         self.causal = CausalDecisionEngine()
         self._previous_latent: np.ndarray | None = None
@@ -172,8 +173,9 @@ class AgenticCognitiveCycle:
         self._register_mutable_layers(self.registry)
         self.registry.register("cognitive_cycle", self)
         self.agi_invariant_checker = agi_invariant_checker
-        self.episodic_memory = episodic_memory
+        self.wormgraph_client = wormgraph_client
         self.action_gate_client = action_gate_client
+        self.strict_onchain_finality = bool(strict_onchain_finality)
 
         effective_gate = l4_gate if l4_gate is not None else metacognitive_gate
         if effective_gate is not None:
@@ -616,9 +618,25 @@ class AgenticCognitiveCycle:
             recent_vetoes=self._recent_vetoes,
             external_goal=external_goal,
         )
-        recalled_receipts: list[AnchoredReceipt] = []
-        if self.episodic_memory is not None:
-            recalled_receipts = self.episodic_memory.recall_for_planning()
+        anchored_episodes: list[AnchoredEpisode] = []
+        wormgraph_query_error: str | None = None
+        if self.wormgraph_client is not None:
+            try:
+                queried = self.wormgraph_client.query_anchored_receipts(
+                    goal=drive["goal"],
+                    anchor_state=anchor,
+                    require_onchain_finality=self.strict_onchain_finality,
+                )
+                anchored_episodes = (
+                    [ep for ep in queried if ep.is_onchain_finalized]
+                    if self.strict_onchain_finality
+                    else list(queried)
+                )
+            except Exception as exc:
+                # Fail-closed: erro ou atraso do WormGraph impede uso de episódios não confirmados.
+                wormgraph_query_error = str(exc)
+                anchored_episodes = []
+
         hierarchy = self.planner.plan(
             goal=drive["goal"],
             anchor=anchor,
@@ -629,7 +647,8 @@ class AgenticCognitiveCycle:
             horizon=self.meta.horizon,
             transition_model=self.curiosity.fast,
             action_embeddings=self.curiosity.embeddings,
-            recalled_receipts=recalled_receipts,
+            anchored_episodes=anchored_episodes,
+            strict_onchain_finality=self.strict_onchain_finality,
         )
         action = hierarchy["selected_action"]
         legal = LEGAL_ACTIONS.get(anchor, ())
@@ -666,7 +685,8 @@ class AgenticCognitiveCycle:
             "ethics": ethics,
             "vetoed_first": vetoed_first,
             "saturation": float(saturation),
-            "recalled_receipts": recalled_receipts,
+            "anchored_episodes": anchored_episodes,
+            "wormgraph_query_error": wormgraph_query_error,
         }
 
     def _build_halt_payload(
@@ -957,7 +977,12 @@ class AgenticCognitiveCycle:
                     "chat_seed": ag_res.chat_seed if ag_res.approved else None,
                     "reply_hash": ag_res.reply_hash if ag_res.approved else None,
                     "reply": ag_res.reply if ag_res.approved else "",
+                    "metadata": dict(ag_res.metadata),
                 }
+
+            actuation_allowed = (
+                True if action_gate_payload is None else bool(action_gate_payload["approved"])
+            )
 
             predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
             saturation_next = self.causal.estimate_probabilities(
@@ -967,31 +992,6 @@ class AgenticCognitiveCycle:
             cycle_reward = (
                 float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
             )
-
-            action_gate_receipt: ActionGateReceipt | None = None
-            actuation_allowed = True
-            if (
-                self.action_gate_client is not None
-                and action is not None
-                and action in LEGAL_ACTIONS.get(anchor, ())
-                and ethics["verdict"] != "VETO"
-            ):
-                action_gate_receipt = self.action_gate_client.execute_action(
-                    action=action,
-                    goal=drive["goal"],
-                    anchor=anchor,
-                    telemetry=telemetry,
-                    step_index=self.step_index,
-                )
-                actuation_allowed = bool(action_gate_receipt.approved)
-                if action_gate_receipt.approved and self.episodic_memory is not None:
-                    self.episodic_memory.record_local_metadata(
-                        action_gate_receipt.receipt_hash,
-                        action=action,
-                        goal=drive["goal"],
-                        outcome="APPROVED",
-                        reward=cycle_reward,
-                    )
             lifelong = self.projector.propose_and_apply(
                 raw,
                 f"enc-{self.step_index}-{self._checkpoint_seq}",
@@ -1048,12 +1048,18 @@ class AgenticCognitiveCycle:
                     "selected_action": action,
                     "selected_value": hierarchy["selected_value"],
                     "classic_utility": hierarchy["classic_utility"],
-                    "htn": hierarchy.get("htn"),
+                    "htn_method": hierarchy.get("htn_method"),
+                    "htn_fallback": hierarchy.get("htn_fallback", True),
+                    "anchored_episodes_considered": hierarchy.get(
+                        "anchored_episodes_considered", 0
+                    ),
                 },
-                "recalled_receipt_count": len(decision.get("recalled_receipts", ())),
-                "action_gate_receipt": (
-                    None if action_gate_receipt is None else action_gate_receipt.to_dict()
-                ),
+                "action_gate": action_gate_payload,
+                "episodic_recall": {
+                    "episodes_count": len(decision.get("anchored_episodes") or []),
+                    "strict_onchain_finality": self.strict_onchain_finality,
+                    "query_error": decision.get("wormgraph_query_error"),
+                },
                 "ethics": ethics,
                 "affect": affect,
                 "prediction_error": prediction_error,

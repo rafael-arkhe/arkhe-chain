@@ -990,7 +990,7 @@ class MetacognitiveGate:
         trusted_evaluator_pubkeys: Iterable[str] | None = None,
         revoked_evaluator_pubkeys: Iterable[str] | None = None,
         evaluator_key_registry: EvaluatorKeyRegistry | None = None,
-        require_evaluator_receipt: bool = True,
+        require_evaluator_receipt: bool | None = None,
         forgetting_probe: Callable[[Any, Any], float] | None = None,
         forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
         allow_unverified_forgetting_for_lab: bool = False,
@@ -1000,13 +1000,6 @@ class MetacognitiveGate:
         runtime_id: str = "arkhe-runtime",
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
-        forgetting_probe: Callable[[Any, Any], float] | None = None,
-        forgetting_attestation_key: bytes | bytearray | None = None,
-        allow_unverified_forgetting_for_lab: bool = False,
-        require_evaluator_receipt: bool | None = None,
-        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
-        trusted_evaluator_pubkeys: Iterable[str] | None = None,
-        revoked_evaluator_pubkeys: Iterable[str] | None = None,
     ):
         if require_evaluator_receipt is None:
             has_local_forgetting = (

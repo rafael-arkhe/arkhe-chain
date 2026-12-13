@@ -178,11 +178,10 @@ def compute_receipt_utility_adjustment(
     adjustment = 0.0
     rewards: list[float] = []
     for item in matching:
-        outcome = str(
-            item.get("outcome", "APPROVED")
-            if isinstance(item, Mapping)
-            else getattr(item, "outcome", "APPROVED")
-        ).upper()
+        raw_outcome = (
+            item.get("outcome") if isinstance(item, Mapping) else getattr(item, "outcome", None)
+        )
+        outcome = str("APPROVED" if raw_outcome is None else raw_outcome).upper()
         reward = item.get("reward") if isinstance(item, Mapping) else getattr(item, "reward", None)
         if outcome.startswith("REJECTED") or outcome in ("VETO", "VETOED", "FAILED"):
             adjustment -= weight * 1.5
@@ -306,6 +305,7 @@ class PlanningCore:
             # Fallback seguro para evitar pool vazio quando telemetria extrema bloqueia pré-condições.
             available = list(raw_available)
 
+        recalled_tuple = context["recalled_receipts"]
         plans = []
         for action in available:
             expected, immediate, rollout_utilities = self._rollout_utility(
@@ -316,6 +316,13 @@ class PlanningCore:
                 discount=effective_discount,
                 transition_model=transition_model,
                 action_embeddings=action_embeddings,
+            )
+            spec = self._spec_by_name.get(action["name"])
+            weight = spec.receipt_utility_weight if spec is not None else 15.0
+            receipt_adj = compute_receipt_utility_adjustment(
+                action["name"],
+                recalled_tuple,
+                weight=weight,
             )
             plans.append(
                 {
