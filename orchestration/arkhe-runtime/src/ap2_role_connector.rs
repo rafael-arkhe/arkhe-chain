@@ -11,24 +11,24 @@ use crate::{
     portable_wer::{InMemoryEd25519Signer, WerSigner},
 };
 use arkhe_core::{
-    Digest32,
     formal_proof::{Ap2Flow, Ap2RoleAttestation, PaymentExecution},
+    Digest32,
 };
 use arkhe_verify_core::{hash::sha256, payment};
 use async_trait::async_trait;
 use axum::{
-    Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode},
     routing::{get, post},
+    Json, Router,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Accepted AP2 v0.2 Verifiable Credential Type (`vct`) identifiers.
 pub const AP2_V02_VCT_URI: &str = "https://ap2.dev/credentials/payment-mandate/v0.2";
@@ -407,7 +407,6 @@ fn verify_sd_jwt(
     if actual_sd_hash != expected_sd_hash {
         return Err("sd_hash do kb+jwt não vincula o SD-JWT apresentado".into());
     }
-
     Ok(VerifiedSdJwt {
         iss,
         jti,
@@ -442,14 +441,13 @@ fn current_unix_secs() -> Result<i64, String> {
     i64::try_from(secs).map_err(|_| "system clock overflow".to_owned())
 }
 
-/// Single-use `kb+jwt` challenge nonce storage backend for [`Ap2RoleVerifier`].
+/// Persistent or in-memory single-use `kb+jwt` challenge nonce store.
 #[async_trait]
 pub trait Ap2NonceStore: Send + Sync {
     async fn store_nonce(
         &self,
         role_id: &str,
         nonce: &str,
-        issued_at: i64,
         expires_at: i64,
         now: i64,
     ) -> Result<(), String>;
@@ -457,10 +455,16 @@ pub trait Ap2NonceStore: Send + Sync {
     async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String>;
 }
 
-/// In-memory nonce store intended for local unit and integration tests.
+/// In-memory `kb+jwt` challenge nonce store (intended for unit tests and ephemeral harnesses).
 #[derive(Default)]
 pub struct InMemoryAp2NonceStore {
     nonces: Mutex<BTreeMap<(String, String), i64>>,
+}
+
+impl InMemoryAp2NonceStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 #[async_trait]
@@ -469,7 +473,6 @@ impl Ap2NonceStore for InMemoryAp2NonceStore {
         &self,
         role_id: &str,
         nonce: &str,
-        _issued_at: i64,
         expires_at: i64,
         now: i64,
     ) -> Result<(), String> {
@@ -509,28 +512,12 @@ pub struct PgAp2NonceStore {
 
 impl PgAp2NonceStore {
     pub async fn connect(database_url: &str) -> Result<Self, String> {
-        if database_url.trim().is_empty() {
-            return Err("database_url is required for PgAp2NonceStore".into());
-        }
         let pool = PgPoolOptions::new()
             .max_connections(8)
-            .acquire_timeout(Duration::from_secs(5))
             .connect(database_url)
             .await
-            .map_err(|e| format!("failed connecting PgAp2NonceStore: {e}"))?;
-        let store = Self { pool };
-        store.ensure_schema().await?;
-        Ok(store)
-    }
-
-    pub async fn from_pool(pool: PgPool) -> Result<Self, String> {
-        let store = Self { pool };
-        store.ensure_schema().await?;
-        Ok(store)
-    }
-
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
+            .map_err(|e| format!("failed to connect PostgreSQL AP2 nonce store: {e}"))?;
+        Ok(Self { pool })
     }
 
     pub async fn ensure_schema(&self) -> Result<(), String> {
@@ -566,38 +553,30 @@ impl Ap2NonceStore for PgAp2NonceStore {
         &self,
         role_id: &str,
         nonce: &str,
-        issued_at: i64,
         expires_at: i64,
         now: i64,
     ) -> Result<(), String> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("failed starting nonce insert transaction: {e}"))?;
         sqlx::query(
             "DELETE FROM ap2_challenge_nonces
              WHERE role_id = $1 AND expires_at <= $2",
         )
         .bind(role_id)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await
-        .map_err(|e| format!("failed pruning expired AP2 nonces: {e}"))?;
+        .map_err(|e| format!("failed to prune expired AP2 challenge nonces: {e}"))?;
+
         sqlx::query(
             "INSERT INTO ap2_challenge_nonces (role_id, nonce, issued_at, expires_at)
              VALUES ($1, $2, $3, $4)",
         )
         .bind(role_id)
         .bind(nonce)
-        .bind(issued_at)
+        .bind(now)
         .bind(expires_at)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await
-        .map_err(|e| format!("failed persisting AP2 challenge nonce: {e}"))?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("failed committing AP2 challenge nonce: {e}"))?;
+        .map_err(|e| format!("failed to persist AP2 challenge nonce: {e}"))?;
         Ok(())
     }
 
@@ -610,15 +589,25 @@ impl Ap2NonceStore for PgAp2NonceStore {
         )
         .bind(role_id)
         .bind(nonce)
-        .bind(now)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("failed consuming AP2 challenge nonce: {e}"))?;
+        .map_err(|e| format!("failed to consume AP2 challenge nonce: {e}"))?;
+
+        // Opportunistic TTL cleanup for expired entries.
+        let _ = sqlx::query(
+            "DELETE FROM public.ap2_challenge_nonces WHERE role_id = $1 AND expires_at <= $2",
+        )
+        .bind(role_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await;
 
         let Some(row) = row else {
             return Err("unknown or already consumed kb+jwt nonce".into());
         };
-        let expires_at: i64 = row.get("expires_at");
+        let expires_at: i64 = row
+            .try_get("expires_at")
+            .map_err(|e| format!("invalid AP2 challenge nonce row: {e}"))?;
         if expires_at <= now {
             return Err("kb+jwt nonce expired".into());
         }
@@ -627,12 +616,9 @@ impl Ap2NonceStore for PgAp2NonceStore {
 }
 
 pub struct Ap2RoleVerifier {
-    role_id: String,
-    role_signer: Arc<dyn WerSigner>,
-    trusted_issuer_keys: BTreeMap<String, [u8; 32]>,
-    trusted_checkout_keys: BTreeMap<String, [u8; 32]>,
+    config: Ap2RoleVerifierConfig,
     challenge_ttl_secs: i64,
-    /// Single-use `kb+jwt` challenge nonce store (PostgreSQL in production).
+    /// Single-use `kb+jwt` challenge nonce store.
     nonce_store: Arc<dyn Ap2NonceStore>,
 }
 
@@ -650,17 +636,14 @@ impl Ap2RoleVerifier {
         if role_id.trim().is_empty() {
             return Err("role_id must be non-empty".into());
         }
-        if trusted_issuer_keys.is_empty() {
+        if config.trusted_issuer_keys.is_empty() {
             return Err("at least one trusted issuer key is required".into());
         }
-        if trusted_checkout_keys.is_empty() {
+        if config.trusted_checkout_keys.is_empty() {
             return Err("at least one trusted checkout key is required".into());
         }
         Ok(Self {
-            role_id,
-            role_signer,
-            trusted_issuer_keys,
-            trusted_checkout_keys,
+            config,
             challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
             nonce_store,
         })
@@ -692,10 +675,9 @@ impl Ap2RoleVerifier {
 
     pub async fn with_postgres_nonces(
         config: Ap2RoleVerifierConfig,
-        pool: PgPool,
+        nonce_store: PgAp2NonceStore,
     ) -> Result<Self, String> {
-        let store = PgAp2NonceStore::from_pool(pool).await?;
-        Self::with_nonce_store(config, Arc::new(store))
+        Self::with_nonce_store(config, Arc::new(nonce_store))
     }
 
     pub fn with_challenge_ttl(mut self, ttl_secs: i64) -> Result<Self, String> {
@@ -707,11 +689,11 @@ impl Ap2RoleVerifier {
     }
 
     pub fn role_id(&self) -> &str {
-        &self.role_id
+        &self.config.role_id
     }
 
     pub fn role_public_key(&self) -> [u8; 32] {
-        self.role_signer.public_key()
+        self.config.role_signing_key.verifying_key().to_bytes()
     }
 
     fn generate_nonce_material(now: i64, ttl_secs: i64) -> Result<(String, i64), String> {
@@ -719,7 +701,7 @@ impl Ap2RoleVerifier {
             return Err("negative challenge timestamp".into());
         }
         let expires_at = now
-            .checked_add(ttl_secs)
+            .checked_add(self.challenge_ttl_secs)
             .ok_or("challenge expiration overflow")?;
         let mut raw = [0u8; 32];
         raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -737,7 +719,7 @@ impl Ap2RoleVerifier {
             nonce,
             issued_at: now,
             expires_at,
-            aud: self.role_id.clone(),
+            aud: self.config.role_id.clone(),
         })
     }
 
@@ -755,6 +737,7 @@ impl Ap2RoleVerifier {
         // Verify signed checkout_jwt against configured Shopping Agent / Merchant keys.
         let checkout_iss = peek_jws_iss(&req.checkout_jwt)?;
         let checkout_key = self
+            .config
             .trusted_checkout_keys
             .get(&checkout_iss)
             .ok_or_else(|| format!("emissor de checkout não confiável: {checkout_iss}"))?;
@@ -859,7 +842,7 @@ impl Ap2RoleVerifier {
         let role = Ap2RoleAttestation {
             bridge_profile: payment::BRIDGE.into(),
             ap2_version: "0.2".into(),
-            role_id: self.role_id.clone(),
+            role_id: self.config.role_id.clone(),
             flow: req.flow.clone(),
             principal: req.principal.clone(),
             operation_id: req.operation_id,
@@ -877,9 +860,10 @@ impl Ap2RoleVerifier {
             expires_at: closed.exp,
         };
         let role_signature = self
-            .role_signer
+            .config
+            .role_signing_key
             .sign(&role.digest().0)
-            .map_err(|e| format!("FAIL_CLOSED: assinatura de atestação AP2 via KMS falhou: {e}"))?
+            .to_bytes()
             .to_vec();
         Ok(Ap2AttestResponse {
             role,
@@ -1147,51 +1131,28 @@ pub fn ap2_role_client_router(connector: HttpAp2RoleConnector, api_token: String
         .with_state(state)
 }
 
-/// Returns `true` when AP2 role verification is required by environment
-/// (`ARKHE_REQUIRE_AP2` or `ARKHE_AP2_REQUIRED` set to `1`/`true`/`yes`/`on`).
-pub fn is_ap2_required_from_env() -> bool {
-    for var in ["ARKHE_REQUIRE_AP2", "ARKHE_AP2_REQUIRED"] {
-        if let Ok(raw) = std::env::var(var) {
-            if matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            ) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL` when set.
 pub fn build_ap2_role_router_from_env(api_token: &str) -> Result<Option<(String, Router)>, String> {
-    build_required_ap2_role_router_from_env(api_token, false)
+    build_ap2_role_router_from_env_strict(api_token, false)
 }
 
-/// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL`, failing
-/// closed when `required` is `true` and `ARKHE_AP2_ROLE_URL` is absent or empty.
-pub fn build_required_ap2_role_router_from_env(
+/// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL`.
+/// When `ap2_required` is `true`, missing or blank `ARKHE_AP2_ROLE_URL` fails closed at startup.
+pub fn build_ap2_role_router_from_env_strict(
     api_token: &str,
-    required: bool,
+    ap2_required: bool,
 ) -> Result<Option<(String, Router)>, String> {
     let url = std::env::var("ARKHE_AP2_ROLE_URL").ok();
-    build_required_ap2_role_router(url.as_deref(), api_token, required)
-}
-
-/// Build the runtime's `/v1/ap2/*` router from an explicit optional URL, failing
-/// closed when `required` is `true` and the URL is absent or empty.
-pub fn build_required_ap2_role_router(
-    role_url: Option<&str>,
-    api_token: &str,
-    required: bool,
-) -> Result<Option<(String, Router)>, String> {
-    let trimmed = role_url.map(str::trim).filter(|s| !s.is_empty());
-    let Some(trimmed) = trimmed else {
-        if required {
-            return Err("ARKHE_AP2_ROLE_URL is required when AP2 verification is enabled".into());
+    let trimmed = url.as_deref().map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        if ap2_required {
+            return Err(
+                "FAIL_CLOSED: AP2 verification is enabled in policy but ARKHE_AP2_ROLE_URL is not configured"
+                    .into(),
+            );
         }
         return Ok(None);
-    };
+    }
     let connector = HttpAp2RoleConnector::new(trimmed)?;
     let base_url = connector.base_url().to_owned();
     let router = ap2_role_client_router(connector, api_token.to_owned());

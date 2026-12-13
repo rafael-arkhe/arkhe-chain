@@ -2,10 +2,10 @@
 //!
 //! Speaks `arkhe-ap2-payment-role@1`:
 //! - `GET /health`
-//! - `POST /v1/ap2/challenge` — issues single-use `kb+jwt` challenge nonces persisted in PostgreSQL
+//! - `POST /v1/ap2/challenge` — issues single-use `kb+jwt` challenge nonces
 //! - `POST /v1/ap2/attest` — verifies SD-JWT, selective disclosures, `kb+jwt`
-//!   (including atomic single-use nonce consumption), and `checkout_jwt`, returning a
-//!   KMS/HSM-signed `Ap2RoleAttestation`.
+//!   (including single-use nonce consumption), and `checkout_jwt`, returning a
+//!   signed `Ap2RoleAttestation`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arkhe_runtime::ap2_role_connector::{
-    Ap2RoleVerifier, Ap2RoleVerifierConfig, DEFAULT_CHALLENGE_TTL_SECS, PgAp2NonceStore,
-    ap2_role_service_router,
+    ap2_role_service_router, Ap2RoleVerifier, Ap2RoleVerifierConfig, PgAp2NonceStore,
+    DEFAULT_CHALLENGE_TTL_SECS,
 };
-use arkhe_runtime::policy::load_strict_signing_key_file;
+use arkhe_runtime::key_custody::{decode_hex_32, load_signing_key_file};
 use clap::Parser;
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
@@ -25,7 +25,7 @@ use serde_json::json;
 #[derive(Parser)]
 #[command(
     name = "arkhe-ap2-role",
-    about = "Standalone AP2 v0.2 role verifier HTTP service with KMS signing and PostgreSQL single-use kb+jwt challenge nonces"
+    about = "Standalone AP2 v0.2 role verifier HTTP service with PostgreSQL-persisted single-use kb+jwt challenge nonces"
 )]
 struct Cli {
     /// Listen address (host:port) for the HTTP service (or ARKHE_AP2_ROLE_LISTEN).
@@ -37,13 +37,13 @@ struct Cli {
     /// Path to JSON file containing trusted issuer and checkout Ed25519 public keys (hex; or ARKHE_AP2_ROLE_CONFIG).
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Path to 32-byte hex Ed25519 role signing key file (must be mode 0600; or ARKHE_AP2_ROLE_SIGNING_KEY_FILE).
+    /// Path to 32-byte hex Ed25519 role signing key file (owner-only 0600; or ARKHE_AP2_ROLE_SIGNING_KEY_PATH).
     #[arg(long)]
     signing_key: Option<PathBuf>,
-    /// Optional directory containing a pre-provisioned `0600` `ap2-role.key.hex` file (or ARKHE_AP2_ROLE_KEYS_DIR).
+    /// Optional directory containing `ap2-role.key.hex` (owner-only 0600; or ARKHE_AP2_ROLE_KEYS_DIR; never auto-generates keys).
     #[arg(long)]
     keys_dir: Option<PathBuf>,
-    /// PostgreSQL connection URL for persistent single-use challenge nonces (or ARKHE_AP2_DATABASE_URL / DATABASE_URL).
+    /// PostgreSQL connection URL for durable AP2 challenge nonces (or ARKHE_AP2_DATABASE_URL / DATABASE_URL).
     #[arg(long)]
     database_url: Option<String>,
     /// Challenge nonce TTL in seconds (1..=3600; or ARKHE_AP2_CHALLENGE_TTL_SECS).
@@ -89,8 +89,8 @@ fn resolve_role_key_path(
     if let Some(path) = signing_key {
         return Ok(path.to_path_buf());
     }
-    if let Ok(val) = std::env::var("ARKHE_AP2_ROLE_SIGNING_KEY_FILE") {
-        let trimmed = val.trim();
+    if let Ok(path) = std::env::var("ARKHE_AP2_ROLE_SIGNING_KEY_PATH") {
+        let trimmed = path.trim();
         if !trimmed.is_empty() {
             return Ok(PathBuf::from(trimmed));
         }
@@ -99,17 +99,17 @@ fn resolve_role_key_path(
         return Ok(dir.join("ap2-role.key.hex"));
     }
     Err(
-        "explicit 0600 AP2 role signing key file is required (--signing-key, ARKHE_AP2_ROLE_SIGNING_KEY_FILE, or --keys-dir/ap2-role.key.hex)"
+        "AP2 role signing key file is required (--signing-key, ARKHE_AP2_ROLE_SIGNING_KEY_PATH, or --keys-dir / ARKHE_AP2_ROLE_KEYS_DIR containing 0600 ap2-role.key.hex)"
             .into(),
     )
 }
 
-fn load_role_signing_key(
+fn load_role_key(
     signing_key: Option<&Path>,
     keys_dir: Option<&Path>,
 ) -> Result<SigningKey, String> {
     let path = resolve_role_key_path(signing_key, keys_dir)?;
-    load_strict_signing_key_file(&path, "ap2-role")
+    load_signing_key_file(&path, "ap2-role.key.hex")
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
@@ -131,7 +131,6 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .map(PathBuf::from)
         })
         .ok_or_else(|| "--config or ARKHE_AP2_ROLE_CONFIG is required".to_string())?;
-    let signing_key = cli.signing_key;
     let keys_dir = cli.keys_dir.or_else(|| {
         std::env::var("ARKHE_AP2_ROLE_KEYS_DIR")
             .ok()
@@ -144,7 +143,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         .or_else(|| std::env::var("DATABASE_URL").ok())
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| {
-            "--database-url, ARKHE_AP2_DATABASE_URL, or DATABASE_URL is required for persistent AP2 challenge nonces"
+            "--database-url, ARKHE_AP2_DATABASE_URL, or DATABASE_URL is required for PostgreSQL AP2 nonce persistence"
                 .to_string()
         })?;
     let challenge_ttl_secs = match cli.challenge_ttl_secs {
@@ -170,11 +169,11 @@ async fn run(cli: Cli) -> Result<(), String> {
     let trusted_issuer_keys = decode_key_map(cfg_file.trusted_issuer_keys, "trusted_issuer_keys")?;
     let trusted_checkout_keys =
         decode_key_map(cfg_file.trusted_checkout_keys, "trusted_checkout_keys")?;
-    let role_signing_key = load_role_signing_key(signing_key.as_deref(), keys_dir.as_deref())?;
-    let nonce_store = Arc::new(PgAp2NonceStore::connect(&database_url).await?);
+    let role_signing_key = load_role_key(cli.signing_key.as_deref(), keys_dir.as_deref())?;
+    let nonce_store = PgAp2NonceStore::connect(&database_url).await?;
 
     let verifier = Arc::new(
-        Ap2RoleVerifier::with_nonce_store(
+        Ap2RoleVerifier::with_pg_nonce_store(
             Ap2RoleVerifierConfig {
                 role_id,
                 role_signing_key,
@@ -206,7 +205,6 @@ async fn run(cli: Cli) -> Result<(), String> {
             "rolePublicKeyHex": role_vk_hex,
             "listenAddr": local_addr.to_string(),
             "challengeTtlSecs": challenge_ttl_secs,
-            "nonceStore": "postgresql",
         }))
         .unwrap()
     );

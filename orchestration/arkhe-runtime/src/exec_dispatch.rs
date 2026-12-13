@@ -621,7 +621,7 @@ impl<
 
         let intent_digest = intent.digest();
         let operation_id = intent.operation_id();
-        let action = intent_action_name(&intent.intent_type).to_owned();
+        let action = arkhe_kernel::intent_action_name(&intent.intent_type).to_owned();
         let scope = self.policy.policy_id.clone();
         let required_channels = vec!["Network".to_owned()];
         let payload = json!({

@@ -794,6 +794,7 @@ async fn federated_work(
         }
     }
     .map_err(|err| {
+        use crate::federation::FederationError;
         let status = match err {
             FederationError::ProtocolVersionMismatch { .. }
             | FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,

@@ -199,17 +199,41 @@ pub fn ground_included_with_checkpoint(
     leaf_index: usize,
     proof: &[arkhe_verify_core::mmr::ProofStep],
     root: &[u8; 32],
-    checkpoint: Option<&SignedSnapshotCheckpoint>,
-    trust: &SnapshotCheckpointTrust,
+    checkpoint: Option<&arkhe_verify_core::snapshot_checkpoint::SignedSnapshotCheckpoint>,
+    trust: &arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust,
 ) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
     let checkpoint =
         checkpoint.ok_or("unauthenticated MMR root: missing signed snapshot checkpoint")?;
     checkpoint
         .verify(tenant, root, Some(hits.len()), trust)
         .map_err(|_| "unauthenticated MMR root: invalid signed snapshot checkpoint")?;
-    ground_included(
-        query, answer, citations, index, hits, tenant, subject, leaf_index, proof, root,
-    )
+    let (response, record) =
+        ground_retrieved(query, answer, citations, index, hits, tenant, subject)?;
+    if !response.grounded {
+        return Ok((response, record));
+    }
+    let leaf = hits
+        .get(leaf_index)
+        .and_then(|hit| index.document(&hit.id))
+        .ok_or("invalid MMR leaf position")?;
+    let leaf_bytes = leaf.text.as_bytes();
+    let included =
+        arkhe_verify_core::mmr::verify_proof_at(leaf_bytes, hits.len(), leaf_index, proof, root)
+            .map_err(|_| "invalid MMR proof")?;
+    let cited = response.citations.iter().all(|citation| {
+        citation.chunk_digest == Digest32::blake3(b"AKG:RAG:CHUNK:v1\0", leaf_bytes)
+            && citation.source_ref == Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", leaf.id.as_bytes())
+    });
+    if included && cited {
+        return Ok((response, record));
+    }
+    Ok(response_pair(
+        query,
+        answer,
+        response.citations,
+        false,
+        Some("citation is not included under the authenticated snapshot MMR root"),
+    ))
 }
 /// A candidate must be authorized before its bytes are used to assemble a prompt.
 /// This does not classify malicious natural language; retrieved content remains untrusted.
